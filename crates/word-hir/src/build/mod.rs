@@ -3,6 +3,7 @@ mod closure;
 mod decls;
 mod env;
 mod expr;
+mod proof;
 mod range;
 mod scope;
 mod stmt;
@@ -49,6 +50,8 @@ pub(crate) struct Builder<'e, 'p> {
     def: DefId,
     subject: Option<PredicateSubject>,
     locals: Locals,
+    site: proof::Site,
+    ghosts: std::collections::HashSet<LocalId>,
     planning: Option<Box<closure::Planning<'e>>>,
     errors: Vec<HirError>,
     try_plans: Vec<crate::TryPlan>,
@@ -67,6 +70,8 @@ impl<'e, 'p> Builder<'e, 'p> {
             def: owner.def,
             subject: None,
             locals: Locals::default(),
+            site: proof::Site::Runtime,
+            ghosts: Default::default(),
             planning: None,
             errors: Vec::new(),
             try_plans: Vec::new(),
@@ -117,6 +122,7 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn contracts(&mut self, spec: Contracts<'_>) -> LoweredContracts {
+        let previous = self.enter_contract();
         let requires = spec.requires.iter().map(|e| self.condition(e)).collect();
         let decreases = spec.decreases.map(|e| self.expr(e, None));
         self.ret_visible = true;
@@ -126,6 +132,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             .ret_refinement
             .map(|r| self.refined(r, Subject::Return(self.def), &ret_ty));
         self.ret_visible = false;
+        self.site = previous;
         LoweredContracts {
             requires,
             ensures,
@@ -171,6 +178,7 @@ fn lower_fn(
 ) -> HirFn {
     let mut plans = crate::Elaboration::default();
     let mut b = Builder::new(env, Owner::function(f, def_id));
+    b.check_declaration(f);
     let params = b.params(&f.params);
     b.ret_ty = b.ty(&f.ret_ty, f.span);
     let contracts = b.contracts(Contracts {
@@ -183,6 +191,7 @@ fn lower_fn(
     let body = b.block(&f.body, None);
     errors.append(&mut b.errors);
     HirFn {
+        is_lemma: f.is_lemma,
         def_id,
         owner_crate: env.defs.get(def_id).owner_crate,
         crate_name: f.crate_name.clone(),
@@ -255,7 +264,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
     let externs = env.declare_functions(&mut errors);
     env.lower_struct_specs(&mut errors);
     let ifaces = env.lower_ifaces(&mut errors);
-    let fns = program
+    let fns: Vec<_> = program
         .functions
         .iter()
         .zip(env.defs.ids_of_kind(DefKind::Fn))
@@ -267,6 +276,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
         .zip(env.defs.ids_of_kind(DefKind::Drop))
         .map(|(d, id)| lower_drop(&env, d, id, &mut errors))
         .collect();
+    proof::validate_calls(&env, &fns, summaries.get().unwrap(), &mut errors);
     HirProgram {
         refinements: env.refinements.into_inner(),
         defs: env.defs,

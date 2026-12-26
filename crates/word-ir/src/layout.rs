@@ -266,12 +266,18 @@ pub fn validate_program_ast(program: &Program) -> Result<(), String> {
             }
         }
     }
-    for f in &program.functions {
+    let lemmas: BTreeSet<_> = program
+        .functions
+        .iter()
+        .filter(|f| f.is_lemma)
+        .map(|f| f.name.as_str())
+        .collect();
+    for f in program.functions.iter().filter(|f| !f.is_lemma) {
         for p in &f.params {
             validate_type(&p.ty)?;
         }
         validate_type(&f.ret_ty)?;
-        validate_stmts(&f.body)?;
+        validate_stmts(&f.body, &lemmas)?;
     }
     for f in &program.extern_fns {
         for p in &f.params {
@@ -280,7 +286,7 @@ pub fn validate_program_ast(program: &Program) -> Result<(), String> {
         validate_type(&f.ret_ty)?;
     }
     for d in &program.drops {
-        validate_stmts(&d.body)?;
+        validate_stmts(&d.body, &lemmas)?;
     }
     Ok(())
 }
@@ -300,7 +306,7 @@ fn validate_type(ty: &Type) -> Result<(), String> {
     }
 }
 
-fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
+fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String> {
     for s in stmts {
         match &s.kind {
             StmtKind::Let { ty, value, .. } => {
@@ -319,7 +325,7 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                     if let Some(p) = &a.pattern {
                         validate_expr(p)?;
                     }
-                    validate_stmts(&a.body)?;
+                    validate_stmts(&a.body, lemmas)?;
                 }
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
@@ -335,8 +341,8 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                 else_body,
             } => {
                 validate_expr(cond)?;
-                validate_stmts(then_body)?;
-                validate_stmts(else_body)?;
+                validate_stmts(then_body, lemmas)?;
+                validate_stmts(else_body, lemmas)?;
             }
             StmtKind::Match { scrutinee, arms } => {
                 validate_expr(scrutinee)?;
@@ -344,7 +350,7 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                     if let Some(p) = &a.pattern {
                         validate_expr(p)?;
                     }
-                    validate_stmts(&a.body)?;
+                    validate_stmts(&a.body, lemmas)?;
                 }
             }
             StmtKind::While {
@@ -353,12 +359,17 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                 body,
                 ..
             } => {
-                validate_stmts(test_prefix)?;
+                validate_stmts(test_prefix, lemmas)?;
                 validate_expr(cond)?;
-                validate_stmts(body)?;
+                validate_stmts(body, lemmas)?;
             }
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call { callee, .. },
+                ..
+            }) if callee == "assert" || lemmas.contains(callee.as_str()) => {}
             StmtKind::Return(e) | StmtKind::Expr(e) => validate_expr(e)?,
-            StmtKind::Break
+            StmtKind::GhostLet { .. }
+            | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. } => {}
@@ -369,10 +380,12 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
 
 fn validate_expr(expr: &Expr) -> Result<(), String> {
     match &expr.kind {
-        ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Err(format!(
-            "codegen: refinement expression used as a runtime value at {}:{}",
-            expr.span.line, expr.span.col
-        )),
+        ExprKind::Quantifier { .. } | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
+            Err(format!(
+                "codegen: refinement expression used as a runtime value at {}:{}",
+                expr.span.line, expr.span.col
+            ))
+        }
         ExprKind::Try(_) => Err(format!(
             "codegen: unexpanded Try (`?`) at line {}:{}",
             expr.span.line, expr.span.col
@@ -1496,7 +1509,10 @@ mod tests {
             },
             span,
         };
-        assert_eq!(validate_stmts(&[test]).unwrap_err(), error);
+        assert_eq!(
+            validate_stmts(&[test], &BTreeSet::new()).unwrap_err(),
+            error
+        );
     }
 
     #[test]

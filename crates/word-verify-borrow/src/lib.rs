@@ -589,7 +589,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             | ExprKind::Unit
             | ExprKind::NewResource { .. } => Val::default(),
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
-            ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
+            ExprKind::Quantifier { .. } | ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) => self.place(e),
             ExprKind::BinOp(_, _, _) => {
                 let mut cur = e;

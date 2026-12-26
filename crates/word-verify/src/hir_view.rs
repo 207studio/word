@@ -39,6 +39,9 @@ fn stmt_nodes(body: &[Stmt]) -> impl Iterator<Item = Node<'_>> {
 
 fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
     match &e.kind {
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => out.extend([Node::Expr(lower), Node::Expr(upper), Node::Expr(body)]),
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             out.extend([Node::Expr(l), Node::Expr(r)])
         }
@@ -84,6 +87,7 @@ fn expr_children<'n>(e: &'n Expr, out: &mut Vec<Node<'n>>) {
 
 fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
     match &s.kind {
+        StmtKind::GhostLet { value, .. } => out.push(Node::Expr(value)),
         StmtKind::Let {
             refinement, value, ..
         } => {
@@ -212,8 +216,9 @@ impl FnFacts {
         let Some(hir) = index.stmt(source) else {
             return;
         };
-        if let HirStmtKind::Let { ty, local, .. } | HirStmtKind::LetMatch { ty, local, .. } =
-            &hir.kind
+        if let HirStmtKind::GhostLet { ty, local, .. }
+        | HirStmtKind::Let { ty, local, .. }
+        | HirStmtKind::LetMatch { ty, local, .. } = &hir.kind
         {
             for key in [address(source), address(walked)] {
                 self.locals.insert(key, *local);
@@ -394,9 +399,8 @@ impl<'a> UnitCx<'_, 'a> {
             self.fallbacks += 1;
         }
         self.facts = facts.unwrap_or_default();
-        self.facts.exits = Some(std::rc::Rc::new(word_own::ExitIndex::for_body(
-            f.span, walked,
-        )));
+        self.facts.exits =
+            (!f.is_lemma).then(|| std::rc::Rc::new(word_own::ExitIndex::for_body(f.span, walked)));
     }
 
     pub(crate) fn callee_of(&self, f: &FnDecl, call: &Expr, callee: &str) -> Callee {

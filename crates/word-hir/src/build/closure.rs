@@ -125,6 +125,7 @@ pub fn plan_closures_with_effects(
         let f = &program.functions[index];
         let def = defs[index];
         let mut builder = Builder::new(&env, Owner::function(f, def));
+        builder.check_declaration(f);
         builder.params(&f.params);
         builder.ret_ty = builder.ty(&f.ret_ty, f.span);
         builder.planning = Some(Box::new(Planning {
@@ -140,7 +141,7 @@ pub fn plan_closures_with_effects(
         if let Some(err) = builder
             .errors
             .into_iter()
-            .find(|e| e.code == "E_CLOSURE_INFER")
+            .find(|e| e.code == "E_CLOSURE_INFER" || e.code.starts_with("E_PROOF"))
         {
             return Err(format!(
                 "line {}:{}: {}: {} in {} [file_id={}]",
@@ -272,6 +273,13 @@ impl Builder<'_, '_> {
         expected: Option<&CallableBound>,
         local: Option<LocalId>,
     ) -> (HirExpr, CallableBound) {
+        if self.site != super::proof::Site::Runtime {
+            self.error(
+                "E_PROOF_PURITY",
+                c.origin,
+                "closures are not allowed in proof expressions".into(),
+            );
+        }
         let mark = self.locals.mark();
         self.planning
             .as_mut()
@@ -370,6 +378,17 @@ impl Builder<'_, '_> {
         }
         let ty = HirTy::TypeParam(format!("${}", plan.body_definition));
         state.out.closures.insert(key, plan.clone());
+        if plan
+            .captures
+            .iter()
+            .any(|c| self.ghosts.contains(&c.source.root))
+        {
+            self.error(
+                "E_PROOF_ESCAPE",
+                c.origin,
+                "a closure cannot capture a proof binding".into(),
+            );
+        }
         (
             HirExpr {
                 kind: HirExprKind::Closure {
@@ -395,6 +414,7 @@ impl Builder<'_, '_> {
                 vec![Node::Expr(expr)]
             }
             HirClosureBody::Block(body) => {
+                self.check_value_tail(body);
                 if let Some(HirStmtKind::Expr(tail)) = body.last().map(|s| &s.kind) {
                     exits.push(tail);
                 }

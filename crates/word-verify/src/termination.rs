@@ -225,7 +225,8 @@ fn collect_stmt_calls(
 ) {
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Let { value, .. }
+            StmtKind::GhostLet { value, .. }
+            | StmtKind::Let { value, .. }
             | StmtKind::Assign { value, .. }
             | StmtKind::FieldAssign { value, .. }
             | StmtKind::Return(value)

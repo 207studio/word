@@ -63,6 +63,10 @@ impl SurfaceResolver {
         crate_name: &str,
     ) -> Result<(), String> {
         match &mut stmt.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                self.resolve_expr(value, Some(ty), ret_ty, env, bounds, crate_name)?;
+                bind_ty(env, name, Some(ty.clone()));
+            }
             StmtKind::Let {
                 name,
                 ty,

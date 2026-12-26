@@ -710,6 +710,9 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
         self.materialise(st, None, e, subst);
+        if self.lemma {
+            self.proof_arithmetic(e, st, subst)?;
+        }
         self.expr_to_formula(e, st, subst)
     }
 
@@ -721,6 +724,9 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
         self.materialise(st, Some(view), e, subst);
+        if self.lemma {
+            self.proof_arithmetic(e, view, subst)?;
+        }
         self.expr_to_formula(e, view, subst)
     }
 }

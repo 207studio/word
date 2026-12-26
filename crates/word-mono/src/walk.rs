@@ -353,8 +353,28 @@ impl Mono<'_> {
         Ok(self.expr(e, expected)?.expr)
     }
 
+    pub(crate) fn proof_call(&self, name: &str) -> bool {
+        self.lookup_local(name).is_none()
+            && (name == "assert"
+                || self
+                    .fns
+                    .find(name, &self.crate_name)
+                    .is_some_and(|i| matches!(self.fns.items[i].decl, FnRef::Fn(f) if f.is_lemma)))
+    }
+
+    pub(crate) fn proof_expr(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Typed, String> {
+        let saved = std::mem::replace(&mut self.in_proof, true);
+        let value = self.expr(e, expected);
+        self.in_proof = saved;
+        value
+    }
+
     pub(crate) fn contract(&mut self, e: &Expr) -> Result<Expr, String> {
-        self.rewrite(e, Some(&Type::Bool))
+        Ok(self.proof_expr(e, Some(&Type::Bool))?.expr)
     }
 
     pub(crate) fn refinement(&mut self, expr: &mut Expr, var: Slot) -> Result<(), String> {
@@ -412,9 +432,51 @@ impl Mono<'_> {
         }))
     }
 
+    fn quantifier(
+        &mut self,
+        forall: bool,
+        binder: &str,
+        lower: &Expr,
+        upper: &Expr,
+        inclusive: bool,
+        body: &Expr,
+    ) -> Result<Walked, String> {
+        let lower = self.scan(lower, Some(&Type::I64))?;
+        let upper = self.scan(upper, Some(&Type::I64))?;
+        self.scopes.push(HashMap::new());
+        self.declare(binder, Some(Type::I64));
+        let body = self.scan(body, Some(&Type::Bool));
+        self.scopes.pop();
+        Ok(Walked {
+            expr: lower
+                .expr
+                .zip(upper.expr)
+                .zip(body?.expr)
+                .map(|((lower, upper), body)| ExprKind::Quantifier {
+                    forall,
+                    binder: binder.to_owned(),
+                    lower: Box::new(lower),
+                    upper: Box::new(upper),
+                    inclusive,
+                    body: Box::new(body),
+                }),
+            ty: Some(Type::Bool),
+            template: None,
+            weak: false,
+        })
+    }
+
     fn expr_kind(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
         Ok(match &e.kind {
             ExprKind::Closure(c) => return Self::escape(c.origin),
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } => return self.quantifier(*forall, binder, lower, upper, *inclusive, body),
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 return self.fail("E_MONO_UNKNOWN", "range operand outside a range refinement");
             }
@@ -1232,6 +1294,70 @@ impl Mono<'_> {
         parametric(self.template(ret, &subst, &decl.crate_name))
     }
 
+    fn builtin_call(
+        &mut self,
+        callee: &str,
+        args: &[Expr],
+        type_args: &[Type],
+    ) -> Result<Walked, String> {
+        if callee.contains('.') {
+            let type_template = type_args.first().and_then(|t| self.template_here(t));
+            let type_args = self.intrinsic_type_args(callee, type_args)?;
+            let (values, slot) =
+                self.intrinsic(callee, args, type_args.first(), type_template.as_ref())?;
+            let kind = ExprKind::Call {
+                callee: callee.to_string(),
+                args: values,
+                type_args,
+            };
+            return Ok(strong(kind, slot.ty).templated(slot.template));
+        }
+        self.reject_type_args(callee, false, type_args)?;
+        let mut values = Vec::with_capacity(args.len());
+        let mut operands = Vec::with_capacity(args.len());
+        for a in args {
+            let t = self.scan(a, None)?;
+            operands.push(Info {
+                expr: (),
+                ty: t.ty,
+                template: t.template,
+                weak: t.weak && is_literal(a),
+            });
+            values.extend(t.expr);
+        }
+        let (ty, template) = match operands.as_slice() {
+            [l, r] if joins_operands(callee) => (arithmetic(l, r), joined_template(l, r)),
+            [arg] if self.in_proof && callee == "old" => (arg.ty.clone(), arg.template.clone()),
+            [_, _] if self.in_proof && callee == "map_has" => (Some(Type::Bool), None),
+            [base, _]
+                if self.in_proof
+                    && matches!(callee, "vec_at" | "std_collections__vec_at" | "map_value") =>
+            {
+                let i = usize::from(callee == "map_value");
+                let ty = base
+                    .ty
+                    .as_ref()
+                    .and_then(|t| self.resolve_nominal(t))
+                    .and_then(|(_, args)| args.get(i).cloned());
+                let template = match &base.template {
+                    Some(Type::Generic { args, .. }) => args.get(i).cloned().and_then(parametric),
+                    _ => None,
+                };
+                (ty, template)
+            }
+            _ => (None, None),
+        };
+        Ok(strong(
+            ExprKind::Call {
+                callee: callee.to_owned(),
+                args: values,
+                type_args: Vec::new(),
+            },
+            ty,
+        )
+        .templated(template))
+    }
+
     fn call_with_lookup_crate(
         &mut self,
         callee: &str,
@@ -1249,37 +1375,27 @@ impl Mono<'_> {
         let found = self
             .fns
             .find(callee, lookup_crate.unwrap_or(&self.crate_name));
-        if found.is_none() && callee.contains('.') {
-            let type_template = type_args.first().and_then(|t| self.template_here(t));
-            let type_args = self.intrinsic_type_args(callee, type_args)?;
-            let (values, slot) =
-                self.intrinsic(callee, args, type_args.first(), type_template.as_ref())?;
-            let kind = ExprKind::Call {
-                callee: callee.to_string(),
-                args: values,
-                type_args,
-            };
-            return Ok(strong(kind, slot.ty).templated(slot.template));
-        }
-        let Some(i) = found else {
-            self.reject_type_args(callee, false, type_args)?;
-            let mut values = Vec::with_capacity(args.len());
-            let mut operands = Vec::with_capacity(args.len());
-            for a in args {
-                let t = self.scan(a, None)?;
-                operands.push(Info {
-                    expr: (),
-                    ty: t.ty,
-                    template: t.template,
-                    weak: t.weak && is_literal(a),
-                });
-                values.extend(t.expr);
+        let found = if self.in_proof
+            && matches!(
+                callee,
+                "vec_at" | "std_collections__vec_at" | "map_has" | "map_value" | "assert"
+            ) {
+            if let Some(i) = found {
+                if !matches!(callee, "vec_at" | "std_collections__vec_at")
+                    || !matches!(
+                        self.fns.items[i].crate_name.as_str(),
+                        "std-collections" | "std_collections"
+                    )
+                {
+                    return self.fail("E_PROOF_PURITY", "shadowed proof operation");
+                }
             }
-            let (ty, template) = match operands.as_slice() {
-                [l, r] if joins_operands(callee) => (arithmetic(l, r), joined_template(l, r)),
-                _ => (None, None),
-            };
-            return Ok(strong(build(callee.to_string(), values), ty).templated(template));
+            None
+        } else {
+            found
+        };
+        let Some(i) = found else {
+            return self.builtin_call(callee, args, type_args);
         };
         let (crate_name, params, ret, type_params) = match self.fns.items[i].decl {
             FnRef::Fn(f) => (
@@ -1579,6 +1695,17 @@ impl Mono<'_> {
     fn stmt(&mut self, s: &Stmt, tail: Option<&Type>) -> Result<Stmt, String> {
         self.span = s.span;
         let kind = match &s.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                let declared = self.annotation(ty)?;
+                let value = self.proof_expr(value, declared.as_ref())?;
+                self.span = s.span;
+                let (ty, slot) = self.let_types(ty, declared, value.slot())?;
+                StmtKind::GhostLet {
+                    name: self.bind_value(name, slot),
+                    ty,
+                    value: value.expr,
+                }
+            }
             StmtKind::Let {
                 name,
                 ownership,
@@ -1697,7 +1824,7 @@ impl Mono<'_> {
                 then_body,
                 else_body,
             } => {
-                let cond = self.contract(cond)?;
+                let cond = self.rewrite(cond, Some(&Type::Bool))?;
                 let saved = self.scopes.clone();
                 let then_body = self.block(then_body, None)?;
                 let then_scopes = self.scopes.clone();
@@ -1743,14 +1870,14 @@ impl Mono<'_> {
                     self.emit_statement(stmt, None, &mut prefix)?;
                 }
                 let test_prefix = prefix;
-                let cond = self.contract(cond)?;
+                let cond = self.rewrite(cond, Some(&Type::Bool))?;
                 self.scopes.pop();
                 let mut invs = Vec::with_capacity(invariants.len());
                 for i in invariants {
                     invs.push(self.contract(i)?);
                 }
                 let decreases = match decreases {
-                    Some(d) => Some(self.rewrite(d, None)?),
+                    Some(d) => Some(self.proof_expr(d, None)?.expr),
                     None => None,
                 };
                 let saved = self.scopes.clone();
@@ -1771,6 +1898,9 @@ impl Mono<'_> {
             StmtKind::Return(value) => {
                 let want = self.ret_ty.clone();
                 StmtKind::Return(self.rewrite(value, Some(&want))?)
+            }
+            StmtKind::Expr(value) if matches!(&value.kind, ExprKind::Call { callee, .. } if self.proof_call(callee)) => {
+                StmtKind::Expr(self.proof_expr(value, tail)?.expr)
             }
             StmtKind::Expr(value) => StmtKind::Expr(self.rewrite(value, tail)?),
             StmtKind::Transition { var, new_state } => {

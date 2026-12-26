@@ -162,7 +162,9 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
         } => {
             refinement.as_ref().is_some_and(expr_traps) || expr_traps(scrutinee) || arms_trap(arms)
         }
-        StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => expr_traps(value),
+        StmtKind::GhostLet { value, .. }
+        | StmtKind::Assign { value, .. }
+        | StmtKind::FieldAssign { value, .. } => expr_traps(value),
         StmtKind::IndexAssign { index, value, .. } => expr_traps(index) || expr_traps(value),
         StmtKind::If {
             cond,
@@ -193,6 +195,9 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
 
 fn expr_traps(expr: &Expr) -> bool {
     match &expr.kind {
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => expr_traps(lower) || expr_traps(upper) || expr_traps(body),
         ExprKind::Closure(closure) => match &closure.body {
             ast::ClosureBody::Expr(body) => expr_traps(body),
             ast::ClosureBody::Block(body) => stmts_trap(body),

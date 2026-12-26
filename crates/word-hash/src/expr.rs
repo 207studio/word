@@ -75,6 +75,29 @@ fn walk_scoped(
     let mut pending = vec![root];
     while let Some(e) = pending.pop() {
         match &e.kind {
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } => {
+                h.write_tag("expr:quantifier");
+                h.write_bool(*forall);
+                h.write_bool(*inclusive);
+                walk_expr(h, lower, env, refs);
+                walk_expr(h, upper, env, refs);
+                let mut scope = env.clone();
+                let depth = env
+                    .values()
+                    .filter_map(|s| s.strip_prefix("$q")?.parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                scope.insert(binder.clone(), format!("$q{depth}"));
+                walk_expr(h, body, &scope, refs);
+            }
             ExprKind::Int(v) => {
                 h.write_tag("expr:int");
                 h.write_i64(*v);

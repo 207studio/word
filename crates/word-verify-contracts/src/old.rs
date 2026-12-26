@@ -25,6 +25,9 @@ fn replace(root: &mut Expr, paths: &mut Vec<String>) {
             continue;
         }
         match &mut e.kind {
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => stack.extend([body.as_mut(), upper.as_mut(), lower.as_mut()]),
             ExprKind::Call { callee, args, .. } if callee == "old" && args.len() == 1 => {}
             ExprKind::Call { args, .. } => {
                 for a in args.iter_mut().rev() {
@@ -51,7 +54,7 @@ pub fn bind_old<T>(subst: &mut HashMap<String, T>, path: &str, value: T) {
     subst.insert(format!("{}{}", PREFIX, path), value);
 }
 
-fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
+pub fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
     let mut stack: Vec<&'e Expr> = vec![root];
     while let Some(e) = stack.pop() {
         if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "old") {
@@ -70,6 +73,7 @@ fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
 fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
     for s in stmts {
         match &s.kind {
+            StmtKind::GhostLet { value, .. } => out.push(value),
             StmtKind::Let {
                 value, refinement, ..
             } => {

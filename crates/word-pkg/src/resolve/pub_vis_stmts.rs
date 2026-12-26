@@ -14,6 +14,11 @@ impl PubItem<'_> {
     ) -> Result<(), PkgError> {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.check_type(ty, err_span)?;
+                    self.check_expr(value, bound_locals, err_span)?;
+                    bound_locals.insert(name.clone());
+                }
                 StmtKind::Let {
                     name,
                     ty,

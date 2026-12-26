@@ -86,6 +86,7 @@ struct SurfaceResolver {
 
 #[derive(Clone)]
 struct FnSigInfo {
+    is_lemma: bool,
     type_params: Vec<String>,
     param_tys: Vec<Type>,
     type_bounds: Vec<(String, Vec<Bound>)>,

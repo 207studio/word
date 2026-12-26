@@ -100,6 +100,7 @@ fn function(
         mono_origin: None,
         method_of: None,
         method_name: None,
+        is_lemma: false,
         is_extern_c: false,
         span: template.span,
     }

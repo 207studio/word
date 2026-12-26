@@ -1,0 +1,36 @@
+use std_core::*;
+
+fn binary_search(view xs: Slice<i64>, key: i64) -> Option<i64>
+    req forall i in 0..slice.len(xs) - 1 => xs[i] <= xs[i + 1]
+    ens (ret == Option::None && (forall i in 0..slice.len(xs) => xs[i] != key)) || (exists i in 0..slice.len(xs) => ret == Option::Some(i) && xs[i] == key)
+{
+    let lo = 0;
+    let hi = slice.len(xs);
+    while lo < hi
+        inv 0 <= lo && lo <= hi && hi <= slice.len(xs)
+        inv forall i in 0..lo => xs[i] < key
+        inv forall i in hi..slice.len(xs) => xs[i] > key
+        dec hi - lo
+    {
+        let mid = lo + (hi - lo) / 2;
+        let value = xs[mid];
+        if value == key {
+            ret Option::Some(mid);
+        }
+        if value < key {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    ret Option::None;
+}
+
+fn main() -> i64 {
+    let data: [i64; 5] = [-8, 0, 0, 7, 13];
+    let xs = slice.from_array(data, 0, 5);
+    if binary_search(xs, 13) != Option::Some(4) { ret 1; }
+    if binary_search(xs, 1) != Option::None { ret 2; }
+    if binary_search(xs, -8) != Option::Some(0) { ret 3; }
+    ret 0;
+}

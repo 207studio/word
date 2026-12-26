@@ -86,8 +86,9 @@ fn contract_indices_outside_the_model_stay_undecidable() {
         "fn f(a: [i64; 4]) req a[4] == 1 {}",
         "E_CONTRACT_UNDECIDABLE",
     );
+    ok("fn f(a: [i64; 4], i: i64) req i >= 0 && i < 4 && a[i] == 1 {}");
     rejects(
-        "fn f(a: [i64; 4], i: i64) req i >= 0 && i < 4 && a[i] == 1 {}",
+        "fn f(a: [i64; 4], i: i64) req i >= 0 && i <= 4 && a[i] == 1 {}",
         "E_CONTRACT_UNDECIDABLE",
     );
     rejects(

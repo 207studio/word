@@ -151,6 +151,38 @@ impl<'a> Mirror<'a> {
                     _ => None,
                 }
             }
+            (
+                A::Quantifier {
+                    forall,
+                    binder,
+                    lower,
+                    upper,
+                    inclusive,
+                    body,
+                },
+                H::Quantifier {
+                    forall: hf,
+                    binder: hb,
+                    local,
+                    lower: hl,
+                    upper: hu,
+                    inclusive: hi,
+                    body: hx,
+                },
+            ) => {
+                let bound = self.locals.get(local.0 as usize)?;
+                same(
+                    forall == hf
+                        && inclusive == hi
+                        && binder == hb
+                        && &bound.name == binder
+                        && bound.ty == HirTy::I64
+                        && h.ty == HirTy::Bool,
+                )?;
+                self.expr(lower, hl)?;
+                self.expr(upper, hu)?;
+                self.expr(body, hx)
+            }
             (A::Int(x), H::Int(y)) => same(x == y),
             (A::SpecInt(x), H::SpecInt(y)) => {
                 let (_, ty) = *self.specs.get(&(std::ptr::from_ref(a) as usize))?;
@@ -343,6 +375,19 @@ impl<'a> Mirror<'a> {
         let same = |ok: bool| ok.then_some(());
         match (&a.kind, &h.kind) {
             (
+                A::GhostLet { name, value, .. },
+                H::GhostLet {
+                    name: hn,
+                    local,
+                    ty,
+                    value: hv,
+                },
+            ) => {
+                let bound = self.locals.get(local.0 as usize)?;
+                same(name == hn && name == &bound.name && ty == &bound.ty)?;
+                self.expr(value, hv)
+            }
+            (
                 A::Let {
                     name,
                     refinement,
@@ -531,7 +576,10 @@ impl<'a> HirNodeIndex<'a> {
         let fail = |span| mismatch(&decl.crate_name, &decl.name, span);
         let mut walk = Mirror::new(&hir.locals);
         let headers = |walk: &mut Mirror<'a>| {
-            (decl.name == hir.name && decl.crate_name == hir.crate_name).then_some(())?;
+            (decl.name == hir.name
+                && decl.crate_name == hir.crate_name
+                && decl.is_lemma == hir.is_lemma)
+                .then_some(())?;
             (decl.params.len() == hir.params.len()).then_some(())?;
             for (a, h) in decl.params.iter().zip(&hir.params) {
                 (a.name == h.name).then_some(())?;
@@ -625,7 +673,11 @@ impl<'a> HirNodeIndex<'a> {
 impl crate::HirProgram {
     pub fn validate_structure(&self, program: &word_ast::Program) -> Result<(), HirError> {
         use crate::DefKind;
-        if let Some(error) = self.errors.iter().find(|e| e.code.starts_with("E_RANGE_")) {
+        if let Some(error) = self
+            .errors
+            .iter()
+            .find(|e| e.code.starts_with("E_RANGE_") || e.code.starts_with("E_PROOF"))
+        {
             return Err(error.clone());
         }
         let invalid = || mismatch("", "<program>", Span::new(0, 0));

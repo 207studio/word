@@ -149,6 +149,9 @@ impl<'s> Scan<'s> {
                 stack.push(Item::Expr(scrutinee, Mode::Value));
                 self.arms(arms, stack);
             }
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => stack.extend([lower, upper, body].map(|e| Item::Expr(e, Mode::Read))),
             ExprKind::Closure(_)
             | ExprKind::Int(_)
             | ExprKind::RefSubject(_)
@@ -181,9 +184,10 @@ impl<'s> Scan<'s> {
 
     fn stmt(&mut self, s: &'s Stmt, stack: &mut Vec<Item<'s>>) {
         match &s.kind {
-            StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
-                stack.push(Item::Expr(value, Mode::Value))
-            }
+            StmtKind::GhostLet { value, .. }
+            | StmtKind::Let { value, .. }
+            | StmtKind::Return(value)
+            | StmtKind::Expr(value) => stack.push(Item::Expr(value, Mode::Value)),
             StmtKind::LetMatch {
                 name,
                 scrutinee,
@@ -482,7 +486,7 @@ impl<'a> UnitCx<'_, 'a> {
     ) {
         let table = &self.param_writes;
         for (at, (param, arg)) in sig.params.iter().zip(args).enumerate() {
-            let aggregate = flat_array(&param.ty) || matches!(param.ty, Type::TypeParam(_));
+            let aggregate = !scalar(&param.ty);
             let writes = param.ownership == Ownership::Inout
                 || (aggregate && self.writes_position(table, target, sig, at));
             if let Some(root) = place_root_var(arg).filter(|_| writes) {
@@ -501,6 +505,13 @@ impl<'a> UnitCx<'_, 'a> {
             args, arg_infos, ..
         } = *call.cx;
         for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
+            if matches!(param.ty, Type::Slice(_)) {
+                if let ExprKind::Var(name) = &arg.kind {
+                    if let Some(cells) = st.ssa_map.get(&crate::quantified::cells(name)) {
+                        subst.insert(crate::quantified::cells(&param.name), LinExpr::var(cells));
+                    }
+                }
+            }
             let elements = match &arg.kind {
                 ExprKind::Var(name) => st.array_elements(name),
                 ExprKind::ArrayLit(_)
@@ -527,6 +538,22 @@ impl<'a> UnitCx<'_, 'a> {
     ) {
         let CallCx { args, target, .. } = *call.cx;
         let table = &self.param_writes;
+        if call.sig.params.iter().enumerate().any(|(at, p)| {
+            p.ownership == Ownership::Inout
+                || (!scalar(&p.ty) && self.writes_position(table, target, call.sig, at))
+        }) || call.sig.effects.iter().any(|e| e == "mem")
+        {
+            self.invalidate_cells(st);
+            for (p, arg) in call.sig.params.iter().zip(args) {
+                let key = crate::quantified::cells(&p.name);
+                subst.remove(&key);
+                if let (Type::Slice(_), ExprKind::Var(name)) = (&p.ty, &arg.kind) {
+                    if let Some(array) = st.ssa_map.get(&crate::quantified::cells(name)) {
+                        subst.insert(key, LinExpr::var(array));
+                    }
+                }
+            }
+        }
         for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
             let inout = param.ownership == Ownership::Inout;
             let writes =

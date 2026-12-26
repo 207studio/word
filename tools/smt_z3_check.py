@@ -27,6 +27,8 @@ LOGICS = {
     "QF_NIA": ("square", "product", "index_2d"),
     "QF_ALIA": ("store_same", "store_diff"),
     "QF_BV": ("xor_cancel", "low_mask", "shift_bound"),
+    "LIA": ("bounded_forall", "bounded_exists"),
+    "ALIA": ("quantified_frame",),
 }
 FAMILIES = tuple(itertools.chain.from_iterable(LOGICS.values()))
 THEORIES = FAMILIES[len(LIA_FAMILIES):]
@@ -185,6 +187,37 @@ def chain(relation, parts):
     return evaluate
 
 
+def compile_quantifier(node, env):
+    universal = node[0].is_word("forall")
+    if (len(node) != 3 or not isinstance(node[1], list) or len(node[1]) != 1
+            or not isinstance(node[1][0], list) or len(node[1][0]) != 2):
+        raise SmtError("expected one bounded integer binder")
+    name, sort = node[1][0]
+    if not isinstance(name, Atom) or name.name in env or read_sort(sort) != "Int":
+        raise SmtError("invalid integer binder")
+    body = node[2]
+    if not isinstance(body, list) or len(body) != 3 or body[0] != Atom("=>" if universal else "and", False):
+        raise SmtError("missing quantifier guard")
+    guard = body[1]
+    if not isinstance(guard, list) or len(guard) != 3 or guard[0] != Atom("and", False):
+        raise SmtError("missing finite range")
+    lower, upper = guard[1:]
+    if (not all(isinstance(limit, list) and len(limit) == 3 for limit in (lower, upper))
+            or lower[0] != Atom("<=", False) or lower[2] != name or upper[1] != name
+            or upper[0] not in (Atom("<", False), Atom("<=", False))
+            or not all(isinstance(n, Atom) and NUMERAL.fullmatch(n.spelling) and len(n.spelling) <= 10
+                       for n in (lower[1], upper[2]))):
+        raise SmtError("unsupported quantifier bounds")
+    lo, end = int(lower[1].name), int(upper[2].name) + int(upper[0].is_word("<="))
+    if end - lo > 64:
+        raise SmtError("quantifier domain exceeds evaluator budget")
+    sort, holds = compile_term(body[2], {**env, name.name: (len(env), "Int")})
+    if sort != "Bool":
+        raise SmtError("quantifier body is not Bool")
+    combine = all if universal else any
+    return "Bool", lambda values: combine(holds((*values, i)) for i in range(lo, end))
+
+
 def compile_term(node, env):
     if isinstance(node, Atom):
         return compile_atom(node, env)
@@ -196,6 +229,8 @@ def compile_term(node, env):
     if len(node) < 2 or not isinstance(node[0], Atom) or node[0].quoted:
         raise SmtError("expected an operator application")
     op = node[0].name
+    if op in ("forall", "exists"):
+        return compile_quantifier(node, env)
     compiled = [compile_term(child, env) for child in node[1:]]
     sorts = [sort for sort, _ in compiled]
     parts = [part for _, part in compiled]
@@ -884,6 +919,10 @@ def self_test_faults():
         ("QF_ALIA", "store_same", "Int",
          "(= (select (store ((as const (Array Int Int)) 0) 9 1) v.x) 1)"),
         ("QF_BV", "low_mask", "(_ BitVec 16)", "(= (bvand v.x #x00ff) #x0009)"),
+        ("LIA", "bounded_forall", "Int", "(forall ((i Int)) (=> (and (<= 9 i) (<= i 9)) (= i v.x)))"),
+        ("LIA", "bounded_exists", "Int", "(exists ((i Int)) (and (and (<= 9 i) (< i 10)) (= i v.x)))"),
+        ("ALIA", "quantified_frame", "Int", "(forall ((i Int)) (=> (and (<= 0 i) (< i 2)) "
+         "(= (select (store ((as const (Array Int Int)) 9) 1 v.x) i) 9)))"),
     ):
         row = fixture(family, ["x"], body, "sat", {"x": 9})
         row["smtlib2"] = (
@@ -961,7 +1000,7 @@ def parse_args(argv):
             f"infrastructure error. Non-vacuity floors (every family, sat >= {MIN_SAT_PERCENT}%, "
             f"unsat >= {MIN_UNSAT_PERCENT}%, unknown outside boundary <= {MAX_UNKNOWN_PERCENT}%, "
             f"unscripted <= {MAX_UNSCRIPTED_PERCENT}%) apply to QF_LIA from {FLOOR_MIN_ROWS} queries. "
-            "Every fifth query uses wordc. From 80 queries each extended family must have both verdicts."
+            f"Every fifth query uses wordc. From {10 * len(THEORIES)} queries each extended family must have both verdicts."
         ),
     )
     parser.add_argument("--queries", type=bounded(int, 1), default=1000)

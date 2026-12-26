@@ -246,6 +246,16 @@ pub(super) fn check_resolved_expr_pub_calls(
     source_map: &SourceMap,
 ) -> Result<(), PkgError> {
     match &expr.kind {
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => {
+            for e in [lower, upper, body] {
+                check_resolved_expr_pub_calls(
+                    e, crate_name, item_kind, item_name, fn_vis, source_map,
+                )?;
+            }
+            Ok(())
+        }
         ExprKind::Call { callee, args, .. } => {
             if let Some(&(owner_crate, is_pub)) = fn_vis.get(callee.as_str()) {
                 if !is_pub {

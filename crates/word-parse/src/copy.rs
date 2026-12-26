@@ -101,6 +101,21 @@ pub(crate) fn copy_expr(e: &Expr) -> Expr {
 
 fn copy_operand(kind: &ExprKind) -> ExprKind {
     match kind {
+        ExprKind::Quantifier {
+            forall,
+            binder,
+            lower,
+            upper,
+            inclusive,
+            body,
+        } => ExprKind::Quantifier {
+            forall: *forall,
+            binder: binder.clone(),
+            lower: boxed(lower),
+            upper: boxed(upper),
+            inclusive: *inclusive,
+            body: boxed(body),
+        },
         ExprKind::BinOp(op, l, r) => ExprKind::BinOp(*op, boxed(l), boxed(r)),
         ExprKind::UnOp(op, x) => ExprKind::UnOp(*op, boxed(x)),
         ExprKind::Cast(x, ty) => ExprKind::Cast(boxed(x), copy_type(ty)),
@@ -198,6 +213,11 @@ pub(crate) fn copy_block(stmts: &[Stmt]) -> Vec<Stmt> {
 
 fn copy_stmt(kind: &StmtKind) -> StmtKind {
     match kind {
+        StmtKind::GhostLet { name, ty, value } => StmtKind::GhostLet {
+            name: name.clone(),
+            ty: copy_type(ty),
+            value: copy_expr(value),
+        },
         StmtKind::Let {
             name,
             ownership,

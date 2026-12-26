@@ -25,6 +25,7 @@ pub(crate) fn enum_variants(program: &Program) -> EnumVariants {
 }
 
 pub(crate) struct Exits<'a> {
+    pub(crate) proofs: &'a word_own::ProofCalls<'a>,
     pub(crate) enums: &'a EnumVariants,
     pub(crate) fn_crate: &'a str,
 }
@@ -47,7 +48,7 @@ impl Exits<'_> {
     }
 
     pub(crate) fn never_continues(&self, stmts: &[Stmt]) -> bool {
-        self.definitely_exits(stmts) && !may_break(stmts)
+        self.definitely_exits(stmts) && !may_break(stmts, self)
     }
 
     pub(crate) fn is_exhaustive(&self, arms: &[MatchArm]) -> bool {
@@ -105,13 +106,14 @@ fn diverges(e: &Expr) -> bool {
     matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
 }
 
-fn may_break(stmts: &[Stmt]) -> bool {
+fn may_break(stmts: &[Stmt], exits: &Exits) -> bool {
     let mut blocks = vec![stmts];
     while let Some(block) = blocks.pop() {
         for s in block {
             match &s.kind {
                 StmtKind::Break | StmtKind::Continue => return true,
                 StmtKind::While { .. } => continue,
+                StmtKind::Expr(e) if exits.proofs.contains(exits.fn_crate, e) => continue,
                 _ => {}
             }
             blocks.extend(child_blocks(s));

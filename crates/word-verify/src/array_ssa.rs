@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use word_ast::ast::{Expr, ExprKind, Type};
+use word_ast::ast::{Expr, ExprKind, Ownership, Type};
 use word_smt::{Formula, LinExpr};
 
 use crate::confirm::Term;
@@ -234,14 +234,16 @@ impl<'a> UnitCx<'_, 'a> {
             let key = element_key(name, k);
             st.bind_ssa(key.clone(), key.clone());
             self.assume_range_for_type(st, elem, &key);
-            st.define(
-                &key,
+            let input = if st.var_ownership.get(name) == Some(&Ownership::Inout) {
+                Term::Input
+            } else {
                 Term::Element {
                     base: name.to_string(),
                     index: LinExpr::constant(k as i128),
                     len: LinExpr::constant(len as i128),
-                },
-            );
+                }
+            };
+            st.define(&key, input);
         }
         st.arrays.insert(
             name.to_string(),
@@ -539,5 +541,35 @@ impl<'a> UnitCx<'_, 'a> {
             self.havoc_element(st, name, k, &elem);
         }
         self.log_write(st, name, earlier, (index, LinExpr::var(written)));
+    }
+}
+
+impl UnitCx<'_, '_> {
+    pub(crate) fn symbolic_write(&self, st: &VerifyState, name: &str) -> bool {
+        self.valid_log(st, name).is_some_and(|log| {
+            log.before.is_some() && log.writes.iter().any(|(i, _)| i.as_const().is_none())
+        })
+    }
+
+    pub(crate) fn array_snapshot(&self, st: &VerifyState, name: &str) -> Option<String> {
+        let len = st.tracked(name)?.len;
+        let mut theory = self.theory.borrow_mut();
+        if let Some(log) = self.valid_log(st, name) {
+            if let Some(before) = log.before {
+                let mut array = theory.vector(before.into_iter().map(LinExpr::var).collect());
+                for (index, value) in log.writes {
+                    array = theory.store(&array, index, value);
+                }
+                return Some(array);
+            }
+        }
+        Some(
+            theory.vector(
+                st.element_keys(name, len)
+                    .into_iter()
+                    .map(LinExpr::var)
+                    .collect(),
+            ),
+        )
     }
 }

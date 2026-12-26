@@ -165,6 +165,9 @@ fn binding(name: &str, ownership: Ownership, ty: &Type, refinement: &Option<Expr
 
 fn statement(stmt: &StmtKind) -> String {
     match stmt {
+        StmtKind::GhostLet { name, ty, value } => {
+            format!("ghost let {name}: {} = {}", ty.display(), value.to_source())
+        }
         StmtKind::Let {
             name,
             ownership,

@@ -77,6 +77,7 @@ fn synthetic(
         mono_origin: None,
         method_of: None,
         method_name: None,
+        is_lemma: false,
         is_extern_c: false,
         span,
     }
@@ -127,7 +128,8 @@ fn rewrite_expr(e: &mut Expr, self_name: &str, linear: &BTreeSet<String>) {
                 rewrite_expr(p, self_name, linear);
             }
         }
-        ExprKind::Closure(_)
+        ExprKind::Quantifier { .. }
+        | ExprKind::Closure(_)
         | ExprKind::Int(_)
         | ExprKind::RefSubject(_)
         | ExprKind::SpecInt(_)
@@ -213,7 +215,8 @@ fn rewrite_stmts(
                 rewrite_stmts(body, self_name, linear, shadowed);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => fix(e),
-            StmtKind::Continue
+            StmtKind::GhostLet { .. }
+            | StmtKind::Continue
             | StmtKind::Break
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. } => {}
@@ -234,7 +237,7 @@ pub(super) fn spawn_target<'a>(callee: &str, args: &'a [Expr]) -> Option<(&'a st
     }
 }
 
-fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
+fn spawn_calls(stmts: &[Stmt], table: &TypeTable, owner: &str, out: &mut Vec<Stmt>) {
     fn expr(e: &Expr, out: &mut Vec<Stmt>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
             if let Some((target, arg)) = spawn_target(callee, args) {
@@ -244,9 +247,12 @@ fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
         children(e).into_iter().for_each(|c| expr(c, out));
     }
     for s in stmts {
+        if matches!(&s.kind, StmtKind::Expr(e) if table.proofs.contains(owner, e)) {
+            continue;
+        }
         for_each_stmt_expr(s, &mut |e| expr(e, out));
         for block in child_blocks(s) {
-            spawn_calls(block, out);
+            spawn_calls(block, table, owner, out);
         }
     }
 }
@@ -265,7 +271,8 @@ pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
         }
         StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => visit(cond),
         StmtKind::Return(e) | StmtKind::Expr(e) => visit(e),
-        StmtKind::Continue
+        StmtKind::GhostLet { .. }
+        | StmtKind::Continue
         | StmtKind::Break
         | StmtKind::Transition { .. }
         | StmtKind::Consume { .. } => {}
@@ -903,7 +910,9 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
         for key in &implied {
             calls.push(call_stmt(drop_node_name(key), Vec::new(), f.span));
         }
-        spawn_calls(&f.body, &mut calls);
+        if !f.is_lemma {
+            spawn_calls(&f.body, &table, &f.crate_name, &mut calls);
+        }
         own.insert(crate::fn_canonical_key(f), report);
         implicit.push(calls);
     }

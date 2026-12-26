@@ -326,7 +326,8 @@ impl<'a> ControlDesugar<'a> {
                     });
                 }
             },
-            other @ (StmtKind::Break
+            other @ (StmtKind::GhostLet { .. }
+            | StmtKind::Break
             | StmtKind::Continue
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. }) => {

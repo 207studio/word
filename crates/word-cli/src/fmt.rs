@@ -317,6 +317,14 @@ mod tests {
     }
 
     #[test]
+    fn proof_clauses_reparse_and_format_idempotently() {
+        let src = "lemma  fn  check(n: i64)\nreq  forall i in 0..n => i < n\n{\nghost  let saved: i64 = n\nassert(exists j in 0..=saved => j == n)\n}\n";
+        let out = format_source(src).unwrap();
+        assert_eq!(out, "lemma fn check(n: i64)\n    req forall i in 0..n => i < n\n{\n    ghost let saved: i64 = n\n    assert(exists j in 0..=saved => j == n)\n}\n");
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
     fn ranges_keep_spelling_and_format_idempotently() {
         let src = "type Full = u64 { 0 ..= 18_446_744_073_709_551_615 }\nfn f(v: i64, x: i64 { -1 .. v }) -> i64{0 ..= v} {\nlet n: Full = 0\nfor i in 0 ..= v {}\nret x\n}\n";
         let formatted = format_source(src).unwrap();

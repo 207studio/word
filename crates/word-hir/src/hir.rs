@@ -111,6 +111,15 @@ pub enum HirClosureBody {
 
 #[derive(Debug, Clone)]
 pub enum HirExprKind {
+    Quantifier {
+        forall: bool,
+        binder: String,
+        local: LocalId,
+        lower: Box<HirExpr>,
+        upper: Box<HirExpr>,
+        inclusive: bool,
+        body: Box<HirExpr>,
+    },
     Int(i64),
     SpecInt(word_ast::BoundLit),
     RefSubject(Subject),
@@ -195,6 +204,12 @@ pub struct HirStmt {
 
 #[derive(Debug, Clone)]
 pub enum HirStmtKind {
+    GhostLet {
+        name: String,
+        local: LocalId,
+        ty: HirTy,
+        value: HirExpr,
+    },
     Let {
         local: LocalId,
         name: String,
@@ -378,6 +393,7 @@ pub struct HirLocal {
 
 #[derive(Debug, Clone)]
 pub struct HirFn {
+    pub is_lemma: bool,
     pub def_id: DefId,
     pub owner_crate: CrateId,
     pub crate_name: String,

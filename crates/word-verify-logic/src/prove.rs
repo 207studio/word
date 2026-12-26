@@ -171,3 +171,23 @@ pub fn mentions_float_atom(conds: &Facts, definitions: &Definitions, goal: &Form
         .chain(referenced_definitions(conds, definitions, goal))
         .any(|f| format!("{:?}", f).contains(FLOAT_ATOM))
 }
+
+pub fn bounded(
+    conds: &Facts,
+    definitions: &Definitions,
+    goal: &Formula,
+    config: SolverConfig,
+    theory: &word_smt::bounded::Theory,
+) -> Option<Result<(), ProveErr>> {
+    let mut facts = conds.to_vec();
+    facts.extend(referenced_definitions(conds, definitions, goal));
+    if !facts
+        .iter()
+        .chain(std::iter::once(goal))
+        .any(|f| f.vars().iter().any(|name| name.starts_with("$smt_")))
+    {
+        return None;
+    }
+    let linked = link_payload_equalities(&facts, goal);
+    Some(theory.prove(linked.as_deref().unwrap_or(&facts), goal, config))
+}

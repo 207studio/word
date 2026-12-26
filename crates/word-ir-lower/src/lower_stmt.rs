@@ -489,6 +489,9 @@ impl<'a> FnLowerCtx<'a> {
         }
         match &expr.kind {
             ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
+            ExprKind::Quantifier { .. } => {
+                Err("lower: E_PROOF_ESCAPE: quantifier used as a runtime value".to_string())
+            }
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 Err("lower: refinement expression used as a runtime value".to_string())
             }
@@ -1309,6 +1312,9 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn lower_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
+        if self.types.proof_stmt(stmt) {
+            return Ok(());
+        }
         if !self.mod_ctx.track_lines {
             return self.lower_stmt_body(stmt);
         }
@@ -1424,6 +1430,7 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(())
             }
             StmtKind::Return(expr) => self.lower_return(stmt, expr),
+            StmtKind::GhostLet { .. } => Ok(()),
             StmtKind::Expr(expr) => self.lower_expr_discard(expr),
             StmtKind::Transition { .. } | StmtKind::Consume { .. } => Ok(()),
         }

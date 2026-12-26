@@ -16,6 +16,29 @@ impl<'a> ControlDesugar<'a> {
         span: Span,
         out: &mut Vec<Stmt>,
     ) -> Result<Expr, String> {
+        if callee == "assert"
+            || self
+                .places
+                .types
+                .fn_sigs
+                .get(&callee)
+                .is_some_and(|sig| sig.is_lemma)
+        {
+            if args.iter().any(expr_has_control) {
+                return Err(format!(
+                    "line {}:{}: E_PROOF: control flow in a proof argument cannot be hoisted",
+                    span.line, span.col
+                ));
+            }
+            return Ok(Expr {
+                kind: ExprKind::Call {
+                    callee,
+                    args,
+                    type_args,
+                },
+                span,
+            });
+        }
         let last_ctrl = args
             .iter()
             .rposition(expr_has_control)

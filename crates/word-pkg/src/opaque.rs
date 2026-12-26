@@ -528,7 +528,8 @@ impl<'a> Env<'a> {
                 return Type::Infer;
             }
             match &stmt.kind {
-                StmtKind::Let {
+                StmtKind::GhostLet { name, ty, value }
+                | StmtKind::Let {
                     name, ty, value, ..
                 } => {
                     let t = if *ty == Type::Infer {
@@ -736,6 +737,19 @@ impl<'a> Env<'a> {
                 }
                 Ok(())
             }
+            ExprKind::Quantifier {
+                lower,
+                upper,
+                binder,
+                body,
+                ..
+            } => {
+                self.expr(lower, Mode::Read, locals)?;
+                self.expr(upper, Mode::Read, locals)?;
+                let mut inner = locals.clone();
+                inner.insert(binder.clone(), Type::I64);
+                self.expr(body, Mode::Read, &inner)
+            }
             ExprKind::Closure(c) => {
                 let mut inner = locals.clone();
                 for p in &c.params {
@@ -793,6 +807,17 @@ impl<'a> Env<'a> {
     fn stmts(&self, stmts: &[Stmt], ret_mode: Mode, locals: &mut Locals) -> Result<(), Violation> {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.expr(value, Mode::Read, locals)?;
+                    locals.insert(
+                        name.clone(),
+                        if *ty == Type::Infer {
+                            self.type_of(value, locals)
+                        } else {
+                            ty.clone()
+                        },
+                    );
+                }
                 StmtKind::Let {
                     name,
                     ownership,

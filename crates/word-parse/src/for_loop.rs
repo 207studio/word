@@ -95,6 +95,9 @@ fn when(cond: Expr, then_body: Vec<Stmt>, span: Span) -> Stmt {
 fn push_operands<'a>(e: &'a Expr, out: &mut Vec<Node<'a>>) {
     match &e.kind {
         ExprKind::Closure(_) => {}
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => out.extend([Node::Expr(lower), Node::Expr(upper), Node::Expr(body)]),
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             out.extend([Node::Expr(l), Node::Expr(r)])
         }
@@ -178,7 +181,8 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                     stack.push((Node::Expr(scrutinee), true));
                     stack.extend(arms.iter().map(|a| (Node::Block(&a.body), true)));
                 }
-                StmtKind::Let { value, .. }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Let { value, .. }
                 | StmtKind::Assign { value, .. }
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
@@ -228,12 +232,24 @@ fn height(body: &[Stmt]) -> usize {
     deepest
 }
 
-fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>) {
+fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>, substituting: Option<&str>) {
     match &mut e.kind {
         ExprKind::Closure(closure) => match &mut closure.body {
             ClosureBody::Expr(body) => out.push(NodeMut::Expr(body)),
             ClosureBody::Block(body) => out.push(NodeMut::Block(body)),
         },
+        ExprKind::Quantifier {
+            lower,
+            upper,
+            body,
+            binder,
+            ..
+        } => {
+            out.extend([NodeMut::Expr(lower), NodeMut::Expr(upper)]);
+            if substituting != Some(binder) {
+                out.push(NodeMut::Expr(body));
+            }
+        }
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
             out.extend([NodeMut::Expr(l), NodeMut::Expr(r)])
         }
@@ -309,7 +325,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 if matches!(&e.kind, ExprKind::Var(v) if v == name) {
                     e.kind = to.kind.clone();
                 } else {
-                    push_operands_mut(e, &mut stack);
+                    push_operands_mut(e, &mut stack, Some(name));
                 }
                 continue;
             }
@@ -345,6 +361,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 }
             };
             match &mut s.kind {
+                StmtKind::GhostLet { value, .. } => stack.push(NodeMut::Expr(value)),
                 StmtKind::Let {
                     value, refinement, ..
                 } => {
@@ -423,7 +440,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
 }
 
 fn binds(s: &Stmt, name: &str) -> bool {
-    matches!(&s.kind, StmtKind::Let { name: bound, .. } | StmtKind::LetMatch { name: bound, .. } if bound == name)
+    matches!(&s.kind, StmtKind::GhostLet { name: bound, .. } | StmtKind::Let { name: bound, .. } | StmtKind::LetMatch { name: bound, .. } if bound == name)
 }
 
 fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
@@ -432,7 +449,9 @@ fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
     let mut rest = body;
     while let Some(at) = rest.iter().position(|s| binds(s, name)) {
         let (head, tail) = rest.split_at_mut(at + 1);
-        if let StmtKind::Let {
+        if let StmtKind::GhostLet { name: bound, .. } = &mut head[at].kind {
+            bound.clone_from(&inner);
+        } else if let StmtKind::Let {
             name: bound,
             refinement,
             ..
@@ -475,7 +494,8 @@ fn assigns(body: &[Stmt], name: &str) -> bool {
                     }
                     stack.push(Node::Expr(value));
                 }
-                StmtKind::Let { value, .. }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Let { value, .. }
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => stack.push(Node::Expr(value)),
@@ -587,7 +607,7 @@ fn advance_before_continue(body: &mut Vec<Stmt>, step: &[Stmt]) {
             NodeMut::Arm(arm) => &mut arm.body,
             NodeMut::Expr(e) => {
                 if !matches!(e.kind, ExprKind::Closure(_)) {
-                    push_operands_mut(e, &mut stack);
+                    push_operands_mut(e, &mut stack, None);
                 }
                 continue;
             }
@@ -603,7 +623,8 @@ fn advance_before_continue(body: &mut Vec<Stmt>, step: &[Stmt]) {
         }
         for s in block {
             match &mut s.kind {
-                StmtKind::Let { value, .. }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Let { value, .. }
                 | StmtKind::Assign { value, .. }
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)

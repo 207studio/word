@@ -35,7 +35,8 @@ pub(super) fn paths(body: &[Stmt]) -> Paths {
                     stack.push(Expression(value));
                     stack.extend(refinement.iter().map(Expression));
                 }
-                StmtKind::Assign { value, .. }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Assign { value, .. }
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Expr(value)
                 | StmtKind::Return(value) => stack.push(Expression(value)),
@@ -86,6 +87,9 @@ pub(super) fn paths(body: &[Stmt]) -> Paths {
                 | StmtKind::Consume { .. } => {}
             },
             Expression(e) => match &e.kind {
+                ExprKind::Quantifier {
+                    lower, upper, body, ..
+                } => stack.extend([Expression(body), Expression(upper), Expression(lower)]),
                 ExprKind::Closure(c) => {
                     path.push(ordinal);
                     paths.insert(std::ptr::from_ref(c.as_ref()), path.clone());

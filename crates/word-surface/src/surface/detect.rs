@@ -4,6 +4,7 @@ use super::{expr_has_control, Expansions};
 
 pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
+        StmtKind::GhostLet { .. } => false,
         StmtKind::Let { value, .. }
         | StmtKind::Assign { value, .. }
         | StmtKind::FieldAssign { value, .. } => expr_has_control(value),
@@ -157,6 +158,9 @@ impl Sites {
     fn block(&mut self, stmts: &[Stmt], ctx: Context<'_>) -> Result<(), String> {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::GhostLet { value, .. } => {
+                    self.expr(value, Context::Forbidden("a ghost binding"))?
+                }
                 StmtKind::Let {
                     value, refinement, ..
                 } => {
@@ -219,6 +223,13 @@ impl Sites {
         let mut pending = vec![expr];
         while let Some(e) = pending.pop() {
             match &e.kind {
+                ExprKind::Quantifier {
+                    lower, upper, body, ..
+                } => {
+                    for term in [lower, upper, body] {
+                        self.expr(term, Context::Forbidden("a quantifier"))?;
+                    }
+                }
                 ExprKind::Closure(_) => self.needs_surface = true,
                 ExprKind::Try(inner) => {
                     match ctx {

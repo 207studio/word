@@ -21,6 +21,17 @@ impl Scopes<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
+            ExprKind::Quantifier {
+                binder,
+                lower,
+                upper,
+                body,
+                ..
+            } => {
+                self.expr(lower);
+                self.expr(upper);
+                self.contract(body, &[binder]);
+            }
             ExprKind::Var(name) => self.name(name, e.span),
             ExprKind::Call { callee, args, .. } if callee == "thread.spawn" => {
                 args.iter().skip(1).for_each(|a| self.expr(a));
@@ -57,6 +68,10 @@ impl Scopes<'_> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
+            StmtKind::GhostLet { name, value, .. } => {
+                self.expr(value);
+                self.bound.push(name.clone());
+            }
             StmtKind::Let {
                 name,
                 value,

@@ -107,6 +107,10 @@ impl<'a> Ast<'a> {
 
     fn stmt(&mut self, s: &'a Stmt) {
         match &s.kind {
+            StmtKind::GhostLet { ty, value, .. } => {
+                self.lets.push((s, ty));
+                self.expr(value);
+            }
             StmtKind::Let {
                 ty,
                 refinement,
@@ -173,6 +177,13 @@ impl<'a> Ast<'a> {
     fn expr(&mut self, e: &'a Expr) {
         self.exprs.push(e);
         match &e.kind {
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => {
+                for term in [lower, upper, body] {
+                    self.expr(term);
+                }
+            }
             ExprKind::Int(_)
             | ExprKind::RefSubject(_)
             | ExprKind::SpecInt(_)
@@ -399,8 +410,9 @@ fn typing(
             let Some(node) = index.stmt(s) else {
                 continue;
             };
-            let (HirStmtKind::Let { ty, name, .. } | HirStmtKind::LetMatch { ty, name, .. }) =
-                &node.kind
+            let (HirStmtKind::GhostLet { ty, name, .. }
+            | HirStmtKind::Let { ty, name, .. }
+            | HirStmtKind::LetMatch { ty, name, .. }) = &node.kind
             else {
                 continue;
             };

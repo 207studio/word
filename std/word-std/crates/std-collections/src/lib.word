@@ -1604,3 +1604,56 @@ fn old_row_new() -> Vec<i64>
     let row: Vec<i64> = vec_new();
     ret row;
 }
+
+pub fn vec_push_i64(inout xs: Vec<i64>, x: i64)
+    ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
+    ens vec_at(xs, old(xs.len)) == x
+    ens forall i in 0..old(xs.len) => vec_at(xs, i) == old(vec_at(xs, i))
+    eff { mem }
+{
+    vec_push(xs, x);
+}
+
+pub fn vec_get_i64(view xs: Vec<i64>, i: i64{0..xs.len}) -> i64
+    ens ret == vec_at(xs, i)
+    eff { mem }
+{
+    ret vec_get(xs, i);
+}
+
+pub fn vec_set_i64(inout xs: Vec<i64>, i: i64{0..xs.len}, x: i64)
+    ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
+    ens vec_at(xs, i) == x
+    ens forall j in 0..xs.len => j == i || vec_at(xs, j) == old(vec_at(xs, j))
+    eff { mem }
+{
+    vec_set(xs, i, x);
+}
+
+pub fn vec_pop_i64(inout xs: Vec<i64>) -> Option<i64>
+    ens xs.cap == old(xs.cap)
+    ens old(xs.len) != 0 || (xs.len == 0 && ret == Option::None)
+    ens old(xs.len) == 0 || (xs.len == old(xs.len) - 1 && ret == Option::Some(old(vec_at(xs, xs.len - 1))))
+    ens forall i in 0..xs.len => vec_at(xs, i) == old(vec_at(xs, i))
+    eff { mem }
+{
+    ret vec_pop(xs);
+}
+
+pub fn map_insert_entry_i64(inout m: HashMap<i64, i64>, k: i64, value: i64) -> Option<i64>
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens map_has(m, k) && map_value(m, k) == value
+    ens old(map_has(m, k)) || ret == Option::None
+    ens old(map_has(m, k)) == false || ret == Option::Some(old(map_value(m, k)))
+    eff { mem }
+{
+    ret map_insert(m, k, value);
+}
+
+pub fn map_get_entry_i64(view m: HashMap<i64, i64>, k: i64) -> Option<i64>
+    ens map_has(m, k) == false || ret == Option::Some(map_value(m, k))
+    ens map_has(m, k) || ret == Option::None
+    eff { mem }
+{
+    ret map_get(m, k);
+}

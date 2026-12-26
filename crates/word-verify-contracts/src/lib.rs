@@ -217,6 +217,7 @@ fn unify_inv_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {
 fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
     for s in stmts {
         match &s.kind {
+            StmtKind::GhostLet { value, .. } => out.push(value),
             StmtKind::Let {
                 value, refinement, ..
             } => {
@@ -320,6 +321,9 @@ fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
             out.push(receiver);
             out.extend(args.iter());
         }
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => out.extend([lower.as_ref(), upper.as_ref(), body.as_ref()]),
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => out.extend([l.as_ref(), r.as_ref()]),
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)

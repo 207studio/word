@@ -1,6 +1,7 @@
 use crate::array_ssa::{element_key, source_name, written_marker};
 use crate::cap::fn_canonical_key;
 use crate::confirm::{model_satisfies, replay, Candidate, Model, WitnessClass};
+use crate::content::ENTRY_ONLY;
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
 use crate::summary::{
@@ -64,7 +65,17 @@ fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
         }
     }
     for (src_name, ssa_name) in &st.ssa_map {
-        if let Some(&v) = model.get(ssa_name) {
+        let source = if crate::array_ssa::is_element(src_name)
+            && src_name.split_once('.').is_some_and(|(root, _)| {
+                f.params
+                    .iter()
+                    .any(|p| p.name == root && p.ownership == Ownership::Inout)
+            }) {
+            src_name
+        } else {
+            ssa_name
+        };
+        if let Some(&v) = model.get(source) {
             clean.insert(source_name(src_name), v);
         }
     }
@@ -281,7 +292,8 @@ impl<'a> UnitCx<'_, 'a> {
                     {
                         return self.expr_to_lin_depth(&expanded, st, subst, depth + 1);
                     }
-                    return Some(LinExpr::var(st.current_ssa(&key)));
+                    return (!subst.contains_key(ENTRY_ONLY))
+                        .then(|| LinExpr::var(st.current_ssa(&key)));
                 }
                 None
             }
@@ -320,6 +332,9 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                if let Some(value) = self.content_lin(e, st, subst) {
+                    return Some(value);
+                }
                 if callee == "slice.len" && args.len() == 1 {
                     if let Some(path) = field_path(&args[0]) {
                         let key = format!("{}.len", path);
@@ -329,7 +344,8 @@ impl<'a> UnitCx<'_, 'a> {
                         if crate::shapes::hidden_by_truncation(subst, &key) {
                             return None;
                         }
-                        return Some(LinExpr::var(st.current_ssa(&key)));
+                        return (!subst.contains_key(ENTRY_ONLY))
+                            .then(|| LinExpr::var(st.current_ssa(&key)));
                     }
                     if let ExprKind::Str(s) = &args[0].kind {
                         return Some(LinExpr::constant(s.len() as i128));
@@ -345,10 +361,8 @@ impl<'a> UnitCx<'_, 'a> {
                 None
             }
             ExprKind::Index(base, index) => {
-                let at = self
-                    .expr_to_lin_depth(index, st, subst, depth + 1)?
-                    .as_const()?;
-                st.contract_element(base, at, subst)
+                let at = self.expr_to_lin_depth(index, st, subst, depth + 1)?;
+                self.contract_read(base, at, st, subst)
             }
             ExprKind::Var(name) => {
                 if self.is_float_expr(e, st, subst) {
@@ -356,6 +370,8 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 if let Some(s) = subst.get(name) {
                     Some(s.clone())
+                } else if subst.contains_key(ENTRY_ONLY) {
+                    None
                 } else if st.var_types.contains_key(name) || st.ssa_map.contains_key(name) {
                     Some(LinExpr::var(st.current_ssa(name)))
                 } else if let Some(cval) = self.const_value(&st.crate_name, name) {
@@ -420,9 +436,14 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     /// True when `e` is syntactically or by type a boolean expression.
-    fn is_bool_expr(&self, e: &Expr, st: &VerifyState, subst: &HashMap<String, LinExpr>) -> bool {
+    pub(crate) fn is_bool_expr(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> bool {
         match &e.kind {
-            ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => true,
+            ExprKind::Quantifier { .. } | ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => true,
             ExprKind::BinOp(op, ..) => {
                 matches!(
                     op,
@@ -436,6 +457,7 @@ impl<'a> UnitCx<'_, 'a> {
                         | BinOp::Ge
                 )
             }
+            ExprKind::Call { .. } if crate::content::is_membership(e) => true,
             ExprKind::Var(name)
                 if !subst.contains_key(name) && !st.var_types.contains_key(name) =>
             {
@@ -446,6 +468,9 @@ impl<'a> UnitCx<'_, 'a> {
             }
             ExprKind::Var(name) if !subst.contains_key(name) => {
                 st.var_types.get(name) == Some(&Type::Bool)
+            }
+            ExprKind::Index(base, _) if matches!(&base.kind,ExprKind::Var(n) if matches!(st.var_types.get(n), Some(Type::Slice(t) | Type::Array(t,_)) if **t==Type::Bool)) => {
+                true
             }
             ExprKind::Var(_)
             | ExprKind::FieldAccess(..)
@@ -466,6 +491,10 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<(Formula, Formula)> {
         let negated = |f: Formula| (f.clone(), Formula::negation(f));
         match &e.kind {
+            ExprKind::Call { .. } if crate::content::is_membership(e) => self
+                .content_lin(e, st, subst)
+                .map(|value| negated(Formula::eq(value, LinExpr::constant(1)))),
+            ExprKind::Quantifier { .. } => self.quantified(e, st, subst).map(negated),
             ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
             ExprKind::Bool(false) => Some((Formula::False, Formula::True)),
             ExprKind::Var(_)
@@ -490,7 +519,13 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let (mut yes, mut no) = self.bool_meaning_of(cur, st, subst)?;
                 for (op, r) in steps.into_iter().rev() {
-                    let (ry, rn) = self.bool_meaning_of(r, st, subst)?;
+                    let mut guarded = st.clone();
+                    guarded.path_conds.push(if op == BinOp::And {
+                        yes.clone()
+                    } else {
+                        no.clone()
+                    });
+                    let (ry, rn) = self.bool_meaning_of(r, &guarded, subst)?;
                     if crate::prove::same_formula(&ry, &yes) && crate::prove::same_formula(&rn, &no)
                     {
                         continue;
@@ -708,6 +743,10 @@ impl<'a> UnitCx<'_, 'a> {
             } => {
                 for a in args {
                     self.collect_expr_mutated_structs(f, a, out);
+                }
+                if matches!(&e.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "slice.store_u8" | "slice.store_i64" | "slice.set" | "mem.put"))
+                {
+                    out.insert(written_marker("$memory"));
                 }
                 let sig = self.resolve_call_sig(f, e);
                 if let (Some(sig), ExprKind::Call { callee, .. }) = (&sig, &e.kind) {

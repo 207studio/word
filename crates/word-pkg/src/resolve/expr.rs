@@ -140,6 +140,19 @@ impl<'a> ResolveCtx<'a> {
                 }
                 Ok(())
             }
+            ExprKind::Quantifier {
+                lower,
+                upper,
+                binder,
+                body,
+                ..
+            } => {
+                self.resolve_expr_inner(lower, bound_locals, allow_expanded_mangled)?;
+                self.resolve_expr_inner(upper, bound_locals, allow_expanded_mangled)?;
+                let mut inner = bound_locals.clone();
+                inner.insert(binder.clone());
+                self.resolve_expr_inner(body, &inner, allow_expanded_mangled)
+            }
             ExprKind::Closure(c) => {
                 let mut locals = bound_locals.clone();
                 for p in &mut c.params {

@@ -288,7 +288,9 @@ fn std_single_file_build_reuses_verified_hir_without_fallbacks() {
             .collect(),
         ..Default::default()
     };
-    let mut verifier = Verifier::new_for_target(&root, TARGET).with_cap_policy(policy);
+    let mut verifier = Verifier::new_for_target(&root, TARGET)
+        .with_sourcemap(&ws.source_map)
+        .with_cap_policy(policy);
     let bodies = verifier.hir().fns.as_ptr();
     let report = verify(&mut verifier);
     assert!(report.diagnostics.is_empty(), "{:?}", outcome(&report).0);

@@ -31,6 +31,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.enter_hir(unit, &body);
         st.array_escapes = Some(Rc::new(self.array_escapes(f, &body)));
         self.report_undefined_names(f);
+        self.lemma = f.is_lemma;
         self.report_seal_purity(f);
         let needs_measure = self.needs_recursion_measure(f, &fn_canonical_key(f));
         self.report_ownership(f, needs_measure);
@@ -48,6 +49,8 @@ impl<'a> UnitCx<'_, 'a> {
                     self.assume_range_for_type(&mut st, t, &p.name);
                 }
                 Type::Slice(_) => {
+                    let key = crate::quantified::cells(&p.name);
+                    st.bind_ssa(key.clone(), key);
                     let len_key = format!("{}.len", p.name);
                     st.bind_ssa(len_key.clone(), len_key.clone());
                     st.slice_len_keys.insert(len_key.clone());
@@ -184,7 +187,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if let Some(ref dec_expr) = f.decreases {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, dec_expr);
-            if let Some(dec_lin) = self.expr_to_lin(dec_expr, &st, &empty_subst) {
+            if f.is_lemma && self.proof_arithmetic(dec_expr, &st, &empty_subst).is_none() {
+                self.push_undecidable(f, dec_expr);
+            } else if let Some(dec_lin) = self.expr_to_lin(dec_expr, &st, &empty_subst) {
                 let non_neg = Formula::ge(dec_lin.clone(), LinExpr::constant(0));
                 self.check_obligation(
                     f,
@@ -274,7 +279,7 @@ impl<'a> UnitCx<'_, 'a> {
             "E_CONTRACT_UNDECIDABLE",
             &e.span,
             format!(
-                "contract expression `{}` is outside decidable QF_LIA fragment",
+                "contract expression `{}` could not be translated with proven bounds and checked arithmetic",
                 e.to_source()
             ),
             Some(e.to_source()),
@@ -332,6 +337,27 @@ impl<'a> UnitCx<'_, 'a> {
         fn_ret_ty: &Type,
     ) -> bool {
         match &stmt.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                self.bind_let_value(
+                    f,
+                    name,
+                    Ownership::Copy,
+                    ty,
+                    self.facts.binding_ty(stmt).cloned().as_ref(),
+                    (None, None),
+                    value,
+                    &stmt.span,
+                    st,
+                );
+                false
+            }
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Call { callee, args, .. },
+                ..
+            }) if callee == "assert" => {
+                self.prove_assertion(f, st, fn_ret_ty, args, &stmt.span);
+                false
+            }
             StmtKind::Let {
                 name,
                 ownership,

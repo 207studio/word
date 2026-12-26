@@ -154,6 +154,7 @@ pub(crate) struct VerifyState {
     /// Maps slice variables / field paths to the backing buffer variable(s) they derive from.
     pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
     pub(crate) arrays: Shared<BTreeMap<String, ArrayState>>,
+    pub(crate) content: Shared<BTreeMap<String, String>>,
     pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
     pub(crate) element_joins: usize,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
@@ -224,6 +225,7 @@ impl VerifyState {
             buf_caps: Shared::default(),
             slice_buf_origin: Shared::default(),
             arrays: Shared::default(),
+            content: Shared::default(),
             array_escapes: None,
             element_joins: 0,
             freed_bufs: Shared::default(),

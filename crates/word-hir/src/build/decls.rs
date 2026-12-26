@@ -45,6 +45,7 @@ impl<'p> Env<'p> {
         errors: &mut Vec<HirError>,
     ) -> Self {
         let mut env = Env {
+            proof_calls: Default::default(),
             tries: Default::default(),
             refinements: Default::default(),
             program,
@@ -305,6 +306,7 @@ impl<'p> Env<'p> {
                     field_ranges[i] = Some(b.refined(pred, super::Subject::Binding(id), ty));
                 }
             }
+            b.enter_contract();
             let mut models = Vec::with_capacity(s.models.len());
             for (m, hir) in s.models.iter().zip(&decl.models) {
                 models.push(b.expr(&m.expr, Some(&hir.ty)));

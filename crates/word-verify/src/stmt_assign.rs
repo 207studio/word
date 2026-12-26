@@ -110,6 +110,12 @@ impl<'a> UnitCx<'_, 'a> {
             st.var_ownership.insert(name.clone(), Ownership::View);
         }
 
+        if let Some(ty) = &var_ty {
+            if matches!(ty, Type::Array(..)) {
+                self.invalidate_cells(st);
+            }
+            self.bind_cells(st, name, ty, value, &val_info);
+        }
         let ssa = st.fresh(name);
         st.bind_ssa(name.clone(), ssa.clone());
         // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
@@ -708,6 +714,7 @@ impl<'a> UnitCx<'_, 'a> {
         if !fields.is_empty() {
             self.havoc_aliases(st, array);
         }
+        self.write_cells(st, Some(array), idx_info.lin.as_ref(), &val_info);
         match arr_ty {
             Some(Type::Array(_, n)) => {
                 let written_at = idx_info.lin.clone();

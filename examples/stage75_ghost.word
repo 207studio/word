@@ -1,0 +1,23 @@
+lemma fn midpoint_bounds(lo: i64, hi: i64)
+    req 0 <= lo && lo < hi
+    ens lo <= lo + (hi - lo) / 2 && lo + (hi - lo) / 2 < hi
+{
+    ghost let width: i64 = hi - lo;
+    assert(width / 2 < width);
+}
+
+fn midpoint(lo: i64, hi: i64) -> i64
+    req 0 <= lo && lo < hi
+    ens lo <= ret && ret < hi
+{
+    ghost let start: i64 = lo;
+    midpoint_bounds(start, hi);
+    let mid = lo + (hi - lo) / 2;
+    assert(start <= mid && mid < hi);
+    assert(forall i in start..=mid => i < hi);
+    ret mid;
+}
+
+fn main() -> i64 {
+    ret midpoint(4, 11);
+}

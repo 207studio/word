@@ -42,7 +42,8 @@ fn stmts_break(stmts: &[Stmt]) -> bool {
         | StmtKind::LetMatch {
             scrutinee, arms, ..
         } => expr_breaks(scrutinee) || arms.iter().any(|a| stmts_break(&a.body)),
-        StmtKind::Let { value, .. }
+        StmtKind::GhostLet { value, .. }
+        | StmtKind::Let { value, .. }
         | StmtKind::Assign { value, .. }
         | StmtKind::FieldAssign { value, .. }
         | StmtKind::Return(value)

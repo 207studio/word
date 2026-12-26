@@ -59,7 +59,11 @@ pub fn contract_hash(f: &FnDecl) -> String {
 
 pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
-    h.write_tag("CONTRACT");
+    h.write_tag(if f.is_lemma {
+        "LEMMA_CONTRACT"
+    } else {
+        "CONTRACT"
+    });
     h.write_str(&f.crate_name);
     h.write_bool(f.is_pub);
     h.write_str(&f.name);

@@ -86,7 +86,7 @@ struct Semantics {
 impl Semantics {
     fn of(program: &Program, paths: Vec<PathBuf>) -> Self {
         let mut normalized = program.clone();
-        for f in &mut normalized.functions {
+        for f in normalized.functions.iter_mut().filter(|f| !f.is_lemma) {
             normalize(&mut f.body);
         }
         for d in &mut normalized.drops {

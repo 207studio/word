@@ -736,6 +736,12 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
+        if assigned.iter().any(|v| {
+            marked_array(v).is_some()
+                || matches!(st.var_types.get(v), Some(Type::Array(..) | Type::Slice(_)))
+        }) {
+            self.invalidate_cells(st);
+        }
         for v in assigned {
             if let Some(root) = marked_array(v) {
                 self.havoc_array(st, root);

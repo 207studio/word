@@ -528,6 +528,7 @@ impl<'a> UnitCx<'_, 'a> {
                         }
                     }
                 }
+                crate::content::bind_entry(ens, &entry_subst, &mut ens_subst);
                 for path in &old_paths {
                     let val = if let Some((_, expanded)) =
                         self.resolve_model_path(&post_st, Some(fn_ret_ty), path, *span)

@@ -185,13 +185,13 @@ impl CheckedUnit {
     }
 
     pub fn header_program(&self) -> std::borrow::Cow<'_, ast::Program> {
-        if self.excluded_exports.is_empty() {
+        if self.excluded_exports.is_empty() && !self.program.functions.iter().any(|f| f.is_lemma) {
             return std::borrow::Cow::Borrowed(&self.program);
         }
         let mut header = self.program.clone();
         header
             .functions
-            .retain(|f| f.is_extern_c || !self.excluded_exports.contains(&f.name));
+            .retain(|f| !f.is_lemma && (f.is_extern_c || !self.excluded_exports.contains(&f.name)));
         std::borrow::Cow::Owned(header)
     }
 

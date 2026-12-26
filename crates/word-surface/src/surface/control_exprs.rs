@@ -78,6 +78,7 @@ pub(crate) fn expr_has_control(e: &Expr) -> bool {
             }
             expr_has_control(cur) || rights.into_iter().any(expr_has_control)
         }
+        ExprKind::Quantifier { .. } => false,
         ExprKind::Index(l, r) => expr_has_control(l) || expr_has_control(r),
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)

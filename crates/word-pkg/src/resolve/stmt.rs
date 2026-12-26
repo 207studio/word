@@ -19,6 +19,11 @@ impl<'a> ResolveCtx<'a> {
         for stmt in stmts {
             let span = stmt.span;
             match &mut stmt.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.resolve_type(ty, span)?;
+                    self.resolve_expr(value, bound_locals)?;
+                    bound_locals.insert(name.clone());
+                }
                 StmtKind::Let {
                     name,
                     ty,

@@ -1,3 +1,15 @@
+examples/stage75_binary_search.word	binary_search	1	1	9	5	350	790	lo < hi	1	inv	372	418	0 <= lo && lo <= hi && hi <= slice . len ( xs )	a11de40ad5412d3b28d712a6d9d6e694fe7bb97c851696d3ff21cacffa5f57b1
+examples/stage75_binary_search.word	binary_search	1	1	9	5	350	790	lo < hi	2	inv	427	463	forall i in 0 .. lo => xs [ i ] < key	dde10d3e27cf3bb4e61eb11e0783badc1544738dd38bc1e2ebce526bc97f38b8
+examples/stage75_binary_search.word	binary_search	1	1	9	5	350	790	lo < hi	3	inv	472	520	forall i in hi .. slice . len ( xs ) => xs [ i ] > key	29462f68ffef7066e4ba6c04aa82d641398c1864526cb19e6d3076df95e7010d
+examples/stage75_binary_search.word	binary_search	1	1	9	5	350	790	lo < hi	4	dec	529	540	hi - lo	d6d11dda47c1f686a8ee30a41433ab6de4f04a0be8c9bc5f6464bab3e4a75d36
+examples/stage75_insertion_sort.word	insertion_sort	1	1	6	5	142	778	end < slice . len ( xs )	1	inv	176	212	0 <= end && end <= slice . len ( xs )	4c976a6bdeffdc29f968a28568fe9e646ed5a4dc30aa465db210afb5cadef936
+examples/stage75_insertion_sort.word	insertion_sort	1	1	6	5	142	778	end < slice . len ( xs )	2	inv	221	269	forall i in 0 .. end - 1 => xs [ i ] <= xs [ i + 1 ]	1108bd183b7b8457d2df1050d73f8d2fcedcb885e610c19e06e3e2e0d2acb068
+examples/stage75_insertion_sort.word	insertion_sort	1	1	6	5	142	778	end < slice . len ( xs )	3	dec	278	301	slice . len ( xs ) - end	e2eafb7a9a5326adc2f029071fbc6138b89b77eba72d562d558d7cf4b9072adc
+examples/stage75_insertion_sort.word	insertion_sort	2	1.2	13	9	366	726	j > 0 && xs [ j - 1 ] > pivot	1	inv	411	456	0 <= j && j <= end && end < slice . len ( xs )	758b70bc3ec8dd726e56bd2e1119bdf24e7a62e957e0f7fde8756d17a129637a
+examples/stage75_insertion_sort.word	insertion_sort	2	1.2	13	9	366	726	j > 0 && xs [ j - 1 ] > pivot	2	inv	469	527	forall i in 0 .. end => i + 1 == j || xs [ i ] <= xs [ i + 1 ]	726bb1bbd2a6dc060e383f85d620b8979a070e7fe6206cca9522bc22bfddb066
+examples/stage75_insertion_sort.word	insertion_sort	2	1.2	13	9	366	726	j > 0 && xs [ j - 1 ] > pivot	3	inv	540	588	j == 0 || j == end || xs [ j - 1 ] <= xs [ j + 1 ]	68bcb650c28c158b111c525134a7a037156966e88db7eb9fad29988898f3eeb8
+examples/stage75_insertion_sort.word	insertion_sort	2	1.2	13	9	366	726	j > 0 && xs [ j - 1 ] > pivot	4	inv	601	634	j == end || pivot < xs [ j + 1 ]	e323d8825bda831fa6cbf973b1059870928d0542275f00b8ccbc4426ffaf30be
+examples/stage75_insertion_sort.word	insertion_sort	2	1.2	13	9	366	726	j > 0 && xs [ j - 1 ] > pivot	5	dec	647	652	j	17f3964a6b06a96e287c2020a333bc5476fb39c5004304a8c2f00a37b371554d
 std/word-std/crates/std-alloc/src/lib.word	drop RawBuf	1	1	13	5	311	475	i > 0	1	inv	331	359	i >= 0 && i <= self . init	bf4f5cd4160d44524c75d5a2d8c2f2106fef9620607855fb1c6f7f20a8608eed
 std/word-std/crates/std-alloc/src/lib.word	drop RawBuf	1	1	13	5	311	475	i > 0	2	dec	368	373	i	ee919a0a56ea722701d90cc632c10d119ee92e1e97a12bdc06a8a1839377b01b
 std/word-std/crates/std-alloc/src/lib.word	drop TableBuf	1	1	186	5	4943	5182	i > 0	1	inv	4963	4991	i >= 0 && i <= self . init	bf4f5cd4160d44524c75d5a2d8c2f2106fef9620607855fb1c6f7f20a8608eed

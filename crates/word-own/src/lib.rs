@@ -123,8 +123,54 @@ fn subst_ty_own(ty: &Type, map: &HashMap<String, Type>) -> Type {
     }
 }
 
+#[derive(Default)]
+pub struct ProofCalls<'a> {
+    local: HashMap<(&'a str, &'a str), bool>,
+    unique: HashMap<&'a str, bool>,
+}
+
+impl<'a> ProofCalls<'a> {
+    pub fn new(program: &'a Program) -> Self {
+        let mut calls = Self::default();
+        if !program
+            .functions
+            .iter()
+            .any(|f| f.is_lemma || f.name == "assert")
+            && !program.extern_fns.iter().any(|f| f.name == "assert")
+        {
+            return calls;
+        }
+        for f in &program.extern_fns {
+            calls.local.insert((&f.crate_name, &f.name), false);
+            calls.unique.insert(&f.name, false);
+        }
+        for f in &program.functions {
+            calls.local.insert((&f.crate_name, &f.name), f.is_lemma);
+            calls
+                .unique
+                .entry(&f.name)
+                .and_modify(|v| *v = false)
+                .or_insert(f.is_lemma);
+        }
+        calls
+    }
+
+    pub fn contains(&self, owner: &str, expr: &Expr) -> bool {
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        let key = callee.split_once("::").unwrap_or((owner, callee));
+        self.local
+            .get(&key)
+            .or_else(|| self.unique.get(callee.as_str()))
+            .copied()
+            .unwrap_or(callee == "assert")
+    }
+}
+
 pub struct TypeTable<'a> {
     pub info: DropInfo,
+    pub proofs: ProofCalls<'a>,
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
     sigs: HashMap<String, Sig<'a>>,
@@ -137,6 +183,7 @@ impl<'a> TypeTable<'a> {
     pub fn new(p: &'a Program) -> Self {
         let mut t = TypeTable {
             info: DropInfo::new(p),
+            proofs: ProofCalls::new(p),
             structs: HashMap::new(),
             enums: HashMap::new(),
             sigs: HashMap::new(),
@@ -491,6 +538,9 @@ pub fn overlaps(a: &[String], b: &[String]) -> bool {
 
 pub fn children(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
+        ExprKind::Quantifier {
+            lower, upper, body, ..
+        } => vec![lower, upper, body],
         ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => vec![l, r],
         ExprKind::UnOp(_, x)
         | ExprKind::Cast(x, _)
@@ -828,7 +878,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         match &e.kind {
             ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::of(None),
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
-            ExprKind::Bool(_) => Val::of(Some(Type::Bool)),
+            ExprKind::Bool(_) | ExprKind::Quantifier { .. } => Val::of(Some(Type::Bool)),
             ExprKind::Str(_) | ExprKind::Unit => Val::of(None),
             ExprKind::NewResource { name, state } => Val::of(Some(Type::Resource {
                 name: name.clone(),
@@ -1472,6 +1522,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             return true;
         }
         match &last.kind {
+            StmtKind::Expr(e) if self.table.proofs.contains(&self.crate_name, e) => false,
             StmtKind::Expr(e) if !diverges(e) => {
                 self.check_inout_position(e, false);
                 self.transfer = Some(Vec::new());
@@ -1848,6 +1899,8 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
+            StmtKind::GhostLet { .. } => false,
+            StmtKind::Expr(e) if self.table.proofs.contains(&self.crate_name, e) => false,
             StmtKind::Let {
                 name,
                 ownership,
@@ -2148,6 +2201,9 @@ fn analyze_bindings(
     self_name: Option<&str>,
     excluded_instance: Option<&Type>,
 ) -> OwnReport {
+    if f.is_lemma {
+        return OwnReport::default();
+    }
     let copy_params: BTreeSet<String> = f
         .type_bounds
         .iter()

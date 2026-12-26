@@ -189,6 +189,9 @@ impl<'a> Defaults<'a> {
 
     fn measure(&self, e: &Expr) -> Control {
         match &e.kind {
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => self.operands([lower.as_ref(), upper.as_ref(), body.as_ref()]),
             ExprKind::BinOp(..) => {
                 let mut rights = Vec::new();
                 let mut cur = e;
@@ -334,7 +337,8 @@ impl<'a> Defaults<'a> {
                 total.join(Control::steps(1));
             }
             match &stmt.kind {
-                StmtKind::Let { value, .. }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Let { value, .. }
                 | StmtKind::Expr(value)
                 | StmtKind::Return(value)
                 | StmtKind::Assign { value, .. }
@@ -443,6 +447,21 @@ impl<'a> Defaults<'a> {
                 });
             }
             match &mut e.kind {
+                ExprKind::Quantifier {
+                    binder,
+                    lower,
+                    upper,
+                    body,
+                    ..
+                } => {
+                    self.expr(lower, locals)?;
+                    self.expr(upper, locals)?;
+                    let mut scope = locals.cloned();
+                    if let Some(scope) = &mut scope {
+                        scope.insert(binder.clone());
+                    }
+                    self.expr(body, scope.as_ref())?;
+                }
                 ExprKind::Closure(closure) => {
                     let mut scope = locals.cloned();
                     if let Some(scope) = &mut scope {
@@ -584,9 +603,10 @@ impl<'a> Defaults<'a> {
         for stmt in stmts {
             let locals = scope.as_ref();
             match &mut stmt.kind {
-                StmtKind::Let { value, .. } | StmtKind::Expr(value) | StmtKind::Return(value) => {
-                    self.expr(value, locals)?
-                }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Let { value, .. }
+                | StmtKind::Expr(value)
+                | StmtKind::Return(value) => self.expr(value, locals)?,
                 StmtKind::LetMatch {
                     scrutinee, arms, ..
                 }
@@ -640,7 +660,11 @@ impl<'a> Defaults<'a> {
                 }
                 StmtKind::Break | StmtKind::Continue => {}
             }
-            if let StmtKind::Let {
+            if let StmtKind::GhostLet { name, .. } = &stmt.kind {
+                if let Some(s) = &mut scope {
+                    s.insert(name.clone());
+                }
+            } else if let StmtKind::Let {
                 name, refinement, ..
             }
             | StmtKind::LetMatch {

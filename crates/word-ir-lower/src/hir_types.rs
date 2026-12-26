@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use word_ast::ast::{
-    Expr, ExprKind, ExternFnDecl, FnDecl, Ownership, Program, Stmt, StructDecl, Type,
+    Expr, ExprKind, ExternFnDecl, FnDecl, Ownership, Program, Stmt, StmtKind, StructDecl, Type,
 };
 use word_hir::{
     DefId, DefKind, HirCallTarget, HirError, HirExpr, HirMatchArm, HirNodeIndex, HirProgram,
@@ -67,6 +67,9 @@ impl<'p> HirBodies<'p> {
         program: &'p Program,
         callees: &'p Callees<'p>,
     ) -> Result<Self, String> {
+        if let Some(error) = hir.errors.iter().find(|e| e.code.starts_with("E_PROOF")) {
+            return Err(mirror_error(error.clone()));
+        }
         check_count("functions", program.functions.len(), hir.fns.len())?;
         check_count("drops", program.drops.len(), hir.drops.len())?;
         check_count(
@@ -150,6 +153,31 @@ impl<'p> BodyTypes<'p> {
         found
     }
 
+    pub(crate) fn proof_call(&self, expr: &Expr) -> bool {
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        match self.target(expr) {
+            Some(HirCallTarget::Direct(id, _)) => self.function(*id).is_some_and(|f| {
+                f.is_lemma
+                    && (f.name == *callee
+                        || word_hir::canonical_key(&f.crate_name, &f.name) == *callee)
+            }),
+            Some(HirCallTarget::Intrinsic(word_hir::IntrinsicKind::Other, name, _)) => {
+                name == "assert" && name == callee
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn proof_stmt(&self, stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::GhostLet { .. } => true,
+            StmtKind::Expr(e) => self.proof_call(e),
+            _ => false,
+        }
+    }
+
     pub(crate) fn local_ty(&self, s: &Stmt) -> Option<Type> {
         match self.stmt(s)? {
             HirStmtKind::Let { ty, .. } | HirStmtKind::LetMatch { ty, .. } => self.known(ty),
@@ -227,6 +255,7 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
         mono_origin: None,
         method_of: None,
         method_name: None,
+        is_lemma: false,
         is_extern_c: true,
         span: e.span,
     }

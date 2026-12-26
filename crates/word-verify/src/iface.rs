@@ -15,6 +15,7 @@ impl<'a> UnitCx<'_, 'a> {
         for iface in ifaces {
             for m in &iface.methods {
                 let synth_fn = FnDecl {
+                    is_lemma: false,
                     is_pub: iface.is_pub,
                     crate_name: iface.crate_name.clone(),
                     name: format!("{}::{}", iface.name, m.name),
@@ -284,7 +285,7 @@ fn contains_unresolved_generic_container(ty: &Type) -> bool {
 
 fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> bool {
     stmts.iter().any(|s| match &s.kind {
-        StmtKind::Let { ty, value, .. } => {
+        StmtKind::GhostLet { ty, value, .. } | StmtKind::Let { ty, value, .. } => {
             contains_unresolved_generic_container(ty) || expr_calls_generic_or_container(value, v)
         }
         StmtKind::LetMatch {

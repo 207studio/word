@@ -21,6 +21,13 @@ impl Refs {
     pub(crate) fn expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Closure(c) => self.closure = Some(c.origin),
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => {
+                self.expr(lower);
+                self.expr(upper);
+                self.expr(body);
+            }
             ExprKind::Int(_)
             | ExprKind::SpecInt(_)
             | ExprKind::RefSubject(_)
@@ -133,6 +140,10 @@ impl Refs {
     fn stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
             match &s.kind {
+                StmtKind::GhostLet { ty, value, .. } => {
+                    self.ty(ty);
+                    self.expr(value);
+                }
                 StmtKind::Let {
                     ty,
                     refinement,

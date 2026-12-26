@@ -260,3 +260,20 @@ fn linear_fields_cannot_be_overwritten() {
         &[],
     );
 }
+
+#[test]
+fn proof_statements_neither_move_nor_drop_runtime_owners() {
+    let src = "lemma fn witness(x: Buf) { }
+               fn f(b: Buf) {
+                   ghost let a: bool = eat(b);
+                   assert(eat(b));
+                   witness(b);
+                   take(b);
+               }";
+    let report = run(src);
+    assert!(diags(&report).is_empty(), "{:?}", diags(&report));
+    assert!(report.drops().is_empty());
+    let lemma = run_as(src, "witness", None);
+    assert!(lemma.exits.is_empty());
+    assert!(lemma.drops().is_empty());
+}

@@ -65,6 +65,7 @@ impl Builder<'_, '_> {
             Subject::Return(_) => HirVarRef::Ret,
             Subject::AliasParam => HirVarRef::Unresolved,
         };
+        let site = self.enter_contract();
         let previous = self.subject.replace(PredicateSubject {
             res,
             ty: ty.clone(),
@@ -82,6 +83,7 @@ impl Builder<'_, '_> {
             binary(BinOp::And, left, right, span)
         });
         self.subject = previous;
+        self.site = site;
         out
     }
 

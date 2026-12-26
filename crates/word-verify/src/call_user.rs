@@ -202,6 +202,11 @@ impl<'a> UnitCx<'_, 'a> {
         let is_projection = sig.ret_ownership != Ownership::Copy;
         st.terms.borrow_mut().set_havocking(!is_projection);
         if is_projection {
+            if sig.ret_ownership == Ownership::Inout {
+                for (path, ..) in &mutated_struct_args {
+                    self.forget_projected_contents(st, path, call);
+                }
+            }
             mutated_struct_args.clear();
             mutated_container_args.clear();
             mutated_tp_args.clear();
@@ -245,6 +250,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
+        self.model_collection_call(call, st, &pre_call, &ens_subst);
         self.assume_call_postconditions(
             call,
             st,

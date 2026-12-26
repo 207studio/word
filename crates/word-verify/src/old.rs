@@ -34,6 +34,9 @@ impl<'a> UnitCx<'_, 'a> {
                 continue;
             };
             let valid = match args.as_slice() {
+                [arg] if crate::content::access(arg).is_some() => crate::content::access(arg)
+                    .and_then(|(_, receiver, _)| field_path(receiver))
+                    .is_some_and(|path| f.params.iter().any(|p| p.name == path)),
                 [arg] => field_path(arg).is_some_and(|path| {
                     let root = path.split('.').next().unwrap_or_default();
                     let ty = self.resolve_ssa_key_type(st, &path).or_else(|| {

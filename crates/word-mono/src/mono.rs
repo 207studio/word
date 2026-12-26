@@ -122,6 +122,7 @@ pub(crate) struct Mono<'a> {
     pub instances: HashMap<String, Instance>,
     fn_instances: HashMap<String, Instance>,
     pub probes: Probes,
+    pub in_proof: bool,
     proven_bounds: HashMap<BoundKey, Option<usize>>,
     queue: VecDeque<Work>,
     queued_types: HashSet<String>,
@@ -182,6 +183,7 @@ impl<'a> Mono<'a> {
             instances: HashMap::new(),
             fn_instances: HashMap::new(),
             probes: Probes::default(),
+            in_proof: false,
             proven_bounds: HashMap::new(),
             queue: VecDeque::new(),
             queued_types: HashSet::new(),
@@ -529,9 +531,11 @@ impl<'a> Mono<'a> {
         }
         self.scopes.pop();
         if let Some(d) = &f.decreases {
-            out.decreases = Some(self.rewrite(d, None)?);
+            out.decreases = Some(self.proof_expr(d, None)?.expr);
         }
+        self.in_proof = f.is_lemma;
         out.body = self.block(&f.body, None)?;
+        self.in_proof = false;
         out.type_params = Vec::new();
         Ok(out)
     }
@@ -546,7 +550,7 @@ impl<'a> Mono<'a> {
         }
         for m in &mut s.models {
             m.ty = self.concrete_here(&m.ty)?;
-            m.expr = self.rewrite(&m.expr, Some(&m.ty))?;
+            m.expr = self.proof_expr(&m.expr, Some(&m.ty))?.expr;
             self.declare(&m.name, Some(m.ty.clone()));
         }
         for inv in &mut s.invariants {

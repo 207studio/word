@@ -25,6 +25,14 @@ fn is_contextual_variant(e: &Expr) -> bool {
 impl Builder<'_, '_> {
     pub(crate) fn expr(&mut self, e: &Expr, want: Option<&HirTy>) -> HirExpr {
         let (kind, ty) = match &e.kind {
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } => self.quantifier(e.span, *forall, binder, [lower, upper], *inclusive, body),
             ExprKind::Closure(c) if self.planning.is_some() => {
                 return self.closure_value(c, None, None).0;
             }
@@ -89,11 +97,59 @@ impl Builder<'_, '_> {
             } => self.if_expr(cond, then_body, else_body, want),
             ExprKind::MatchExpr { scrutinee, arms } => self.match_expr(scrutinee, arms, want),
         };
-        HirExpr {
+        let expr = HirExpr {
             kind,
             ty,
             span: e.span,
+        };
+        self.check_position(&expr, false);
+        expr
+    }
+
+    fn quantifier(
+        &mut self,
+        span: word_ast::Span,
+        forall: bool,
+        binder: &str,
+        [lower, upper]: [&Expr; 2],
+        inclusive: bool,
+        body: &Expr,
+    ) -> Typed {
+        if self.site == super::proof::Site::Runtime {
+            self.error(
+                "E_PROOF_ESCAPE",
+                span,
+                "quantifiers require a specification position".into(),
+            );
         }
+        let saved = self.enter_proof();
+        let lower = self.boxed(lower, Some(&HirTy::I64));
+        let upper = self.boxed(upper, Some(&HirTy::I64));
+        self.require_type(&lower, &HirTy::I64);
+        self.require_type(&upper, &HirTy::I64);
+        let mark = self.locals.mark();
+        let local = self.locals.declare(binder, HirTy::I64, span);
+        self.ghosts.insert(local);
+        let subject = (binder == "v").then(|| self.subject.take());
+        let body = self.boxed(body, Some(&HirTy::Bool));
+        if let Some(saved) = subject {
+            self.subject = saved;
+        }
+        self.require_type(&body, &HirTy::Bool);
+        self.site = saved;
+        self.locals.release(mark);
+        (
+            HirExprKind::Quantifier {
+                forall,
+                binder: binder.to_owned(),
+                local,
+                lower,
+                upper,
+                inclusive,
+                body,
+            },
+            HirTy::Bool,
+        )
     }
 
     pub(crate) fn boxed(&mut self, e: &Expr, want: Option<&HirTy>) -> Box<HirExpr> {
@@ -101,7 +157,11 @@ impl Builder<'_, '_> {
     }
 
     pub(crate) fn condition(&mut self, e: &Expr) -> HirExpr {
-        self.expr(e, Some(&HirTy::Bool))
+        let value = self.expr(e, Some(&HirTy::Bool));
+        if self.site == super::proof::Site::Proof || self.proof_term(&value) {
+            self.require_type(&value, &HirTy::Bool);
+        }
+        value
     }
 
     fn var(&mut self, name: &str, e: &Expr) -> Typed {
@@ -179,6 +239,7 @@ impl Builder<'_, '_> {
                 numeric: typeck::is_arithmetic(link.op) && literal.numeric && right.numeric,
                 float: literal.float || right.float,
             };
+            self.check_operands(link.op, &acc, &rhs, link.span);
             acc = HirExpr {
                 kind: HirExprKind::BinOp(link.op, Box::new(acc), Box::new(rhs)),
                 ty,

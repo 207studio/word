@@ -147,6 +147,8 @@ impl UnitCx<'_, '_> {
         Self {
             facts: self.facts.clone(),
             entry_ssa: self.entry_ssa.clone(),
+            lemma: self.lemma,
+            theory: self.theory.clone(),
             named_bools: self.named_bools,
             opaque_counter: self.opaque_counter.clone(),
             definitions: self.definitions.clone(),

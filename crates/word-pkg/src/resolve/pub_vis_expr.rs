@@ -88,6 +88,19 @@ impl PubItem<'_> {
                 }
                 Ok(())
             }
+            ExprKind::Quantifier {
+                lower,
+                upper,
+                binder,
+                body,
+                ..
+            } => {
+                self.check_expr(lower, bound_locals, err_span)?;
+                self.check_expr(upper, bound_locals, err_span)?;
+                let mut inner = bound_locals.clone();
+                inner.insert(binder.clone());
+                self.check_expr(body, &inner, err_span)
+            }
             ExprKind::Closure(c) => {
                 let mut locals = bound_locals.clone();
                 for p in &c.params {

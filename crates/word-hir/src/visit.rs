@@ -45,6 +45,9 @@ fn arms<'a>(list: &'a [HirMatchArm], out: &mut Vec<Node<'a>>) {
 
 fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
     match &e.kind {
+        HirExprKind::Quantifier {
+            lower, upper, body, ..
+        } => out.extend([Node::Expr(lower), Node::Expr(upper), Node::Expr(body)]),
         HirExprKind::Int(_)
         | HirExprKind::SpecInt(_)
         | HirExprKind::RefSubject(_)
@@ -103,6 +106,7 @@ fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
 
 fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
     match &s.kind {
+        HirStmtKind::GhostLet { value, .. } => out.push(Node::Expr(value)),
         HirStmtKind::Let {
             refinement, value, ..
         } => {

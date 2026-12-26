@@ -33,6 +33,29 @@ pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
     }
     let span = expr.span;
     let kind = match &expr.kind {
+        ExprKind::Quantifier {
+            forall,
+            binder,
+            lower,
+            upper,
+            inclusive,
+            body,
+        } => {
+            let mut scoped = map.clone();
+            let mut fresh = binder.clone();
+            while scoped.values().any(|v| v == &fresh) {
+                fresh.push('$');
+            }
+            scoped.insert(binder.clone(), fresh.clone());
+            ExprKind::Quantifier {
+                forall: *forall,
+                binder: fresh,
+                lower: Box::new(rename_vars_in_expr(lower, map)),
+                upper: Box::new(rename_vars_in_expr(upper, map)),
+                inclusive: *inclusive,
+                body: Box::new(rename_vars_in_expr(body, &scoped)),
+            }
+        }
         ExprKind::Closure(closure) => {
             let mut closure = closure.clone();
             let mut outer = map.clone();
@@ -158,6 +181,15 @@ fn rename_block(
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
         let kind = match &s.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                let value = rename_vars_in_expr(value, &cur);
+                cur.remove(name);
+                StmtKind::GhostLet {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    value,
+                }
+            }
             StmtKind::Let {
                 name,
                 ownership,
@@ -573,6 +605,7 @@ impl<'a> Contracts<'_, 'a> {
             .collect();
 
         Some(Arc::new(FnDecl {
+            is_lemma: false,
             is_pub: true,
             crate_name: iface.crate_name.clone(),
             name: callee.to_string(),

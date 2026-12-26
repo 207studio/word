@@ -58,6 +58,7 @@ impl SurfaceResolver {
             ExprKind::Cast(_, ty) => Some(ty.clone()),
             ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
             ExprKind::UnOp(UnOp::Neg, e) => self.infer_expr_ty(e, env),
+            ExprKind::Quantifier { .. } => Some(Type::Bool),
             ExprKind::BinOp(op, _, _) => match op {
                 BinOp::Eq
                 | BinOp::Ne
@@ -359,7 +360,8 @@ impl SurfaceResolver {
                     .filter(|ty| *ty != Type::Infer);
             }
             match &stmt.kind {
-                StmtKind::Let {
+                StmtKind::GhostLet { name, ty, value }
+                | StmtKind::Let {
                     name, ty, value, ..
                 } => {
                     let t = if *ty == Type::Infer {

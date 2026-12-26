@@ -162,6 +162,7 @@ fn function(
         mono_origin: None,
         method_of: None,
         method_name: None,
+        is_lemma: false,
         is_extern_c: false,
         span: at(),
     }
@@ -1105,4 +1106,62 @@ fn inferred_tuple_drop_charges_each_actual_field_effect() {
         vec![binding, ret(int(1))],
     ));
     assert_eq!(reached(&program, "f"), set(&["io"]));
+}
+
+#[test]
+fn proof_calls_and_bodies_have_no_runtime_capabilities() {
+    let read = || call("clock.now_ns", vec![], vec![]);
+    let mut lemma = function(
+        "app",
+        "witness",
+        vec![("value", Ownership::Copy, Type::I64)],
+        Type::Unit,
+        vec![stmt(StmtKind::Expr(read()))],
+    );
+    lemma.is_lemma = true;
+    let body = vec![
+        stmt(StmtKind::GhostLet {
+            name: "sample".into(),
+            ty: Type::I64,
+            value: read(),
+        }),
+        stmt(StmtKind::Expr(call(
+            "assert",
+            vec![expr(ExprKind::BinOp(
+                BinOp::Eq,
+                Box::new(read()),
+                Box::new(int(0)),
+            ))],
+            vec![],
+        ))),
+        stmt(StmtKind::Expr(call("witness", vec![read()], vec![]))),
+    ];
+    let program = Program {
+        functions: vec![
+            lemma,
+            function("app", "f", vec![], Type::Unit, body),
+            function(
+                "lib",
+                "witness",
+                vec![],
+                Type::Unit,
+                vec![stmt(StmtKind::Expr(read()))],
+            ),
+            function(
+                "lib",
+                "f",
+                vec![],
+                Type::Unit,
+                vec![stmt(StmtKind::Expr(call("witness", vec![], vec![])))],
+            ),
+        ],
+        ..Program::default()
+    };
+    let (items, _) = crate::items::build(&program);
+    let (direct, effects) = items.effects(&BTreeMap::new(), "");
+    for key in ["app::f", "app::witness"] {
+        assert!(direct[key].is_empty());
+        assert!(effects[key].is_empty());
+    }
+    assert!(effects["lib::f"].keys().any(|s| s.effect == "clock"));
 }

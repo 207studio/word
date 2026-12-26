@@ -638,6 +638,7 @@ impl Mono<'_> {
             mono_origin: Some(callback.target.clone()),
             method_of: None,
             method_name: None,
+            is_lemma: false,
             is_extern_c: false,
             span: c.origin,
         }

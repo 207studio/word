@@ -313,7 +313,17 @@ impl Builder<'_, '_> {
         callee: &str,
         args: &[&Expr],
     ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
-        if self.locals.lookup(callee).is_some() {
+        if let Some(result) = self.proof_builtin(goal, callee, args) {
+            return result;
+        }
+        if let Some(local) = self.locals.lookup(callee) {
+            if self.ghosts.contains(&local.id) {
+                self.error(
+                    "E_PROOF_ESCAPE",
+                    goal.span,
+                    "a proof binding is not callable".into(),
+                );
+            }
             return self.local_call(callee, args, goal.span);
         }
         if let Some(rest) = callee.strip_prefix("__iface::") {

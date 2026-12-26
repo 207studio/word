@@ -430,6 +430,7 @@ impl<'a> UnitCx<'_, 'a> {
         for ens in sig.ensures.iter().filter(|_| !is_projection) {
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(ens, &mut old_paths);
+            crate::content::bind_entry(ens, &pre_call, &mut ens_subst);
             for path in &old_paths {
                 let before = pre_call
                     .get(path)

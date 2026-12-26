@@ -141,6 +141,8 @@ pub(crate) fn check_projection_positions(
     let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     for stmt in body {
         match &stmt.kind {
+            StmtKind::GhostLet { .. } => {}
+            StmtKind::Expr(e) if types.proof_call(e) => {}
             StmtKind::Let { value, .. }
             | StmtKind::Assign { value, .. }
             | StmtKind::FieldAssign { value, .. } => none(value)?,
@@ -231,6 +233,10 @@ fn check_expr(
 ) -> Result<(), String> {
     let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     match &expr.kind {
+        ExprKind::Call { .. } if types.proof_call(expr) => Err(format!(
+            "lower: E_PROOF_ESCAPE: proof call used as a runtime value at {}:{}",
+            expr.span.line, expr.span.col
+        )),
         ExprKind::Closure(_) => Err(format!(
             "lower: unelaborated closure at {}:{}",
             expr.span.line, expr.span.col

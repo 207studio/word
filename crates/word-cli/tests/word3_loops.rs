@@ -121,7 +121,7 @@ fn written_loop_clauses_before_desugaring() {
     let mut negative = String::from(HEADER);
     let mut failures = (0, 0, 0);
     for (dir, expected) in [
-        ("examples", if live { (17, 0, 0) } else { (14, 16, 14) }),
+        ("examples", if live { (20, 9, 3) } else { (14, 16, 14) }),
         ("bench/kernels", (13, 13, 13)),
         (
             "std/word-std",

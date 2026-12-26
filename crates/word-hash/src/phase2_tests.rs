@@ -903,3 +903,28 @@ fn tuples_used_only_in_function_bodies_do_not_become_exports() {
         abi("pub fn f(x: (bool, i64)) {}")
     );
 }
+
+#[test]
+fn proof_hashes_bind_names_and_distinguish_evidence() {
+    let q = |s: &str| contract(&format!("fn f(i: i64) req {s} {{}}"));
+    let nested = q("forall i in 0..i => exists i in i..=3 => i == 1");
+    assert_eq!(nested, q("forall x in 0..i => exists y in x..=3 => y == 1"));
+    assert_all_distinct(&[
+        nested,
+        q("exists i in 0..i => exists i in i..=3 => i == 1"),
+        q("forall i in 0..i => exists i in i..3 => i == 1"),
+        q("forall x in 0..i => exists y in x..=3 => x == 1"),
+        q("forall x in 0..i => exists y in i..=3 => y == 1"),
+    ]);
+    assert_ne!(contract("lemma fn f() {}"), contract("fn f() {}"));
+    let ghost = unit("fn main() { ghost let x: i64 = 1; assert(x > 0); }");
+    assert_eq!(
+        ghost,
+        unit("fn main() { ghost let y: i64 = 1; assert(y > 0); }")
+    );
+    assert_all_distinct(&[
+        ghost,
+        unit("fn main() { let x: i64 = 1; assert(x > 0); }"),
+        unit("fn main() { ghost let x: i64 = 2; assert(x > 0); }"),
+    ]);
+}

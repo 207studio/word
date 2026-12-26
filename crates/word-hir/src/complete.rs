@@ -125,7 +125,9 @@ impl Scan {
     fn stmt(&mut self, item: Item<'_>, s: &HirStmt) {
         self.seen.stmts += 1;
         match &s.kind {
-            HirStmtKind::Let { ty, name, .. } | HirStmtKind::LetMatch { ty, name, .. } => {
+            HirStmtKind::GhostLet { ty, name, .. }
+            | HirStmtKind::Let { ty, name, .. }
+            | HirStmtKind::LetMatch { ty, name, .. } => {
                 self.ty(item, ty, s.span, &format!("binding `{}`", name));
             }
             HirStmtKind::FieldAssign { field_ty, .. } => {

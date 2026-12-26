@@ -193,14 +193,18 @@ impl Verifier<'_> {
                 function: &error.function,
                 crate_hint: &error.owner_crate,
             };
-            if error.code.starts_with("E_RANGE_") {
+            if error.code.starts_with("E_RANGE_") || error.code.starts_with("E_PROOF") {
                 cx.emit_diag(
                     error.code,
                     owner,
                     &error.span,
                     error.message.clone(),
                     None,
-                    "use a fixed-width integer and bounds visible before the binding".into(),
+                    if error.code.starts_with("E_PROOF") {
+                        "keep proof expressions pure and separate from runtime code".into()
+                    } else {
+                        "use a fixed-width integer and bounds visible before the binding".into()
+                    },
                 );
             } else {
                 cx.report_hir_disagreement(owner, &error.span, error.message.clone());

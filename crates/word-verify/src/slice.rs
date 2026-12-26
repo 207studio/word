@@ -631,7 +631,9 @@ impl<'a> UnitCx<'_, 'a> {
             "slice.load_i64" => Type::I64,
             _ => elem_ty,
         };
-        self.load_element_info(&arg_infos[0], ret_ty, st, "slice_load")
+        let loaded = self.load_element_info(&arg_infos[0], ret_ty, st, "slice_load");
+        self.link_read(st, &args[0], arg_lins[1].as_ref(), &loaded);
+        loaded
     }
 
     fn slice_store(
@@ -784,6 +786,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
         self.check_flow(f, st, &elem_ty, &arg_infos[2], &args[2], &args[2].span);
         self.check_slice_element_store(f, &args[0].to_source(), &elem_ty, &arg_infos[2], span);
+        let name = match &args[0].kind {
+            ExprKind::Var(n) => Some(n.as_str()),
+            _ => None,
+        };
+        self.write_cells(st, name, arg_lins[1].as_ref(), &arg_infos[2]);
         ExprInfo::with_lin(LinExpr::constant(0), Type::Unit)
     }
 }

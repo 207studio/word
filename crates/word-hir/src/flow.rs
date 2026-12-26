@@ -887,6 +887,7 @@ impl<'a> Scan<'a> {
 
     fn stmt(&mut self, s: &'a Stmt) {
         match &s.kind {
+            StmtKind::GhostLet { .. } => {}
             StmtKind::Let {
                 name,
                 ownership,
@@ -1237,6 +1238,7 @@ impl<'a> Scan<'a> {
             return Val::default();
         }
         match &e.kind {
+            ExprKind::Quantifier { .. } => Val::scalar(Type::Bool),
             ExprKind::Int(_) => Val::scalar(Type::I64),
             ExprKind::Closure(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::default(),
             ExprKind::Float(_) => Val::scalar(Type::F64),

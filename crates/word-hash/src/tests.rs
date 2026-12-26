@@ -53,6 +53,7 @@ fn empty_program() -> Program {
 
 fn sample_fn(crate_name: &str, is_pub: bool, name: &str, body: Vec<Stmt>) -> FnDecl {
     FnDecl {
+        is_lemma: false,
         ret_ownership: Ownership::Copy,
         is_pub,
         crate_name: crate_name.to_string(),
@@ -382,6 +383,7 @@ fn proof_unit_hash_covers_referenced_defs_new_ast_and_fail_closed_callees() {
         }],
     );
     let main_fn = FnDecl {
+        is_lemma: false,
         ret_ownership: Ownership::Copy,
         is_pub: true,
         crate_name: "app".to_string(),

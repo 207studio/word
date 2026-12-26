@@ -1,0 +1,35 @@
+fn insertion_sort(inout xs: Slice<i64>)
+    ens forall i in 0..slice.len(xs) - 1 => xs[i] <= xs[i + 1]
+    eff { mem }
+{
+    let end = 0;
+    while end < slice.len(xs)
+        inv 0 <= end && end <= slice.len(xs)
+        inv forall i in 0..end - 1 => xs[i] <= xs[i + 1]
+        dec slice.len(xs) - end
+    {
+        let pivot = xs[end];
+        let j = end;
+        while j > 0 && xs[j - 1] > pivot
+            inv 0 <= j && j <= end && end < slice.len(xs)
+            inv forall i in 0..end => i + 1 == j || xs[i] <= xs[i + 1]
+            inv j == 0 || j == end || xs[j - 1] <= xs[j + 1]
+            inv j == end || pivot < xs[j + 1]
+            dec j
+        {
+            xs[j] = xs[j - 1];
+            j = j - 1;
+        }
+        xs[j] = pivot;
+        end = end + 1;
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    let data: [i64; 6] = [3, -2, 0, 8, 3, -5];
+    let xs = slice.from_array(data, 0, 6);
+    insertion_sort(xs);
+    if data[0] != -5 || data[1] != -2 || data[2] != 0 { ret 1; }
+    if data[3] != 3 || data[4] != 3 || data[5] != 8 { ret 2; }
+    ret 0;
+}

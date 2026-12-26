@@ -267,6 +267,7 @@ impl MayFacts {
 
 #[derive(Clone)]
 struct CapCollectCtx<'a> {
+    proofs: &'a word_own::ProofCalls<'a>,
     fn_crate: &'a str,
     fn_declares_raw_mem: bool,
     fn_ret_is_slice: &'a BTreeSet<String>,
@@ -288,6 +289,7 @@ struct CapCollectCtx<'a> {
 impl<'a> CapCollectCtx<'a> {
     fn exits(&self) -> Exits<'a> {
         Exits {
+            proofs: self.proofs,
             enums: self.enum_variants,
             fn_crate: self.fn_crate,
         }
@@ -429,6 +431,8 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut
     }
     for stmt in stmts {
         match &stmt.kind {
+            StmtKind::GhostLet { .. } => {}
+            StmtKind::Expr(e) if exits.proofs.contains(exits.fn_crate, e) => {}
             StmtKind::Let { value, .. } => collect_expr_freed_allocs(value, out),
             StmtKind::LetMatch {
                 scrutinee, arms, ..
@@ -536,17 +540,12 @@ fn collect_stmt_direct_calls_and_effects(
     intrinsic_effs: &mut BTreeSet<String>,
 ) {
     match &stmt.kind {
+        StmtKind::GhostLet { .. } => {}
+        StmtKind::Expr(e) if ctx.proofs.contains(ctx.fn_crate, e) => {}
         StmtKind::Let {
-            name,
-            ty,
-            value,
-            refinement,
-            ..
+            name, ty, value, ..
         } => {
             collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
-            if let Some(r) = refinement {
-                collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
-            }
             if matches!(ty, Type::Slice(_)) || ctx.is_slice_expr(value) {
                 ctx.slice_vars.insert(name.clone());
             } else {
@@ -569,15 +568,11 @@ fn collect_stmt_direct_calls_and_effects(
         StmtKind::LetMatch {
             name,
             ty,
-            refinement,
             scrutinee,
             arms,
             ..
         } => {
             collect_expr_direct_calls_and_effects(scrutinee, ctx, callees, intrinsic_effs);
-            if let Some(r) = refinement {
-                collect_expr_direct_calls_and_effects(r, ctx, callees, intrinsic_effs);
-            }
             let mut branches = Vec::new();
             let mut any_arm_slice = matches!(ty, Type::Slice(_));
             let mut inferred_struct = match ty {
@@ -744,9 +739,8 @@ fn collect_stmt_direct_calls_and_effects(
         StmtKind::While {
             test_prefix,
             cond,
-            invariants,
-            decreases,
             body,
+            ..
         } => {
             let mut invalidated = BTreeSet::new();
             collect_stmts_invalidated_allocs(test_prefix, &ctx.exits(), &mut invalidated);
@@ -758,12 +752,6 @@ fn collect_stmt_direct_calls_and_effects(
             let entry_allocs = ctx.alloc_vars.clone();
             let outer_breaks = std::mem::take(&mut ctx.breaks);
 
-            for inv in invariants {
-                collect_expr_direct_calls_and_effects(inv, ctx, callees, intrinsic_effs);
-            }
-            if let Some(dec) = decreases {
-                collect_expr_direct_calls_and_effects(dec, ctx, callees, intrinsic_effs);
-            }
             for s in test_prefix {
                 collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
             }
@@ -893,7 +881,8 @@ fn collect_expr_direct_calls_and_effects(
         } => {
             collect_expr_direct_calls_and_effects(p, ctx, callees, intrinsic_effs);
         }
-        ExprKind::Closure(_)
+        ExprKind::Quantifier { .. }
+        | ExprKind::Closure(_)
         | ExprKind::Int(_)
         | ExprKind::RefSubject(_)
         | ExprKind::SpecInt(_)
@@ -1079,6 +1068,7 @@ fn effects_of<'p>(
         }
     }
 
+    let proofs = word_own::ProofCalls::new(prog);
     let enum_variants = enum_variants(prog);
     let mut direct_effs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut direct_callees: BTreeMap<String, BTreeSet<(String, bool)>> = BTreeMap::new();
@@ -1094,6 +1084,11 @@ fn effects_of<'p>(
 
     for (f, implicit) in functions.clone() {
         let key = fn_canonical_key(f);
+        if f.is_lemma {
+            direct_effs.insert(key.clone(), BTreeSet::new());
+            direct_callees.insert(key, BTreeSet::new());
+            continue;
+        }
         let mut effs: BTreeSet<String> = f.effects.iter().cloned().collect();
         let mut raw_callees = BTreeSet::new();
         let mut slice_vars = BTreeSet::new();
@@ -1107,6 +1102,7 @@ fn effects_of<'p>(
         }
         let default_queue = RefCell::new(DefaultQueue::default());
         let mut ctx = CapCollectCtx {
+            proofs: &proofs,
             fn_crate: &f.crate_name,
             fn_declares_raw_mem: effs.contains("raw_mem"),
             fn_ret_is_slice: &fn_ret_is_slice,

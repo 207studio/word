@@ -233,7 +233,7 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
                 }
                 rename_callee_in_stmts(body, old_name, new_name);
             }
-            StmtKind::Return(e) | StmtKind::Expr(e) => {
+            StmtKind::GhostLet { value: e, .. } | StmtKind::Return(e) | StmtKind::Expr(e) => {
                 rename_callee_in_expr(e, old_name, new_name);
             }
             StmtKind::Break
@@ -241,7 +241,7 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. } => {}
         }
-        if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::LetMatch{name,..} if name == old_name)
+        if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::GhostLet{name,..} | StmtKind::LetMatch{name,..} if name == old_name)
         {
             break;
         }
@@ -316,6 +316,19 @@ pub(super) fn rename_callee_in_expr(expr: &mut Expr, old_name: &str, new_name: &
             rename_callee_in_expr(receiver, old_name, new_name);
             for a in args {
                 rename_callee_in_expr(a, old_name, new_name);
+            }
+        }
+        ExprKind::Quantifier {
+            lower,
+            upper,
+            binder,
+            body,
+            ..
+        } => {
+            rename_callee_in_expr(lower, old_name, new_name);
+            rename_callee_in_expr(upper, old_name, new_name);
+            if binder != old_name {
+                rename_callee_in_expr(body, old_name, new_name);
             }
         }
         ExprKind::Closure(c) => {

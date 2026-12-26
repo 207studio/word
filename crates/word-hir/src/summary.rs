@@ -675,6 +675,7 @@ impl<'a> CallScope<'a> {
         let mark = self.locals.len();
         for s in stmts {
             match &s.kind {
+                StmtKind::GhostLet { .. } => {}
                 StmtKind::Let { name, value, .. } if matches!(value.kind, ExprKind::Closure(_)) => {
                     let mut invocation = Invocation::default();
                     self.expr(value, &mut invocation.callees, &mut invocation.effects);
@@ -1260,6 +1261,7 @@ fn scan_stmts_mut(
 ) {
     for s in stmts {
         match &s.kind {
+            StmtKind::GhostLet { .. } => {}
             StmtKind::Assign { name, value } => {
                 if let Some(&i) = param_idx.get(name.as_str()) {
                     out.insert(i);

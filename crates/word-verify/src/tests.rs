@@ -1535,7 +1535,7 @@ fn file_and_crate_selection_preserve_foreign_drop_instances() {
         assert_eq!(report.total_functions, 2);
         assert_eq!(
             report.proof_hashes["dep::drop$dep$Boxed"],
-            "7b4cd9d83f8a2ba44585b0972e0488c83c7ae888c451d2c1395308433764a7e1"
+            "42d91fed99e2ba0ea91665a33c8462dfe9fb881779f3319b261e31dc5fd99db1"
         );
         assert_eq!(
             report.proof_hashes["dep::inst"],

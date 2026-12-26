@@ -8,6 +8,7 @@ use word_hir::{CaptureMode, ClosurePlan};
 fn signature(crate_name: &str, name: String, sig: &CallableBound) -> FnDecl {
     let span = sig.span;
     FnDecl {
+        is_lemma: false,
         is_pub: false,
         crate_name: crate_name.to_owned(),
         name,

@@ -131,7 +131,7 @@ fn bit_operation_bounds_are_unconfirmed() {
 
 #[test]
 fn one_array_element_cannot_hold_two_values() {
-    assert_unconfirmed(
+    let diags = verify(
         r#"
         fn same_element(view s: Slice<i64>) -> i64
             req s.len > 0
@@ -142,7 +142,12 @@ fn one_array_element_cannot_hold_two_values() {
             ret a - b;
         }
     "#,
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_real(
+        "fn f(view s: Slice<i64>) -> i64 req s.len > 0 ens ret != 0 { ret s[0] - s[0]; }",
         "E_POSTCOND_FAIL",
+        |w| w["s.len"] > 0,
     );
 }
 
@@ -520,4 +525,13 @@ fn loop_model_that_satisfies_the_condition_is_dropped() {
         .unwrap_or_else(|| panic!("{diags:?}"));
     assert_eq!(d.cause, DiagCause::InsufficientInvariant, "{d:?}");
     assert_eq!(d.counterexample, None, "{d:?}");
+}
+
+#[test]
+fn quantified_frame_counterexample_reports_the_entry_array() {
+    assert_real(
+        "fn overwrite(inout a: [i64; 3], x: i64) req x > 0 req forall i in 0..3 => a[i] == 0 ens forall j in 0..3 => j == 2 || a[j] == 0 { a[1] = x; }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] > 0 && w["a[0]"] == 0 && w["a[1]"] == 0 && w["a[2]"] == 0,
+    );
 }

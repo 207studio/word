@@ -162,6 +162,7 @@ impl<'a> UnitCx<'_, 'a> {
             st.persistent.remove(name);
         }
 
+        self.bind_cells(st, name, &eff_ty, value, &val_info);
         let mut bound_len_ssa: Option<String> = None;
         if matches!(eff_ty, Type::Slice(_)) {
             let len_key = format!("{}.len", name);

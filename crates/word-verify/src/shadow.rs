@@ -45,8 +45,22 @@ impl Renamer<'_> {
         }
     }
 
-    fn expr(&self, e: &mut Expr) {
+    fn expr(&mut self, e: &mut Expr) {
         match &mut e.kind {
+            ExprKind::Quantifier {
+                binder,
+                lower,
+                upper,
+                body,
+                ..
+            } => {
+                self.expr(lower);
+                self.expr(upper);
+                self.scopes
+                    .push(HashMap::from([(binder.clone(), binder.clone())]));
+                self.expr(body);
+                self.scopes.pop();
+            }
             ExprKind::Var(n) => self.resolve(n),
             ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
                 self.expr(l);
@@ -101,7 +115,7 @@ impl Renamer<'_> {
         }
     }
 
-    fn refinement(&self, e: &mut Expr, range: bool) {
+    fn refinement(&mut self, e: &mut Expr, range: bool) {
         if let Some(spec) = e.range_spec() {
             if range && spec.subject != Subject::AliasParam {
                 self.expr(e);
@@ -136,6 +150,10 @@ impl Renamer<'_> {
 
     fn stmt(&mut self, s: &mut Stmt) {
         match &mut s.kind {
+            StmtKind::GhostLet { name, value, .. } => {
+                self.expr(value);
+                self.declare(name);
+            }
             StmtKind::Let {
                 name,
                 value,

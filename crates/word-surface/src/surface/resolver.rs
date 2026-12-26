@@ -30,6 +30,7 @@ impl SurfaceResolver {
         let mut free_fns: HashMap<String, Vec<String>> = HashMap::new();
         for f in &program.functions {
             let sig = FnSigInfo {
+                is_lemma: f.is_lemma,
                 type_params: f.type_params.clone(),
                 type_bounds: f.type_bounds.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -63,6 +64,7 @@ impl SurfaceResolver {
             fn_sigs.insert(
                 e.name.clone(),
                 FnSigInfo {
+                    is_lemma: false,
                     type_params: Vec::new(),
                     type_bounds: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),

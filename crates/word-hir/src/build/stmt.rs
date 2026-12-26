@@ -121,6 +121,28 @@ impl Builder<'_, '_> {
 
     fn stmt(&mut self, s: &Stmt, tail: Option<&HirTy>) -> HirStmt {
         let kind = match &s.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                let ty = self.ty(ty, s.span);
+                let saved = self.enter_proof();
+                let value = self.expr(value, Some(&ty));
+                self.site = saved;
+                self.require_type(&value, &ty);
+                if !ty.is_scalar() || ty == HirTy::Unit {
+                    self.error(
+                        "E_PROOF_TYPE",
+                        s.span,
+                        "ghost bindings require a non-unit scalar type".into(),
+                    );
+                }
+                let local = self.locals.declare(name, ty.clone(), s.span);
+                self.ghosts.insert(local);
+                HirStmtKind::GhostLet {
+                    local,
+                    name: name.clone(),
+                    ty,
+                    value,
+                }
+            }
             StmtKind::Let {
                 name,
                 ownership,
@@ -183,8 +205,10 @@ impl Builder<'_, '_> {
                 decreases,
                 body,
             } => {
+                let saved = self.enter_contract();
                 let invariants = invariants.iter().map(|i| self.condition(i)).collect();
                 let decreases = decreases.as_ref().map(|d| self.expr(d, None));
+                self.site = saved;
                 let mark = self.locals.mark();
                 let test_prefix = self.stmts(test_prefix, None);
                 let cond = self.condition(cond);
@@ -203,7 +227,7 @@ impl Builder<'_, '_> {
                 let want = self.ret_ty.clone();
                 HirStmtKind::Return(self.expr(value, Some(&want)))
             }
-            StmtKind::Expr(value) => HirStmtKind::Expr(self.expr(value, tail)),
+            StmtKind::Expr(value) => HirStmtKind::Expr(self.statement_expr(value, tail)),
             StmtKind::Transition { var, new_state } => HirStmtKind::Transition {
                 var: var.clone(),
                 root: self.place(var, s).0,
@@ -214,6 +238,7 @@ impl Builder<'_, '_> {
                 root: self.place(var, s).0,
             },
         };
+        self.check_statement(&kind, s.span);
         HirStmt { kind, span: s.span }
     }
 
@@ -478,6 +503,8 @@ impl Builder<'_, '_> {
         let cond = Box::new(self.condition(cond));
         let mut then_body = self.block(then_body, want);
         let mut else_body = self.block(else_body, want);
+        self.check_value_tail(&then_body);
+        self.check_value_tail(&else_body);
         let ty = branch_type(&[&then_body, &else_body], want);
         unify_tails([&mut then_body, &mut else_body].into_iter(), &ty);
         (
@@ -498,6 +525,9 @@ impl Builder<'_, '_> {
     ) -> (HirExprKind, HirTy) {
         let scrutinee = self.boxed(scrutinee, None);
         let mut arms = self.arms(&scrutinee.ty, arms, want);
+        for arm in &arms {
+            self.check_value_tail(&arm.body);
+        }
         let bodies: Vec<&[HirStmt]> = arms.iter().map(|a| a.body.as_slice()).collect();
         let ty = branch_type(&bodies, want);
         unify_tails(arms.iter_mut().map(|a| &mut a.body), &ty);

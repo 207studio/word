@@ -193,10 +193,60 @@ fn bit_bound(rng: &mut Rng, shift: bool, strict: bool) -> Case {
     }
 }
 
+fn quantified(rng: &mut Rng, universal: bool, broken: bool) -> Case {
+    let lo = rng.range_i128(0, 5);
+    let hi = lo + rng.range_i128(1, 6);
+    let max = hi - i128::from(broken);
+    let (family, predicate, formula) = if universal {
+        let bound = hi + max;
+        (
+            "bounded_forall",
+            format!("forall i in {lo}..={hi} => i + x <= {bound}"),
+            format!("(forall ((i Int)) (=> (and (<= {lo} i) (<= i {hi})) (<= (+ i v.x) {bound})))"),
+        )
+    } else {
+        let end = max + 1;
+        (
+            "bounded_exists",
+            format!("exists i in {lo}..{end} => i == x"),
+            format!("(exists ((i Int)) (and (and (<= {lo} i) (< i {end})) (= i v.x)))"),
+        )
+    };
+    Case {
+        family,
+        logic: "LIA",
+        vars: &["x"],
+        width: None,
+        word: format!("fn f(x: i64) -> i64 req x >= {lo} && x <= {hi} ens {predicate} {{ ret x }}"),
+        assertion: format!("(and (<= {lo} v.x {hi}) (not {formula}))"),
+    }
+}
+
+fn quantified_frame(rng: &mut Rng, broken: bool) -> Case {
+    let len = rng.range_i128(2, 7);
+    let at = rng.range_i128(0, len - 1);
+    let skip = if broken { (at + 1) % len } else { at };
+    Case {
+        family: "quantified_frame",
+        logic: "ALIA",
+        vars: &["x"],
+        width: None,
+        word: format!(
+            "fn f(inout a: [i64; {len}], x: i64) req x >= 1 && x <= 5 \
+            req forall i in 0..{len} => a[i] == 0 \
+            ens forall j in 0..{len} => j == {skip} || a[j] == 0 {{ a[{at}] = x; }}"
+        ),
+        assertion: format!(
+            "(and (<= 1 v.x 5) (not (forall ((j Int)) (=> (and (<= 0 j) (< j {len})) \
+             (or (= j {skip}) (= (select (store ((as const (Array Int Int)) 0) {at} v.x) j) 0))))))"
+        ),
+    }
+}
+
 pub fn json_line(seed: u64, id: u64, index: u64) -> String {
     let mut rng = super::query_rng(seed, index);
-    let alternate = index / 8 % 2 == 1;
-    let case = match index % 8 {
+    let alternate = index / 11 % 2 == 1;
+    let case = match index % 11 {
         0 => square(&mut rng, alternate),
         1 => array(&mut rng, true, alternate),
         2 => xor(&mut rng, !alternate),
@@ -204,7 +254,10 @@ pub fn json_line(seed: u64, id: u64, index: u64) -> String {
         4 => array(&mut rng, false, alternate),
         5 => bit_bound(&mut rng, false, alternate),
         6 => index_2d(&mut rng, alternate),
-        _ => bit_bound(&mut rng, true, !alternate),
+        7 => bit_bound(&mut rng, true, !alternate),
+        8 => quantified(&mut rng, true, alternate),
+        9 => quantified(&mut rng, false, !alternate),
+        _ => quantified_frame(&mut rng, alternate),
     };
     case.json_line(id)
 }

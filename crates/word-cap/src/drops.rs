@@ -30,7 +30,9 @@ impl<'t, 'a> DropReach<'t, 'a> {
         };
         for d in &program.drops {
             let mut named = BTreeSet::new();
-            for_each_type(&d.body, &mut |ty| named_params(ty, &mut named));
+            for_each_type(&d.body, table, &d.crate_name, &mut |ty| {
+                named_params(ty, &mut named)
+            });
             let indices = positions(&d.type_params, &named);
             let key = table.type_key(&d.crate_name, &d.type_name);
             reach.dropped_params.entry(key).or_default().extend(indices);
@@ -156,7 +158,7 @@ impl<'t, 'a> DropReach<'t, 'a> {
             );
             pending.push((f.crate_name.clone(), Type::Struct(name.clone()), false));
         }
-        for_each_expr(&f.body, &mut |e| {
+        for_each_expr(&f.body, self.table, &f.crate_name, &mut |e| {
             expr_types(e, &mut |ty| {
                 pending.push((f.crate_name.clone(), ty.clone(), false))
             });
@@ -268,8 +270,16 @@ fn named_params(ty: &Type, out: &mut BTreeSet<String>) {
     }
 }
 
-fn for_each_expr<'e>(stmts: &'e [Stmt], visit: &mut dyn FnMut(&'e Expr)) {
+fn for_each_expr<'e>(
+    stmts: &'e [Stmt],
+    table: &TypeTable,
+    owner: &str,
+    visit: &mut dyn FnMut(&'e Expr),
+) {
     for s in stmts {
+        if matches!(&s.kind, StmtKind::Expr(e) if table.proofs.contains(owner, e)) {
+            continue;
+        }
         let mut pending: Vec<&'e Expr> = Vec::new();
         for_each_stmt_expr(s, &mut |e| pending.push(e));
         while let Some(e) = pending.pop() {
@@ -277,14 +287,14 @@ fn for_each_expr<'e>(stmts: &'e [Stmt], visit: &mut dyn FnMut(&'e Expr)) {
             pending.extend(children(e));
         }
         for block in child_blocks(s) {
-            for_each_expr(block, visit);
+            for_each_expr(block, table, owner, visit);
         }
     }
 }
 
-fn for_each_type(stmts: &[Stmt], visit: &mut dyn FnMut(&Type)) {
+fn for_each_type(stmts: &[Stmt], table: &TypeTable, owner: &str, visit: &mut dyn FnMut(&Type)) {
     for_each_let_type(stmts, visit);
-    for_each_expr(stmts, &mut |e| expr_types(e, visit));
+    for_each_expr(stmts, table, owner, &mut |e| expr_types(e, visit));
 }
 
 fn expr_types(e: &Expr, visit: &mut dyn FnMut(&Type)) {

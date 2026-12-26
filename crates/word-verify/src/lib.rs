@@ -16,6 +16,7 @@ mod closures;
 pub use closures::{check_closures, checked_closure_plan, checked_closure_plan_with_policy};
 mod construct;
 mod consts;
+mod content;
 mod defaults;
 pub mod diag;
 mod edits;
@@ -44,6 +45,7 @@ mod nonlinear;
 mod numeric;
 mod old;
 mod prove;
+mod quantified;
 pub(crate) use word_own as own;
 pub use word_own::ExitPlans;
 mod fn_checks;
@@ -87,7 +89,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "astra-range-v14";
+const RULES_VERSION: &str = "astra-bounded-v15";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -121,6 +123,7 @@ pub(crate) struct Frozen<'a> {
     program_index: ProgramIndex<'a>,
     target: String,
     sourcemap: Option<SourceMap>,
+    collection_models: bool,
     cap_policy: CrateCapPolicy,
     dep_abi_hashes: BTreeMap<String, String>,
     items: items::Items<'a>,
@@ -450,6 +453,7 @@ impl<'a> Verifier<'a> {
                 program_index: ProgramIndex::with_hir(program, &view.program),
                 target: target.to_string(),
                 sourcemap: None,
+                collection_models: false,
                 cap_policy: CrateCapPolicy::unrestricted(),
                 dep_abi_hashes: BTreeMap::new(),
                 items,
@@ -484,6 +488,7 @@ impl<'a> Verifier<'a> {
 
     pub fn with_sourcemap(mut self, sm: &SourceMap) -> Self {
         self.prepared = false;
+        self.frozen.collection_models = content::standard_models(self.frozen.program, sm);
         self.frozen.sourcemap = Some(sm.clone());
         self
     }
@@ -648,6 +653,9 @@ impl<'a> UnitCx<'_, 'a> {
             cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
         }
         cap_hash.push_str(&self.param_writes_digest(f));
+        if self.collection_models {
+            cap_hash.push_str("|std-contents-v1");
+        }
         self.program_index.proof_unit_hash_v2_with_origin(
             f,
             self.instance_drop.or(f.mono_origin.as_deref()),
@@ -835,5 +843,7 @@ mod tests_p4_arr;
 mod tests_p4_float;
 #[cfg(test)]
 mod tests_p4_int;
+#[cfg(test)]
+mod tests_quantified;
 #[cfg(test)]
 mod tests_witness;

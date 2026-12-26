@@ -395,6 +395,7 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     pub(super) fn stmt(&mut self, s: &Stmt) -> bool {
         match &s.kind {
+            StmtKind::GhostLet { .. } => false,
             StmtKind::Let {
                 name,
                 ty,

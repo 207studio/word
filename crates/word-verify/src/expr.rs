@@ -107,6 +107,7 @@ impl<'a> UnitCx<'_, 'a> {
                 );
                 ExprInfo::none()
             }
+            ExprKind::Quantifier { .. } => self.proof_bool(f, st, expr),
             ExprKind::Float(_) => ExprInfo::with_ty(Type::F64),
             ExprKind::Cast(inner, to) => self.verify_cast(f, st, inner, to, expr),
             ExprKind::Int(n) => ExprInfo::with_lin(LinExpr::constant(*n as i128), Type::I64),
@@ -206,6 +207,28 @@ impl<'a> UnitCx<'_, 'a> {
                 args,
                 type_args,
             } => {
+                if matches!(
+                    self.callee_of(f, expr, callee),
+                    crate::hir_view::Callee::Builtin
+                ) {
+                    let subst = HashMap::new();
+                    if let Some(read) = self.content_lin(expr, st, &subst) {
+                        if self.proof_arithmetic(expr, st, &subst).is_none() {
+                            self.push_undecidable(f, expr);
+                            return ExprInfo::none();
+                        }
+                        if crate::content::is_membership(expr) {
+                            return self.proof_bool(f, st, expr);
+                        }
+                        if let Some(ty) =
+                            self.backend_type(&f.crate_name, None, self.facts.expr_ty(expr))
+                        {
+                            return ExprInfo::with_lin(read, ty);
+                        }
+                        self.push_undecidable(f, expr);
+                        return ExprInfo::none();
+                    }
+                }
                 if callee != "slice.len" {
                     for base in args.iter().filter_map(field_path) {
                         st.terms.borrow_mut().disturb(&base);
@@ -686,7 +709,10 @@ impl<'a> UnitCx<'_, 'a> {
             }
             let mark = rhs_st.path_conds.len();
             let right = self.eval_condition(f, r, &mut rhs_st);
-            if let (Some((ly, ln)), true) = (&left, crate::stmt::has_call(r)) {
+            if let (Some((ly, ln)), true) = (
+                &left,
+                crate::stmt::has_call(r) || !self.theory.borrow().is_empty(),
+            ) {
                 let skipped = if is_and { ln.clone() } else { ly.clone() };
                 let facts = Formula::And(rhs_st.path_conds.iter().skip(mark).cloned().collect());
                 st.path_conds.push(Formula::Or(vec![skipped, facts]));
@@ -817,9 +843,16 @@ impl<'a> UnitCx<'_, 'a> {
                     _ => None,
                 };
                 if let Some(held) = tracked.and_then(|(name, at)| self.read_element(st, name, at)) {
-                    return ExprInfo::with_lin(held, *elem_ty);
+                    let loaded = ExprInfo::with_lin(held, *elem_ty);
+                    if tracked.is_some_and(|(n, _)| self.symbolic_write(st, n)) {
+                        self.link_read(st, arr_expr, index.as_ref(), &loaded);
+                    }
+                    return loaded;
                 }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "elem");
+                if tracked.is_some() {
+                    self.link_read(st, arr_expr, index.as_ref(), &loaded);
+                }
                 if let (Some((name, _)), Some(lin)) = (tracked, &loaded.lin) {
                     self.bound_by_elements(st, name, lin);
                 }
@@ -893,6 +926,7 @@ impl<'a> UnitCx<'_, 'a> {
                     );
                 }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "slice_elem");
+                self.link_read(st, arr_expr, index.as_ref(), &loaded);
                 if let (ExprKind::Var(_), Some(len)) = (&arr_expr.kind, arr_info.slice_len.clone())
                 {
                     record_element(f, st, arr_expr, index, len, &loaded);

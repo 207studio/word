@@ -1467,3 +1467,93 @@ fn indexed_store_preserves_generic_field_ranges_and_infers_leaf_type() {
     hir.validate_complete().unwrap();
     assert!(hir.structs[0].field_ranges[0].is_some());
 }
+
+#[test]
+fn proof_specializations_keep_scopes_and_dependencies() {
+    let p = mono(
+        "fn first<T>(x: T) -> T { ret x; }
+         fn last<T>(x: T) -> T { ret x; }
+         fn reflexive<T>(x: T) -> bool { ret x == x; }
+         fn snapshot<T>(x: T) -> T { ret x; }
+         lemma fn remember<T>(x: T) {
+             ghost let saved: T = snapshot(x);
+             assert(reflexive(saved));
+         }
+         fn f(i: bool) -> bool
+             req forall i in first(0)..=last(2) => reflexive(i)
+         {
+             remember(i);
+             ret reflexive(i);
+         }",
+    );
+    let lemma = func(&p, "remember__bool");
+    assert!(lemma.is_lemma);
+    let StmtKind::GhostLet { ty, value, .. } = &lemma.body[0].kind else {
+        panic!("missing ghost");
+    };
+    assert_eq!(ty, &Type::Bool);
+    assert!(matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "snapshot__bool"));
+    let f = func(&p, "f");
+    let ExprKind::Quantifier {
+        forall,
+        binder,
+        lower,
+        upper,
+        inclusive,
+        body,
+    } = &f.requires[0].kind
+    else {
+        panic!("missing quantifier");
+    };
+    assert!(*forall && *inclusive);
+    assert_eq!(binder, "i");
+    for (expr, expected) in [
+        (lower, "first__i64"),
+        (upper, "last__i64"),
+        (body, "reflexive__i64"),
+    ] {
+        assert!(matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == expected));
+        func(&p, expected);
+    }
+    assert!(
+        matches!(&f.body[1].kind, StmtKind::Return(e) if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "reflexive__bool"))
+    );
+    func(&p, "snapshot__bool");
+}
+
+#[test]
+fn collection_proofs_preserve_logical_calls_and_specialize_runtime_reads() {
+    let mut p = parse(
+        "struct Vec<T> { value: T }
+         struct HashMap<K,V> { key: K, value: V }
+         fn std_collections__vec_at<T>(view xs: Vec<T>, i: i64) -> T { ret xs.value; }
+         fn same<T>(v: T) -> bool { ret v == v; }
+         lemma fn witness(b: bool) {}
+         fn f(view xs: Vec<bool>, view m: HashMap<i64, u8>) -> bool
+             ens same(old(std_collections__vec_at(xs, 0)))
+         {
+             ghost let present: bool = same(map_has(m, 0));
+             assert(same(map_value(m, 0)));
+             witness(std_collections__vec_at(xs, 0));
+             if std_collections__vec_at(xs, 0) { ret true; }
+             ret false;
+         }",
+    );
+    p.functions[0].crate_name = "std-collections".into();
+    let p = check(&p);
+    let f = func(&p, "f");
+    assert_eq!(
+        f.ensures[0].to_source(),
+        "same__bool(old(std_collections__vec_at(xs, 0)))"
+    );
+    let StmtKind::Expr(call) = &f.body[2].kind else {
+        panic!("missing lemma call")
+    };
+    assert_eq!(call.to_source(), "witness(std_collections__vec_at(xs, 0))");
+    let StmtKind::If { cond, .. } = &f.body[3].kind else {
+        panic!("missing condition")
+    };
+    assert_eq!(cond.to_source(), "std_collections__vec_at__bool(xs, 0)");
+    func(&p, "same__u8");
+    func(&p, "same__bool");
+}

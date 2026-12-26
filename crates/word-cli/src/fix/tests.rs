@@ -86,6 +86,9 @@ fn weakening() {
     for added in [
         "",
         "req false",
+        "lemma fn axiom() req false ens false {}",
+        "ghost let witness: bool = false;",
+        "assert(false);",
         "diverge",
         "raw_mem",
         "ffi",
@@ -102,6 +105,26 @@ fn weakening() {
     let mut mismatched = problem(ORIGINAL, 22, ")");
     mismatched.edits[0].file = "../fix.word".into();
     assert_eq!(propose(ORIGINAL, &[mismatched]), None);
+}
+
+#[test]
+fn malformed_proofs_require_explicit_repair() {
+    for text in [
+        "lemma fn f() ens (false {}",
+        "fn f() req (false {}",
+        "fn f() ens forall i in 0..1 => (false {}",
+        "fn f() { ghost let x: bool = (false; }",
+        "fn f() { assert(false; }",
+    ] {
+        let at = text.find("false").unwrap() + "false".len();
+        assert_eq!(propose(text, &[problem(text, at, ")")]), None);
+    }
+    let runtime = "lemma fn f() {} fn g() { let x = (1; }";
+    let at = runtime.find('1').unwrap() + 1;
+    assert_eq!(
+        propose(runtime, &[problem(runtime, at, ")")]),
+        Some(runtime.replace("(1", "(1)"))
+    );
 }
 
 fn staged_failure(fault: impl FnOnce(&Path) -> io::Result<()>) -> io::Error {

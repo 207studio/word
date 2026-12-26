@@ -513,6 +513,11 @@ impl<'a> DceState<'a> {
     fn visit_stmts(&mut self, stmts: &[Stmt], locals: &mut BTreeSet<String>) {
         for stmt in stmts {
             match &stmt.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.visit_type(ty);
+                    self.visit_expr(value, locals);
+                    locals.insert(name.clone());
+                }
                 StmtKind::Let {
                     name,
                     ty,
@@ -749,6 +754,19 @@ impl<'a> DceState<'a> {
                         self.mark_fn(&fname);
                     }
                 }
+            }
+            ExprKind::Quantifier {
+                lower,
+                upper,
+                binder,
+                body,
+                ..
+            } => {
+                self.visit_expr(lower, locals);
+                self.visit_expr(upper, locals);
+                let mut inner = locals.clone();
+                inner.insert(binder.clone());
+                self.visit_expr(body, &inner);
             }
             ExprKind::Closure(c) => {
                 let mut inner = locals.clone();

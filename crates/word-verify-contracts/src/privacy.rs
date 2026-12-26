@@ -229,6 +229,10 @@ impl Privacy<'_, '_> {
         let mut local_st = st.clone();
         for s in stmts {
             match &s.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                    local_st.insert(name.clone(), ty.clone());
+                }
                 StmtKind::Let {
                     name,
                     ty,
@@ -538,6 +542,10 @@ impl Contracts<'_, '_> {
         let mut local = locals.clone();
         for s in stmts {
             match &s.kind {
+                StmtKind::GhostLet { name, ty, value } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                    local.insert(name.clone(), ty.clone());
+                }
                 StmtKind::Let {
                     name,
                     ty,

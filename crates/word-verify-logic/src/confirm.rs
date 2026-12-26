@@ -92,6 +92,16 @@ impl Terms {
         }
     }
 
+    pub fn record_element(&mut self, symbol: &str, base: &str, index: LinExpr, len: LinExpr) {
+        self.slots.entry(symbol.into()).or_insert_with(|| {
+            Slot::Known(Term::Element {
+                base: base.into(),
+                index,
+                len,
+            })
+        });
+    }
+
     pub fn forget(&mut self, name: &str) {
         self.slots.insert(name.to_string(), Slot::Unusable);
     }

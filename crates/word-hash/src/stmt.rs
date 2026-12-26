@@ -15,6 +15,14 @@ pub(crate) fn hash_stmt(
     refs: &mut SymbolRefs,
 ) {
     match &stmt.kind {
+        StmtKind::GhostLet { name, ty, value } => {
+            h.write_tag("stmt:ghost_let");
+            hash_type(h, ty);
+            collect_type_refs(ty, refs);
+            walk_expr(h, value, env, refs);
+            env.insert(name.clone(), format!("$l{}", *next_local));
+            *next_local += 1;
+        }
         StmtKind::Let {
             name,
             ownership,

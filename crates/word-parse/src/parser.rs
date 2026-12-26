@@ -1292,6 +1292,14 @@ impl Parser {
                 false
             };
 
+            if self.peek_contextual("lemma") {
+                let span = self.advance().span;
+                let mut lemma = self.parse_fn(is_pub)?;
+                lemma.span = span;
+                lemma.is_lemma = true;
+                functions.push(lemma);
+                continue;
+            }
             if self.peek_contextual("extern") {
                 self.parse_extern(is_pub, &mut extern_fns, &mut functions)?;
                 continue;
@@ -2047,6 +2055,7 @@ impl Parser {
         self.move_bound = outer_move;
         self.type_params.clear();
         Ok(FnDecl {
+            is_lemma: false,
             is_pub,
             crate_name: String::new(),
             name,
@@ -2431,7 +2440,7 @@ impl Parser {
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
                 let parsed = self.parse_stmts()?;
                 self.move_bound |= parsed.iter().any(|s| {
-                    matches!(&s.kind, StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
+                    matches!(&s.kind, StmtKind::GhostLet { name, .. } | StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
                 });
                 stmts.extend(parsed);
                 while self.peek().kind == TokenKind::Semi {
@@ -2635,6 +2644,12 @@ impl Parser {
     fn parse_stmts(&mut self) -> Result<Vec<Stmt>, String> {
         let span = self.peek().span;
         let parse: fn(&mut Self, Span) -> Result<Vec<Stmt>, String> = match self.peek().kind {
+            TokenKind::Ident(ref name)
+                if name == "ghost"
+                    && self.peek_next().is_some_and(|t| t.kind == TokenKind::Let) =>
+            {
+                Self::parse_ghost
+            }
             TokenKind::Let => Self::parse_let,
             TokenKind::If => Self::parse_if_stmt,
             TokenKind::Match => Self::parse_match_stmt,
@@ -2674,6 +2689,21 @@ impl Parser {
             t.finish_statement(self.pos, span);
         }
         Ok(stmts)
+    }
+
+    fn parse_ghost(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        self.advance();
+        self.expect(TokenKind::Let)?;
+        let (name, nspan) = self.expect_ident()?;
+        reject_reserved_ident(&name, nspan)?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_unrefined_type("ghost binding")?;
+        self.expect(TokenKind::Eq)?;
+        let value = self.parse_expr()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::GhostLet { name, ty, value },
+            span,
+        }])
     }
 
     fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -3453,6 +3483,12 @@ impl Parser {
                 let open = self.advance();
                 self.parse_closure(tok.span, true, open.kind)
             }
+            TokenKind::Ident(name)
+                if matches!(name.as_str(), "forall" | "exists")
+                    && matches!(self.peek().kind, TokenKind::Ident(_)) =>
+            {
+                self.parse_quantifier(name == "forall", tok.span)
+            }
             TokenKind::Ident(name) => self.parse_path(name, tok.span),
             TokenKind::Ret if self.in_postcondition => Ok(Expr {
                 kind: ExprKind::Var("ret".to_string()),
@@ -3463,6 +3499,36 @@ impl Parser {
                 literal(tok).inspect_err(|_| self.record_failure(span))
             }
         }
+    }
+
+    fn parse_quantifier(&mut self, forall: bool, span: Span) -> Result<Expr, String> {
+        let (binder, site) = self.expect_ident()?;
+        reject_reserved_ident(&binder, site)?;
+        self.expect(TokenKind::In)?;
+        let lower = Box::new(self.parse_expr_no_struct()?);
+        let inclusive = self.peek().kind == TokenKind::DotDotEq;
+        self.expect(if inclusive {
+            TokenKind::DotDotEq
+        } else {
+            TokenKind::DotDot
+        })?;
+        let saved = std::mem::replace(&mut self.allow_implies, false);
+        let upper = self.parse_expr_no_struct();
+        self.allow_implies = saved;
+        let upper = Box::new(upper?);
+        self.expect(TokenKind::FatArrow)?;
+        let body = Box::new(self.with_move_binding(binder == "move", Self::parse_expr)?);
+        Ok(Expr {
+            kind: ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            },
+            span,
+        })
     }
 
     fn parse_paren(&mut self, span: Span) -> Result<Expr, String> {
@@ -4359,7 +4425,23 @@ fn check_refinement(
     alias_consts: Option<&BTreeMap<String, ExprKind>>,
     allow_unbound: bool,
 ) -> Result<(), ParseIssue> {
-    let mut stack = vec![(expr, ExprHeight::default())];
+    check_scoped_refinement(
+        expr,
+        alias_consts,
+        allow_unbound,
+        ExprHeight::default(),
+        &mut Vec::new(),
+    )
+}
+
+fn check_scoped_refinement(
+    expr: &mut Expr,
+    alias_consts: Option<&BTreeMap<String, ExprKind>>,
+    allow_unbound: bool,
+    height: ExprHeight,
+    binders: &mut Vec<String>,
+) -> Result<(), ParseIssue> {
+    let mut stack = vec![(expr, height)];
     while let Some((cur, height)) = stack.pop() {
         if let Some(consts) = alias_consts {
             if cur
@@ -4369,6 +4451,9 @@ fn check_refinement(
                 let mut path = height;
                 path.extend(2, 2, cur.span)
                     .map_err(|e| ParseIssue::new(cur.span, e))?;
+                continue;
+            }
+            if matches!(&cur.kind, ExprKind::Var(name) if binders.contains(name)) {
                 continue;
             }
             let name = const_ref_name(&cur.kind).filter(|n| n != "v");
@@ -4407,6 +4492,19 @@ fn check_refinement(
             Ok(path)
         };
         match &mut cur.kind {
+            ExprKind::Quantifier {
+                binder,
+                lower,
+                upper,
+                body,
+                ..
+            } => {
+                binders.push(binder.clone());
+                check_scoped_refinement(body, alias_consts, allow_unbound, child(1)?, binders)?;
+                binders.pop();
+                stack.push((lower, child(1)?));
+                stack.push((upper, child(1)?));
+            }
             ExprKind::BinOp(_, l, r) => {
                 stack.push((l, child(0)?));
                 stack.push((r, child(1)?));

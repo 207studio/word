@@ -97,6 +97,7 @@ pub(super) fn place_root_name(expr: &Expr) -> Option<&str> {
 fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutations<'_>) -> bool {
     for s in stmts {
         match &s.kind {
+            StmtKind::GhostLet { .. } => {}
             StmtKind::Assign { name: t, value } => {
                 if t == name || expr_mutates_var_with_map(value, name, mutated_params) {
                     return true;

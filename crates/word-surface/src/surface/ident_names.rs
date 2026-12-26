@@ -93,6 +93,18 @@ pub(super) fn collect_ident_names_expr(e: &Expr, out: &mut HashSet<String>) {
             }
             collect_ident_names_expr(cur, out);
         }
+        ExprKind::Quantifier {
+            binder,
+            lower,
+            upper,
+            body,
+            ..
+        } => {
+            out.insert(binder.clone());
+            for term in [lower, upper, body] {
+                collect_ident_names_expr(term, out);
+            }
+        }
         ExprKind::Index(l, r) => {
             collect_ident_names_expr(l, out);
             collect_ident_names_expr(r, out);
@@ -182,6 +194,11 @@ pub(super) fn collect_ident_names_expr(e: &Expr, out: &mut HashSet<String>) {
 fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match &s.kind {
+            StmtKind::GhostLet { name, ty, value } => {
+                out.insert(name.clone());
+                collect_ident_names_type(ty, out);
+                collect_ident_names_expr(value, out);
+            }
             StmtKind::Let {
                 name,
                 ownership: _,
@@ -308,6 +325,7 @@ fn collect_ident_names_params(params: &[Param], out: &mut HashSet<String>) {
 
 pub(super) fn collect_ident_names_fn(f: &FnDecl, out: &mut HashSet<String>) {
     let FnDecl {
+        is_lemma: _,
         is_pub: _,
         crate_name: _,
         name,

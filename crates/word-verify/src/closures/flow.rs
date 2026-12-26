@@ -269,6 +269,12 @@ impl Check<'_, '_> {
     fn stmt(&mut self, state: &mut Flow, stmt: &Stmt) -> Result<bool, String> {
         let span = stmt.span;
         match &stmt.kind {
+            StmtKind::GhostLet {
+                name, ty, value, ..
+            } => {
+                self.expr(state, value)?;
+                state.locals.push(Local::new(name, Ownership::Copy, ty));
+            }
             StmtKind::Let {
                 name,
                 ownership,

@@ -65,6 +65,27 @@ impl SurfaceResolver {
             span,
         };
         match &mut expr.kind {
+            ExprKind::Quantifier {
+                binder,
+                lower,
+                upper,
+                body,
+                ..
+            } => {
+                for bound in [lower, upper] {
+                    self.resolve_expr(bound, Some(&Type::I64), fn_ret_ty, env, bounds, crate_name)?;
+                }
+                let mut scope = env.clone();
+                super::bind_ty(&mut scope, binder, Some(Type::I64));
+                self.resolve_expr(
+                    body,
+                    Some(&Type::Bool),
+                    fn_ret_ty,
+                    &scope,
+                    bounds,
+                    crate_name,
+                )?;
+            }
             ExprKind::Closure(closure) => {
                 self.resolve_closure(closure, &site, std::iter::empty(), None)?
             }

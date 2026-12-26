@@ -23,6 +23,58 @@ mod tests {
         p.parse_program()
     }
 
+    #[test]
+    fn bounded_proofs_roundtrip_with_implication_and_nested_shadowing() {
+        let p = parse(
+            "pub lemma fn range(n: i64)
+            req forall i in 0..n - 1 => i > 0 => (exists i in i..=n => i == n)
+            { ghost let saved: i64 = n; assert(saved == n); }",
+        )
+        .unwrap();
+        let f = &p.functions[0];
+        assert!(f.is_pub && f.is_lemma);
+        assert!(
+            matches!(&f.body[0].kind, StmtKind::GhostLet { name, ty: Type::I64, .. } if name == "saved")
+        );
+        let src = f.requires[0].to_source();
+        let roundtrip = Parser::new(tokenize(&src).unwrap())
+            .parse_complete_expr()
+            .unwrap();
+        assert_eq!(roundtrip.to_source(), src);
+        assert!(matches!(
+            roundtrip.kind,
+            ExprKind::Quantifier {
+                forall: true,
+                inclusive: false,
+                ..
+            }
+        ));
+        let p = parse("fn f(x: i64{forall i in 0..v => i < v}) {}").unwrap();
+        assert!(matches!(
+            p.functions[0].params[0].refinement.as_ref().unwrap().kind,
+            ExprKind::Quantifier { .. }
+        ));
+        for bad in [
+            "lemma f() {}",
+            "fn f() { ghost let x = 3; }",
+            "fn f() req forall i in 0..3 {}",
+            "fn f() req exists i in 0 => true {}",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn quantifier_alias_bounds_fold_before_binding_the_body() {
+        let p = parse(
+            "const N: i64 = 3 type Prefix = i64{forall N in 0..N => N < v} fn f(x: Prefix) {}",
+        )
+        .unwrap();
+        let pred = p.functions[0].params[0].refinement.as_ref().unwrap();
+        assert_eq!(pred.to_source(), "(forall N in 0..3 => (N < v))");
+        assert!(parse("type T = i64{exists i in 0..v => i == outside}").is_err());
+    }
+
     fn parse_with_file(src: &str, file_id: u32) -> Result<Program, String> {
         let tokens = tokenize(src)?;
         let mut p = Parser::new_with_file(tokens, file_id);

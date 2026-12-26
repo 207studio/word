@@ -16,6 +16,9 @@ impl<'a> UnitCx<'_, 'a> {
             arg_lins,
             ..
         } = *cx;
+        if callee.starts_with("mem.store") || callee == "mem.free" {
+            self.invalidate_cells(st);
+        }
         if callee == "mem.alloc" && args.len() == 1 {
             self.mem_alloc(cx, st);
         } else if callee == "mem.free" {

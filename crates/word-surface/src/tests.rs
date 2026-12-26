@@ -80,6 +80,7 @@ pub(crate) fn literal(n: &str) -> Expr {
 pub(crate) fn program(body: Vec<Stmt>) -> Program {
     Program {
         functions: vec![FnDecl {
+            is_lemma: false,
             is_pub: false,
             crate_name: String::new(),
             name: "test".into(),

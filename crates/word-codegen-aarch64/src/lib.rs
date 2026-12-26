@@ -2737,6 +2737,7 @@ mod tests {
             mono_origin: None,
             method_of: None,
             method_name: None,
+            is_lemma: false,
             is_extern_c: false,
             is_pub,
             crate_name: "main".to_string(),

@@ -85,6 +85,25 @@ impl History {
     }
 }
 
+fn proof_position(tokens: &[word_parse::lexer::Token], at: usize) -> bool {
+    use TokenKind::*;
+    let prefix = &tokens[..at];
+    if let Some(function) = prefix.iter().rposition(|t| t.kind == Fn) {
+        if function > 0 && matches!(&prefix[function - 1].kind, Ident(name) if name == "lemma") {
+            return true;
+        }
+    }
+    prefix
+        .iter()
+        .rev()
+        .take_while(|t| !matches!(t.kind, LBrace | RBrace | Semi | Fn))
+        .any(|t| match &t.kind {
+            Req | Ens | Inv | Dec => true,
+            Ident(name) => matches!(name.as_str(), "forall" | "exists" | "ghost" | "assert"),
+            _ => false,
+        })
+}
+
 fn insert(text: &str, problem: &Problem, edit: &EditCandidate) -> Option<String> {
     let at = edit.start_byte;
     let before = Scan::new(text).ok()?;
@@ -98,13 +117,24 @@ fn insert(text: &str, problem: &Problem, edit: &EditCandidate) -> Option<String>
     match (problem.code.as_str(), added.as_slice()) {
         ("E_PARSE" | "E_PARSE_ERROR", [RParen | RBrace | RBracket, Eof])
             if matches!(edit.replacement.as_str(), ")" | "}" | "]")
-                && before.spans[pos - 1].end == at => {}
+                && before.spans[pos - 1].end == at
+                && !proof_position(&before.tokens, pos) => {}
         ("E_LOOP_NON_TOTAL", [Dec, Ident(name), Eof])
             if edit.replacement == format!("dec {name} ")
                 && text.get(at..)?.starts_with('{')
                 && !matches!(
                     name.as_str(),
-                    "diverge" | "raw_mem" | "ffi" | "trap" | "inout" | "budget"
+                    "diverge"
+                        | "raw_mem"
+                        | "ffi"
+                        | "trap"
+                        | "inout"
+                        | "budget"
+                        | "ghost"
+                        | "lemma"
+                        | "assert"
+                        | "forall"
+                        | "exists"
                 )
                 && before.tokens[..pos].iter().any(|t| {
                     t.kind == While && (t.span.line, t.span.col) == (problem.line, problem.col)

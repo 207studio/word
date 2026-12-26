@@ -16,6 +16,7 @@ impl Privacy<'_, '_> {
             }
         }
         match &expr.kind {
+            ExprKind::Quantifier { .. } => Some(Type::Bool),
             ExprKind::Var(root) => {
                 if root == "v" {
                     v_ty.cloned().or_else(|| st.get(root).cloned())
@@ -132,6 +133,15 @@ impl Privacy<'_, '_> {
                 args,
                 type_args,
             } => {
+                if callee == "map_has" {
+                    return Some(Type::Bool);
+                }
+                if callee == "map_value" {
+                    let ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, args.first()?)?;
+                    if let Type::Generic { args, .. } = ty {
+                        return args.last().cloned();
+                    }
+                }
                 if callee == "old" {
                     return args
                         .first()

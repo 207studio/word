@@ -543,6 +543,7 @@ pub struct IfaceImplDecl {
 
 #[derive(Debug, Clone)]
 pub struct FnDecl {
+    pub is_lemma: bool,
     pub is_pub: bool,
     pub crate_name: String,
     pub name: String,
@@ -686,6 +687,7 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
         })
     };
     stmts.iter().any(|s| match &s.kind {
+        StmtKind::GhostLet { ty, value, .. } => ty.contains_generic() || value.has_generics(),
         StmtKind::Let {
             ty,
             refinement,
@@ -904,6 +906,14 @@ pub struct Expr {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
+    Quantifier {
+        forall: bool,
+        binder: String,
+        lower: Box<Expr>,
+        upper: Box<Expr>,
+        inclusive: bool,
+        body: Box<Expr>,
+    },
     Closure(Box<ClosureExpr>),
     Int(i64),
     SpecInt(BoundLit),
@@ -986,6 +996,11 @@ pub struct Stmt {
 
 #[derive(Debug, Clone)]
 pub enum StmtKind {
+    GhostLet {
+        name: String,
+        ty: Type,
+        value: Expr,
+    },
     Let {
         name: String,
         ownership: Ownership,
@@ -1110,6 +1125,9 @@ impl Expr {
 
     fn has_generics(&self) -> bool {
         match &self.kind {
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => lower.has_generics() || upper.has_generics() || body.has_generics(),
             ExprKind::Closure(_) => true,
             ExprKind::Int(_)
             | ExprKind::SpecInt(_)
@@ -1187,6 +1205,21 @@ impl Expr {
             );
         }
         match &self.kind {
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } => format!(
+                "({} {binder} in {}..{}{} => {})",
+                if *forall { "forall" } else { "exists" },
+                lower.to_source(),
+                if *inclusive { "=" } else { "" },
+                upper.to_source(),
+                body.to_source()
+            ),
             ExprKind::Closure(closure) => closure.to_source(),
             ExprKind::Int(n) => n.to_string(),
             ExprKind::SpecInt(n) => n.0.to_string(),

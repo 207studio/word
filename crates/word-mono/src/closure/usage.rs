@@ -79,6 +79,7 @@ impl Usage {
         let start = self.locals.len();
         for (i, s) in stmts.iter().enumerate() {
             match &s.kind {
+                StmtKind::GhostLet { .. } => {}
                 StmtKind::Let {
                     name,
                     ownership,
@@ -189,6 +190,9 @@ impl Usage {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                if !self.locals.contains(callee) && mono.proof_call(callee) {
+                    return;
+                }
                 if !self.locals.contains(callee)
                     && mono
                         .lookup_local(callee)

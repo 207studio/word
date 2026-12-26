@@ -23,6 +23,7 @@ pub(crate) struct Method {
 }
 
 pub(crate) struct Env<'p> {
+    pub(super) proof_calls: std::cell::RefCell<Vec<(DefId, DefId, word_ast::Span)>>,
     pub(super) tries: std::cell::OnceCell<super::try_plan::TryContext>,
     pub program: &'p Program,
     pub refinements: std::cell::RefCell<crate::RefinementIndex>,
