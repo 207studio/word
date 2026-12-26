@@ -281,11 +281,14 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
                     for &idx in indices {
                         let s = &prog.structs[idx];
                         state.current_crate = s.crate_name.clone();
-                        for (_, fty) in &s.fields {
+                        let mut fields = BTreeSet::new();
+                        for (i, (name, fty)) in s.fields.iter().enumerate() {
                             state.visit_type(fty);
+                            if let Some(Some(range)) = s.field_ranges.get(i) {
+                                state.visit_refinement(range, &fields, Some(name));
+                            }
+                            fields.insert(name.clone());
                         }
-                        let mut fields: BTreeSet<String> =
-                            s.fields.iter().map(|(n, _)| n.clone()).collect();
                         for m in &s.models {
                             state.visit_type(&m.ty);
                             state.visit_expr(&m.expr, &fields);
@@ -602,7 +605,10 @@ impl<'a> DceState<'a> {
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
                     self.visit_expr(e, locals);
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
     }

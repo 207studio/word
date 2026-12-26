@@ -19,6 +19,7 @@ pub(crate) struct TypeTables {
     pub struct_fields: StructFields,
     pub enum_payloads: EnumPayloads,
     struct_params: HashMap<String, Vec<String>>,
+    tuple_arities: HashMap<String, usize>,
     enum_params: HashMap<String, Vec<String>>,
     variants: HashMap<(String, String), Option<Type>>,
     slice_structs: HashSet<String>,
@@ -52,6 +53,26 @@ pub(crate) fn substitute(ty: &Type, params: &[String], args: &[Type]) -> Type {
     }
 }
 
+pub(crate) fn inferred_tuple(name: &str, args: Vec<Type>) -> Type {
+    let mut pending = args.iter().collect::<Vec<_>>();
+    let mut remaining = crate::typeck::TYPE_NODE_BUDGET - 1;
+    while let Some(ty) = pending.pop() {
+        if remaining == 0 {
+            return Type::Infer;
+        }
+        remaining -= 1;
+        match ty {
+            Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) => pending.push(t),
+            Type::Generic { args, .. } => pending.extend(args),
+            _ => {}
+        }
+    }
+    Type::Generic {
+        name: name.into(),
+        args,
+    }
+}
+
 impl TypeTables {
     pub fn new(program: &Program) -> Self {
         let mut t = TypeTables {
@@ -59,6 +80,7 @@ impl TypeTables {
             struct_fields: HashMap::new(),
             enum_payloads: HashMap::new(),
             struct_params: HashMap::new(),
+            tuple_arities: HashMap::new(),
             enum_params: HashMap::new(),
             variants: HashMap::new(),
             slice_structs: HashSet::new(),
@@ -80,7 +102,18 @@ impl TypeTables {
                 .enumerate()
                 .map(|(i, (n, t))| (n.clone(), t.clone(), s.defaults.get(i).cloned().flatten()))
                 .collect();
+            let arity =
+                word_ast::tuple_arity(s.mono_origin.as_deref().unwrap_or(&s.name)).filter(|&n| {
+                    n == s.fields.len()
+                        && s.fields
+                            .iter()
+                            .enumerate()
+                            .all(|(i, (name, _))| *name == i.to_string())
+                });
             for key in names(&s.crate_name, &s.name) {
+                if let Some(n) = arity {
+                    t.tuple_arities.insert(key.clone(), n);
+                }
                 t.struct_fields.insert(key.clone(), fs.clone());
                 t.struct_params.insert(key, s.type_params.clone());
             }
@@ -208,6 +241,9 @@ impl TypeTables {
         let member =
             |t: &Type| self.drop_info.needs_drop(t) && self.may_free(t, crate_name, depth + 1);
         match ty {
+            Type::Generic { name, args } if word_ast::tuple_arity(name).is_some() => {
+                args.iter().any(member)
+            }
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
                 let key = (crate_name.to_string(), n.clone(), depth);
                 if let Some(&hit) = self.may_free_memo.borrow().get(&key) {
@@ -244,6 +280,9 @@ impl TypeTables {
                 continue;
             }
             match ty {
+                Type::Generic { name, args } if word_ast::tuple_arity(name).is_some() => {
+                    work.extend(args)
+                }
                 Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
                     if !seen.insert(n.clone()) {
                         continue;
@@ -265,6 +304,17 @@ impl TypeTables {
                 _ => {}
             }
         }
+    }
+
+    pub fn tuple_arity(&self, ty: &Type, crate_name: &str) -> Option<usize> {
+        let (name, args) = match ty {
+            Type::Generic { name, args } => (name, Some(args)),
+            Type::Struct(name) => (name, None),
+            _ => return None,
+        };
+        let n = *qualified(&self.tuple_arities, crate_name, name)?;
+        (args.is_none_or(|args| args.len() == n) && self.drop_info.decl(name).is_none())
+            .then_some(n)
     }
 
     pub fn field_names(&self, base: &Type, crate_name: &str) -> Vec<String> {

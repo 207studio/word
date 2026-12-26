@@ -163,7 +163,10 @@ impl<'a> Ast<'a> {
                 self.block(body);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 

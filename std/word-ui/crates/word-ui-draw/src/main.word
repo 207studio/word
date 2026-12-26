@@ -3,10 +3,10 @@
 // Writes packed 8-word GPU DrawCmd records directly into a caller-owned `Slice<i64>`
 // with 100% SMT-eliminated bounds checks.
 
+use std_core::Result;
 use word_ui_core::{
     DRAW_STRIDE,
     MAX_COORD,
-    MAX_INSET,
     MOD_CMD,
     MOD_CTRL,
     MOD_SHIFT,
@@ -26,8 +26,7 @@ use word_ui_core::{
 // Appends one 8-word GPU DrawCmd `[op, x, y, w, h, color_rgba, radius, aux]`
 // directly into `buf` at offset `count * DRAW_STRIDE`.
 // SMT proves all 8 `slice.store_i64` calls are strictly in-bounds -> 0 runtime checks!
-pub fn push_rect(buf: Slice<i64>, count: i64, view r: Rect, rgba: i64, radius: i64) -> i64
-    req count >= 0 && count <= 1000000
+pub fn push_rect(buf: Slice<i64>, count: i64{0..=1000000}, view r: Rect, rgba: i64, radius: i64) -> i64
     req (count + 1) * DRAW_STRIDE <= buf.len
     ens ret == count + 1
     eff { mem }
@@ -54,21 +53,13 @@ pub fn push_rect(buf: Slice<i64>, count: i64, view r: Rect, rgba: i64, radius: i
 //   2: Main header bar
 //   3..6: 4 vertically stacked metric cards (via `for i in 0..4`)
 // Returns exact GPU command count (7).
-pub fn render_dashboard_scene(buf: Slice<i64>, vp_w: i64, vp_h: i64, platform: i64) -> i64
-    req vp_w >= 320 && vp_w <= 16384
-    req vp_h >= 240 && vp_h <= 16384
+pub fn render_dashboard_scene(buf: Slice<i64>, vp_w: i64{320..=16384}, vp_h: i64{240..=16384}, platform: i64) -> i64
     req buf.len >= 128
     ens ret == 7
     eff { mem }
 {
     let viewport = Rect { x: 0, y: 0, w: vp_w, h: vp_h }
-    let raw_sa: SafeArea = default_safe_area(platform)
-    let sa_t = clamp_i64(raw_sa.top, 0, MAX_INSET)
-    let sa_r = clamp_i64(raw_sa.right, 0, MAX_INSET)
-    let sa_b = clamp_i64(raw_sa.bottom, 0, MAX_INSET)
-    let sa_l = clamp_i64(raw_sa.left, 0, MAX_INSET)
-    let sa = SafeArea { top: sa_t, right: sa_r, bottom: sa_b, left: sa_l }
-
+    let sa = default_safe_area(platform)
     let raw_safe: Rect = apply_safe_area(viewport, sa)
     let sx = clamp_i64(raw_safe.x, 0, MAX_COORD)
     let sy = clamp_i64(raw_safe.y, 0, MAX_COORD)
@@ -113,6 +104,33 @@ pub fn render_dashboard_scene(buf: Slice<i64>, vp_w: i64, vp_h: i64, platform: i
     ret count
 }
 
+fn check_command<F: Fn(view Rect, i64, i64) -> bool>(view buf: Slice<i64>, index: i64{0..7}, code: i64, accepts: F) -> Result<i64, i64>
+    req buf.len >= 7 * DRAW_STRIDE
+    eff { mem }
+{
+    let base = index * DRAW_STRIDE
+    let op = slice.load_i64(buf, base)
+    let rect = Rect {
+        x: slice.load_i64(buf, base + 1),
+        y: slice.load_i64(buf, base + 2),
+        w: slice.load_i64(buf, base + 3),
+        h: slice.load_i64(buf, base + 4)
+    }
+    let radius = slice.load_i64(buf, base + 6)
+    if !accepts(rect, op, radius) { ret Result::Err(code) }
+    ret Result::Ok(index)
+}
+
+fn check_desktop(view buf: Slice<i64>) -> Result<i64, i64>
+    req buf.len >= 7 * DRAW_STRIDE
+    eff { mem }
+{
+    let root = check_command(buf, 0, 2, |r, op, radius| op == DrawOp::Rect && r.y == 28 && r.h == 692 && radius == 0)?
+    let sidebar = check_command(buf, 1, 3, |r, op, radius| op == DrawOp::RoundedRect && r.w == 240 && radius == 12)?
+    let header = check_command(buf, 2, 4, |r, op, radius| r.x == 272 && r.y == 44 && r.w == 992 && radius == 10)?
+    ret check_command(buf, 6, 5, |r, op, radius| r.x == 272 && r.y == 428 && r.h == 88 && radius == 8)
+}
+
 fn main() -> i64
     eff { mem }
 {
@@ -125,22 +143,9 @@ fn main() -> i64
         ret 1
     }
 
-    // 2. Verify emitted GPU DrawCmd words directly from the buffer:
-    //    cmd 0 (root): op=Rect(1), x=0, y=28, w=1280, h=692
-    if slice.load_i64(buf, 0) != DrawOp::Rect || slice.load_i64(buf, 2) != 28 || slice.load_i64(buf, 4) != 692 {
-        ret 2
-    }
-    //    cmd 1 (sidebar): op=RoundedRect(2), x=0, y=28, w=240, h=692, radius=12
-    if slice.load_i64(buf, 8) != DrawOp::RoundedRect || slice.load_i64(buf, 11) != 240 || slice.load_i64(buf, 14) != 12 {
-        ret 3
-    }
-    //    cmd 2 (header): x = 240 + 16 + 16 = 272, y = 28 + 16 = 44, w = 1024 - 32 = 992, h = 56
-    if slice.load_i64(buf, 17) != 272 || slice.load_i64(buf, 18) != 44 || slice.load_i64(buf, 19) != 992 {
-        ret 4
-    }
-    //    cmd 6 (4th card, i=3): x = 272, y = 28 + 84 + 16 + 3*(88+12) = 428, w = 992, h = 88
-    if slice.load_i64(buf, 49) != 272 || slice.load_i64(buf, 50) != 428 || slice.load_i64(buf, 52) != 88 {
-        ret 5
+    match check_desktop(buf) {
+        Result::Ok(last) => { if last != 6 { ret 5 } }
+        Result::Err(code) => { ret code }
     }
 
     // 3. Verify pixel-identical desktop layout on Web (and Windows/Linux)

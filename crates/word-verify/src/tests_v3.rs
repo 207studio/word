@@ -1070,3 +1070,163 @@ fn range_models_shadowing_and_sequenced_calls() {
     );
     ok("pub iface I { fn read(view self, v: i64, x: i64{0..v}) -> i64{0..v}; } impl I for i64 { fn read(view self, n: i64, i: i64{0..n}) -> i64{0..n} { ret i } }");
 }
+
+#[test]
+fn continue_proves_every_back_edge_independently() {
+    let run = |branch: &str| {
+        format!("fn f(b: bool) {{ let i = 5; let x = 0; while i > 0 inv x == 0 && i <= 5 dec i {{ if b {{ {branch}; continue }} i = i - 1 }} }}")
+    };
+    ok(&run("i = i - 1"));
+    rejects(&run("i = i"), "E_LOOP_NO_PROGRESS");
+    rejects(&run("i = i - 2"), "E_LOOP_NO_PROGRESS");
+    rejects(&run("x = 1; i = i - 1"), "E_LOOP_INV_PRESERVE");
+    rejects("fn f(b: bool) { let i = 4; while i > 0 inv i <= 4 dec i { match b { true => { continue } false => { i = i - 1; continue } } } }", "E_LOOP_NO_PROGRESS");
+    ok("fn f() { let i = 3; while i > 0 inv i <= 3 dec i { let j = 2; while j > 0 inv j <= 2 dec j { j = j - 1; continue } i = i - 1; continue } }");
+}
+
+#[test]
+fn field_ranges_are_assumed_on_reads_and_checked_on_every_write() {
+    let with = |body: &str| format!("struct S {{ x: i64{{0..5}} }} struct Wrap {{ s: S }} {body}");
+    ok(&with("fn f(w: Wrap) -> i64{0..5} { ret w.s.x }"));
+    ok(&with(
+        "fn edit(inout x: i64) ens x == 3 { x = 3 } fn f(inout w: Wrap) { edit(w.s.x) }",
+    ));
+    rejects(&with("fn f() -> S { ret S { x: 5 } }"), "E_RANGE_WRITE");
+    rejects(&with("fn f(inout w: Wrap) { w.s.x = -1 }"), "E_RANGE_WRITE");
+    rejects(
+        &with("fn edit(inout x: i64) { x = 8 } fn f(inout w: Wrap) { edit(w.s.x) }"),
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "struct S { x: i64{0..3} = 4 } fn f() -> S { ret S {} }",
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        "struct S { x: i64{0..missing} } fn f(missing: i64, s: S) {}",
+        "E_RANGE_BOUND",
+    );
+}
+
+#[test]
+fn indexed_field_stores_check_leaf_types_ranges_and_bounds() {
+    let with = |body: &str| format!("struct S {{ x: i64{{0..5}} }} struct Wrap {{ s: S }} {body}");
+    ok(&with(
+        "fn f(inout a: [Wrap; 2]) -> i64{0..5} { a[0].s.x = 2; ret a[1].s.x }",
+    ));
+    ok(&with(
+        "fn f(a: Slice<Wrap>) eff { mem } req a.len > 0 { a[0].s.x = 1 }",
+    ));
+    rejects(
+        &with("fn edit(inout x: i64) { x = 5 } fn f(inout a: [Wrap; 2]) { edit(a[0].s.x) }"),
+        "E_RANGE_WRITE",
+    );
+    ok(&with(
+        "fn edit(inout x: i64) ens x == 2 { x = 2 } fn f(inout a: [Wrap; 2]) { edit(a[0].s.x) }",
+    ));
+    rejects(
+        &with("fn zap(inout a: [Wrap; 2]) -> i64 ens ret == 2 { a[0].s.x = 1; ret 2 } fn f(inout a: [Wrap; 2]) { a[0].s.x = zap(a) }"),
+        "E_ALIAS_CONFLICT",
+    );
+    rejects(
+        &with("fn f(inout a: [Wrap; 2]) { a[2].s.x = 2 }"),
+        "E_BOUNDS_UNPROVEN",
+    );
+    rejects(
+        &with("fn f(inout a: [Wrap; 2]) { a[0].s.x = 6 }"),
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        &with("fn f(inout a: [Wrap; 2]) { a[0].s.x = true }"),
+        "E_TYPE_MISMATCH",
+    );
+    rejects(
+        &with("fn f(view a: [Wrap; 2]) { a[0].s.x = 2 }"),
+        "E_VIEW_MUTATE",
+    );
+    rejects(
+        &with("fn f(a: Slice<Wrap>) eff { mem } { a[0].s.x = 2 }"),
+        "E_SLICE_BOUNDS",
+    );
+}
+
+#[test]
+fn float_byte_is_pure_and_printing_requires_io() {
+    ok("fn f(x: f32, i: i64) -> i64 ens ret >= -1 && ret <= 127 { ret fmt.float_byte(x, i) }");
+    ok("fn f(x: f64) eff { io } { io.println(x); io.print(1.5); io.print(-0.0) }");
+    rejects("fn f(x: f64) { io.print(x) }", "E_EFFECT_DENIED");
+    rejects("fn f() { fmt.float_byte(1, 0) }", "E_TYPE_MISMATCH");
+    rejects("fn f(x: f32) { fmt.float_byte(x, x) }", "E_TYPE_MISMATCH");
+    rejects("fn f(x: f64) { fmt.float_byte(x) }", "E_ARITY_MISMATCH");
+    rejects(
+        "fn f(x: f32) eff { io } { io.println(x, x) }",
+        "E_ARITY_MISMATCH",
+    );
+    rejects(
+        "fn f(x: f32) eff { io } { io.print_i64(x) }",
+        "E_TYPE_MISMATCH",
+    );
+}
+
+#[test]
+fn tuple_and_multi_payload_binding_types_are_checked() {
+    ok("fn f() -> i64 { let p = (1, true); let (a, b) = p; if b { ret a } ret p.0 }");
+    ok("enum E { Pair(i64, bool), None } fn f(e: E) -> i64 { match e { E::Pair(a, b) => { if b { ret a } ret 0 } E::None => { ret 0 } } }");
+    let mut bad =
+        parse("enum E { Pair(i64, bool) } fn f(e: E) { match e { E::Pair(a, b) => {} } }");
+    bad.enums[0].variants[0].payload = Some(Type::I64);
+    assert!(diags(&bad).iter().any(|d| d.code == "E_TYPE_MISMATCH"));
+    rejects(
+        "enum E { Pair(i64, bool) } fn f() -> E { ret E::Pair(1, 2) }",
+        "E_TYPE_MISMATCH",
+    );
+}
+
+#[test]
+fn tuple_cleanup_effects_and_partial_moves_survive_specialization() {
+    let source = buf("fn f() { let pair = (make(), make()) }");
+    rejects(&source, "E_EFFECT_DENIED");
+    let concrete = word_mono::monomorphize_program(&parse(&source)).unwrap();
+    assert!(diags(&concrete).iter().any(|d| d.code == "E_EFFECT_DENIED"));
+    let source = buf("enum M { Pair(Buf, Buf) } fn f(e: M) -> Buf eff { mem } { match e { M::Pair(a, b) => { ret a } } }");
+    let concrete = word_mono::monomorphize_program(&parse(&source)).unwrap();
+    let diagnostics = diags(&concrete);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    for (source, expected) in [
+        (
+            "fn f(own pair: (Buf, Buf)) -> Buf eff { mem } { ret pair.0 }",
+            "E_PARTIAL_MOVE",
+        ),
+        (
+            "fn f(own pair: (Buf, Buf)) eff { mem } { let (a, b) = pair; peek(pair.0) }",
+            "E_USE_AFTER_MOVE",
+        ),
+        (
+            "fn f(view pair: (Buf, Buf)) -> (Buf, Buf) { ret pair }",
+            "E_STACK_ESCAPE",
+        ),
+    ] {
+        let concrete = word_mono::monomorphize_program(&parse(&buf(source))).unwrap();
+        let diagnostics = diags(&concrete);
+        assert!(
+            diagnostics.iter().any(|d| d.code == expected),
+            "{source}: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn continue_rejects_leaks_and_proves_progress_inside_value_arms() {
+    rejects("resource Handle [Live] fn f(b: bool) eff { diverge } { while b { let h: Handle@Live = new Handle@Live; continue } }", "E_RESOURCE_LEAK");
+    rejects("fn f(b: bool) { let i = 3; while i > 0 inv i <= 3 dec i { let n = match b { true => { continue } false => 1 }; i = i - n } }", "E_LOOP_NO_PROGRESS");
+    rejects(&buf("fn f() eff { mem } { let p = mem.alloc(8); let i = 0; while i < 2 { let b = Buf { ptr: p }; i = i + 1; continue } }"), "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn nested_range_reads_survive_havoc_but_never_justify_unproved_writebacks() {
+    ok("struct S { x: i64{0..5} } fn touch(inout s: S) { s.x = 1 } fn f(inout s: S) -> i64{0..5} { touch(s); ret s.x }");
+    rejects("struct S { x: i64{0..5} } fn set(inout x: i64{0..9}) { x = 7 } fn f(inout s: S) { set(s.x) }", "E_RANGE_WRITE");
+    rejects(
+        "struct S { x: i64{0..5} } fn invalid(inout a: [S; 2]) { a[0].missing = 1 }",
+        "E_UNKNOWN_FIELD",
+    );
+}

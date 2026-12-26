@@ -1,5 +1,4 @@
-fn square(x: i64) -> i64
-    req x >= -3037000499 && x <= 3037000499
+fn square(x: i64{-3037000499..=3037000499}) -> i64
     ens ret >= 0
 {
     ret x * x;
@@ -33,8 +32,7 @@ fn cancel(a: i64, b: i64) -> i64
     ret (a ^ b) ^ a;
 }
 
-fn low_byte(x: i64) -> i64
-    ens ret >= 0 && ret <= 255
+fn low_byte(x: i64) -> i64{0..=255}
 {
     ret x & 255;
 }

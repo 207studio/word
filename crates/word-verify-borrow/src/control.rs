@@ -345,40 +345,45 @@ impl<'t, 'a> Flow<'t, 'a> {
                 head = head.merge(prev, &mut self.ids);
             }
         }
-        self.loops.push(Loop { bit, assigned });
+        let depth = head.vars.len();
+        self.loops.push(Loop {
+            bit,
+            assigned,
+            depth,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
         loop {
             self.st = head.clone();
-            let depth = head.vars.len();
-            self.breaks.push((depth, Vec::new()));
-            if test_prefix.iter().any(|stmt| self.stmt(stmt)) {
-                let breaks = self.breaks.pop().map(|b| b.1).unwrap_or_default();
+            let (exit, end) = if test_prefix.iter().any(|stmt| self.stmt(stmt)) {
+                (None, None)
+            } else {
+                let counted = self.eval(cond).counted;
+                let entered = self.st.clone();
+                self.refine_exit(cond);
+                self.end_test(depth, cond.span);
+                let exit = std::mem::replace(&mut self.st, entered);
+                let end = self.branch(cond, true, counted, body, cond.span, depth);
+                (Some(exit), end)
+            };
+            let frame = self.loops.last_mut().expect("active loop");
+            let next = frame
+                .continues
+                .drain(..)
+                .chain(end)
+                .fold(head.clone(), |a, b| a.merge(b, &mut self.ids));
+            if next == head {
+                let breaks = std::mem::take(&mut frame.breaks);
                 self.loops.pop();
                 self.heads.insert(s, head);
-                if let Some(exit) = self.join(breaks) {
+                if let Some(exit) = self.join(exit.into_iter().chain(breaks).collect()) {
                     self.st = exit;
                     return false;
                 }
                 self.st.vars.truncate(depth);
                 return true;
             }
-            let counted = self.eval(cond).counted;
-            let entered = self.st.clone();
-            self.refine_exit(cond);
-            self.end_test(depth, cond.span);
-            let exit = std::mem::replace(&mut self.st, entered);
-            let end = self.branch(cond, true, counted, body, cond.span, depth);
-            let next = match end {
-                Some(end) => head.clone().merge(end, &mut self.ids),
-                None => head.clone(),
-            };
-            let breaks = self.breaks.pop().map(|b| b.1).unwrap_or_default();
-            if next == head {
-                self.loops.pop();
-                self.heads.insert(s, head);
-                let ids = &mut self.ids;
-                self.st = breaks.into_iter().fold(exit, |a, b| a.merge(b, ids));
-                return false;
-            }
+            frame.breaks.clear();
             head = next;
         }
     }
@@ -497,6 +502,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
@@ -514,20 +520,28 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if matches!(base_v.ty, Some(Type::Slice(_)) | None) {
                         Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
                     }
-                    let (key, sweep) = self.index(index);
+                    let (mut key, sweep) = self.index(index);
                     let elem = match &base_v.ty {
                         Some(Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t)) => {
                             Some((**t).clone())
                         }
                         _ => None,
                     };
+                    let elem = fields
+                        .iter()
+                        .fold(elem, |ty, field| self.field_ty(ty.as_ref(), field));
+                    let projection: String = fields.iter().map(|f| format!(".{f}")).collect();
+                    key.push_str(&projection);
                     if let Some(ty) = elem.as_ref().filter(|_| base_v.replaces && sweep == 0) {
                         self.drop_at(
                             i,
                             &key,
                             ty,
                             s.span,
-                            &format!("the old value of `{array}[{}]`", index.to_source()),
+                            &format!(
+                                "the old value of `{array}[{}]{projection}`",
+                                index.to_source()
+                            ),
                         );
                     }
                     let var = self.st.var(i);
@@ -535,11 +549,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if holds_pointer(elem.as_ref()) {
                         write(&mut var.prov, &key, &v.prov, true);
                     }
-                    self.st.propagate_aliases(
-                        array,
-                        &v,
-                        holds_pointer(elem.as_ref()).then_some(ANY_INDEX),
-                    );
+                    let alias =
+                        holds_pointer(elem.as_ref()).then(|| format!("{ANY_INDEX}{projection}"));
+                    self.st.propagate_aliases(array, &v, alias.as_deref());
                 }
                 false
             }
@@ -570,13 +582,16 @@ impl<'t, 'a> Flow<'t, 'a> {
                 body,
                 ..
             } => self.looping(s, test_prefix, cond, body),
-            StmtKind::Break => {
-                if let Some(depth) = self.breaks.last().map(|b| b.0) {
+            StmtKind::Break | StmtKind::Continue => {
+                if let Some(depth) = self.loops.last().map(|frame| frame.depth) {
                     self.drop_from(depth, s.span);
                     let mut snap = self.st.clone();
                     snap.vars.truncate(depth);
-                    if let Some((_, states)) = self.breaks.last_mut() {
-                        states.push(snap);
+                    let frame = self.loops.last_mut().expect("active loop");
+                    if matches!(s.kind, StmtKind::Continue) {
+                        frame.continues.push(snap);
+                    } else {
+                        frame.breaks.push(snap);
                     }
                 }
                 true

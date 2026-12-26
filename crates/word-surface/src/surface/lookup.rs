@@ -383,6 +383,9 @@ impl SurfaceResolver {
             Type::Generic { name, args } => (name.as_str(), args.as_slice()),
             _ => return None,
         };
+        if tuple_arity(sname).is_some() {
+            return targs.get(field.parse::<usize>().ok()?).cloned();
+        }
         let decl = self.lookup_struct(sname)?;
         let mut subst = HashMap::new();
         for (tp, ta) in decl.type_params.iter().zip(targs.iter()) {
@@ -411,6 +414,7 @@ impl SurfaceResolver {
         variant: &str,
         type_args: &[Type],
         expected: Option<&Type>,
+        payload: Option<(&Expr, &super::LocalTypes)>,
     ) -> Option<Type> {
         let decl = self.lookup_enum(enum_name)?;
         let v = decl.variants.iter().find(|v| v.name == variant)?;
@@ -425,6 +429,14 @@ impl SurfaceResolver {
         };
         for (tp, ta) in decl.type_params.iter().zip(args.iter()) {
             subst.insert(tp.clone(), ta.clone());
+        }
+        if subst.len() < decl.type_params.len() {
+            if let Some((value, env)) = payload {
+                if matches!(&value.kind,ExprKind::StructLit { name,.. } if tuple_arity(name).is_some())
+                {
+                    self.infer_argument_params(raw_pty, value, env, &mut subst);
+                }
+            }
         }
         self.sanitize_expected_for_callee(
             substitute_type(raw_pty, &subst),
@@ -458,6 +470,6 @@ impl SurfaceResolver {
         else {
             return None;
         };
-        self.variant_payload_ty(enum_name, variant, type_args, scr_ty)
+        self.variant_payload_ty(enum_name, variant, type_args, scr_ty, None)
     }
 }

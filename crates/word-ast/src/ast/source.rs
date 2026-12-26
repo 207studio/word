@@ -66,16 +66,56 @@ impl ClosureExpr {
     }
 }
 
-fn block(body: &[Stmt]) -> String {
+fn projections(temp: &str, body: &[Stmt]) -> Option<(String, usize)> {
+    let n = unpack_arity(temp)?;
+    let mut names = Vec::new();
+    for (i, s) in body.get(..n)?.iter().enumerate() {
+        let StmtKind::Let { name, value, .. } = &s.kind else {
+            return None;
+        };
+        let ExprKind::FieldAccess(base, field) = &value.kind else {
+            return None;
+        };
+        if field != &i.to_string() || !matches!(&base.kind, ExprKind::Var(v) if v == temp) {
+            return None;
+        }
+        names.push(if name.starts_with("__word_ignore") {
+            "_"
+        } else {
+            name.as_str()
+        });
+    }
+    Some((format!("({})", names.join(", ")), n))
+}
+
+fn block(mut body: &[Stmt]) -> String {
     if body.is_empty() {
         return "{}".into();
     }
-    let statements = body
-        .iter()
-        .map(|s| statement(&s.kind))
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!("{{ {statements} }}")
+    let mut statements = Vec::new();
+    while let Some((s, rest)) = body.split_first() {
+        body = rest;
+        if let StmtKind::Let {
+            name,
+            ownership,
+            ty,
+            refinement,
+            value,
+        } = &s.kind
+        {
+            if let Some((pattern, n)) = projections(name, body) {
+                statements.push(format!(
+                    "{} = {}",
+                    binding(&pattern, *ownership, ty, refinement),
+                    value.to_source()
+                ));
+                body = &body[n..];
+                continue;
+            }
+        }
+        statements.push(statement(&s.kind));
+    }
+    format!("{{ {} }}", statements.join("; "))
 }
 
 pub(super) fn conditional(cond: &Expr, then_body: &[Stmt], else_body: Option<&[Stmt]>) -> String {
@@ -95,10 +135,16 @@ pub(super) fn matching(scrutinee: &Expr, arms: &[MatchArm]) -> String {
                 .pattern
                 .as_ref()
                 .map_or_else(|| "_".into(), Expr::to_source);
+            let mut body = arm.body.as_slice();
             if let Some(name) = &arm.binding {
-                pat.push_str(&format!("({name})"));
+                if let Some((pattern, n)) = projections(name, body) {
+                    pat.push_str(&pattern);
+                    body = &body[n..];
+                } else {
+                    pat.push_str(&format!("({name})"));
+                }
             }
-            format!("{pat} => {}", block(&arm.body))
+            format!("{pat} => {}", block(body))
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -150,9 +196,17 @@ fn statement(stmt: &StmtKind) -> String {
         } => format!("{target}.{} = {}", fields.join("."), value.to_source()),
         StmtKind::IndexAssign {
             array,
+            fields,
             index,
             value,
-        } => format!("{array}[{}] = {}", index.to_source(), value.to_source()),
+        } => {
+            let mut place = format!("{array}[{}]", index.to_source());
+            for field in fields {
+                place.push('.');
+                place.push_str(field);
+            }
+            format!("{place} = {}", value.to_source())
+        }
         StmtKind::If {
             cond,
             then_body,
@@ -192,6 +246,7 @@ fn statement(stmt: &StmtKind) -> String {
             format!("{text} {}", block(body))
         }
         StmtKind::Break => "break".into(),
+        StmtKind::Continue => "continue".into(),
         StmtKind::Return(value) => format!("ret {}", value.to_source()),
         StmtKind::Expr(value) => value.to_source(),
         StmtKind::Transition { var, new_state } => format!("transition {var} -> {new_state}"),

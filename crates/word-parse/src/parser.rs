@@ -10,6 +10,7 @@ use word_ast::ast::*;
 
 mod closures;
 mod ranges;
+mod tuples;
 
 pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
@@ -153,6 +154,7 @@ struct Declarations {
 enum OpenType {
     List { lt: usize, count: usize },
     Array,
+    Tuple,
 }
 
 pub fn fold_module_consts(
@@ -252,6 +254,7 @@ pub struct Parser {
     aliases: HashMap<String, (Type, Option<Expr>)>,
     struct_names: HashSet<String>,
     enum_names: HashSet<String>,
+    variant_names: HashMap<String, HashSet<String>>,
     generic_types: HashSet<String>,
     generic_fns: HashSet<String>,
     type_params: Vec<String>,
@@ -259,6 +262,7 @@ pub struct Parser {
     local_const_exprs: BTreeMap<String, ExprKind>,
     module_const_names: BTreeSet<String>,
     desugar_counter: usize,
+    tuples: BTreeMap<usize, Span>,
     allow_struct_lit: bool,
     allow_implies: bool,
     in_postcondition: bool,
@@ -367,6 +371,7 @@ impl Parser {
             aliases,
             struct_names,
             enum_names,
+            variant_names: HashMap::new(),
             generic_types,
             generic_fns,
             type_params: Vec::new(),
@@ -374,6 +379,7 @@ impl Parser {
             local_const_exprs: BTreeMap::new(),
             module_const_names: BTreeSet::new(),
             desugar_counter: 0,
+            tuples: BTreeMap::new(),
             allow_struct_lit: true,
             allow_implies: true,
             in_postcondition: false,
@@ -512,6 +518,11 @@ impl Parser {
                     i += 1;
                 }
                 TokenKind::LParen if self.kind_at(i + 1) == Some(&TokenKind::RParen) => i += 2,
+                TokenKind::LParen => {
+                    open.push(OpenType::Tuple);
+                    i += 1;
+                    continue;
+                }
                 TokenKind::Ident(_) => {
                     i = self.scan_type_head(i);
                     if self.kind_at(i) == Some(&TokenKind::Lt) {
@@ -523,6 +534,20 @@ impl Parser {
                 _ => return None,
             }
             loop {
+                if matches!(open.last(), Some(OpenType::Tuple)) {
+                    if self.kind_at(i) == Some(&TokenKind::Comma) {
+                        i += 1;
+                        if self.kind_at(i) != Some(&TokenKind::RParen) {
+                            break;
+                        }
+                    }
+                    if self.kind_at(i) != Some(&TokenKind::RParen) {
+                        return None;
+                    }
+                    i += 1;
+                    open.pop();
+                    continue;
+                }
                 let Some(OpenType::List { count, .. }) = open.last_mut() else {
                     i = self.scan_array_tail(i)?;
                     open.pop();
@@ -854,10 +879,26 @@ impl Parser {
 
     fn scan_declarations(&mut self, unit: usize, found: &mut Declarations) {
         let mut declared = HashSet::new();
+        let mut variants = None;
         for (at, w) in self.tokens.windows(2).enumerate() {
+            if w[0].kind == TokenKind::RBrace {
+                variants = None;
+            }
             let TokenKind::Ident(name) = &w[1].kind else {
                 continue;
             };
+            if w[0].kind == TokenKind::Enum {
+                variants = Some(self.variant_names.entry(name.clone()).or_default());
+            } else if matches!(w[0].kind, TokenKind::LBrace | TokenKind::Comma)
+                && self
+                    .tokens
+                    .get(at + 2)
+                    .is_some_and(|t| t.kind == TokenKind::LParen)
+            {
+                if let Some(names) = &mut variants {
+                    names.insert(name.clone());
+                }
+            }
             if w[0].kind == TokenKind::Const {
                 found.consts.push(PendingConst {
                     unit,
@@ -1136,7 +1177,10 @@ impl Parser {
                 .any(|s| s.defaults.iter().any(Option::is_some));
         if self.tokens.iter().any(|t| t.kind == TokenKind::Question) {
             word_surface::resolve_names_and_defaults(&mut program)?;
-        } else if word_surface::program_has_control_exprs(&program) || has_const_defaults {
+        } else if word_surface::program_has_control_exprs(&program)
+            || has_const_defaults
+            || !self.tuples.is_empty()
+        {
             word_surface::resolve_surface(&mut program)?;
         }
         Ok(program)
@@ -1153,7 +1197,7 @@ impl Parser {
     fn reject_reserved_tokens(&self) -> Result<(), String> {
         for token in &self.tokens {
             match &token.kind {
-                TokenKind::Ident(name) if name.starts_with("__") => {
+                TokenKind::Ident(name) if name.contains("__") => {
                     reject_reserved_ident(name, token.span)?
                 }
                 _ => {}
@@ -1327,6 +1371,7 @@ impl Parser {
         }
 
         self.finish_node();
+        structs.extend(self.tuple_declarations());
         Ok(Program {
             imports,
             uses,
@@ -1416,11 +1461,19 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         let mut fields = Vec::new();
         let mut defaults = Vec::new();
+        let mut field_ranges = Vec::new();
         while self.peek().kind != TokenKind::RBrace {
             let (fname, fspan) = self.expect_ident()?;
             reject_reserved_ident(&fname, fspan)?;
             self.expect(TokenKind::Colon)?;
-            let fty = self.parse_unrefined_type("struct field")?;
+            let (fty, range) = self.parse_type_with_opt_refinement(Subject::Binding(()))?;
+            if range.as_ref().is_some_and(|r| r.range_spec().is_none()) {
+                return Err(format!(
+                    "line {}:{}: struct field refinement must be a single integer range",
+                    fspan.line, fspan.col
+                ));
+            }
+            field_ranges.push(range);
             let default_expr = if self.peek().kind == TokenKind::Eq {
                 self.advance();
                 Some(self.parse_expr()?)
@@ -1479,6 +1532,7 @@ impl Parser {
             name,
             fields,
             defaults,
+            field_ranges,
             is_opaque,
             models,
             invariants,
@@ -1510,10 +1564,7 @@ impl Parser {
                 ));
             }
             let payload = if self.peek().kind == TokenKind::LParen {
-                self.advance();
-                let payload_ty = self.parse_unrefined_type("enum variant payload")?;
-                self.expect(TokenKind::RParen)?;
-                Some(payload_ty)
+                Some(self.parenthesized_type(true)?)
             } else {
                 None
             };
@@ -1658,11 +1709,7 @@ impl Parser {
                 self.advance();
                 (Type::Bool, None)
             }
-            TokenKind::LParen => {
-                self.advance();
-                self.expect(TokenKind::RParen)?;
-                (Type::Unit, None)
-            }
+            TokenKind::LParen => (self.parenthesized_type(false)?, None),
             TokenKind::LBracket => {
                 self.advance();
                 let elem = self.parse_unrefined_type("array element type")?;
@@ -2365,7 +2412,10 @@ impl Parser {
                     name: name.to_string(),
                     args: copy_types(type_args),
                 }
-            } else if self.generic_types.contains(last) {
+            } else if self.generic_types.contains(last)
+                || tuple_arity(name).is_some()
+                || name.is_empty()
+            {
                 Type::Infer
             } else {
                 ty(name.to_string())
@@ -2409,40 +2459,24 @@ impl Parser {
         }
     }
 
-    fn parse_match_pattern(&mut self) -> Result<(Option<Expr>, Option<String>), String> {
+    fn parse_match_pattern(&mut self) -> Result<Option<Expr>, String> {
         if self.peek().kind == TokenKind::Dot {
             let start_span = self.advance().span;
             let (variant, _) = self.expect_ident()?;
-            let binding = if self.peek().kind == TokenKind::LParen {
-                self.advance();
-                let (bind_ident, bspan) = self.expect_ident()?;
-                reject_reserved_ident(&bind_ident, bspan)?;
-                self.expect(TokenKind::RParen)?;
-                if bind_ident == "_" {
-                    None
-                } else {
-                    Some(bind_ident)
-                }
-            } else {
-                None
-            };
-            return Ok((
-                Some(Expr {
-                    kind: ExprKind::EnumVariant {
-                        enum_name: String::new(),
-                        variant,
-                        payload: None,
-                        type_args: Vec::new(),
-                    },
-                    span: start_span,
-                }),
-                binding,
-            ));
+            return Ok(Some(Expr {
+                kind: ExprKind::EnumVariant {
+                    enum_name: String::new(),
+                    variant,
+                    payload: None,
+                    type_args: Vec::new(),
+                },
+                span: start_span,
+            }));
         }
         if let TokenKind::Ident(ref s) = self.peek().kind {
             if s == "_" {
                 self.advance();
-                return Ok((None, None));
+                return Ok(None);
             }
             let generic_path = matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Lt))
                 && self
@@ -2484,31 +2518,15 @@ impl Parser {
                 }
                 let variant = segments.pop().unwrap();
                 let enum_name = segments.join("::");
-                let binding = if self.peek().kind == TokenKind::LParen {
-                    self.advance();
-                    let (bind_ident, bspan) = self.expect_ident()?;
-                    reject_reserved_ident(&bind_ident, bspan)?;
-                    self.expect(TokenKind::RParen)?;
-                    if bind_ident == "_" {
-                        None
-                    } else {
-                        Some(bind_ident)
-                    }
-                } else {
-                    None
-                };
-                return Ok((
-                    Some(Expr {
-                        kind: ExprKind::EnumVariant {
-                            enum_name,
-                            variant,
-                            payload: None,
-                            type_args,
-                        },
-                        span: start_span,
-                    }),
-                    binding,
-                ));
+                return Ok(Some(Expr {
+                    kind: ExprKind::EnumVariant {
+                        enum_name,
+                        variant,
+                        payload: None,
+                        type_args,
+                    },
+                    span: start_span,
+                }));
             }
         }
         let saved_implies = self.allow_implies;
@@ -2516,7 +2534,7 @@ impl Parser {
         let expr_res = self.parse_expr_no_struct();
         self.allow_implies = saved_implies;
         let expr = expr_res?;
-        Ok((Some(expr), None))
+        Ok(Some(expr))
     }
 
     fn parse_match_expr_arms(&mut self) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
@@ -2526,19 +2544,15 @@ impl Parser {
         let mut arms = Vec::new();
         let mut first_ty = None;
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let (pattern, binding) = self.parse_match_pattern()?;
+            let pattern = self.match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
-            let body = self.with_move_binding(binding.as_deref() == Some("move"), |parser| {
+            let body = self.with_move_binding(pattern.binds_move(), |parser| {
                 parser.parse_value_arm(&mut first_ty)
             })?;
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
-            arms.push(MatchArm {
-                pattern,
-                binding,
-                body,
-            });
+            arms.push(pattern.arm(body));
         }
         self.expect(TokenKind::RBrace)?;
         Ok((scrutinee, arms, first_ty))
@@ -2574,7 +2588,7 @@ impl Parser {
             TokenKind::Match => Self::parse_match_stmt,
             TokenKind::While => Self::parse_while,
             TokenKind::For => Self::parse_for,
-            TokenKind::Break => Self::parse_break,
+            TokenKind::Break | TokenKind::Continue => Self::parse_loop_exit,
             TokenKind::Ret if !self.in_postcondition => Self::parse_return,
             TokenKind::Transition => Self::parse_transition,
             TokenKind::Consume => Self::parse_consume,
@@ -2583,7 +2597,7 @@ impl Parser {
         };
         self.start_node();
         let mut stmts = parse(self, span)?;
-        if self.peek().kind == TokenKind::Question
+        if self.has_control_postfix()
             && matches!(
                 stmts.as_slice(),
                 [Stmt {
@@ -2623,6 +2637,9 @@ impl Parser {
             }
             _ => Ownership::Copy,
         };
+        if self.peek().kind == TokenKind::LParen {
+            return self.unpack_let(span, ownership);
+        }
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
         let (explicit_ty, refinement) = if self.peek().kind == TokenKind::Colon {
@@ -2637,7 +2654,7 @@ impl Parser {
         let value = if self.peek().kind == TokenKind::Match {
             let start = self.peek().span;
             let (scrutinee, arms, first_ty) = self.parse_match_expr_arms()?;
-            if self.peek().kind != TokenKind::Question {
+            if !self.has_control_postfix() {
                 let ty = explicit_ty.unwrap_or_else(|| first_ty.unwrap_or(Type::Infer));
                 let ownership = if ty.is_linear() && ownership == Ownership::Copy {
                     Ownership::Own
@@ -2718,10 +2735,10 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let (pattern, binding) = self.parse_match_pattern()?;
+            let pattern = self.match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
             let outer_move = self.move_bound;
-            self.move_bound |= binding.as_deref() == Some("move");
+            self.move_bound |= pattern.binds_move();
             let body = if self.peek().kind == TokenKind::LBrace {
                 self.parse_block()?
             } else {
@@ -2736,11 +2753,7 @@ impl Parser {
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
-            arms.push(MatchArm {
-                pattern,
-                binding,
-                body,
-            });
+            arms.push(pattern.arm(body));
         }
         self.expect(TokenKind::RBrace)?;
         Ok(vec![Stmt {
@@ -2836,12 +2849,13 @@ impl Parser {
         ))
     }
 
-    fn parse_break(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
-        self.advance();
-        Ok(vec![Stmt {
-            kind: StmtKind::Break,
-            span,
-        }])
+    fn parse_loop_exit(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let kind = if self.advance().kind == TokenKind::Break {
+            StmtKind::Break
+        } else {
+            StmtKind::Continue
+        };
+        Ok(vec![Stmt { kind, span }])
     }
 
     fn parse_return(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -2849,7 +2863,7 @@ impl Parser {
         let val = if self.peek().kind == TokenKind::Match {
             let start = self.peek().span;
             let (scrutinee, mut arms, _) = self.parse_match_expr_arms()?;
-            if self.peek().kind != TokenKind::Question {
+            if !self.has_control_postfix() {
                 for arm in &mut arms {
                     if let Some(Stmt {
                         kind: StmtKind::Expr(e),
@@ -2911,53 +2925,49 @@ impl Parser {
         }])
     }
 
+    fn assignment_fields(&mut self, prefix: usize) -> Result<Option<Vec<String>>, String> {
+        let saved = self.pos;
+        let mut fields = Vec::new();
+        while self.peek().kind == TokenKind::Dot {
+            let at = self.advance().span;
+            self.check_chain(prefix + fields.len() + 1, "postfix expression", at)?;
+            fields.push(self.field_name()?.0);
+        }
+        if self.peek().kind == TokenKind::Eq {
+            self.advance();
+            Ok(Some(fields))
+        } else {
+            self.pos = saved;
+            Ok(None)
+        }
+    }
+
     fn parse_place_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         let TokenKind::Ident(name) = self.peek().kind.clone() else {
             return self.parse_expr_stmt(span);
         };
         reject_reserved_ident(&name, span)?;
-        if let Some(next) = self.peek_next().cloned() {
-            if next.kind == TokenKind::Eq {
-                self.advance();
-                self.advance();
-                let value = self.parse_expr()?;
-                return Ok(vec![Stmt {
-                    kind: StmtKind::Assign { name, value },
-                    span,
-                }]);
-            }
-            if next.kind == TokenKind::Dot {
+        match self.peek_next().map(|t| &t.kind) {
+            Some(TokenKind::Eq | TokenKind::Dot) => {
                 let saved = self.pos;
-                self.advance(); // ident
-                let mut fields = Vec::new();
-                let mut ok = true;
-                while self.peek().kind == TokenKind::Dot {
-                    self.advance(); // .
-                    match self.expect_ident() {
-                        Ok((field, _)) => fields.push(field),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok && !fields.is_empty() && self.peek().kind == TokenKind::Eq {
-                    self.advance(); // =
+                self.advance();
+                if let Some(fields) = self.assignment_fields(0)? {
                     let value = self.parse_expr()?;
-                    return Ok(vec![Stmt {
-                        kind: StmtKind::FieldAssign {
+                    let kind = if fields.is_empty() {
+                        StmtKind::Assign { name, value }
+                    } else {
+                        StmtKind::FieldAssign {
                             target: name,
                             fields,
                             value,
-                        },
-                        span,
-                    }]);
+                        }
+                    };
+                    return Ok(vec![Stmt { kind, span }]);
                 }
                 self.pos = saved;
             }
-            if next.kind == TokenKind::LBracket {
-                return self.parse_index_stmt(name, span);
-            }
+            Some(TokenKind::LBracket) => return self.parse_index_stmt(name, span),
+            _ => {}
         }
         self.parse_expr_stmt(span)
     }
@@ -2978,10 +2988,10 @@ impl Parser {
         let bracket = self.advance().span;
         let index = self.parse_expr_allow_struct()?;
         self.expect(TokenKind::RBracket)?;
-        let kind = if self.peek().kind == TokenKind::Eq {
-            self.advance();
+        let kind = if let Some(fields) = self.assignment_fields(1)? {
             let value = self.parse_expr()?;
             StmtKind::IndexAssign {
+                fields,
                 array: name,
                 index,
                 value,
@@ -3014,6 +3024,7 @@ impl Parser {
     }
 
     pub fn parse_complete_expr(&mut self) -> Result<Expr, String> {
+        self.reject_reserved_tokens()?;
         self.parse_expr_with_eof(true)
     }
 
@@ -3251,6 +3262,12 @@ impl Parser {
         }
     }
 
+    fn has_control_postfix(&self) -> bool {
+        self.peek().kind == TokenKind::Question
+            || (self.peek().kind == TokenKind::Dot
+                && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_))))
+    }
+
     fn parse_control_tail(&mut self, expr: Expr) -> Result<Expr, String> {
         let value = self.parse_postfix_tail(expr, 0)?;
         let value = self.parse_cast_tail(value)?;
@@ -3282,7 +3299,15 @@ impl Parser {
                 let span = self.advance().span;
                 count += 1;
                 self.check_chain(count, "postfix expression", span)?;
-                let (field, _) = self.expect_member_ident()?;
+                let numeric = matches!(self.peek().kind, TokenKind::Int(_));
+                let (field, _) = self.field_name()?;
+                if numeric && matches!(self.peek().kind, TokenKind::LParen | TokenKind::ColonColon)
+                {
+                    return Err(format!(
+                        "line {}:{}: tuple index is not a method name",
+                        span.line, span.col
+                    ));
+                }
                 let mut type_args = Vec::new();
                 if self.peek().kind == TokenKind::ColonColon
                     && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::Lt)
@@ -3390,6 +3415,9 @@ impl Parser {
             });
         }
         let inner = self.parse_expr_allow_struct()?;
+        if self.peek().kind == TokenKind::Comma {
+            return self.tuple_tail(inner, span);
+        }
         self.expect(TokenKind::RParen)?;
         Ok(inner)
     }
@@ -3514,6 +3542,7 @@ impl Parser {
             return self.parse_struct_lit(name, Vec::new(), span);
         }
         if self.peek().kind == TokenKind::Dot
+            && !matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_)))
             && (is_builtin_ns(&name) || self.intrinsic_call_ahead(&name))
         {
             return self.parse_intrinsic_path(name, span);
@@ -3546,17 +3575,25 @@ impl Parser {
         let full_path = segments.join("::");
         if self.peek().kind == TokenKind::LParen {
             let args = self.parse_call_args()?;
-            if args.len() == 1 {
+            if !args.is_empty() {
                 let variant_seg = segments.last().unwrap();
                 let type_seg = &segments[segments.len() - 2];
                 let enum_path = segments[..segments.len() - 1].join("::");
                 let is_known_enum = self.enum_names.contains(&enum_path);
-                let looks_like_enum =
-                    starts_with_ascii_upper(type_seg) && starts_with_ascii_upper(variant_seg);
-                if is_known_enum || looks_like_enum {
+                let looks_like_enum = starts_with_ascii_upper(type_seg)
+                    && starts_with_ascii_upper(variant_seg)
+                    && !self.struct_names.contains(&enum_path);
+                let declared = self
+                    .variant_names
+                    .get(&enum_path)
+                    .is_some_and(|names| names.contains(variant_seg));
+                if declared
+                    || looks_like_enum
+                    || (is_known_enum && (args.len() == 1 || starts_with_ascii_upper(variant_seg)))
+                {
                     let variant = segments.pop().unwrap();
                     let enum_name = segments.join("::");
-                    let payload = args.into_iter().next().unwrap();
+                    let payload = self.payload_expr(args, span)?;
                     return Ok(Expr {
                         kind: ExprKind::EnumVariant {
                             enum_name,
@@ -3639,14 +3676,8 @@ impl Parser {
     fn parse_contextual_variant(&mut self, span: Span) -> Result<Expr, String> {
         let (variant, _) = self.expect_ident()?;
         let payload = if self.peek().kind == TokenKind::LParen {
-            let mut args = self.parse_call_args()?;
-            if args.len() != 1 {
-                return Err(format!(
-                    "line {}:{}: contextual enum variant `.{}` takes exactly one payload",
-                    span.line, span.col, variant
-                ));
-            }
-            args.pop().map(Box::new)
+            let args = self.parse_call_args()?;
+            Some(Box::new(self.payload_expr(args, span)?))
         } else {
             None
         };
@@ -3724,7 +3755,9 @@ impl Parser {
     }
 
     fn intrinsic_call_ahead(&self, name: &str) -> bool {
-        matches!(name, "thread" | "atomic" | "sync" | "rt")
+        (matches!(name, "thread" | "atomic" | "sync" | "rt")
+            || (name == "fmt"
+                && matches!(self.kind_at(self.pos + 1),Some(TokenKind::Ident(s)) if s == "float_byte")))
             && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Ident(_)))
             && self.kind_at(self.pos + 2) == Some(&TokenKind::LParen)
     }
@@ -3742,7 +3775,14 @@ impl Parser {
                 return Err(error("expected one variant name after generic arguments"));
             }
             let last_seg = segments.last().unwrap().clone();
-            if !starts_with_ascii_upper(&last_seg) && self.peek().kind == TokenKind::LParen {
+            let declared = self
+                .variant_names
+                .get(&segments[..generic_at].join("::"))
+                .is_some_and(|names| names.contains(&last_seg));
+            if !declared
+                && !starts_with_ascii_upper(&last_seg)
+                && self.peek().kind == TokenKind::LParen
+            {
                 let args = self.parse_call_args()?;
                 return Ok(Expr {
                     kind: ExprKind::Call {
@@ -3755,11 +3795,8 @@ impl Parser {
             }
             let variant = segments.pop().unwrap();
             let payload = if self.peek().kind == TokenKind::LParen {
-                let mut args = self.parse_call_args()?;
-                if args.len() != 1 {
-                    return Err(error("enum variant takes exactly one payload"));
-                }
-                args.pop().map(Box::new)
+                let args = self.parse_call_args()?;
+                Some(Box::new(self.payload_expr(args, span)?))
             } else {
                 None
             };
@@ -3875,7 +3912,7 @@ fn literal(tok: Token) -> Result<Expr, String> {
 fn block_always_diverges(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
-            StmtKind::Return(_) | StmtKind::Break => return true,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
             StmtKind::If {
                 then_body,
                 else_body,
@@ -4067,6 +4104,8 @@ fn mangle_ty_arg(ty: &Type) -> String {
 fn reject_reserved_ident(name: &str, span: Span) -> Result<(), String> {
     let rule = if name.starts_with("__") {
         "starts with `__`, which is reserved for compiler-generated names"
+    } else if name.contains("__word_tuple") || name.contains("__word_unpack") {
+        "uses a reserved tuple identifier"
     } else if ["__i_", "__m_", "__a_", "__g_"]
         .iter()
         .any(|marker| name.contains(marker))

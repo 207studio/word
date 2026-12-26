@@ -323,3 +323,33 @@ fn computed_receivers_arrays_fields_and_indices_run_once_before_failure() {
         );
     }
 }
+
+#[test]
+fn checked_tuple_try_keeps_unpack_and_projections_adjacent() {
+    let src = source("fn f() { let (a,b) = fetch()? }");
+    let mut program = parsed(&src);
+    let origin = sites(&src)[0];
+    let tuple = Type::Generic {
+        name: "__word_tuple2".into(),
+        args: vec![Type::I64, Type::Bool],
+    };
+    let plans = [HashMap::from([(origin, plan(origin, tuple))])];
+    desugar_with_try(&mut program, &plans).unwrap();
+    let [checked, unpack, a, b] = program.functions[0].body.as_slice() else {
+        panic!()
+    };
+    let StmtKind::LetMatch { name: result, .. } = &checked.kind else {
+        panic!()
+    };
+    let StmtKind::Let { name, value, .. } = &unpack.kind else {
+        panic!()
+    };
+    assert_eq!(value.to_source(), *result);
+    assert_eq!(unpack_arity(name), Some(2));
+    for (i, stmt) in [a, b].into_iter().enumerate() {
+        let StmtKind::Let { value, .. } = &stmt.kind else {
+            panic!()
+        };
+        assert_eq!(value.to_source(), format!("{name}.{i}"));
+    }
+}

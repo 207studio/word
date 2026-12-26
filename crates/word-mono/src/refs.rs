@@ -104,7 +104,11 @@ impl Refs {
 
     pub(crate) fn struct_decl(&mut self, s: &StructDecl) {
         s.fields.iter().for_each(|(_, t)| self.ty(t));
-        s.defaults.iter().flatten().for_each(|d| self.expr(d));
+        s.defaults
+            .iter()
+            .chain(&s.field_ranges)
+            .flatten()
+            .for_each(|d| self.expr(d));
         s.models.iter().for_each(|m| {
             self.ty(&m.ty);
             self.expr(&m.expr);
@@ -185,7 +189,10 @@ impl Refs {
                     decreases.iter().for_each(|d| self.expr(d));
                     self.stmts(body);
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
     }

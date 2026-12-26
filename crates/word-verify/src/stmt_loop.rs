@@ -215,7 +215,8 @@ impl<'a> UnitCx<'_, 'a> {
         self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
         let mut freed_in_loop = freed_in_cond.clone();
         self.collect_freed_bufs_deep(f, body, &mut freed_in_loop, &mut resized);
-        let body_can_repeat = !stmts_always_exit_loop(body);
+        let body_can_repeat =
+            !stmts_always_exit_loop(body) || has_continue(body) || has_continue(test_prefix);
 
         let pre_linear = st.linear_state.clone();
         let pre_linear_keys: HashSet<String> = pre_linear.keys().cloned().collect();
@@ -236,6 +237,8 @@ impl<'a> UnitCx<'_, 'a> {
         body_st.break_states = Vec::new();
         body_st.active_loop_invs.push(Frame {
             ranges: pinned.clone(),
+            measure: None,
+            audit: Rc::new(None),
             written: invariants.to_vec(),
             roots: pre_loop_roots.clone(),
             plan: plan.clone(),
@@ -277,13 +280,16 @@ impl<'a> UnitCx<'_, 'a> {
             }
             value
         });
-        let audit = self.loop_audit(f, stmt, &body_st);
+        let audit = Rc::new(self.loop_audit(f, stmt, &body_st));
+        let frame = body_st.active_loop_invs.last_mut().unwrap();
+        frame.audit = audit.clone();
+        frame.measure = decreases.cloned().zip(dec_before.clone());
         let header = body_st.clone();
         if self.verify_block(f, test_prefix, &mut body_st, fn_ret_ty) {
-            self.loop_audit_end(f, audit);
+            self.loop_audit_end(f, &audit);
             body_st.active_loop_invs.pop();
             body_st.drop_scoped_locals(&pre_loop_roots);
-            let returns = body_st.break_states.is_empty();
+            let returns = body_st.break_states.iter().all(|br| br.continuing);
             body_st.break_states = std::mem::take(&mut st.break_states);
             *st = body_st;
             return returns;
@@ -321,8 +327,6 @@ impl<'a> UnitCx<'_, 'a> {
         let bottom = crate::loops::bottom_exit(cond, body);
         let iteration = bottom.as_ref().map_or(body.as_slice(), |b| b.prefix);
         let body_returns = self.verify_block(f, iteration, &mut body_st, fn_ret_ty);
-        body_st.active_loop_invs.pop();
-
         let mut exit_st = None;
         if let (Some(bottom), false) = (&bottom, body_returns) {
             let meaning = self.eval_condition(f, bottom.exit, &mut body_st);
@@ -367,18 +371,17 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
 
-            for name in &pinned {
-                self.check_stored_range(f, &mut body_st, name, &stmt.span);
-            }
-            self.loop_audit_edge(f, &audit, &body_st, &pre_loop_roots);
-            self.check_candidates(f, &mut body_st, &plan, &stmt.span, "E_LOOP_INV_PRESERVE");
-            let measure = decreases.zip(dec_before);
-            self.check_loop_preservation(f, &mut body_st, (invariants, measure), &pre_loop_roots);
+            self.check_back_edge(f, &mut body_st, &stmt.span);
         }
+        body_st.active_loop_invs.pop();
 
-        self.loop_audit_end(f, audit);
+        self.loop_audit_end(f, &audit);
+        let header_freed = header.freed_bufs.clone();
+        let outer_bufs: HashSet<_> = st.buf_caps.keys().cloned().collect();
         if bottom.is_none() {
-            let mut out = if !body_st.break_states.is_empty() || stmts_contain_break(body) {
+            let mut out = if body_st.break_states.iter().any(|br| !br.continuing)
+                || stmts_contain_break(body)
+            {
                 if guard_writes
                     || !freed_in_cond.is_empty()
                     || header
@@ -406,6 +409,21 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         for br in &body_st.break_states {
+            let edge = if br.continuing { "continue" } else { "break" };
+            if br.continuing {
+                for buf in br.freed_bufs.difference(&header_freed) {
+                    if outer_bufs.contains(buf) {
+                        self.emit_fn_diag(
+                            f,
+                            "E_USE_AFTER_FREE",
+                            &stmt.span,
+                            format!("loop releases outer buffer `{buf}` before continue"),
+                            None,
+                            "release the buffer after the loop".into(),
+                        );
+                    }
+                }
+            }
             for (var, (rname, own, status)) in &br.linear_state {
                 if !pre_linear_keys.contains(var) {
                     if *own == Ownership::Own {
@@ -414,9 +432,9 @@ impl<'a> UnitCx<'_, 'a> {
                                 f,
                                 "E_RESOURCE_LEAK",
                                 &stmt.span,
-                                format!("linear resource leak on `break`: `{}: {}@{}` was not consumed before breaking", var, rname, cur_s),
-                                Some(format!("linear resource {} consumed before break", var)),
-                                format!("consume `{}` before `break`", var),
+                                format!("linear resource leak on `{edge}`: `{}: {}@{}` was not consumed before `{edge}`", var, rname, cur_s),
+                                Some(format!("linear resource {} consumed before {edge}", var)),
+                                format!("consume `{}` before `{edge}`", var),
                             );
                         }
                     }
@@ -426,9 +444,9 @@ impl<'a> UnitCx<'_, 'a> {
                             f,
                             "E_LINEAR_LOOP_VIOLATION",
                             &stmt.span,
-                            format!("outer linear resource '{}' changed state before `break` ({:?} -> {:?})", var, pre_stat, status),
+                            format!("outer linear resource '{}' changed state before `{edge}` ({:?} -> {:?})", var, pre_stat, status),
                             Some(format!("loop preserves linear state of {}", var)),
-                            format!("preserve outer resource '{}' state across loop breaks", var),
+                            format!("preserve outer resource '{}' state across loop {edge} edges", var),
                         );
                     }
                 }
@@ -544,6 +562,7 @@ impl<'a> UnitCx<'_, 'a> {
                     out.mark_buf_freed(b);
                 }
             }
+            out.active_loop_invs.pop();
             out.drop_scoped_locals(&st.var_types.keys().cloned().collect());
             out.proven_obligations = st.proven_obligations;
             out.eliminated_bounds_checks = st.eliminated_bounds_checks;
@@ -555,6 +574,28 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         false
+    }
+
+    pub(crate) fn check_back_edge(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        span: &Span,
+    ) -> bool {
+        let Some(frame) = st.active_loop_invs.last().cloned() else {
+            return false;
+        };
+        for name in &frame.ranges {
+            self.check_stored_range(f, st, name, span);
+        }
+        self.loop_audit_edge(f, &frame.audit, st, &frame.roots);
+        self.check_candidates(f, st, &frame.plan, span, "E_LOOP_INV_PRESERVE");
+        let measure = frame
+            .measure
+            .as_ref()
+            .map(|(expr, before)| (expr, before.clone()));
+        self.check_loop_preservation(f, st, (&frame.written, measure), &frame.roots);
+        true
     }
 
     fn check_loop_preservation(
@@ -650,6 +691,16 @@ impl<'a> UnitCx<'_, 'a> {
             self.assume_invariants_along(st, v);
         }
     }
+}
+
+fn has_continue(body: &[Stmt]) -> bool {
+    body.iter().any(|stmt| match &stmt.kind {
+        StmtKind::Continue => true,
+        StmtKind::While { .. } => false,
+        _ => word_cap::items::child_blocks(stmt)
+            .into_iter()
+            .any(has_continue),
+    })
 }
 
 fn stmts_always_exit_loop(stmts: &[Stmt]) -> bool {

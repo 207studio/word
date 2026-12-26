@@ -108,9 +108,9 @@ impl<'a> UnitCx<'_, 'a> {
                 .map(|fs| fs.into_iter().map(|(_, t, _)| t).collect())
         };
         let invariants = |n: &str| {
-            self.types
-                .struct_decl("", n)
-                .is_some_and(|d| !d.invariants.is_empty())
+            self.types.struct_decl("", n).is_some_and(|d| {
+                !d.invariants.is_empty() || d.field_ranges.iter().any(Option::is_some)
+            })
         };
         self.shapes.of(
             name,

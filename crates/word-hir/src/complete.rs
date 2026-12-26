@@ -161,6 +161,7 @@ impl Scan {
                 .defaults
                 .iter()
                 .flatten()
+                .chain(s.field_ranges.iter().flatten())
                 .chain(s.models.iter().filter_map(|m| m.expr.as_ref()))
                 .chain(&s.invariants);
             self.tree(item, exprs.map(Node::Expr));

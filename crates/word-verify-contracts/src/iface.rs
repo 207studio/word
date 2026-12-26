@@ -230,10 +230,12 @@ fn rename_block(
                 value: rename_vars_in_expr(value, &cur),
             },
             StmtKind::IndexAssign {
+                fields,
                 array,
                 index,
                 value,
             } => StmtKind::IndexAssign {
+                fields: fields.clone(),
                 array: cur.get(array).cloned().unwrap_or_else(|| array.clone()),
                 index: rename_vars_in_expr(index, &cur),
                 value: rename_vars_in_expr(value, &cur),

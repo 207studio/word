@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use word_ast::{Expr, FnDecl, Span, Stmt};
 use word_smt::{Formula, LinExpr, ProveErr, SolverConfig};
 
+#[derive(Debug)]
 pub enum Property {
     Invariant(Expr),
     Measure(Expr),
@@ -41,6 +42,7 @@ pub(crate) fn force_unknown() -> bool {
     REPLAY.get().is_some_and(|r| r.force_unknown)
 }
 
+#[derive(Debug)]
 pub(crate) struct Audit {
     location: String,
     span: Span,
@@ -195,7 +197,7 @@ impl UnitCx<'_, '_> {
         audit.edge_checked.set(true);
     }
 
-    pub(crate) fn loop_audit_end(&mut self, f: &FnDecl, audit: Option<Audit>) {
+    pub(crate) fn loop_audit_end(&mut self, f: &FnDecl, audit: &Option<Audit>) {
         let Some(audit) = audit else { return };
         if !audit.measures.is_empty() && !(audit.guard_checked.get() && audit.edge_checked.get()) {
             self.replay_error(f, &audit.span, "missing rank obligation");

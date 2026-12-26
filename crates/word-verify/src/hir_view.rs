@@ -132,7 +132,10 @@ fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
             out.extend(stmt_nodes(body));
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => out.push(Node::Expr(e)),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        StmtKind::Continue
+        | StmtKind::Break
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => {}
     }
 }
 

@@ -335,7 +335,11 @@ impl<'a> FnLowerCtx<'a> {
             } else if let (true, Some(ty), Some(addr)) = (splits, &droppable, scrut_addr) {
                 self.register_droppable(Place::Ptr(addr), ty.clone(), None);
             }
-            self.lower_match_arm_body(&arm.body, let_target)?;
+            let body = match &arm.binding {
+                Some(name) => self.lower_unpack(name, &arm.body)?,
+                None => &arm.body,
+            };
+            self.lower_match_arm_body(body, let_target)?;
             self.emit_exit(
                 self.scopes.len() - 1,
                 self.exits.index.arm(arm),

@@ -136,9 +136,12 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        let projected_borrow = matches!(&value.kind, ExprKind::FieldAccess(base, _)
+            if matches!(&base.kind, ExprKind::Var(temp) if unpack_arity(temp).is_some() && st.var_ownership.get(temp) == Some(&Ownership::View)))
+            && self.drop_info.is_move_only(&eff_ty);
         let eff_own = if eff_ty.is_linear() && ownership == Ownership::Copy {
             Ownership::Own
-        } else if matches!(eff_ty, Type::Slice(_)) && val_info.is_view {
+        } else if projected_borrow || matches!(eff_ty, Type::Slice(_)) && val_info.is_view {
             Ownership::View
         } else {
             ownership
@@ -763,7 +766,7 @@ impl<'a> UnitCx<'_, 'a> {
                     "E_TYPE_MISMATCH",
                     &stmt.span,
                     format!(
-                        "empty match arm in `let {}: {} = match ...` (expected expression or `ret`/`break`)",
+                        "empty match arm in `let {}: {} = match ...` (expected expression or `ret`/`break`/`continue`)",
                         name,
                         resolved_ty.display()
                     ),
@@ -807,12 +810,12 @@ impl<'a> UnitCx<'_, 'a> {
                             "E_TYPE_MISMATCH",
                             &last.span,
                             format!(
-                                "match arm in `let {}: {} = match ...` must end with a value expression or diverge (`ret`/`break`)",
+                                "match arm in `let {}: {} = match ...` must end with a value expression or diverge (`ret`/`break`/`continue`)",
                                 name,
                                 resolved_ty.display()
                             ),
                             None,
-                            format!("end the match arm with a `{}` expression or `ret`/`break`", resolved_ty.display()),
+                            format!("end the match arm with a `{}` expression or `ret`/`break`/`continue`", resolved_ty.display()),
                         );
                     }
                     last_div

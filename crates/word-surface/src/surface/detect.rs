@@ -33,7 +33,10 @@ pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
             ..
         } => stmts_have_control(test_prefix) || expr_has_control(cond) || stmts_have_control(body),
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_has_control(e),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => false,
     })
 }
 
@@ -72,9 +75,11 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         sites.expr(&c.value, Forbidden("a constant"))?;
     }
     for s in &program.structs {
+        sites.needs_surface |= tuple_arity(&s.name).is_some();
         for value in s.defaults.iter().flatten() {
             sites.expr(value, Forbidden("a struct default"))?;
         }
+        sites.specs(&[], s.field_ranges.iter().flatten())?;
         for inv in &s.invariants {
             sites.expr(inv, Forbidden("a struct invariant"))?;
         }
@@ -201,7 +206,10 @@ impl Sites {
                     self.specs(&[], invariants.iter().chain(decreases))?;
                     self.block(body, ctx)?;
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         Ok(())

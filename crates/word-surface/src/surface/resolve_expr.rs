@@ -4,6 +4,15 @@ use word_ast::ast::*;
 
 use super::{elem_ty, enum_name_and_args, substitute_type, CallSite, SurfaceResolver};
 
+fn incomplete(ty: &Type) -> bool {
+    match ty {
+        Type::Infer => true,
+        Type::Generic { args, .. } => args.iter().any(incomplete),
+        Type::Array(t, _) | Type::Slice(t) | Type::NamedArray(t, _) => incomplete(t),
+        _ => false,
+    }
+}
+
 impl SurfaceResolver {
     pub(super) fn resolve_closure(
         &self,
@@ -65,7 +74,8 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                expr.kind = self.resolve_method_call(receiver, method, args, type_args, &site)?;
+                expr.kind =
+                    self.resolve_method_call(receiver, method, args, type_args, expected, &site)?;
             }
             ExprKind::Call {
                 callee,
@@ -102,8 +112,23 @@ impl SurfaceResolver {
                     }
                 }
                 if let Some(p) = payload {
-                    let p_exp = self.variant_payload_ty(enum_name, variant, type_args, expected);
+                    let p_exp = self.variant_payload_ty(
+                        enum_name,
+                        variant,
+                        type_args,
+                        expected,
+                        Some((p, env)),
+                    );
                     self.resolve_expr(p, p_exp.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
+                    if let Some(Type::Generic { name, .. }) = &p_exp {
+                        if let Some(n) = tuple_arity(name) {
+                            super::resolve_stmt::require_tuple(
+                                self.infer_expr_ty(p, env).as_ref(),
+                                n,
+                                p.span,
+                            )?;
+                        }
+                    }
                 }
             }
             ExprKind::BinOp(_, _, _) => {
@@ -178,6 +203,28 @@ impl SurfaceResolver {
                 fields,
                 type_args,
             } => {
+                if let Some(n) = tuple_arity(name) {
+                    super::resolve_stmt::require_tuple(expected, n, span)?;
+                    let context = match expected {
+                        Some(Type::Generic { name: target, args })
+                            if target == name && args.len() == n =>
+                        {
+                            args.as_slice()
+                        }
+                        _ => &[],
+                    };
+                    if type_args.is_empty() && !context.iter().any(incomplete) {
+                        type_args.extend_from_slice(context);
+                    }
+                    for (i, (_, value)) in fields.iter_mut().enumerate() {
+                        let target = type_args
+                            .get(i)
+                            .or_else(|| context.get(i))
+                            .filter(|t| **t != Type::Infer);
+                        self.resolve_expr(value, target, fn_ret_ty, env, bounds, crate_name)?;
+                    }
+                    return Ok(());
+                }
                 let decl = self.lookup_struct(name).cloned();
                 let mut subst = HashMap::new();
                 if let Some(ref s) = decl {
@@ -218,7 +265,23 @@ impl SurfaceResolver {
             | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
             ExprKind::Try(inner) => {
-                self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
+                let target = match fn_ret_ty {
+                    Type::Generic { name, args }
+                        if super::strip_qualifier(name) == "Result"
+                            && args.len() == 2
+                            && matches!(
+                                inner.kind,
+                                ExprKind::MethodCall { .. } | ExprKind::Call { .. }
+                            ) =>
+                    {
+                        Some(Type::Generic {
+                            name: name.clone(),
+                            args: vec![expected.cloned().unwrap_or(Type::Infer), args[1].clone()],
+                        })
+                    }
+                    _ => None,
+                };
+                self.resolve_expr(inner, target.as_ref(), fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::IfExpr {
                 cond,
@@ -260,7 +323,7 @@ impl SurfaceResolver {
                         )?;
                     }
                     let mut arm_env = env.clone();
-                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
                     self.resolve_match_arm_body(
                         &mut arm.body,
                         &mut arm_env,

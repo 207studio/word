@@ -1137,7 +1137,7 @@ impl<'a> Interpreter<'a> {
         vals: &mut Vec<Option<i64>>,
     ) -> Result<(), String> {
         match kind {
-            IntrinsicKind::IoWriteStr => {
+            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 if args.len() != 2 {
                     return Err(format!(
                         "interpreter: IoWriteStr expects 2 args, got {}",

@@ -184,6 +184,7 @@ fn crate_abi_hash_invariance_and_invalidation() {
             ("len".to_string(), Type::I64),
             ("tag".to_string(), Type::U8),
         ],
+        field_ranges: Vec::new(),
         defaults: vec![Some(int_expr(0)), None],
         span: sp(),
         type_params: Vec::new(),
@@ -364,6 +365,7 @@ fn proof_unit_hash_covers_referenced_defs_new_ast_and_fail_closed_callees() {
             ),
             ("status".to_string(), Type::Enum("Status".to_string())),
         ],
+        field_ranges: Vec::new(),
         defaults: vec![None, None],
         span: sp(),
         type_params: Vec::new(),
@@ -648,6 +650,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
         crate_name: "cyc".to_string(),
         name: "NodeA".to_string(),
         fields: vec![("b".to_string(), Type::Struct("NodeB".to_string()))],
+        field_ranges: Vec::new(),
         defaults: vec![None],
         span: sp(),
         type_params: Vec::new(),
@@ -661,6 +664,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
         crate_name: "cyc".to_string(),
         name: "NodeB".to_string(),
         fields: vec![("a".to_string(), Type::Struct("NodeA".to_string()))],
+        field_ranges: Vec::new(),
         defaults: vec![None],
         span: sp(),
         type_params: Vec::new(),
@@ -856,6 +860,7 @@ fn struct_default_callee_collected_before_callees_section() {
         crate_name: "cfg".to_string(),
         name: "Config".to_string(),
         fields: vec![("port".to_string(), Type::I64)],
+        field_ranges: Vec::new(),
         defaults: vec![Some(Expr {
             kind: ExprKind::Call {
                 callee: "default_port".to_string(),
@@ -956,6 +961,7 @@ fn crate_abi_hash_transitively_hashes_referenced_consts_enums_defaults_and_contr
         crate_name: "lib".to_string(),
         name: "Opts".to_string(),
         fields: vec![("v".to_string(), Type::I64)],
+        field_ranges: Vec::new(),
         defaults: vec![Some(Expr {
             kind: ExprKind::Call {
                 callee: "def_val".to_string(),
@@ -1037,6 +1043,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
         crate_name: "ev".to_string(),
         name: "Delta".to_string(),
         fields: vec![("dx".to_string(), Type::I64)],
+        field_ranges: Vec::new(),
         defaults: vec![Some(int_expr(0))],
         span: sp(),
         type_params: Vec::new(),

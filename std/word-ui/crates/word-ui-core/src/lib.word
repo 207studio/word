@@ -42,27 +42,22 @@ pub struct Rect {
 }
 
 pub struct SafeArea {
-    top: i64,
-    right: i64,
-    bottom: i64,
-    left: i64
+    top: i64{0..=MAX_INSET},
+    right: i64{0..=MAX_INSET},
+    bottom: i64{0..=MAX_INSET},
+    left: i64{0..=MAX_INSET}
 }
 
 // Pure SMT-verified integer clamp.
 // Exposes linear range facts `lo <= ret <= hi` to callers with zero branch blowup.
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64{lo..=hi}
     req lo <= hi
-    ens ret >= lo && ret <= hi
 {
     ret min(max(x, lo), hi)
 }
 
 // Platform-appropriate default safe-area insets (logical px, pure data — zero OS syscalls).
 pub fn default_safe_area(platform: i64) -> SafeArea
-    ens ret.top >= 0 && ret.top <= MAX_INSET
-    ens ret.right >= 0 && ret.right <= MAX_INSET
-    ens ret.bottom >= 0 && ret.bottom <= MAX_INSET
-    ens ret.left >= 0 && ret.left <= MAX_INSET
 {
     if platform == PlatformId::IOS {
         // iOS: Dynamic Island / notch top + home indicator bottom
@@ -90,8 +85,6 @@ pub fn default_safe_area(platform: i64) -> SafeArea
 pub fn apply_safe_area(view vp: Rect, view sa: SafeArea) -> Rect
     req vp.x >= 0 && vp.x <= MAX_COORD && vp.y >= 0 && vp.y <= MAX_COORD
     req vp.w >= 0 && vp.w <= MAX_COORD && vp.h >= 0 && vp.h <= MAX_COORD
-    req sa.top >= 0 && sa.top <= MAX_INSET && sa.right >= 0 && sa.right <= MAX_INSET
-    req sa.bottom >= 0 && sa.bottom <= MAX_INSET && sa.left >= 0 && sa.left <= MAX_INSET
     ens ret.x >= vp.x && ret.y >= vp.y
     ens ret.w >= 0 && ret.w <= vp.w
     ens ret.h >= 0 && ret.h <= vp.h
@@ -113,13 +106,9 @@ pub fn apply_safe_area(view vp: Rect, view sa: SafeArea) -> Rect
 // Deterministic vertical stack placement for item `index`.
 // SMT-proven: non-negative placement, overflow-free vertical accumulation,
 // non-negative width bounded by container, exact item height.
-pub fn vstack_item(view container: Rect, pad: i64, gap: i64, item_h: i64, index: i64) -> Rect
+pub fn vstack_item(view container: Rect, pad: i64{0..=10000}, gap: i64{0..=10000}, item_h: i64{0..=10000}, index: i64{0..=1000}) -> Rect
     req container.x >= 0 && container.x <= MAX_COORD && container.y >= 0 && container.y <= MAX_COORD
     req container.w >= 0 && container.w <= MAX_COORD && container.h >= 0 && container.h <= MAX_COORD
-    req pad >= 0 && pad <= 10000
-    req gap >= 0 && gap <= 10000
-    req item_h >= 0 && item_h <= 10000
-    req index >= 0 && index <= 1000
     ens ret.x >= container.x && ret.y >= container.y
     ens ret.x >= 0 && ret.y >= 0
     ens ret.w >= 0 && ret.w <= container.w
@@ -127,10 +116,7 @@ pub fn vstack_item(view container: Rect, pad: i64, gap: i64, item_h: i64, index:
 {
     let ix = container.x + pad
     let step = item_h + gap
-    let y_off = 0
-    for k in 0..index inv y_off >= 0 && y_off <= k * 20000 {
-        y_off = y_off + step
-    }
+    let y_off = index * step
     let iy = container.y + pad + y_off
     let iw = max(container.w - (pad + pad), 0)
     let out = Rect { x: ix, y: iy, w: iw, h: item_h }
@@ -139,11 +125,9 @@ pub fn vstack_item(view container: Rect, pad: i64, gap: i64, item_h: i64, index:
 
 // Computes the right pane of a horizontal two-pane split (e.g. sidebar + main content).
 // SMT-proven: right pane always has non-negative width and stays within `container`.
-pub fn hstack_split(view container: Rect, left_w: i64, gap: i64) -> Rect
+pub fn hstack_split(view container: Rect, left_w: i64{0..=MAX_INSET}, gap: i64{0..=MAX_INSET}) -> Rect
     req container.x >= 0 && container.x <= MAX_COORD && container.y >= 0 && container.y <= MAX_COORD
     req container.w >= 0 && container.w <= MAX_COORD && container.h >= 0 && container.h <= MAX_COORD
-    req left_w >= 0 && left_w <= MAX_INSET
-    req gap >= 0 && gap <= MAX_INSET
     ens ret.x >= container.x && ret.y == container.y
     ens ret.w >= 0 && ret.w <= container.w
     ens ret.h == container.h

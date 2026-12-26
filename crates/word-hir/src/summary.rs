@@ -720,7 +720,10 @@ impl<'a> CallScope<'a> {
                         self.arm(a, callees, effects);
                     }
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
             if let StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } = &s.kind {
                 if self.local(name).is_some() {
@@ -1273,6 +1276,7 @@ fn scan_stmts_mut(
                 array,
                 index,
                 value,
+                ..
             } => {
                 if let Some(&i) = param_idx.get(array.as_str()) {
                     out.insert(i);
@@ -1344,7 +1348,7 @@ fn scan_stmts_mut(
                     out.insert(i);
                 }
             }
-            StmtKind::Break => {}
+            StmtKind::Break | StmtKind::Continue => {}
         }
     }
 }
@@ -1561,18 +1565,7 @@ fn infer_ro_expr_ty(
         ExprKind::Var(v) => var_tys.get(v).cloned(),
         ExprKind::FieldAccess(base, field) => {
             let bty = infer_ro_expr_ty(base, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
-            if matches!(bty, Type::Slice(_)) && field == "len" {
-                return Some(Type::I64);
-            }
-            let sn = match &bty {
-                Type::Struct(n) | Type::Generic { name: n, .. } => n.as_str(),
-                _ => return None,
-            };
-            types.struct_fields.get(sn).and_then(|fs| {
-                fs.iter()
-                    .find(|(k, _, _)| k == field)
-                    .map(|(_, t, _)| t.clone())
-            })
+            types.field_ty(&bty, field, crate_name)
         }
         ExprKind::Index(base, _) => {
             let bty = infer_ro_expr_ty(base, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
@@ -1582,15 +1575,37 @@ fn infer_ro_expr_ty(
             }
         }
         ExprKind::StructLit {
-            name, type_args, ..
-        } => Some(if type_args.is_empty() {
-            Type::Struct(name.clone())
-        } else {
-            Type::Generic {
-                name: name.clone(),
-                args: type_args.clone(),
-            }
-        }),
+            name,
+            type_args,
+            fields,
+        } => Some(
+            if type_args.is_empty() && word_ast::tuple_arity(name) == Some(fields.len()) {
+                crate::types::inferred_tuple(
+                    name,
+                    fields
+                        .iter()
+                        .map(|(_, value)| {
+                            infer_ro_expr_ty(
+                                value,
+                                crate_name,
+                                var_tys,
+                                types,
+                                fn_ret_tys,
+                                name_to_key,
+                            )
+                            .unwrap_or(Type::Infer)
+                        })
+                        .collect(),
+                )
+            } else if type_args.is_empty() {
+                Type::Struct(name.clone())
+            } else {
+                Type::Generic {
+                    name: name.clone(),
+                    args: type_args.clone(),
+                }
+            },
+        ),
         ExprKind::ArrayLit(xs) => {
             let first = xs.first()?;
             let el = infer_ro_expr_ty(first, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
@@ -1601,11 +1616,8 @@ fn infer_ro_expr_ty(
             Some(Type::Array(Box::new(el), *n))
         }
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
-            "slice.len" | "slice.load_u8" => Some(if callee == "slice.len" {
-                Type::I64
-            } else {
-                Type::U8
-            }),
+            "slice.len" | "fmt.float_byte" => Some(Type::I64),
+            "slice.load_u8" => Some(Type::U8),
             "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.from_array" => {
                 let a0 = args.first()?;
@@ -2326,6 +2338,7 @@ fn scan_ro_stmts(
                 array,
                 index,
                 value,
+                ..
             } => {
                 scan_ro_expr_calls(
                     index,

@@ -262,7 +262,10 @@ fn collect_stmt_calls(
                 collect_expr_calls(caller_crate, cond, scan, out);
                 collect_stmt_calls(caller_crate, body, scan, out);
             }
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }

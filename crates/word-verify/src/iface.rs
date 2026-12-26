@@ -331,7 +331,10 @@ fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> 
                 || stmts_call_other_generic_or_container(body, v)
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_calls_generic_or_container(e, v),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+        StmtKind::Continue
+        | StmtKind::Break
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => false,
     })
 }
 

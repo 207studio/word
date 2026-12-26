@@ -99,6 +99,7 @@ impl Scopes<'_> {
                 array,
                 index,
                 value,
+                ..
             } => {
                 self.expr(index);
                 self.expr(value);
@@ -132,7 +133,7 @@ impl Scopes<'_> {
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
             StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self.name(var, s.span),
-            StmtKind::Break => {}
+            StmtKind::Break | StmtKind::Continue => {}
         }
     }
 }

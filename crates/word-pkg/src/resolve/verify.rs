@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
-use word_ast::ast::{ConstDecl, Expr, ExprKind, Program};
+use word_ast::ast::{tuple_arity, ConstDecl, Expr, ExprKind, Program, StructDecl};
 use word_ast::sourcemap::SourceMap;
 
 use super::errors::span_error;
@@ -11,6 +11,14 @@ use crate::dce::{reachable, retain_live};
 use crate::ffi::unify_foreign_symbols;
 use crate::graph::WorkspaceGraph;
 use crate::{opaque, PkgError, PkgErrorCode};
+
+pub(super) fn extend_structs(into: &mut Vec<StructDecl>, more: Vec<StructDecl>) {
+    let mut tuples: HashSet<_> = into.iter().filter_map(|s| tuple_arity(&s.name)).collect();
+    into.extend(
+        more.into_iter()
+            .filter(|s| tuple_arity(&s.name).is_none_or(|arity| tuples.insert(arity))),
+    );
+}
 
 pub(super) fn extend_consts(into: &mut Vec<ConstDecl>, more: Vec<ConstDecl>) {
     let seen: HashSet<String> = into.iter().map(|c| c.name.clone()).collect();
@@ -91,7 +99,7 @@ pub(super) fn build_verify_program(
 
         extend_consts(&mut upstream.consts, dep_own.consts);
         upstream.resources.extend(dep_own.resources);
-        upstream.structs.extend(dep_own.structs);
+        extend_structs(&mut upstream.structs, dep_own.structs);
         upstream.enums.extend(dep_own.enums);
         upstream.type_aliases.extend(dep_own.type_aliases);
         upstream.ifaces.extend(dep_own.ifaces);
@@ -116,7 +124,7 @@ pub(super) fn build_verify_program(
     let upstream_drops = prog.drops.len();
     prog.consts.extend(own_program.consts.clone());
     prog.resources.extend(own_program.resources.clone());
-    prog.structs.extend(own_program.structs.clone());
+    extend_structs(&mut prog.structs, own_program.structs.clone());
     prog.enums.extend(own_program.enums.clone());
     prog.type_aliases.extend(own_program.type_aliases.clone());
     prog.ifaces.extend(own_program.ifaces.clone());
@@ -177,7 +185,7 @@ pub(super) fn check_resolved_pub_contract_calls(
             for m in &s.models {
                 check_expr(&m.expr, "struct", &s.name)?;
             }
-            for def in s.defaults.iter().flatten() {
+            for def in s.defaults.iter().chain(&s.field_ranges).flatten() {
                 check_expr(def, "struct", &s.name)?;
             }
         }

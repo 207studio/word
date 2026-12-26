@@ -191,7 +191,7 @@ impl Parser {
             let span = self.advance().span;
             depth += 1;
             self.check_chain(depth, "range path", span)?;
-            let (field, _) = self.expect_member_ident()?;
+            let (field, _) = self.field_name()?;
             path = Expr {
                 kind: ExprKind::FieldAccess(Box::new(path), field),
                 span,

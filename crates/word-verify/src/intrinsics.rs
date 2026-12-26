@@ -32,6 +32,7 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
 
 fn arity_of(callee: &str) -> Option<(usize, usize)> {
     Some(match callee {
+        "fmt.float_byte" => (2, 0),
         "mem.size_of" => (0, 1),
         "mem.realloc" => (3, 0),
         "mem.take" | "mem.copy" | "mem.place" => (2, 1),
@@ -379,6 +380,20 @@ impl<'a> UnitCx<'_, 'a> {
                 ),
             );
             return Some(ExprInfo::none());
+        }
+        if callee == "fmt.float_byte" {
+            if !infos[0].ty.as_ref().is_some_and(Type::is_float) {
+                self.type_mismatch(f, &args[0].span, "fmt.float_byte expects f32 or f64".into());
+            }
+            if infos[1].ty != Some(Type::I64) {
+                self.type_mismatch(f, &args[1].span, "fmt.float_byte index must be i64".into());
+            }
+            let byte = LinExpr::var(st.fresh("float_byte"));
+            st.path_conds
+                .push(Formula::ge(byte.clone(), LinExpr::constant(-1)));
+            st.path_conds
+                .push(Formula::le(byte.clone(), LinExpr::constant(127)));
+            return Some(ExprInfo::with_lin(byte, Type::I64));
         }
         let ty = (type_arity == 1).then(|| self.mem_type_arg(f, callee, type_args, span));
 

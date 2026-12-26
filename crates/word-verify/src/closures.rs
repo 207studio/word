@@ -91,6 +91,7 @@ struct Check<'s, 'a> {
     effects: Effects,
     exits: Vec<Flow>,
     breaks: Vec<Flow>,
+    continues: Vec<Flow>,
     nesting: usize,
     receivers: BTreeMap<usize, CallableKind>,
 }
@@ -162,6 +163,7 @@ pub fn checked_closure_plan_with_policy(
             effects: Effects::new(),
             exits: Vec::new(),
             breaks: Vec::new(),
+            continues: Vec::new(),
             nesting: 0,
             receivers: BTreeMap::new(),
         };
@@ -347,6 +349,7 @@ impl Check<'_, '_> {
         let outer = std::mem::take(&mut self.effects);
         let exits = std::mem::take(&mut self.exits);
         let breaks = std::mem::take(&mut self.breaks);
+        let continues = std::mem::take(&mut self.continues);
         let receivers = std::mem::take(&mut self.receivers);
         self.nesting += 1;
         match &closure.body {
@@ -401,6 +404,7 @@ impl Check<'_, '_> {
         }
         self.exits = exits;
         self.breaks = breaks;
+        self.continues = continues;
         let mut effects = std::mem::replace(&mut self.effects, outer);
         effects.extend(plan.effects.iter().cloned());
         effects.extend(drops);
@@ -562,7 +566,7 @@ impl Check<'_, '_> {
     ) -> Result<(), String> {
         let mark = state.locals.len();
         let mut receivers = Vec::new();
-        let mut budgets = Vec::new();
+        let mut budget = None;
         let receiver = state.find(name);
         let sig = if let Some(i) = receiver {
             let Some(cb) = state.locals[i].callback.as_mut() else {
@@ -570,7 +574,7 @@ impl Check<'_, '_> {
             };
             self.charge(&cb.effects, span)?;
             if cb.parameter.is_some() {
-                budgets.push(cb.sig.allowed_effects.clone());
+                budget = Some(cb.sig.allowed_effects.clone());
             }
             let sig = cb.sig.clone();
             self.reserve(state, i, sig.kind, span)?;
@@ -599,7 +603,6 @@ impl Check<'_, '_> {
                 let saved = std::mem::take(&mut self.effects);
                 receivers.push(self.forward(state, arg, bound, (fn_canonical_key(f), i))?);
                 outer.extend(std::mem::replace(&mut self.effects, saved));
-                budgets.push(bound.allowed_effects.clone());
                 continue;
             }
             let input = sig.as_ref().and_then(|s| s.inputs.get(i));
@@ -649,7 +652,7 @@ impl Check<'_, '_> {
         }
         state.arguments.truncate(loan_mark);
         let arguments = std::mem::replace(&mut self.effects, outer);
-        for budget in budgets {
+        if let Some(budget) = budget {
             contracts::admit(&budget, &arguments, span)?;
         }
         self.effects.extend(arguments);

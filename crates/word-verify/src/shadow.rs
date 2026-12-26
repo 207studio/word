@@ -172,6 +172,7 @@ impl Renamer<'_> {
                 array,
                 index,
                 value,
+                ..
             } => {
                 self.expr(index);
                 self.expr(value);
@@ -214,7 +215,7 @@ impl Renamer<'_> {
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),
             StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self.resolve(var),
-            StmtKind::Break => {}
+            StmtKind::Break | StmtKind::Continue => {}
         }
     }
 }

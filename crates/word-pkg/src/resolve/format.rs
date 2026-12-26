@@ -7,7 +7,7 @@ use crate::{PkgError, PkgErrorCode};
 
 struct Writers {
     entry: FnDecl,
-    integer: String,
+    scalars: Vec<(Type, String)>,
     text: String,
     slice_views: std::collections::BTreeSet<String>,
 }
@@ -41,9 +41,17 @@ impl Writers {
         {
             return None;
         }
+        let mut scalars = vec![(Type::I64, integer.name.clone())];
+        for (name, ty) in [("write_f32", Type::F32), ("write_f64", Type::F64)] {
+            if let Some(writer) = export(name)
+                .filter(|f| f.params[1].ty == ty && f.params[1].ownership == Ownership::Copy)
+            {
+                scalars.push((ty, writer.name.clone()));
+            }
+        }
         Some(Self {
             entry: entry.clone(),
-            integer: integer.name.clone(),
+            scalars,
             text: text.name.clone(),
             slice_views: program
                 .functions
@@ -80,7 +88,7 @@ pub(super) fn resolve(
             owner,
             span,
             sources,
-            "use a literal with {}, {{ or }} and one i64 or Slice<u8> per placeholder",
+            "use a literal with {}, {{ or }} and one i64, f32, f64 or Slice<u8> per placeholder",
         ),
         None => PkgError::new(PkgErrorCode::UnresolvedSymbol, message).with_crate(owner),
     })
@@ -172,22 +180,27 @@ impl StaticCallLowering for Writers {
         helper.params.truncate(1);
         helper.params[0].span = dst.span;
         helper.body.clear();
+        let mut writers = Vec::with_capacity(values.len());
         for (i, value) in values.iter().enumerate() {
             let ty = site.types[i + 2].as_ref();
-            let ownership = match ty {
-                Some(Type::I64) => Ownership::Copy,
-                Some(Type::Slice(elem)) if **elem == Type::U8 => Ownership::View,
+            let scalar = self.scalars.iter().find(|(t, _)| Some(t) == ty);
+            let (ownership, writer) = match (ty, scalar) {
+                (_, Some((_, name))) => (Ownership::Copy, name),
+                (Some(Type::Slice(elem)), None) if **elem == Type::U8 => {
+                    (Ownership::View, &self.text)
+                }
                 _ => {
                     return Err((
                         value.span,
                         format!(
-                            "format_into argument {}: expected i64 or Slice<u8>, got {}",
+                            "format_into argument {}: expected i64, f32, f64 or Slice<u8>, got {}",
                             i + 1,
                             ty.map_or_else(|| "unknown".into(), Type::display)
                         ),
                     ))
                 }
             };
+            writers.push(writer);
             helper.params.push(Param {
                 name: format!("value_{i}"),
                 ownership,
@@ -208,13 +221,8 @@ impl StaticCallLowering for Writers {
                 }
                 Part::Argument(i) => {
                     let param = &helper.params[i + 1];
-                    let writer = if param.ty == Type::I64 {
-                        &self.integer
-                    } else {
-                        &self.text
-                    };
                     (
-                        writer,
+                        writers[i],
                         Expr {
                             kind: ExprKind::Var(param.name.clone()),
                             span: param.span,
@@ -259,7 +267,11 @@ mod tests {
             (r#""{}""#, "expected 1", "\""),
             (r#""{{}}", 1"#, "expected 0", "\""),
             ("pattern", "string literal", "pattern"),
-            (r#""{}{}", 1, false"#, "expected i64 or Slice<u8>", "false"),
+            (
+                r#""{}{}", 1, false"#,
+                "expected i64, f32, f64 or Slice<u8>",
+                "false",
+            ),
         ] {
             let call = format!("    format_into(dst, {args});");
             let src = format!("use std_collections::*;\nuse std_fmt::*;\nfn render(inout dst: String, view pattern: Slice<u8>) eff {{ mem }} {{\n{call}\n}}");
@@ -269,6 +281,49 @@ mod tests {
             assert_eq!(err.line, Some(4), "{err}");
             assert_eq!(err.col, Some(call.find(token).unwrap() + 1), "{err}");
         }
+    }
+
+    #[test]
+    fn format_into_dispatches_by_float_width_and_preserves_order() {
+        use word_ast::{Expr, ExprKind, StmtKind};
+        let ws = resolve(
+            r#"use std_collections::*;
+            use std_fmt::*;
+            fn render(inout dst: String, x: f32) eff { mem } {
+                format_into(dst, "{}:{}{}{}", x, -2.25, 3, "end");
+            }"#,
+        )
+        .unwrap();
+        let helper = ws.crates["root"]
+            .resolved_program
+            .functions
+            .iter()
+            .find(|f| f.name.starts_with("__word_fmt_"))
+            .unwrap();
+        let targets: Vec<_> = helper
+            .body
+            .iter()
+            .map(|s| {
+                let StmtKind::Expr(Expr {
+                    kind: ExprKind::Call { callee, .. },
+                    ..
+                }) = &s.kind
+                else {
+                    panic!()
+                };
+                callee.as_str()
+            })
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "std_fmt__write_f32",
+                "std_fmt__write_text",
+                "std_fmt__write_f64",
+                "std_fmt__write_i64",
+                "std_fmt__write_text"
+            ]
+        );
     }
 
     #[test]

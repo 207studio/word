@@ -14,7 +14,7 @@ draw="$tmp/crates/word-ui-draw/src/main.word"
 sed 's/^fn main() -> i64$/pub fn word_ui_self_check() -> i64/' "$root/crates/word-ui-draw/src/main.word" > "$draw"
 grep -qx 'pub fn word_ui_self_check() -> i64' "$draw"
 base=libword_ui.macos.arm64
-"$WORDC" ws build "$tmp" --crate=word-ui-draw --target=macos-arm64 --release --no-cache -o "$tmp/$base.o"
+"$WORDC" ws build "$tmp" --std="$root/../word-std" --crate=word-ui-draw --target=macos-arm64 --release --no-cache -o "$tmp/$base.o"
 cc -x c-header -std=c11 -Wall -Wextra -Werror -fsyntax-only "$tmp/$base.h"
 for file in "$base.h" "$base.o"; do
     dest="$host/Sources/CWordUI/$file"

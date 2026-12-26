@@ -472,6 +472,7 @@ fn fmt_unop(op: IrUnOp) -> &'static str {
 fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
     match kind {
         IntrinsicKind::IoWriteStr => "io_write_str",
+        IntrinsicKind::IoWriteFloat => "io_write_float",
         IntrinsicKind::IoWrite => "io_write",
         IntrinsicKind::IoPrintI64 => "io_print_i64",
         IntrinsicKind::IoPrintln => "io_println",

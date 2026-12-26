@@ -1,0 +1,23 @@
+use std_collections::*;
+
+struct Entry {
+    idx: i64{0..10},
+    value: i64
+}
+
+fn update(items: Slice<Entry>) -> i64
+    req slice.len(items) >= 2
+    eff { mem }
+{
+    items[0].idx = 7;
+    items[1].value = 35;
+    if items[0].value != 2 || items[1].idx != 3 { ret 1; }
+    ret wrapping_add(items[0].idx, items[1].value);
+}
+
+fn main() -> i64 eff { mem } {
+    let items: Vec<Entry> = vec_new();
+    vec_push(items, Entry { idx: 1, value: 2 });
+    vec_push(items, Entry { idx: 3, value: 4 });
+    ret update(vec_as_mut_slice(items));
+}

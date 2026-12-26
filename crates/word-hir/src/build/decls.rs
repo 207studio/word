@@ -119,6 +119,7 @@ impl<'p> Env<'p> {
                         .collect(),
                     invariants: Vec::new(),
                     defaults: Vec::new(),
+                    field_ranges: Vec::new(),
                     locals: Vec::new(),
                 }
             })
@@ -265,9 +266,11 @@ impl<'p> Env<'p> {
             if s.invariants.is_empty()
                 && s.models.is_empty()
                 && s.defaults.iter().all(Option::is_none)
+                && s.field_ranges.iter().all(Option::is_none)
             {
                 if let Some(out) = self.structs.get_mut(index) {
                     out.defaults = s.defaults.iter().map(|_| None).collect();
+                    out.field_ranges = vec![None; s.field_ranges.len()];
                 }
                 continue;
             }
@@ -284,15 +287,23 @@ impl<'p> Env<'p> {
                     bounds: &[],
                 },
             );
+            let field_ids: Vec<_> = decl
+                .fields
+                .iter()
+                .map(|(name, _)| b.locals.reserve(name, s.span))
+                .collect();
             let defaults: Vec<_> = s
                 .defaults
                 .iter()
                 .zip(&decl.fields)
                 .map(|(d, (_, ty))| d.as_ref().map(|d| b.expr(d, Some(ty))))
                 .collect();
-            let fields = s.fields.iter().map(|(n, _)| (n, s.span));
-            for ((name, span), (_, ty)) in fields.zip(&decl.fields) {
-                b.locals.declare(name, ty.clone(), span);
+            let mut field_ranges = vec![None; s.field_ranges.len()];
+            for (i, (id, (_, ty))) in field_ids.into_iter().zip(&decl.fields).enumerate() {
+                b.locals.bind(id, ty.clone());
+                if let Some(Some(pred)) = s.field_ranges.get(i) {
+                    field_ranges[i] = Some(b.refined(pred, super::Subject::Binding(id), ty));
+                }
             }
             let mut models = Vec::with_capacity(s.models.len());
             for (m, hir) in s.models.iter().zip(&decl.models) {
@@ -307,6 +318,7 @@ impl<'p> Env<'p> {
                     model.expr = Some(expr);
                 }
                 out.defaults = defaults;
+                out.field_ranges = field_ranges;
                 out.invariants = invariants;
                 out.locals = locals;
             }

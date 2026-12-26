@@ -1,7 +1,7 @@
 use word_ast::ast::*;
 use word_own::ExitKind;
 
-use crate::lower::{is_array_literal, Binding, FnLowerCtx, Place};
+use crate::lower::{is_array_literal, Binding, FnLowerCtx, LoopTarget, Place};
 use crate::lower_ext::is_diverging_call;
 use word_ir::ir::{Inst, IrBinOp, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId};
 use word_ir::layout::{
@@ -230,8 +230,7 @@ impl<'a> FnLowerCtx<'a> {
         self.coerce_to_i64(v)
     }
 
-    pub(crate) fn lower_printable(&mut self, expr: &Expr) -> Result<ValueId, String> {
-        let v = self.lower_scalar_expr(expr)?;
+    pub(crate) fn printable_integer(&mut self, v: ValueId) -> Result<ValueId, String> {
         self.reject_unit(v)?;
         let ty = self.val_type(v);
         if ty.is_float() || ty.is_unsigned64() {
@@ -817,14 +816,91 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    pub(crate) fn lower_stmts(&mut self, stmts: &[Stmt]) -> Result<(), String> {
-        for stmt in stmts {
+    pub(crate) fn lower_stmts(&mut self, mut stmts: &[Stmt]) -> Result<(), String> {
+        while let Some((stmt, rest)) = stmts.split_first() {
             if self.cur_terminated {
                 break;
             }
             self.lower_stmt(stmt)?;
+            stmts = match &stmt.kind {
+                StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. }
+                    if !self.cur_terminated =>
+                {
+                    self.lower_unpack(name, rest)?
+                }
+                _ => rest,
+            };
         }
         Ok(())
+    }
+
+    pub(crate) fn lower_unpack<'s>(
+        &mut self,
+        temp: &str,
+        rest: &'s [Stmt],
+    ) -> Result<&'s [Stmt], String> {
+        let Some(arity) = unpack_arity(temp) else {
+            return Ok(rest);
+        };
+        let malformed = || format!("lower: E_PARTIAL_MOVE: incomplete tuple unpack '{temp}'");
+        let tuple = self.binding(temp, "unpack")?;
+        let mismatch = || {
+            format!(
+                "lower: E_TYPE_MISMATCH: expected a tuple of {arity} elements, found '{}'",
+                tuple.ty.display()
+            )
+        };
+        let Type::Struct(name) = &tuple.ty else {
+            return Err(mismatch());
+        };
+        let decl = self.types.struct_decl(name).ok_or_else(mismatch)?;
+        let origin = decl.mono_origin.as_deref().unwrap_or(name);
+        if origin.rsplit("::").next().and_then(tuple_arity) != Some(arity)
+            || decl.fields.len() != arity
+            || self.mod_ctx.drops.decl(name).is_some()
+        {
+            return Err(mismatch());
+        }
+        let (projections, tail) = rest.split_at_checked(arity).ok_or_else(malformed)?;
+        let base = self.place_addr(tuple.place);
+        for (index, stmt) in projections.iter().enumerate() {
+            let StmtKind::Let {
+                name: local,
+                value,
+                ownership: Ownership::Copy,
+                ..
+            } = &stmt.kind
+            else {
+                return Err(malformed());
+            };
+            let ExprKind::FieldAccess(root, field) = &value.kind else {
+                return Err(malformed());
+            };
+            if !matches!(&root.kind, ExprKind::Var(n) if n == temp) || *field != index.to_string() {
+                return Err(malformed());
+            }
+            let (offset, ty) = self
+                .mod_ctx
+                .layouts
+                .resolve_field_chain(&tuple.ty, std::slice::from_ref(field))?;
+            if !self.mod_ctx.drops.needs_drop(&ty) {
+                self.lower_stmt(stmt)?;
+                continue;
+            }
+            if self.types.local_ty(stmt).as_ref() != Some(&ty) {
+                return Err(mismatch());
+            }
+            let place = Place::Ptr(self.add_const_offset(base, offset));
+            let mut binding = Binding::new(place, ty.clone(), tuple.borrowed);
+            if !tuple.borrowed {
+                binding.drop =
+                    Some(self.register_owned(place, ty, self.exits.index.stmt(stmt), local)?);
+            }
+            self.bind_named(local.clone(), binding, false)?;
+        }
+        self.set_drop_flag(&tuple, false);
+        self.vars.remove(temp);
+        Ok(tail)
     }
 
     pub(crate) fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), String> {
@@ -953,11 +1029,18 @@ impl<'a> FnLowerCtx<'a> {
         value: &Expr,
     ) -> Result<(), String> {
         let binding = self.binding(target, "field-assign")?;
-        let (total_off, final_ty) = self
-            .mod_ctx
-            .layouts
-            .resolve_field_chain(&binding.ty, fields)?;
         let base_addr = self.place_addr(binding.place);
+        self.store_projected(base_addr, &binding.ty, fields, value)
+    }
+
+    fn store_projected(
+        &mut self,
+        base_addr: ValueId,
+        base_ty: &Type,
+        fields: &[String],
+        value: &Expr,
+    ) -> Result<(), String> {
+        let (total_off, final_ty) = self.mod_ctx.layouts.resolve_field_chain(base_ty, fields)?;
         let field_addr = self.add_const_offset(base_addr, total_off);
         let droppable = self.mod_ctx.drops.needs_drop(&final_ty);
         if droppable || self.mod_ctx.layouts.is_aggregate_type(&final_ty) {
@@ -985,6 +1068,7 @@ impl<'a> FnLowerCtx<'a> {
         &mut self,
         array: &str,
         index: &Expr,
+        fields: &[String],
         value: &Expr,
     ) -> Result<(), String> {
         let binding = self.binding(array, "index-assign")?;
@@ -997,21 +1081,7 @@ impl<'a> FnLowerCtx<'a> {
             base_ptr = self.emit_load(base_ptr, 0, MemWidth::I64, IrType::Ptr);
         }
         let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
-        if self.mod_ctx.layouts.is_aggregate_type(&elem_ty) {
-            let tmp_slot = self.alloc_slot_for_type(&elem_ty)?;
-            let tmp_addr = self.emit_slot_addr(tmp_slot);
-            self.lower_init_at_addr(tmp_addr, &elem_ty, value)?;
-            if esize > 0 {
-                self.emit(Inst::MemCopy {
-                    dst: elem_addr,
-                    src: tmp_addr,
-                    size: esize,
-                });
-            }
-            Ok(())
-        } else {
-            self.lower_init_at_addr(elem_addr, &elem_ty, value)
-        }
+        self.store_projected(elem_addr, &elem_ty, fields, value)
     }
 
     fn lower_if(
@@ -1077,13 +1147,18 @@ impl<'a> FnLowerCtx<'a> {
         self.switch_to(header_bb);
         let saved_vars = self.vars.clone();
         let depth = self.scopes.len();
-        self.break_stack.push((exit_bb, depth, false));
+        self.loops.push(LoopTarget {
+            header: header_bb,
+            exit: exit_bb,
+            depth,
+            has_break: false,
+        });
         self.push_scope();
         self.lower_stmts(test_prefix)?;
         if self.cur_terminated {
             self.scopes.pop();
             self.vars = saved_vars;
-            if let Some((_, _, true)) = self.break_stack.pop() {
+            if self.loops.pop().is_some_and(|target| target.has_break) {
                 self.switch_to(exit_bb);
             }
             return Ok(());
@@ -1112,7 +1187,7 @@ impl<'a> FnLowerCtx<'a> {
             target: header_bb,
             args: Vec::new(),
         });
-        self.break_stack.pop();
+        self.loops.pop();
         self.vars = saved_vars;
         self.switch_to(exit_bb);
         Ok(())
@@ -1310,8 +1385,9 @@ impl<'a> FnLowerCtx<'a> {
             StmtKind::IndexAssign {
                 array,
                 index,
+                fields,
                 value,
-            } => self.lower_index_assign(array, index, value),
+            } => self.lower_index_assign(array, index, fields, value),
             StmtKind::If {
                 cond,
                 then_body,
@@ -1327,21 +1403,22 @@ impl<'a> FnLowerCtx<'a> {
                 body,
                 ..
             } => self.lower_while(stmt, test_prefix, cond, body),
-            StmtKind::Break => {
-                let target = self
-                    .break_stack
-                    .last_mut()
-                    .ok_or_else(|| "lower: break outside while loop".to_string())?;
-                target.2 = true;
-                let (exit_bb, depth, _) = *target;
-                self.emit_exit(
-                    depth,
-                    self.exits.index.stmt(stmt),
-                    ExitKind::Break,
-                    stmt.span,
-                )?;
+            StmtKind::Break | StmtKind::Continue => {
+                let is_break = matches!(stmt.kind, StmtKind::Break);
+                let target = self.loops.last_mut().ok_or_else(|| {
+                    let keyword = if is_break { "break" } else { "continue" };
+                    format!("lower: {keyword} outside while loop")
+                })?;
+                let (destination, kind) = if is_break {
+                    target.has_break = true;
+                    (target.exit, ExitKind::Break)
+                } else {
+                    (target.header, ExitKind::Continue)
+                };
+                let depth = target.depth;
+                self.emit_exit(depth, self.exits.index.stmt(stmt), kind, stmt.span)?;
                 self.terminate(Terminator::Jump {
-                    target: exit_bb,
+                    target: destination,
                     args: Vec::new(),
                 });
                 Ok(())

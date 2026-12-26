@@ -122,6 +122,7 @@ impl Usage {
                     array,
                     index,
                     value,
+                    ..
                 } => {
                     self.place(mono, array, Vec::new(), Ownership::Inout);
                     self.expr(mono, index, Ownership::View);
@@ -164,7 +165,7 @@ impl Usage {
                     self.place(mono, var, Vec::new(), Ownership::Inout)
                 }
                 StmtKind::Consume { var } => self.place(mono, var, Vec::new(), Ownership::Own),
-                StmtKind::Break => {}
+                StmtKind::Break | StmtKind::Continue => {}
             }
         }
         self.locals.truncate(start);

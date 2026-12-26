@@ -130,10 +130,16 @@ fn range_nodes_cannot_supply_runtime_values() {
 
 #[test]
 fn range_contracts_keep_scalar_and_inout_layouts() {
-    let ranged = "fn put(inout x: i32{0..=42}, n: i32{0..=42}) -> i32{0..=42} {
+    let ranged = "struct Cell { tag: u8, n: i32{0..=42} }
+                  fn put(inout x: i32{0..=42}, n: i32{0..=42}) -> i32{0..=42} {
                       let y: i32{0..=42} = n; x = y; ret x
                   }
-                  fn main() -> i64 { let a: i32{0..=42} = 0; ret put(a, 42) as i64 }";
+                  fn main() -> i64 {
+                      let a: i32{0..=42} = 0;
+                      let cells: [Cell; 2] = [Cell { tag: 0, n: 0 }; 2];
+                      cells[1].n = put(a, 42);
+                      ret cells[1].n as i64
+                  }";
     let plain = ranged.replace("{0..=42}", "");
     for level in [OptLevel::Fast, OptLevel::Release] {
         let ir = |source| {
@@ -283,7 +289,7 @@ fn builtin_calls_without_a_result_type_stop_before_lowering() {
         }
         validate_program_ast(&program)
     };
-    let names = "io.write_str io.write_slice io.write io.print io.println io.print_i64 \
+    let names = "io.write_str io.write_slice io.write io.print io.println io.print_i64 fmt.float_byte \
         clock.now_ns hw.in hw.out hw.mmio_read64 hw.mmio_write64 hw.rdtsc slice.len \
         slice.ptr slice.from_buf slice.from_str slice.from_array slice.sub slice.subslice \
         slice.get slice.set slice.load_u8 slice.load_i64 slice.store_u8 slice.store_i64 \

@@ -402,6 +402,7 @@ fn index_base_is_read_before_the_index_for_every_indexable_place() {
 
 fn store(i: Expr, value: Expr) -> Stmt {
     stmt(StmtKind::IndexAssign {
+        fields: vec![],
         array: "s".into(),
         index: i,
         value,

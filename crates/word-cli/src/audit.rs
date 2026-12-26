@@ -121,6 +121,7 @@ fn instantiation(
             name,
             fields: Vec::new(),
             defaults: Vec::new(),
+            field_ranges: Vec::new(),
             is_opaque: false,
             models: Vec::new(),
             invariants: Vec::new(),

@@ -483,3 +483,105 @@ fn revived_owner_is_guarded_on_repeated_prefix_returns() {
     assert_eq!(plan.cleanup_lifo.len(), 1);
     assert_eq!(plan.cleanup_lifo[0].binding, index.param(0));
 }
+
+#[test]
+fn continue_cleans_inner_scopes_in_reverse_without_touching_outer_owners() {
+    let report = run("fn f(c: bool) {
+        let outer = make()
+        while c {
+            let first = make()
+            if c {
+                let second = make()
+                let moved = make()
+                take(moved)
+                continue
+            }
+        }
+        peek(outer)
+    }");
+    assert!(report.diags.is_empty());
+    let edge = report
+        .exits
+        .values()
+        .find(|plan| plan.kind == ExitKind::Continue)
+        .unwrap();
+    assert_eq!(
+        edge.cleanup_lifo
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["second", "first"]
+    );
+    assert_eq!(edge.live_flags.len(), 3);
+    assert!(edge.writebacks.is_empty());
+    let moved =
+        run("fn f(c: bool) { let a = make(); while c { if c { take(a); continue } break } }");
+    assert!(moved.diags.iter().any(|d| d.code == "E_USE_AFTER_MOVE"));
+}
+
+#[test]
+fn tuple_fields_transfer_once_and_only_from_complete_destructuring() {
+    let source = "fn f() -> Buf { let pair = (make(), make()); let (a, b) = pair; ret b }";
+    let report = run(source);
+    expect(&report, &[], &["Buf"]);
+    let edge = report
+        .exits
+        .values()
+        .find(|plan| plan.kind == ExitKind::Return)
+        .unwrap();
+    assert_eq!(edge.live_flags.len(), 4);
+    assert_eq!(edge.transfer.len(), 1);
+    assert_eq!(edge.cleanup_lifo[0].name, "a");
+    for (body, code) in [
+        ("let p = (make(), make()); take(p.0)", "E_PARTIAL_MOVE"),
+        (
+            "let p = (make(), make()); let (a, b) = p; peek(p.0)",
+            "E_USE_AFTER_MOVE",
+        ),
+    ] {
+        let report = run(&format!("fn f() {{ {body} }}"));
+        assert!(report.diags.iter().any(|d| d.code == code), "{body}");
+    }
+    let mut mismatch = parse("fn f(p: (Buf, Buf)) { let (a, b) = p }");
+    mismatch.functions.last_mut().unwrap().params[0].ty = Type::Struct("Pair".into());
+    let report = analyze(
+        &TypeTable::new(&mismatch),
+        mismatch.functions.last().unwrap(),
+        None,
+    );
+    assert!(report.diags.iter().any(|d| d.code == "E_TYPE_MISMATCH"));
+    let mut malformed = parse(source);
+    let f = malformed.functions.last_mut().unwrap();
+    f.body.swap(2, 3);
+    let report = analyze(
+        &TypeTable::new(&malformed),
+        malformed.functions.last().unwrap(),
+        None,
+    );
+    assert!(report.diags.iter().any(|d| d.code == "E_PARTIAL_MOVE"));
+}
+
+#[test]
+fn multi_payload_match_transfers_each_owner_or_borrows_them_all() {
+    let prefix = "enum Event { Pair(Buf, Buf), Empty }";
+    let arm = "match e { Event::Pair(a, b) => { take(a); peek(b) } Event::Empty => {} }";
+    let report = run(&format!("{prefix} fn f(e: Event) {{ {arm} }}"));
+    expect(&report, &[], &["Buf"]);
+    let edge = report
+        .exits
+        .values()
+        .find(|p| p.kind == ExitKind::Arm && !p.cleanup_lifo.is_empty())
+        .unwrap();
+    assert_eq!(edge.cleanup_lifo[0].name, "b");
+    assert_eq!(edge.live_flags.len(), 3);
+    let report = run(&format!("{prefix} fn f(view e: Event) {{ {arm} }}"));
+    assert!(report.diags.iter().any(|d| d.code == "E_STACK_ESCAPE"));
+    expect(
+        &run(&format!(
+            "{prefix} fn f(view e: Event) {{ {} }}",
+            arm.replace("take", "peek")
+        )),
+        &[],
+        &[],
+    );
+}

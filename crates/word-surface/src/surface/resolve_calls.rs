@@ -18,7 +18,58 @@ impl FnSigInfo {
     }
 }
 
+fn tuple_argument(arg: &Expr) -> bool {
+    matches!(&arg.kind, ExprKind::StructLit {name,..} if tuple_arity(name).is_some())
+}
+
 impl SurfaceResolver {
+    pub(super) fn infer_argument_params(
+        &self,
+        param: &Type,
+        value: &Expr,
+        env: &super::LocalTypes,
+        subst: &mut HashMap<String, Type>,
+    ) {
+        if let (
+            Type::Generic { name, args },
+            ExprKind::StructLit {
+                name: literal,
+                fields,
+                ..
+            },
+        ) = (param, &value.kind)
+        {
+            if name == literal && tuple_arity(name) == Some(fields.len()) {
+                for (ty, (_, field)) in args.iter().zip(fields) {
+                    self.infer_argument_params(ty, field, env, subst);
+                }
+                return;
+            }
+        }
+        if let Some(actual) = self.infer_expr_ty(value, env) {
+            unify_type_params(param, &actual, subst);
+        }
+    }
+
+    fn infer_call_params(
+        &self,
+        sig: &FnSigInfo,
+        args: &[Expr],
+        expected: Option<&Type>,
+        env: &super::LocalTypes,
+        subst: &mut HashMap<String, Type>,
+    ) {
+        if let Some(expected) = expected {
+            unify_type_params(&sig.ret_ty, expected, subst);
+        }
+        for (ty, arg) in sig.param_tys.iter().zip(args) {
+            self.infer_argument_params(ty, arg, env, subst);
+        }
+        if !sig.type_bounds.is_empty() {
+            self.infer_callback_args(sig, args, env, subst);
+        }
+    }
+
     pub(super) fn infer_callback_args(
         &self,
         sig: &FnSigInfo,
@@ -103,6 +154,7 @@ impl SurfaceResolver {
         method: &str,
         args: &mut Vec<Expr>,
         type_args: &mut Vec<Type>,
+        expected: Option<&Type>,
         site: &CallSite,
     ) -> Result<ExprKind, String> {
         let &CallSite {
@@ -217,13 +269,11 @@ impl SurfaceResolver {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         call_args.push(r);
         call_args.append(args);
-        if let Some(s) = sig.filter(|s| !s.type_bounds.is_empty()) {
-            for (ty, arg) in s.param_tys.iter().zip(&call_args).skip(1) {
-                if let Some(actual) = self.infer_expr_ty(arg, env) {
-                    unify_type_params(ty, &actual, &mut subst);
-                }
-            }
-            self.infer_callback_args(s, &call_args, env, &mut subst);
+        if let Some(s) = sig.filter(|s| {
+            !s.type_bounds.is_empty()
+                || (!s.type_params.is_empty() && call_args.iter().any(tuple_argument))
+        }) {
+            self.infer_call_params(s, &call_args, expected, env, &mut subst);
         }
         for (i, a) in call_args.iter_mut().enumerate().skip(1) {
             self.resolve_argument(a, sig, i, &subst, site)?;
@@ -339,18 +389,11 @@ impl SurfaceResolver {
         let mut subst = HashMap::new();
         if let Some(s) = sig {
             subst.extend(s.type_params.iter().cloned().zip(type_args.iter().cloned()));
-            if !s.type_bounds.is_empty()
-                && args.iter().any(|a| matches!(a.kind, ExprKind::Closure(_)))
+            if (!s.type_bounds.is_empty()
+                && args.iter().any(|a| matches!(a.kind, ExprKind::Closure(_))))
+                || (!s.type_params.is_empty() && args.iter().any(tuple_argument))
             {
-                if let Some(expected) = expected {
-                    unify_type_params(&s.ret_ty, expected, &mut subst);
-                }
-                for (ty, arg) in s.param_tys.iter().zip(args.iter()) {
-                    if let Some(actual) = self.infer_expr_ty(arg, env) {
-                        unify_type_params(ty, &actual, &mut subst);
-                    }
-                }
-                self.infer_callback_args(s, args, env, &mut subst);
+                self.infer_call_params(s, args, expected, env, &mut subst);
             }
         }
         for (i, a) in args.iter_mut().enumerate() {

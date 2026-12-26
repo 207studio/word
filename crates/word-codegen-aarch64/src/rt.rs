@@ -68,6 +68,7 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::ThreadJoin
         | K::OsExit => (1, 1),
         K::IoWriteStr
+        | K::IoWriteFloat
         | K::MemFree
         | K::OsExecSh
         | K::NetTcpConnect

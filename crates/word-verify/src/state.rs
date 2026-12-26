@@ -187,6 +187,7 @@ pub(crate) struct VerifyState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct BreakExitState {
+    pub(crate) continuing: bool,
     pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) view_vars: BTreeSet<String>,
     pub(crate) view_fields: BTreeSet<String>,
@@ -526,7 +527,7 @@ impl VerifyState {
         (origins, freed)
     }
 
-    pub(crate) fn snapshot_break_state(&self) -> BreakExitState {
+    pub(crate) fn snapshot_break_state(&self, continuing: bool) -> BreakExitState {
         let view_vars: BTreeSet<String> = self
             .var_ownership
             .iter()
@@ -539,6 +540,7 @@ impl VerifyState {
             })
             .collect();
         BreakExitState {
+            continuing,
             linear_state: self.linear_state.clone(),
             view_vars,
             view_fields: self.view_fields.iter().cloned().collect(),

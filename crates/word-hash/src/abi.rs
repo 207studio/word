@@ -116,7 +116,10 @@ pub fn crate_abi_hash(
     // pub structs
     let mut pub_structs: BTreeMap<&str, Vec<&StructDecl>> = BTreeMap::new();
     for s in &prog.structs {
-        if s.is_pub && belongs_to_crate(&s.crate_name, crate_name) {
+        if s.is_pub
+            && belongs_to_crate(&s.crate_name, crate_name)
+            && tuple_arity(s.mono_origin.as_deref().unwrap_or(&s.name)).is_none()
+        {
             pub_structs.entry(s.name.as_str()).or_default().push(s);
             abi_refs.types.insert(s.name.clone());
             for (_, fty) in &s.fields {

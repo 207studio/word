@@ -63,6 +63,61 @@ fn function(name: &str, before: Option<Expr>, ret: Expr) -> FnDecl {
 }
 
 #[test]
+fn only_a_backedge_exposes_freed_memory_to_the_next_iteration() {
+    use ExprKind::{Int, Var};
+    let check = |edge| {
+        let span = Span::new(1, 1);
+        let mut f = function("loop", None, Expr { kind: Int(0), span });
+        let action = |kind| Stmt { span, kind };
+        let read = call(2, "mem.load_i64", vec![Var("p".into()), Int(0)]);
+        let release = call(3, "mem.free", vec![Var("p".into()), Int(8)]);
+        f.body.insert(
+            0,
+            action(StmtKind::While {
+                test_prefix: vec![],
+                cond: Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                },
+                invariants: vec![],
+                decreases: None,
+                body: vec![
+                    action(StmtKind::Expr(read)),
+                    action(StmtKind::Expr(release)),
+                    action(edge),
+                ],
+            }),
+        );
+        let empty = BTreeMap::new();
+        let program = Program::default();
+        analyze(
+            Context {
+                table: &TypeTable::new(&program),
+                frees: &empty,
+                returns: &empty,
+                placements: &prov::Placements::new(),
+                drops: &BTreeMap::new(),
+                element_sweeps: &BTreeSet::new(),
+                explicit: &empty,
+                track: true,
+            },
+            &f,
+            false,
+        )
+        .0
+        .diags
+    };
+    assert!(check(StmtKind::Break).is_empty());
+    let errors = check(StmtKind::Continue);
+    assert!(
+        errors
+            .iter()
+            .any(|(span, message)| span.line == 2 && message.contains("use-after-free")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn realloc_invalidates_only_the_old_pointer_across_calls() {
     use ExprKind::{Int, Var};
     let pointer = || Var("p".into());

@@ -232,6 +232,11 @@ fn callable_ranges_and_effects_reach_the_private_body() {
 #[test]
 fn once_is_consumed_even_when_its_environment_is_empty() {
     rejects(
+        "fn repeat<F: FnOnce()->i64>(f:F,b:bool) { while b { if b { f(); continue; } break; } }
+        fn run() { repeat(|| 1, true); }",
+        "E_CLOSURE_ONCE",
+    );
+    rejects(
         "fn twice<F: FnOnce()->i64>(f:F)->i64 {f(); ret f();}
         fn run()->i64 {ret twice(|| 1);}",
         "E_CLOSURE_ONCE",
@@ -561,4 +566,49 @@ fn recursive_read_only_moves_share_a_single_borrowing_specialization() {
     assert_eq!(instances.len(), 1);
     assert_eq!(modes(instances[0]), [Ownership::View, Ownership::Copy]);
     assert_eq!(call(returned(instances[0])).0, instances[0].name);
+}
+
+#[test]
+fn tuple_specialization_is_shared_by_generics_and_payloads() {
+    let program = checked(
+        "enum Event<T> { Pair(T, bool), Empty }
+        fn id<T>(x:T)->T { ret x; }
+        fn pair(x:u8)->(u8, bool) { ret id((x,true)); }
+        fn pack(x:u8)->Event<u8> { ret Event::Pair(x,true); }
+        fn take(e:Event<u8>)->u8 {
+            match e {
+                Event::Pair(n, ok) => { ret n; }
+                Event::Empty => { ret 0; }
+            }
+        }",
+    );
+    assert_eq!(program.structs.len(), 1);
+    let tuple = &program.structs[0];
+    assert_eq!(tuple.name, "__word_tuple2__u8__bool");
+    assert_eq!(tuple.mono_origin.as_deref(), Some("__word_tuple2"));
+    assert_eq!(
+        tuple.fields,
+        [("0".into(), Type::U8), ("1".into(), Type::Bool)]
+    );
+    assert_eq!(
+        program.enums[0].variants[0].payload.as_ref(),
+        Some(&function(&program, "pair").ret_ty)
+    );
+}
+
+#[test]
+fn typed_unpack_uses_the_declared_width_for_integer_literals() {
+    let p = checked("fn main() -> i64 { let (a,b): (u8,i64) = (1,0); ret b; }");
+    let f = function(&p, "main");
+    let StmtKind::Let { ty, value, .. } = &f.body[0].kind else {
+        panic!()
+    };
+    let ExprKind::StructLit { name, .. } = &value.kind else {
+        panic!()
+    };
+    assert_eq!(ty, &Type::Struct(name.clone()), "{p:#?}");
+    assert_eq!(name, "__word_tuple2__u8__i64");
+    assert_eq!(p.structs.len(), 1);
+    assert_eq!(p.structs[0].name, *name);
+    assert_eq!(p.structs[0].mono_origin.as_deref(), Some("__word_tuple2"));
 }

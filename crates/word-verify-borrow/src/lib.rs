@@ -170,6 +170,9 @@ pub struct BorrowReport {
 struct Loop {
     bit: Mask,
     assigned: BTreeSet<String>,
+    depth: usize,
+    breaks: Vec<State>,
+    continues: Vec<State>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,7 +217,6 @@ struct Flow<'t, 'a> {
     asked: BTreeSet<String>,
     params: usize,
     ids: Ids,
-    breaks: Vec<(usize, Vec<State>)>,
     loops: Vec<Loop>,
     heads: HashMap<*const Stmt, State>,
     bits: HashMap<*const Stmt, Mask>,
@@ -1252,7 +1254,6 @@ pub fn analyze(
         asked: BTreeSet::new(),
         params: f.params.len(),
         ids: Ids::new(),
-        breaks: Vec::new(),
         loops: Vec::new(),
         heads: HashMap::new(),
         bits: HashMap::new(),

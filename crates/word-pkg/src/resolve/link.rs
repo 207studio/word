@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
 
 use super::symbols::mangle;
-use super::verify::extend_consts;
+use super::verify::{extend_consts, extend_structs};
 use super::ResolvedWorkspace;
 use crate::dce::{eliminate_dead_code, DceStats};
 use crate::ffi::unify_foreign_symbols;
@@ -101,7 +101,7 @@ impl ResolvedWorkspace {
 
             extend_consts(&mut merged.consts, prog.consts);
             merged.resources.extend(prog.resources);
-            merged.structs.extend(prog.structs);
+            extend_structs(&mut merged.structs, prog.structs);
             merged.enums.extend(prog.enums);
             merged.type_aliases.extend(prog.type_aliases);
             merged.ifaces.extend(prog.ifaces);
@@ -236,7 +236,10 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
             StmtKind::Return(e) | StmtKind::Expr(e) => {
                 rename_callee_in_expr(e, old_name, new_name);
             }
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
         if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::LetMatch{name,..} if name == old_name)
         {

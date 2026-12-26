@@ -110,7 +110,10 @@ impl PubItem<'_> {
                     let mut bl = bound_locals.clone();
                     self.check_stmts(body, &mut bl, err_span)?;
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         Ok(())

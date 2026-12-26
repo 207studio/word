@@ -347,6 +347,23 @@ impl<'a> UnitCx<'_, 'a> {
         st.bind_ssa(key, ssa);
     }
 
+    pub(crate) fn havoc_aliases(&self, st: &mut VerifyState, name: &str) {
+        let mut visited = std::collections::BTreeSet::new();
+        let mut queue = vec![name.to_string()];
+        while let Some(root) = queue.pop() {
+            if !visited.insert(root.clone()) {
+                continue;
+            }
+            if let Some(peers) = st.array_slice_aliases.get(&root) {
+                queue.extend(peers.iter().cloned());
+            }
+            if root != name {
+                self.havoc_array(st, &root);
+                st.terms.borrow_mut().disturb(&root);
+            }
+        }
+    }
+
     pub(crate) fn havoc_array(&self, st: &mut VerifyState, name: &str) {
         let Some((len, elem)) = st.tracked(name).map(|info| (info.len, info.elem.clone())) else {
             return;

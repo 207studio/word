@@ -158,9 +158,10 @@ impl Builder<'_, '_> {
             } => self.field_assign(s, target, fields, value),
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
-            } => self.elem_store(s, array, index, value),
+            } => self.elem_store(s, array, fields, index, value),
             StmtKind::If {
                 cond,
                 then_body,
@@ -197,6 +198,7 @@ impl Builder<'_, '_> {
                 }
             }
             StmtKind::Break => HirStmtKind::Break,
+            StmtKind::Continue => HirStmtKind::Continue,
             StmtKind::Return(value) => {
                 let want = self.ret_ty.clone();
                 HirStmtKind::Return(self.expr(value, Some(&want)))
@@ -315,15 +317,8 @@ impl Builder<'_, '_> {
         fields: &[String],
         value: &Expr,
     ) -> HirStmtKind {
-        let (root, mut ty) = self.place(target, s);
-        for field in fields {
-            ty = self.env.field_ty(&ty, field).unwrap_or_else(|| {
-                if !typeck::is_unknown(&ty) {
-                    self.error("E_HIR_FIELD", s.span, format!("unknown field `{}`", field));
-                }
-                typeck::unknown(field.as_str())
-            });
-        }
+        let (root, ty) = self.place(target, s);
+        let ty = self.project_fields(s, ty, fields);
         HirStmtKind::FieldAssign {
             target: target.to_string(),
             root,
@@ -333,7 +328,26 @@ impl Builder<'_, '_> {
         }
     }
 
-    fn elem_store(&mut self, s: &Stmt, array: &str, index: &Expr, value: &Expr) -> HirStmtKind {
+    fn project_fields(&mut self, s: &Stmt, mut ty: HirTy, fields: &[String]) -> HirTy {
+        for field in fields {
+            ty = self.env.field_ty(&ty, field).unwrap_or_else(|| {
+                if !typeck::is_unknown(&ty) {
+                    self.error("E_HIR_FIELD", s.span, format!("unknown field `{}`", field));
+                }
+                typeck::unknown(field.as_str())
+            });
+        }
+        ty
+    }
+
+    fn elem_store(
+        &mut self,
+        s: &Stmt,
+        array: &str,
+        fields: &[String],
+        index: &Expr,
+        value: &Expr,
+    ) -> HirStmtKind {
         let (root, ty) = self.place(array, s);
         let elem_ty = typeck::element(&ty).cloned().unwrap_or_else(|| {
             if !typeck::is_unknown(&ty) {
@@ -346,11 +360,13 @@ impl Builder<'_, '_> {
             typeck::unknown(array)
         });
         let index = self.expr(index, None);
+        let want = self.project_fields(s, elem_ty.clone(), fields);
         HirStmtKind::ElemStore {
+            fields: fields.to_vec(),
             container: array.to_string(),
             root,
             index,
-            value: self.expr(value, Some(&elem_ty)),
+            value: self.expr(value, Some(&want)),
             elem_ty,
         }
     }

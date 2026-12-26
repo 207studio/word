@@ -109,6 +109,7 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
             }
             StmtKind::IndexAssign {
                 array,
+                fields: _,
                 index,
                 value,
             } => {
@@ -164,7 +165,7 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
                     return true;
                 }
             }
-            StmtKind::Break => {}
+            StmtKind::Break | StmtKind::Continue => {}
         }
     }
     false

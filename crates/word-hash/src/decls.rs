@@ -30,6 +30,19 @@ pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
             h.write_bool(false);
         }
     }
+    if s.field_ranges.iter().any(Option::is_some) {
+        h.write_tag("struct:field_ranges");
+        let mut scope = HashMap::new();
+        for (i, (name, _)) in s.fields.iter().enumerate() {
+            if let Some(Some(range)) = s.field_ranges.get(i) {
+                h.write_bool(true);
+                hash_expr(h, range, &scope);
+            } else {
+                h.write_bool(false);
+            }
+            scope.insert(name.clone(), name.clone());
+        }
+    }
     h.write_bool(s.is_opaque);
     let inv_env = field_env(s);
     h.write_u64(s.models.len() as u64);

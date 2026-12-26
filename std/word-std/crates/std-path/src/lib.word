@@ -43,16 +43,13 @@ fn append_segment(inout parts: Vec<String>, rooted: bool, own part: String) -> i
     ret 0;
 }
 
-fn read_part(view text: Slice<u8>, start: i64, windows: bool, inout part: String) -> i64
-    req start >= 0 && start < slice.len(text)
+fn read_part(view text: Slice<u8>, start: i64{0..text.len}, windows: bool, inout part: String) -> i64
     ens ret > start && ret <= slice.len(text)
     eff { mem }
 {
     let n = slice.len(text);
     let i = start;
     while i < n
-        inv i >= start && start >= 0 && start < n && i <= n && n == slice.len(text)
-        dec n - i
     {
         let b = slice.load_u8(text, i);
         i = i + 1;
@@ -92,8 +89,6 @@ pub fn normalize(view text: Slice<u8>, flavor: Flavor) -> Result<Path, i64> eff 
         rooted = separator(slice.load_u8(text, i), windows);
     }
     while i < n
-        inv i >= 0 && i <= n && n == slice.len(text) && unc >= 0 && unc <= 2
-        dec n - i
     {
         let part = string_new();
         i = read_part(text, i, windows, part);
@@ -124,8 +119,6 @@ pub fn to_string(view path: Path) -> String eff { mem } {
     let n = vec_len(path.segments);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == path.segments.len
-        dec n - i
     {
         if i > 0 { out.push_byte(sep); }
         string_push_str(out, string_as_slice(vec_at(path.segments, i)));
@@ -134,15 +127,12 @@ pub fn to_string(view path: Path) -> String eff { mem } {
     ret out;
 }
 
-fn copy_parts(view parts: Vec<String>, count: i64) -> Vec<String>
-    req count >= 0 && count <= parts.len
+fn copy_parts(view parts: Vec<String>, count: i64{0..=parts.len}) -> Vec<String>
     eff { mem }
 {
     let copy: Vec<String> = vec_new();
     let i: i64 = 0;
     while i < count
-        inv i >= 0 && i <= count && count <= parts.len
-        dec count - i
     {
         copy.push(string_clone(parts.at(i)));
         i = i + 1;
@@ -188,8 +178,6 @@ pub fn join(view base: Path, view child: Slice<u8>) -> Result<Path, i64> eff { m
     let n = vec_len(tail.segments);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == tail.segments.len
-        dec n - i
     {
         let part = string_clone(vec_at(tail.segments, i));
         let error = append_segment(parts, base.rooted, part);

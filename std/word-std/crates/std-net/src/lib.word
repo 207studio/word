@@ -17,8 +17,7 @@ drop TcpStream(self) eff { net, mem } {
     let closed = net.close(self.h);
 }
 
-fn errno_of(raw: i64) -> i64
-    ens ret > 0 && ret <= 2147483647
+fn errno_of(raw: i64) -> i64{1..=2147483647}
 {
     if raw < 0 && raw >= -2147483647 {
         ret 0 - raw;
@@ -26,9 +25,8 @@ fn errno_of(raw: i64) -> i64
     ret 5;
 }
 
-pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> i64
+pub fn ipv4(a: u8, b: u8, c: u8, d: u8) -> i64{0..=4294967295}
     ens ret == a * 16777216 + b * 65536 + c * 256 + d
-    ens ret >= 0 && ret <= 4294967295
 {
     ret (a as i64) * 16777216 + (b as i64) * 65536 + (c as i64) * 256 + (d as i64);
 }
@@ -121,8 +119,6 @@ pub fn stream_write_all(view s: TcpStream, view data: Slice<u8>) -> Result<i64, 
     let total = data.len;
     let off = 0;
     while off < total
-        inv off >= 0 && off <= total
-        dec total - off
     {
         let sent = net.send(s.h, slice.sub(data, off, total));
         if sent < 0 {

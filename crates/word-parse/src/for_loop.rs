@@ -24,7 +24,8 @@ enum Node<'a> {
 }
 
 enum NodeMut<'a> {
-    Block(&'a mut [Stmt]),
+    Block(&'a mut Vec<Stmt>),
+    Tail(&'a mut [Stmt]),
     Arm(&'a mut MatchArm),
     Expr(&'a mut Expr),
     Refinement(&'a mut Expr, RefinementKind),
@@ -34,6 +35,7 @@ enum NodeMut<'a> {
 struct Breaks {
     any: bool,
     in_value: bool,
+    continues: bool,
 }
 
 fn expr(kind: ExprKind, span: Span) -> Expr {
@@ -184,6 +186,7 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                 StmtKind::IndexAssign { index, value, .. } => {
                     stack.extend([(Node::Expr(index), true), (Node::Expr(value), true)]);
                 }
+                StmtKind::Continue => found.continues = true,
                 StmtKind::While { .. } | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {
                 }
             }
@@ -329,7 +332,8 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
             }
             NodeMut::Arm(arm) if arm.binding.as_deref() == Some(name) => continue,
             NodeMut::Arm(arm) => arm.body.as_mut_slice(),
-            NodeMut::Block(stmts) => stmts,
+            NodeMut::Block(stmts) => stmts.as_mut_slice(),
+            NodeMut::Tail(stmts) => stmts,
         };
         for s in stmts {
             let rebinds = binds(s, name);
@@ -398,6 +402,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 }
                 StmtKind::IndexAssign {
                     array,
+                    fields: _,
                     index,
                     value,
                 } => {
@@ -408,7 +413,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                     retarget(var, name, to)
                 }
                 StmtKind::Return(value) | StmtKind::Expr(value) => stack.push(NodeMut::Expr(value)),
-                StmtKind::Break => {}
+                StmtKind::Break | StmtKind::Continue => {}
             }
             if rebinds {
                 break;
@@ -447,7 +452,7 @@ fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {
                 );
             }
         }
-        substitute(NodeMut::Block(tail), name, &inner_ref);
+        substitute(NodeMut::Tail(tail), name, &inner_ref);
         rest = tail;
     }
 }
@@ -505,7 +510,10 @@ fn assigns(body: &[Stmt], name: &str) -> bool {
                     stack.push(Node::Expr(scrutinee));
                     stack.extend(arms.iter().map(|a| Node::Block(&a.body)));
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
             if binds(s, name) {
                 break;
@@ -569,6 +577,64 @@ fn conjuncts(e: Expr) -> Vec<Expr> {
         }
     }
     out
+}
+
+fn advance_before_continue(body: &mut Vec<Stmt>, step: &[Stmt]) {
+    let mut stack = vec![NodeMut::Block(body)];
+    while let Some(node) = stack.pop() {
+        let block = match node {
+            NodeMut::Block(block) => block,
+            NodeMut::Arm(arm) => &mut arm.body,
+            NodeMut::Expr(e) => {
+                if !matches!(e.kind, ExprKind::Closure(_)) {
+                    push_operands_mut(e, &mut stack);
+                }
+                continue;
+            }
+            NodeMut::Tail(_) | NodeMut::Refinement(..) => unreachable!(),
+        };
+        if block.iter().any(|s| matches!(s.kind, StmtKind::Continue)) {
+            for s in std::mem::take(block) {
+                if matches!(s.kind, StmtKind::Continue) {
+                    block.extend(copy_block(step));
+                }
+                block.push(s);
+            }
+        }
+        for s in block {
+            match &mut s.kind {
+                StmtKind::Let { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::FieldAssign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => stack.push(NodeMut::Expr(value)),
+                StmtKind::IndexAssign { index, value, .. } => {
+                    stack.extend([NodeMut::Expr(index), NodeMut::Expr(value)])
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => stack.extend([
+                    NodeMut::Expr(cond),
+                    NodeMut::Block(then_body),
+                    NodeMut::Block(else_body),
+                ]),
+                StmtKind::Match { scrutinee, arms }
+                | StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
+                    stack.push(NodeMut::Expr(scrutinee));
+                    stack.extend(arms.iter_mut().map(NodeMut::Arm));
+                }
+                StmtKind::While { .. }
+                | StmtKind::Continue
+                | StmtKind::Break
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
+            }
+        }
+    }
 }
 
 fn guard_breaks(
@@ -696,7 +762,12 @@ pub(crate) fn lower(
     };
     let span = f.span;
     let [lo, hi, broke] = ["lo", "hi", "broke"].map(|part| format!("__for_{}_{}", part, f.id));
-    let at = f.var.clone();
+    let breaks = find_breaks(&f.body);
+    let at = if breaks.continues {
+        format!("__for_cursor_{}", f.id)
+    } else {
+        f.var.clone()
+    };
     let [lo_ref, hi_ref, at_ref] = [&lo, &hi, &at].map(|name| var(name, span));
     let compare = |op, l: &Expr, r: &Expr| bin(op, l.clone(), r.clone(), span);
 
@@ -709,15 +780,21 @@ pub(crate) fn lower(
     generated(ForBinding);
     let mut prelude = vec![bind(&at, Type::I64, lo_ref.clone(), f.var_span)];
     let mut body = std::mem::take(&mut f.body);
-    separate_shadows(&mut body, &at, f.var_span);
+    if breaks.continues {
+        for inv in &mut user_invariants {
+            substitute(NodeMut::Expr(inv), &f.var, &at_ref);
+        }
+        body.insert(0, bind(&f.var, Type::I64, at_ref.clone(), f.var_span));
+    } else {
+        separate_shadows(&mut body, &at, f.var_span);
+    }
     let saved =
         assigns(&body, &at).then(|| format!("__for_at_{}_{}", f.id, at.trim_start_matches('_')));
 
     let mut test = None;
     let (enter, cond) = if f.inclusive {
         let mut exit = compare(BinOp::Ge, &at_ref, &hi_ref);
-        let breaks = find_breaks(&body);
-        if breaks.any {
+        if breaks.any && !breaks.continues {
             generated(ForBreakFlag);
             prelude.insert(
                 0,
@@ -776,13 +853,17 @@ pub(crate) fn lower(
         body.insert(0, bind(saved, Type::I64, at_ref.clone(), f.var_span));
         body.push(assign(&at, var(saved, span), span));
     }
-    body.extend(test);
+    let mut step: Vec<_> = test.into_iter().collect();
     generated(ForIncrement);
-    body.push(assign(
+    step.push(assign(
         &at,
         bin(BinOp::Add, at_ref.clone(), int(1, span), span),
         span,
     ));
+    if breaks.continues {
+        advance_before_continue(&mut body, &step);
+    }
+    body.extend(step);
     invariants.append(&mut user_invariants);
     let enter = compare(enter, &lo_ref, &hi_ref);
     generated(ExpansionRole::ForLoop);

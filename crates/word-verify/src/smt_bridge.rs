@@ -608,6 +608,7 @@ impl<'a> UnitCx<'_, 'a> {
                     array,
                     index,
                     value,
+                    ..
                 } => {
                     out.insert(written_marker(array));
                     self.collect_expr_mutated_structs(f, index, out);

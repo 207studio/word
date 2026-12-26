@@ -374,7 +374,10 @@ impl<'a> Defaults<'a> {
                     total.enclose(self.measure_stmts(body));
                     total.join(Control::steps(1));
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         total
@@ -635,7 +638,7 @@ impl<'a> Defaults<'a> {
                         self.expr(value, locals)?;
                     }
                 }
-                StmtKind::Break => {}
+                StmtKind::Break | StmtKind::Continue => {}
             }
             if let StmtKind::Let {
                 name, refinement, ..

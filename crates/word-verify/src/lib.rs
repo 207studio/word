@@ -657,14 +657,16 @@ impl<'a> UnitCx<'_, 'a> {
 
     fn emit_item_diags(&mut self, only_crate: &str) {
         let mut diags = Vec::new();
-        diags.extend(self.invariant_item_errors().into_iter().map(|(code, item, crate_name, span, message)| {
+        diags.extend(self.invariant_item_errors().into_iter().chain(self.field_range_errors()).map(|(code, item, crate_name, span, message)| {
             items::ItemDiag {
                 code,
                 item,
                 crate_name,
                 span,
                 message,
-                hint: if code == "E_OPAQUE_FIELD_IN_CONTRACT" {
+                hint: if code == "E_RANGE_BOUND" {
+                    "use integer constants within the field type"
+                } else if code == "E_OPAQUE_FIELD_IN_CONTRACT" {
                     "expose a `model` property on the opaque struct instead of accessing private fields"
                 } else {
                     "express invariants and non-recursive models linearly over fields"

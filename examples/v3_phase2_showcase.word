@@ -76,8 +76,7 @@ fn pick<T>(first: bool, a: T, b: T) -> T {
     ret b;
 }
 
-fn or_zero(m: Maybe<u8>) -> i64
-    ens ret >= 0 && ret <= 255
+fn or_zero(m: Maybe<u8>) -> i64{0..=255}
 {
     match m {
         Maybe::Just(v) => {
@@ -93,8 +92,7 @@ fn hypotenuse(a: f64, b: f64) -> f64 eff {ffi} {
     ret sqrt(a * a + b * b);
 }
 
-fn narrow_widths() -> i64
-    ens ret >= -100000 && ret <= 100000
+fn narrow_widths() -> i64{-100000..=100000}
 {
     let a: i8 = -3;
     let b: i16 = 300;
@@ -109,8 +107,7 @@ fn narrow_widths() -> i64
     ret 0;
 }
 
-pub extern "C" fn showcase_add(a: i32, b: i32) -> i64
-    ens ret >= -4294967296 && ret <= 4294967296
+pub extern "C" fn showcase_add(a: i32, b: i32) -> i64{-4294967296..=4294967296}
 {
     ret (a as i64) + (b as i64);
 }

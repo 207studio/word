@@ -45,7 +45,6 @@ struct Var {
     drops_on_write: bool,
     taken: bool,
     param: Option<usize>,
-    source: Option<(usize, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -138,6 +137,7 @@ fn has_type_param(ty: &Type) -> bool {
 struct Loop {
     depth: usize,
     breaks: Vec<State>,
+    continues: Vec<State>,
 }
 
 struct Scan<'a> {
@@ -238,7 +238,6 @@ fn scan_body<'a>(
                 drops_on_write: ownership != Ownership::View,
                 taken: false,
                 param: Some(i),
-                source: None,
             },
         );
     }
@@ -548,29 +547,30 @@ impl<'a> Scan<'a> {
     }
 
     fn take(&mut self, name: &str) {
-        let depth = self.state.scopes.iter().rposition(|s| s.contains_key(name));
-        if let Some(depth) = depth {
-            self.take_at(depth, name);
+        if let Some(var) = self.var_mut(name) {
+            var.owned = false;
+            var.taken = true;
         }
     }
 
-    fn take_at(&mut self, depth: usize, name: &str) {
-        let Some(var) = self
-            .state
-            .scopes
-            .get_mut(depth)
-            .and_then(|s| Rc::make_mut(s).get_mut(name))
-        else {
+    fn finish_unpack(&mut self, value: &Expr) {
+        let ExprKind::FieldAccess(base, field) = &value.kind else {
             return;
         };
-        var.owned = false;
-        var.taken = true;
-        let source = var.source.clone();
-        let movable = var.ty.clone();
-        if let Some((outer, src)) = source {
-            if self.may_drop(movable.as_ref()) {
-                self.take_at(outer, &src);
-            }
+        let ExprKind::Var(name) = &base.kind else {
+            return;
+        };
+        let Some(arity) = word_ast::unpack_arity(name) else {
+            return;
+        };
+        if *field == (arity - 1).to_string()
+            && self
+                .var(name)
+                .and_then(|v| v.ty.as_ref())
+                .and_then(|ty| self.types.tuple_arity(ty, self.crate_name))
+                == Some(arity)
+        {
+            self.take(name);
         }
     }
 
@@ -839,7 +839,6 @@ impl<'a> Scan<'a> {
             drops_on_write: ownership != Ownership::View,
             taken: false,
             param: None,
-            source: None,
         };
         if let Some(scope) = self.state.scopes.last_mut() {
             Rc::make_mut(scope).insert(name.to_string(), var);
@@ -901,6 +900,7 @@ impl<'a> Scan<'a> {
                     self.consume(value)
                 };
                 if self.live {
+                    self.finish_unpack(value);
                     self.declare(name, *ownership, ty, val, Some(value));
                 }
             }
@@ -934,6 +934,7 @@ impl<'a> Scan<'a> {
             } => self.write(target, &fields.join("."), value),
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
@@ -949,6 +950,11 @@ impl<'a> Scan<'a> {
                     }
                     _ => None,
                 };
+                let elem = elem.and_then(|t| {
+                    fields
+                        .iter()
+                        .try_fold(t, |t, f| self.types.field_ty(&t, f, self.crate_name))
+                });
                 let (root, drops) = (var.param, var.drops_on_write);
                 let through = !matches!(var.ty, Some(Type::Array(..) | Type::NamedArray(..)));
                 let old = flatten(&var.prov);
@@ -1005,14 +1011,18 @@ impl<'a> Scan<'a> {
                 body,
                 ..
             } => self.looping(s, test_prefix, cond, body),
-            StmtKind::Break => {
+            StmtKind::Break | StmtKind::Continue => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
                     while self.state.scopes.len() > depth {
                         self.pop_scope();
                     }
                     let state = self.state.clone();
                     if let Some(l) = self.loops.last_mut() {
-                        l.breaks.push(state);
+                        if matches!(s.kind, StmtKind::Continue) {
+                            l.continues.push(state);
+                        } else {
+                            l.breaks.push(state);
+                        }
                     }
                     self.live = false;
                 }
@@ -1071,19 +1081,39 @@ impl<'a> Scan<'a> {
             self.state = base.clone();
             self.live = true;
             let mut scope = BTreeMap::new();
-            let mut source = match &scrutinee.kind {
-                ExprKind::Var(v) => self
-                    .state
-                    .scopes
-                    .iter()
-                    .rposition(|s| s.contains_key(v))
-                    .map(|depth| (depth, v.clone())),
+            let payload = arm.pattern.as_ref().and_then(|p| match &p.kind {
+                ExprKind::EnumVariant {
+                    enum_name, variant, ..
+                } => self
+                    .types
+                    .payload_ty(enum_name, variant, scr.ty.as_ref(), self.crate_name),
                 _ => None,
+            });
+            let can_transfer = match scr.ty.as_ref() {
+                Some(Type::Enum(name) | Type::Generic { name, .. }) => {
+                    self.types.drop_info.decl(name).is_none()
+                        && self
+                            .types
+                            .drop_info
+                            .decl(&crate::canonical_key(self.crate_name, name))
+                            .is_none()
+                }
+                _ => false,
             };
-            if scr.temp {
+            let transfer = arm.binding.is_some()
+                && payload.is_some()
+                && can_transfer
+                && !scr.borrowed
+                && match &scrutinee.kind {
+                    ExprKind::Var(name) => self.var(name).is_some_and(|v| v.owned),
+                    _ => scr.temp,
+                };
+            if transfer {
+                self.mark_moved(scrutinee);
+            } else if scr.temp {
                 let hidden = format!("{}{}", SCRUTINEE, self.state.scopes.len());
                 scope.insert(
-                    hidden.clone(),
+                    hidden,
                     Var {
                         prov: scr.prov.clone(),
                         ty: scr.ty.clone(),
@@ -1092,34 +1122,25 @@ impl<'a> Scan<'a> {
                         drops_on_write: true,
                         taken: false,
                         param: None,
-                        source: None,
                     },
                 );
-                source = Some((self.state.scopes.len(), hidden));
             }
             if let Some(binding) = &arm.binding {
-                let ty = match arm.pattern.as_ref().map(|p| &p.kind) {
-                    Some(ExprKind::EnumVariant {
-                        enum_name, variant, ..
-                    }) => {
-                        self.types
-                            .payload_ty(enum_name, variant, scr.ty.as_ref(), self.crate_name)
-                    }
-                    _ => None,
-                };
-                let mut prov = Paths::new();
-                add_path(&mut prov, "", &blur(&scr.all()));
+                let prov = scr
+                    .prov
+                    .iter()
+                    .map(|(path, atoms)| (path.clone(), blur(atoms)))
+                    .collect();
                 scope.insert(
                     binding.clone(),
                     Var {
                         prov,
-                        ty,
-                        owned: false,
-                        owns_on_write: false,
-                        drops_on_write: false,
+                        ty: payload,
+                        owned: transfer,
+                        owns_on_write: transfer,
+                        drops_on_write: transfer,
                         taken: false,
                         param: None,
-                        source,
                     },
                 );
             }
@@ -1179,11 +1200,16 @@ impl<'a> Scan<'a> {
             self.loops.push(Loop {
                 depth: self.state.scopes.len(),
                 breaks: Vec::new(),
+                continues: Vec::new(),
             });
             let val = self.block(body);
             self.discard_temp(&val);
-            let breaks = self.loops.pop().map(|l| l.breaks).unwrap_or_default();
+            let frame = self.loops.pop().expect("active loop");
+            let breaks = frame.breaks;
             let mut next = entry.clone();
+            for state in &frame.continues {
+                join(&mut next, state);
+            }
             if self.live {
                 join(&mut next, &self.state);
             }
@@ -1221,7 +1247,7 @@ impl<'a> Scan<'a> {
                 Some(var) => Val {
                     prov: var.prov.clone(),
                     ty: var.ty.clone(),
-                    borrowed: var.param.is_some() && !var.drops_on_write,
+                    borrowed: !var.owns_on_write && (var.param.is_none() || !var.drops_on_write),
                     ..Val::default()
                 },
                 None => Val::default(),
@@ -1357,25 +1383,32 @@ impl<'a> Scan<'a> {
                 fields,
                 type_args,
             } => {
-                let ty = if type_args.is_empty() {
-                    Type::Struct(name.clone())
-                } else {
-                    Type::Generic {
-                        name: name.clone(),
-                        args: type_args.clone(),
-                    }
-                };
                 let mut out = Val {
-                    ty: Some(ty),
                     temp: true,
                     ..Val::default()
                 };
+                let infer =
+                    type_args.is_empty() && word_ast::tuple_arity(name) == Some(fields.len());
+                let mut args = type_args.clone();
                 for (field, x) in fields {
                     let v = self.consume(x);
+                    if infer {
+                        args.push(v.ty.unwrap_or(Type::Infer));
+                    }
                     for (k, set) in &v.prov {
                         add_path(&mut out.prov, &prefixed(field, k), set);
                     }
                 }
+                out.ty = Some(if infer {
+                    crate::types::inferred_tuple(name, args)
+                } else if args.is_empty() {
+                    Type::Struct(name.clone())
+                } else {
+                    Type::Generic {
+                        name: name.clone(),
+                        args,
+                    }
+                });
                 out
             }
             ExprKind::EnumVariant {
@@ -1392,13 +1425,15 @@ impl<'a> Scan<'a> {
                         args: type_args.clone(),
                     }
                 };
-                let set = match payload {
-                    Some(p) => self.consume(p).all(),
-                    None => Atoms::new(),
-                };
+                let prov = payload
+                    .as_deref()
+                    .map(|p| self.consume(p).prov)
+                    .unwrap_or_default();
                 Val {
                     temp: true,
-                    ..Val::whole(&set, Some(ty))
+                    ty: Some(ty),
+                    prov,
+                    ..Val::default()
                 }
             }
             ExprKind::IfExpr {
@@ -1473,6 +1508,7 @@ impl<'a> Scan<'a> {
             return self.intrinsic(site, callee, rule, args, type_args);
         }
         match callee {
+            "fmt.float_byte" => self.intrinsic(site, callee, MemRule::Pure, args, type_args),
             "slice.set" | "slice.store_i64" => {
                 let vals: Vec<Val> = args
                     .iter()

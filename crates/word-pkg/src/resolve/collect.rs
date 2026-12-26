@@ -38,6 +38,7 @@ pub(super) fn collect_declarations(
     let mut local_symbols = LocalCrateSymbols::default();
     let mut raw_consts: Vec<(usize, ConstDecl)> = Vec::new();
     let mut raw_resources: Vec<(usize, ResourceDecl)> = Vec::new();
+    let mut tuples = BTreeSet::new();
     let mut raw_structs: Vec<(usize, StructDecl)> = Vec::new();
     let mut raw_enums: Vec<(usize, EnumDecl)> = Vec::new();
     let mut raw_aliases: Vec<(usize, TypeAlias)> = Vec::new();
@@ -111,6 +112,12 @@ pub(super) fn collect_declarations(
             raw_resources.push((file_idx, r));
         }
         for mut s in prog.structs {
+            if let Some(arity) = word_ast::ast::tuple_arity(&s.name) {
+                if tuples.insert(arity) {
+                    raw_structs.push((file_idx, s));
+                }
+                continue;
+            }
             s.crate_name = spec.name.clone();
             if local_symbols.has_type_name(&s.name) {
                 return Err(span_error(

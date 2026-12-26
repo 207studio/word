@@ -930,3 +930,224 @@ fn for_loops_over_unsigned_and_narrow_bounds() {
     "#);
     assert_eq!(r, 42);
 }
+
+#[test]
+fn continue_drops_only_exited_scopes_in_reverse_order() {
+    let (_, trace) = traced(
+        r#"fn main() -> i64 eff { io } {
+            let keep = mk(100);
+            let i = 0;
+            while i < 3 {
+                i = i + 1;
+                let outer = mk(i);
+                if i < 3 {
+                    let inner = mk(10 + i);
+                    continue;
+                }
+                io.println(50);
+            }
+            io.println(60);
+            ret 0;
+        }"#,
+    );
+    assert_eq!(trace, [11, 1, 12, 2, 50, 3, 60, 100]);
+}
+
+#[test]
+fn tuple_unpack_transfers_each_field_once() {
+    let (ret, trace) = traced(
+        r#"fn pair() -> (T, i64, T) eff { io } {
+            io.println(80);
+            ret (mk(1), 40, mk(2));
+        }
+        fn take(x: T) -> i64 eff { io } { ret x.id; }
+        fn main() -> i64 eff { io } {
+            let p = pair();
+            let (a, n, b) = p;
+            let id = take(a);
+            io.println(90);
+            ret n + id + b.id;
+        }"#,
+    );
+    assert_eq!(ret, 43);
+    assert_eq!(trace, [80, 1, 90, 2]);
+}
+
+#[test]
+fn multi_payload_match_borrows_then_moves() {
+    let (ret, trace) = traced(
+        r#"enum E { Many(T, T), None }
+        fn peek(view e: E) -> i64 {
+            match e { E::Many(a, b) => { ret a.id + b.id; } E::None => { ret 0; } }
+        }
+        fn first(e: E) -> T eff { io } {
+            match e { E::Many(a, b) => { ret a; } E::None => { ret mk(0); } }
+        }
+        fn main() -> i64 eff { io } {
+            let e = E::Many(mk(20), mk(22));
+            io.println(peek(e));
+            let t = first(e);
+            io.println(99);
+            ret t.id;
+        }"#,
+    );
+    assert_eq!(ret, 20);
+    assert_eq!(trace, [42, 22, 99, 20]);
+}
+
+#[test]
+fn indexed_nested_fields_use_container_stride_and_leaf_width() {
+    let v = ret(r#"struct Point { x: i32, y: i32 }
+        struct Row { tag: u8, p: Point, z: i64 }
+        fn edit(inout rows: Slice<Row>) {
+            rows[0].p.y = 6;
+            rows[0].tag = 2;
+        }
+        fn main() -> i64 {
+            let rows: [Row; 3] = [Row { tag: 1, p: Point { x: 3, y: 4 }, z: 5 }; 3];
+            rows[1].p.x = 7;
+            rows[2].p = rows[1].p;
+            let s = slice.from_array(rows, 1, 2);
+            edit(s);
+            ret (rows[0].p.x as i64) * 100000 + (rows[1].tag as i64) * 10000
+                + (rows[1].p.x as i64) * 1000 + (rows[1].p.y as i64) * 100
+                + rows[1].z * 10 + (rows[2].p.y as i64);
+        }"#);
+    assert_eq!(v, 327654);
+}
+
+#[test]
+fn float_text_is_shared_by_print_and_byte_lookup() {
+    let (_, ret, out) = run_with(
+        r#"fn report(x: f64) eff { io } {
+            let buf: [u8; 32] = [0; 32];
+            let i = 0;
+            while i < 32 {
+                let c = fmt.float_byte(x, i);
+                if c == -1 { break; }
+                buf[i] = c as u8;
+                i = i + 1;
+            }
+            io.println(slice.from_array(buf, 0, i));
+        }
+        fn main() -> i64 eff { io } {
+            let x: f32 = 0.1;
+            io.print(1.5);
+            io.println(-2.25);
+            io.println(x);
+            io.println(0.0);
+            io.println(-0.0);
+            io.println(1.0 / 0.0);
+            io.println(-1.0 / 0.0);
+            io.println(0.0 / 0.0);
+            io.println(0.0001);
+            io.println(1.0e-5);
+            io.println(1.7976931348623157e308);
+            io.println(5.0e-324);
+            report(-2.25);
+            report(-0.0);
+            ret fmt.float_byte(x, -1) + fmt.float_byte(x, 3) + fmt.float_byte(x, 2);
+        }"#,
+        &HostRegistry::new(),
+    );
+    assert_eq!(ret, InterpVal::Scalar(47));
+    assert_eq!(out, "1.5-2.25\n0.1\n0.0\n-0.0\ninf\n-inf\nNaN\n0.0001\n1e-5\n1.7976931348623157e308\n5e-324\n-2.25\n-0.0\n");
+}
+
+#[test]
+fn tuple_unpack_obeys_normal_local_widening() {
+    assert_eq!(main_i64("let t: (u8, i32, f32) = (250, 7, 1.5); let (x,y,z) = t; x = x + 10; ret x + (y as i64) + (z as i64);"), 268);
+}
+
+#[test]
+fn tuple_unpack_requires_all_fields_and_an_owned_source_for_moves() {
+    let mut p = parse("fn main() -> i64 { let (a,b) = (1,2); ret a + b; }");
+    p.functions[0].body.swap(1, 2);
+    let e = lower_program(&p, LowerOptions::default()).unwrap_err();
+    assert!(e.contains("E_PARTIAL_MOVE"), "{e}");
+    for tail in [
+        "fn main() -> i64 eff { io } { let t = (mk(1), mk(2)); let x = t.0; ret x.id; }",
+        "enum E { V(T,T) } fn read(view e: E) -> T { match e { E::V(x,y) => { ret x; } } } fn main() -> i64 eff { io } { let e = E::V(mk(1),mk(2)); let x = read(e); ret x.id; }",
+    ] {
+        let e = lower_err(&format!("{TRACED}\n{tail}"));
+        assert!(e.contains("E_PARTIAL_MOVE"), "{e}");
+    }
+}
+
+#[test]
+fn tuple_match_drop_glue_and_ignored_fields_run_once() {
+    let (_, trace) = traced(
+        r#"enum E { V(T, T) }
+        drop E(self) eff { io } {
+            match self { E::V(x,y) => { io.println(x.id + y.id); } }
+        }
+        fn main() -> i64 eff { io } {
+            let (_, t) = (mk(1), mk(2));
+            let e = E::V(mk(3), mk(4));
+            io.println(t.id + 10);
+            ret 0;
+        }"#,
+    );
+    assert_eq!(trace, [12, 7, 3, 4, 2, 1]);
+}
+
+#[test]
+fn finite_float_text_round_trips_through_exponent_boundaries() {
+    let mut module = lower(
+        "pub fn double(x: f64) eff { io } { io.print(x); }
+         pub fn single(x: f32) eff { io } { io.print(x); }",
+    )
+    .unwrap();
+    optimize_module(&mut module);
+    verify_module(&module).unwrap();
+    let show = |name, bits| {
+        let output = word_ir_interp::interpret_fn(&module, name, &[bits])
+            .unwrap()
+            .stdout;
+        assert!(output.len() <= 32 && output.is_ascii());
+        String::from_utf8(output).unwrap()
+    };
+    for x in [
+        f64::from_bits(1),
+        f64::MIN_POSITIVE.next_down(),
+        f64::MIN_POSITIVE,
+        f64::MIN_POSITIVE.next_up(),
+        -1.0e-308,
+        1.0e-4_f64.next_down(),
+        0.1,
+        0.3,
+        1.0_f64.next_down(),
+        1.0_f64.next_up(),
+        9_007_199_254_740_991.0,
+        1.0e16,
+        -1.0e100,
+        f64::MAX.next_down(),
+        f64::MIN,
+    ] {
+        let text = show("double", x.to_bits() as i64);
+        assert_eq!(
+            text.parse::<f64>().unwrap().to_bits(),
+            x.to_bits(),
+            "{x:?}: {text}"
+        );
+    }
+    for x in [
+        f32::from_bits(1),
+        f32::MIN_POSITIVE.next_down(),
+        f32::MIN_POSITIVE,
+        f32::MIN_POSITIVE.next_up(),
+        -1.0e-14,
+        0.1,
+        1.0_f32.next_up(),
+        16_777_216.0,
+        f32::MAX.next_down(),
+        f32::MIN,
+    ] {
+        let text = show("single", i64::from(x.to_bits()));
+        assert_eq!(
+            text.parse::<f32>().unwrap().to_bits(),
+            x.to_bits(),
+            "{x:?}: {text}"
+        );
+    }
+}

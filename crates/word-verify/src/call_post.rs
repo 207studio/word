@@ -451,6 +451,9 @@ impl<'a> UnitCx<'_, 'a> {
                 None => self.unmodeled_assumption = true,
             }
         }
+        if !is_projection {
+            self.check_indexed_writebacks(call, st, &ens_subst);
+        }
     }
 
     pub(crate) fn call_result_info(

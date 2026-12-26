@@ -32,7 +32,7 @@ pub(crate) struct Exits<'a> {
 impl Exits<'_> {
     pub(crate) fn definitely_exits(&self, stmts: &[Stmt]) -> bool {
         stmts.iter().any(|s| match &s.kind {
-            StmtKind::Return(_) | StmtKind::Break => true,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => true,
             StmtKind::Expr(e) | StmtKind::Let { value: e, .. } => self.expr_exits(e),
             StmtKind::If {
                 then_body,
@@ -110,7 +110,7 @@ fn may_break(stmts: &[Stmt]) -> bool {
     while let Some(block) = blocks.pop() {
         for s in block {
             match &s.kind {
-                StmtKind::Break => return true,
+                StmtKind::Break | StmtKind::Continue => return true,
                 StmtKind::While { .. } => continue,
                 _ => {}
             }

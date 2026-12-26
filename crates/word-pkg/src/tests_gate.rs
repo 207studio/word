@@ -583,8 +583,31 @@ fn imported_range_constants_and_local_v_do_not_capture_each_other() {
 
 #[test]
 fn imported_range_alias_cannot_be_erased_by_a_type_only_position() {
+    let ws = load(
+        "range_field_alias",
+        &[
+            ("a", "", "pub type Limit = u64{0..=18446744073709551615}"),
+            (
+                "app",
+                "\"a\"",
+                "use a::Limit\nstruct Boxed { value: Limit }\nfn main() -> i64 { ret 0; }",
+            ),
+        ],
+    )
+    .unwrap();
+    let p = &ws.crates["app"].verify_program;
+    let field = &p.structs[0];
+    let range = field.field_ranges[0]
+        .as_ref()
+        .unwrap()
+        .range_spec()
+        .unwrap();
+    assert_eq!(range.upper.to_source(), u64::MAX.to_string());
+    assert!(range.upper_closed);
+    let hir = word_hir::build_hir(p);
+    hir.validate_structure(p).unwrap();
+    hir.validate_complete().unwrap();
     for (i, decl) in [
-        "struct Boxed { value: Limit }",
         "fn g(x: [a::Limit; 2]) {}",
         "fn g(x: Slice<Limit>) {}",
         "struct Wrapper<T> { value: T } fn g(x: Wrapper<Limit>) {}",
@@ -664,4 +687,19 @@ fn a_computed_bound_cannot_overflow_u64() {
     let error = load("wide_overflow", &[("app", "", "const END: u64 = 9223372036854775807 * 2 + 2\ntype Limit = u64{0..END}\nfn main() -> i64 { ret 0; }")]).unwrap_err();
     assert_eq!(error.code, PkgErrorCode::ConstEval, "{error:?}");
     assert_eq!(error.line, Some(1));
+}
+
+#[test]
+fn indexed_field_store_checks_opaque_elements_and_nested_fields() {
+    let lib = "pub opaque struct Key { n:i64 } pub struct Row { key: Key }";
+    for (ty, target) in [("Key", "n"), ("Row", "key.n")] {
+        let app = format!(
+            "use a::*; fn set(inout rows: Slice<{ty}>) {{ rows[0].{target} = 0; }} fn main() {{}}"
+        );
+        let result = load("indexed_opaque", &[("a", "", lib), ("app", "\"a\"", &app)]);
+        assert_eq!(
+            result.err().map(|e| e.code),
+            Some(PkgErrorCode::OpaqueViolation)
+        );
+    }
 }

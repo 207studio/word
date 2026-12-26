@@ -25,6 +25,33 @@ fn test_writers() -> i64 eff { mem } {
     ret 0;
 }
 
+fn test_float_writers() -> i64 eff { mem } {
+    let dst = string_from_str(slice.from_str("x="));
+    let x: f32 = 1.5;
+    let y: f64 = -2.25;
+    write_f32(dst, x);
+    write_text(dst, slice.from_str(", y="));
+    write_f64(dst, y);
+    if dst.eq_bytes(slice.from_str("x=1.5, y=-2.25")) == false { ret 1; }
+    dst.clear();
+    format_into(dst, "{} {} {} {}", y, x, -0.0, 0.0);
+    if dst.eq_bytes(slice.from_str("-2.25 1.5 -0.0 0.0")) == false { ret 2; }
+    if fmt.float_byte(x, -1) != -1 || fmt.float_byte(x, 3) != -1 { ret 3; }
+    if fmt.float_byte(y, 0) != 45 || fmt.float_byte(y, 32) != -1 { ret 4; }
+    let zero: f64 = 0.0;
+    let inf = 1.0 / zero;
+    let nan = zero / zero;
+    dst.clear();
+    format_into(dst, "{} {} {}", inf, -inf, nan);
+    if dst.eq_bytes(slice.from_str("inf -inf NaN")) == false { ret 5; }
+    dst.clear();
+    let small: f32 = 0.1;
+    let negative_zero: f32 = -0.0;
+    format_into(dst, "{} {} {} {}", small, negative_zero, 1.7976931348623157e308, 5.0e-324);
+    if dst.eq_bytes(slice.from_str("0.1 -0.0 1.7976931348623157e308 5e-324")) == false { ret 6; }
+    ret 0;
+}
+
 fn advance(inout n: i64) -> i64 {
     n = wrapping_add(n, 1);
     ret n;
@@ -51,8 +78,6 @@ fn test_growth() -> i64 eff { mem } {
     let empty = slice.from_str("");
     let i: i64 = 0;
     while i < 1024
-        inv i >= 0 && i <= 1024
-        dec 1024 - i
     {
         format_into(dst, "{{{}{}}} ", empty, -9223372036854775808);
         expected.push_str(slice.from_str("{-9223372036854775808} "));
@@ -66,5 +91,6 @@ fn main() -> i64 eff { mem } {
     if test_format() != 0 { ret 1; }
     if test_writers() != 0 { ret 2; }
     if test_evaluation() != 0 { ret 3; }
+    if test_float_writers() != 0 { ret 4; }
     ret test_growth();
 }

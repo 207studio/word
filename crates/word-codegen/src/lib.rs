@@ -570,11 +570,13 @@ mod tests {
                     value: ex(ExprKind::ArrayRepeat(Box::new(int(7)), 16)),
                 }),
                 st(StmtKind::IndexAssign {
+                    fields: Vec::new(),
                     array: "buf".to_string(),
                     index: int(3),
                     value: int(250),
                 }),
                 st(StmtKind::IndexAssign {
+                    fields: Vec::new(),
                     array: "buf".to_string(),
                     index: int(4),
                     value: int(260), // low byte = 4
@@ -933,6 +935,7 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            field_ranges: Vec::new(),
             type_params: Vec::new(),
             is_opaque: false,
             models: Vec::new(),
@@ -947,6 +950,7 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            field_ranges: Vec::new(),
             type_params: Vec::new(),
             is_opaque: false,
             models: Vec::new(),

@@ -70,6 +70,7 @@ pub enum IntrinsicKind {
     Max,
     SatSub,
     Wrapping,
+    FloatByte,
     Old,
     Other,
 }
@@ -225,6 +226,7 @@ pub enum HirStmtKind {
     },
     ElemStore {
         container: String,
+        fields: Vec<String>,
         root: HirVarRef,
         elem_ty: HirTy,
         index: HirExpr,
@@ -247,6 +249,7 @@ pub enum HirStmtKind {
         body: Vec<HirStmt>,
     },
     Break,
+    Continue,
     Return(HirExpr),
     Expr(HirExpr),
     Transition {
@@ -271,6 +274,7 @@ pub struct HirStruct {
     pub models: Vec<HirModel>,
     pub invariants: Vec<HirExpr>,
     pub defaults: Vec<Option<HirExpr>>,
+    pub field_ranges: Vec<Option<HirExpr>>,
     pub locals: Vec<HirLocal>,
 }
 

@@ -288,6 +288,18 @@ mod tests {
     use super::format_source;
 
     #[test]
+    fn tuples_ranges_and_indexed_writes_keep_source_syntax() {
+        let src = "enum E { Pair(i64, bool) }\nstruct S { n: u8 { 0 ..= 7 } }\nfn f(a: Slice<S>, e: E, p: (i64, bool)) {\nlet (i, b) = p\nwhile b {\nmatch e { .Pair(x, y) => { a[i].n = (x, y).0 }, _ => { continue } }\n}\n}\n";
+        let text = format_source(src).unwrap();
+        assert!(text.contains("n: u8{0..=7}"));
+        assert!(text.contains("\n    let (i, b) = p\n"));
+        assert!(text.contains(
+            "\n        match e { .Pair(x, y) => { a[i].n = (x, y).0 }, _ => { continue } }"
+        ));
+        assert_eq!(format_source(&text).unwrap(), text);
+    }
+
+    #[test]
     fn closures_preserve_operators_effects_and_block_layout() {
         let src = "fn run<F: FnMut(i64 { -3 .. 4 }) -> i64 { -4 ..= 7 } eff { io.read }>(f: F) {\nlet g = move |x: i64 { -3 .. 4 }| -> i64 { -4 ..= 7 } {\nret f(x | 1)\n}\nlet h = || true || false\n}\n";
         let formatted = format_source(src).unwrap();

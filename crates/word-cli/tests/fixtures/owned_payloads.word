@@ -1,0 +1,33 @@
+use std_alloc::*;
+
+enum Message {
+    Pair(Box<i64>, Box<i64>),
+    Triple(Box<i64>, i64, Box<i64>)
+}
+
+fn pair() -> (Box<i64>, Box<i64>) eff { mem } {
+    ret (box_new(11), box_new(13));
+}
+
+fn total(own msg: Message) -> i64 eff { mem } {
+    match msg {
+        Message::Pair(a, b) => { ret wrapping_add(box_into(a), box_into(b)); }
+        Message::Triple(a, n, b) => { ret wrapping_add(wrapping_add(box_into(a), n), box_into(b)); }
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    let i = 0;
+    while i < 2
+        inv i >= 0 && i <= 2
+        dec 2 - i
+    {
+        let (first, second) = pair();
+        let payload = Message::Pair(first, second);
+        i = i + 1;
+        if i == 1 { continue; }
+        if total(payload) != 24 { ret 1; }
+    }
+    let (a, b) = pair();
+    ret total(Message::Triple(a, 18, b));
+}

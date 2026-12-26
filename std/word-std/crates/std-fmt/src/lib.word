@@ -8,6 +8,22 @@ pub fn write_i64(inout dst: String, x: i64)
     string_push_i64(dst, x);
 }
 
+pub fn write_f64(inout dst: String, x: f64) eff { mem } {
+    for i in 0..32 {
+        let byte = fmt.float_byte(x, i);
+        if byte < 0 { break; }
+        string_push_byte(dst, byte as u8);
+    }
+}
+
+pub fn write_f32(inout dst: String, x: f32) eff { mem } {
+    for i in 0..32 {
+        let byte = fmt.float_byte(x, i);
+        if byte < 0 { break; }
+        string_push_byte(dst, byte as u8);
+    }
+}
+
 pub fn write_text(inout dst: String, view text: Slice<u8>)
     ens dst.len == old(dst.len) + slice.len(text)
     eff { mem }
@@ -15,8 +31,7 @@ pub fn write_text(inout dst: String, view text: Slice<u8>)
     string_push_str(dst, text);
 }
 
-fn hex_digit(x: i64) -> u8
-    req x >= 0 && x < 16
+fn hex_digit(x: i64{0..16}) -> u8
 {
     if x < 10 { ret (48 + x) as u8; }
     ret (87 + x) as u8;
@@ -54,8 +69,6 @@ pub fn write_escaped(inout dst: String, view text: Slice<u8>)
 {
     let i: i64 = 0;
     while i < slice.len(text)
-        inv i >= 0 && i <= slice.len(text)
-        dec slice.len(text) - i
     {
         escape_byte(dst, slice.load_u8(text, i));
         i = i + 1;

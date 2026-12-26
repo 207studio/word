@@ -34,6 +34,8 @@ Both demos build the workspace binary from `crates/word-ui-draw/src/main.word` a
 
 The hosts validate the count and records before drawing. They use the root geometry for inset telemetry and pass card rectangles from the displayed frame to the core's half-open `hit_test`. Hover and selection add outlines. The core tests Cmd (8) on macOS and iOS and Ctrl (1) elsewhere.
 
+The draw crate imports `Result` from the bundled `std-core` package. Its self-check decodes records by stride, applies a static closure for each expected rectangle and propagates the first failed check with `?`. Workspace verification includes the two UI crates and `std-core`.
+
 | Host | Submission |
 | :--- | :--- |
 | [macos-host](macos-host/README.md) | Swift imports the generated ARM64 C header and links the Mach-O object. Metal draws one batch of instanced quads. |

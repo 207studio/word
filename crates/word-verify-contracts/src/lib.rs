@@ -163,11 +163,22 @@ pub fn field_path(e: &Expr) -> Option<String> {
     }
 }
 
-fn build_field_access_expr(target: &str, fields: &[String], span: Span) -> Expr {
+fn build_field_access_expr(
+    target: &str,
+    index: Option<&Expr>,
+    fields: &[String],
+    span: Span,
+) -> Expr {
     let mut e = Expr {
         kind: ExprKind::Var(target.to_string()),
         span,
     };
+    if let Some(index) = index {
+        e = Expr {
+            kind: ExprKind::Index(Box::new(e), Box::new(index.clone())),
+            span,
+        };
+    }
     for fld in fields {
         e = Expr {
             kind: ExprKind::FieldAccess(Box::new(e), fld.clone()),
@@ -272,7 +283,10 @@ fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
                 contract_stmt_exprs(body, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }

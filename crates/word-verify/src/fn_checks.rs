@@ -116,7 +116,7 @@ impl<'a> UnitCx<'_, 'a> {
             .iter()
             .map(|d| (d.code, d.span, d.message.clone(), d.hint))
             .collect();
-        let drops = report.drops();
+        let drops = report.effect_drops();
         for (code, span, message, hint) in diags {
             self.emit_fn_diag(f, code, &span, message, None, hint.to_string());
         }

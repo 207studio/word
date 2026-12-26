@@ -310,12 +310,18 @@ impl Privacy<'_, '_> {
                     fields,
                     value,
                 } => {
-                    let lhs = build_field_access_expr(target, fields, s.span);
+                    let lhs = build_field_access_expr(target, None, fields, s.span);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, &lhs);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
-                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, index);
+                StmtKind::IndexAssign {
+                    array,
+                    fields,
+                    index,
+                    value,
+                } => {
+                    let lhs = build_field_access_expr(array, Some(index), fields, s.span);
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, &lhs);
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
                 StmtKind::If {
@@ -374,7 +380,10 @@ impl Privacy<'_, '_> {
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, e);
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Continue
+                | StmtKind::Break
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         local_st
@@ -605,12 +614,18 @@ impl Contracts<'_, '_> {
                     fields,
                     value,
                 } => {
-                    let lhs = build_field_access_expr(target, fields, s.span);
+                    let lhs = build_field_access_expr(target, None, fields, s.span);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, &lhs, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
-                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, index, errs);
+                StmtKind::IndexAssign {
+                    array,
+                    fields,
+                    index,
+                    value,
+                } => {
+                    let lhs = build_field_access_expr(array, Some(index), fields, s.span);
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, &lhs, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
                 StmtKind::If {
@@ -669,7 +684,10 @@ impl Contracts<'_, '_> {
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, e, errs);
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Continue
+                | StmtKind::Break
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         local

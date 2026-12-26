@@ -131,6 +131,18 @@ fn fnmut_reentry_and_argument_aliases_are_rejected_in_both_orders() {
 }
 
 #[test]
+fn forwarding_a_pure_callback_does_not_restrict_evaluation_of_other_arguments() {
+    let prelude = "fn load() -> i64 eff { io } { io.println(3); ret 3 } fn apply<F: FnOnce(i64) -> i64>(x: i64, f: F) -> i64 { ret f(x) }";
+    ok(&format!(
+        "{prelude} fn run() -> i64 eff {{ io }} {{ ret apply(load(), |x| x) }}"
+    ));
+    reject(
+        &format!("{prelude} fn run() -> i64 eff {{ io }} {{ ret apply(3, |x| load()) }}"),
+        "E_CLOSURE_EFFECT",
+    );
+}
+
+#[test]
 fn effects_include_argument_evaluation_transitive_calls_and_environment_cleanup() {
     let emit = "fn emit()->i64 eff {io} {io.println(1); ret 1;}";
     let pure = "fn run<F: Fn()->i64>(f:F)->i64 {ret f();}";
@@ -276,4 +288,9 @@ fn a_reborrow_lasts_until_the_last_transitive_receiver_finishes() {
     reject(&format!("{wrap} f(); ret k();}}"), "E_CLOSURE_ALIAS");
     reject(&format!("{wrap} g(); ret k();}}"), "E_CLOSURE_ALIAS");
     ok(&format!("{wrap} k(); ret f();}}"));
+}
+
+#[test]
+fn fn_once_cannot_be_consumed_before_continue() {
+    reject("fn run<F: FnOnce()->i64>(f:F,b:bool) -> i64 eff {diverge} { while b { f(); continue } ret 1 }", "E_CLOSURE_ONCE");
 }

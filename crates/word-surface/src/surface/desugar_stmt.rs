@@ -103,12 +103,13 @@ impl<'a> ControlDesugar<'a> {
                 } else {
                     self.infer_value_ty(&value)
                 };
+                let unpack = unpack_arity(&name).is_some();
                 match value.kind {
                     ExprKind::IfExpr {
                         cond,
                         then_body,
                         else_body,
-                    } => {
+                    } if !unpack => {
                         let cond = self.desugar_expr(*cond, out)?;
                         let then_body = self.desugar_value_stmts(then_body)?;
                         let else_body = self.desugar_value_stmts(else_body)?;
@@ -124,7 +125,7 @@ impl<'a> ControlDesugar<'a> {
                             span,
                         });
                     }
-                    ExprKind::MatchExpr { scrutinee, arms } => {
+                    ExprKind::MatchExpr { scrutinee, arms } if !unpack => {
                         let (scrutinee, arms) = self.desugar_match(*scrutinee, arms, true, out)?;
                         out.push(Stmt {
                             kind: StmtKind::LetMatch {
@@ -138,7 +139,9 @@ impl<'a> ControlDesugar<'a> {
                             span,
                         });
                     }
-                    ExprKind::Try(inner) if ty == Type::Infer && ownership == Ownership::Copy => {
+                    ExprKind::Try(inner)
+                        if !unpack && ty == Type::Infer && ownership == Ownership::Copy =>
+                    {
                         let plan = self.expansion(value.span)?;
                         let scrutinee = self.desugar_expr(*inner, out)?;
                         let arms = self.build_try_arms(plan, true);
@@ -226,6 +229,7 @@ impl<'a> ControlDesugar<'a> {
             }
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
@@ -239,6 +243,7 @@ impl<'a> ControlDesugar<'a> {
                 out.push(Stmt {
                     kind: StmtKind::IndexAssign {
                         array,
+                        fields,
                         index,
                         value,
                     },
@@ -321,7 +326,10 @@ impl<'a> ControlDesugar<'a> {
                     });
                 }
             },
-            other @ (StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. }) => {
+            other @ (StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. }) => {
                 out.push(Stmt { kind: other, span });
             }
         }

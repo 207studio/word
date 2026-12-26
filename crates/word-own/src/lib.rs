@@ -67,16 +67,28 @@ pub struct OwnReport {
 }
 
 enum DropSite {
+    TupleComponent(String, Span),
     Immediate(String, Span),
     Exit((word_ast::NodeKey, ExitKind)),
 }
 
 impl OwnReport {
     pub fn drops(&self) -> Vec<(String, Span)> {
+        self.collect_drops(false)
+    }
+
+    pub fn effect_drops(&self) -> Vec<(String, Span)> {
+        self.collect_drops(true)
+    }
+
+    fn collect_drops(&self, components: bool) -> Vec<(String, Span)> {
         let mut drops = Vec::new();
         for site in &self.drop_sites {
             match site {
-                DropSite::Immediate(key, span) => drops.push((key.clone(), *span)),
+                DropSite::TupleComponent(_, _) if !components => {}
+                DropSite::TupleComponent(key, span) | DropSite::Immediate(key, span) => {
+                    drops.push((key.clone(), *span))
+                }
                 DropSite::Exit(edge) => {
                     let plan = &self.exits[edge];
                     drops.extend(
@@ -222,6 +234,26 @@ impl<'a> TypeTable<'a> {
         } else {
             name.to_string()
         }
+    }
+
+    fn tuple_len(&self, crate_name: &str, ty: &Type) -> Option<usize> {
+        let (name, args) = match ty {
+            Type::Struct(name) => (name, None),
+            Type::Generic { name, args } => (name, Some(args)),
+            _ => return None,
+        };
+        let decl = self.struct_decl(crate_name, name)?;
+        let origin = decl.mono_origin.as_deref().unwrap_or(name);
+        let arity = tuple_arity(origin.rsplit("::").next()?)?;
+        (decl.fields.len() == arity
+            && args.map_or(decl.type_params.is_empty(), |args| args.len() == arity)
+            && decl
+                .fields
+                .iter()
+                .enumerate()
+                .all(|(i, (field, _))| *field == i.to_string())
+            && self.info.decl(name).is_none())
+        .then_some(arity)
     }
 
     pub fn members(&self, crate_name: &str, ty: &Type) -> Vec<Type> {
@@ -399,6 +431,7 @@ type Scopes = Vec<Vec<Var>>;
 struct LoopCtx {
     depth: usize,
     breaks: Vec<Scopes>,
+    continues: Vec<Scopes>,
 }
 
 struct Pass<'t, 'a> {
@@ -559,9 +592,41 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    fn tuple_components(&self, ty: Option<&Type>, span: Span) -> Vec<DropSite> {
+        let mut sites = Vec::new();
+        if let Some(Type::Generic { name, args }) = ty {
+            if name.rsplit("::").next().and_then(tuple_arity) == Some(args.len()) {
+                for field in args.iter().rev() {
+                    if let Some(key) = self.drop_key(Some(field)) {
+                        sites.push(DropSite::TupleComponent(key, span));
+                        sites.extend(self.tuple_components(Some(field), span));
+                    }
+                }
+            }
+        }
+        sites
+    }
+
     fn record_drop(&mut self, ty: Option<&Type>, span: &Span) {
         if let Some(key) = self.drop_key(ty) {
+            self.report
+                .drop_sites
+                .extend(self.tuple_components(ty, *span));
             self.report.drop_sites.push(DropSite::Immediate(key, *span));
+        }
+    }
+
+    fn check_unpack(&mut self, name: &str, ty: Option<&Type>, span: &Span) {
+        let Some(arity) = unpack_arity(name) else {
+            return;
+        };
+        if ty.and_then(|ty| self.table.tuple_len(&self.crate_name, ty)) != Some(arity) {
+            self.diag(
+                "E_TYPE_MISMATCH",
+                span,
+                format!("expected a tuple with {arity} elements for destructuring"),
+                "match the binding count to the tuple fields",
+            );
         }
     }
 
@@ -901,17 +966,37 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(x, Use::Read);
                 Val::of(Some(ty.clone()))
             }
-            ExprKind::StructLit { name, fields, .. } => {
-                let ty = Type::Struct(name.clone());
-                let frees = self.needs_drop(Some(&ty))
-                    && self.table.drop_may_free(&self.crate_name, &ty, 0);
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } => {
+                let infer_tuple = type_args.is_empty()
+                    && name.rsplit("::").next().and_then(tuple_arity) == Some(fields.len());
+                let mut args = type_args.clone();
                 let mut from_drop = false;
                 for (_, fe) in fields {
                     let v = self.value(fe, Use::Move);
                     self.no_escape(&v, &fe.span);
                     from_drop |= v.from_drop;
-                    if let (true, ExprKind::Var(n)) = (frees, &fe.kind) {
-                        self.report.freed_vars.push(n.clone());
+                    if infer_tuple {
+                        args.push(v.ty.unwrap_or(Type::I64));
+                    }
+                }
+                let ty = if args.is_empty() {
+                    Type::Struct(name.clone())
+                } else {
+                    Type::Generic {
+                        name: name.clone(),
+                        args,
+                    }
+                };
+                if self.needs_drop(Some(&ty)) && self.table.drop_may_free(&self.crate_name, &ty, 0)
+                {
+                    for (_, field) in fields {
+                        if let ExprKind::Var(n) = &field.kind {
+                            self.report.freed_vars.push(n.clone());
+                        }
                     }
                 }
                 Val {
@@ -921,13 +1006,23 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             ExprKind::EnumVariant {
-                enum_name, payload, ..
+                enum_name,
+                payload,
+                type_args,
+                ..
             } => {
                 if let Some(p) = payload {
                     let v = self.value(p, Use::Move);
                     self.no_escape(&v, &p.span);
                 }
-                Val::of(Some(Type::Enum(enum_name.clone())))
+                Val::of(Some(if type_args.is_empty() {
+                    Type::Enum(enum_name.clone())
+                } else {
+                    Type::Generic {
+                        name: enum_name.clone(),
+                        args: type_args.clone(),
+                    }
+                }))
             }
             ExprKind::ArrayLit(es) => {
                 let mut elem = None;
@@ -1279,7 +1374,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 name: "Thread".to_string(),
                 state: "Running".to_string(),
             }),
-            "thread.join" => Some(Type::I64),
+            "fmt.float_byte" | "thread.join" => Some(Type::I64),
             "os.env" => Some(Type::Slice(Box::new(Type::U8))),
             "mem.alloc" | "mem.realloc" | "mem.size_of" => Some(Type::I64),
             _ => None,
@@ -1575,6 +1670,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     && payload
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
+                self.check_unpack(b, payload.as_ref(), &scrutinee.span);
                 self.declare(self.index.arm(arm), b, payload, own, false, derived);
                 if borrowed_payload && !on_self && !match_view {
                     let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
@@ -1663,24 +1759,26 @@ impl<'t, 'a> Pass<'t, 'a> {
             self.loops.push(LoopCtx {
                 depth,
                 breaks: Vec::new(),
+                continues: Vec::new(),
             });
             self.scopes.push(Vec::new());
-            if prefix.iter().any(|s| self.stmt(s)) {
-                self.scopes.pop();
-                let ctx = self.loops.pop().unwrap();
-                return self.join(ctx.breaks);
+            let prefix_exits = prefix.iter().any(|s| self.stmt(s));
+            if !prefix_exits {
+                self.check_inout_position(cond, true);
+                self.value(cond, Use::Read);
+                self.exit(self.index.stmt(stmt), ExitKind::Test, depth, stmt.span);
             }
-            self.check_inout_position(cond, true);
-            self.value(cond, Use::Read);
-            self.exit(self.index.stmt(stmt), ExitKind::Test, depth, stmt.span);
             self.scopes.pop();
             let exit = self.scopes.clone();
-            let diverged = self.block(body);
-            let ctx = self.loops.pop().unwrap();
+            let diverged = prefix_exits || self.block(body);
+            let mut ctx = self.loops.pop().unwrap();
             let after = std::mem::replace(&mut self.scopes, exit);
             if !diverged {
+                ctx.continues.push(after);
+            }
+            let mut changed = false;
+            for after in ctx.continues {
                 self.check_loop_moves(&header, &after, &stmt.span);
-                let mut changed = false;
                 for (before, back) in header.iter_mut().flatten().zip(after.iter().flatten()) {
                     if before.binding.is_some() && !before.live && back.live {
                         before.live = true;
@@ -1691,12 +1789,15 @@ impl<'t, 'a> Pass<'t, 'a> {
                         changed = true;
                     }
                 }
-                if changed {
-                    self.report.drop_sites.truncate(drops);
-                    self.report.freed_vars.truncate(freed);
-                    self.scopes = header.clone();
-                    continue;
-                }
+            }
+            if changed {
+                self.report.drop_sites.truncate(drops);
+                self.report.freed_vars.truncate(freed);
+                self.scopes = header.clone();
+                continue;
+            }
+            if prefix_exits {
+                return self.join(ctx.breaks);
             }
             for b in ctx.breaks {
                 self.check_loop_moves(&header, &b, &stmt.span);
@@ -1757,7 +1858,31 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_position(value, false);
                 let ty = self.binding_type(ty);
                 let borrowing = *ownership == Ownership::View && self.needs_drop(Some(&ty));
-                let v = self.value(value, if borrowing { Use::Read } else { Use::Move });
+                let mut own = *ownership;
+                let v = if let (Some(last), ExprKind::FieldAccess(base, _)) =
+                    (self.index.projection(s), &value.kind)
+                {
+                    let ExprKind::Var(temp) = &base.kind else {
+                        unreachable!()
+                    };
+                    let mut projected = self.value(value, Use::Read);
+                    if let Some((i, j)) = self.find(temp) {
+                        let tuple = &mut self.scopes[i][j];
+                        if !tuple.borrow {
+                            projected.derived = tuple.derived;
+                            if last {
+                                tuple.live = false;
+                                tuple.moved = true;
+                            }
+                        } else if self.move_only(projected.ty.as_ref()) {
+                            own = Ownership::View;
+                            projected.derived = false;
+                        }
+                    }
+                    projected
+                } else {
+                    self.value(value, if borrowing { Use::Read } else { Use::Move })
+                };
                 self.no_escape(&v, &s.span);
                 let inferred =
                     ty == Type::Infer || (ty == Type::I64 && self.move_only(v.ty.as_ref()));
@@ -1777,7 +1902,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(t) = &ty {
                     self.check_supported(t, &s.span);
                 }
-                self.declare(self.index.stmt(s), name, ty, *ownership, false, v.derived);
+                self.check_unpack(name, ty.as_ref(), &s.span);
+                self.declare(self.index.stmt(s), name, ty, own, false, v.derived);
                 false
             }
             StmtKind::LetMatch {
@@ -1798,6 +1924,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     if let Some(t) = &ty {
                         self.check_supported(t, &s.span);
                     }
+                    self.check_unpack(name, ty.as_ref(), &s.span);
                     self.declare(self.index.stmt(s), name, ty, *ownership, false, derived);
                 }
                 diverged
@@ -1907,7 +2034,25 @@ impl<'t, 'a> Pass<'t, 'a> {
                 array,
                 index,
                 value,
+                fields,
             } => {
+                if !fields.is_empty() {
+                    let mut calls = Vec::new();
+                    self.collect_inout_calls(index, &mut calls);
+                    self.collect_inout_calls(value, &mut calls);
+                    for (root, call) in calls {
+                        if root == *array {
+                            self.diag(
+                                "E_ALIAS_CONFLICT",
+                                &call.span,
+                                format!(
+                                    "indexed field assignment also mutates `{array}` via inout"
+                                ),
+                                "evaluate the call in a separate binding before the assignment",
+                            );
+                        }
+                    }
+                }
                 self.check_inout_position(value, false);
                 self.check_inout_position(index, false);
                 self.value(index, Use::Read);
@@ -1942,12 +2087,20 @@ impl<'t, 'a> Pass<'t, 'a> {
                 body,
                 ..
             } => self.while_stmt(s, test_prefix, cond, body),
-            StmtKind::Break => {
+            StmtKind::Break | StmtKind::Continue => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
-                    self.exit(self.index.stmt(s), ExitKind::Break, depth, s.span);
+                    let kind = if matches!(s.kind, StmtKind::Continue) {
+                        ExitKind::Continue
+                    } else {
+                        ExitKind::Break
+                    };
+                    self.exit(self.index.stmt(s), kind, depth, s.span);
                     let snapshot = self.scopes[..depth].to_vec();
-                    if let Some(l) = self.loops.last_mut() {
-                        l.breaks.push(snapshot);
+                    let frame = self.loops.last_mut().unwrap();
+                    if kind == ExitKind::Continue {
+                        frame.continues.push(snapshot);
+                    } else {
+                        frame.breaks.push(snapshot);
                     }
                 }
                 true
@@ -2020,6 +2173,14 @@ fn analyze_bindings(
         returning_borrow: false,
         seen: BTreeSet::new(),
     };
+    for span in pass.index.incomplete().to_vec() {
+        pass.diag(
+            "E_PARTIAL_MOVE",
+            &span,
+            "incomplete or reordered tuple destructuring".into(),
+            "bind all fields in order",
+        );
+    }
     for (i, p) in f.params.iter().enumerate() {
         let ty = pass.binding_type(&p.ty);
         pass.check_supported(&ty, &p.span);

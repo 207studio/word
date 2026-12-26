@@ -867,3 +867,39 @@ fn closure_hashes_are_lexical_and_span_independent() {
         digest("let f = |x: i64| {ret id(x & a)}; ret f(1)")
     );
 }
+
+#[test]
+fn field_contracts_store_paths_and_loop_exits_change_hashes() {
+    let range = |n, field: &str| {
+        format!("const N: i64 = {n}; pub struct Pair {{ a: i64{}, b: i64{} }} fn main(p: Pair) -> i64 {{ ret p.a; }}", if field == "a" { "{0..N}" } else { "" }, if field == "b" { "{0..N}" } else { "" })
+    };
+    let cases = [
+        range(10, "a"),
+        range(11, "a"),
+        range(10, "b"),
+        range(10, ""),
+    ];
+    assert_all_distinct(&cases.each_ref().map(|s| abi(s)));
+    assert_all_distinct(&cases.each_ref().map(|s| unit(s)));
+    let store = |field, exit| {
+        unit(&format!("struct Pair {{ a: i64, b: i64 }} fn main(inout xs: Slice<Pair>) {{ while true {{ xs[0].{field} = 2; {exit}; }} }}"))
+    };
+    assert_all_distinct(&[
+        store("a", "break"),
+        store("a", "continue"),
+        store("b", "continue"),
+    ]);
+    assert!(is_builtin_callee("fmt.float_byte"));
+}
+
+#[test]
+fn tuples_used_only_in_function_bodies_do_not_become_exports() {
+    let before = "pub fn main() -> i64 { ret 42; }";
+    let after = "pub fn main() -> i64 { let p = (42, true); ret p.0; }";
+    assert_eq!(abi(before), abi(after));
+    assert_ne!(unit(before), unit(after));
+    assert_ne!(
+        abi("pub fn f(x: (i64, bool)) {}"),
+        abi("pub fn f(x: (bool, i64)) {}")
+    );
+}

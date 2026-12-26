@@ -70,7 +70,7 @@ impl CodegenAArch64 {
             self.emit_load_val(reg as u32, arg, layout)?;
         }
         match kind {
-            K::IoWriteStr => self.emit_darwin_stdout_write(),
+            K::IoWriteStr | K::IoWriteFloat => self.emit_darwin_stdout_write(),
             K::IoWrite if args.len() == 3 => self.emit_runtime_call("$rt_write_all"),
             K::IoWrite if args.len() == 2 => self.emit_darwin_stdout_write(),
             K::IoWrite | K::IoPrintI64 => {

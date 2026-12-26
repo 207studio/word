@@ -303,6 +303,7 @@ impl Check<'_, '_> {
                 array,
                 index,
                 value,
+                ..
             } => {
                 self.expr(state, index)?;
                 self.expr(state, value)?;
@@ -351,6 +352,7 @@ impl Check<'_, '_> {
                 ..
             } => {
                 let outer = std::mem::take(&mut self.breaks);
+                let outer_continues = std::mem::take(&mut self.continues);
                 let before = state.clone();
                 self.block(state, test_prefix)?;
                 self.expr(state, cond)?;
@@ -359,10 +361,19 @@ impl Check<'_, '_> {
                     iteration.back_edge(&before, span)?;
                     state.join(&iteration);
                 }
+                for mut edge in std::mem::replace(&mut self.continues, outer_continues) {
+                    edge.truncate(before.locals.len(), span)?;
+                    edge.back_edge(&before, span)?;
+                    state.join(&edge);
+                }
                 for mut branch in std::mem::replace(&mut self.breaks, outer) {
                     branch.truncate(state.locals.len(), span)?;
                     state.join(&branch);
                 }
+            }
+            StmtKind::Continue => {
+                self.continues.push(state.clone());
+                return Ok(false);
             }
             StmtKind::Break => {
                 self.breaks.push(state.clone());

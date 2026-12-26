@@ -467,6 +467,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        self.check_range_write(f, st, &full_path, val_info.lin.as_ref(), &stmt.span);
         self.check_caller_store(f, target, StorePath::Inside, &val_info, &stmt.span);
 
         let ssa = st.fresh(&full_path);
@@ -617,6 +618,7 @@ impl<'a> UnitCx<'_, 'a> {
             array,
             index,
             value,
+            fields,
         } = &stmt.kind
         else {
             return false;
@@ -625,10 +627,62 @@ impl<'a> UnitCx<'_, 'a> {
         let idx_info = self.verify_expr_info(f, index, st);
         self.require_numeric(f, &idx_info, index);
         let arr_ty = st.var_types.get(array).cloned();
-        let val_info = match &arr_ty {
-            Some(Type::Array(elem, _) | Type::Slice(elem)) => self.verify_value(f, value, elem, st),
-            _ => self.verify_expr_info(f, value, st),
+        let mut range = None;
+        let mut target_ty = match &arr_ty {
+            Some(Type::Array(elem, _) | Type::Slice(elem)) => (**elem).clone(),
+            _ => Type::Infer,
         };
+        for field in fields {
+            let owner = match &target_ty {
+                Type::Struct(name) | Type::Generic { name, .. } => Some(name),
+                _ => None,
+            };
+            let Some((name, ty)) = owner.and_then(|name| {
+                self.resolve_field_chain_type(&target_ty, std::slice::from_ref(field))
+                    .map(|ty| (name, ty))
+            }) else {
+                self.emit_fn_diag(
+                    f,
+                    "E_UNKNOWN_FIELD",
+                    &stmt.span,
+                    format!(
+                        "type `{}` has no writable field `{field}`",
+                        target_ty.display()
+                    ),
+                    None,
+                    "assign to a declared struct field".into(),
+                );
+                target_ty = Type::Infer;
+                break;
+            };
+            if self
+                .contracts()
+                .invariant_decl(&f.crate_name, name)
+                .is_some()
+            {
+                self.emit_fn_diag(
+                    f,
+                    "E_TYPE_INV",
+                    &stmt.span,
+                    format!("cannot prove invariants of indexed `{name}` after a field write"),
+                    None,
+                    "replace the whole element with a verified value".into(),
+                );
+            }
+            range = self.field_range(&f.crate_name, name, field);
+            target_ty = ty;
+        }
+        let val_info = self.verify_value(f, value, &target_ty, st);
+        if let Some(range) = range {
+            self.check_range_value(
+                f,
+                st,
+                &range,
+                val_info.lin.as_ref(),
+                &stmt.span,
+                "E_RANGE_WRITE",
+            );
+        }
         if st.var_ownership.get(array) == Some(&Ownership::View) {
             self.emit_fn_diag(
                 f,
@@ -643,8 +697,11 @@ impl<'a> UnitCx<'_, 'a> {
                 format!("remove `view` from `{}` to allow indexed mutation", array),
             );
         }
+        if !fields.is_empty() {
+            self.havoc_aliases(st, array);
+        }
         match arr_ty {
-            Some(Type::Array(elem_ty, n)) => {
+            Some(Type::Array(_, n)) => {
                 let written_at = idx_info.lin.clone();
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
@@ -689,7 +746,7 @@ impl<'a> UnitCx<'_, 'a> {
                         "mask or guard index with a decidable linear bound".to_string(),
                     );
                 }
-                self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
+                self.check_flow(f, st, &target_ty, &val_info, value, &stmt.span);
                 let writes_ro = val_info.is_view || !val_info.ro_struct_fields.is_empty();
                 let writes_stack =
                     val_info.is_stack_slice || !val_info.stack_struct_fields.is_empty();
@@ -716,9 +773,13 @@ impl<'a> UnitCx<'_, 'a> {
                     &val_info.buf_origins,
                     val_info.is_freed_slice,
                 );
-                self.write_element(st, array, written_at.as_ref(), &val_info);
+                if fields.is_empty() {
+                    self.write_element(st, array, written_at.as_ref(), &val_info);
+                } else {
+                    self.havoc_array(st, array);
+                }
             }
-            Some(Type::Slice(elem_ty)) => {
+            Some(Type::Slice(_)) => {
                 if st.is_slice_freed(array) {
                     self.emit_fn_diag(
                         f,
@@ -775,8 +836,21 @@ impl<'a> UnitCx<'_, 'a> {
                         format!("guard index with `0 <= idx && idx < {}.len`", array),
                     );
                 }
-                self.check_flow(f, st, &elem_ty, &val_info, value, &stmt.span);
-                self.check_slice_element_store(f, array, &elem_ty, &val_info, &stmt.span);
+                self.check_flow(f, st, &target_ty, &val_info, value, &stmt.span);
+                self.check_slice_element_store(f, array, &target_ty, &val_info, &stmt.span);
+                if !fields.is_empty() && !val_info.buf_origins.is_empty() {
+                    st.slice_buf_origin
+                        .entry(array.clone())
+                        .or_default()
+                        .extend(val_info.buf_origins.iter().cloned());
+                    st.propagate_alias_taint(
+                        array,
+                        false,
+                        false,
+                        &val_info.buf_origins,
+                        val_info.is_freed_slice,
+                    );
+                }
             }
             Some(_) => self.type_mismatch(f, &stmt.span, format!("`{}` cannot be indexed", array)),
             None => {}

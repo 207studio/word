@@ -8,7 +8,8 @@ use crate::exits::{self, BodyExits};
 use crate::hir_types::{BodyTypes, Callees, HirBodies};
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
 use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
-use crate::lower_ext::{check_projection_positions, fn_ret_ty, lower_trampoline, thread_fn_name};
+use crate::lower_ext::{check_projection_positions, fn_ret_ty, lower_trampoline};
+use crate::lower_float::lower_decimal;
 use word_ir::ir::{
     BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrModule, IrParam,
     IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId, Terminator, ValueId,
@@ -90,8 +91,8 @@ pub(crate) fn lower_typed(
 
     let mut mod_ctx = ModuleLowerCtx {
         track_lines,
-        trampolines: Vec::new(),
-        trampoline_base: 0,
+        helpers: Vec::new(),
+        helper_base: 0,
         layouts,
         consts,
         enums,
@@ -115,7 +116,7 @@ pub(crate) fn lower_typed(
         }
     }
 
-    mod_ctx.trampoline_base = (reachable.len() + drop_types.len()) as u32;
+    mod_ctx.helper_base = (reachable.len() + drop_types.len()) as u32;
     let mut functions = Vec::with_capacity(reachable.len() + drop_types.len());
     let body_of: BTreeMap<*const FnDecl, &BodyTypes> = program
         .functions
@@ -147,15 +148,19 @@ pub(crate) fn lower_typed(
         )?);
     }
 
-    for (i, target) in mod_ctx.trampolines.clone().iter().enumerate() {
-        let id = FuncId(mod_ctx.trampoline_base + i as u32);
-        let name = bodies
-            .glue
-            .function(*target)
-            .map(|f| thread_fn_name(&f.name));
-        let name = name.ok_or_else(|| "lower: unknown thread function".to_string())?;
-        mod_ctx.fn_index.insert(name, id);
-        functions.push(lower_trampoline(id, *target, &bodies.glue, &mut mod_ctx)?);
+    while let Some(&helper) = mod_ctx
+        .helpers
+        .get(functions.len() - mod_ctx.helper_base as usize)
+    {
+        let id = FuncId(functions.len() as u32);
+        let function = match helper {
+            Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, &mut mod_ctx)?,
+            Helper::Decimal | Helper::Scale => {
+                lower_decimal(id, helper, &bodies.glue, &mut mod_ctx)?
+            }
+        };
+        mod_ctx.fn_index.insert(function.name.clone(), id);
+        functions.push(function);
     }
 
     let own_names: BTreeSet<&str> = own.iter().map(|f| f.name.as_str()).collect();
@@ -377,7 +382,10 @@ fn collect_stmt_callees(stmts: &[Stmt], out: &mut BTreeSet<String>, layouts: &Ty
             StmtKind::Return(e) | StmtKind::Expr(e) => {
                 collect_expr_callees(e, out, layouts);
             }
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }
@@ -448,6 +456,13 @@ fn collect_expr_callees(expr: &Expr, out: &mut BTreeSet<String>, layouts: &TypeL
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Helper {
+    Thread(DefId),
+    Decimal,
+    Scale,
+}
+
 pub(crate) struct ModuleLowerCtx {
     pub(crate) track_lines: bool,
     pub(crate) layouts: TypeLayouts,
@@ -460,20 +475,20 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) drops: DropInfo,
     pub(crate) drop_fns: BTreeMap<String, (FuncId, String)>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
-    trampolines: Vec<DefId>,
-    trampoline_base: u32,
+    helpers: Vec<Helper>,
+    helper_base: u32,
 }
 
 impl ModuleLowerCtx {
-    pub(crate) fn trampoline_id(&mut self, target: DefId) -> FuncId {
-        let i = match self.trampolines.iter().position(|t| *t == target) {
+    pub(crate) fn helper_id(&mut self, target: Helper) -> FuncId {
+        let i = match self.helpers.iter().position(|t| *t == target) {
             Some(i) => i,
             None => {
-                self.trampolines.push(target);
-                self.trampolines.len() - 1
+                self.helpers.push(target);
+                self.helpers.len() - 1
             }
         };
-        FuncId(self.trampoline_base + i as u32)
+        FuncId(self.helper_base + i as u32)
     }
 
     fn intern_string(&mut self, s: &str) -> StrId {
@@ -524,6 +539,13 @@ pub(crate) struct Droppable {
     pub(crate) flag: SlotId,
 }
 
+pub(crate) struct LoopTarget {
+    pub(crate) header: BlockId,
+    pub(crate) exit: BlockId,
+    pub(crate) depth: usize,
+    pub(crate) has_break: bool,
+}
+
 pub(crate) struct FnLowerCtx<'a> {
     pub(crate) exits: BodyExits<'a>,
     pub(crate) source: Option<word_ir::debug::SourceLocation>,
@@ -538,7 +560,7 @@ pub(crate) struct FnLowerCtx<'a> {
     pub(crate) cur_bb: BlockId,
     pub(crate) cur_terminated: bool,
     pub(crate) vars: BTreeMap<String, Binding>,
-    pub(crate) break_stack: Vec<(BlockId, usize, bool)>,
+    pub(crate) loops: Vec<LoopTarget>,
     pub(crate) droppables: Vec<Droppable>,
     pub(crate) scopes: Vec<Vec<usize>>,
     /// Target of `ret` inside a drop body.
@@ -703,7 +725,7 @@ impl<'a> FnLowerCtx<'a> {
             cur_bb: BlockId(0),
             cur_terminated: false,
             vars: BTreeMap::new(),
-            break_stack: Vec::new(),
+            loops: Vec::new(),
             droppables: Vec::new(),
             scopes: Vec::new(),
             epilogue: None,
@@ -2190,34 +2212,43 @@ impl<'a> FnLowerCtx<'a> {
                 );
                 return Ok(dst.unwrap());
             }
-            "io.print_i64" if args.len() == 1 => {
-                let val = self.lower_printable(&args[0])?;
+            "fmt.float_byte" if args.len() == 2 => {
+                return self.lower_float_byte(&args[0], &args[1]);
+            }
+            "io.print_i64" | "io.print" | "io.println" if args.len() == 1 => {
+                let newline = callee == "io.println";
+                if callee != "io.print_i64" && self.is_string_or_slice_expr(&args[0]) {
+                    let (ptr, len) = self.lower_slice_expr(&args[0])?;
+                    let kind = if newline {
+                        IntrinsicKind::IoPrintln
+                    } else {
+                        IntrinsicKind::IoWriteStr
+                    };
+                    let (dst, _) =
+                        self.emit_intrinsic(kind, vec![ptr, len], Some(IrType::I64), None);
+                    return Ok(dst.unwrap());
+                }
+                let value = self.lower_scalar_expr(&args[0])?;
+                if callee != "io.print_i64" && self.val_type(value).is_float() {
+                    return Ok(self.print_float(value, newline));
+                }
+                let val = self.printable_integer(value)?;
                 let (dst, _) = self.emit_intrinsic(
                     IntrinsicKind::IoPrintI64,
                     vec![val],
                     Some(IrType::I64),
                     None,
                 );
-                return Ok(dst.unwrap());
-            }
-            "io.print" if args.len() == 1 => {
-                if self.is_string_or_slice_expr(&args[0]) {
-                    let (ptr, len) = self.lower_slice_expr(&args[0])?;
-                    let (dst, _) = self.emit_intrinsic(
+                if newline {
+                    let nl = self.emit_str_ptr("\n");
+                    let one = self.emit_const_int(1, IrType::I64);
+                    self.emit_intrinsic(
                         IntrinsicKind::IoWriteStr,
-                        vec![ptr, len],
+                        vec![nl, one],
                         Some(IrType::I64),
                         None,
                     );
-                    return Ok(dst.unwrap());
                 }
-                let val = self.lower_printable(&args[0])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoPrintI64,
-                    vec![val],
-                    Some(IrType::I64),
-                    None,
-                );
                 return Ok(dst.unwrap());
             }
             "io.println" if args.is_empty() => {
@@ -2226,34 +2257,6 @@ impl<'a> FnLowerCtx<'a> {
                 let (dst, _) = self.emit_intrinsic(
                     IntrinsicKind::IoPrintln,
                     vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
-            }
-            "io.println" if args.len() == 1 => {
-                if self.is_string_or_slice_expr(&args[0]) {
-                    let (ptr, len) = self.lower_slice_expr(&args[0])?;
-                    let (dst, _) = self.emit_intrinsic(
-                        IntrinsicKind::IoPrintln,
-                        vec![ptr, len],
-                        Some(IrType::I64),
-                        None,
-                    );
-                    return Ok(dst.unwrap());
-                }
-                let val = self.lower_printable(&args[0])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoPrintI64,
-                    vec![val],
-                    Some(IrType::I64),
-                    None,
-                );
-                let nl_ptr = self.emit_str_ptr("\n");
-                let nl_len = self.emit_const_int(1, IrType::I64);
-                self.emit_intrinsic(
-                    IntrinsicKind::IoWriteStr,
-                    vec![nl_ptr, nl_len],
                     Some(IrType::I64),
                     None,
                 );

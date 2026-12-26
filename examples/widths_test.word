@@ -1,0 +1,43 @@
+use std_core::*;
+
+fn test_signed_widths() -> i64 {
+    if min_i8(-128, 127) != -128 || max_i16(-1, 32767) != 32767 { ret 1; }
+    if clamp_i32(-2147483648, -7, 18) != -7 { ret 2; }
+    if option_is_some(checked_add_i8(127, 1)) { ret 3; }
+    if option_unwrap_or(checked_sub_i8(-127, 1), 0) != -128 { ret 4; }
+    if option_is_some(checked_sub_i16(-32768, 1)) { ret 5; }
+    if option_unwrap_or(checked_mul_i16(-128, 256), 0) != -32768 { ret 6; }
+    if option_is_some(checked_mul_i32(-2147483648, -1)) { ret 7; }
+    if option_unwrap_or(checked_mul_i32(-2147483648, 0), 1) != 0 { ret 8; }
+    if saturating_add_i32(2147483647, 1) != 2147483647 { ret 9; }
+    if saturating_sub_i8(-128, 127) != -128 { ret 10; }
+    if wrapping_add_i16(32767, 1) != -32768 { ret 11; }
+    if wrapping_sub_i32(-2147483648, 1) != 2147483647 { ret 12; }
+    if wrapping_add_i8(-128, -128) != 0 { ret 13; }
+    if wrapping_sub_i8(127, -128) != -1 { ret 14; }
+    ret 0;
+}
+
+fn test_unsigned_widths() -> i64 {
+    if min_u8(255, 12) != 12 || max_u32(4294967295, 0) != 4294967295 { ret 1; }
+    if clamp_u16(65535, 2, 9) != 9 { ret 2; }
+    if option_is_some(checked_add_u8(255, 1)) { ret 3; }
+    if option_is_some(checked_sub_u16(0, 65535)) { ret 4; }
+    if option_unwrap_or(checked_mul_u16(255, 257), 0) != 65535 { ret 5; }
+    if option_is_some(checked_mul_u16(256, 256)) { ret 6; }
+    if option_unwrap_or(checked_add_u32(4294967294, 1), 0) != 4294967295 { ret 7; }
+    if saturating_add_u32(4294967295, 1) != 4294967295 { ret 8; }
+    if saturating_sub_u8(0, 255) != 0 { ret 9; }
+    if wrapping_add_u32(4294967295, 4294967295) != 4294967294 { ret 10; }
+    if wrapping_sub_u16(0, 1) != 65535 { ret 11; }
+    let half: usize = 9223372036854775807;
+    let top: usize = half + half + 1;
+    if saturating_add_usize(top, 1) != top || wrapping_add_usize(top, 1) != 0 { ret 12; }
+    if wrapping_sub_usize(0, 1) != top || max_usize(half, top) != top { ret 13; }
+    ret 0;
+}
+
+fn main() -> i64 {
+    if test_signed_widths() != 0 { ret 1; }
+    ret test_unsigned_widths();
+}

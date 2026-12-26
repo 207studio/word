@@ -656,6 +656,7 @@ impl Builder<'_, '_> {
                     values.first().and_then(|c| typeck::element(&c.ty)).cloned()
                 }
                 (IntrinsicKind::MemPut, 2) => types.first().cloned(),
+                (IntrinsicKind::FloatByte, 1) => Some(HirTy::I64),
                 (IntrinsicKind::Thread, 1) => self.spawn_param(values.first()),
                 _ => None,
             };

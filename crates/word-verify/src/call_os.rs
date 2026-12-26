@@ -16,6 +16,34 @@ impl<'a> UnitCx<'_, 'a> {
             ..
         } = *cx;
         self.require_effect(f, "io", callee, &expr.span);
+        if matches!(callee, "io.print" | "io.println") {
+            if !cx.type_args.is_empty() || args.len() > 1 || args.is_empty() && callee == "io.print"
+            {
+                self.emit_fn_diag(
+                    f,
+                    "E_ARITY_MISMATCH",
+                    &expr.span,
+                    format!("invalid arguments to `{callee}`"),
+                    None,
+                    "pass one printable value or use io.println()".into(),
+                );
+            }
+            if let Some((arg, info)) = args.first().zip(arg_infos.first()) {
+                if let Some(ty) = self.known_type(f, info, arg) {
+                    let accepted = ty.is_numeric()
+                        || ty == Type::Bool
+                        || matches!(&ty, Type::Slice(elem) if **elem == Type::U8)
+                        || matches!(&ty, Type::Enum(name) if self.enums.get(name).is_some_and(|variants| variants.values().all(|v| v.payload.is_none())));
+                    if !accepted {
+                        self.type_mismatch(
+                            f,
+                            &arg.span,
+                            format!("cannot print a value of type `{}`", ty.display()),
+                        );
+                    }
+                }
+            }
+        }
         if callee == "io.write_slice" {
             if args.len() != 2 {
                 self.emit_fn_diag(

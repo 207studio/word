@@ -133,6 +133,10 @@ pub(super) fn resolve_structs(
     // 2h. Resolve structs (field types, default expressions, E_PRIVATE_IN_PUBLIC).
     let mut resolved_structs = Vec::with_capacity(raw_structs.len());
     for (file_idx, mut s) in raw_structs {
+        if word_ast::ast::tuple_arity(&s.name).is_some() {
+            resolved_structs.push(s);
+            continue;
+        }
         let orig_name = s.name.clone();
         let mangled = mangle(&spec.ident, &orig_name);
         let ctx = scope.ctx(file_idx, &s.type_params);
@@ -144,7 +148,18 @@ pub(super) fn resolve_structs(
                     .check_type(fty, s.span)?;
             }
         }
-        let mut field_locals: BTreeSet<String> = s.fields.iter().map(|(n, _)| n.clone()).collect();
+        let mut field_locals = BTreeSet::new();
+        for (i, (name, _)) in s.fields.iter().enumerate() {
+            if let Some(Some(range)) = s.field_ranges.get_mut(i) {
+                let locals = ctx.resolve_refinement_expr(range, &field_locals, Some(name))?;
+                if s.is_pub {
+                    scope
+                        .pub_item(&orig_name, "struct")
+                        .check_expr(range, &locals, range.span)?;
+                }
+            }
+            field_locals.insert(name.clone());
+        }
         for m in &mut s.models {
             ctx.resolve_type(&mut m.ty, m.span)?;
             if s.is_pub {

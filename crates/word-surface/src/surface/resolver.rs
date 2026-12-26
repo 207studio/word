@@ -124,7 +124,7 @@ impl SurfaceResolver {
                     )?;
                 }
             }
-            for inv in &mut s.invariants {
+            for inv in s.field_ranges.iter_mut().flatten().chain(&mut s.invariants) {
                 self.resolve_expr(
                     inv,
                     Some(&Type::Bool),

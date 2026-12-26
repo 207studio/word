@@ -276,6 +276,9 @@ impl<'a> ResolveCtx<'a> {
     }
 
     pub(super) fn resolve_type_name(&self, raw_name: &str, span: Span) -> Result<Type, PkgError> {
+        if word_ast::ast::tuple_arity(raw_name).is_some() {
+            return Ok(Type::Struct(raw_name.into()));
+        }
         if let Some((crate_part, sym)) = raw_name.split_once("::") {
             if sym.contains("::") {
                 return Err(span_error(

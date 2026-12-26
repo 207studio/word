@@ -1419,7 +1419,7 @@ impl Mono<'_> {
         let mut first_template = None;
         for (j, a) in args.iter().enumerate() {
             let want = match (callee, j) {
-                ("mem.realloc", _) => Some(Type::I64),
+                ("mem.realloc", _) | ("fmt.float_byte", 1) => Some(Type::I64),
                 ("slice.store_u8" | "mem.store_u8", 2) => Some(Type::U8),
                 ("slice.set", 2) => element(first.as_ref()),
                 ("mem.put", 2) => type_arg.cloned(),
@@ -1675,13 +1675,19 @@ impl Mono<'_> {
             }
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
                 let alias = self.projected(array, &[]).0.to_owned();
-                let want = element(self.lookup(array).or_else(|| self.lookup(&alias)).as_ref());
+                let mut want = element(self.lookup(array).or_else(|| self.lookup(&alias)).as_ref());
+                for field in fields {
+                    let Some(ty) = want else { break };
+                    want = self.field_type(&ty, field)?;
+                }
                 StmtKind::IndexAssign {
                     array: alias,
+                    fields: fields.clone(),
                     index: self.rewrite(index, Some(&Type::I64))?,
                     value: self.rewrite(value, want.as_ref())?,
                 }
@@ -1748,7 +1754,10 @@ impl Mono<'_> {
                     None => None,
                 };
                 let saved = self.scopes.clone();
-                let body = self.block(body, None)?;
+                let outer = std::mem::replace(&mut self.loop_entry, entry);
+                let body = self.block(body, None);
+                let entry = std::mem::replace(&mut self.loop_entry, outer);
+                let body = body?;
                 closure::check_loop(&entry, &self.scopes, s.span)?;
                 self.scopes = saved;
                 StmtKind::While {
@@ -1787,7 +1796,11 @@ impl Mono<'_> {
                     var: self.projected(var, &[]).0.to_owned(),
                 }
             }
-            StmtKind::Break => s.kind.clone(),
+            StmtKind::Continue => {
+                closure::check_loop(&self.loop_entry, &self.scopes, s.span)?;
+                StmtKind::Continue
+            }
+            StmtKind::Break => StmtKind::Break,
         };
         Ok(Stmt { kind, span: s.span })
     }
@@ -2151,7 +2164,7 @@ impl Mono<'_> {
 fn stmts_terminate(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match &s.kind {
-            StmtKind::Return(_) | StmtKind::Break => return true,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return true,
             StmtKind::Expr(e) => {
                 if matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "rt.trap" || callee == "os.exit")
                 {

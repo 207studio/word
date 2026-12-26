@@ -10,6 +10,9 @@ pub(super) fn strip_module_path(name: &str) -> &str {
 
 pub(super) fn strip_qualifier(name: &str) -> &str {
     let s = name.rsplit("::").next().unwrap_or(name);
+    if tuple_arity(s).is_some() {
+        return s;
+    }
     if let Some((_, tail)) = s.rsplit_once("__") {
         tail
     } else {
@@ -71,6 +74,19 @@ fn parse_owner_pattern(pat: &str, tps: &[String]) -> Type {
     if tps.iter().any(|tp| tp == pat) {
         return Type::TypeParam(pat.to_string());
     }
+    if let Some(inner) = pat.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        if inner.trim().is_empty() {
+            return Type::Unit;
+        }
+        let args: Vec<_> = split_top_level_commas(inner)
+            .into_iter()
+            .map(|p| parse_owner_pattern(p, tps))
+            .collect();
+        return Type::Generic {
+            name: format!("__word_tuple{}", args.len()),
+            args,
+        };
+    }
     if let Some(inner) = pat.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return match split_top_level_semi(inner) {
             Some((elem, len)) => Type::NamedArray(
@@ -109,8 +125,8 @@ fn split_top_level_semi(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
     for (i, ch) in s.char_indices() {
         match ch {
-            '<' | '[' => depth += 1,
-            '>' | ']' => depth = depth.saturating_sub(1),
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth = depth.saturating_sub(1),
             ';' if depth == 0 => return Some((&s[..i], &s[i + 1..])),
             _ => {}
         }
@@ -124,8 +140,8 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut start = 0usize;
     for (i, ch) in s.char_indices() {
         match ch {
-            '<' | '[' => depth += 1,
-            '>' | ']' => depth = depth.saturating_sub(1),
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
                 out.push(&s[start..i]);
                 start = i + 1;

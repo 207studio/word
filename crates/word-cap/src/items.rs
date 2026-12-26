@@ -213,7 +213,10 @@ fn rewrite_stmts(
                 rewrite_stmts(body, self_name, linear, shadowed);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => fix(e),
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }
@@ -262,7 +265,10 @@ pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
         }
         StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => visit(cond),
         StmtKind::Return(e) | StmtKind::Expr(e) => visit(e),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+        StmtKind::Continue
+        | StmtKind::Break
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => {}
     }
 }
 
@@ -453,7 +459,10 @@ impl<'t, 'a> TypeWalker<'t, 'a> {
             Walk::Invariant => {
                 if let Type::Struct(n) | Type::Generic { name: n, .. } = ty {
                     let decl = self.table.struct_decl(crate_name, n);
-                    if decl.is_some_and(|s| s.is_opaque && !s.invariants.is_empty()) {
+                    if decl.is_some_and(|s| {
+                        (s.is_opaque && !s.invariants.is_empty())
+                            || s.field_ranges.iter().any(Option::is_some)
+                    }) {
                         return Err(Found);
                     }
                 }
@@ -881,7 +890,7 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
     for (f, self_param) in all {
         let report = analyze(&table, f, self_param.map(|p| p.name.as_str()));
         let mut calls = Vec::new();
-        let drops = report.drops();
+        let drops = report.effect_drops();
         for (ty, span) in &drops {
             calls.push(call_stmt(drop_node_name(ty), Vec::new(), *span));
         }

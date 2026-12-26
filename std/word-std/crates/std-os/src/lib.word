@@ -9,8 +9,6 @@ pub fn args() -> Vec<String>
     let argc = os.argc();
     let i: i64 = 0;
     while i < argc
-        inv i >= 0 && i <= argc && out.len == i
-        dec argc - i
     {
         let raw = os.argv(i);
         vec_push(out, string_from_str(raw));

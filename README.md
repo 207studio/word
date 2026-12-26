@@ -60,6 +60,28 @@ Callable bounds default to pure. Include permitted effects after the result, as 
 
 The compiler specializes calls and passes captures as ordinary arguments. Closures cannot be returned, stored in containers or globals, sent to threads, or passed as FFI callbacks. See the [release IR and WASM comparisons](bench/word3/README.md#stage-5-checks).
 
+### Tuples and enum payloads
+
+Tuples have at least two elements. Read them with zero-based projections such as `pair.0`, or bind every element in one step. Destructuring evaluates the source once. Each owned binding is then moved or dropped independently. Use a complete destructuring pattern to transfer ownership of a non-copyable element.
+
+```word
+enum Update { Paint(i64, i64, u8), Reset }
+
+fn position(change: Update) -> (i64, i64) {
+    match change {
+        Update::Paint(x, y, _) => { ret (x, y) }
+        Update::Reset => { ret (0, 0) }
+    }
+}
+
+fn main() -> i64 {
+    let (x, y) = position(Update::Paint(20, 22, 255))
+    ret wrapping_add(x, y)
+}
+```
+
+The C header names tuple fields `_0`, `_1` and so on in declaration order. A multi-value variant stores its tuple in the tagged union's payload. See the [owned payload example](crates/word-cli/tests/fixtures/owned_payloads.word).
+
 ### Propagating an early return
 
 Use `?` to unpack `Some` or `Ok`. A `None` or `Err` returns from the enclosing function immediately. The success type can change across the function boundary. For `Result`, the error type must match exactly.
@@ -76,9 +98,11 @@ The verifier checks the early return against the same postconditions, resource o
 
 Use the declarations from `std_core` or matching single-file declarations of `Option<T>` and `Result<T, E>`. Keep `?` out of contracts, refinements, constants, defaults, destructors and borrowed-return projections.
 
+For a different error type, convert the error explicitly with `input.map_err(|e| AppErr::Io(e))?`. The static `FnOnce` callback runs only for `Err`. An owned `Ok` payload moves through unchanged. See [the JSON and path pipeline](examples/pipeline_test.word).
+
 ### Integer ranges
 
-`T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result or a closed type alias.
+`T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result, a struct field or a closed type alias.
 
 ```word
 type Percent = u64{0..=100}
@@ -93,6 +117,8 @@ fn set(inout value: Percent, next: Percent) {
 ```
 
 The verifier checks each assignment and each `inout` writeback against the original range. An unproven write reports `E_RANGE_WRITE`. Ordinary predicates such as `i64{v >= 0}` retain their existing behavior. Ranges preserve the base integer's layout and add no runtime checks.
+
+Field bounds use integer constants. In `struct Pixel { level: i64{0..=255} }`, construction and every write must preserve the range. The verifier can then use the bound on reads. An indexed write such as `pixels[i].level = value` also requires a proof that the index is valid. A [mutable slice projection](crates/word-cli/tests/fixtures/projected_fields.word) supports this operation on a vector.
 
 Parameter and result bounds use the values at function entry. Local bounds use the values just before initialization. If the initializer can change a bound, evaluate it into a temporary first. After a slice shrinks, an index known to fit its original length still needs a proof against its current length.
 
@@ -114,6 +140,8 @@ fn count_down(n: i64) -> i64
 ```
 
 The verifier checks each proposed bound at entry, on every ordinary back-edge and at a `break`. It checks that the measure is nonnegative when the body runs and that it decreases to another nonnegative value on every back-edge. A `break` can exit while the guard is still true.
+
+Each `continue` runs the current iteration's cleanup in reverse binding order and returns to the innermost loop. Its path must independently preserve the invariant and prove `0 <= next_rank < rank` when a rank is present. A `for` loop advances its counter before retesting the guard.
 
 If inference cannot prove the loop, supply `inv` clauses and a `dec` expression. Every written clause remains mandatory. A second `dec` on the same loop gives `E_DUPLICATE_DEC`. The `diverge` effect explicitly permits a loop without a termination proof. See the [loop replay checks](bench/word3/README.md#stage-2-checks) for the deletion experiment.
 
@@ -190,6 +218,14 @@ Replacing an existing directory first saves a recovery copy of its files. Reserv
 `wordc inspect examples/collections_test.word --std=std/word-std --format=agent` lists the declaring program's contracts, including private functions. Omit `--std` to use standard library discovery. Single-file builds with standard library imports lower the same typed HIR that the verifier checked.
 
 In `std_collections`, a `HashMap` has no stable iteration order. Removing a key moves the final dense entry into the vacated index and updates its slot. Reacquire indices for `map_key_at` and `map_val_at` after deletion. The operation takes expected constant time for fixed-size keys with well-distributed hashes. Long collision chains can take linear time, and hashing a string costs time proportional to its length.
+
+For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. Equal keys must produce the same hash. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
+
+### Float output
+
+`io.print`, `io.println`, `std_fmt::write_f32`, `std_fmt::write_f64` and `format_into` share the decimal conversion code. Special values render as `-0.0`, `0.0`, `NaN`, `inf` and `-inf`. The [formatting examples](examples/fmt_test.word) include subnormal values and mixed argument types.
+
+On WASM32, direct float output imports `env.word_write(ptr: i32, len: i32) -> i32`. The host reads the bytes from the module's exported memory during the call and returns the number written or a negative error. The bytes include the line feed for `io.println`. Formatting into a string needs no host output import.
 
 ### Native tests
 

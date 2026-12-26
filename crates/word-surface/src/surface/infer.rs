@@ -144,6 +144,14 @@ impl SurfaceResolver {
                         name: name.clone(),
                         args: type_args.clone(),
                     })
+                } else if tuple_arity(name) == Some(fields.len()) {
+                    Some(Type::Generic {
+                        name: name.clone(),
+                        args: fields
+                            .iter()
+                            .map(|(_, v)| self.infer_expr_ty(v, env))
+                            .collect::<Option<_>>()?,
+                    })
                 } else if let Some(decl) = self.lookup_struct(name) {
                     if !decl.type_params.is_empty() {
                         let mut subst = HashMap::new();
@@ -235,7 +243,7 @@ impl SurfaceResolver {
                     return Some(Type::Slice(Box::new(Type::U8)));
                 }
                 match callee.as_str() {
-                    "slice.len" | "slice.load_i64" => return Some(Type::I64),
+                    "fmt.float_byte" | "slice.len" | "slice.load_i64" => return Some(Type::I64),
                     "slice.load_u8" => return Some(Type::U8),
                     "slice.from_buf" => return Some(Type::Slice(Box::new(Type::U8))),
                     "slice.from_array" => {
@@ -400,6 +408,20 @@ impl SurfaceResolver {
             return Some(ty);
         }
         match ty {
+            Type::Generic { name, mut args } if tuple_arity(&name).is_some() => {
+                for arg in &mut args {
+                    if ty_mentions_any_tp(arg, &unbound) {
+                        *arg = self
+                            .sanitize_expected_for_callee(
+                                std::mem::replace(arg, Type::Infer),
+                                callee_tps,
+                                subst,
+                            )
+                            .unwrap_or(Type::Infer);
+                    }
+                }
+                Some(Type::Generic { name, args })
+            }
             Type::Generic { name, args }
                 if args.iter().any(|a| ty_mentions_any_tp(a, &unbound)) =>
             {

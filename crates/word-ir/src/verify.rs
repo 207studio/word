@@ -688,6 +688,7 @@ type IntrinsicShape = (usize, Option<IrType>, Option<IrType>);
 fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
     let word = Some(IrType::I64);
     Some(match kind {
+        IntrinsicKind::IoWriteFloat => (2, word, None),
         IntrinsicKind::MemRealloc => (3, Some(IrType::Ptr), None),
         IntrinsicKind::MemMove => (3, None, None),
         IntrinsicKind::Trap => (0, None, None),
@@ -1345,6 +1346,7 @@ mod tests {
         use IntrinsicKind as K;
         let w = Some(IrType::I64);
         let table = [
+            (K::IoWriteFloat, 2, w, false),
             (K::MemMove, 3, None, false),
             (K::Trap, 0, None, false),
             (K::AtomicLoad, 1, w, false),

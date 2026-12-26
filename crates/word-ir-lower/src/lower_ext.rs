@@ -7,7 +7,7 @@ use word_ir::ir::{
 use word_ir::layout::{flatten_field_access, ir_type_of, mem_width_of, TypeLayouts};
 
 use crate::hir_types::BodyTypes;
-use crate::lower::{ir_ret_ty, FnLowerCtx, ModuleLowerCtx, Place};
+use crate::lower::{ir_ret_ty, FnLowerCtx, Helper, ModuleLowerCtx, Place};
 use crate::lower_call::scalar_by_ref;
 
 pub(crate) fn thread_fn_name(target: &str) -> String {
@@ -190,7 +190,10 @@ pub(crate) fn check_projection_positions(
                 },
             )?,
             StmtKind::Expr(e) => none(e)?,
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
     Ok(())
@@ -684,7 +687,7 @@ impl<'a> FnLowerCtx<'a> {
             .ok_or_else(|| "lower: internal: MemAlloc has no result".to_string())?;
         self.lower_init_at_addr(cell, &param, arg)?;
 
-        let func = self.mod_ctx.trampoline_id(target);
+        let func = self.mod_ctx.helper_id(Helper::Thread(target));
         let fn_ptr = self.alloc_val(IrType::Ptr);
         self.emit(Inst::FuncAddr { dst: fn_ptr, func });
         let handle = self.intrinsic_value(IntrinsicKind::ThreadSpawn, vec![fn_ptr, cell])?;

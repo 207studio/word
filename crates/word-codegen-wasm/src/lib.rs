@@ -11,13 +11,15 @@ use word_ir::{
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
+const WORD_WRITE: &str = "word_write";
 const WASM_STACK_TOP: i32 = 65536;
 const WASM_RODATA_BASE: i32 = 65536;
 
 pub struct CodegenWasm;
 
 fn is_forbidden_wasm_intrinsic(kind: IntrinsicKind) -> bool {
-    kind != IntrinsicKind::Trap && runtime::param_count(kind).is_none()
+    !matches!(kind, IntrinsicKind::Trap | IntrinsicKind::IoWriteFloat)
+        && runtime::param_count(kind).is_none()
 }
 
 fn unsupported(what: &str) -> String {
@@ -260,8 +262,19 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         data_buf.push(0);
     }
 
+    let mut externs = module.externs.clone();
+    if module.uses_intrinsic(IntrinsicKind::IoWriteFloat) {
+        let writer = IrExtern {
+            name: WORD_WRITE.into(),
+            arg_tys: vec![IrType::Ptr, IrType::I32],
+            ret_ty: IrType::I32,
+        };
+        if !externs.contains(&writer) {
+            externs.push(writer);
+        }
+    }
     let mut imports = BTreeMap::new();
-    for (i, ext) in module.externs.iter().enumerate() {
+    for (i, ext) in externs.iter().enumerate() {
         if imports
             .insert(ext.name.clone(), (i as u32, ext.clone()))
             .is_some()
@@ -343,8 +356,8 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
 
     let mut types = TypeTable::default();
-    let mut import_type_indices = Vec::with_capacity(module.externs.len());
-    for ext in &module.externs {
+    let mut import_type_indices = Vec::with_capacity(externs.len());
+    for ext in &externs {
         import_type_indices.push(types.intern(abi::c_sig(&ext.arg_tys, ext.ret_ty)?));
     }
     let mut fn_type_indices: Vec<u32> = Vec::with_capacity(module.functions.len());
@@ -404,10 +417,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     emit_section(&mut wasm, 1, &type_sec);
 
-    if !module.externs.is_empty() {
+    if !externs.is_empty() {
         let mut imp_sec = Vec::new();
-        write_uleb(&mut imp_sec, module.externs.len() as u32);
-        for (ext, tidx) in module.externs.iter().zip(&import_type_indices) {
+        write_uleb(&mut imp_sec, externs.len() as u32);
+        for (ext, tidx) in externs.iter().zip(&import_type_indices) {
             write_str(&mut imp_sec, "env");
             write_str(&mut imp_sec, &ext.name);
             imp_sec.push(0x00);
@@ -763,6 +776,35 @@ fn value_type(func: &IrFunc, v: ValueId) -> Result<IrType, String> {
         .ok_or_else(|| format!("wasm: missing type for v{}", v.0))
 }
 
+fn emit_import(
+    out: &mut Vec<u8>,
+    layout: &FnLayout,
+    index: u32,
+    sig: &IrExtern,
+    args: &[ValueId],
+    dst: Option<ValueId>,
+) -> Result<(), String> {
+    if args.len() != sig.arg_tys.len() || (dst.is_some() && sig.ret_ty == IrType::Unit) {
+        return Err(format!(
+            "wasm: signature mismatch calling extern '{}'",
+            sig.name
+        ));
+    }
+    for (&arg, &ty) in args.iter().zip(&sig.arg_tys) {
+        abi::push_c_value(out, layout.local(arg)?, ty)?;
+    }
+    out.push(0x10);
+    write_uleb(out, index);
+    if sig.ret_ty != IrType::Unit {
+        abi::emit_from_c(out, sig.ret_ty)?;
+        match dst {
+            Some(d) => emit_local_set(out, layout.local(d)?),
+            None => out.push(0x1a),
+        }
+    }
+    Ok(())
+}
+
 fn emit_inst(
     func: &IrFunc,
     inst: &Inst,
@@ -808,28 +850,13 @@ fn emit_inst(
                 .imports
                 .get(name)
                 .ok_or_else(|| format!("wasm: unresolved extern symbol '{}'", name))?;
-            if sig.arg_tys != *arg_tys
-                || sig.ret_ty != *ret_ty
-                || args.len() != arg_tys.len()
-                || (dst.is_some() && *ret_ty == IrType::Unit)
-            {
+            if sig.arg_tys != *arg_tys || sig.ret_ty != *ret_ty {
                 return Err(format!(
                     "wasm: signature mismatch calling extern '{}'",
                     name
                 ));
             }
-            for (&arg, &ty) in args.iter().zip(arg_tys) {
-                abi::push_c_value(out, layout.local(arg)?, ty)?;
-            }
-            out.push(0x10);
-            write_uleb(out, *index);
-            if *ret_ty != IrType::Unit {
-                abi::emit_from_c(out, *ret_ty)?;
-                match dst {
-                    Some(d) => emit_local_set(out, layout.local(*d)?),
-                    None => out.push(0x1a),
-                }
-            }
+            emit_import(out, layout, *index, sig, args, *dst)?;
         }
         Inst::BinOp { dst, op, lhs, rhs } => {
             num::emit_binop(
@@ -1047,6 +1074,24 @@ fn emit_inst(
                 emit_global_get(out, ret1);
                 emit_local_set(out, layout.local(*dl)?);
             }
+        }
+        Inst::Intrinsic {
+            kind: IntrinsicKind::IoWriteFloat,
+            args,
+            dst,
+            dst_len,
+        } => {
+            let (index, sig) = env
+                .imports
+                .get(WORD_WRITE)
+                .ok_or_else(|| "wasm: missing word_write import".to_string())?;
+            if dst_len.is_some()
+                || sig.arg_tys != [IrType::Ptr, IrType::I32]
+                || sig.ret_ty != IrType::I32
+            {
+                return Err("wasm: malformed IoWriteFloat".into());
+            }
+            emit_import(out, layout, *index, sig, args, *dst)?;
         }
         Inst::Intrinsic {
             kind: IntrinsicKind::Trap,

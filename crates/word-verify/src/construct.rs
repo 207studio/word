@@ -295,6 +295,7 @@ impl<'a> UnitCx<'_, 'a> {
             let mut raw_fields = BTreeSet::new();
             let mut is_freed_slice = false;
             let mut field_ssas = BTreeMap::new();
+            let infer_tuple = type_args.is_empty() && tuple_arity(sname) == Some(decl_fields.len());
             let mut inferred_map: HashMap<String, Type> = HashMap::new();
             for (dfname, dfty, default_opt) in &decl_fields {
                 let finfo_opt = if let Some(&fexpr) = provided_map.get(dfname.as_str()) {
@@ -306,6 +307,11 @@ impl<'a> UnitCx<'_, 'a> {
                             finfo.is_view = true;
                         }
                     }
+                    let dfty = if infer_tuple {
+                        finfo.ty.as_ref().unwrap_or(dfty)
+                    } else {
+                        dfty
+                    };
                     self.check_flow(f, st, dfty, &finfo, fexpr, &fexpr.span);
                     self.consume_stored_linear(f, st, dfty, fexpr);
                     Some(finfo)
@@ -345,10 +351,26 @@ impl<'a> UnitCx<'_, 'a> {
                             unify_expr_ty(dfty, aty, &mut inferred_map);
                         }
                     }
+                    let dfty = if infer_tuple {
+                        finfo.ty.as_ref().unwrap_or(dfty)
+                    } else {
+                        dfty
+                    };
                     let source = provided_map
                         .get(dfname.as_str())
                         .copied()
                         .or(default_opt.as_ref());
+                    if let Some(range) = self.field_range(&f.crate_name, sname, dfname) {
+                        let at = source.map_or(&expr.span, |e| &e.span);
+                        self.check_range_value(
+                            f,
+                            st,
+                            &range,
+                            finfo.lin.as_ref(),
+                            at,
+                            "E_RANGE_WRITE",
+                        );
+                    }
                     self.record_literal_field(st, dfname, dfty, source, &finfo, &mut field_ssas);
                     buf_origins.extend(finfo.buf_origins.iter().cloned());
                     if let Some(Expr {

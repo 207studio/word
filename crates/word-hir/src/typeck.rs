@@ -52,7 +52,7 @@ pub(crate) fn is_unknown(ty: &HirTy) -> bool {
     }
 }
 
-const TYPE_NODE_BUDGET: usize = 512;
+pub(crate) const TYPE_NODE_BUDGET: usize = 512;
 
 pub(crate) fn within_budget(ty: &HirTy) -> bool {
     fn spend(ty: &HirTy, left: &mut usize) -> bool {

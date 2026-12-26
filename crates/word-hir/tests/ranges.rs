@@ -410,3 +410,31 @@ fn inferred_bindings_cannot_acquire_range_syntax() {
         "E_RANGE_TYPE"
     );
 }
+
+#[test]
+fn field_range_binds_to_its_field_and_indexes_earlier_bounds() {
+    let p = parse("struct Entry { limit: i64, offset: u8{0..limit} }");
+    let mut h = complete(&p);
+    let d = &p.structs[0];
+    let s = &h.structs[0];
+    let pred = s.field_ranges[1].as_ref().unwrap();
+    assert_eq!(variable(upper(pred)), HirVarRef::Local(s.locals[0].id));
+    let subject = binary(binary(pred, BinOp::And).1, BinOp::Lt).0;
+    assert_eq!(subject.ty, HirTy::U8);
+    assert!(
+        matches!(subject.kind, HirExprKind::RefSubject(Subject::Binding(id)) if id == s.locals[1].id)
+    );
+    let mut index = HirNodeIndex::empty();
+    index.include_defaults(d, s).unwrap();
+    assert_eq!(
+        index.expr_ty(d.field_ranges[1].as_ref().unwrap()),
+        Some(&HirTy::Bool)
+    );
+    h.structs[0].field_ranges.swap(0, 1);
+    assert!(h.validate_structure(&p).is_err());
+    let bad = parse("const LIMIT: i64 = 256; struct Bad { offset: u8{0..LIMIT} }");
+    assert!(build_hir(&bad)
+        .errors
+        .iter()
+        .any(|e| e.code == "E_RANGE_BOUND"));
+}

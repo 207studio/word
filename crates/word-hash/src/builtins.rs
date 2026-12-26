@@ -18,6 +18,7 @@ pub fn is_builtin_callee(callee: &str) -> bool {
         || matches!(
             callee,
             "old"
+                | "fmt.float_byte"
                 | "rt.trap"
                 | "atomic.load"
                 | "atomic.store"

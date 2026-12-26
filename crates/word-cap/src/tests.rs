@@ -77,6 +77,7 @@ fn structure(owner: &str, name: &str, params: &[&str], fields: Vec<(&str, Type)>
         is_pub: true,
         crate_name: owner.to_string(),
         name: name.to_string(),
+        field_ranges: Vec::new(),
         defaults: fields.iter().map(|_| None).collect(),
         fields: fields
             .into_iter()
@@ -949,6 +950,11 @@ fn a_match_that_can_fall_through_keeps_the_state_before_it() {
 
 #[test]
 fn loop_exits_are_still_observed_after_the_loop() {
+    let again = when(vec![free("p"), stmt(StmtKind::Continue)], Vec::new());
+    assert_raw(
+        "continue",
+        vec![bind("p", alloc()), repeat(vec![again]), free("p")],
+    );
     let leave = when(vec![free("p"), stmt(StmtKind::Break)], Vec::new());
     assert_raw(
         "break",
@@ -969,6 +975,7 @@ fn loop_exits_are_still_observed_after_the_loop() {
     );
     let view = call("slice.from_str", vec![var("s")], Vec::new());
     let write = stmt(StmtKind::IndexAssign {
+        fields: Vec::new(),
         array: "q".to_string(),
         index: int(0),
         value: int(1),
@@ -1073,4 +1080,29 @@ fn callback_invocation_charges_the_bound_and_arguments_instead_of_a_shadowed_glo
             .collect::<BTreeSet<_>>(),
         set(&["io", "clock"])
     );
+}
+
+#[test]
+fn inferred_tuple_drop_charges_each_actual_field_effect() {
+    let mut program = library();
+    let tuple = "__word_tuple2";
+    program.structs.push(structure(
+        "app",
+        tuple,
+        &["T0", "T1"],
+        vec![
+            ("0", Type::TypeParam("T0".into())),
+            ("1", Type::TypeParam("T1".into())),
+        ],
+    ));
+    let pair = literal(tuple, vec![("0", var("x")), ("1", int(3))]);
+    let binding = bind("pair", pair);
+    program.functions.push(function(
+        "app",
+        "f",
+        vec![("x", Ownership::Own, named("Loud"))],
+        Type::I64,
+        vec![binding, ret(int(1))],
+    ));
+    assert_eq!(reached(&program, "f"), set(&["io"]));
 }

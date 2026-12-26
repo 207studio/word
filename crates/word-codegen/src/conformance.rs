@@ -38,6 +38,51 @@ long long trace_take(void) { long long r = acc; acc = 0; return r; }
 
 const GROUPS: &[Group] = &[
     Group {
+        name: "float_bytes",
+        src: r#"
+            fn decimal(x: f64, idx: i64) -> i64 { ret fmt.float_byte(x, idx); }
+            pub fn decimal_digit() -> i64 {
+                let x: f32 = -2.25;
+                ret fmt.float_byte(x, 4) * 100 + decimal(1.5, 1);
+            }
+            pub fn decimal_edges() -> i64 {
+                ret decimal(-0.0, 0) * 10000 + decimal(5.0e-324, 5) * 100
+                    + decimal(1.7976931348623157e308, 21);
+            }
+            pub fn decimal_end() -> i64 {
+                ret decimal(1.5, -1) + decimal(1.5, 3);
+            }
+        "#,
+        probes: &[
+            ("decimal_digit", 5346),
+            ("decimal_edges", 455256),
+            ("decimal_end", -2),
+        ],
+    },
+    Group {
+        name: "tuple_indexed_projection",
+        src: r#"
+            enum Event { Pair(i64, i64), None }
+            struct Item { tag: u8, pair: (i64, i64) }
+            fn read(e: Event) -> i64 {
+                match e { Event::Pair(x, y) => { ret x + y; } Event::None => { ret 0; } }
+            }
+            pub fn project() -> i64 {
+                let a: [Item; 2] = [Item { tag: 1, pair: (2, 3) }; 2];
+                let s = slice.from_array(a, 1, 1);
+                let i = 0;
+                while i < 3 {
+                    i = i + 1;
+                    if i < 3 { continue; }
+                    s[0].pair.1 = 40;
+                }
+                let (x,y) = a[1].pair;
+                ret read(Event::Pair(x,y));
+            }
+        "#,
+        probes: &[("project", 42)],
+    },
+    Group {
         name: "parallel_loop_arguments",
         src: r#"
             fn mix(x: i64, y: f64, depth: i64) -> i64 {
@@ -1133,6 +1178,8 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
     let cases: &[(&str, &str, &[Target])] = &[
         ("io.println", r#"io.println("x");"#, HOSTED),
         ("io.print_i64", "io.print_i64(1);", HOSTED),
+        ("io.print(float)", "io.print(1.5); io.println(-2.25);", &[Baremetal]),
+        ("fmt.float_byte", "let b = fmt.float_byte(-0.0, 0);", NONE),
         ("clock.now_ns", "let t = clock.now_ns();", HOSTED),
         ("mem.alloc/free", "let p = mem.alloc(8); mem.free(p, 8);", &[Baremetal]),
         ("mem.realloc", "let q = mem.realloc(4096, 8, 24);", &[Baremetal]),
@@ -1198,6 +1245,13 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
 const IO_SRC: &str = r#"
     fn main() -> i64 eff { io } {
         io.println("alpha");
+        io.print(1.5);
+        let f: f32 = -2.25;
+        io.println(f);
+        io.println(-0.0);
+        io.println(1.7976931348623157e308);
+        io.println(-1.0 / 0.0);
+        io.println(0.0 / 0.0);
         io.println(-42);
         io.print_i64(9223372036854775807);
         ret 3;
@@ -1231,10 +1285,73 @@ fn os_hosts() -> HostRegistry {
 }
 
 #[test]
+fn wasm_float_output_import_is_optional_and_returns_the_host_status() {
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(
+        r#"
+        fn main() -> i64 eff { io } {
+            let x: f32 = -2.25;
+            let a = io.print(1.5);
+            let b = io.println(x);
+            let c = io.println(-0.0);
+            ret a * 100 + b * 10 + c;
+        }
+    "#,
+    ))
+    .unwrap();
+    let out = node(
+        &wasm,
+        r#"
+        const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        const imports = WebAssembly.Module.imports(mod);
+        if (imports.length !== 1 || imports[0].module !== "env" || imports[0].name !== "word_write")
+            throw Error(JSON.stringify(imports));
+        const chunks = [];
+        const instance = new WebAssembly.Instance(mod, { env: {
+            word_write(ptr, len) {
+                const bytes = new Uint8Array(instance.exports.memory.buffer, ptr, len);
+                chunks.push(Buffer.from(bytes).toString());
+                return chunks.length === 3 ? -7 : len;
+            }
+        }});
+        const status = instance.exports.main();
+        if (status !== 353n) throw Error(String(status));
+        process.stdout.write(chunks.join("|"));
+    "#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"1.5|-2.25\n|-0.0\n");
+
+    let pure = CodegenWasm::compile_to_wasm_bytes(&parse(
+        "fn main() -> i64 { ret fmt.float_byte(1.5, 2); }",
+    ))
+    .unwrap();
+    let out = node(
+        &pure,
+        r#"
+        const mod = new WebAssembly.Module(require("fs").readFileSync(process.argv[1]));
+        if (WebAssembly.Module.imports(mod).length !== 0) throw Error("unexpected imports");
+        if (new WebAssembly.Instance(mod).exports.main() !== 53n) throw Error("wrong byte");
+    "#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn io_output_interpreter() {
     let out = interpret_entry_with_hosts(&lower(IO_SRC), &HostRegistry::new()).expect("interp io");
     assert_eq!(out.ret, InterpVal::Scalar(3));
-    assert_eq!(out.stdout, b"alpha\n-42\n9223372036854775807");
+    assert_eq!(
+        out.stdout,
+        b"alpha\n1.5-2.25\n-0.0\n1.7976931348623157e308\n-inf\nNaN\n-42\n9223372036854775807"
+    );
 }
 
 #[test]

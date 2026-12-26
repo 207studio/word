@@ -102,6 +102,13 @@ impl<'a> ProgramIndex<'a> {
                         for expr in s.defaults.iter().flatten() {
                             collect_expr_refs(expr, &empty_env, refs);
                         }
+                        let mut scope = HashMap::new();
+                        for ((name, _), range) in s.fields.iter().zip(&s.field_ranges) {
+                            if let Some(range) = range {
+                                collect_expr_refs(range, &scope, refs);
+                            }
+                            scope.insert(name.clone(), name.clone());
+                        }
                         let inv_env = field_env(s);
                         for m in &s.models {
                             collect_type_refs(&m.ty, refs);

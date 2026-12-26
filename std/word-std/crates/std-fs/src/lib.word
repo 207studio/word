@@ -72,8 +72,7 @@ pub fn file_append(view path: Slice<u8>) -> Result<File, i64>
     ret open_with(path, FLAGS_APPEND);
 }
 
-fn read_chunk(view f: File, inout out: Vec<u8>, limit: i64) -> i64
-    req limit >= 1 && limit <= CHUNK
+fn read_chunk(view f: File, inout out: Vec<u8>, limit: i64{1..=CHUNK}) -> i64
     ens ret <= limit
     ens (ret >= 0 && out.len == old(out.len) + ret) || (ret < 0 && out.len == old(out.len))
     eff { fs, mem }
@@ -141,8 +140,6 @@ pub fn file_write_all(view f: File, view data: Slice<u8>) -> Result<i64, i64>
     let size: i64 = data.len;
     let done: i64 = 0;
     while done < size
-        inv done >= 0 && done <= size && size == data.len
-        dec size - done
     {
         let n = fs.write(f.h, slice.sub(data, done, size));
         if n < 0 {
@@ -166,35 +163,29 @@ pub fn read_to_string(view path: Slice<u8>) -> Result<String, i64>
     ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
     eff { fs, mem }
 {
-    match open_with(path, FLAGS_READ) {
-        Result::Ok(f) => {
-            let text = string_new();
-            let buf: [u8; 4096] = [0; 4096];
-            let total: i64 = 0;
-            let live: i64 = 1;
-            while live == 1
-                inv total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text.len == total
-                dec TEXT_MAX - total + live
-            {
-                let n = fs.read(f.h, slice.from_array(buf, 0, CHUNK));
-                if n < 0 {
-                    ret Result::Err(errno(n));
-                }
-                if n > TEXT_MAX - total {
-                    ret Result::Err(ERR_TOO_LARGE);
-                }
-                string_push_str(text, slice.from_array(buf, 0, n));
-                total = total + n;
-                if n <= 0 {
-                    live = 0;
-                }
-            }
-            ret Result::Ok(text);
+    let f = open_with(path, FLAGS_READ)?;
+    let text = string_new();
+    let buf: [u8; 4096] = [0; 4096];
+    let total: i64 = 0;
+    let live: i64 = 1;
+    while live == 1
+        inv total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text.len == total
+        dec TEXT_MAX - total + live
+    {
+        let n = fs.read(f.h, slice.from_array(buf, 0, CHUNK));
+        if n < 0 {
+            ret Result::Err(errno(n));
         }
-        Result::Err(e) => {
-            ret Result::Err(e);
+        if n > TEXT_MAX - total {
+            ret Result::Err(ERR_TOO_LARGE);
+        }
+        string_push_str(text, slice.from_array(buf, 0, n));
+        total = total + n;
+        if n <= 0 {
+            live = 0;
         }
     }
+    ret Result::Ok(text);
 }
 
 pub fn write_all(view path: Slice<u8>, view data: Slice<u8>) -> Result<i64, i64>
@@ -202,12 +193,6 @@ pub fn write_all(view path: Slice<u8>, view data: Slice<u8>) -> Result<i64, i64>
     ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
     eff { fs }
 {
-    match open_with(path, FLAGS_CREATE) {
-        Result::Ok(f) => {
-            ret file_write_all(f, data);
-        }
-        Result::Err(e) => {
-            ret Result::Err(e);
-        }
-    }
+    let f = open_with(path, FLAGS_CREATE)?;
+    ret file_write_all(f, data);
 }

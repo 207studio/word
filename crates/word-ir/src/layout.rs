@@ -358,7 +358,10 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                 validate_stmts(body)?;
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => validate_expr(e)?,
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
     Ok(())
@@ -450,12 +453,12 @@ enum BuiltinRet {
 fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
     Some(match callee {
         "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
-        | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64" | "hw.rdtsc"
-        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc"
-        | "mem.realloc" | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load"
-        | "atomic.cas" | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len"
-        | "os.exec_sh" | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send"
-        | "net.recv" | "net.close" => BuiltinRet::Fixed,
+        | "fmt.float_byte" | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64"
+        | "hw.rdtsc" | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len"
+        | "mem.alloc" | "mem.realloc" | "mem.load_i64" | "mem.load_u64" | "mem.size_of"
+        | "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "thread.join" | "os.argc"
+        | "os.env_len" | "os.exec_sh" | "os.syscall6" | "fs.read" | "fs.write" | "fs.close"
+        | "net.send" | "net.recv" | "net.close" => BuiltinRet::Fixed,
         "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed,
         "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
         | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"
@@ -1443,6 +1446,7 @@ mod tests {
             crate_name: String::new(),
             name: name.to_string(),
             defaults: vec![None; fields.len()],
+            field_ranges: Vec::new(),
             fields,
             is_opaque,
             models: Vec::new(),

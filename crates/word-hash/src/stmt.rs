@@ -101,11 +101,17 @@ pub(crate) fn hash_stmt(
             walk_expr(h, value, env, refs);
         }
         StmtKind::IndexAssign {
+            fields,
             array,
             index,
             value,
         } => {
-            h.write_tag("stmt:idx_assign");
+            if fields.is_empty() {
+                h.write_tag("stmt:idx_assign");
+            } else {
+                h.write_tag("stmt:idx_field_assign");
+                crate::canon::hash_strs(h, fields);
+            }
             hash_var_ref(h, array, env);
             walk_expr(h, index, env, refs);
             walk_expr(h, value, env, refs);
@@ -191,6 +197,7 @@ pub(crate) fn hash_stmt(
             }
         }
         StmtKind::Break => h.write_tag("stmt:break"),
+        StmtKind::Continue => h.write_tag("stmt:continue"),
         StmtKind::Return(e) => {
             h.write_tag("stmt:ret");
             walk_expr(h, e, env, refs);

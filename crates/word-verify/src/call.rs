@@ -87,7 +87,13 @@ impl<'a> UnitCx<'_, 'a> {
             target,
         } = *cx;
 
-        if callee.contains('.') && !callee.starts_with("slice.") && callee != "mem.put" {
+        if callee.contains('.')
+            && !callee.starts_with("slice.")
+            && !matches!(
+                callee,
+                "mem.put" | "io.println" | "io.print" | "fmt.float_byte"
+            )
+        {
             for (info, a) in arg_infos.iter().zip(args) {
                 if info.ty.as_ref().is_some_and(Type::is_float) {
                     self.type_mismatch(
@@ -145,7 +151,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         if callee.contains('.') {
-            self.check_target(f, callee, &expr.span);
+            let wasm_float_output = self.target == "wasm32"
+                && matches!(callee, "io.print" | "io.println")
+                && matches!(arg_infos, [info] if info.ty.as_ref().is_some_and(Type::is_float));
+            if !wasm_float_output {
+                self.check_target(f, callee, &expr.span);
+            }
             if let Some(info) = self.verify_sys_intrinsic(
                 f,
                 expr,

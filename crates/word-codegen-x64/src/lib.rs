@@ -100,6 +100,7 @@ fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
     matches!(
         kind,
         IntrinsicKind::IoWriteStr
+            | IntrinsicKind::IoWriteFloat
             | IntrinsicKind::IoWrite
             | IntrinsicKind::IoPrintI64
             | IntrinsicKind::IoPrintln
@@ -1003,7 +1004,7 @@ impl CodegenX64 {
         dst_len: Option<ValueId>,
     ) -> Result<(), String> {
         match kind {
-            IntrinsicKind::IoWriteStr => {
+            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 if args.len() != 2 {
                     return Err(format!(
                         "codegen (x64): IoWriteStr expects 2 args, got {}",

@@ -155,6 +155,9 @@ fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
             block(body, out);
         }
         HirStmtKind::Return(e) | HirStmtKind::Expr(e) => out.push(Node::Expr(e)),
-        HirStmtKind::Break | HirStmtKind::Transition { .. } | HirStmtKind::Consume { .. } => {}
+        HirStmtKind::Break
+        | HirStmtKind::Continue
+        | HirStmtKind::Transition { .. }
+        | HirStmtKind::Consume { .. } => {}
     }
 }

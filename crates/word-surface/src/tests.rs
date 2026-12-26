@@ -59,6 +59,7 @@ pub(crate) fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
         name: n.into(),
         fields: vec![("a".into(), ty)],
         defaults: vec![Some(default)],
+        field_ranges: vec![],
         is_opaque: false,
         models: vec![],
         invariants: vec![],
@@ -254,6 +255,7 @@ fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
         ),
     ] {
         let write = stmt(StmtKind::IndexAssign {
+            fields: vec![],
             array: "a".into(),
             index: int(0),
             value: int(9),

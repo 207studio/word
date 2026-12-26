@@ -206,6 +206,7 @@ impl<'s> Scan<'s> {
                 array,
                 index,
                 value,
+                ..
             } => {
                 self.touch(array).written = true;
                 stack.extend([
@@ -235,7 +236,10 @@ impl<'s> Scan<'s> {
                 stack.push(Item::Expr(cond, Mode::Read));
                 stack.extend(body.iter().map(Item::Stmt));
             }
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }
@@ -527,11 +531,15 @@ impl<'a> UnitCx<'_, 'a> {
             let inout = param.ownership == Ownership::Inout;
             let writes =
                 inout || (!scalar(&param.ty) && self.writes_position(table, target, call.sig, at));
-            let Some(root) =
-                place_root_var(arg).filter(|root| writes && st.tracked(root).is_some())
-            else {
+            let Some(root) = place_root_var(arg).filter(|_| writes) else {
                 continue;
             };
+            if st.array_slice_aliases.contains_key(root) {
+                self.havoc_aliases(st, root);
+            }
+            if st.tracked(root).is_none() {
+                continue;
+            }
             self.havoc_array(st, root);
             if !inout || !matches!(arg.kind, ExprKind::Var(_)) {
                 continue;

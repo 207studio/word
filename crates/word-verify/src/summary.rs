@@ -319,13 +319,13 @@ pub(crate) fn expr_loop_uaf_origins(
             }
             (orig, t)
         }
-        ExprKind::FieldAccess(_, _) => {
+        ExprKind::FieldAccess(base, _) => {
             if let Some(full) = field_path(e) {
                 let orig = origins.get(&full).cloned().unwrap_or_default();
                 let t = tainted.contains(&full) || orig.iter().any(|b| freed_in_loop.contains(b));
                 return (orig, t);
             }
-            (BTreeSet::new(), false)
+            expr_loop_uaf_origins(base, freed_in_loop, origins, tainted)
         }
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
             "slice.from_buf" => {
@@ -387,7 +387,11 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
 ) {
     for s in stmts {
         match &s.kind {
-            StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } => {
+            StmtKind::Let { name, value, .. }
+            | StmtKind::Assign { name, value }
+            | StmtKind::IndexAssign {
+                array: name, value, ..
+            } => {
                 let (orig, t) = expr_loop_uaf_origins(value, freed_in_loop, origins, tainted);
                 if !orig.is_empty() {
                     origins.entry(name.clone()).or_default().extend(orig);
@@ -987,6 +991,7 @@ impl<'a> RoSummaryCtx<'a> {
                     array,
                     index,
                     value,
+                    ..
                 } => {
                     self.scan_expr_call_ro_writes(index, ro_vars, ro_struct_fields);
                     self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
@@ -1353,6 +1358,7 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                 array,
                 index,
                 value,
+                ..
             } => {
                 scan_expr_loop_stack_calls(index, stack_vars, stack_fields);
                 scan_expr_loop_stack_calls(value, stack_vars, stack_fields);

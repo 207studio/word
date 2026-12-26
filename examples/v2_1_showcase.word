@@ -15,15 +15,12 @@ struct Stats {
 resource Tx [Idle, Active, Committed, RolledBack]
 
 // DX #1: Half-open [lo, hi) binary_search with `lo + (hi - lo) / 2` — 1-shot proven!
-fn binary_search_half_open(view arr: Slice<i64>, target: i64) -> i64
+fn binary_search_half_open(view arr: Slice<i64>, target: i64) -> i64{-1..arr.len}
     req arr.len >= 0 && arr.len <= 100000
-    ens ret >= -1 && ret < arr.len
 {
     let lo: i64 = 0;
     let hi: i64 = arr.len;
     while lo < hi
-        inv lo >= 0 && lo <= hi && hi <= arr.len
-        dec hi - lo
     {
         let mid: i64 = lo + (hi - lo) / 2;
         let v: i64 = slice.load_i64(arr, mid);
@@ -64,11 +61,7 @@ fn run_tx_linear(action: TxAction) -> i64
 }
 
 // DX #4: Nonlinear `elapsed * rate` interval propagation into `tokens + added` — 1-shot proven!
-fn refill_tokens(tokens: i64, elapsed: i64, rate: i64) -> i64
-    req tokens >= 0 && tokens <= 1000
-    req elapsed >= 0 && elapsed <= 1000
-    req rate >= 0 && rate <= 1000
-    ens ret >= 0 && ret <= 1001000
+fn refill_tokens(tokens: i64{0..=1000}, elapsed: i64{0..=1000}, rate: i64{0..=1000}) -> i64{0..=1001000}
 {
     let added: i64 = elapsed * rate;
     ret tokens + added;
@@ -85,8 +78,7 @@ fn make_event(kind: i64) -> Event {
     ret Event::Done;
 }
 
-fn score_event(view ev: Event) -> i64
-    ens ret >= 0 && ret <= 268435456
+fn score_event(view ev: Event) -> i64{0..=268435456}
 {
     let score: i64 = match ev {
         Event::Delta(s) => s.len,

@@ -147,14 +147,22 @@ pub fn plan_tries(
     env.declare_functions(&mut errors);
     env.tries = TryContext::new(program, &env.defs, original, origins.iter().copied()).into();
     let mut functions = Vec::with_capacity(program.functions.len());
+    let drops = std::cell::OnceCell::new();
+    let summaries = std::cell::OnceCell::new();
+    let templates = program.has_generics();
     for (f, def) in program
         .functions
         .iter()
         .zip(env.defs.ids_of_kind(DefKind::Fn))
     {
+        let mut plans = crate::Elaboration::default();
         let mut builder = Builder::new(&env, Owner::function(f, def));
         builder.params(&f.params);
         builder.ret_ty = builder.ty(&f.ret_ty, f.span);
+        if templates {
+            builder.planning =
+                super::closure::Planning::source(f, &mut plans, &drops, &summaries, program);
+        }
         builder.block(&f.body, None);
         if let Some(error) = builder.errors.into_iter().find(|e| e.code == "E_HIR_TRY") {
             return Err(error);

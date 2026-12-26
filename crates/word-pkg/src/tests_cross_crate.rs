@@ -384,3 +384,23 @@ fn main() -> i64 {
         .any(|f| f.name == "dep__Meter__m_inc"));
     assert!(linked.functions.iter().any(|f| f.name == "main"));
 }
+
+#[test]
+fn tuple_definition_is_shared_across_crates_and_dce() {
+    let td = TempDir::new("tuple_ws");
+    two_crate_ws(
+        &td,
+        "pub fn pair(x:i64) -> (i64, bool) { ret (x, true); }",
+        "use dep::pair\nfn main() -> i64 { let t: (i64,bool) = pair(42); ret t.0; }",
+    );
+    let ws = ResolvedWorkspace::load(td.path()).unwrap();
+    let (linked, _) = ws.linked_program_with_dce("app", "linux-x64").unwrap();
+    for p in [&ws.crates["app"].verify_program, &linked] {
+        assert_eq!(p.structs.len(), 1);
+        assert_eq!(p.structs[0].name, "__word_tuple2");
+        assert!(p.structs[0].crate_name.is_empty());
+        let h = word_hir::build_hir(p);
+        h.validate_structure(p).unwrap();
+        h.validate_complete().unwrap();
+    }
+}

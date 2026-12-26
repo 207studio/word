@@ -4,7 +4,39 @@ use word_ast::ast::*;
 
 use super::{bind_ty, elem_ty, known_ty, SurfaceResolver};
 
+pub(super) fn require_tuple(ty: Option<&Type>, n: usize, span: Span) -> Result<(), String> {
+    let Some(ty) = ty else { return Ok(()) };
+    match ty {
+        Type::Infer | Type::TypeParam(_) => return Ok(()),
+        Type::Generic { name, .. } | Type::Struct(name) if tuple_arity(name) == Some(n) => {
+            return Ok(())
+        }
+        _ => {}
+    }
+    Err(format!(
+        "line {}:{}: E_TYPE_MISMATCH: tuple arity {n} is incompatible with type {}",
+        span.line,
+        span.col,
+        ty.display()
+    ))
+}
+
 impl SurfaceResolver {
+    pub(super) fn resolve_arm_binding(
+        &self,
+        env: &mut super::LocalTypes,
+        arm: &MatchArm,
+        scr_ty: Option<&Type>,
+    ) -> Result<(), String> {
+        self.bind_arm(env, arm, scr_ty);
+        if let (Some(name), Some(pattern)) = (&arm.binding, &arm.pattern) {
+            if let Some(n) = unpack_arity(name) {
+                require_tuple(known_ty(env, name), n, pattern.span)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn resolve_stmts(
         &self,
         stmts: &mut Vec<Stmt>,
@@ -45,6 +77,9 @@ impl SurfaceResolver {
                 } else {
                     Some(ty.clone())
                 };
+                if let Some(n) = unpack_arity(name) {
+                    require_tuple(resolved_ty.as_ref(), n, stmt.span)?;
+                }
                 self.bind_initializer(env, name, value, resolved_ty.clone());
                 if let Some(ref mut r) = refinement {
                     let mut r_env = env.clone();
@@ -80,7 +115,7 @@ impl SurfaceResolver {
                             crate_name,
                         )?;
                     }
-                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
                     self.resolve_match_arm_body(
                         &mut arm.body,
                         &mut arm_env,
@@ -123,11 +158,13 @@ impl SurfaceResolver {
             }
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
                 self.resolve_expr(index, None, ret_ty, env, bounds, crate_name)?;
-                let expected = known_ty(env, array).and_then(elem_ty);
+                let element = known_ty(env, array).and_then(elem_ty);
+                let expected = self.lookup_field_chain_ty(element.as_ref(), fields);
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
             StmtKind::If {
@@ -156,7 +193,7 @@ impl SurfaceResolver {
                             crate_name,
                         )?;
                     }
-                    self.bind_arm(&mut arm_env, arm, scr_ty.as_ref());
+                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
                     self.resolve_stmts(&mut arm.body, &mut arm_env, bounds, ret_ty, crate_name)?;
                 }
             }
@@ -192,7 +229,10 @@ impl SurfaceResolver {
             StmtKind::Expr(expr) => {
                 self.resolve_expr(expr, None, ret_ty, env, bounds, crate_name)?;
             }
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
         Ok(())
     }

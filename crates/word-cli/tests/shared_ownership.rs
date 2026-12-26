@@ -77,7 +77,7 @@ impl Fixture {
         }
     }
 
-    fn recursive(&self) {
+    fn check_backends(&self) {
         let output = self.wordc(&["run", "--interp", "--leak-check"], 42);
         assert!(
             String::from_utf8_lossy(&output.stderr)
@@ -119,15 +119,25 @@ fn four_workers_share_scalar_and_vector_mutexes() {
 
 #[test]
 fn binary_tree_with_optional_boxes() {
-    Fixture::new("binary_tree").recursive();
+    Fixture::new("binary_tree").check_backends();
 }
 
 #[test]
 fn nary_tree_with_owned_children() {
-    Fixture::new("nary_tree").recursive();
+    Fixture::new("nary_tree").check_backends();
 }
 
 #[test]
 fn ast_with_nested_lists() {
-    Fixture::new("recursive_ast").recursive();
+    Fixture::new("recursive_ast").check_backends();
+}
+
+#[test]
+fn destructuring_transfers_owned_payloads_through_continue_and_return() {
+    Fixture::new("owned_payloads").check_backends();
+}
+
+#[test]
+fn indexed_fields_preserve_adjacent_values_in_a_vector_projection() {
+    Fixture::new("projected_fields").check_backends();
 }

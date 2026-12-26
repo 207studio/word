@@ -401,6 +401,19 @@ impl<'a> UnitCx<'_, 'a> {
         expected: &Type,
         st: &mut VerifyState,
     ) -> ExprInfo {
+        if let (
+            Type::Generic { name, args },
+            ExprKind::StructLit {
+                name: actual,
+                fields,
+                type_args,
+            },
+        ) = (expected, &expr.kind)
+        {
+            if name == actual && type_args.is_empty() && tuple_arity(name) == Some(args.len()) {
+                return self.struct_lit(f, expr, st, name, fields, args);
+            }
+        }
         let Type::Array(elem, declared) = expected else {
             return self.verify_expr_info(f, expr, st);
         };

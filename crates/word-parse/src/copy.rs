@@ -241,10 +241,12 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
         },
         StmtKind::IndexAssign {
             array,
+            fields,
             index,
             value,
         } => StmtKind::IndexAssign {
             array: array.clone(),
+            fields: fields.clone(),
             index: copy_expr(index),
             value: copy_expr(value),
         },
@@ -276,6 +278,9 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
         },
         StmtKind::Return(e) => StmtKind::Return(copy_expr(e)),
         StmtKind::Expr(e) => StmtKind::Expr(copy_expr(e)),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => kind.clone(),
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => kind.clone(),
     }
 }

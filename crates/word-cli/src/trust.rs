@@ -184,7 +184,10 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
                 || stmts_trap(body)
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_traps(e),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => false,
     })
 }
 

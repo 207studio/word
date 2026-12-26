@@ -5,9 +5,6 @@ fn sum_array(arr: [i32; 4]) -> i64
     let total = 0
     // Each i32 contributes at most its signed range to the i64 sum.
     while i < 4
-        inv i >= 0 && i <= 4
-        inv total >= i * -2147483648 && total <= i * 2147483647
-        dec 4 - i
     {
         total = total + arr[i]
         i = i + 1
@@ -15,9 +12,8 @@ fn sum_array(arr: [i32; 4]) -> i64
     ret total
 }
 
-fn clamp_fast(x: i64, lo: i64, hi: i64) -> i64
+fn clamp_fast(x: i64, lo: i64, hi: i64) -> i64{lo..=hi}
     req lo <= hi
-    ens ret >= lo && ret <= hi
 {
     ret min(max(x, lo), hi)
 }

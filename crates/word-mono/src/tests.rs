@@ -1435,3 +1435,35 @@ fn specialization_keeps_alias_and_dependent_range_sites() {
         assert_eq!(spec.upper.to_source(), "v.len");
     }
 }
+
+#[test]
+fn hash_and_eq_dispatch_use_the_same_concrete_key() {
+    let src = "pub iface Hash { fn hash(view self) -> i64; }
+        pub iface Eq { fn eq(view self, view other: Self) -> bool; }
+        struct Key { n: i64 }
+        impl Hash for Key { fn hash(view self) -> i64 { ret self.n; } }
+        fn lookup<K: Hash + Eq>(view stored: K, view key: K) -> bool {
+            ret stored.hash() == key.hash() && stored.eq(key);
+        }
+        fn main(a: Key, b: Key) -> bool { ret lookup(a, b); }";
+    fail(src, "E_IFACE_NOT_IMPLEMENTED");
+    let program = mono(&format!("{src} impl Eq for Key {{ fn eq(view self, view other: Key) -> bool {{ ret self.n == other.n; }} }}"));
+    let hir = word_hir::build_hir(&program);
+    hir.validate_structure(&program).unwrap();
+    hir.validate_complete().unwrap();
+    assert!(fn_names(&program).contains(&"lookup__Key"));
+}
+
+#[test]
+fn indexed_store_preserves_generic_field_ranges_and_infers_leaf_type() {
+    let p = mono(
+        "struct Cell<T> { index: u8{0..10}, value:T }
+        fn id<T>(x:T)->T { ret x; }
+        fn set(inout cells: Slice<Cell<bool>>) { cells[0].index = id(3); }",
+    );
+    assert!(fn_names(&p).contains(&"id__u8"));
+    let hir = word_hir::build_hir(&p);
+    hir.validate_structure(&p).unwrap();
+    hir.validate_complete().unwrap();
+    assert!(hir.structs[0].field_ranges[0].is_some());
+}

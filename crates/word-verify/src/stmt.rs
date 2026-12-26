@@ -371,6 +371,21 @@ impl<'a> UnitCx<'_, 'a> {
             StmtKind::If { .. } => self.if_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::Match { .. } => self.match_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::While { .. } => self.while_stmt(f, stmt, st, fn_ret_ty),
+            StmtKind::Continue => {
+                if self.check_back_edge(f, st, &stmt.span) {
+                    st.break_states.push(Rc::new(st.snapshot_break_state(true)));
+                } else {
+                    self.emit_fn_diag(
+                        f,
+                        "E_CONTINUE_OUTSIDE_LOOP",
+                        &stmt.span,
+                        "continue outside a loop".into(),
+                        None,
+                        "use continue inside a loop".into(),
+                    );
+                }
+                true
+            }
             StmtKind::Break => {
                 if let Some(frame) = st.active_loop_invs.last().cloned() {
                     self.check_candidates(f, st, &frame.plan, &stmt.span, "E_LOOP_INV_BREAK");
@@ -401,7 +416,8 @@ impl<'a> UnitCx<'_, 'a> {
                         }
                     }
                 }
-                st.break_states.push(Rc::new(st.snapshot_break_state()));
+                st.break_states
+                    .push(Rc::new(st.snapshot_break_state(false)));
                 true
             }
             StmtKind::Transition { .. } => self.transition_stmt(f, stmt, st),

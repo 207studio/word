@@ -38,6 +38,7 @@ const TABLE: &[(&str, Intrinsic)] = &[
     row("io.write_str", K::Io, R::Word),
     row("io.write_slice", K::Io, R::Word),
     row("io.write", K::Io, R::Word),
+    row("fmt.float_byte", K::FloatByte, R::Word),
     row("io.print", K::Io, R::Word),
     row("io.println", K::Io, R::Word),
     row("io.print_i64", K::Io, R::Word),

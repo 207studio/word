@@ -80,7 +80,10 @@ pub(super) fn paths(body: &[Stmt]) -> Paths {
                     stack.push(Expression(cond));
                     stack.extend(test_prefix.iter().rev().map(Statement));
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             },
             Expression(e) => match &e.kind {
                 ExprKind::Closure(c) => {

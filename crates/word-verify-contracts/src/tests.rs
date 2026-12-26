@@ -16,6 +16,7 @@ fn property(owner: &str, field: &str) -> StructDecl {
         crate_name: owner.into(),
         name: "Box".into(),
         fields: vec![(field.into(), Type::I64)],
+        field_ranges: Vec::new(),
         defaults: vec![None],
         is_opaque: true,
         models: vec![ModelField {

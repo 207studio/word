@@ -1,0 +1,130 @@
+use std_core::*;
+use std_collections::*;
+
+struct Tile {
+    row: i64,
+    column: i64
+}
+
+impl Hash for Tile {
+    fn hash(view self) -> i64 {
+        ret hash_i64(self.row);
+    }
+}
+
+impl Eq for Tile {
+    fn eq(view self, view other: Tile) -> bool {
+        ret self.row == other.row && self.column == other.column;
+    }
+}
+
+fn lookup<K: Hash + Eq>(view m: HashMap<K, i64>, view key: K) -> i64 eff { mem } {
+    ret option_unwrap_or(m.get(key), -1);
+}
+
+fn test_tile_collisions() -> i64 eff { mem } {
+    let tiles = map_new::<Tile, i64>();
+    for i in 0..65 {
+        let key = Tile { row: 7, column: i };
+        if option_is_some(tiles.insert(key, i)) { ret 1; }
+    }
+    let first = Tile { row: 7, column: 0 };
+    let middle = Tile { row: 7, column: 32 };
+    let last = Tile { row: 7, column: 64 };
+    if tiles.len() != 65 || tiles.find(first) != 0 { ret 2; }
+    if option_unwrap_or(map_insert(tiles, middle, 88), -1) != 32 { ret 3; }
+    let index = tiles.get_or_insert(middle, 90);
+    if index != 32 || lookup(tiles, middle) != 88 { ret 4; }
+    if option_unwrap_or(tiles.remove(first), -1) != 0 { ret 5; }
+    if tiles.contains(first) || map_find(tiles, last) != 0 { ret 6; }
+    if option_is_some(map_remove(tiles, first)) { ret 7; }
+    if map_get_or_insert(tiles, first, 0) != 64 { ret 8; }
+    for j in 0..65 {
+        let probe = Tile { row: 7, column: j };
+        if map_contains(tiles, probe) == false { ret 9; }
+        let value = option_unwrap_or(map_get(tiles, probe), -1);
+        if j == 32 {
+            if value != 88 { ret 10; }
+        } else {
+            if value != j { ret 11; }
+        }
+    }
+    tiles.clear();
+    if tiles.len() != 0 || lookup(tiles, middle) != -1 { ret 12; }
+    ret 0;
+}
+
+struct Label {
+    group: i64,
+    text: String
+}
+
+impl Hash for Label {
+    fn hash(view self) -> i64 {
+        ret hash_i64(self.group);
+    }
+}
+
+impl Eq for Label {
+    fn eq(view self, view other: Label) -> bool eff { mem } {
+        ret self.group == other.group && string_eq(self.text, other.text);
+    }
+}
+
+fn label(n: i64) -> Label eff { mem } {
+    let text = string_new();
+    text.push_i64(n);
+    ret Label { group: 3, text: text };
+}
+
+fn test_owned_custom_keys() -> i64 eff { mem } {
+    let labels = map_new::<Label, String>();
+    for i in 0..24 {
+        let entry = labels.get_or_insert(label(i), string_from_str(slice.from_str("original")));
+        if entry != i { ret 1; }
+    }
+    let duplicate = labels.get_or_insert(label(4), string_from_str(slice.from_str("unused")));
+    if duplicate != 4 || labels.len() != 24 { ret 2; }
+    match labels.insert(label(4), string_from_str(slice.from_str("updated"))) {
+        Option::Some(previous) => {
+            if previous.eq_bytes(slice.from_str("original")) == false { ret 3; }
+        }
+        Option::None => { ret 4; }
+    }
+    let query = label(4);
+    match labels.remove(query) {
+        Option::Some(removed) => {
+            if removed.eq_bytes(slice.from_str("updated")) == false { ret 5; }
+        }
+        Option::None => { ret 6; }
+    }
+    let moved = label(23);
+    if labels.contains(query) || labels.find(moved) != 4 { ret 7; }
+    ret 0;
+}
+
+fn test_compatible_keys() -> i64 eff { mem } {
+    let signed = map_new::<i64, i64>();
+    signed.insert(-7, 13);
+    if option_unwrap_or(signed.get_i64(-7), 0) != 13 { ret 1; }
+    let unsigned = map_new::<u64, i64>();
+    let half: u64 = 9223372036854775807;
+    let high = half + half + 1;
+    unsigned.insert_u64(high, 19);
+    if lookup(unsigned, high) != 19 { ret 2; }
+    let words = map_new::<String, i64>();
+    let key = string_from_str(slice.from_str("word"));
+    words.insert(key.clone(), 17);
+    if option_unwrap_or(words.get_str(key.as_slice()), 0) != 17 { ret 3; }
+    if option_unwrap_or(words.insert_str(key.clone(), 23), 0) != 17 { ret 4; }
+    if lookup(words, key) != 23 { ret 5; }
+    if option_unwrap_or(words.remove(key), 0) != 23 { ret 6; }
+    if words.contains_str(key.as_slice()) { ret 7; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_tile_collisions() != 0 { ret 1; }
+    if test_owned_custom_keys() != 0 { ret 2; }
+    ret test_compatible_keys();
+}

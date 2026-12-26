@@ -764,3 +764,61 @@ fn each_loop_test_preserves_prefix_effects_and_drop_provenance() {
     assert!(run.frees_params.contains(&0), "{run:?}");
     assert!(run.transitive_effects.contains("raw_mem"), "{run:?}");
 }
+
+#[test]
+fn continue_drops_locals_and_carries_values_into_the_next_iteration() {
+    let src = format!(
+        "{D}fn run(p: i64, q: i64, ignored: i64, b: bool) eff {{ mem, raw_mem }} {{
+        let previous = 0;
+        while b {{
+            let d = mk(q);
+            mem.free(previous, 16);
+            previous = p;
+            continue;
+            mem.free(ignored, 16);
+        }}
+    }}"
+    );
+    assert_eq!(frees(&src, "run"), [0, 1]);
+}
+
+#[test]
+fn tuple_unpack_only_frees_owned_fields_that_are_not_returned() {
+    let src = format!(
+        "{D}
+        enum Msg {{ Data(D, i64), Empty }}
+        enum Pair {{ Both(D, D) }}
+        fn extract(p: i64, q: i64) -> D {{
+            let pair = Pair::Both(mk(p), mk(q));
+            match pair {{ Pair::Both(a, b) => {{ ret a; }} }}
+        }}
+        fn separate(p: i64, q: i64) -> D {{
+            let (a, b) = (mk(p), mk(q));
+            ret a;
+        }}
+        fn peek(view m: Msg) -> i64 {{
+            match m {{ Msg::Data(d, n) => {{ ret n; }} Msg::Empty => {{ ret 0; }} }}
+        }}"
+    );
+    let p = Parser::new(tokenize(&src).unwrap())
+        .parse_program_raw()
+        .unwrap();
+    for p in [&p, &word_mono::elaborate_program(&p).unwrap()] {
+        let summaries = compute_summaries(p);
+        assert_eq!(
+            summaries
+                .get_for_callee("", "separate")
+                .unwrap()
+                .frees_params,
+            BTreeSet::from([1])
+        );
+        let extract = summaries.get_for_callee("", "extract").unwrap();
+        assert_eq!(extract.frees_params, BTreeSet::from([1]));
+        assert_eq!(extract.returns_params, BTreeSet::from([0]));
+        assert!(summaries
+            .get_for_callee("", "peek")
+            .unwrap()
+            .frees_params
+            .is_empty());
+    }
+}

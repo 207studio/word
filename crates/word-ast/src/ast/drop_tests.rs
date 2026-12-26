@@ -52,6 +52,7 @@ fn struct_drop_dag_reuses_queries() {
             name: name.clone(),
             fields: vec![("a".into(), ty.clone()), ("b".into(), ty)],
             defaults: vec![None, None],
+            field_ranges: vec![],
             is_opaque: false,
             models: vec![],
             invariants: vec![],

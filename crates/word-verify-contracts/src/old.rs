@@ -115,7 +115,10 @@ fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
                 stmt_exprs(body, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }

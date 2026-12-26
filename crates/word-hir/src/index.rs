@@ -426,18 +426,20 @@ impl<'a> Mirror<'a> {
             }
             (
                 A::IndexAssign {
+                    fields,
                     array,
                     index,
                     value,
                 },
                 H::ElemStore {
+                    fields: hf,
                     container,
                     index: hi,
                     value: hv,
                     ..
                 },
             ) => {
-                same(array == container)?;
+                same(array == container && fields == hf)?;
                 self.expr(index, hi)?;
                 self.expr(value, hv)
             }
@@ -498,7 +500,7 @@ impl<'a> Mirror<'a> {
                 self.optional(decreases.as_ref(), hd.as_ref())?;
                 self.block(body, hb)
             }
-            (A::Break, H::Break) => Some(()),
+            (A::Break, H::Break) | (A::Continue, H::Continue) => Some(()),
             (A::Return(x), H::Return(y)) | (A::Expr(x), H::Expr(y)) => self.expr(x, y),
             (
                 A::Transition { var, new_state },
@@ -582,9 +584,18 @@ impl<'a> HirNodeIndex<'a> {
         let mut walk = Mirror::new(&hir.locals);
         (decl.name == hir.name
             && decl.crate_name == hir.crate_name
-            && decl.defaults.len() == hir.defaults.len())
+            && decl.defaults.len() == hir.defaults.len()
+            && decl.field_ranges.len() == hir.field_ranges.len())
         .then_some(())
         .and_then(|()| {
+            for (i, (a, h)) in decl.field_ranges.iter().zip(&hir.field_ranges).enumerate() {
+                if a.is_some() || h.is_some() {
+                    let local = hir.locals.get(i)?;
+                    let (name, ty) = hir.fields.get(i)?;
+                    (local.name == *name && local.ty == *ty).then_some(())?;
+                    walk.refinement(a.as_ref(), h.as_ref(), Subject::Binding(local.id), ty)?;
+                }
+            }
             decl.defaults
                 .iter()
                 .zip(&hir.defaults)

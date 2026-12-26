@@ -131,6 +131,7 @@ pub(crate) struct Mono<'a> {
     out_fns: HashMap<usize, BTreeMap<String, FnDecl>>,
     out_drops: HashMap<usize, BTreeMap<String, DropDecl>>,
     pub scopes: Vec<HashMap<String, Slot>>,
+    pub loop_entry: Vec<HashMap<String, Slot>>,
     pub subst: Subst,
     pub crate_name: String,
     pub(crate) rec_depth: usize,
@@ -190,6 +191,7 @@ impl<'a> Mono<'a> {
             out_fns: HashMap::new(),
             out_drops: HashMap::new(),
             scopes: Vec::new(),
+            loop_entry: Vec::new(),
             subst: Subst::new(),
             crate_name: String::new(),
             rec_depth: 0,
@@ -536,7 +538,10 @@ impl<'a> Mono<'a> {
 
     fn invariants(&mut self, s: &mut StructDecl) -> Result<(), String> {
         self.scopes.push(HashMap::new());
-        for (name, ty) in &s.fields {
+        for (i, (name, ty)) in s.fields.iter().enumerate() {
+            if let Some(Some(pred)) = s.field_ranges.get_mut(i) {
+                self.refinement(pred, Slot::concrete(ty))?;
+            }
             self.declare(name, Some(ty.clone()));
         }
         for m in &mut s.models {

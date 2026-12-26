@@ -284,6 +284,7 @@ impl<'a> UnitCx<'_, 'a> {
 
     fn push_path_invariants(&self, st: &mut VerifyState, prefix: &str, sname: &str) {
         let crate_name = st.crate_name.clone();
+        self.assume_field_ranges(st, sname, prefix, None);
         let Some(decl) = self.contracts().invariant_decl(&crate_name, sname) else {
             return;
         };
@@ -417,6 +418,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         let crate_name = st.crate_name.clone();
+        self.assume_field_ranges(st, sname, prefix, Some(ssas));
         if let Some(decl) = self.contracts().invariant_decl(&crate_name, sname) {
             let facts = self
                 .invariant_formulas(decl, &|rel| ssas.get(&join(prefix, rel)).map(LinExpr::var));

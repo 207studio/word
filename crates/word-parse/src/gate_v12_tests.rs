@@ -29,6 +29,7 @@ fn on_stack<T: Send + 'static>(bytes: usize, run: impl FnOnce() -> T + Send + 's
 enum Flow {
     Next,
     Break,
+    Continue,
     Return(i64),
 }
 
@@ -136,12 +137,13 @@ impl Machine {
                     Err(flow) => break Err(flow),
                 }
                 match self.block(body) {
-                    Flow::Next => {}
+                    Flow::Next | Flow::Continue => {}
                     Flow::Break => break Ok(Flow::Next),
                     flow => break Ok(flow),
                 }
             },
             StmtKind::Break => Ok(Flow::Break),
+            StmtKind::Continue => Ok(Flow::Continue),
             StmtKind::Return(e) => self.eval(e).map(Flow::Return),
             StmtKind::Expr(e) => self.eval(e).map(|_| Flow::Next),
             other => panic!("unsupported statement {other:?}"),
@@ -874,6 +876,7 @@ fn index_statements_and_expressions_agree() {
     }
     let program = raw("fn f() { x[i + 1] = x[i] - 1; x[g(1)][2]; }").unwrap();
     let StmtKind::IndexAssign {
+        fields: _,
         array,
         index,
         value,
@@ -1099,4 +1102,19 @@ fn range_bounds_follow_the_scope_before_the_binding_in_lowered_loops() {
         assert_eq!(own.to_source(), format!("0..={name}"));
         assert_eq!(next.to_source(), format!("((v >= 0) && 0..={name}~0)"));
     }
+}
+
+#[test]
+fn continue_advances_only_the_target_for_counter() {
+    assert_eq!(
+        run("let s = 0; for i in 0..5 { if i == 2 { i = 99; continue } s = s + i } ret s"),
+        8
+    );
+    assert_eq!(run("let s = 0; for i in 0..=5 { if i == 4 { break } if i == 1 { let i = 99; continue } s = s + i } ret s"),5);
+    assert_eq!(run("let s = 0; for i in 0..=2 { for j in 0..=2 { if j == 1 { continue } s = s + 1 } continue } ret s"),6);
+    assert_eq!(run("let s = 0; for i in 1..=3 { let q = if i == 2 { continue } else { i }; s = s + q } ret s"),4);
+    assert_eq!(
+        run("for i in 9223372036854775806..=9223372036854775807 { continue } ret 3"),
+        3
+    );
 }

@@ -302,6 +302,16 @@ impl<'a> Env<'a> {
         }
     }
 
+    fn check_write(&self, mut base: Type, fields: &[String], span: Span) -> Result<(), Violation> {
+        for field in fields {
+            if let Some(message) = self.guard(&base, field) {
+                return Err(Violation { message, span });
+            }
+            base = self.field_type(&base, field);
+        }
+        Ok(())
+    }
+
     fn field_type(&self, base: &Type, field: &str) -> Type {
         let base = self.expand(base);
         let Some(decl) = head(&base).and_then(|n| self.structs.get(n)) else {
@@ -852,20 +862,24 @@ impl<'a> Env<'a> {
                     fields,
                     value,
                 } => {
-                    let mut base = locals.get(target).cloned().unwrap_or(Type::Infer);
-                    for field in fields {
-                        if let Some(message) = self.guard(&base, field) {
-                            return Err(Violation {
-                                message,
-                                span: stmt.span,
-                            });
-                        }
-                        base = self.field_type(&base, field);
-                    }
+                    let base = locals.get(target).cloned().unwrap_or(Type::Infer);
+                    self.check_write(base, fields, stmt.span)?;
                     self.expr(value, Mode::Move, locals)?;
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::IndexAssign {
+                    array,
+                    fields,
+                    index,
+                    value,
+                } => {
                     self.expr(index, Mode::Read, locals)?;
+                    if !fields.is_empty() {
+                        let base = match self.expand(locals.get(array).unwrap_or(&Type::Infer)) {
+                            Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => *e,
+                            _ => Type::Infer,
+                        };
+                        self.check_write(base, fields, stmt.span)?;
+                    }
                     self.expr(value, Mode::Move, locals)?;
                 }
                 StmtKind::If {
@@ -893,7 +907,10 @@ impl<'a> Env<'a> {
                 }
                 StmtKind::Return(e) => self.expr(e, ret_mode, locals)?,
                 StmtKind::Expr(e) => self.expr(e, Mode::Move, locals)?,
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         Ok(())
@@ -942,6 +959,13 @@ impl<'a> Env<'a> {
             }
             for value in s.defaults.iter().flatten() {
                 self.expr(value, Mode::Move, &Locals::new())?;
+            }
+            let mut locals = Locals::new();
+            for ((name, ty), range) in s.fields.iter().zip(&s.field_ranges) {
+                if let Some(range) = range {
+                    self.expr(range, Mode::Read, &locals)?;
+                }
+                locals.insert(name.clone(), ty.clone());
             }
         }
         let imports = own_extern_fns

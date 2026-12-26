@@ -223,10 +223,12 @@ fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             }
             StmtKind::IndexAssign {
                 array,
+                fields,
                 index,
                 value,
             } => {
                 out.insert(array.clone());
+                out.extend(fields.iter().cloned());
                 collect_ident_names_expr(index, out);
                 collect_ident_names_expr(value, out);
             }
@@ -264,7 +266,7 @@ fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             StmtKind::Consume { var } => {
                 out.insert(var.clone());
             }
-            StmtKind::Break => {}
+            StmtKind::Break | StmtKind::Continue => {}
         }
     }
 }
@@ -412,6 +414,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         name,
         fields,
         defaults,
+        field_ranges,
         is_opaque: _,
         models,
         invariants,
@@ -425,7 +428,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
             out.insert(field.clone());
             collect_ident_names_type(ty, out);
         }
-        collect_ident_names_exprs(defaults.iter().flatten(), out);
+        collect_ident_names_exprs(defaults.iter().chain(field_ranges).flatten(), out);
         for ModelField {
             name,
             ty,

@@ -335,3 +335,38 @@ fn syntax_and_typed_plan_keep_the_exact_postfix_span() {
         matches!(&p.functions[0].body[0].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Try(_)))
     );
 }
+
+#[test]
+fn map_err_infers_callback_types_and_preserves_owned_success_across_try() {
+    let src = "struct Path { ptr:i64 }
+        drop Path(self) eff { mem, raw_mem } { mem.free(self.ptr, 16); }
+        enum Result<T, E> { Ok(T), Err(E) }
+        enum AppErr { Io(i64) }
+        impl<T, E> Result<T, E> {
+            pub fn map_err<U, F: FnOnce(own E) -> U>(own self, f: F) -> Result<T, U> {
+                match self {
+                    Result::Ok(x) => { ret Result::Ok(x); }
+                    Result::Err(e) => { ret Result::Err(f(e)); }
+                }
+            }
+        }
+        fn check(own input: Result<u8, i64>) -> Result<bool, AppErr> {
+            let byte = input.map_err(|e| AppErr::Io(e))?;
+            ret Result::Ok(byte > 0);
+        }
+        fn make(p:i64)->Result<Path,i64> eff {mem} { ret Result::Ok(Path {ptr:p}); }
+        fn read(p:i64)->Result<Path,AppErr> eff {mem} {
+            let path = make(p).map_err(|e| AppErr::Io(e))?;
+            ret Result::Ok(path);
+        }";
+    let templates = word_mono::elaborate_templates(&parse(src)).unwrap();
+    let typed = build_hir(&templates);
+    typed.validate_structure(&templates).unwrap();
+    typed.validate_complete().unwrap();
+    let program = elaborate(src);
+    assert!(program.enums.iter().any(|d| d.name == "Result__u8__AppErr"));
+    let summaries = word_hir::compute_summaries(&program);
+    let read = summaries.get_for_callee("", "read").unwrap();
+    assert!(read.frees_params.is_empty(), "{read:?}");
+    assert!(read.returns_params.contains(&0));
+}

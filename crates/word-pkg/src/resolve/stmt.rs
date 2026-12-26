@@ -111,7 +111,10 @@ impl<'a> ResolveCtx<'a> {
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
                     self.resolve_expr(e, bound_locals)?;
                 }
-                StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
             }
         }
         Ok(())

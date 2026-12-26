@@ -281,6 +281,10 @@ impl<'a> UnitCx<'_, 'a> {
                 .unwrap_or(false)
                 || st.view_fields.contains(&full_path);
             let fty = self.resolve_ssa_key_type(st, &full_path);
+            if let Some(range) = self.range_at_path(st, &full_path) {
+                let value = LinExpr::var(st.current_ssa(&full_path));
+                st.path_conds.push(range.contains(&value));
+            }
             match fty {
                 Some(Type::Slice(elem)) => {
                     let len_key = format!("{}.len", full_path);
@@ -501,23 +505,18 @@ impl<'a> UnitCx<'_, 'a> {
                             | Type::NamedArray(_, _)
                             | Type::TypeParam(_)
                     );
-                    if let Some(fssa) = base_info.struct_field_ssas.get(field) {
-                        return ExprInfo {
-                            lin: Some(LinExpr::var(fssa)),
-                            ty: Some(fty.clone()),
-                            is_view: field_is_view && carries_taint,
-                            buf_origins: if carries_taint {
-                                base_info.buf_origins
-                            } else {
-                                BTreeSet::new()
-                            },
-                            is_freed_slice: carries_taint && base_info.is_freed_slice,
-                            is_stack_slice: field_is_stack && carries_taint,
-                            ..ExprInfo::none()
-                        };
+                    let tmp = base_info
+                        .struct_field_ssas
+                        .get(field)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let tmp = st.fresh("field");
+                            self.assume_range_for_type(st, fty, &tmp);
+                            tmp
+                        });
+                    if let Some(range) = self.field_range(&f.crate_name, sname, field) {
+                        st.path_conds.push(range.contains(&LinExpr::var(&tmp)));
                     }
-                    let tmp = st.fresh("field");
-                    self.assume_range_for_type(st, fty, &tmp);
                     return ExprInfo {
                         lin: Some(LinExpr::var(tmp)),
                         ty: Some(fty.clone()),

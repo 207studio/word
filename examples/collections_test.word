@@ -97,8 +97,6 @@ fn test_growth_and_indices() -> i64 eff { mem } {
     let m: HashMap<i64, i64> = map_new::<i64, i64>();
     let i = 0;
     while i < 257
-        inv i >= 0 && i <= 257
-        dec 257 - i
     {
         if i == 7 {
             if option_unwrap_or(m.remove_i64(0), -1) != 0 { ret 17; }
@@ -118,8 +116,6 @@ fn test_growth_and_indices() -> i64 eff { mem } {
     if m.len() != 256 { ret 8; }
     let j = 0;
     while j < 256
-        inv j >= 0 && j <= 256 && m.len == 256
-        dec 256 - j
     {
         let key = read_integer(map_key_at(m, j));
         if key < 0 || key > 262144 || key % 1024 != 0 { ret 9; }
@@ -149,8 +145,6 @@ fn test_owned_growth() -> i64 eff { mem } {
     let rows: HashMap<i64, Vec<String>> = map_new::<i64, Vec<String>>();
     let i = 0;
     while i < 32
-        inv i >= 0 && i <= 32
-        dec 32 - i
     {
         let values: Vec<String> = vec_new();
         values.push(string_from_str(slice.from_str("first")));
@@ -171,8 +165,6 @@ fn test_owned_growth() -> i64 eff { mem } {
     if rows.len() != 31 || rows.contains_i64(13) { ret 6; }
     let j = 0;
     while j < 31
-        inv j >= 0 && j <= 31 && rows.len == 31
-        dec 31 - j
     {
         let key = read_integer(map_key_at(rows, j));
         if key < 0 || key >= 32 || key == 13 || map_find_i64(rows, key) != j { ret 7; }
@@ -210,8 +202,6 @@ fn test_unsigned_collisions() -> i64 eff { mem } {
     if m.len() != 3 { ret 11; }
     let i = 0;
     while i < 3
-        inv i >= 0 && i <= 3 && m.len == 3
-        dec 3 - i
     {
         let key = read_id(map_key_at(m, i));
         if map_find_u64(m, key) != i { ret 12; }
@@ -251,8 +241,6 @@ fn test_owned_collisions() -> i64 eff { mem } {
     if m.contains_str(h) || m.len() != 2 { ret 8; }
     let i = 0;
     while i < 2
-        inv i >= 0 && i <= 2 && m.len == 2
-        dec 2 - i
     {
         if map_find_str(m, string_as_slice(map_key_at(m, i))) != i { ret 9; }
         if string_eq_bytes(map_key_at(m, i), p) {
@@ -288,8 +276,6 @@ fn test_probe_chains_after_repeated_removals() -> i64 eff { mem } {
     let expected: Vec<i64> = vec_new();
     let n = 0;
     while n < 128
-        inv n >= 0 && n <= 128 && expected.len == n
-        dec 128 - n
     {
         vec_push(expected, -1);
         n = n + 1;
@@ -298,8 +284,6 @@ fn test_probe_chains_after_repeated_removals() -> i64 eff { mem } {
     let state = 42;
     let step = 0;
     while step < 2048
-        inv step >= 0 && step <= 2048 && expected.len == 128
-        dec 2048 - step
     {
         state = wrapping_add(wrapping_mul(state, 6364136223846793005), 1442695040888963407);
         let index = (state >> 32) & 127;
@@ -318,8 +302,6 @@ fn test_probe_chains_after_repeated_removals() -> i64 eff { mem } {
     let count = 0;
     let i = 0;
     while i < 128
-        inv i >= 0 && i <= 128 && expected.len == 128 && count >= 0 && count <= i
-        dec 128 - i
     {
         let value = vec_get(expected, i);
         if option_unwrap_or(m.get_i64(i * 256), -1) != value { ret 4; }
@@ -334,8 +316,6 @@ fn test_dense_index_after_erase() -> i64 eff { mem } {
     let m = map_new::<i64, String>();
     let i = 0;
     while i < 40
-        inv i >= 0 && i <= 40 && m.len == i
-        dec 40 - i
     {
         let label = string_new();
         label.push_i64(i);

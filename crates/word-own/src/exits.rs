@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
-use word_ast::{ExpansionRole, FnDecl, MatchArm, NodeKey, Span, Stmt, StmtKind};
+use word_ast::{
+    unpack_arity, ExpansionRole, ExprKind, FnDecl, MatchArm, NodeKey, Ownership, Span, Stmt,
+    StmtKind,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExitKind {
     Return,
     Break,
+    Continue,
     Test,
     Arm,
     Scope,
@@ -36,6 +40,8 @@ pub struct ExitIndex {
     root: NodeKey,
     statements: HashMap<usize, NodeKey>,
     arms: HashMap<usize, NodeKey>,
+    projections: HashMap<usize, bool>,
+    incomplete: Vec<Span>,
 }
 
 impl ExitIndex {
@@ -53,6 +59,8 @@ impl ExitIndex {
             root: root.clone(),
             statements: HashMap::new(),
             arms: HashMap::new(),
+            projections: HashMap::new(),
+            incomplete: Vec::new(),
         };
         index.block(body, &Self::child(&root, 1));
         index
@@ -80,11 +88,59 @@ impl ExitIndex {
         child
     }
 
+    pub(super) fn projection(&self, stmt: &Stmt) -> Option<bool> {
+        self.projections
+            .get(&std::ptr::from_ref(stmt).addr())
+            .copied()
+    }
+
+    pub(super) fn incomplete(&self) -> &[Span] {
+        &self.incomplete
+    }
+
+    fn unpack(&mut self, temp: &str, tail: &[Stmt], span: Span) {
+        let Some(arity) = unpack_arity(temp) else {
+            return;
+        };
+        let matches_projection = |(i, stmt): (usize, &Stmt)| {
+            let StmtKind::Let {
+                value,
+                ownership: Ownership::Copy,
+                refinement: None,
+                ..
+            } = &stmt.kind
+            else {
+                return false;
+            };
+            let ExprKind::FieldAccess(base, field) = &value.kind else {
+                return false;
+            };
+            *field == i.to_string() && matches!(&base.kind, ExprKind::Var(n) if n == temp)
+        };
+        let Some(prefix) = tail
+            .get(..arity)
+            .filter(|prefix| prefix.iter().enumerate().all(matches_projection))
+        else {
+            self.incomplete.push(span);
+            return;
+        };
+        for (i, stmt) in prefix.iter().enumerate() {
+            self.projections
+                .insert(std::ptr::from_ref(stmt).addr(), i + 1 == arity);
+        }
+    }
+
     fn block(&mut self, stmts: &[Stmt], parent: &NodeKey) {
         for (i, stmt) in stmts.iter().enumerate() {
             let key = Self::child(parent, i);
             self.statements
                 .insert(std::ptr::from_ref(stmt).addr(), key.clone());
+            match &stmt.kind {
+                StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } => {
+                    self.unpack(name, &stmts[i + 1..], stmt.span)
+                }
+                _ => {}
+            }
             match &stmt.kind {
                 StmtKind::If {
                     then_body,
@@ -105,6 +161,9 @@ impl ExitIndex {
                         let key = Self::child(&key, i);
                         self.arms
                             .insert(std::ptr::from_ref(arm).addr(), key.clone());
+                        if let Some(name) = &arm.binding {
+                            self.unpack(name, &arm.body, stmt.span);
+                        }
                         self.block(&arm.body, &key);
                     }
                 }
@@ -128,6 +187,9 @@ impl super::Pass<'_, '_> {
                     if let Some(key) = self.drop_key(v.ty.as_ref()) {
                         self.report
                             .drop_sites
+                            .extend(self.tuple_components(v.ty.as_ref(), span));
+                        self.report
+                            .drop_sites
                             .push(super::DropSite::Immediate(key, span));
                     }
                 }
@@ -138,6 +200,9 @@ impl super::Pass<'_, '_> {
                 continue;
             }
             if let Some(type_key) = self.drop_key(v.ty.as_ref()) {
+                self.report
+                    .drop_sites
+                    .extend(self.tuple_components(v.ty.as_ref(), span));
                 cleanup_lifo.push(DropAction {
                     binding: binding.clone(),
                     name: v.name.clone(),

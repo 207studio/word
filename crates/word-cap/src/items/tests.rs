@@ -15,6 +15,7 @@ fn structure(name: String, fields: Vec<(String, Type)>, invariant: bool) -> Stru
         is_pub: false,
         crate_name: String::new(),
         name,
+        field_ranges: Vec::new(),
         defaults: fields.iter().map(|_| None).collect(),
         fields,
         is_opaque: invariant,

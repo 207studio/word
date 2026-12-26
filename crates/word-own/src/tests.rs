@@ -14,6 +14,7 @@ fn strukt(name: &str, fields: Vec<Type>) -> StructDecl {
         is_pub: false,
         crate_name: "pkg".into(),
         name: name.into(),
+        field_ranges: Vec::new(),
         defaults: fields.iter().map(|_| None).collect(),
         fields: fields
             .into_iter()

@@ -382,6 +382,7 @@ impl CodegenPe64 {
 
         let uses_io = module.uses_any_intrinsic(&[
             IntrinsicKind::IoWriteStr,
+            IntrinsicKind::IoWriteFloat,
             IntrinsicKind::IoWrite,
             IntrinsicKind::IoPrintI64,
             IntrinsicKind::IoPrintln,
@@ -883,7 +884,7 @@ impl CodegenPe64 {
             ));
         }
         match kind {
-            IntrinsicKind::IoWriteStr => {
+            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 if args.len() != 2 {
                     return Err(format!(
                         "codegen (pe64): IoWriteStr expects 2 args, got {}",

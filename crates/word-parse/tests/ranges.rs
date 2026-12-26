@@ -168,7 +168,7 @@ fn invalid_ranges_fail_at_the_source() {
         assert!(error.starts_with("line 2:"), "{ty}: {error}");
     }
     for src in [
-        "struct S { a: i64{0..1} }",
+        "struct S { a: i64{1..1} }",
         "enum S { A(i64{0..1}) }",
         "struct G<T> { a: T } fn f(a: G<i64{0..1}>) {}",
         "type Small = i64{0..1} fn f(a: [Small; 1]) {}",
@@ -350,4 +350,28 @@ fn unresolved_alias_constants_remain_in_definition_scope() {
         refinement(&p.functions[0].params[0].refinement).to_source(),
         "M..=pkg::MAX"
     );
+}
+
+#[test]
+fn field_ranges_are_positional_and_keep_distinct_origins() {
+    let src = SourceSnapshot::new(
+        9,
+        "struct Limit { min: i64{-4..0}, label: bool, max: u64{0..=18446744073709551615} = 1 }",
+    );
+    let mut parser = Parser::from_snapshot(&src).unwrap();
+    let p = parser.parse_program_raw().unwrap();
+    let s = &p.structs[0];
+    assert_eq!(s.fields.len(), s.field_ranges.len());
+    assert!(s.field_ranges[1].is_none());
+    let lo = refinement(&s.field_ranges[0]).range_spec().unwrap();
+    let hi = refinement(&s.field_ranges[2]).range_spec().unwrap();
+    assert_eq!(lo.subject, Subject::Binding(()));
+    assert_eq!(hi.subject, Subject::Binding(()));
+    assert_ne!(lo.origin, hi.origin);
+    assert_eq!(lo.lower.to_source(), "-4");
+    assert_eq!(hi.upper.to_source(), u64::MAX.to_string());
+    assert_eq!(refinement(&s.defaults[2]).to_source(), "1");
+    for text in ["i64{v > 0}", "i64{3..2}", "u8{0..256}", "bool{0..1}"] {
+        assert!(parse(&format!("struct S {{ f: {text} }}")).is_err());
+    }
 }

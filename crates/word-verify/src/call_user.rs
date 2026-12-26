@@ -209,7 +209,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let mut mutated_scalars = Vec::new();
         for (av, param_name) in mutated_tp_args {
-            if st.persistent.contains_key(&av) {
+            if st.persistent.contains_key(&av) || self.range_at_path(st, &av).is_some() {
                 mutated_scalars.push(av.clone());
             }
             let fresh = st.fresh(&av);

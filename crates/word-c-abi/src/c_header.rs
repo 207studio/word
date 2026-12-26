@@ -843,6 +843,33 @@ mod tests {
         generate_c_header(&prog, "abi_probe_h")
     }
 
+    #[test]
+    fn tuple_returns_and_variant_payloads_share_c_layout() {
+        let source = "
+            pub enum Event { Empty, Pair(u8, i64), Triple(i16, u8, i32) }
+            pub struct Frame { data: (u8, i64), event: Event }
+            pub fn pair(a: u8, b: i64) -> (u8, i64) { ret (a, b); }
+        ";
+        let header = header_for(source);
+        assert_eq!(header, header_for(source));
+        assert!(header.contains("* pair("), "{header}");
+        let probe = format!(
+            r#"{header}
+            _Static_assert(offsetof(Frame, data._0) == 0, "first element");
+            _Static_assert(offsetof(Frame, data._1) == 8, "second element");
+            _Static_assert(offsetof(Frame, event) == 16, "tuple padding");
+            _Static_assert(offsetof(Event, payload.Pair._1) == 16, "pair payload");
+            _Static_assert(offsetof(Event, payload.Triple._2) == 12, "triple payload");
+            _Static_assert(sizeof(Event) == 24, "tag plus union");
+            _Static_assert(sizeof(Frame) == 40, "frame size");
+            int valid_tag(Event e) {{
+                return e.tag == Event_Empty || e.tag == Event_Pair || e.tag == Event_Triple;
+            }}
+            "#
+        );
+        assert_eq!(cc_syntax_check("tuples", &probe), Some(true), "{probe}");
+    }
+
     fn cc_syntax_check(tag: &str, hdr: &str) -> Option<bool> {
         let path =
             std::env::temp_dir().join(format!("word_c_abi_{}_{}.c", tag, std::process::id()));

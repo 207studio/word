@@ -15,6 +15,11 @@ typedef struct {
     int64_t len;
 } word_slice_t;
 
+typedef int64_t std_core__Ordering;
+static const std_core__Ordering std_core__Ordering_Less = INT64_C(0);
+static const std_core__Ordering std_core__Ordering_Equal = INT64_C(1);
+static const std_core__Ordering std_core__Ordering_Greater = INT64_C(2);
+
 typedef int64_t word_ui_core__PlatformId;
 static const word_ui_core__PlatformId word_ui_core__PlatformId_MacOS = INT64_C(1);
 static const word_ui_core__PlatformId word_ui_core__PlatformId_Windows = INT64_C(2);
@@ -52,6 +57,218 @@ typedef struct word_ui_core__SafeArea {
     int64_t left;
 } word_ui_core__SafeArea;
 
+static const int64_t std_core__Option__i16_Some = INT64_C(0);
+static const int64_t std_core__Option__i16_None = INT64_C(1);
+typedef struct std_core__Option__i16 {
+    int64_t tag;
+    union {
+        int16_t Some;
+    } payload;
+} std_core__Option__i16;
+
+static const int64_t std_core__Option__i32_Some = INT64_C(0);
+static const int64_t std_core__Option__i32_None = INT64_C(1);
+typedef struct std_core__Option__i32 {
+    int64_t tag;
+    union {
+        int32_t Some;
+    } payload;
+} std_core__Option__i32;
+
+static const int64_t std_core__Option__i64_Some = INT64_C(0);
+static const int64_t std_core__Option__i64_None = INT64_C(1);
+typedef struct std_core__Option__i64 {
+    int64_t tag;
+    union {
+        int64_t Some;
+    } payload;
+} std_core__Option__i64;
+
+static const int64_t std_core__Option__i8_Some = INT64_C(0);
+static const int64_t std_core__Option__i8_None = INT64_C(1);
+typedef struct std_core__Option__i8 {
+    int64_t tag;
+    union {
+        int8_t Some;
+    } payload;
+} std_core__Option__i8;
+
+static const int64_t std_core__Option__u16_Some = INT64_C(0);
+static const int64_t std_core__Option__u16_None = INT64_C(1);
+typedef struct std_core__Option__u16 {
+    int64_t tag;
+    union {
+        uint16_t Some;
+    } payload;
+} std_core__Option__u16;
+
+static const int64_t std_core__Option__u32_Some = INT64_C(0);
+static const int64_t std_core__Option__u32_None = INT64_C(1);
+typedef struct std_core__Option__u32 {
+    int64_t tag;
+    union {
+        uint32_t Some;
+    } payload;
+} std_core__Option__u32;
+
+static const int64_t std_core__Option__u64_Some = INT64_C(0);
+static const int64_t std_core__Option__u64_None = INT64_C(1);
+typedef struct std_core__Option__u64 {
+    int64_t tag;
+    union {
+        uint64_t Some;
+    } payload;
+} std_core__Option__u64;
+
+static const int64_t std_core__Option__u8_Some = INT64_C(0);
+static const int64_t std_core__Option__u8_None = INT64_C(1);
+typedef struct std_core__Option__u8 {
+    int64_t tag;
+    union {
+        uint8_t Some;
+    } payload;
+} std_core__Option__u8;
+
+static const int64_t std_core__Option__usize_Some = INT64_C(0);
+static const int64_t std_core__Option__usize_None = INT64_C(1);
+typedef struct std_core__Option__usize {
+    int64_t tag;
+    union {
+        size_t Some;
+    } payload;
+} std_core__Option__usize;
+
+static const int64_t std_core__Result__i64__i64_Ok = INT64_C(0);
+static const int64_t std_core__Result__i64__i64_Err = INT64_C(1);
+typedef struct std_core__Result__i64__i64 {
+    int64_t tag;
+    union {
+        int64_t Ok;
+        int64_t Err;
+    } payload;
+} std_core__Result__i64__i64;
+
+int8_t std_core__min_i8(int8_t a, int8_t b);
+int8_t std_core__max_i8(int8_t a, int8_t b);
+int8_t std_core__clamp_i8(int8_t x, int8_t lo, int8_t hi);
+std_core__Option__i8* std_core__checked_add_i8(std_core__Option__i8* _out, int8_t a, int8_t b);
+std_core__Option__i8* std_core__checked_sub_i8(std_core__Option__i8* _out, int8_t a, int8_t b);
+std_core__Option__i8* std_core__checked_mul_i8(std_core__Option__i8* _out, int8_t a, int8_t b);
+int8_t std_core__saturating_add_i8(int8_t a, int8_t b);
+int8_t std_core__saturating_sub_i8(int8_t a, int8_t b);
+int8_t std_core__wrapping_add_i8(int8_t a, int8_t b);
+int8_t std_core__wrapping_sub_i8(int8_t a, int8_t b);
+int8_t std_core__wrapping_mul_i8(int8_t a, int8_t b);
+int16_t std_core__min_i16(int16_t a, int16_t b);
+int16_t std_core__max_i16(int16_t a, int16_t b);
+int16_t std_core__clamp_i16(int16_t x, int16_t lo, int16_t hi);
+std_core__Option__i16* std_core__checked_add_i16(std_core__Option__i16* _out, int16_t a, int16_t b);
+std_core__Option__i16* std_core__checked_sub_i16(std_core__Option__i16* _out, int16_t a, int16_t b);
+std_core__Option__i16* std_core__checked_mul_i16(std_core__Option__i16* _out, int16_t a, int16_t b);
+int16_t std_core__saturating_add_i16(int16_t a, int16_t b);
+int16_t std_core__saturating_sub_i16(int16_t a, int16_t b);
+int16_t std_core__wrapping_add_i16(int16_t a, int16_t b);
+int16_t std_core__wrapping_sub_i16(int16_t a, int16_t b);
+int16_t std_core__wrapping_mul_i16(int16_t a, int16_t b);
+int32_t std_core__min_i32(int32_t a, int32_t b);
+int32_t std_core__max_i32(int32_t a, int32_t b);
+int32_t std_core__clamp_i32(int32_t x, int32_t lo, int32_t hi);
+std_core__Option__i32* std_core__checked_add_i32(std_core__Option__i32* _out, int32_t a, int32_t b);
+std_core__Option__i32* std_core__checked_sub_i32(std_core__Option__i32* _out, int32_t a, int32_t b);
+std_core__Option__i32* std_core__checked_mul_i32(std_core__Option__i32* _out, int32_t a, int32_t b);
+int32_t std_core__saturating_add_i32(int32_t a, int32_t b);
+int32_t std_core__saturating_sub_i32(int32_t a, int32_t b);
+int32_t std_core__wrapping_add_i32(int32_t a, int32_t b);
+int32_t std_core__wrapping_sub_i32(int32_t a, int32_t b);
+int32_t std_core__wrapping_mul_i32(int32_t a, int32_t b);
+int64_t std_core__min_i64(int64_t a, int64_t b);
+int64_t std_core__max_i64(int64_t a, int64_t b);
+int64_t std_core__clamp_i64(int64_t x, int64_t lo, int64_t hi);
+std_core__Option__i64* std_core__checked_add_i64(std_core__Option__i64* _out, int64_t a, int64_t b);
+std_core__Option__i64* std_core__checked_sub_i64(std_core__Option__i64* _out, int64_t a, int64_t b);
+std_core__Option__i64* std_core__checked_mul_i64(std_core__Option__i64* _out, int64_t a, int64_t b);
+int64_t std_core__saturating_add_i64(int64_t a, int64_t b);
+int64_t std_core__saturating_sub_i64(int64_t a, int64_t b);
+int64_t std_core__wrapping_add_i64(int64_t a, int64_t b);
+int64_t std_core__wrapping_sub_i64(int64_t a, int64_t b);
+int64_t std_core__wrapping_mul_i64(int64_t a, int64_t b);
+uint8_t std_core__min_u8(uint8_t a, uint8_t b);
+uint8_t std_core__max_u8(uint8_t a, uint8_t b);
+uint8_t std_core__clamp_u8(uint8_t x, uint8_t lo, uint8_t hi);
+std_core__Option__u8* std_core__checked_add_u8(std_core__Option__u8* _out, uint8_t a, uint8_t b);
+std_core__Option__u8* std_core__checked_sub_u8(std_core__Option__u8* _out, uint8_t a, uint8_t b);
+std_core__Option__u8* std_core__checked_mul_u8(std_core__Option__u8* _out, uint8_t a, uint8_t b);
+uint8_t std_core__saturating_add_u8(uint8_t a, uint8_t b);
+uint8_t std_core__saturating_sub_u8(uint8_t a, uint8_t b);
+uint8_t std_core__wrapping_add_u8(uint8_t a, uint8_t b);
+uint8_t std_core__wrapping_sub_u8(uint8_t a, uint8_t b);
+uint8_t std_core__wrapping_mul_u8(uint8_t a, uint8_t b);
+uint16_t std_core__min_u16(uint16_t a, uint16_t b);
+uint16_t std_core__max_u16(uint16_t a, uint16_t b);
+uint16_t std_core__clamp_u16(uint16_t x, uint16_t lo, uint16_t hi);
+std_core__Option__u16* std_core__checked_add_u16(std_core__Option__u16* _out, uint16_t a, uint16_t b);
+std_core__Option__u16* std_core__checked_sub_u16(std_core__Option__u16* _out, uint16_t a, uint16_t b);
+std_core__Option__u16* std_core__checked_mul_u16(std_core__Option__u16* _out, uint16_t a, uint16_t b);
+uint16_t std_core__saturating_add_u16(uint16_t a, uint16_t b);
+uint16_t std_core__saturating_sub_u16(uint16_t a, uint16_t b);
+uint16_t std_core__wrapping_add_u16(uint16_t a, uint16_t b);
+uint16_t std_core__wrapping_sub_u16(uint16_t a, uint16_t b);
+uint16_t std_core__wrapping_mul_u16(uint16_t a, uint16_t b);
+uint32_t std_core__min_u32(uint32_t a, uint32_t b);
+uint32_t std_core__max_u32(uint32_t a, uint32_t b);
+uint32_t std_core__clamp_u32(uint32_t x, uint32_t lo, uint32_t hi);
+std_core__Option__u32* std_core__checked_add_u32(std_core__Option__u32* _out, uint32_t a, uint32_t b);
+std_core__Option__u32* std_core__checked_sub_u32(std_core__Option__u32* _out, uint32_t a, uint32_t b);
+std_core__Option__u32* std_core__checked_mul_u32(std_core__Option__u32* _out, uint32_t a, uint32_t b);
+uint32_t std_core__saturating_add_u32(uint32_t a, uint32_t b);
+uint32_t std_core__saturating_sub_u32(uint32_t a, uint32_t b);
+uint32_t std_core__wrapping_add_u32(uint32_t a, uint32_t b);
+uint32_t std_core__wrapping_sub_u32(uint32_t a, uint32_t b);
+uint32_t std_core__wrapping_mul_u32(uint32_t a, uint32_t b);
+uint64_t std_core__min_u64(uint64_t a, uint64_t b);
+uint64_t std_core__max_u64(uint64_t a, uint64_t b);
+uint64_t std_core__clamp_u64(uint64_t x, uint64_t lo, uint64_t hi);
+std_core__Option__u64* std_core__checked_add_u64(std_core__Option__u64* _out, uint64_t a, uint64_t b);
+std_core__Option__u64* std_core__checked_sub_u64(std_core__Option__u64* _out, uint64_t a, uint64_t b);
+std_core__Option__u64* std_core__checked_mul_u64(std_core__Option__u64* _out, uint64_t a, uint64_t b);
+uint64_t std_core__saturating_add_u64(uint64_t a, uint64_t b);
+uint64_t std_core__saturating_sub_u64(uint64_t a, uint64_t b);
+uint64_t std_core__wrapping_add_u64(uint64_t a, uint64_t b);
+uint64_t std_core__wrapping_sub_u64(uint64_t a, uint64_t b);
+uint64_t std_core__wrapping_mul_u64(uint64_t a, uint64_t b);
+size_t std_core__min_usize(size_t a, size_t b);
+size_t std_core__max_usize(size_t a, size_t b);
+size_t std_core__clamp_usize(size_t x, size_t lo, size_t hi);
+std_core__Option__usize* std_core__checked_add_usize(std_core__Option__usize* _out, size_t a, size_t b);
+std_core__Option__usize* std_core__checked_sub_usize(std_core__Option__usize* _out, size_t a, size_t b);
+std_core__Option__usize* std_core__checked_mul_usize(std_core__Option__usize* _out, size_t a, size_t b);
+size_t std_core__saturating_add_usize(size_t a, size_t b);
+size_t std_core__saturating_sub_usize(size_t a, size_t b);
+size_t std_core__wrapping_add_usize(size_t a, size_t b);
+size_t std_core__wrapping_sub_usize(size_t a, size_t b);
+size_t std_core__wrapping_mul_usize(size_t a, size_t b);
+float std_core__min_f32(float a, float b);
+float std_core__max_f32(float a, float b);
+float std_core__clamp_f32(float x, float lo, float hi);
+double std_core__min_f64(double a, double b);
+double std_core__max_f64(double a, double b);
+double std_core__clamp_f64(double x, double lo, double hi);
+std_core__Ordering std_core__cmp_i64(int64_t a, int64_t b);
+std_core__Ordering std_core__cmp_u64(uint64_t a, uint64_t b);
+std_core__Ordering std_core__cmp_bytes(word_slice_t a, word_slice_t b);
+bool std_core__is_ascii_digit(uint8_t c);
+bool std_core__is_ascii_alpha(uint8_t c);
+bool std_core__is_ascii_alnum(uint8_t c);
+bool std_core__is_ascii_space(uint8_t c);
+bool std_core__is_ascii_upper(uint8_t c);
+bool std_core__is_ascii_lower(uint8_t c);
+uint8_t std_core__to_ascii_upper(uint8_t c);
+uint8_t std_core__to_ascii_lower(uint8_t c);
+bool std_core__bytes_eq(word_slice_t a, word_slice_t b);
+int64_t std_core__bytes_find(word_slice_t hay, uint8_t b);
+int64_t std_core__hash_bytes(word_slice_t s);
+int64_t std_core__hash_i64(int64_t x);
+std_core__Option__i64* std_core__parse_i64(std_core__Option__i64* _out, word_slice_t s);
 int64_t word_ui_core__clamp_i64(int64_t x, int64_t lo, int64_t hi);
 word_ui_core__SafeArea* word_ui_core__default_safe_area(word_ui_core__SafeArea* _out, int64_t platform);
 word_ui_core__Rect* word_ui_core__apply_safe_area(word_ui_core__Rect* _out, const word_ui_core__Rect* vp, const word_ui_core__SafeArea* sa);

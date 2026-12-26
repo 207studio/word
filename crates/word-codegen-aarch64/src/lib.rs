@@ -1932,7 +1932,7 @@ impl CodegenAArch64 {
         layout: &FnLayout,
     ) -> Result<(), String> {
         match kind {
-            IntrinsicKind::IoWriteStr => {
+            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 self.emit_u32(enc_movz(X0, 1, 0));
                 self.emit_load_val(X1, args[0], layout)?;
                 self.emit_load_val(X2, args[1], layout)?;
@@ -3078,6 +3078,7 @@ mod tests {
             resources: vec![],
             structs: vec![
                 StructDecl {
+                    field_ranges: Vec::new(),
                     is_opaque: false,
                     models: Vec::new(),
                     invariants: Vec::new(),
@@ -3094,6 +3095,7 @@ mod tests {
                     span: sp(),
                 },
                 StructDecl {
+                    field_ranges: Vec::new(),
                     is_opaque: false,
                     models: Vec::new(),
                     invariants: Vec::new(),

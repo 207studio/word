@@ -473,7 +473,10 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut
                 collect_stmts_invalidated_allocs(body, exits, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => collect_expr_freed_allocs(e, out),
-            StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
+            StmtKind::Continue
+            | StmtKind::Break
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => {}
         }
     }
 }
@@ -676,6 +679,7 @@ fn collect_stmt_direct_calls_and_effects(
             array,
             index,
             value,
+            ..
         } => {
             if ctx.slice_vars.contains(array) {
                 intrinsic_effs.insert("mem".to_string());
@@ -774,7 +778,7 @@ fn collect_stmt_direct_calls_and_effects(
         StmtKind::Return(e) | StmtKind::Expr(e) => {
             collect_expr_direct_calls_and_effects(e, ctx, callees, intrinsic_effs);
         }
-        StmtKind::Break => {
+        StmtKind::Break | StmtKind::Continue => {
             let facts = MayFacts {
                 slice_vars: ctx.slice_vars.clone(),
                 var_structs: ctx.var_structs.clone(),

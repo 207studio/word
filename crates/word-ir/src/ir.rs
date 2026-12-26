@@ -277,6 +277,7 @@ pub enum IntrinsicKind {
     OsSyscall6,     // (n, a, b, c, d, e, f) -> i64
     SyncWait,
     SyncWakeOne,
+    IoWriteFloat,
 }
 
 impl IntrinsicKind {

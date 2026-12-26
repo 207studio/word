@@ -48,6 +48,19 @@ pub enum Type {
     Infer,
 }
 
+pub fn tuple_arity(name: &str) -> Option<usize> {
+    let suffix = name.strip_prefix("__word_tuple")?;
+    let n = suffix.parse::<usize>().ok()?;
+    (n >= 2 && suffix == n.to_string()).then_some(n)
+}
+
+pub fn unpack_arity(name: &str) -> Option<usize> {
+    let (arity, id) = name.strip_prefix("__word_unpack")?.split_once('_')?;
+    let n = arity.parse::<usize>().ok()?;
+    let id = id.parse::<usize>().ok()?;
+    (n >= 2 && name == format!("__word_unpack{n}_{id}")).then_some(n)
+}
+
 impl Type {
     pub fn display(&self) -> String {
         match self {
@@ -60,6 +73,9 @@ impl Type {
             Type::Slice(elem) => format!("Slice<{}>", elem.display()),
             Type::Struct(name) | Type::Enum(name) => name.clone(),
             Type::Resource { name, state } => format!("{}@{}", name, state),
+            Type::Generic { name, args } if tuple_arity(name) == Some(args.len()) => {
+                format!("({})", display_list(args))
+            }
             Type::Generic { name, args } => format!("{}<{}>", name, display_list(args)),
             Type::TypeParam(name) => name.clone(),
             Type::Infer => "_".to_string(),
@@ -321,6 +337,7 @@ pub struct StructDecl {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub defaults: Vec<Option<Expr>>,
+    pub field_ranges: Vec<Option<Expr>>,
     pub is_opaque: bool,
     pub models: Vec<ModelField>,
     pub invariants: Vec<Expr>,
@@ -638,6 +655,7 @@ impl Program {
                 !s.type_params.is_empty()
                     || s.fields.iter().any(|(_, t)| t.contains_generic())
                     || s.defaults.iter().any(opt)
+                    || s.field_ranges.iter().any(opt)
                     || exprs(&s.invariants)
                     || s.models
                         .iter()
@@ -716,7 +734,10 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
                 || stmts_have_generics(body)
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => e.has_generics(),
-        StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
+        StmtKind::Break
+        | StmtKind::Continue
+        | StmtKind::Transition { .. }
+        | StmtKind::Consume { .. } => false,
     })
 }
 
@@ -991,6 +1012,7 @@ pub enum StmtKind {
     },
     IndexAssign {
         array: String,
+        fields: Vec<String>,
         index: Expr,
         value: Expr,
     },
@@ -1011,6 +1033,7 @@ pub enum StmtKind {
         body: Vec<Stmt>,
     },
     Break,
+    Continue,
     Return(Expr),
     Expr(Expr),
     Transition {
@@ -1234,6 +1257,16 @@ impl Expr {
                 fields,
                 type_args,
             } => {
+                if tuple_arity(name) == Some(fields.len()) {
+                    return format!(
+                        "({})",
+                        fields
+                            .iter()
+                            .map(|(_, v)| v.to_source())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
                 let fs: Vec<String> = fields
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, v.to_source()))
@@ -1253,6 +1286,10 @@ impl Expr {
                     format!("{}{}::{}", enum_name, turbofish(type_args), variant)
                 };
                 match payload {
+                    Some(p) if matches!(&p.kind, ExprKind::StructLit { name, .. } if tuple_arity(name).is_some()) =>
+                    {
+                        format!("{}{}", base, p.to_source())
+                    }
                     Some(p) => format!("{}({})", base, p.to_source()),
                     None => base,
                 }

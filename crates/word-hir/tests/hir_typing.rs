@@ -861,3 +861,54 @@ fn loop_places_preserve_bindings_versions_and_typed_projections() {
     }
     assert_ne!(head(8).unwrap().root, i);
 }
+
+#[test]
+fn indexed_field_and_continue_keep_typed_paths() {
+    let p = parse(
+        "struct Inner { n: u8 } struct Cell { inner: Inner }
+        fn set(inout cells: Slice<Cell>, b: bool) { while b { cells[0].inner.n = 1; continue; } }",
+    );
+    let mut h = complete(&p);
+    h.validate_structure(&p).unwrap();
+    let HirStmtKind::While { body, .. } = &mut h.fns[0].body[0].kind else {
+        panic!()
+    };
+    assert!(matches!(body[1].kind, HirStmtKind::Continue));
+    let HirStmtKind::ElemStore {
+        fields,
+        elem_ty,
+        value,
+        ..
+    } = &mut body[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(fields, &["inner", "n"]);
+    assert!(matches!(elem_ty, HirTy::Struct(..)));
+    assert_eq!(value.ty, HirTy::U8);
+    fields.pop();
+    assert!(h.validate_structure(&p).is_err());
+}
+
+#[test]
+fn tuple_locals_infer_field_types_before_and_after_specialization() {
+    let src = "fn split(x: f32) -> i64 {
+        let t = (x, true);
+        let (a, b) = t;
+        let y = fmt.float_byte(a, 0);
+        ret y;
+    }";
+    for h in [typed(src), mono(src)] {
+        let locals = local_types(&h, "split");
+        for (name, ty) in [("a", HirTy::F32), ("b", HirTy::Bool), ("y", HirTy::I64)] {
+            assert!(locals.contains(&(name.into(), ty)), "{locals:?}");
+        }
+        assert!(matches!(
+            &value(&body(&h, "split")[4]).kind,
+            HirExprKind::Call {
+                target: HirCallTarget::Intrinsic(IntrinsicKind::FloatByte, _, _),
+                ..
+            }
+        ));
+    }
+}

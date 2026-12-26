@@ -59,8 +59,7 @@ pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
     ret Option::Some(x);
 }
 
-pub fn vec_get<T>(view xs: Vec<T>, i: i64) -> T
-    req i >= 0 && i < xs.len
+pub fn vec_get<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> T
     eff { mem }
 {
     ret rawbuf_get(xs.buf, i);
@@ -76,47 +75,41 @@ pub fn vec_try_get<T>(view xs: Vec<T>, i: i64) -> Option<T>
     ret Option::Some(x);
 }
 
-pub fn vec_set<T>(inout xs: Vec<T>, i: i64, own x: T)
-    req i >= 0 && i < xs.len
+pub fn vec_set<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T)
     ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     let previous: T = rawbuf_replace(xs.buf, i, x);
 }
 
-pub fn vec_replace<T>(inout xs: Vec<T>, i: i64, own x: T) -> T
-    req i >= 0 && i < xs.len
+pub fn vec_replace<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T) -> T
     ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_replace(xs.buf, i, x);
 }
 
-pub fn vec_insert<T>(inout xs: Vec<T>, i: i64, own x: T)
-    req i >= 0 && i <= xs.len
+pub fn vec_insert<T>(inout xs: Vec<T>, i: i64{0..=xs.len}, own x: T)
     ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
     eff { mem }
 {
     rawbuf_insert(xs.buf, i, x);
 }
 
-pub fn vec_remove<T>(inout xs: Vec<T>, i: i64) -> T
-    req i >= 0 && i < xs.len
+pub fn vec_remove<T>(inout xs: Vec<T>, i: i64{0..xs.len}) -> T
     ens xs.len == old(xs.len) - 1 && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_remove(xs.buf, i);
 }
 
-pub fn vec_at<T>(view xs: Vec<T>, i: i64) -> view T
-    req i >= 0 && i < xs.len
+pub fn vec_at<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> view T
     eff { mem }
 {
     ret rawbuf_at(xs.buf, i);
 }
 
-pub fn vec_at_mut<T>(inout xs: Vec<T>, i: i64) -> inout T
-    req i >= 0 && i < xs.len
+pub fn vec_at_mut<T>(inout xs: Vec<T>, i: i64{0..xs.len}) -> inout T
     eff { mem }
 {
     ret rawbuf_at_mut(xs.buf, i);
@@ -140,10 +133,7 @@ pub fn vec_clear<T>(inout xs: Vec<T>)
     ens xs.len == 0 && xs.cap == old(xs.cap)
     eff { mem }
 {
-    let capacity = xs.buf.cap;
     while xs.buf.init > 0
-        inv xs.len >= 0 && xs.cap == capacity
-        dec xs.len
     {
         let x: T = rawbuf_pop(xs.buf);
     }
@@ -168,8 +158,6 @@ pub fn vec_extend_bytes(inout xs: Vec<u8>, view data: Slice<u8>)
     rawbuf_reserve(xs.buf, start + n);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == slice.len(data) && n <= 268435456 && xs.len == start + i
-        dec n - i
     {
         rawbuf_push(xs.buf, slice.load_u8(data, i));
         i = i + 1;
@@ -236,8 +224,6 @@ pub fn string_eq(view a: String, view b: String) -> bool
     }
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == a.len && n == b.len
-        dec n - i
     {
         let x: u8 = vec_get(a.bytes, i);
         let y: u8 = vec_get(b.bytes, i);
@@ -260,8 +246,6 @@ pub fn string_eq_bytes(view s: String, view data: Slice<u8>) -> bool
     }
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == s.len && n == slice.len(data)
-        dec n - i
     {
         let x: u8 = vec_get(s.bytes, i);
         if x != slice.load_u8(data, i) {
@@ -295,7 +279,6 @@ pub fn string_push_i64(inout s: String, x: i64)
     let step: i64 = 0;
     while step < 19
         inv step >= 0 && step <= 19 && count >= 0 && count <= step && (step == 0 || count >= 1) && rest <= 0 && s.len >= start && s.len <= start + 1
-        dec 19 - step
     {
         if count == 0 || rest != 0 {
             let m: i64 = rest % 10;
@@ -305,11 +288,8 @@ pub fn string_push_i64(inout s: String, x: i64)
         }
         step = step + 1;
     }
-    let base: i64 = s.bytes.buf.init;
     let left: i64 = count;
     while left > 0
-        inv left >= 0 && left <= count && count <= 19 && s.len == base + (count - left)
-        dec left
     {
         left = left - 1;
         vec_push(s.bytes, digits[left]);
@@ -323,8 +303,7 @@ pub fn string_clear(inout s: String)
     vec_clear(s.bytes);
 }
 
-fn utf8_width(b: u8) -> i64
-    ens ret >= 0 && ret <= 4
+fn utf8_width(b: u8) -> i64{0..=4}
 {
     if b < 128 {
         ret 1;
@@ -360,14 +339,11 @@ fn utf8_second_ok(lead: u8, b: u8) -> bool {
     ret true;
 }
 
-pub fn utf8_error(view bytes: Slice<u8>) -> i64
-    ens ret >= -1 && ret < slice.len(bytes)
+pub fn utf8_error(view bytes: Slice<u8>) -> i64{-1..bytes.len}
 {
     let n: i64 = slice.len(bytes);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == slice.len(bytes)
-        dec n - i
     {
         let lead: u8 = slice.load_u8(bytes, i);
         let width = utf8_width(lead);
@@ -376,8 +352,6 @@ pub fn utf8_error(view bytes: Slice<u8>) -> i64
         }
         let k: i64 = 1;
         while k < width
-            inv k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == slice.len(bytes)
-            dec width - k
         {
             let b: u8 = slice.load_u8(bytes, i + k);
             if k == 1 {
@@ -420,8 +394,6 @@ fn text_find(view bytes: Slice<u8>, view needle: Slice<u8>, start: i64) -> i64
     let width = slice.len(needle);
     let i = start;
     while i <= n - width
-        inv i >= start && i <= n && n == slice.len(bytes) && width == slice.len(needle) && width > 0
-        dec n - i
     {
         if bytes_eq(slice.sub(bytes, i, i + width), needle) { ret i; }
         i = i + 1;
@@ -445,15 +417,11 @@ fn text_trim(view bytes: Slice<u8>) -> Result<String, i64>
     let start = 0;
     let end = slice.len(bytes);
     while start < end
-        inv start >= 0 && start <= end && end == slice.len(bytes)
-        dec end - start
     {
         if is_ascii_space(slice.load_u8(bytes, start)) == false { break; }
         start = start + 1;
     }
     while end > start
-        inv start >= 0 && start <= end && end <= slice.len(bytes)
-        dec end - start
     {
         if is_ascii_space(slice.load_u8(bytes, end - 1)) == false { break; }
         end = end - 1;
@@ -474,9 +442,6 @@ fn text_split(view bytes: Slice<u8>, view delimiter: Slice<u8>) -> Result<Vec<St
     let start = 0;
     let n = slice.len(bytes);
     while start < n
-        inv start >= 0 && start <= n && n == slice.len(bytes) && width == slice.len(delimiter) && width > 0
-        inv parts.len >= 0 && parts.len <= start
-        dec n - start
     {
         let next = text_find(bytes, delimiter, start);
         if next < 0 { break; }
@@ -487,6 +452,59 @@ fn text_split(view bytes: Slice<u8>, view delimiter: Slice<u8>) -> Result<Vec<St
     ret Result::Ok(parts);
 }
 
+pub iface Hash {
+    fn hash(view self) -> i64 eff { mem };
+}
+
+pub iface Eq {
+    fn eq(view self, view other: Self) -> bool eff { mem };
+}
+
+impl Hash for i64 {
+    fn hash(view self) -> i64 {
+        ret hash_i64(self);
+    }
+}
+
+impl Eq for i64 {
+    fn eq(view self, view other: i64) -> bool {
+        ret self == other;
+    }
+}
+
+impl Hash for u64 {
+    fn hash(view self) -> i64 {
+        let high: u64 = 9223372036854775807;
+        if self <= high {
+            ret hash_i64(self as i64);
+        }
+        let low: i64 = (self - high - 1) as i64;
+        ret hash_i64(low - 9223372036854775807 - 1);
+    }
+}
+
+impl Eq for u64 {
+    fn eq(view self, view other: u64) -> bool {
+        ret self == other;
+    }
+}
+
+impl Hash for String {
+    fn hash(view self) -> i64 eff { mem } {
+        ret hash_bytes(string_as_slice(self));
+    }
+}
+
+impl Eq for String {
+    fn eq(view self, view b: String) -> bool
+        ens ret == false || self.len == b.len
+        ens self.len != 0 || b.len != 0 || ret == true
+        eff { mem }
+    {
+        ret string_eq(self, b);
+    }
+}
+
 pub opaque struct HashMap<K, V> {
     table: TableBuf<K, V>,
     used: i64
@@ -494,7 +512,7 @@ pub opaque struct HashMap<K, V> {
 model len: i64 = table.len
 inv used >= 0 && used <= 16777216
 
-pub fn map_new<K, V>() -> HashMap<K, V>
+pub fn map_new<K: Hash + Eq, V>() -> HashMap<K, V>
     ens ret.len == 0
     eff { mem }
 {
@@ -508,29 +526,26 @@ pub fn map_len<K, V>(view m: HashMap<K, V>) -> i64
     ret m.table.init;
 }
 
-pub fn map_clear<K, V>(inout m: HashMap<K, V>)
+pub fn map_clear<K: Hash + Eq, V>(inout m: HashMap<K, V>)
     ens m.len == 0
     eff { mem }
 {
     m = map_new::<K, V>();
 }
 
-pub fn map_key_at<K, V>(view m: HashMap<K, V>, i: i64) -> view K
-    req i >= 0 && i < m.len
+pub fn map_key_at<K, V>(view m: HashMap<K, V>, i: i64{0..m.len}) -> view K
     eff { mem }
 {
     ret tablebuf_key(m.table, i);
 }
 
-pub fn map_val_at<K, V>(view m: HashMap<K, V>, i: i64) -> view V
-    req i >= 0 && i < m.len
+pub fn map_val_at<K, V>(view m: HashMap<K, V>, i: i64{0..m.len}) -> view V
     eff { mem }
 {
     ret tablebuf_val(m.table, i);
 }
 
-fn map_tag(h: i64) -> i64
-    ens ret >= 128 && ret <= 255
+fn map_tag(h: i64) -> i64{128..=255}
 {
     ret ((h >> 56) & 126) | 128;
 }
@@ -560,16 +575,11 @@ fn map_gap<K, V>(inout m: HashMap<K, V>, h: i64) -> i64
     ens m.len == old(m.len) && m.table.capacity == old(m.table.capacity) && m.used == old(m.used)
     eff { mem }
 {
-    let count = m.table.init;
-    let used = m.used;
     let size = m.table.cap;
     let mask = size - 1;
     let p = h & mask;
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.table.capacity
-        inv m.len == count && m.used == used
-        dec size - c
     {
         if tablebuf_ctrl(m.table, p) < 128 {
             ret p;
@@ -606,8 +616,7 @@ fn map_prepare<K, V>(inout m: HashMap<K, V>) -> i64
     ret count;
 }
 
-fn map_place<K, V>(inout m: HashMap<K, V>, h: i64, i: i64)
-    req i >= 0 && i < m.len
+fn map_place<K, V>(inout m: HashMap<K, V>, h: i64, i: i64{0..m.len})
     ens m.len == old(m.len) && m.table.capacity == old(m.table.capacity) && m.used == old(m.used)
     eff { mem }
 {
@@ -630,31 +639,27 @@ fn map_append<K, V>(inout m: HashMap<K, V>, h: i64, own k: K, own val: V)
     tablebuf_push(m.table, p, tag as u8, k, val);
 }
 
-fn map_hash_u64(k: u64) -> i64 {
-    let high: u64 = 9223372036854775807;
-    if k <= high {
-        ret hash_i64(k as i64);
+fn map_key_hash<K: Hash>(view key: K) -> i64 eff { mem } {
+    ret key.hash();
+}
+
+iface MapQuery<K> {
+    fn matches(view self, view stored: K) -> bool eff { mem };
+}
+
+impl<K: Eq> MapQuery<K> for K {
+    fn matches(view self, view stored: K) -> bool eff { mem } {
+        ret stored.eq(self);
     }
-    let low: i64 = (k - high - 1) as i64;
-    ret hash_i64(low - 9223372036854775807 - 1);
 }
 
-fn map_i64(view k: i64) -> i64 {
-    ret k;
+impl MapQuery<String> for Slice<u8> {
+    fn matches(view self, view stored: String) -> bool eff { mem } {
+        ret string_eq_bytes(stored, self);
+    }
 }
 
-fn map_u64(view k: u64) -> u64 {
-    ret k;
-}
-
-pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64
-    ens ret >= -1 && ret < m.len
-    eff { mem }
-{
-    ret map_probe_i64(m, k, hash_i64(k), false);
-}
-
-fn map_probe_i64<V>(view m: HashMap<i64, V>, k: i64, h: i64, want_slot: bool) -> i64
+fn map_probe<K: Hash + Eq, V, Q: MapQuery<K>>(view m: HashMap<K, V>, view k: Q, h: i64, want_slot: bool) -> i64
     ens ret >= -1 && ret < m.table.capacity
     ens want_slot == true || ret < m.len
     eff { mem }
@@ -668,14 +673,12 @@ fn map_probe_i64<V>(view m: HashMap<i64, V>, k: i64, h: i64, want_slot: bool) ->
     let tag = map_tag(h);
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.table.capacity
-        dec size - c
     {
         let ctrl: i64 = tablebuf_ctrl(m.table, p) as i64;
         if (ctrl & 254) == tag {
             let i = tablebuf_position(m.table, p);
             if i < m.table.init {
-                if map_i64(tablebuf_key(m.table, i)) == k {
+                if k.matches(tablebuf_key(m.table, i)) {
                     if want_slot {
                         ret p;
                     }
@@ -692,49 +695,51 @@ fn map_probe_i64<V>(view m: HashMap<i64, V>, k: i64, h: i64, want_slot: bool) ->
     ret -1;
 }
 
-pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option<V>
+pub fn map_find<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.len}
+    eff { mem }
+{
+    ret map_probe(m, k, k.hash(), false);
+}
+
+pub fn map_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    let h = hash_i64(k);
+    let h = k.hash();
     let p = map_vacant(m, h);
     if p >= 0 {
         m.used = m.used + 1;
         tablebuf_push(m.table, p, map_tag(h) as u8, k, val);
         ret Option::None;
     }
-    let i = map_probe_i64(m, k, h, false);
+    let i = map_probe(m, k, h, false);
     if i >= 0 {
         let previous: V = tablebuf_replace(m.table, i, val);
         ret Option::Some(previous);
     }
-    map_append_i64(m, h, k, val);
+    map_grow_and_append(m, h, k, val);
     ret Option::None;
 }
 
-fn map_append_i64<V>(inout m: HashMap<i64, V>, h: i64, k: i64, own val: V)
+fn map_grow_and_append<K: Hash + Eq, V>(inout m: HashMap<K, V>, h: i64, own k: K, own val: V)
     ens m.len == old(m.len) + 1
     eff { mem }
 {
-    let start = m.table.init;
     let count = map_prepare(m);
     let j: i64 = 0;
     while j < count
-        inv j >= 0 && j <= count && count <= m.len && m.len == start
-        inv m.len < m.table.capacity && m.used < m.table.capacity
-        dec count - j
     {
-        let mixed = hash_i64(map_i64(tablebuf_key(m.table, j)));
+        let mixed = map_key_hash(tablebuf_key(m.table, j));
         map_place(m, mixed, j);
         j = j + 1;
     }
     map_append(m, h, k, val);
 }
 
-pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
+pub fn map_get<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
     eff { mem }
 {
-    let i = map_find_i64(m, k);
+    let i = map_find(m, k);
     if i < 0 {
         ret Option::None;
     }
@@ -742,19 +747,18 @@ pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
     ret Option::Some(value);
 }
 
-pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
+pub fn map_contains<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> bool
     ens ret == false || m.len > 0
     eff { mem }
 {
-    let i = map_find_i64(m, k);
+    let i = map_find(m, k);
     if i < 0 {
         ret false;
     }
     ret true;
 }
 
-fn map_slot_of<K, V>(view m: HashMap<K, V>, h: i64, i: i64) -> i64
-    req i >= 0 && i < m.len
+fn map_slot_of<K, V>(view m: HashMap<K, V>, h: i64, i: i64{0..m.len}) -> i64
     ens ret >= 0 && ret < m.table.capacity
     eff { mem }
 {
@@ -763,8 +767,6 @@ fn map_slot_of<K, V>(view m: HashMap<K, V>, h: i64, i: i64) -> i64
     let p = h & mask;
     let c: i64 = 0;
     while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.table.capacity
-        dec size - c
     {
         let ctrl = tablebuf_ctrl(m.table, p);
         if ctrl >= 128 && tablebuf_position(m.table, p) == i {
@@ -779,8 +781,7 @@ fn map_slot_of<K, V>(view m: HashMap<K, V>, h: i64, i: i64) -> i64
     rt.trap();
 }
 
-fn map_erase<K, V>(inout m: HashMap<K, V>, i: i64, slot: i64, last_slot: i64) -> V
-    req i >= 0 && i < m.len
+fn map_erase<K, V>(inout m: HashMap<K, V>, i: i64{0..m.len}, slot: i64, last_slot: i64) -> V
     req slot >= 0 && slot < m.table.capacity && last_slot >= 0 && last_slot < m.table.capacity
     ens m.len == old(m.len) - 1
     eff { mem }
@@ -792,11 +793,19 @@ fn map_erase<K, V>(inout m: HashMap<K, V>, i: i64, slot: i64, last_slot: i64) ->
     ret value;
 }
 
-pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
+pub fn map_remove<K: Hash + Eq, V>(inout m: HashMap<K, V>, view k: K) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
-    let slot = map_probe_i64(m, k, hash_i64(k), true);
+    let slot = map_probe(m, k, k.hash(), true);
+    ret map_remove_slot(m, slot);
+}
+
+fn map_remove_slot<K: Hash + Eq, V>(inout m: HashMap<K, V>, slot: i64) -> Option<V>
+    req slot >= -1 && slot < m.table.capacity
+    ens m.len == old(m.len) || m.len == old(m.len) - 1
+    eff { mem }
+{
     if slot < 0 {
         ret Option::None;
     }
@@ -807,221 +816,102 @@ pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
     let last = m.table.init - 1;
     let last_slot = slot;
     if i != last {
-        let moved = map_i64(tablebuf_key(m.table, last));
-        last_slot = map_slot_of(m, hash_i64(moved), last);
+        let moved = map_key_hash(tablebuf_key(m.table, last));
+        last_slot = map_slot_of(m, moved, last);
     }
     ret Option::Some(map_erase(m, i, slot, last_slot));
 }
 
-pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64
-    ens ret >= -1 && ret < m.len
+pub fn map_get_or_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own fallback: V) -> i64
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens ret >= 0 && ret < m.len
+    ens m.len == old(m.len) || ret == m.len - 1
     eff { mem }
 {
-    ret map_probe_u64(m, k, map_hash_u64(k), false);
+    let h = k.hash();
+    let i = map_probe(m, k, h, false);
+    if i >= 0 { ret i; }
+    map_grow_and_append(m, h, k, fallback);
+    ret m.table.init - 1;
 }
 
-fn map_probe_u64<V>(view m: HashMap<u64, V>, k: u64, h: i64, want_slot: bool) -> i64
-    ens ret >= -1 && ret < m.table.capacity
-    ens want_slot == true || ret < m.len
+pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64{-1..m.len}
     eff { mem }
 {
-    let size = m.table.cap;
-    if size == 0 {
-        ret -1;
-    }
-    let mask = size - 1;
-    let p = h & mask;
-    let tag = map_tag(h);
-    let c: i64 = 0;
-    while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.table.capacity
-        dec size - c
-    {
-        let ctrl: i64 = tablebuf_ctrl(m.table, p) as i64;
-        if (ctrl & 254) == tag {
-            let i = tablebuf_position(m.table, p);
-            if i < m.table.init {
-                if map_u64(tablebuf_key(m.table, i)) == k {
-                    if want_slot {
-                        ret p;
-                    }
-                    ret i;
-                }
-            }
-        }
-        if (ctrl & 1) == 0 {
-            ret -1;
-        }
-        p = (p + 1) & mask;
-        c = c + 1;
-    }
-    ret -1;
+    ret map_find(m, k);
+}
+
+pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option<V>
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
+    eff { mem }
+{
+    ret map_insert(m, k, val);
+}
+
+pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
+    eff { mem }
+{
+    ret map_get(m, k);
+}
+
+pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
+    ens ret == false || m.len > 0
+    eff { mem }
+{
+    ret map_contains(m, k);
+}
+
+pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
+    ens m.len == old(m.len) || m.len == old(m.len) - 1
+    eff { mem }
+{
+    ret map_remove(m, k);
+}
+
+pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64{-1..m.len}
+    eff { mem }
+{
+    ret map_find(m, k);
 }
 
 pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    let h = map_hash_u64(k);
-    let p = map_vacant(m, h);
-    if p >= 0 {
-        m.used = m.used + 1;
-        tablebuf_push(m.table, p, map_tag(h) as u8, k, val);
-        ret Option::None;
-    }
-    let i = map_probe_u64(m, k, h, false);
-    if i >= 0 {
-        let previous: V = tablebuf_replace(m.table, i, val);
-        ret Option::Some(previous);
-    }
-    map_append_u64(m, h, k, val);
-    ret Option::None;
-}
-
-fn map_append_u64<V>(inout m: HashMap<u64, V>, h: i64, k: u64, own val: V)
-    ens m.len == old(m.len) + 1
-    eff { mem }
-{
-    let start = m.table.init;
-    let count = map_prepare(m);
-    let j: i64 = 0;
-    while j < count
-        inv j >= 0 && j <= count && count <= m.len && m.len == start
-        inv m.len < m.table.capacity && m.used < m.table.capacity
-        dec count - j
-    {
-        let mixed = map_hash_u64(map_u64(tablebuf_key(m.table, j)));
-        map_place(m, mixed, j);
-        j = j + 1;
-    }
-    map_append(m, h, k, val);
+    ret map_insert(m, k, val);
 }
 
 pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
     eff { mem }
 {
-    let i = map_find_u64(m, k);
-    if i < 0 {
-        ret Option::None;
-    }
-    let value: V = tablebuf_get(m.table, i);
-    ret Option::Some(value);
+    ret map_get(m, k);
 }
 
 pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
     ens ret == false || m.len > 0
     eff { mem }
 {
-    let i = map_find_u64(m, k);
-    if i < 0 {
-        ret false;
-    }
-    ret true;
+    ret map_contains(m, k);
 }
 
 pub fn map_remove_u64<V>(inout m: HashMap<u64, V>, k: u64) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
-    let slot = map_probe_u64(m, k, map_hash_u64(k), true);
-    if slot < 0 {
-        ret Option::None;
-    }
-    let i = tablebuf_position(m.table, slot);
-    if i >= m.table.init {
-        rt.trap();
-    }
-    let last = m.table.init - 1;
-    let last_slot = slot;
-    if i != last {
-        let moved = map_u64(tablebuf_key(m.table, last));
-        last_slot = map_slot_of(m, map_hash_u64(moved), last);
-    }
-    ret Option::Some(map_erase(m, i, slot, last_slot));
+    ret map_remove(m, k);
 }
 
-pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64
-    ens ret >= -1 && ret < m.len
+pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64{-1..m.len}
     eff { mem }
 {
-    ret map_probe_str(m, k, hash_bytes(k), false);
-}
-
-fn map_probe_str<V>(view m: HashMap<String, V>, view k: Slice<u8>, h: i64, want_slot: bool) -> i64
-    ens ret >= -1 && ret < m.table.capacity
-    ens want_slot == true || ret < m.len
-    eff { mem }
-{
-    let size = m.table.cap;
-    if size == 0 {
-        ret -1;
-    }
-    let mask = size - 1;
-    let p = h & mask;
-    let tag = map_tag(h);
-    let c: i64 = 0;
-    while c < size
-        inv c >= 0 && c <= size && p >= 0 && p < size && size == m.table.capacity
-        dec size - c
-    {
-        let ctrl: i64 = tablebuf_ctrl(m.table, p) as i64;
-        if (ctrl & 254) == tag {
-            let i = tablebuf_position(m.table, p);
-            if i < m.table.init {
-                if string_eq_bytes(tablebuf_key(m.table, i), k) {
-                    if want_slot {
-                        ret p;
-                    }
-                    ret i;
-                }
-            }
-        }
-        if (ctrl & 1) == 0 {
-            ret -1;
-        }
-        p = (p + 1) & mask;
-        c = c + 1;
-    }
-    ret -1;
+    ret map_probe(m, k, hash_bytes(k), false);
 }
 
 pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    let h = hash_bytes(string_as_slice(k));
-    let p = map_vacant(m, h);
-    if p >= 0 {
-        m.used = m.used + 1;
-        tablebuf_push(m.table, p, map_tag(h) as u8, k, val);
-        ret Option::None;
-    }
-    let i = map_probe_str(m, string_as_slice(k), h, false);
-    if i >= 0 {
-        let previous: V = tablebuf_replace(m.table, i, val);
-        ret Option::Some(previous);
-    }
-    map_append_str(m, h, k, val);
-    ret Option::None;
-}
-
-fn map_append_str<V>(inout m: HashMap<String, V>, h: i64, own k: String, own val: V)
-    ens m.len == old(m.len) + 1
-    eff { mem }
-{
-    let start = m.table.init;
-    let count = map_prepare(m);
-    let j: i64 = 0;
-    while j < count
-        inv j >= 0 && j <= count && count <= m.len && m.len == start
-        inv m.len < m.table.capacity && m.used < m.table.capacity
-        dec count - j
-    {
-        let mixed = hash_bytes(string_as_slice(tablebuf_key(m.table, j)));
-        map_place(m, mixed, j);
-        j = j + 1;
-    }
-    map_append(m, h, k, val);
+    ret map_insert(m, k, val);
 }
 
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
@@ -1050,21 +940,8 @@ pub fn map_remove_str<V>(inout m: HashMap<String, V>, view k: Slice<u8>) -> Opti
     ens m.len == old(m.len) || m.len == old(m.len) - 1
     eff { mem }
 {
-    let slot = map_probe_str(m, k, hash_bytes(k), true);
-    if slot < 0 {
-        ret Option::None;
-    }
-    let i = tablebuf_position(m.table, slot);
-    if i >= m.table.init {
-        rt.trap();
-    }
-    let last = m.table.init - 1;
-    let last_slot = slot;
-    if i != last {
-        let moved_hash = hash_bytes(string_as_slice(tablebuf_key(m.table, last)));
-        last_slot = map_slot_of(m, moved_hash, last);
-    }
-    ret Option::Some(map_erase(m, i, slot, last_slot));
+    let slot = map_probe(m, k, hash_bytes(k), true);
+    ret map_remove_slot(m, slot);
 }
 
 fn vec_swap<T>(inout xs: Vec<T>, a: i64, b: i64)
@@ -1117,7 +994,6 @@ impl<T: Copy> Vec<T> {
         let i = 0;
         while i < n
             inv i >= 0 && i <= n && n == self.len && out.len >= 0 && out.len <= i
-            dec n - i
         {
             if f(vec_at(self, i)) { vec_push(out, vec_get(self, i)); }
             i = i + 1;
@@ -1153,8 +1029,6 @@ impl<T> Vec<T> {
         let out: Vec<U> = vec_new();
         let i = 0;
         while i < n
-            inv i >= 0 && i <= n && n == self.len && out.len == i
-            dec n - i
         {
             let item: U = f(vec_at(self, i));
             vec_push(out, item);
@@ -1169,8 +1043,6 @@ impl<T> Vec<T> {
         let n = vec_len(self);
         let i = 0;
         while i < n
-            inv i >= 0 && i <= n && n == self.len
-            dec n - i
         {
             seed = f(seed, vec_at(self, i));
             i = i + 1;
@@ -1188,7 +1060,6 @@ impl<T> Vec<T> {
         let i = 0;
         while i < n
             inv kept >= 0 && kept <= i && i <= n && n == self.len && capacity <= self.cap
-            dec n - i
         {
             if f(vec_at(self, i)) {
                 if kept < i { vec_swap(self, kept, i); }
@@ -1197,8 +1068,6 @@ impl<T> Vec<T> {
             i = i + 1;
         }
         while self.buf.init > kept
-            inv self.len >= kept && self.len <= n && kept >= 0 && capacity <= self.cap
-            dec self.len - kept
         {
             let removed: T = rawbuf_pop(self.buf);
         }
@@ -1213,7 +1082,6 @@ impl<T> Vec<T> {
         let start = n / 2;
         while start > 0
             inv start >= 0 && start <= n && n == self.len && capacity <= self.cap
-            dec start
         {
             start = start - 1;
             vec_sift_down(self, start, n, compare);
@@ -1221,7 +1089,6 @@ impl<T> Vec<T> {
         let end = n;
         while end > 1
             inv end >= 0 && end <= n && n == self.len && capacity <= self.cap
-            dec end
         {
             end = end - 1;
             vec_swap(self, 0, end);
@@ -1256,8 +1123,7 @@ impl<T> Vec<T> {
         ret vec_pop(self);
     }
 
-    pub fn get(view self, i: i64) -> T
-        req i >= 0 && i < self.len
+    pub fn get(view self, i: i64{0..self.len}) -> T
         eff { mem }
     {
         ret vec_get(self, i);
@@ -1269,47 +1135,41 @@ impl<T> Vec<T> {
         ret vec_try_get(self, i);
     }
 
-    pub fn set(inout self, i: i64, own x: T)
-        req i >= 0 && i < self.len
+    pub fn set(inout self, i: i64{0..self.len}, own x: T)
         ens self.len == old(self.len) && self.cap == old(self.cap)
         eff { mem }
     {
         vec_set(self, i, x);
     }
 
-    pub fn replace(inout self, i: i64, own x: T) -> T
-        req i >= 0 && i < self.len
+    pub fn replace(inout self, i: i64{0..self.len}, own x: T) -> T
         ens self.len == old(self.len) && self.cap == old(self.cap)
         eff { mem }
     {
         ret vec_replace(self, i, x);
     }
 
-    pub fn insert(inout self, i: i64, own x: T)
-        req i >= 0 && i <= self.len
+    pub fn insert(inout self, i: i64{0..=self.len}, own x: T)
         ens self.len == old(self.len) + 1 && self.cap >= old(self.cap)
         eff { mem }
     {
         vec_insert(self, i, x);
     }
 
-    pub fn remove(inout self, i: i64) -> T
-        req i >= 0 && i < self.len
+    pub fn remove(inout self, i: i64{0..self.len}) -> T
         ens self.len == old(self.len) - 1 && self.cap == old(self.cap)
         eff { mem }
     {
         ret vec_remove(self, i);
     }
 
-    pub fn at(view self, i: i64) -> view T
-        req i >= 0 && i < self.len
+    pub fn at(view self, i: i64{0..self.len}) -> view T
         eff { mem }
     {
         ret vec_at(self, i);
     }
 
-    pub fn at_mut(inout self, i: i64) -> inout T
-        req i >= 0 && i < self.len
+    pub fn at_mut(inout self, i: i64{0..self.len}) -> inout T
         eff { mem }
     {
         ret vec_at_mut(self, i);
@@ -1397,14 +1257,6 @@ impl String {
         string_clear(self);
     }
 
-    pub fn eq(view self, view b: String) -> bool
-        ens ret == false || self.len == b.len
-        ens self.len != 0 || b.len != 0 || ret == true
-        eff { mem }
-    {
-        ret string_eq(self, b);
-    }
-
     pub fn eq_bytes(view self, view data: Slice<u8>) -> bool
         ens ret == false || self.len == slice.len(data)
         ens self.len != 0 || slice.len(data) != 0 || ret == true
@@ -1434,12 +1286,56 @@ impl<K, V> HashMap<K, V> {
     {
         ret map_len(self);
     }
+}
 
+impl<K: Hash + Eq, V> HashMap<K, V> {
     pub fn clear(inout self)
         ens self.len == 0
         eff { mem }
     {
         map_clear(self);
+    }
+
+    pub fn insert(inout self, own k: K, own val: V) -> Option<V>
+        ens self.len == old(self.len) || self.len == old(self.len) + 1
+        eff { mem }
+    {
+        ret map_insert(self, k, val);
+    }
+
+    pub fn get_or_insert(inout self, own k: K, own fallback: V) -> i64
+        ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens ret >= 0 && ret < self.len
+        ens self.len == old(self.len) || ret == self.len - 1
+        eff { mem }
+    {
+        ret map_get_or_insert(self, k, fallback);
+    }
+
+    pub fn find(view self, view k: K) -> i64{-1..self.len}
+        eff { mem }
+    {
+        ret map_find(self, k);
+    }
+
+    pub fn get(view self, view k: K) -> Option<V>
+        eff { mem }
+    {
+        ret map_get(self, k);
+    }
+
+    pub fn contains(view self, view k: K) -> bool
+        ens ret == false || self.len > 0
+        eff { mem }
+    {
+        ret map_contains(self, k);
+    }
+
+    pub fn remove(inout self, view k: K) -> Option<V>
+        ens self.len == old(self.len) || self.len == old(self.len) - 1
+        eff { mem }
+    {
+        ret map_remove(self, k);
     }
 }
 
@@ -1457,11 +1353,7 @@ impl<V> HashMap<i64, V> {
         ens self.len == old(self.len) || ret == self.len - 1
         eff { mem }
     {
-        let h = hash_i64(k);
-        let i = map_probe_i64(self, k, h, false);
-        if i >= 0 { ret i; }
-        map_append_i64(self, h, k, fallback);
-        ret self.table.init - 1;
+        ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_i64(view self, k: i64) -> Option<V>
@@ -1499,11 +1391,7 @@ impl<V> HashMap<u64, V> {
         ens self.len == old(self.len) || ret == self.len - 1
         eff { mem }
     {
-        let h = map_hash_u64(k);
-        let i = map_probe_u64(self, k, h, false);
-        if i >= 0 { ret i; }
-        map_append_u64(self, h, k, fallback);
-        ret self.table.init - 1;
+        ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_u64(view self, k: u64) -> Option<V>
@@ -1541,11 +1429,7 @@ impl<V> HashMap<String, V> {
         ens self.len == old(self.len) || ret == self.len - 1
         eff { mem }
     {
-        let h = hash_bytes(string_as_slice(k));
-        let i = map_probe_str(self, string_as_slice(k), h, false);
-        if i >= 0 { ret i; }
-        map_append_str(self, h, k, fallback);
-        ret self.table.init - 1;
+        ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_str(view self, view k: Slice<u8>) -> Option<V>
@@ -1670,6 +1554,14 @@ fn verify_instances() eff { mem } {
     ints.clear();
 
     let by_u: HashMap<u64, i64> = map_new::<u64, i64>();
+    let key: u64 = 5;
+    let entry = by_u.get_or_insert(key, 4);
+    let replaced_value = by_u.insert(key, 5);
+    let value_at_key = by_u.get(key);
+    let has_key = by_u.contains(key);
+    let position = by_u.find(key);
+    let unsigned_position = map_find_u64(by_u, key);
+    let removed_value = by_u.remove(key);
     let first_unsigned = by_u.get_or_insert_u64(1, 2);
     let h: Option<i64> = map_insert_u64(by_u, 1, 2);
     let i: Option<i64> = map_get_u64(by_u, 1);

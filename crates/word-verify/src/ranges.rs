@@ -97,6 +97,152 @@ impl UnitCx<'_, '_> {
         self.expr_to_lin(bound, view, &subst)
     }
 
+    fn declared_field_range(&self, decl: &StructDecl, index: usize) -> Option<FrozenRange> {
+        let expr = decl.field_ranges.get(index)?.as_ref()?;
+        let (_, ty) = decl.fields.get(index)?;
+        if !ty.is_integer() {
+            return None;
+        }
+        let mut view = VerifyState::new();
+        view.crate_name = decl.crate_name.clone();
+        let mut parts = vec![expr];
+        let mut intervals = Vec::new();
+        while let Some(node) = parts.pop() {
+            if let Some(spec) = node.range_spec() {
+                let endpoint = |e| {
+                    let value = self.range_endpoint(&view, e, None, true, &mut BTreeSet::new())?;
+                    self.in_type_range(&view, &value, ty).then_some(value)
+                };
+                intervals.push(Interval {
+                    lower: endpoint(spec.lower)?,
+                    upper: endpoint(spec.upper)?,
+                    closed: spec.upper_closed,
+                });
+            } else if let ExprKind::BinOp(BinOp::And, left, right) = &node.kind {
+                parts.extend([right.as_ref(), left.as_ref()]);
+            } else {
+                return None;
+            }
+        }
+        Some(FrozenRange {
+            intervals,
+            ty: ty.clone(),
+            source: expr.to_source(),
+        })
+    }
+
+    pub(crate) fn field_range_errors(&self) -> Vec<word_verify_contracts::ItemIssue> {
+        let mut errors = Vec::new();
+        for decl in &self.program.structs {
+            for (i, predicate) in decl.field_ranges.iter().enumerate() {
+                if let Some(expr) = predicate {
+                    if self.declared_field_range(decl, i).is_none() {
+                        let message = format!("field range `{}` requires constant endpoints in the declared integer type", expr.to_source());
+                        errors.push((
+                            "E_RANGE_BOUND",
+                            decl.name.clone(),
+                            decl.crate_name.clone(),
+                            expr.span,
+                            message,
+                        ));
+                    }
+                }
+            }
+        }
+        errors
+    }
+
+    pub(crate) fn field_range(&self, owner: &str, name: &str, field: &str) -> Option<FrozenRange> {
+        let decl = self.types.struct_decl(owner, name)?;
+        if decl.field_ranges.is_empty() {
+            return None;
+        }
+        let i = decl.fields.iter().position(|(key, _)| key == field)?;
+        self.declared_field_range(decl, i)
+    }
+
+    fn place_type(&self, st: &VerifyState, expr: &Expr) -> Option<Type> {
+        match &expr.kind {
+            ExprKind::Var(name) => st.var_types.get(name).cloned(),
+            ExprKind::Index(base, _) => match self.place_type(st, base)? {
+                Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => Some(*elem),
+                _ => None,
+            },
+            ExprKind::FieldAccess(base, field) => self
+                .resolve_field_chain_type(&self.place_type(st, base)?, std::slice::from_ref(field)),
+            _ => self.backend_type(&st.crate_name, None, self.facts.expr_ty(expr)),
+        }
+    }
+
+    pub(crate) fn check_indexed_writebacks(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        post: &Values,
+    ) {
+        for (param, arg) in call.sig.params.iter().zip(call.cx.args) {
+            if param.ownership != Ownership::Inout || field_path(arg).is_some() {
+                continue;
+            }
+            let ExprKind::FieldAccess(base, field) = &arg.kind else {
+                continue;
+            };
+            let Some(Type::Struct(name) | Type::Generic { name, .. }) = self.place_type(st, base)
+            else {
+                continue;
+            };
+            if let Some(range) = self.field_range(&st.crate_name, &name, field) {
+                self.check_range_value(
+                    call.cx.f,
+                    st,
+                    &range,
+                    post.get(&param.name),
+                    &arg.span,
+                    "E_RANGE_WRITE",
+                );
+            }
+        }
+    }
+
+    pub(crate) fn range_at_path(&self, st: &VerifyState, path: &str) -> Option<FrozenRange> {
+        let (prefix, field) = path.rsplit_once('.')?;
+        match self.resolve_ssa_key_type(st, prefix)? {
+            Type::Struct(name) | Type::Generic { name, .. } => {
+                self.field_range(&st.crate_name, &name, field)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn assume_field_ranges(
+        &self,
+        st: &mut VerifyState,
+        name: &str,
+        prefix: &str,
+        ssas: Option<&BTreeMap<String, String>>,
+    ) {
+        let Some(decl) = self.types.struct_decl(&st.crate_name, name) else {
+            return;
+        };
+        for (i, (field, _)) in decl.fields.iter().enumerate().take(decl.field_ranges.len()) {
+            if let Some(range) = self.declared_field_range(decl, i) {
+                let key = if prefix.is_empty() {
+                    field.clone()
+                } else {
+                    format!("{prefix}.{field}")
+                };
+                let value = match ssas {
+                    Some(map) => match map.get(&key) {
+                        Some(ssa) => LinExpr::var(ssa),
+                        None => continue,
+                    },
+                    None => LinExpr::var(st.current_ssa(&key)),
+                };
+                st.path_conds.push(range.contains(&value));
+            }
+        }
+    }
+
     pub(crate) fn freeze_range(
         &mut self,
         f: &FnDecl,
@@ -250,7 +396,12 @@ impl UnitCx<'_, '_> {
         value: Option<&LinExpr>,
         span: &Span,
     ) -> bool {
-        let Some(range) = st.persistent.get(name).cloned() else {
+        let Some(range) = st
+            .persistent
+            .get(name)
+            .cloned()
+            .or_else(|| self.range_at_path(st, name))
+        else {
             return true;
         };
         self.check_range_value(f, st, &range, value, span, "E_RANGE_WRITE")
@@ -263,7 +414,7 @@ impl UnitCx<'_, '_> {
         name: &str,
         span: &Span,
     ) -> bool {
-        if !st.persistent.contains_key(name) {
+        if !name.contains('.') && !st.persistent.contains_key(name) {
             return true;
         }
         let value = LinExpr::var(st.current_ssa(name));
