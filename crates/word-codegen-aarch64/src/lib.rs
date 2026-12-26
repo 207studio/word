@@ -5,7 +5,9 @@ pub mod macho64;
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod native_tests;
 mod num;
+mod regs;
 mod rt;
+mod select;
 #[cfg(test)]
 mod runtime_tests;
 
@@ -15,7 +17,9 @@ use std::os::unix::fs::PermissionsExt;
 
 use abi::{AbiArg, AbiAssigner, ArgLoc};
 use num::{enc_fmov_from_gpr, enc_fmov_to_gpr, enc_mem};
+use regs::{FnLayout, Fusion};
 use word_ast::ast::Program;
+use word_ir::regalloc::Location;
 use word_ir::{
     BasicBlock, BlockId, Inst, IntrinsicKind, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
     MemWidth, Terminator, ValueId,
@@ -205,7 +209,12 @@ fn enc_cmp_imm(rn: u32, imm12: u32) -> u32 {
 
 #[inline]
 fn enc_mul(rd: u32, rn: u32, rm: u32) -> u32 {
-    0x9B00_7C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+    enc_madd(rd, rn, rm, XZR)
+}
+
+#[inline]
+fn enc_madd(rd: u32, rn: u32, rm: u32, ra: u32) -> u32 {
+    0x9B00_0000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]
@@ -265,7 +274,6 @@ fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
-#[allow(dead_code)]
 fn enc_lsl_imm(rd: u32, rn: u32, shift: u32) -> u32 {
     debug_assert!((1..64).contains(&shift));
     let immr = (64 - shift) & 63;
@@ -502,134 +510,15 @@ impl RuntimeNeeds {
     }
 }
 
-struct FnLayout {
-    sret_disp: Option<i32>,
-    slot_disps: Vec<i32>,
-    val_disps: Vec<Option<i32>>,
-    edge_tmp_disp: Option<i32>,
-    incoming: Vec<AbiArg>,
-    frame_size: u32,
+#[derive(Clone, Copy)]
+enum Branch {
+    Always,
+    Zero(u32),
+    Nonzero(u32),
+    Flags(u32),
 }
 
-impl FnLayout {
-    fn build(func: &IrFunc, apple: bool) -> Result<Self, String> {
-        let mut next_off: i32 = 0;
-
-        let has_sret = matches!(func.ret_ty, IrRetTy::SRet(_));
-        let sret_disp = if has_sret {
-            next_off = next_off
-                .checked_sub(8)
-                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
-            Some(next_off)
-        } else {
-            None
-        };
-
-        let mut slot_disps = vec![0i32; func.slots.len()];
-        for slot in &func.slots {
-            let sz = slot.size.max(1);
-            let align = slot.align.max(8);
-            next_off = next_off
-                .checked_sub(sz)
-                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
-            next_off &= !(align - 1);
-            slot_disps[slot.id.0 as usize] = next_off;
-        }
-
-        let mut defined = vec![false; func.value_types.len()];
-        for p in &func.params {
-            match *p {
-                IrParam::Scalar { val, .. } => defined[val.0 as usize] = true,
-                IrParam::Slice { ptr, len, .. } => {
-                    defined[ptr.0 as usize] = true;
-                    defined[len.0 as usize] = true;
-                }
-                IrParam::AggPtr { ptr, .. } => defined[ptr.0 as usize] = true,
-            }
-        }
-        for bb in &func.blocks {
-            for &(v, _) in &bb.params {
-                defined[v.0 as usize] = true;
-            }
-            for inst in &bb.insts {
-                for v in inst.defs() {
-                    defined[v.0 as usize] = true;
-                }
-            }
-        }
-
-        let mut val_disps = vec![None; func.value_types.len()];
-        for (idx, &is_def) in defined.iter().enumerate() {
-            if is_def {
-                next_off = next_off
-                    .checked_sub(8)
-                    .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
-                val_disps[idx] = Some(next_off);
-            }
-        }
-
-        let mut max_edge_args = 0usize;
-        for bb in &func.blocks {
-            match &bb.term {
-                Terminator::Jump { args, .. } => {
-                    max_edge_args = max_edge_args.max(args.len());
-                }
-                Terminator::Branch {
-                    then_args,
-                    else_args,
-                    ..
-                } => {
-                    max_edge_args = max_edge_args.max(then_args.len()).max(else_args.len());
-                }
-                Terminator::Return { .. } | Terminator::Unreachable => {}
-            }
-        }
-
-        let edge_tmp_disp = if max_edge_args > 1 {
-            let bytes = i32::try_from(max_edge_args)
-                .ok()
-                .and_then(|n| n.checked_mul(8))
-                .ok_or_else(|| "codegen (aarch64): edge copy scratch overflow".to_string())?;
-            next_off = next_off
-                .checked_sub(bytes)
-                .ok_or_else(|| "codegen (aarch64): stack frame overflow".to_string())?;
-            Some(next_off)
-        } else {
-            None
-        };
-
-        let incoming = AbiAssigner::new(apple, has_sret).params(&func.params, func.is_extern_c);
-
-        let raw = u32::try_from(-(next_off as i64))
-            .map_err(|_| "codegen (aarch64): stack frame size overflow".to_string())?;
-        let frame_size = raw
-            .checked_add(15)
-            .ok_or_else(|| "codegen (aarch64): stack frame size overflow".to_string())?
-            & !15;
-
-        Ok(Self {
-            sret_disp,
-            slot_disps,
-            val_disps,
-            edge_tmp_disp,
-            incoming,
-            frame_size,
-        })
-    }
-
-    fn val_disp(&self, v: ValueId) -> Result<i32, String> {
-        self.val_disps
-            .get(v.0 as usize)
-            .and_then(|o| *o)
-            .ok_or_else(|| format!("codegen (aarch64): missing stack slot for v{}", v.0))
-    }
-}
-
-enum BranchFixup {
-    B(usize, BlockId),
-    Cbz(usize, u32, BlockId),
-    Cbnz(usize, u32, BlockId),
-}
+struct BranchFixup(usize, Branch, BlockId);
 
 struct CallOperands<'a> {
     dst: Option<ValueId>,
@@ -1052,18 +941,6 @@ impl CodegenAArch64 {
         self.emit_store_reg_disp(FP, disp, rt, width);
     }
 
-    fn emit_load_val(&mut self, rt: u32, v: ValueId, layout: &FnLayout) -> Result<(), String> {
-        let disp = layout.val_disp(v)?;
-        self.emit_load_fp(rt, disp, MemWidth::I64);
-        Ok(())
-    }
-
-    fn emit_store_val(&mut self, v: ValueId, rt: u32, layout: &FnLayout) -> Result<(), String> {
-        let disp = layout.val_disp(v)?;
-        self.emit_store_fp(disp, rt, MemWidth::I64);
-        Ok(())
-    }
-
     fn intern_str_id(&mut self, str_id: u32, module: &IrModule) -> Result<usize, String> {
         if let Some(&off) = self.string_offsets.get(&str_id) {
             return Ok(off);
@@ -1314,7 +1191,7 @@ impl CodegenAArch64 {
                     return false;
                 }
                 self.emit_leaf_atom(*val, X0, &param_regs, &consts);
-                if self.emit_unop(*op, ty, X0).is_err() {
+                if self.emit_unop(*op, ty, X0, X0).is_err() {
                     return false;
                 }
             }
@@ -1338,15 +1215,21 @@ impl CodegenAArch64 {
                         X9
                     }
                 };
-                let rr = match param_regs.get(rhs) {
-                    Some(&(r, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr)) => r,
-                    _ => {
-                        self.emit_leaf_atom(*rhs, X10, &param_regs, &consts);
-                        X10
+                let immediate = consts.get(rhs).copied().is_some_and(|n| {
+                    regs::is_immediate(n)
+                        && self.try_immediate(*op, ty, X0, lr, Location::Immediate(n))
+                });
+                if !immediate {
+                    let rr = match param_regs.get(rhs) {
+                        Some(&(r, IrType::I64 | IrType::U64 | IrType::Usize | IrType::Ptr)) => r,
+                        _ => {
+                            self.emit_leaf_atom(*rhs, X10, &param_regs, &consts);
+                            X10
+                        }
+                    };
+                    if self.emit_ir_binop(*op, ty, X0, lr, rr).is_err() {
+                        return false;
                     }
-                };
-                if self.emit_ir_binop(*op, ty, X0, lr, rr).is_err() {
-                    return false;
                 }
             }
             _ => return false,
@@ -1398,6 +1281,7 @@ impl CodegenAArch64 {
         self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
         self.emit_u32(enc_mov_sp(FP, SP));
         self.emit_sp_sub(layout.frame_size);
+        self.emit_saved_regs(&layout, false);
 
         if let Some(sret_disp) = layout.sret_disp {
             self.emit_store_fp(sret_disp, X0, MemWidth::I64);
@@ -1410,17 +1294,26 @@ impl CodegenAArch64 {
                     self.emit_store_val(inc.val, reg, &layout)?;
                 }
                 ArgLoc::Fpr(reg) => {
-                    self.emit_u32(enc_fmov_to_gpr(X9, reg, inc.ty));
-                    self.emit_store_val(inc.val, X9, &layout)?;
+                    self.emit_fp_result(inc.val, reg, inc.ty, &layout)?;
                 }
                 ArgLoc::Stack { off, width } => {
                     let disp = i32::try_from(off)
                         .ok()
                         .and_then(|o| o.checked_add(16))
                         .ok_or_else(|| "codegen (aarch64): argument area overflow".to_string())?;
-                    self.emit_load_fp(X9, disp, width);
-                    self.emit_canonical(X9, inc.ty);
-                    self.emit_store_val(inc.val, X9, &layout)?;
+                    if inc.ty.is_float() {
+                        let reg = layout.output(inc.val, num::FT0)?;
+                        self.emit_load_fp(reg, disp, width);
+                        self.emit_result(inc.val, reg, inc.ty, &layout)?;
+                    } else if inc.ty == IrType::Bool {
+                        self.emit_load_fp(X9, disp, width);
+                        self.emit_canonical(X9, inc.ty);
+                        self.emit_store_val(inc.val, X9, &layout)?;
+                    } else {
+                        let reg = layout.output(inc.val, X9)?;
+                        self.emit_load_fp(reg, disp, width);
+                        self.emit_store_val(inc.val, reg, &layout)?;
+                    }
                 }
             }
         }
@@ -1430,66 +1323,92 @@ impl CodegenAArch64 {
 
         for (bb_idx, bb) in func.blocks.iter().enumerate() {
             bb_offsets[bb_idx] = self.code.len();
-            for inst in &bb.insts {
+            if matches!(layout.exits[bb_idx], select::Exit::Omit) {
+                continue;
+            }
+            let mut insts = bb.insts.iter();
+            while let Some(inst) = insts.next() {
+                if let Inst::BinOp { dst, lhs, rhs, .. } = *inst {
+                    match layout.fused[dst.0 as usize] {
+                        Some(Fusion::Branch(_)) => {
+                            let ty = value_ty(func, lhs)?;
+                            let left = self.left_operand(lhs, ty, &layout)?;
+                            if let Location::Immediate(n) = layout.loc(rhs)? {
+                                self.emit_u32(enc_cmp_imm(left, n as u32));
+                            } else {
+                                let right = self.right_operand(rhs, ty, &layout)?;
+                                self.emit_compare(ty, left, right);
+                            }
+                            continue;
+                        }
+                        Some(Fusion::Madd { dst, addend }) => {
+                            let a = self.gpr(lhs, X9, &layout)?;
+                            let b = self.gpr(rhs, X10, &layout)?;
+                            let c = self.gpr(addend, X11, &layout)?;
+                            let reg = layout.output(dst, X9)?;
+                            self.emit_u32(enc_madd(reg, a, b, c));
+                            self.emit_store_val(dst, reg, &layout)?;
+                            insts.next();
+                            continue;
+                        }
+                        Some(Fusion::ShiftedAdd { dst, base, right, shift, load }) => {
+                            let offset = self.gpr(lhs, X9, &layout)?;
+                            let address = self.gpr(base, X10, &layout)?;
+                            let result = load.unwrap_or(dst);
+                            let reg = layout.output(result, X9)?;
+                            insts.next();
+                            if load.is_some() {
+                                insts.next();
+                                self.emit_u32(0xF860_7800 | (offset << 16) | (address << 5) | reg);
+                            } else {
+                                self.emit_u32(
+                                    enc_add_reg(reg, address, offset)
+                                        | (u32::from(right) << 22)
+                                        | (shift << 10),
+                                );
+                            }
+                            self.emit_store_val(result, reg, &layout)?;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
                 self.compile_inst(inst, func, &layout, module, is_object)?;
             }
-            self.compile_terminator(bb, bb_idx, func, &layout, &mut fixups)?;
-        }
-
-        for fix in fixups {
-            match fix {
-                BranchFixup::B(pos, target) => {
-                    self.patch_b(pos, bb_offsets[target.0 as usize])?;
+            if let select::Exit::Select { target, words } = &layout.exits[bb_idx] {
+                for &word in words {
+                    self.emit_u32(word);
                 }
-                BranchFixup::Cbz(pos, reg, target) => {
-                    self.patch_cbz(pos, reg, bb_offsets[target.0 as usize])?;
+                let next = (bb_idx + 1..func.blocks.len())
+                    .find(|&idx| !matches!(layout.exits[idx], select::Exit::Omit));
+                if Some(target.0 as usize) != next {
+                    let pos = self.emit_b_placeholder();
+                    fixups.push(BranchFixup(pos, Branch::Always, *target));
                 }
-                BranchFixup::Cbnz(pos, reg, target) => {
-                    self.patch_cbnz(pos, reg, bb_offsets[target.0 as usize])?;
-                }
+            } else {
+                self.compile_terminator(bb, bb_idx, func, &layout, &mut fixups)?;
             }
         }
 
+        for BranchFixup(pos, kind, target) in fixups {
+            self.patch_branch(pos, kind, bb_offsets[target.0 as usize])?;
+        }
         Ok(())
+    }
+
+    fn patch_branch(&mut self, pos: usize, kind: Branch, target: usize) -> Result<(), String> {
+        match kind {
+            Branch::Always => self.patch_b(pos, target),
+            Branch::Zero(r) => self.patch_cbz(pos, r, target),
+            Branch::Nonzero(r) => self.patch_cbnz(pos, r, target),
+            Branch::Flags(cond) => self.patch_b_cond(pos, cond, target),
+        }
     }
 
     fn emit_epilogue(&mut self) {
         self.emit_u32(enc_mov_sp(SP, FP));
         self.emit_u32(enc_ldp_post(FP, LR, SP, 2));
         self.emit_u32(enc_ret());
-    }
-
-    fn emit_edge_copies(
-        &mut self,
-        target: BlockId,
-        args: &[ValueId],
-        func: &IrFunc,
-        layout: &FnLayout,
-    ) -> Result<(), String> {
-        if args.is_empty() {
-            return Ok(());
-        }
-        let target_params = &func.blocks[target.0 as usize].params;
-        if args.len() == 1 {
-            let (param_v, _) = target_params[0];
-            if args[0] != param_v {
-                self.emit_load_val(X9, args[0], layout)?;
-                self.emit_store_val(param_v, X9, layout)?;
-            }
-            return Ok(());
-        }
-        let tmp_base = layout
-            .edge_tmp_disp
-            .ok_or_else(|| "codegen (aarch64): missing edge copy scratch area".to_string())?;
-        for (i, &arg) in args.iter().enumerate() {
-            self.emit_load_val(X9, arg, layout)?;
-            self.emit_store_fp(tmp_base + (i as i32) * 8, X9, MemWidth::I64);
-        }
-        for (i, &(param_v, _)) in target_params.iter().enumerate() {
-            self.emit_load_fp(X9, tmp_base + (i as i32) * 8, MemWidth::I64);
-            self.emit_store_val(param_v, X9, layout)?;
-        }
-        Ok(())
     }
 
     fn compile_terminator(
@@ -1500,12 +1419,15 @@ impl CodegenAArch64 {
         layout: &FnLayout,
         fixups: &mut Vec<BranchFixup>,
     ) -> Result<(), String> {
+        let copies = |target: BlockId, args: &[ValueId]| {
+            layout.allocation.edge_copies(&func.blocks[target.0 as usize], args)
+        };
         match &bb.term {
             Terminator::Jump { target, args } => {
-                self.emit_edge_copies(*target, args, func, layout)?;
+                self.emit_edge_copies(copies(*target, args)?, layout);
                 if target.0 as usize != bb_idx + 1 {
                     let pos = self.emit_b_placeholder();
-                    fixups.push(BranchFixup::B(pos, *target));
+                    fixups.push(BranchFixup(pos, Branch::Always, *target));
                 }
             }
             Terminator::Branch {
@@ -1515,39 +1437,50 @@ impl CodegenAArch64 {
                 else_bb,
                 else_args,
             } => {
-                self.emit_load_val(X9, *cond, layout)?;
-                if then_args.is_empty() && else_args.is_empty() {
-                    if then_bb.0 as usize == bb_idx + 1 {
-                        let pos = self.emit_cbz_placeholder(X9);
-                        fixups.push(BranchFixup::Cbz(pos, X9, *else_bb));
-                    } else if else_bb.0 as usize == bb_idx + 1 {
-                        let pos = self.emit_cbnz_placeholder(X9);
-                        fixups.push(BranchFixup::Cbnz(pos, X9, *then_bb));
-                    } else {
-                        let cbnz_pos = self.emit_cbnz_placeholder(X9);
-                        fixups.push(BranchFixup::Cbnz(cbnz_pos, X9, *then_bb));
-                        let b_pos = self.emit_b_placeholder();
-                        fixups.push(BranchFixup::B(b_pos, *else_bb));
+                let (yes, no) = match layout.fused[cond.0 as usize] {
+                    Some(Fusion::Branch(cc)) => (Branch::Flags(cc), Branch::Flags(cc ^ 1)),
+                    _ => {
+                        let r = self.gpr(*cond, X9, layout)?;
+                        (Branch::Nonzero(r), Branch::Zero(r))
                     }
+                };
+                let then_moves = copies(*then_bb, then_args)?;
+                let else_moves = copies(*else_bb, else_args)?;
+                let next = bb_idx + 1;
+                let pos = self.emit_b_placeholder();
+                let (fallthrough, moves) = if else_moves.is_empty()
+                    && (!then_moves.is_empty() || then_bb.0 as usize == next)
+                {
+                    fixups.push(BranchFixup(pos, no, *else_bb));
+                    (*then_bb, then_moves)
                 } else {
-                    let cbz_else = self.emit_cbz_placeholder(X9);
-                    self.emit_edge_copies(*then_bb, then_args, func, layout)?;
-                    let b_then = self.emit_b_placeholder();
-                    fixups.push(BranchFixup::B(b_then, *then_bb));
-
-                    let else_tramp = self.code.len();
-                    self.patch_cbz(cbz_else, X9, else_tramp)?;
-                    self.emit_edge_copies(*else_bb, else_args, func, layout)?;
-                    if else_bb.0 as usize != bb_idx + 1 {
-                        let b_else = self.emit_b_placeholder();
-                        fixups.push(BranchFixup::B(b_else, *else_bb));
+                    if then_moves.is_empty() {
+                        fixups.push(BranchFixup(pos, yes, *then_bb));
+                    } else {
+                        self.emit_edge_copies(then_moves, layout);
+                        let jump = self.emit_b_placeholder();
+                        fixups.push(BranchFixup(jump, Branch::Always, *then_bb));
+                        self.patch_branch(pos, no, self.code.len())?;
                     }
+                    (*else_bb, else_moves)
+                };
+                self.emit_edge_copies(moves, layout);
+                if fallthrough.0 as usize != next {
+                    let jump = self.emit_b_placeholder();
+                    fixups.push(BranchFixup(jump, Branch::Always, fallthrough));
                 }
             }
             Terminator::Return { val, len } => {
                 match func.ret_ty {
                     IrRetTy::Unit => {
                         self.emit_u32(enc_movz(X0, 0, 0));
+                    }
+                    IrRetTy::Scalar(ty) if ty.is_float() => {
+                        if let Some(v) = val {
+                            self.emit_fp_arg(0, *v, ty, layout)?;
+                        } else {
+                            self.emit_u32(enc_fmov_from_gpr(0, XZR, ty));
+                        }
                     }
                     IrRetTy::Scalar(ir_ty) => {
                         if let Some(v) = val {
@@ -1557,9 +1490,6 @@ impl CodegenAArch64 {
                             }
                         } else {
                             self.emit_u32(enc_movz(X0, 0, 0));
-                        }
-                        if ir_ty.is_float() {
-                            self.emit_u32(enc_fmov_from_gpr(0, X0, ir_ty));
                         }
                     }
                     IrRetTy::Slice => {
@@ -1579,6 +1509,7 @@ impl CodegenAArch64 {
                         self.emit_load_fp(X0, sret_disp, MemWidth::I64);
                     }
                 }
+                self.emit_saved_regs(layout, true);
                 self.emit_epilogue();
             }
             Terminator::Unreachable => {
@@ -1598,26 +1529,36 @@ impl CodegenAArch64 {
     ) -> Result<(), String> {
         match inst {
             Inst::ConstInt { dst, val, .. } => {
-                self.emit_mov_imm64(X9, *val as u64);
-                self.emit_store_val(*dst, X9, layout)?;
+                if !matches!(layout.loc(*dst)?, Location::Immediate(_)) {
+                    let reg = layout.output(*dst, X9)?;
+                    self.emit_mov_imm64(reg, *val as u64);
+                    self.emit_store_val(*dst, reg, layout)?;
+                }
             }
             Inst::StrPtr { dst, str_id } => {
                 let roff = self.intern_str_id(str_id.0, module)?;
-                self.emit_load_rodata_addr(X9, roff);
-                self.emit_store_val(*dst, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_load_rodata_addr(reg, roff);
+                self.emit_store_val(*dst, reg, layout)?;
             }
             Inst::BinOp { dst, op, lhs, rhs } => {
                 let ty = value_ty(func, *lhs)?;
-                self.emit_load_val(X9, *lhs, layout)?;
-                self.emit_load_val(X10, *rhs, layout)?;
-                self.emit_ir_binop(*op, ty, X9, X9, X10)?;
-                self.emit_store_val(*dst, X9, layout)?;
+                let result_ty = value_ty(func, *dst)?;
+                let reg = layout.output(*dst, if result_ty.is_float() { num::FT0 } else { X9 })?;
+                let left = self.left_operand(*lhs, ty, layout)?;
+                if !ty.is_float() && self.try_immediate(*op, ty, reg, left, layout.loc(*rhs)?) {
+                    return self.emit_store_val(*dst, reg, layout);
+                }
+                let right = self.right_operand(*rhs, ty, layout)?;
+                self.emit_ir_binop(*op, ty, reg, left, right)?;
+                self.emit_result(*dst, reg, result_ty, layout)?;
             }
             Inst::UnOp { dst, op, val } => {
                 let ty = value_ty(func, *val)?;
-                self.emit_load_val(X9, *val, layout)?;
-                self.emit_unop(*op, ty, X9)?;
-                self.emit_store_val(*dst, X9, layout)?;
+                let src = self.left_operand(*val, ty, layout)?;
+                let reg = layout.output(*dst, if ty.is_float() { num::FT0 } else { X9 })?;
+                self.emit_unop(*op, ty, reg, src)?;
+                self.emit_result(*dst, reg, ty, layout)?;
             }
             Inst::ConstFloat { dst, bits, ty } => {
                 let bits = match ty {
@@ -1634,9 +1575,10 @@ impl CodegenAArch64 {
                 self.emit_store_val(*dst, X9, layout)?;
             }
             Inst::Cast { dst, val, from, to } => {
-                self.emit_load_val(X9, *val, layout)?;
-                self.emit_cast(X9, *from, *to)?;
-                self.emit_store_val(*dst, X9, layout)?;
+                let src = self.left_operand(*val, *from, layout)?;
+                let reg = layout.output(*dst, if to.is_float() { num::FT0 } else { X9 })?;
+                self.emit_cast(reg, src, *from, *to)?;
+                self.emit_result(*dst, reg, *to, layout)?;
             }
             Inst::ExternCall {
                 dst,
@@ -1677,11 +1619,11 @@ impl CodegenAArch64 {
                 self.emit_sp_add(stack);
                 if let Some(d) = dst {
                     if ret_ty.is_float() {
-                        self.emit_u32(enc_fmov_to_gpr(X0, 0, *ret_ty));
+                        self.emit_fp_result(*d, 0, *ret_ty, layout)?;
                     } else {
                         self.emit_canonical(X0, *ret_ty);
+                        self.emit_store_val(*d, X0, layout)?;
                     }
-                    self.emit_store_val(*d, X0, layout)?;
                 }
             }
             Inst::FuncAddr { dst, func: target } => {
@@ -1690,21 +1632,24 @@ impl CodegenAArch64 {
                     .get(target.0 as usize)
                     .ok_or_else(|| format!("codegen (aarch64): invalid FuncId({})", target.0))?
                     .name;
-                self.emit_func_addr(X9, name);
-                self.emit_store_val(*dst, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_func_addr(reg, name);
+                self.emit_store_val(*dst, reg, layout)?;
             }
             Inst::MaskU8 { dst, val } => {
-                self.emit_load_val(X9, *val, layout)?;
-                self.emit_u32(enc_and_u8(X9, X9));
-                self.emit_store_val(*dst, X9, layout)?;
+                let src = self.gpr(*val, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_u32(enc_and_u8(reg, src));
+                self.emit_store_val(*dst, reg, layout)?;
             }
             Inst::SlotAddr { dst, slot } => {
                 let disp = *layout
                     .slot_disps
                     .get(slot.0 as usize)
                     .ok_or_else(|| format!("codegen (aarch64): invalid SlotId({})", slot.0))?;
-                self.emit_add_disp(X9, FP, disp);
-                self.emit_store_val(*dst, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_add_disp(reg, FP, disp);
+                self.emit_store_val(*dst, reg, layout)?;
             }
             Inst::SRetAddr { dst } => {
                 let disp = layout.sret_disp.ok_or_else(|| {
@@ -1713,8 +1658,9 @@ impl CodegenAArch64 {
                         func.name
                     )
                 })?;
-                self.emit_load_fp(X9, disp, MemWidth::I64);
-                self.emit_store_val(*dst, X9, layout)?;
+                let reg = layout.output(*dst, X9)?;
+                self.emit_load_fp(reg, disp, MemWidth::I64);
+                self.emit_store_val(*dst, reg, layout)?;
             }
             Inst::Load {
                 dst,
@@ -1722,9 +1668,11 @@ impl CodegenAArch64 {
                 offset,
                 width,
             } => {
-                self.emit_load_val(X9, *addr, layout)?;
-                self.emit_load_reg_disp(X9, X9, *offset, *width);
-                self.emit_store_val(*dst, X9, layout)?;
+                let base = self.gpr(*addr, X9, layout)?;
+                let ty = value_ty(func, *dst)?;
+                let reg = layout.output(*dst, if ty.is_float() { num::FT0 } else { X10 })?;
+                self.emit_load_reg_disp(reg, base, *offset, *width);
+                self.emit_result(*dst, reg, ty, layout)?;
             }
             Inst::Store {
                 addr,
@@ -1732,22 +1680,26 @@ impl CodegenAArch64 {
                 val,
                 width,
             } => {
-                self.emit_load_val(X9, *addr, layout)?;
-                self.emit_load_val(X10, *val, layout)?;
-                self.emit_store_reg_disp(X9, *offset, X10, *width);
+                let base = self.gpr(*addr, X9, layout)?;
+                let src = if matches!(width, MemWidth::F32 | MemWidth::F64) {
+                    self.fpr(*val, num::FT0, layout)?
+                } else {
+                    self.gpr(*val, X10, layout)?
+                };
+                self.emit_store_reg_disp(base, *offset, src, *width);
             }
             Inst::MemCopy { dst, src, size } => {
                 if *size > 0 {
-                    self.emit_load_val(X12, *dst, layout)?;
-                    self.emit_load_val(X11, *src, layout)?;
-                    self.emit_u32(enc_cmp_reg(X12, X11));
+                    let dest = self.gpr(*dst, X12, layout)?;
+                    let source = self.gpr(*src, X11, layout)?;
+                    self.emit_u32(enc_cmp_reg(dest, source));
                     let bhi_bwd = self.emit_b_cond_placeholder(COND_HI);
 
                     self.emit_u32(enc_movz(X13, 0, 0));
                     self.emit_mov_imm64(X10, *size as u64);
                     let fwd_loop = self.code.len();
-                    self.emit_u32(enc_ldrb_reg(X14, X11, X13));
-                    self.emit_u32(enc_strb_reg(X14, X12, X13));
+                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
+                    self.emit_u32(enc_strb_reg(X14, dest, X13));
                     self.emit_u32(enc_add_imm(X13, X13, 1, false));
                     self.emit_u32(enc_cmp_reg(X13, X10));
                     let fwd_back = ((fwd_loop as isize - self.code.len() as isize) / 4) as i32;
@@ -1759,8 +1711,8 @@ impl CodegenAArch64 {
                     self.emit_mov_imm64(X13, *size as u64);
                     let bwd_loop = self.code.len();
                     self.emit_u32(enc_sub_imm(X13, X13, 1, false));
-                    self.emit_u32(enc_ldrb_reg(X14, X11, X13));
-                    self.emit_u32(enc_strb_reg(X14, X12, X13));
+                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
+                    self.emit_u32(enc_strb_reg(X14, dest, X13));
                     let bwd_back = ((bwd_loop as isize - self.code.len() as isize) / 4) as i32;
                     self.emit_u32(enc_cbnz(X13, bwd_back));
 
@@ -1770,18 +1722,18 @@ impl CodegenAArch64 {
             }
             Inst::MemZero { dst, size } => {
                 if *size > 0 {
-                    self.emit_load_val(X12, *dst, layout)?;
+                    let dest = self.gpr(*dst, X12, layout)?;
                     if *size <= 64 && *size % 8 == 0 {
                         for off in (0..*size).step_by(8) {
-                            self.emit_u32(enc_str_uimm(XZR, X12, (off / 8) as u32));
+                            self.emit_u32(enc_str_uimm(XZR, dest, (off / 8) as u32));
                         }
                     } else if *size == 1 {
-                        self.emit_u32(enc_strb_uimm(XZR, X12, 0));
+                        self.emit_u32(enc_strb_uimm(XZR, dest, 0));
                     } else {
                         self.emit_mov_imm64(X13, *size as u64);
                         let loop_pos = self.code.len();
                         self.emit_u32(enc_sub_imm(X13, X13, 1, false));
-                        self.emit_u32(enc_strb_reg(XZR, X12, X13));
+                        self.emit_u32(enc_strb_reg(XZR, dest, X13));
                         let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
                         self.emit_u32(enc_cbnz(X13, back));
                     }
@@ -1873,12 +1825,10 @@ impl CodegenAArch64 {
         self.emit_sp_add(stack);
 
         if let Some(d) = dst {
-            if let IrRetTy::Scalar(ty) = callee_fn.ret_ty {
-                if ty.is_float() {
-                    self.emit_u32(enc_fmov_to_gpr(X0, 0, ty));
-                }
+            match callee_fn.ret_ty {
+                IrRetTy::Scalar(ty) if ty.is_float() => self.emit_fp_result(d, 0, ty, layout)?,
+                _ => self.emit_store_val(d, X0, layout)?,
             }
-            self.emit_store_val(d, X0, layout)?;
         }
         if let Some(dl) = dst_len {
             self.emit_store_val(dl, X1, layout)?;
@@ -1893,25 +1843,25 @@ impl CodegenAArch64 {
         stack: u32,
         layout: &FnLayout,
     ) -> Result<(), String> {
+        if self.frame_limit.is_some_and(|max| stack > max.saturating_sub(layout.frame_size)) {
+            return Err("codegen (aarch64): argument area can skip the thread stack guard".into());
+        }
         self.emit_sp_sub(stack);
         for m in moves {
-            if let ArgLoc::Stack { off, width } = m.loc {
-                let off = i32::try_from(off)
-                    .map_err(|_| "codegen (aarch64): argument area overflow".to_string())?;
-                let width = if self.apple_abi { width } else { MemWidth::I64 };
-                self.emit_load_val(X9, m.val, layout)?;
-                self.emit_store_reg_disp(SP, off, X9, width);
-            }
-        }
-        for m in moves {
-            if let ArgLoc::Fpr(reg) = m.loc {
-                self.emit_load_val(X9, m.val, layout)?;
-                self.emit_u32(enc_fmov_from_gpr(reg, X9, m.ty));
-            }
-        }
-        for m in moves {
-            if let ArgLoc::Gpr(reg) = m.loc {
-                self.emit_load_val(reg, m.val, layout)?;
+            match m.loc {
+                ArgLoc::Gpr(reg) => self.emit_load_val(reg, m.val, layout)?,
+                ArgLoc::Fpr(reg) => self.emit_fp_arg(reg, m.val, m.ty, layout)?,
+                ArgLoc::Stack { off, width } => {
+                    let off = i32::try_from(off)
+                        .map_err(|_| "codegen (aarch64): argument area overflow".to_string())?;
+                    let (reg, width) = if m.ty.is_float() {
+                        (self.fpr(m.val, num::FT0, layout)?, width)
+                    } else {
+                        let width = if self.apple_abi { width } else { MemWidth::I64 };
+                        (self.gpr(m.val, X9, layout)?, width)
+                    };
+                    self.emit_store_reg_disp(SP, off, reg, width);
+                }
             }
         }
         Ok(())

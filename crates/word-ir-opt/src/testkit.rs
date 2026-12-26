@@ -152,9 +152,15 @@ pub(crate) fn assert_same_behaviour(unopt: &IrModule, args: &[&[i64]]) -> IrModu
     optimize_and_verify(&mut twice);
     assert_eq!(snapshot(&opt), snapshot(&twice), "optimizer is not idempotent");
     assert!(!args.is_empty(), "differential run needs argument vectors");
-    for a in args {
-        assert_eq!(run(unopt, a), run(&opt, a), "behaviour differs for args {a:?}");
-    }
+    let expected: Vec<_> = args.iter().map(|a| run(unopt, a)).collect();
+    let compare = |stage: &str, module: &IrModule| {
+        verify_module(module).unwrap_or_else(|errors| panic!("invalid IR after {stage}: {errors:?}"));
+        for (a, want) in args.iter().zip(&expected) {
+            assert_eq!(&run(module, a), want, "{stage} changed behaviour for {a:?}");
+        }
+    };
+    crate::opt::check_stages(unopt, compare);
+    compare("optimizer", &opt);
     opt
 }
 

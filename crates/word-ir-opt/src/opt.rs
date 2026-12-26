@@ -1,5 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod cse;
+mod inline;
+mod loops;
+mod promote;
+mod strength;
+
+use word_ir::cfg::ControlFlow;
 use word_ir::ir::{
     eval_cast, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrRetTy, IrType, IrUnOp,
     MemWidth, SlotId, Terminator, ValueId,
@@ -8,6 +15,21 @@ use word_ir::ir::{
 const MAX_OPT_ITERS: usize = 64;
 
 pub fn optimize_module(module: &mut IrModule) {
+    if module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::Call { .. }))
+    {
+        for func in &mut module.functions {
+            if !func.blocks.is_empty() {
+                prune_unreachable_blocks(func);
+                simplify(func);
+            }
+        }
+        inline::run(module);
+    }
     for func in &mut module.functions {
         optimize_func(func);
     }
@@ -23,23 +45,48 @@ fn optimize_func(func: &mut IrFunc) {
     prune_unreachable_blocks(func);
 
     for _ in 0..MAX_OPT_ITERS {
-        let mut changed = false;
-        changed |= fold_and_simplify_func(func);
-        changed |= forward_local_stores(func);
-        changed |= eliminate_dead_slot_stores(func);
-        changed |= fold_const_branches(func);
-        changed |= prune_unreachable_blocks(func);
-        if merge_single_pred_blocks(func) {
-            changed = true;
-            prune_unreachable_blocks(func);
-        }
-        changed |= eliminate_dead_pure_insts(func);
-        if !changed {
+        if !simplify(func) {
             break;
         }
     }
 
     func.leaf_const_ret = detect_leaf_const_ret(func);
+}
+
+fn simplify(func: &mut IrFunc) -> bool {
+    let mut changed = false;
+    changed |= fold_and_simplify_func(func);
+    let cfg = ControlFlow::new(func);
+    changed |= cse::simplify_params(func);
+    let mut pinned = false;
+    if !func.slots.is_empty() {
+        let slots = analyze_slots(func);
+        pinned = slots.crosses_boundary;
+        if !pinned {
+            changed |= promote::run(func, &cfg, slots);
+        }
+    }
+    changed |= strength::run(func, &cfg);
+    if !pinned && !func.slots.is_empty() {
+        changed |= forward_local_stores(func);
+        changed |= eliminate_dead_slot_stores(func);
+    }
+    changed |= eliminate_dead_pure_insts(func);
+    if !pinned {
+        changed |= loops::run(func, &cfg);
+    }
+    changed |= cse::run(func, &cfg);
+    changed |= fold_const_branches(func);
+    changed |= bypass_identity_joins(func);
+    changed |= prune_unreachable_blocks(func);
+    if merge_single_pred_blocks(func) {
+        changed = true;
+        prune_unreachable_blocks(func);
+    }
+    if !pinned {
+        promote::compact_slots(func);
+    }
+    changed
 }
 
 fn value_type(func: &IrFunc, v: ValueId) -> Option<IrType> {
@@ -71,13 +118,17 @@ fn resolve_alias(alias: &BTreeMap<ValueId, ValueId>, mut v: ValueId) -> ValueId 
 
 fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> bool {
     let mut changed = false;
-    let mut rw = |v: &mut ValueId| {
+    visit_inst_uses(inst, |v| {
         let resolved = resolve_alias(alias, *v);
         if resolved != *v {
             *v = resolved;
             changed = true;
         }
-    };
+    });
+    changed
+}
+
+fn visit_inst_uses(inst: &mut Inst, mut rw: impl FnMut(&mut ValueId)) {
     match inst {
         Inst::ConstInt { .. }
         | Inst::StrPtr { .. }
@@ -128,18 +179,21 @@ fn rewrite_inst_uses(inst: &mut Inst, alias: &BTreeMap<ValueId, ValueId>) -> boo
             }
         }
     }
-    changed
 }
 
 fn rewrite_term_uses(term: &mut Terminator, alias: &BTreeMap<ValueId, ValueId>) -> bool {
     let mut changed = false;
-    let mut rw = |v: &mut ValueId| {
+    visit_term_uses(term, |v| {
         let resolved = resolve_alias(alias, *v);
         if resolved != *v {
             *v = resolved;
             changed = true;
         }
-    };
+    });
+    changed
+}
+
+fn visit_term_uses(term: &mut Terminator, mut rw: impl FnMut(&mut ValueId)) {
     match term {
         Terminator::Jump { args, .. } => {
             for arg in args {
@@ -170,7 +224,23 @@ fn rewrite_term_uses(term: &mut Terminator, alias: &BTreeMap<ValueId, ValueId>) 
         }
         Terminator::Unreachable => {}
     }
-    changed
+}
+
+fn for_edges(term: &mut Terminator, mut visit: impl FnMut(&mut BlockId, &mut Vec<ValueId>)) {
+    match term {
+        Terminator::Jump { target, args } => visit(target, args),
+        Terminator::Branch {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } => {
+            visit(then_bb, then_args);
+            visit(else_bb, else_args);
+        }
+        Terminator::Return { .. } | Terminator::Unreachable => {}
+    }
 }
 
 fn rewrite_func_aliases(func: &mut IrFunc, alias: &BTreeMap<ValueId, ValueId>) -> bool {
@@ -626,6 +696,7 @@ struct SlotAnalysis {
     val_to_slot: BTreeMap<ValueId, SlotId>,
     escaped: BTreeSet<SlotId>,
     read: BTreeSet<SlotId>,
+    crosses_boundary: bool,
 }
 
 fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
@@ -640,30 +711,77 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
 
     let mut escaped = BTreeSet::new();
     let mut read = BTreeSet::new();
+    let mut crosses_boundary = false;
 
     if val_to_slot.is_empty() {
         return SlotAnalysis {
             val_to_slot,
             escaped,
             read,
+            crosses_boundary,
         };
     }
 
+    let mut remaining = BTreeMap::new();
+    let mut constants = None;
+    for inst in func.blocks.iter().flat_map(|block| &block.insts) {
+        let Inst::BinOp { dst, op, lhs, rhs } = *inst else {
+            continue;
+        };
+        let (slot, offset) = match (val_to_slot.get(&lhs), val_to_slot.get(&rhs)) {
+            (Some(slot), _) => (slot, rhs),
+            (_, Some(slot)) => (slot, lhs),
+            _ => continue,
+        };
+        let limit = i64::from(func.slots[slot.0 as usize].size);
+        let delta = constants.get_or_insert_with(|| collect_consts(func)).get(&offset);
+        match (op, delta) {
+            (IrBinOp::Add | IrBinOp::WrappingAdd, Some(&n)) if (0..limit).contains(&n) => {
+                remaining.insert(dst, (limit - n) as i32);
+            }
+            _ => crosses_boundary = true,
+        }
+    }
+    let exceeds = |addr: &ValueId, offset: i32, size: i32| {
+        let direct = val_to_slot.get(addr).map(|s| func.slots[s.0 as usize].size);
+        direct.or_else(|| remaining.get(addr).copied()).is_some_and(|limit| {
+            offset < 0 || size < 0 || i64::from(offset) + i64::from(size) > i64::from(limit)
+        })
+    };
     for block in &func.blocks {
         for inst in &block.insts {
             match inst {
-                Inst::Load { addr, .. } => {
+                Inst::Load {
+                    addr,
+                    offset,
+                    width,
+                    ..
+                } => {
+                    crosses_boundary |= exceeds(addr, *offset, width.bytes() as i32);
                     if let Some(&slot) = val_to_slot.get(addr) {
                         read.insert(slot);
                     }
                 }
-                Inst::Store { val, .. } => {
+                Inst::Store {
+                    addr,
+                    offset,
+                    val,
+                    width,
+                } => {
+                    crosses_boundary |= exceeds(addr, *offset, width.bytes() as i32);
                     if let Some(&slot) = val_to_slot.get(val) {
                         escaped.insert(slot);
                     }
                 }
                 _ => {
                     for u in inst.uses() {
+                        if let Inst::MemCopy { size, .. } | Inst::MemZero { size, .. } = inst {
+                            crosses_boundary |= exceeds(&u, 0, *size);
+                        } else if remaining.contains_key(&u)
+                            || (matches!(inst, Inst::Cast { .. }) && val_to_slot.contains_key(&u))
+                        {
+                            crosses_boundary = true;
+                        }
                         if let Some(&slot) = val_to_slot.get(&u) {
                             escaped.insert(slot);
                         }
@@ -682,6 +800,7 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
         val_to_slot,
         escaped,
         read,
+        crosses_boundary,
     }
 }
 
@@ -689,20 +808,20 @@ fn width_bytes(width: MemWidth) -> i64 {
     width.bytes() as i64
 }
 
-/// Whether a value of type `ty` survives a store/load round trip at `width`.
 fn width_matches(width: MemWidth, ty: IrType) -> bool {
-    match width {
-        MemWidth::I64 => true,
-        MemWidth::U64 => ty.is_unsigned64(),
-        MemWidth::I8 => ty == IrType::I8,
-        MemWidth::U8 => false,
-        MemWidth::I16 => ty == IrType::I16,
-        MemWidth::U16 => ty == IrType::U16,
-        MemWidth::I32 => ty == IrType::I32,
-        MemWidth::U32 => ty == IrType::U32,
-        MemWidth::F32 => ty == IrType::F32,
-        MemWidth::F64 => ty == IrType::F64,
-    }
+    matches!(
+        (width, ty),
+        (MemWidth::I64, IrType::I64 | IrType::Ptr | IrType::Bool)
+            | (MemWidth::U64, IrType::U64 | IrType::Usize)
+            | (MemWidth::I8, IrType::I8)
+            | (MemWidth::U8, IrType::U8)
+            | (MemWidth::I16, IrType::I16)
+            | (MemWidth::U16, IrType::U16)
+            | (MemWidth::I32, IrType::I32)
+            | (MemWidth::U32, IrType::U32)
+            | (MemWidth::F32, IrType::F32)
+            | (MemWidth::F64, IrType::F64)
+    )
 }
 
 fn ranges_overlap(a_off: i32, a_width: MemWidth, b_off: i32, b_width: MemWidth) -> bool {
@@ -715,7 +834,7 @@ fn ranges_overlap(a_off: i32, a_width: MemWidth, b_off: i32, b_width: MemWidth) 
 
 fn forward_local_stores(func: &mut IrFunc) -> bool {
     let analysis = analyze_slots(func);
-    if analysis.val_to_slot.is_empty() {
+    if analysis.crosses_boundary || analysis.val_to_slot.is_empty() {
         return false;
     }
 
@@ -765,51 +884,41 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                     offset,
                     width,
                 } => {
-                    if let Some(&slot) = analysis.val_to_slot.get(&addr) {
-                        if !analysis.escaped.contains(&slot) {
-                            if let Some(&(stored_w, stored_val)) = slot_state.get(&(slot, offset)) {
-                                if stored_w == width {
-                                    let resolved = resolve_alias(&alias, stored_val);
-                                    let natural = value_type(func, dst)
-                                        .is_some_and(|t| width_matches(width, t));
-                                    match width {
-                                        MemWidth::U8 => {
-                                            if let (Some(&c), Some(ty)) =
-                                                (const_map.get(&resolved), value_type(func, dst))
-                                            {
-                                                let masked = c & 0xFF;
-                                                const_map.insert(dst, masked);
-                                                new_insts.push(Inst::ConstInt {
-                                                    dst,
-                                                    val: masked,
-                                                    ty,
-                                                });
-                                                changed = true;
-                                                continue;
-                                            }
-                                        }
-                                        _ if natural
-                                            && resolved != dst
-                                            && value_type(func, dst).is_some()
-                                            && value_type(func, dst)
-                                                == value_type(func, resolved) =>
-                                        {
-                                            alias.insert(dst, resolved);
-                                            changed = true;
-                                            continue;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
+                    let stored = analysis
+                        .val_to_slot
+                        .get(&addr)
+                        .filter(|slot| !analysis.escaped.contains(slot))
+                        .and_then(|&slot| slot_state.get(&(slot, offset)))
+                        .filter(|(stored_width, _)| *stored_width == width);
+                    let Some(&(_, stored_val)) = stored else {
+                        new_insts.push(inst);
+                        continue;
+                    };
+                    let val = resolve_alias(&alias, stored_val);
+                    let ty = func.value_types[dst.0 as usize];
+                    if let (MemWidth::U8, Some(&c)) = (width, const_map.get(&val)) {
+                        let val = c & 0xFF;
+                        const_map.insert(dst, val);
+                        new_insts.push(Inst::ConstInt { dst, val, ty });
+                    } else if width_matches(width, ty)
+                        && val != dst
+                        && value_type(func, val) == Some(ty)
+                    {
+                        if width.bytes() < 8 && !ty.is_float() {
+                            new_insts.push(Inst::Cast {
+                                dst,
+                                val,
+                                from: ty,
+                                to: ty,
+                            });
+                        } else {
+                            alias.insert(dst, val);
                         }
+                    } else {
+                        new_insts.push(inst);
+                        continue;
                     }
-                    new_insts.push(Inst::Load {
-                        dst,
-                        addr,
-                        offset,
-                        width,
-                    });
+                    changed = true;
                 }
                 Inst::MemCopy { .. }
                 | Inst::MemZero { .. }
@@ -837,7 +946,7 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
 
 fn eliminate_dead_slot_stores(func: &mut IrFunc) -> bool {
     let analysis = analyze_slots(func);
-    if analysis.val_to_slot.is_empty() {
+    if analysis.crosses_boundary || analysis.val_to_slot.is_empty() {
         return false;
     }
 
@@ -922,6 +1031,44 @@ fn fold_const_branches(func: &mut IrFunc) -> bool {
     changed
 }
 
+fn remap_edges(term: &mut Terminator, remap: &BTreeMap<BlockId, BlockId>) {
+    for_edges(term, |target, _| {
+        if let Some(&new) = remap.get(target) {
+            *target = new;
+        }
+    });
+}
+
+fn bypass_identity_joins(func: &mut IrFunc) -> bool {
+    let mut remap = BTreeMap::new();
+    for block in func.blocks.iter().skip(1) {
+        let Terminator::Jump { target, args } = &block.term else {
+            continue;
+        };
+        if block.id != *target
+            && block.insts.is_empty()
+            && !block.params.is_empty()
+            && block.params.iter().map(|p| p.0).eq(args.iter().copied())
+        {
+            remap.insert(block.id, *target);
+        }
+    }
+    if remap.is_empty() {
+        return false;
+    }
+    let uses = func.use_counts();
+    remap.retain(|id, _| {
+        func.blocks[id.0 as usize]
+            .params
+            .iter()
+            .all(|(v, _)| uses[v.0 as usize] == 1)
+    });
+    for block in &mut func.blocks {
+        remap_edges(&mut block.term, &remap);
+    }
+    !remap.is_empty()
+}
+
 fn prune_unreachable_blocks(func: &mut IrFunc) -> bool {
     let n = func.blocks.len();
     if n == 0 {
@@ -962,24 +1109,7 @@ fn prune_unreachable_blocks(func: &mut IrFunc) -> bool {
     }
 
     for block in &mut new_blocks {
-        match &mut block.term {
-            Terminator::Jump { target, .. } => {
-                if let Some(&new_target) = remap.get(target) {
-                    *target = new_target;
-                }
-            }
-            Terminator::Branch {
-                then_bb, else_bb, ..
-            } => {
-                if let Some(&new_then) = remap.get(then_bb) {
-                    *then_bb = new_then;
-                }
-                if let Some(&new_else) = remap.get(else_bb) {
-                    *else_bb = new_else;
-                }
-            }
-            Terminator::Return { .. } | Terminator::Unreachable => {}
-        }
+        remap_edges(&mut block.term, &remap);
     }
 
     func.blocks = new_blocks;
@@ -1177,6 +1307,37 @@ fn recompute_used_intrinsics(module: &mut IrModule) {
         })
         .collect();
     module.externs.retain(|e| called.contains(e.name.as_str()));
+}
+
+#[cfg(test)]
+pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModule)) {
+    let mut module = input.clone();
+    inline::run(&mut module);
+    check("inlining", &module);
+    for func in &mut module.functions {
+        prune_unreachable_blocks(func);
+        let slots = analyze_slots(func);
+        if !slots.crosses_boundary {
+            promote::run(func, &ControlFlow::new(func), slots);
+            promote::compact_slots(func);
+        }
+    }
+    check("mem2reg", &module);
+    for func in &mut module.functions {
+        cse::simplify_params(func);
+        strength::run(func, &ControlFlow::new(func));
+    }
+    check("strength reduction", &module);
+    for func in &mut module.functions {
+        if !analyze_slots(func).crosses_boundary {
+            loops::run(func, &ControlFlow::new(func));
+        }
+    }
+    check("LICM", &module);
+    for func in &mut module.functions {
+        cse::run(func, &ControlFlow::new(func));
+    }
+    check("CSE", &module);
 }
 
 #[cfg(test)]
@@ -1740,7 +1901,7 @@ mod tests {
             vec![
                 StackSlot {
                     id: SlotId(0),
-                    size: 8,
+                    size: 16,
                     align: 8,
                 },
                 StackSlot {
@@ -1824,8 +1985,7 @@ mod tests {
                 IrType::I64,
             ],
         );
-        let mut m = empty_module(vec![f]);
-        optimize_and_verify(&mut m);
+        let m = check(&empty_module(vec![f]), &[vec![]]);
         assert_eq!(m.functions[0].leaf_const_ret, None);
         let loads = m.functions[0]
             .blocks[0]
@@ -2070,7 +2230,7 @@ mod tests {
         insts.push(load(2, 1));
         let mut types = vec![WORD, IrType::Ptr, WORD];
         types.extend_from_slice(extra);
-        let mut m = one_block(insts, 2, types);
+        let mut m = single(&[], WORD, &[16], insts, 2, types);
         optimize_and_verify(&mut m);
         m.functions[0].blocks[0]
             .insts

@@ -38,6 +38,38 @@ long long trace_take(void) { long long r = acc; acc = 0; return r; }
 
 const GROUPS: &[Group] = &[
     Group {
+        name: "parallel_loop_arguments",
+        src: r#"
+            fn mix(x: i64, y: f64, depth: i64) -> i64 {
+                if depth == 0 { ret x + (y as i64); }
+                ret mix(x + 1, y + 1.0, depth - 1);
+            }
+            pub fn rotate_across_call() -> i64 {
+                let a = 1; let b = 2; let c = 3; let d = 4;
+                let e = 5; let f = 6; let g = 7; let h = 8;
+                let j = 9; let k = 10; let l = 11;
+                let y0 = 0.5; let y1 = 1.5; let y2 = 2.5;
+                let y3 = 3.5; let y4 = 4.5; let y5 = 5.5;
+                let y6 = 6.5; let y7 = 7.5; let y8 = 8.5;
+                let i = 0;
+                while i < 23 {
+                    let x = a;
+                    let y = y0;
+                    a = b; b = c; c = d; d = e; e = f;
+                    f = g; g = h; h = j; j = k; k = l;
+                    l = mix(x, y, 2);
+                    y0 = y1; y1 = y2; y2 = y3; y3 = y4;
+                    y4 = y5; y5 = y6; y6 = y7; y7 = y8; y8 = y + 0.5;
+                    i = i + 1;
+                }
+                let ints = a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*j + 10*k + 11*l;
+                let floats = y0 + 2.0*y1 + 3.0*y2 + 4.0*y3 + 5.0*y4 + 6.0*y5 + 7.0*y6 + 8.0*y7 + 9.0*y8;
+                ret ints * 10000 + ((floats * 2.0) as i64);
+            }
+        "#,
+        probes: &[("rotate_across_call", 15_880_470)],
+    },
+    Group {
         name: "int_widths",
         src: r#"
             fn id_i8(x: i8) -> i8 { ret x; }

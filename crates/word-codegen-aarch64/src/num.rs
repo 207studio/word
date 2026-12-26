@@ -12,8 +12,10 @@ fn mem_opcodes(width: MemWidth) -> (u32, u32) {
         MemWidth::I16 => (0x7980_0000, 0x7900_0000),
         MemWidth::U16 => (0x7940_0000, 0x7900_0000),
         MemWidth::I32 => (0xB980_0000, 0xB900_0000),
-        MemWidth::U32 | MemWidth::F32 => (0xB940_0000, 0xB900_0000),
-        MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (0xF940_0000, 0xF900_0000),
+        MemWidth::U32 => (0xB940_0000, 0xB900_0000),
+        MemWidth::F32 => (0xBD40_0000, 0xBD00_0000),
+        MemWidth::F64 => (0xFD40_0000, 0xFD00_0000),
+        MemWidth::I64 | MemWidth::U64 => (0xF940_0000, 0xF900_0000),
     }
 }
 
@@ -47,6 +49,10 @@ pub(crate) fn enc_fmov_from_gpr(fd: u32, rn: u32, ty: IrType) -> u32 {
 pub(crate) fn enc_fmov_to_gpr(rd: u32, fn_: u32, ty: IrType) -> u32 {
     let base = if ty == IrType::F64 { 0x9E66_0000 } else { 0x1E26_0000 };
     base | ((fn_ & 31) << 5) | (rd & 31)
+}
+
+pub(crate) fn enc_fmov(fd: u32, src: u32, ty: IrType) -> u32 {
+    0x1E20_4000 | ftype(ty) | ((src & 31) << 5) | (fd & 31)
 }
 
 fn enc_fbin(base: u32, ty: IrType, fd: u32, fn_: u32, fm: u32) -> u32 {
@@ -87,24 +93,22 @@ fn enc_mov_w(rd: u32, rm: u32) -> u32 {
 
 impl CodegenAArch64 {
     pub(crate) fn emit_canonical(&mut self, reg: u32, ty: IrType) {
+        self.emit_canonical_from(reg, reg, ty);
+    }
+
+    fn emit_canonical_from(&mut self, reg: u32, src: u32, ty: IrType) {
         match ty {
             IrType::Bool => {
-                self.emit_u32(enc_and_u8(reg, reg));
+                self.emit_u32(enc_and_u8(reg, src));
                 self.emit_u32(enc_cmp_imm(reg, 0));
                 self.emit_u32(enc_cset(reg, COND_NE));
             }
-            IrType::I8 => self.emit_u32(enc_sxt(8, reg, reg)),
-            IrType::I16 => self.emit_u32(enc_sxt(16, reg, reg)),
-            IrType::I32 => self.emit_u32(enc_sxt(32, reg, reg)),
-            IrType::U8 => self.emit_u32(enc_and_u8(reg, reg)),
-            IrType::U16 => self.emit_u32(enc_uxth(reg, reg)),
-            IrType::U32 | IrType::F32 => self.emit_u32(enc_mov_w(reg, reg)),
-            IrType::I64
-            | IrType::U64
-            | IrType::Usize
-            | IrType::F64
-            | IrType::Ptr
-            | IrType::Unit => {}
+            IrType::I8 | IrType::I16 | IrType::I32 => self.emit_u32(enc_sxt(ty.bits(), reg, src)),
+            IrType::U8 => self.emit_u32(enc_and_u8(reg, src)),
+            IrType::U16 => self.emit_u32(enc_uxth(reg, src)),
+            IrType::U32 | IrType::F32 => self.emit_u32(enc_mov_w(reg, src)),
+            _ if reg != src => self.emit_u32(enc_mov_reg(reg, src)),
+            _ => {}
         }
     }
 
@@ -114,7 +118,13 @@ impl CodegenAArch64 {
         self.emit_u32(enc_csel(reg, X10, reg, cond));
     }
 
-    pub(crate) fn emit_cast(&mut self, reg: u32, from: IrType, to: IrType) -> Result<(), String> {
+    pub(crate) fn emit_cast(
+        &mut self,
+        reg: u32,
+        src: u32,
+        from: IrType,
+        to: IrType,
+    ) -> Result<(), String> {
         let unit = from == IrType::Unit || to == IrType::Unit;
         if unit || (to == IrType::Bool && from != IrType::Bool) {
             return Err(format!(
@@ -124,61 +134,56 @@ impl CodegenAArch64 {
         }
         if !from.is_float() {
             if to.is_float() {
-                self.emit_u32(enc_int_to_float(from.is_unsigned64(), to, FT0, reg));
-                self.emit_u32(enc_fmov_to_gpr(reg, FT0, to));
+                self.emit_u32(enc_int_to_float(from.is_unsigned64(), to, reg, src));
             } else {
-                self.emit_canonical(reg, to);
+                self.emit_canonical_from(reg, src, to);
             }
             return Ok(());
         }
-        if to == from {
-            self.emit_canonical(reg, to);
-            return Ok(());
-        }
-        self.emit_u32(enc_fmov_from_gpr(FT0, reg, from));
         match to {
-            IrType::F32 | IrType::F64 => {
-                self.emit_u32(enc_fcvt(to, FT0, FT0));
-                self.emit_u32(enc_fmov_to_gpr(reg, FT0, to));
-            }
+            IrType::F32 | IrType::F64 if to == from => self.emit_u32(enc_fmov(reg, src, to)),
+            IrType::F32 | IrType::F64 => self.emit_u32(enc_fcvt(to, reg, src)),
             IrType::I64 | IrType::Unit | IrType::Bool => {
-                self.emit_u32(enc_float_to_int(false, true, from, reg, FT0))
+                self.emit_u32(enc_float_to_int(false, true, from, reg, src))
             }
             IrType::U64 | IrType::Usize | IrType::Ptr => {
-                self.emit_u32(enc_float_to_int(true, true, from, reg, FT0))
+                self.emit_u32(enc_float_to_int(true, true, from, reg, src))
             }
             IrType::I32 => {
-                self.emit_u32(enc_float_to_int(false, false, from, reg, FT0));
+                self.emit_u32(enc_float_to_int(false, false, from, reg, src));
                 self.emit_canonical(reg, IrType::I32);
             }
-            IrType::U32 => self.emit_u32(enc_float_to_int(true, false, from, reg, FT0)),
+            IrType::U32 => self.emit_u32(enc_float_to_int(true, false, from, reg, src)),
             IrType::I8 | IrType::I16 => {
-                self.emit_u32(enc_float_to_int(false, false, from, reg, FT0));
+                self.emit_u32(enc_float_to_int(false, false, from, reg, src));
                 self.emit_canonical(reg, IrType::I32);
                 let max = (1i64 << (to.bits() - 1)) - 1;
                 self.emit_clamp(reg, max, COND_GT);
                 self.emit_clamp(reg, -max - 1, COND_LT);
             }
             IrType::U8 | IrType::U16 => {
-                self.emit_u32(enc_float_to_int(true, false, from, reg, FT0));
+                self.emit_u32(enc_float_to_int(true, false, from, reg, src));
                 self.emit_clamp(reg, (1i64 << to.bits()) - 1, COND_HI);
             }
         }
         Ok(())
     }
 
-    pub(crate) fn emit_unop(&mut self, op: IrUnOp, ty: IrType, reg: u32) -> Result<(), String> {
+    pub(crate) fn emit_unop(
+        &mut self,
+        op: IrUnOp,
+        ty: IrType,
+        reg: u32,
+        src: u32,
+    ) -> Result<(), String> {
         match op {
-            IrUnOp::Neg if !ty.is_float() => self.emit_u32(enc_sub_reg(reg, XZR, reg)),
+            IrUnOp::Neg if !ty.is_float() => self.emit_u32(enc_sub_reg(reg, XZR, src)),
             IrUnOp::Not if !ty.is_float() => {
-                self.emit_u32(enc_cmp_imm(reg, 0));
+                self.emit_u32(enc_cmp_imm(src, 0));
                 self.emit_u32(enc_cset(reg, COND_EQ));
             }
-            IrUnOp::FNeg if ty == IrType::F64 => {
-                self.emit_u32(0xD241_0000 | ((reg & 31) << 5) | (reg & 31))
-            }
-            IrUnOp::FNeg if ty == IrType::F32 => {
-                self.emit_u32(0x5201_0000 | ((reg & 31) << 5) | (reg & 31))
+            IrUnOp::FNeg if ty.is_float() => {
+                self.emit_u32(0x1E21_4000 | ftype(ty) | ((src & 31) << 5) | (reg & 31))
             }
             _ => {
                 return Err(format!(
@@ -190,31 +195,48 @@ impl CodegenAArch64 {
         Ok(())
     }
 
-    fn emit_float_binop(&mut self, op: IrBinOp, ty: IrType, dst: u32, lhs: u32, rhs: u32) {
-        self.emit_u32(enc_fmov_from_gpr(FT0, lhs, ty));
-        self.emit_u32(enc_fmov_from_gpr(FT1, rhs, ty));
-        let (arith, cond) = match op {
-            IrBinOp::FAdd => (Some(0x1E20_2800), 0),
-            IrBinOp::FSub => (Some(0x1E20_3800), 0),
-            IrBinOp::FMul => (Some(0x1E20_0800), 0),
-            IrBinOp::FDiv => (Some(0x1E20_1800), 0),
-            IrBinOp::FEq => (None, COND_EQ),
-            IrBinOp::FNe => (None, COND_NE),
-            IrBinOp::FLt => (None, COND_MI),
-            IrBinOp::FLe => (None, COND_LS),
-            IrBinOp::FGt => (None, COND_GT),
-            _ => (None, COND_GE),
-        };
-        match arith {
-            Some(base) => {
-                self.emit_u32(enc_fbin(base, ty, FT0, FT0, FT1));
-                self.emit_u32(enc_fmov_to_gpr(dst, FT0, ty));
-            }
-            None => {
-                self.emit_u32(enc_fcmp(ty, FT0, FT1));
-                self.emit_u32(enc_cset(dst, cond));
-            }
+    pub(crate) fn emit_compare(&mut self, ty: IrType, lhs: u32, rhs: u32) {
+        if ty.is_float() {
+            self.emit_u32(enc_fcmp(ty, lhs, rhs));
+        } else {
+            self.emit_u32(enc_cmp_reg(lhs, rhs));
         }
+    }
+
+    pub(crate) fn try_immediate(
+        &mut self,
+        op: IrBinOp,
+        ty: IrType,
+        dst: u32,
+        lhs: u32,
+        rhs: Location,
+    ) -> bool {
+        let Location::Immediate(n) = rhs else {
+            return false;
+        };
+        let n = n as u32;
+        let inst = match op {
+            IrBinOp::Add | IrBinOp::WrappingAdd => enc_add_imm(dst, lhs, n, false),
+            IrBinOp::Sub | IrBinOp::WrappingSub => enc_sub_imm(dst, lhs, n, false),
+            IrBinOp::Shl | IrBinOp::Shr if n == 0 => enc_mov_reg(dst, lhs),
+            IrBinOp::Shl if n < 64 => enc_lsl_imm(dst, lhs, n),
+            IrBinOp::Shr if n < 64 => enc_lsr_imm(dst, lhs, n),
+            IrBinOp::Mul | IrBinOp::WrappingMul if n > 1 && n.is_power_of_two() => {
+                enc_lsl_imm(dst, lhs, n.trailing_zeros())
+            }
+            IrBinOp::BitAnd if n != 0 && n.wrapping_add(1).is_power_of_two() => {
+                0xD340_0000 | ((n.count_ones() - 1) << 10) | (lhs << 5) | dst
+            }
+            _ => {
+                let Some(cond) = comparison(op, ty).filter(|_| !op.is_float()) else {
+                    return false;
+                };
+                self.emit_u32(enc_cmp_imm(lhs, n));
+                enc_cset(dst, cond)
+            }
+        };
+        self.emit_u32(inst);
+        true
     }
 
     pub(crate) fn emit_ir_binop(
@@ -231,8 +253,9 @@ impl CodegenAArch64 {
                 op, ty
             ));
         }
-        if op.is_float() {
-            self.emit_float_binop(op, ty, dst, lhs, rhs);
+        if let Some(cond) = comparison(op, ty) {
+            self.emit_compare(ty, lhs, rhs);
+            self.emit_u32(enc_cset(dst, cond));
             return Ok(());
         }
         let u = ty.is_unsigned64();
@@ -256,18 +279,6 @@ impl CodegenAArch64 {
             IrBinOp::BitXor => self.emit_u32(enc_eor(dst, lhs, rhs)),
             IrBinOp::Shl => self.emit_u32(enc_lslv(dst, lhs, rhs)),
             IrBinOp::Shr => self.emit_u32(enc_lsrv(dst, lhs, rhs)),
-            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
-                let cond = match op {
-                    IrBinOp::Eq => COND_EQ,
-                    IrBinOp::Ne => COND_NE,
-                    IrBinOp::Lt => pick(COND_LT, COND_CC),
-                    IrBinOp::Le => pick(COND_LE, COND_LS),
-                    IrBinOp::Gt => pick(COND_GT, COND_HI),
-                    _ => pick(COND_GE, COND_CS),
-                };
-                self.emit_u32(enc_cmp_reg(lhs, rhs));
-                self.emit_u32(enc_cset(dst, cond));
-            }
             IrBinOp::Min => {
                 self.emit_u32(enc_cmp_reg(lhs, rhs));
                 self.emit_u32(enc_csel(dst, lhs, rhs, pick(COND_LE, COND_LS)));
@@ -286,19 +297,32 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_csel(X11, X12, X11, COND_VS));
                 self.emit_u32(enc_csel(dst, X11, XZR, COND_GT));
             }
-            IrBinOp::FAdd
-            | IrBinOp::FSub
-            | IrBinOp::FMul
-            | IrBinOp::FDiv
-            | IrBinOp::FEq
-            | IrBinOp::FNe
-            | IrBinOp::FLt
-            | IrBinOp::FLe
-            | IrBinOp::FGt
-            | IrBinOp::FGe => {
-                return Err(format!("codegen (aarch64): unhandled float op {:?}", op))
-            }
+            IrBinOp::FAdd => self.emit_u32(enc_fbin(0x1E20_2800, ty, dst, lhs, rhs)),
+            IrBinOp::FSub => self.emit_u32(enc_fbin(0x1E20_3800, ty, dst, lhs, rhs)),
+            IrBinOp::FMul => self.emit_u32(enc_fbin(0x1E20_0800, ty, dst, lhs, rhs)),
+            IrBinOp::FDiv => self.emit_u32(enc_fbin(0x1E20_1800, ty, dst, lhs, rhs)),
+            _ => unreachable!("comparison already emitted"),
         }
         Ok(())
     }
+}
+
+pub(crate) fn comparison(op: IrBinOp, ty: IrType) -> Option<u32> {
+    use IrBinOp::*;
+    let unsigned = ty.is_unsigned64();
+    Some(match op {
+        Eq | FEq => COND_EQ,
+        Ne | FNe => COND_NE,
+        Lt if unsigned => COND_CC,
+        Le if unsigned => COND_LS,
+        Gt if unsigned => COND_HI,
+        Ge if unsigned => COND_CS,
+        Lt => COND_LT,
+        Le => COND_LE,
+        Gt | FGt => COND_GT,
+        Ge | FGe => COND_GE,
+        FLt => COND_MI,
+        FLe => COND_LS,
+        _ => return None,
+    })
 }

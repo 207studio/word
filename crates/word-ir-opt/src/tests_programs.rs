@@ -73,7 +73,9 @@ fn optimizes_a_slot_accumulator_loop_without_changing_sums_output_or_overflow() 
     ];
     let slices: Vec<&[i64]> = args.iter().map(|a| &a[..]).collect();
     let opt = assert_same_behaviour(&accumulator_loop(), &slices);
-    assert_eq!((loads(&opt), stores(&opt)), (2, 2));
+    assert_eq!((loads(&opt), stores(&opt)), (0, 0));
+    assert!(opt.functions[0].slots.is_empty());
+    assert_eq!(opt.functions[0].blocks[1].params.len(), 2);
     assert_eq!(
         binops(&opt),
         vec![

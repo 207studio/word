@@ -54,8 +54,14 @@ fn forwards_and_drops_the_slot_for_every_naturally_typed_width() {
             vec![ty, PTR, ty],
         );
         let opt = check(&m, &unary_args(&samples));
-        assert!(insts(&opt).is_empty(), "{width:?}: {:?}", insts(&opt));
-        assert_eq!(returned(&opt), ValueId(0), "{width:?}");
+        assert!(opt.functions[0].slots.is_empty());
+        if width.bytes() < 8 && !ty.is_float() {
+            assert_eq!(insts(&opt), vec![cast(2, 0, ty, ty)], "{width:?}");
+            assert_eq!(returned(&opt), ValueId(2), "{width:?}");
+        } else {
+            assert!(insts(&opt).is_empty(), "{width:?}: {:?}", insts(&opt));
+            assert_eq!(returned(&opt), ValueId(0), "{width:?}");
+        }
     }
 }
 
@@ -165,7 +171,7 @@ fn a_store_through_an_unknown_pointer_blocks_forwarding() {
             body.push(store(2, 3));
         }
         body.push(load(5, 4));
-        single(&[WORD], WORD, &[8], body, 5, vec![WORD, WORD, PTR, WORD, PTR, WORD])
+        single(&[WORD], WORD, &[16], body, 5, vec![WORD, WORD, PTR, WORD, PTR, WORD])
     };
     let blocked = check(&program(true), &unary_args(&EDGES));
     assert_eq!(loads(&blocked), 1);
@@ -321,7 +327,7 @@ fn a_memmove_into_a_slot_is_observed_by_the_following_load() {
 }
 
 #[test]
-fn keeps_loop_loads_when_the_loop_body_stores_the_same_slot() {
+fn promotes_the_loop_carried_slot_beside_the_existing_counter() {
     let m = empty_module(vec![func(
         &[WORD],
         WORD,
@@ -377,7 +383,9 @@ fn keeps_loop_loads_when_the_loop_body_stores_the_same_slot() {
         ],
     )]);
     let opt = check(&m, &unary_args(&[0, 1, 2, 5, 9, -1, i64::MIN, i64::MAX]));
-    assert_eq!((loads(&opt), stores(&opt)), (2, 2));
+    assert_eq!((loads(&opt), stores(&opt)), (0, 0));
+    assert!(opt.functions[0].slots.is_empty());
+    assert_eq!(opt.functions[0].blocks[1].params.len(), 2);
     assert_eq!(run(&opt, &[3]), scalar(30));
 }
 
@@ -419,11 +427,13 @@ fn diamond_over_slot() -> IrModule {
 }
 
 #[test]
-fn does_not_forward_into_a_join_and_keeps_both_reaching_stores() {
+fn joins_both_reaching_stores_in_a_block_parameter() {
     let args = [[0, 10, 20], [1, 10, 20], [-1, 10, 20], [i64::MIN, 0, i64::MAX]];
     let slices: Vec<&[i64]> = args.iter().map(|a| &a[..]).collect();
     let opt = assert_same_behaviour(&diamond_over_slot(), &slices);
-    assert_eq!((loads(&opt), stores(&opt)), (1, 2));
+    assert_eq!((loads(&opt), stores(&opt)), (0, 0));
+    assert!(opt.functions[0].slots.is_empty());
+    assert_eq!(opt.functions[0].blocks[3].params, vec![(returned(&opt), WORD)]);
     assert_eq!(run(&opt, &[0, 10, 20]), scalar(10));
     assert_eq!(run(&opt, &[1, 10, 20]), scalar(20));
 }

@@ -970,3 +970,259 @@ fn source_program_threads_atomics_env_and_exit() {
         },
     );
 }
+
+#[test]
+fn parallel_loop_edges_preserve_registers_and_spills_across_wide_calls() {
+    use word_ir::regalloc::{CopyOp, Location};
+    use IrBinOp::{Add, Lt, WrappingAdd, WrappingMul};
+    use IrType::{F32, F64, I64};
+
+    let (mut main, _) = F::new(0, "main", None);
+    let (mut digest, _) = F::new(1, "digest", None);
+    let head = main.block();
+    let exit = main.block();
+    let buffer = main.slot(65544);
+    let base = digest.int(37);
+    let mut hash = digest.int(0);
+    let mut initial = Vec::new();
+    let mut values = Vec::new();
+    let mut final_values = Vec::new();
+    let types = [I64; 32].into_iter().chain([F64; 12]).chain([F32; 6]);
+    for (i, ty) in types.enumerate() {
+        let n = (i + 1) as i64;
+        let arg = if ty == I64 {
+            main.int(n)
+        } else {
+            let dst = main.value(ty);
+            let bits = if ty == F64 {
+                (n as f64).to_bits()
+            } else {
+                (n as f32).to_bits().into()
+            };
+            main.push(Inst::ConstFloat { dst, ty, bits });
+            dst
+        };
+        initial.push(arg);
+        let val = main.value(ty);
+        main.func.blocks[head.0 as usize].params.push((val, ty));
+        values.push(val);
+        let last = main.value(ty);
+        main.func.blocks[exit.0 as usize].params.push((last, ty));
+        final_values.push(last);
+
+        let val = digest.value(ty);
+        digest.func.params.push(IrParam::Scalar {
+            name: format!("p{i}"),
+            val,
+            ty,
+        });
+        let digit = if ty.is_float() {
+            let dst = digest.value(I64);
+            digest.push(Inst::Cast {
+                dst,
+                val,
+                from: ty,
+                to: I64,
+            });
+            dst
+        } else {
+            val
+        };
+        let product = digest.bin(WrappingMul, hash, base);
+        hash = digest.bin(WrappingAdd, product, digit);
+    }
+    digest.ret_val(hash);
+    let counter = main.value(I64);
+    main.func.blocks[head.0 as usize]
+        .params
+        .push((counter, I64));
+    initial.push(main.int(0));
+    main.term(Terminator::Jump {
+        target: head,
+        args: initial,
+    });
+    main.cur = head.0 as usize;
+    let mut rotated = values.clone();
+    rotated[..32].rotate_left(1);
+    rotated[32..44].rotate_right(1);
+    rotated[44..].swap(0, 5);
+    let result = main.call(1, &rotated);
+    main.store(buffer, 65536, result);
+    let one = main.int(1);
+    let next = main.bin(Add, counter, one);
+    let limit = main.int(4);
+    let cond = main.bin(Lt, next, limit);
+    rotated.push(next);
+    values.swap(0, 1);
+    values[2] = values[0];
+    values.swap(32, 33);
+    main.term(Terminator::Branch {
+        cond,
+        then_bb: head,
+        then_args: rotated.clone(),
+        else_bb: exit,
+        else_args: values,
+    });
+    main.cur = exit.0 as usize;
+    let last = main.call(1, &final_values);
+    let saved = main.load(buffer, 65536, MemWidth::I64);
+    let sum = main.bin(WrappingAdd, last, saved);
+    main.intr(K::IoPrintI64, &[sum]);
+    main.ret(0);
+
+    let layout = crate::FnLayout::build(&main.func, true).unwrap();
+    let a = &layout.allocation;
+    assert_eq!(a.used_gprs, (19..=28).collect::<Vec<_>>());
+    assert_eq!(a.used_fprs, (8..=15).collect::<Vec<_>>());
+    assert!(a.spills >= 32);
+    assert_eq!(
+        layout.frame_size as usize,
+        (65544 + (18 + a.spills) * 8).next_multiple_of(16)
+    );
+    let copies = a
+        .edge_copies(&main.func.blocks[head.0 as usize], &rotated)
+        .unwrap();
+    assert!(copies.iter().any(|op| matches!(
+        op,
+        CopyOp::SaveToScratch {
+            src: Location::Reg(_)
+        }
+    )));
+    assert!(copies.iter().any(|op| matches!(
+        op,
+        CopyOp::SaveToScratch {
+            src: Location::FReg(_)
+        }
+    )));
+    assert!(copies.iter().any(|op| matches!(
+        op,
+        CopyOp::Move {
+            src: Location::Stack(_),
+            dst: Location::Stack(_)
+        }
+    )));
+
+    let module = M::default().module(vec![main, digest]);
+    word_ir::verify_module(&module).unwrap();
+    let expected = word_ir_interp::interpret_entry(&module).unwrap();
+    both(
+        |_| module.clone(),
+        &[],
+        &[],
+        |os, out| {
+            assert_code(os, &out, 0);
+            assert_eq!(out.stdout, expected.stdout);
+        },
+    );
+}
+
+fn instruction_words(code: &[u8]) -> Vec<u32> {
+    let (words, tail) = code.as_chunks::<4>();
+    assert!(tail.is_empty());
+    words.iter().copied().map(u32::from_le_bytes).collect()
+}
+
+#[test]
+fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
+    let source = r#"
+        pub fn mix(seed: i64, n: i64, factor: i64, y: f64) -> i64 {
+            let a: i64 = seed;
+            let x: f64 = 0.0;
+            let i: i64 = 0;
+            while i < n {
+                a = wrapping_add(wrapping_mul(a, factor), seed);
+                a = a ^ (a >> 17);
+                x = x + y;
+                i = i + 1;
+            }
+            ret wrapping_add(a, x as i64);
+        }
+    "#;
+    let tokens = word_parse::lexer::tokenize(source).unwrap();
+    let prog = word_parse::parser::Parser::new(tokens)
+        .parse_program()
+        .unwrap();
+    let artifact = crate::compile_to_object_artifact(&prog).unwrap();
+    let words = instruction_words(&artifact.code);
+    let end = words
+        .iter()
+        .position(|w| w >> 25 == 0b0001011)
+        .expect("backedge");
+    let start = (end as i32 + ((words[end] << 6) as i32 >> 6)) as usize;
+    let body = &words[start..=end];
+    assert!(
+        body.iter().all(|w| w & 0x0A00_0000 != 0x0800_0000),
+        "memory access: {body:08x?}"
+    );
+    assert!(body
+        .windows(2)
+        .any(|p| p[0] & 0xFFE0_FC1F == 0xEB00_001F && p[1] >> 24 == 0x54));
+    assert!(body.iter().any(|w| w & 0xFFFF_FC00 == 0xD351_FC00));
+    assert!(body.iter().any(|w| w & 0xFFFF_FC00 == 0x9100_0400));
+    let madd = *body
+        .iter()
+        .find(|w| **w & 0xFFE0_8000 == 0x9B00_0000)
+        .expect("madd");
+    let fadd = *body
+        .iter()
+        .find(|w| **w & 0xFFE0_FC00 == 0x1E60_2800)
+        .expect("fadd");
+    assert!([0, 5, 10, 16]
+        .iter()
+        .all(|shift| (19..=28).contains(&((madd >> shift) & 31))));
+    assert!([0, 5, 16]
+        .iter()
+        .all(|shift| (8..=15).contains(&((fadd >> shift) & 31))));
+}
+
+#[test]
+fn narrow_and_float_memory_operands_use_allocated_registers() {
+    use word_ir::regalloc::Location;
+    let (mut f, arg) = F::new(0, "copy", Some(IrType::Ptr));
+    f.func.is_pub = true;
+    let addr = arg.unwrap();
+    let widths = [
+        (MemWidth::I8, IrType::I8, 0x3980_0000, 0x3900_0000),
+        (MemWidth::U8, IrType::U8, 0x3940_0000, 0x3900_0000),
+        (MemWidth::I16, IrType::I16, 0x7980_0000, 0x7900_0000),
+        (MemWidth::U16, IrType::U16, 0x7940_0000, 0x7900_0000),
+        (MemWidth::I32, IrType::I32, 0xB980_0000, 0xB900_0000),
+        (MemWidth::U32, IrType::U32, 0xB940_0000, 0xB900_0000),
+        (MemWidth::F32, IrType::F32, 0xBD40_0000, 0xBD00_0000),
+        (MemWidth::F64, IrType::F64, 0xFD40_0000, 0xFD00_0000),
+    ];
+    let mut pairs = Vec::new();
+    for (width, ty, load, store) in widths {
+        let val = f.value(ty);
+        f.push(Inst::Load {
+            dst: val,
+            addr,
+            offset: 0,
+            width,
+        });
+        f.push(Inst::Store {
+            val,
+            addr,
+            offset: width.bytes() as i32,
+            width,
+        });
+        pairs.push((val, load, store));
+    }
+    f.ret(1);
+    let layout = crate::FnLayout::build(&f.func, true).unwrap();
+    assert_eq!(layout.allocation.spills, 0);
+    assert_eq!(layout.frame_size, 32);
+    let reg = |v| match layout.loc(v).unwrap() {
+        Location::Reg(r) | Location::FReg(r) => u32::from(r),
+        other => panic!("unexpected location {other:?}"),
+    };
+    let module = M::default().module(vec![f]);
+    let art = apple_artifact(&module, ApplePlatform::MacOS).unwrap();
+    let words = instruction_words(&art.code);
+    for (v, load, store) in pairs {
+        let operands = (reg(addr) << 5) | reg(v);
+        assert!(words
+            .windows(2)
+            .any(|w| w == [load | operands, store | (1 << 10) | operands]));
+    }
+}

@@ -550,3 +550,137 @@ fn elf_accepts_float_narrow_and_stack_argument_programs() {
     assert_eq!(&elf[0..4], b"\x7fELF");
     assert_eq!(elf, compile_to_elf_arm64_bytes(&prog).expect("second run"));
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn shifted_add_and_indexed_load_keep_the_original_operands() {
+    let prog = parse(
+        r#"
+        pub extern "C" fn pick(view s: Slice<i64>, base: i64, delta: i64) -> i64 {
+            let i = base + (delta >> 1);
+            ret wrapping_add(s[i], base);
+        }
+        pub extern "C" fn shared(a: i64, b: i64) -> i64 {
+            let half = b >> 1;
+            ret wrapping_add(a, half) ^ half;
+        }
+        "#,
+    );
+    let driver = r#"
+#include "w.h"
+int main(void) {
+    int64_t words[] = {-17, 19, 23, -29, 31, -37, 41, 43};
+    for (int base = 0; base < 4; base++) {
+        for (int delta = 0; delta < 10; delta++) {
+            int half = delta / 2;
+            if (pick(words, 8, base, delta) != words[base + half] + base) return 1;
+            if (shared(base, delta) != ((base + half) ^ half)) return 2;
+        }
+    }
+    return 0;
+}
+"#;
+    assert!(link_and_run(&prog, driver).is_empty());
+    let artifact = word_codegen_aarch64::compile_to_object_artifact(&prog).unwrap();
+    let words = artifact.code.as_chunks::<4>().0;
+    let opcodes: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0x8B40_0400));
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0xF860_7800));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn conditional_updates_and_swaps_use_parallel_selects() {
+    let prog = parse(
+        r#"
+        pub extern "C" fn bounds(a: i64, b: i64, mid: i64, key: i64) -> i64 {
+            let lo = a;
+            let hi = b;
+            if mid < key { lo = wrapping_add(mid, 1); } else { hi = mid; }
+            ret wrapping_add(wrapping_mul(lo, 101), hi);
+        }
+        pub extern "C" fn exchange(a: i64, b: i64, flag: i64) -> i64 {
+            let left = a;
+            let right = b;
+            if flag < 0 { left = b; right = a; }
+            ret wrapping_add(wrapping_mul(left, 101), right);
+        }
+        "#,
+    );
+    let driver = r#"
+#include "w.h"
+int main(void) {
+    for (int m = -6; m <= 6; m++) {
+        for (int k = -8; k <= 8; k++) {
+            if (bounds(-7, 7, m, k) != (m < k ? (m + 1) * 101 + 7 : -707 + m)) return 1;
+            if (exchange(m, k, m) != (m < 0 ? k * 101 + m : m * 101 + k)) return 2;
+        }
+    }
+    return 0;
+}
+"#;
+    assert!(link_and_run(&prog, driver).is_empty());
+    let artifact = word_codegen_aarch64::compile_to_object_artifact(&prog).unwrap();
+    let words = artifact.code.as_chunks::<4>().0;
+    let opcodes: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_0C00 == 0x9A80_0400));
+    assert!(opcodes.iter().all(|w| w >> 24 != 0x54));
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn live_registers_survive_aligned_c_calls_with_repeated_arguments() {
+    let prog = parse(
+        r#"
+        extern "C" fn probe(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64,
+                            i: i64, j: i64, x: f64, y: f64, z: f64) -> i64;
+        pub extern "C" fn keep(n: i64, bits: f64, x: f64) -> f64 eff { ffi } {
+            let k = probe(n, n, n, n, n, n, n, n, n, 4095, x, x, x);
+            if k != n { ret 1.0; }
+            if x < 0.0 { ret -bits; }
+            ret bits;
+        }
+        pub extern "C" fn keep32(n: i64, bits: f32, x: f64) -> f32 eff { ffi } {
+            let k = probe(n, n, n, n, n, n, n, n, n, 4095, x, x, x);
+            if k != n { ret 1.0; }
+            ret -bits;
+        }
+        "#,
+    );
+    let driver = r#"
+#include <stdint.h>
+#include <string.h>
+#include "w.h"
+int64_t probe(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g,
+              int64_t h, int64_t i, int64_t j, double x, double y, double z) {
+    uintptr_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    if ((sp & 15) || j != 4095 || x != y || y != z) return 0;
+    if (a != b || b != c || c != d || d != e || e != f || f != g || g != h || h != i) return 0;
+    __asm__ volatile("movi v0.16b, #0\n movi v1.16b, #0\n movi v2.16b, #0" ::: "v0", "v1", "v2");
+    return i;
+}
+int main(void) {
+    const uint64_t inputs[] = {0x8000000000000000ULL, 0x7ff8000000000123ULL, 0x7ff0000000000456ULL};
+    for (int i = 0; i < 3; i++) {
+        double bits;
+        uint64_t got;
+        memcpy(&bits, inputs+i, 8);
+        double r = keep(23, bits, 3.5);
+        memcpy(&got, &r, 8);
+        if (got != inputs[i]) return 1;
+        r = keep(23, bits, -3.5);
+        memcpy(&got, &r, 8);
+        if (got != (inputs[i] ^ (1ULL << 63))) return 2;
+    }
+    uint32_t payload = 0x7f800123;
+    float bits;
+    memcpy(&bits, &payload, 4);
+    float r = keep32(37, bits, 3.5);
+    uint32_t got;
+    memcpy(&got, &r, 4);
+    return got == (payload ^ (1U << 31)) ? 0 : 3;
+}
+"#;
+    assert!(link_and_run(&prog, driver).is_empty());
+}

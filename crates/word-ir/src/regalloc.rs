@@ -1,0 +1,319 @@
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::cfg::Traversal;
+use crate::{BasicBlock, Inst, IrFunc, IrParam, ValueId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Location {
+    Reg(u8),
+    FReg(u8),
+    Stack(usize),
+    Immediate(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allocation {
+    locations: Vec<Option<Location>>,
+    pub spills: usize,
+    pub used_gprs: Vec<u8>,
+    pub used_fprs: Vec<u8>,
+}
+
+impl Allocation {
+    pub fn location(&self, value: ValueId) -> Option<Location> {
+        self.locations.get(value.0 as usize).copied().flatten()
+    }
+
+    pub fn edge_copies(
+        &self,
+        target: &BasicBlock,
+        args: &[ValueId],
+    ) -> Result<Vec<CopyOp>, String> {
+        if target.params.len() != args.len() {
+            return Err(format!(
+                "edge to bb{} passes {} args, expected {}",
+                target.id.0,
+                args.len(),
+                target.params.len()
+            ));
+        }
+        let location = |v: ValueId| {
+            self.location(v)
+                .ok_or_else(|| format!("missing allocation for v{}", v.0))
+        };
+        let mut copies = Vec::with_capacity(args.len());
+        for (&arg, &(param, _)) in args.iter().zip(&target.params) {
+            let src = location(arg)?;
+            let dst = location(param)?;
+            if src != dst {
+                copies.push((src, dst));
+            }
+        }
+        Ok(schedule_parallel_copies(&copies))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Interval {
+    value: usize,
+    start: usize,
+    end: usize,
+    use_depth: usize,
+    uses: usize,
+}
+
+impl Interval {
+    fn priority(self) -> (usize, usize, Reverse<usize>) {
+        (self.use_depth, self.uses, Reverse(self.end))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Point {
+    block: usize,
+    pos: usize,
+}
+
+fn intervals(
+    func: &IrFunc,
+    locations: &mut [Option<Location>],
+    encodable: impl Fn(i64) -> bool,
+) -> Vec<Interval> {
+    let cfg = Traversal::blocks(func);
+    let loop_depth = cfg.loop_depths();
+    let mut defs = vec![None; func.value_types.len()];
+    let mut uses = vec![Vec::new(); defs.len()];
+    for param in &func.params {
+        let mut define = |v: ValueId| defs[v.0 as usize] = Some((None, 0));
+        match *param {
+            IrParam::Scalar { val, .. } => define(val),
+            IrParam::AggPtr { ptr, .. } => define(ptr),
+            IrParam::Slice { ptr, len, .. } => {
+                define(ptr);
+                define(len);
+            }
+        }
+    }
+
+    let mut exits = vec![None; func.blocks.len()];
+    let unreachable = (0..func.blocks.len()).filter(|&b| !cfg.reachable(b));
+    let mut pos = 0;
+    for block in cfg.rpo.iter().copied().chain(unreachable) {
+        let bb = &func.blocks[block];
+        for &(value, _) in &bb.params {
+            defs[value.0 as usize] = Some((Some(block), pos));
+        }
+        for inst in &bb.insts {
+            pos += 1;
+            if let Inst::ConstInt { dst, val, .. } = *inst {
+                if encodable(val) {
+                    locations[dst.0 as usize] = Some(Location::Immediate(val));
+                    continue;
+                }
+            }
+            for value in inst.uses() {
+                uses[value.0 as usize].push(Point { block, pos });
+            }
+            for value in inst.defs() {
+                defs[value.0 as usize] = Some((Some(block), pos));
+            }
+        }
+        pos += 1;
+        let exit = Point { block, pos };
+        exits[block] = Some(exit);
+        for value in bb.term.uses() {
+            uses[value.0 as usize].push(exit);
+        }
+        pos += 1;
+    }
+
+    let mut ranges = Vec::new();
+    let mut live_in = vec![None; func.blocks.len()];
+    for (value, mut work) in uses.into_iter().enumerate() {
+        let Some((def_block, start)) = defs[value] else {
+            continue;
+        };
+        let mut range = Interval {
+            value,
+            start,
+            end: start,
+            use_depth: work.iter().map(|p| loop_depth[p.block]).max().unwrap_or(0),
+            uses: work.len(),
+        };
+        while let Some(point) = work.pop() {
+            range.start = range.start.min(point.pos);
+            range.end = range.end.max(point.pos);
+            let block = point.block;
+            if def_block == Some(block) || live_in[block] == Some(value) {
+                continue;
+            }
+            live_in[block] = Some(value);
+            for &pred in &cfg.preds[block] {
+                work.push(exits[pred].expect("reachable predecessor has an exit"));
+            }
+        }
+        ranges.push(range);
+    }
+    ranges.sort_unstable_by_key(|range| (range.start, range.value));
+    ranges
+}
+
+struct Bank {
+    free: BTreeSet<u8>,
+    active: Vec<(Interval, u8)>,
+}
+
+impl Bank {
+    fn new(pool: &[u8]) -> Self {
+        Self {
+            free: pool.iter().copied().collect(),
+            active: Vec::new(),
+        }
+    }
+
+    fn assign(&mut self, range: Interval, locations: &mut [Option<Location>]) -> Option<u8> {
+        self.active.retain(|&(other, reg)| {
+            if other.end < range.start {
+                self.free.insert(reg);
+                false
+            } else {
+                true
+            }
+        });
+        let reg = if let Some(reg) = self.free.pop_first() {
+            reg
+        } else {
+            let (idx, &(victim, reg)) = self
+                .active
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (other, _))| other.priority())?;
+            if victim.priority() >= range.priority() {
+                return None;
+            }
+            locations[victim.value] = None;
+            self.active.swap_remove(idx);
+            reg
+        };
+        self.active.push((range, reg));
+        Some(reg)
+    }
+}
+
+pub fn allocate(func: &IrFunc, callee_saved_gprs: &[u8], callee_saved_fprs: &[u8]) -> Allocation {
+    allocate_with_immediates(func, callee_saved_gprs, callee_saved_fprs, |_| false)
+}
+
+pub fn allocate_with_immediates(
+    func: &IrFunc,
+    callee_saved_gprs: &[u8],
+    callee_saved_fprs: &[u8],
+    encodable: impl Fn(i64) -> bool,
+) -> Allocation {
+    let mut locations = vec![None; func.value_types.len()];
+    let ranges = intervals(func, &mut locations, encodable);
+    let mut gprs = Bank::new(callee_saved_gprs);
+    let mut fprs = Bank::new(callee_saved_fprs);
+    for &range in &ranges {
+        locations[range.value] = if func.value_types[range.value].is_float() {
+            fprs.assign(range, &mut locations).map(Location::FReg)
+        } else {
+            gprs.assign(range, &mut locations).map(Location::Reg)
+        };
+    }
+
+    let mut used_gprs = BTreeSet::new();
+    let mut used_fprs = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    let mut free = BTreeSet::new();
+    let mut spills = 0;
+    for range in ranges {
+        match locations[range.value] {
+            Some(Location::Reg(reg)) => {
+                used_gprs.insert(reg);
+            }
+            Some(Location::FReg(reg)) => {
+                used_fprs.insert(reg);
+            }
+            None => {
+                while let Some(&(end, slot)) = active.first() {
+                    if end >= range.start {
+                        break;
+                    }
+                    active.pop_first();
+                    free.insert(slot);
+                }
+                let slot = free.pop_first().unwrap_or_else(|| {
+                    spills += 1;
+                    spills - 1
+                });
+                active.insert((range.end, slot));
+                locations[range.value] = Some(Location::Stack(slot));
+            }
+            Some(Location::Stack(_) | Location::Immediate(_)) => unreachable!(),
+        }
+    }
+    Allocation {
+        locations,
+        spills,
+        used_gprs: used_gprs.into_iter().collect(),
+        used_fprs: used_fprs.into_iter().collect(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOp {
+    Move { src: Location, dst: Location },
+    SaveToScratch { src: Location },
+    RestoreFromScratch { dst: Location },
+}
+
+pub(crate) fn schedule_parallel_copies(src_dst: &[(Location, Location)]) -> Vec<CopyOp> {
+    if let &[(src, dst)] = src_dst {
+        return if src == dst {
+            vec![]
+        } else {
+            vec![CopyOp::Move { src, dst }]
+        };
+    }
+    let mut pending = BTreeMap::new();
+    let mut readers = BTreeMap::new();
+    for &(src, dst) in src_dst {
+        if let Some(old) = pending.insert(dst, src) {
+            assert_eq!(old, src, "conflicting parallel copy destinations");
+        } else if src != dst {
+            *readers.entry(src).or_insert(0usize) += 1;
+        }
+    }
+    pending.retain(|dst, src| dst != src);
+    let mut ready: BTreeSet<_> = pending
+        .keys()
+        .copied()
+        .filter(|dst| !readers.contains_key(dst))
+        .collect();
+    let mut ops = Vec::with_capacity(pending.len());
+    while let Some(dst) = ready.pop_first() {
+        let src = pending.remove(&dst).expect("ready copy");
+        ops.push(CopyOp::Move { src, dst });
+        let count = readers.get_mut(&src).expect("pending reader");
+        *count -= 1;
+        if *count == 0 && pending.contains_key(&src) {
+            ready.insert(src);
+        }
+    }
+    while let Some(&start) = pending.keys().next() {
+        ops.push(CopyOp::SaveToScratch { src: start });
+        let mut dst = start;
+        loop {
+            let src = pending.remove(&dst).expect("remaining copies form cycles");
+            if src == start {
+                ops.push(CopyOp::RestoreFromScratch { dst });
+                break;
+            }
+            ops.push(CopyOp::Move { src, dst });
+            dst = src;
+        }
+    }
+    ops
+}

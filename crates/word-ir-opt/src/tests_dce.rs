@@ -130,7 +130,7 @@ fn keeps_the_trapping_condition_of_a_branch_with_identical_targets() {
 }
 
 #[test]
-fn keeps_loads_calls_and_intrinsics_whose_results_are_unused() {
+fn keeps_the_inlined_effect_between_the_clock_and_faulting_load() {
     let main = func(
         &[WORD],
         WORD,
@@ -160,7 +160,13 @@ fn keeps_loads_calls_and_intrinsics_whose_results_are_unused() {
     );
     let m = empty_module(vec![main, named(printer, 1, "printer")]);
     let opt = check(&m, &unary_args(&EDGES));
-    assert_eq!(insts(&opt), insts(&m));
+    let effects = insts(&opt);
+    assert_eq!(effects.len(), 4);
+    assert_eq!(&effects[..2], &insts(&m)[..2]);
+    assert!(matches!(&effects[2], Inst::Intrinsic {
+        kind: IntrinsicKind::IoPrintI64, dst: Some(_), args, ..
+    } if args == &[word_ir::ValueId(0)]));
+    assert_eq!(effects[3], insts(&m)[3]);
     assert!(run(&opt, &[1]).is_err(), "null load must still fault");
 }
 

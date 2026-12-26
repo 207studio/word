@@ -4,6 +4,7 @@ mod os;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
+use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location};
 use word_ir::{
     FuncId, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy, IrType, MemWidth,
     Terminator, ValueId,
@@ -34,16 +35,24 @@ struct Reg {
     ext: bool,
 }
 
+impl Reg {
+    fn gpr(id: u8) -> Self {
+        Self { code: id & 7, ext: id >= 8 }
+    }
+}
+
+const CALLEE_SAVED: &[u8] = &[3, 7, 6, 12, 13, 14, 15];
 const RAX: Reg = Reg { code: 0, ext: false };
 const RCX: Reg = Reg { code: 1, ext: false };
 const RDX: Reg = Reg { code: 2, ext: false };
 const RBX: Reg = Reg { code: 3, ext: false };
 const RSP: Reg = Reg { code: 4, ext: false };
-const RBP: Reg = Reg { code: 5, ext: false };
 const RSI: Reg = Reg { code: 6, ext: false };
 const RDI: Reg = Reg { code: 7, ext: false };
 const R8: Reg = Reg { code: 0, ext: true };
 const R9: Reg = Reg { code: 1, ext: true };
+const R10: Reg = Reg { code: 2, ext: true };
+const R11: Reg = Reg { code: 3, ext: true };
 const R12: Reg = Reg { code: 4, ext: true };
 
 const ABI_ARG_REGS: [Reg; 4] = [RCX, RDX, R8, R9];
@@ -119,6 +128,8 @@ pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
 }
 
 pub fn compile_ir_to_pe64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+    word_ir::verify_module(module)
+        .map_err(|errors| format!("codegen (pe64): invalid IR: {}", errors.join("\n")))?;
     CodegenPe64::compile_module(module)
 }
 
@@ -127,88 +138,130 @@ pub fn compile_to_pe64(prog: &Program, path: &str) -> Result<(), String> {
     fs::write(path, &bytes).map_err(|e| format!("failed to write {}: {}", path, e))
 }
 
+struct StackFrame {
+    saved: Vec<Reg>,
+    size: u32,
+}
+
+impl StackFrame {
+    fn new(saved: Vec<Reg>, locals: u32) -> Result<Self, String> {
+        let header = 8 + saved.len() as u32 * 8;
+        let size = if locals == 0 && saved.is_empty() {
+            0
+        } else {
+            let total = locals.checked_add(header).ok_or_else(frame_overflow)?;
+            align_up_u32(total, 16)? - 8
+        };
+        if size > i32::MAX as u32 {
+            return Err(frame_overflow());
+        }
+        Ok(Self { saved, size })
+    }
+
+    fn local_bytes(&self) -> u32 {
+        self.size - self.saved.len() as u32 * 8
+    }
+}
+
+fn frame_overflow() -> String {
+    "codegen (pe64): stack frame overflow".to_string()
+}
+
+fn stack_bytes(slots: usize) -> Result<u32, String> {
+    u32::try_from(slots)
+        .ok()
+        .and_then(|count| count.checked_mul(8))
+        .ok_or_else(frame_overflow)
+}
+
+fn call_slots(inst: &Inst) -> usize {
+    match inst {
+        Inst::Call { args, sret, .. } => (args.len() + usize::from(sret.is_some())).max(4),
+        Inst::ExternCall { args, .. } => args.len().max(4),
+        Inst::Intrinsic {
+            kind: IntrinsicKind::Trap
+                | IntrinsicKind::MemMove
+                | IntrinsicKind::AtomicLoad
+                | IntrinsicKind::AtomicStore
+                | IntrinsicKind::AtomicCas
+                | IntrinsicKind::AtomicFetchAdd,
+            ..
+        } => 0,
+        Inst::Intrinsic { .. } => 4,
+        _ => 0,
+    }
+}
+
 struct FnLayout {
-    val_disps: Vec<i32>,
+    allocation: Allocation,
+    spill_base: i32,
     slot_disps: Vec<i32>,
     sret_disp: Option<i32>,
-    edge_scratch_disp: i32,
-    frame_size: u32,
+    frame: StackFrame,
 }
 
 impl FnLayout {
     fn build(func: &IrFunc) -> Result<Self, String> {
-        let mut next_offset: i32 = 0;
-
+        let allocation =
+            allocate_with_immediates(func, CALLEE_SAVED, &[], |v| i32::try_from(v).is_ok());
+        let call_space = stack_bytes(
+            func.blocks.iter().flat_map(|bb| &bb.insts).map(call_slots).max().unwrap_or(0),
+        )?;
+        let mut offset = call_space
+            .checked_add(stack_bytes(allocation.spills)?)
+            .ok_or_else(frame_overflow)?;
         let sret_disp = if matches!(func.ret_ty, IrRetTy::SRet(_)) {
-            next_offset = next_offset
-                .checked_sub(8)
-                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
-            Some(next_offset)
+            let disp = offset as i32;
+            offset = offset.checked_add(8).ok_or_else(frame_overflow)?;
+            Some(disp)
         } else {
             None
         };
 
-        let mut val_disps = Vec::with_capacity(func.value_types.len());
-        for _ in 0..func.value_types.len() {
-            next_offset = next_offset
-                .checked_sub(8)
-                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
-            val_disps.push(next_offset);
-        }
-
         let mut slot_disps = Vec::with_capacity(func.slots.len());
         for slot in &func.slots {
-            let size = slot.size.max(1);
-            let align = slot.align.max(1);
-            next_offset = next_offset
-                .checked_sub(size)
-                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
-            next_offset &= !(align - 1);
-            slot_disps.push(next_offset);
+            let align = slot.align.max(1) as u32;
+            if !align.is_power_of_two() {
+                return Err(format!("codegen (pe64): invalid slot alignment {align}"));
+            }
+            offset = align_up_u32(offset, align.min(16))?
+                .checked_add(align.saturating_sub(16))
+                .ok_or_else(frame_overflow)?;
+            slot_disps.push(offset as i32);
+            offset = offset.checked_add(slot.size.max(1) as u32).ok_or_else(frame_overflow)?;
         }
 
-        let max_block_params = func
-            .blocks
-            .iter()
-            .map(|b| b.params.len())
-            .max()
-            .unwrap_or(0);
-        let edge_scratch_disp = if max_block_params > 1 {
-            let bytes = i32::try_from(max_block_params)
-                .ok()
-                .and_then(|n| n.checked_mul(8))
-                .ok_or_else(|| "codegen (pe64): edge scratch overflow".to_string())?;
-            next_offset = next_offset
-                .checked_sub(bytes)
-                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?;
-            next_offset &= !7;
-            next_offset
-        } else {
-            0
-        };
-
-        let raw = u32::try_from(
-            next_offset
-                .checked_neg()
-                .ok_or_else(|| "codegen (pe64): stack frame overflow".to_string())?,
-        )
-        .map_err(|_| "codegen (pe64): stack frame overflow".to_string())?;
-        let frame_size = align_up_u32(raw, 16)?;
-
+        let saved = allocation.used_gprs.iter().copied().map(Reg::gpr).collect();
         Ok(Self {
-            val_disps,
+            allocation,
+            spill_base: call_space as i32,
             slot_disps,
             sret_disp,
-            edge_scratch_disp,
-            frame_size,
+            frame: StackFrame::new(saved, offset)?,
         })
     }
 
-    fn val_disp(&self, v: ValueId) -> Result<i32, String> {
-        self.val_disps
-            .get(v.0 as usize)
-            .copied()
+    fn location(&self, v: ValueId) -> Result<Location, String> {
+        self.allocation.location(v)
             .ok_or_else(|| format!("codegen (pe64): invalid ValueId({})", v.0))
+    }
+
+    fn output(&self, v: ValueId) -> Result<Reg, String> {
+        match self.location(v)? {
+            Location::Reg(id) => Ok(Reg::gpr(id)),
+            Location::Stack(_) => Ok(RAX),
+            _ => Err(format!("codegen (pe64): invalid result location for v{}", v.0)),
+        }
+    }
+
+    fn spill_disp(&self, slot: usize) -> i32 {
+        self.spill_base + slot as i32 * 8
+    }
+
+    fn incoming_disp(&self, slot: usize) -> Result<i32, String> {
+        let arg_offset = stack_bytes(slot)?;
+        let disp = (self.frame.size + 8).checked_add(arg_offset).ok_or_else(frame_overflow)?;
+        i32::try_from(disp).map_err(|_| frame_overflow())
     }
 
     fn slot_disp(&self, s: word_ir::SlotId) -> Result<i32, String> {
@@ -433,33 +486,27 @@ impl CodegenPe64 {
 
         let layout = FnLayout::build(func)?;
 
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        if layout.frame_size > 0 {
-            self.emit_alloc_stack(layout.frame_size);
-        }
+        self.emit_prologue(&layout.frame);
 
         let mut abi_slot: usize = 0;
         if let Some(sret_disp) = layout.sret_disp {
-            self.emit_store_rbp(sret_disp, ABI_ARG_REGS[0], 8);
+            self.emit_store_reg_disp(RSP, sret_disp, RCX, MemWidth::I64);
             abi_slot = 1;
         }
         for param in &func.params {
             match *param {
                 IrParam::Scalar { val, ty, .. } => {
-                    if func.is_extern_c && ty.is_float() {
-                        self.emit_store_incoming_float(abi_slot, val, ty, &layout)?;
-                    } else {
-                        self.emit_store_incoming_abi_slot(abi_slot, val, &layout)?;
-                    }
+                    let c_ty = func.is_extern_c.then_some(ty);
+                    self.emit_incoming(abi_slot, val, c_ty, &layout)?;
                     abi_slot += 1;
                 }
                 IrParam::AggPtr { ptr, .. } => {
-                    self.emit_store_incoming_abi_slot(abi_slot, ptr, &layout)?;
+                    self.emit_incoming(abi_slot, ptr, None, &layout)?;
                     abi_slot += 1;
                 }
                 IrParam::Slice { ptr, len, .. } => {
-                    self.emit_store_incoming_abi_slot(abi_slot, ptr, &layout)?;
-                    self.emit_store_incoming_abi_slot(abi_slot + 1, len, &layout)?;
+                    self.emit_incoming(abi_slot, ptr, None, &layout)?;
+                    self.emit_incoming(abi_slot + 1, len, None, &layout)?;
                     abi_slot += 2;
                 }
             }
@@ -497,60 +544,32 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    fn emit_store_incoming_abi_slot(
+    fn emit_incoming(
         &mut self,
-        slot_idx: usize,
-        dst_val: ValueId,
+        slot: usize,
+        val: ValueId,
+        c_ty: Option<IrType>,
         layout: &FnLayout,
     ) -> Result<(), String> {
-        let dst_disp = layout.val_disp(dst_val)?;
-        if slot_idx < ABI_ARG_REGS.len() {
-            self.emit_store_rbp(dst_disp, ABI_ARG_REGS[slot_idx], 8);
-        } else {
-            let caller_disp = 16i32
-                .checked_add(
-                    i32::try_from(slot_idx)
-                        .ok()
-                        .and_then(|s| s.checked_mul(8))
-                        .ok_or_else(|| "codegen (pe64): ABI arg offset overflow".to_string())?,
-                )
-                .ok_or_else(|| "codegen (pe64): ABI arg offset overflow".to_string())?;
-            self.emit_load_rbp(RAX, caller_disp, 8);
-            self.emit_store_rbp(dst_disp, RAX, 8);
-        }
-        Ok(())
-    }
-
-    fn emit_store_incoming_float(
-        &mut self,
-        slot_idx: usize,
-        dst_val: ValueId,
-        ty: IrType,
-        layout: &FnLayout,
-    ) -> Result<(), String> {
-        let dst_disp = layout.val_disp(dst_val)?;
-        if slot_idx < ABI_ARG_REGS.len() {
-            let modrm = 0xc0 | ((slot_idx as u8) << 3);
-            if ty == IrType::F32 {
-                self.emit(&[0x66, 0x0f, 0x7e, modrm]);
-            } else {
+        let dst = layout.output(val)?;
+        let src = if let Some(&reg) = ABI_ARG_REGS.get(slot) {
+            if c_ty.is_some_and(IrType::is_float) {
+                let modrm = 0xc0 | ((slot as u8) << 3);
                 self.emit(&[0x66, 0x48, 0x0f, 0x7e, modrm]);
+                RAX
+            } else {
+                reg
             }
         } else {
-            let caller_disp = i32::try_from(slot_idx)
-                .ok()
-                .and_then(|s| s.checked_mul(8))
-                .and_then(|s| s.checked_add(16))
-                .ok_or_else(|| "codegen (pe64): ABI arg offset overflow".to_string())?;
-            let width = if ty == IrType::F32 {
-                MemWidth::F32
-            } else {
-                MemWidth::F64
-            };
-            self.emit_load_reg_disp(RAX, RBP, caller_disp, width);
+            self.emit_load_reg_disp(dst, RSP, layout.incoming_disp(slot)?, MemWidth::I64);
+            dst
+        };
+        if let Some(ty) = c_ty {
+            self.emit_canonical(dst, src, ty);
+            self.emit_store_val(val, dst, layout)
+        } else {
+            self.emit_store_val(val, src, layout)
         }
-        self.emit_store_rbp(dst_disp, RAX, 8);
-        Ok(())
     }
 
     fn emit_export_float_return(&mut self, func: &IrFunc) {
@@ -575,68 +594,64 @@ impl CodegenPe64 {
         &mut self,
         func: &IrFunc,
         args: &[ValueId],
+        sret: Option<ValueId>,
         layout: &FnLayout,
-    ) -> Result<u32, String> {
-        let alloc_slots = (args.len().max(ABI_ARG_REGS.len()) + 1) & !1;
-        let alloc_bytes = alloc_slots
-            .checked_mul(8)
-            .and_then(|b| u32::try_from(b).ok())
-            .ok_or_else(|| "codegen (pe64): call frame size overflow".to_string())?;
-
-        self.emit_alloc_stack(alloc_bytes);
-
-        for (idx, &arg) in args.iter().enumerate().skip(ABI_ARG_REGS.len()) {
-            let stack_off = i32::try_from(idx * 8)
-                .map_err(|_| "codegen (pe64): stack arg offset overflow".to_string())?;
-            self.emit_load_val(RAX, arg, layout)?;
-            self.emit_store_reg_disp(RSP, stack_off, RAX, MemWidth::I64);
-        }
-        for (idx, (&arg, &reg)) in args.iter().zip(ABI_ARG_REGS.iter()).enumerate() {
-            if Self::value_type(func, arg)?.is_float() {
-                let disp = layout.val_disp(arg)?;
-                self.emit(&[0xf3, 0x0f, 0x7e, 0x85 | ((idx as u8) << 3)]);
-                self.emit_i32(disp);
+    ) -> Result<(), String> {
+        for (idx, arg) in sret.into_iter().chain(args.iter().copied()).enumerate() {
+            if let Some(&reg) = ABI_ARG_REGS.get(idx) {
+                self.emit_load_val(reg, arg, layout)?;
+                if Self::value_type(func, arg)?.is_float() {
+                    self.emit(&[
+                        0x66, rex(true, false, false, reg.ext), 0x0f, 0x6e,
+                        0xc0 | ((idx as u8) << 3) | reg.code,
+                    ]);
+                }
+            } else {
+                let src = self.emit_input(arg, RAX, layout)?;
+                self.emit_store_reg_disp(RSP, (idx * 8) as i32, src, MemWidth::I64);
             }
-            self.emit_load_val(reg, arg, layout)?;
         }
-        Ok(alloc_bytes)
+        Ok(())
     }
 
     fn compile_inst(&mut self, func: &IrFunc, inst: &Inst, layout: &FnLayout) -> Result<(), String> {
         match inst {
             Inst::ConstInt { dst, val, .. } => {
-                self.emit_mov_rax_imm64(*val);
-                self.emit_store_val(*dst, RAX, layout)?;
+                if !matches!(layout.location(*dst)?, Location::Immediate(_)) {
+                    let out = layout.output(*dst)?;
+                    self.emit_mov_reg_imm64(out, *val);
+                    self.emit_store_val(*dst, out, layout)?;
+                }
             }
             Inst::StrPtr { dst, str_id } => {
                 let roff = *self
                     .str_offsets
                     .get(str_id.0 as usize)
                     .ok_or_else(|| format!("codegen (pe64): invalid StrId({})", str_id.0))?;
-                self.emit_lea_str(RAX, roff);
-                self.emit_store_val(*dst, RAX, layout)?;
+                let out = layout.output(*dst)?;
+                self.emit_lea_str(out, roff);
+                self.emit_store_val(*dst, out, layout)?;
             }
             Inst::BinOp { dst, op, lhs, rhs } => {
                 let ty = Self::value_type(func, *lhs)?;
-                self.emit_load_val(RAX, *lhs, layout)?;
-                self.emit_load_val(RCX, *rhs, layout)?;
-                self.emit_binop(*op, ty)?;
-                self.emit_store_val(*dst, RAX, layout)?;
+                self.emit_binop(*op, ty, *dst, *lhs, *rhs, layout)?;
             }
             Inst::UnOp { dst, op, val } => {
                 let ty = Self::value_type(func, *val)?;
-                self.emit_load_val(RAX, *val, layout)?;
-                self.emit_unop(*op, ty)?;
-                self.emit_store_val(*dst, RAX, layout)?;
+                self.emit_unop(*op, ty, *dst, *val, layout)?;
             }
             Inst::ConstFloat { dst, bits, .. } => {
                 self.emit_mov_rax_imm64(*bits as i64);
                 self.emit_store_val(*dst, RAX, layout)?;
             }
             Inst::Cast { dst, val, from, to } => {
-                self.emit_load_val(RAX, *val, layout)?;
-                self.emit_cast(*from, *to)?;
-                self.emit_store_val(*dst, RAX, layout)?;
+                if !from.is_float() && !to.is_float() {
+                    self.emit_int_cast(*dst, *val, *to, layout)?;
+                } else {
+                    self.emit_load_val(RAX, *val, layout)?;
+                    self.emit_float_cast(*from, *to)?;
+                    self.emit_store_val(*dst, RAX, layout)?;
+                }
             }
             Inst::ExternCall {
                 dst,
@@ -667,38 +682,42 @@ impl CodegenPe64 {
                         ));
                     }
                 }
-                let alloc_bytes = self.emit_call_args(func, args, layout)?;
+                self.emit_call_args(func, args, None, layout)?;
                 self.emit_import_call(MSVCRT, name);
-                self.emit_add_rsp_imm(alloc_bytes);
                 if let Some(d) = dst {
                     if ret_ty.is_float() {
                         self.emit_xmm0_to_rax(*ret_ty);
                     } else {
-                        self.emit_canonical(*ret_ty);
+                        self.emit_canonical(RAX, RAX, *ret_ty);
                     }
                     self.emit_store_val(*d, RAX, layout)?;
                 }
             }
             Inst::MaskU8 { dst, val } => {
-                self.emit_load_val(RAX, *val, layout)?;
-                self.emit(&[0x0f, 0xb6, 0xc0]);
-                self.emit_store_val(*dst, RAX, layout)?;
+                self.emit_int_cast(*dst, *val, IrType::U8, layout)?;
             }
             Inst::FuncAddr { dst, func: target } => {
-                self.emit_func_addr(*target);
-                self.emit_store_val(*dst, RAX, layout)?;
+                let out = layout.output(*dst)?;
+                self.emit_lea_code(out, CallTarget::Func(*target));
+                self.emit_store_val(*dst, out, layout)?;
             }
             Inst::SlotAddr { dst, slot } => {
                 let disp = layout.slot_disp(*slot)?;
-                self.emit_lea_rbp(RAX, disp);
-                self.emit_store_val(*dst, RAX, layout)?;
+                let out = layout.output(*dst)?;
+                self.emit_lea_disp(out, RSP, disp);
+                let align = func.slots[slot.0 as usize].align;
+                if align > 16 {
+                    self.emit_alu_imm(0x21, out, -align);
+                }
+                self.emit_store_val(*dst, out, layout)?;
             }
             Inst::SRetAddr { dst } => {
                 let sret_disp = layout.sret_disp.ok_or_else(|| {
                     "codegen (pe64): SRetAddr in function without SRet return".to_string()
                 })?;
-                self.emit_load_rbp(RAX, sret_disp, 8);
-                self.emit_store_val(*dst, RAX, layout)?;
+                let out = layout.output(*dst)?;
+                self.emit_load_reg_disp(out, RSP, sret_disp, MemWidth::I64);
+                self.emit_store_val(*dst, out, layout)?;
             }
             Inst::Load {
                 dst,
@@ -706,9 +725,10 @@ impl CodegenPe64 {
                 offset,
                 width,
             } => {
-                self.emit_load_val(RCX, *addr, layout)?;
-                self.emit_load_reg_disp(RAX, RCX, *offset, *width);
-                self.emit_store_val(*dst, RAX, layout)?;
+                let base = self.emit_input(*addr, RCX, layout)?;
+                let out = layout.output(*dst)?;
+                self.emit_load_reg_disp(out, base, *offset, *width);
+                self.emit_store_val(*dst, out, layout)?;
             }
             Inst::Store {
                 addr,
@@ -716,18 +736,18 @@ impl CodegenPe64 {
                 val,
                 width,
             } => {
-                self.emit_load_val(RCX, *addr, layout)?;
-                self.emit_load_val(RAX, *val, layout)?;
-                self.emit_store_reg_disp(RCX, *offset, RAX, *width);
+                let base = self.emit_input(*addr, RCX, layout)?;
+                let src = self.emit_input(*val, RAX, layout)?;
+                self.emit_store_reg_disp(base, *offset, src, *width);
             }
             Inst::MemCopy { dst, src, size } => {
                 if *size < 0 {
                     return Err(format!("codegen (pe64): negative MemCopy size {}", size));
                 }
                 if *size > 0 {
-                    self.emit_load_val(RCX, *dst, layout)?;
-                    self.emit_load_val(RDX, *src, layout)?;
-                    self.emit_overlap_safe_memcpy(*size)?;
+                    let to = self.emit_input(*dst, RCX, layout)?;
+                    let from = self.emit_input(*src, RDX, layout)?;
+                    self.emit_overlap_safe_memcpy(to, from, *size)?;
                 }
             }
             Inst::MemZero { dst, size } => {
@@ -735,8 +755,8 @@ impl CodegenPe64 {
                     return Err(format!("codegen (pe64): negative MemZero size {}", size));
                 }
                 if *size > 0 {
-                    self.emit_load_val(RCX, *dst, layout)?;
-                    self.emit_memzero(*size)?;
+                    let to = self.emit_input(*dst, RCX, layout)?;
+                    self.emit_memzero(to, *size)?;
                 }
             }
             Inst::Call {
@@ -746,16 +766,8 @@ impl CodegenPe64 {
                 args,
                 sret,
             } => {
-                let mut abi_args = Vec::with_capacity(args.len() + usize::from(sret.is_some()));
-                if let Some(sv) = sret {
-                    abi_args.push(*sv);
-                }
-                abi_args.extend_from_slice(args);
-
-                let alloc_bytes = self.emit_call_args(func, &abi_args, layout)?;
-
+                self.emit_call_args(func, args, *sret, layout)?;
                 self.emit_call_target(CallTarget::Func(*callee));
-                self.emit_add_rsp_imm(alloc_bytes);
 
                 if let Some(d) = dst {
                     self.emit_store_val(*d, RAX, layout)?;
@@ -798,36 +810,28 @@ impl CodegenPe64 {
                         args.len()
                     ));
                 }
-                self.emit_sub_rsp_imm(32);
                 self.emit_mov_reg_imm64(RCX, 1);
                 self.emit_load_val(RDX, args[0], layout)?;
                 self.emit_load_val(R8, args[1], layout)?;
                 self.emit_call_target(CallTarget::WinWrite);
-                self.emit_add_rsp_imm(32);
             }
             IntrinsicKind::IoWrite => match args.len() {
                 1 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_mov_reg_imm64(RDX, 0);
                     self.emit_call_target(CallTarget::PrintI64);
-                    self.emit_add_rsp_imm(32);
                 }
                 2 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_mov_reg_imm64(RCX, 1);
                     self.emit_load_val(RDX, args[0], layout)?;
                     self.emit_load_val(R8, args[1], layout)?;
                     self.emit_call_target(CallTarget::WinWrite);
-                    self.emit_add_rsp_imm(32);
                 }
                 3 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_load_val(RDX, args[1], layout)?;
                     self.emit_load_val(R8, args[2], layout)?;
                     self.emit_call_target(CallTarget::WinWrite);
-                    self.emit_add_rsp_imm(32);
                 }
                 n => {
                     return Err(format!(
@@ -838,18 +842,14 @@ impl CodegenPe64 {
             },
             IntrinsicKind::IoPrintI64 => match args.len() {
                 1 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_mov_reg_imm64(RDX, 0);
                     self.emit_call_target(CallTarget::PrintI64);
-                    self.emit_add_rsp_imm(32);
                 }
                 2 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_load_val(RDX, args[1], layout)?;
                     self.emit_call_target(CallTarget::PrintI64);
-                    self.emit_add_rsp_imm(32);
                 }
                 n => {
                     return Err(format!(
@@ -860,18 +860,14 @@ impl CodegenPe64 {
             },
             IntrinsicKind::IoPrintln => match args.len() {
                 1 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_mov_reg_imm64(RDX, 1);
                     self.emit_call_target(CallTarget::PrintI64);
-                    self.emit_add_rsp_imm(32);
                 }
                 2 => {
-                    self.emit_sub_rsp_imm(32);
                     self.emit_load_val(RCX, args[0], layout)?;
                     self.emit_load_val(RDX, args[1], layout)?;
                     self.emit_call_target(CallTarget::WinWriteln);
-                    self.emit_add_rsp_imm(32);
                 }
                 n => {
                     return Err(format!(
@@ -887,9 +883,7 @@ impl CodegenPe64 {
                         args.len()
                     ));
                 }
-                self.emit_sub_rsp_imm(32);
                 self.emit_call_target(CallTarget::WinQpc);
-                self.emit_add_rsp_imm(32);
             }
             IntrinsicKind::MemAlloc => {
                 if args.len() != 1 {
@@ -898,10 +892,8 @@ impl CodegenPe64 {
                         args.len()
                     ));
                 }
-                self.emit_sub_rsp_imm(32);
                 self.emit_load_val(RCX, args[0], layout)?;
                 self.emit_call_target(CallTarget::WinAlloc);
-                self.emit_add_rsp_imm(32);
             }
             IntrinsicKind::MemFree => {
                 if args.len() != 2 {
@@ -910,10 +902,8 @@ impl CodegenPe64 {
                         args.len()
                     ));
                 }
-                self.emit_sub_rsp_imm(32);
                 self.emit_load_val(RCX, args[0], layout)?;
                 self.emit_call_target(CallTarget::WinFree);
-                self.emit_add_rsp_imm(32);
             }
             _ => return self.compile_os_intrinsic(kind, args, dst, dst_len, layout),
         }
@@ -934,44 +924,17 @@ impl CodegenPe64 {
             .blocks
             .get(target_bb)
             .ok_or_else(|| format!("codegen (pe64): invalid target BlockId({})", target_bb))?;
-        if args.len() != target.params.len() {
-            return Err(format!(
-                "codegen (pe64): edge to bb{} passes {} args, expected {}",
-                target_bb,
-                args.len(),
-                target.params.len()
-            ));
-        }
-        let pairs: Vec<(ValueId, ValueId)> = target
-            .params
-            .iter()
-            .zip(args.iter())
-            .filter_map(|(&(dst, _), &src)| if dst != src { Some((dst, src)) } else { None })
-            .collect();
-
-        if pairs.is_empty() {
-            return Ok(());
-        }
-
-        let has_conflict = pairs.iter().enumerate().any(|(i, &(dst, _))| {
-            pairs[i + 1..].iter().any(|&(_, later_src)| later_src == dst)
-        });
-
-        if !has_conflict {
-            for (dst, src) in pairs {
-                self.emit_load_val(RAX, src, layout)?;
-                self.emit_store_val(dst, RAX, layout)?;
-            }
-        } else {
-            for (i, &(_, src)) in pairs.iter().enumerate() {
-                let scratch_off = layout.edge_scratch_disp + (i as i32) * 8;
-                self.emit_load_val(RAX, src, layout)?;
-                self.emit_store_rbp(scratch_off, RAX, 8);
-            }
-            for (i, &(dst, _)) in pairs.iter().enumerate() {
-                let scratch_off = layout.edge_scratch_disp + (i as i32) * 8;
-                self.emit_load_rbp(RAX, scratch_off, 8);
-                self.emit_store_val(dst, RAX, layout)?;
+        for op in layout.allocation.edge_copies(target, args)? {
+            match op {
+                CopyOp::Move { src, dst: Location::Reg(id) } => {
+                    self.emit_load_location(Reg::gpr(id), src, layout);
+                }
+                CopyOp::Move { src, dst } => {
+                    let reg = self.emit_operand(src, R11, layout);
+                    self.emit_store_location(dst, reg, layout);
+                }
+                CopyOp::SaveToScratch { src } => self.emit_load_location(R10, src, layout),
+                CopyOp::RestoreFromScratch { dst } => self.emit_store_location(dst, R10, layout),
             }
         }
         Ok(())
@@ -1003,8 +966,8 @@ impl CodegenPe64 {
             } => {
                 let tid = then_bb.0 as usize;
                 let eid = else_bb.0 as usize;
-                self.emit_load_val(RAX, *cond, layout)?;
-                self.emit(&[0x48, 0x85, 0xc0]);
+                let test = self.emit_input(*cond, RAX, layout)?;
+                self.emit_reg_op(true, &[0x85], test, test);
                 if then_args.is_empty() && else_args.is_empty() {
                     if next_bb == Some(eid) {
                         let pos = self.emit_jnz_placeholder();
@@ -1058,11 +1021,11 @@ impl CodegenPe64 {
                         let sret_disp = layout.sret_disp.ok_or_else(|| {
                             "codegen (pe64): missing sret slot in SRet return".to_string()
                         })?;
-                        self.emit_load_rbp(RAX, sret_disp, 8);
+                        self.emit_load_reg_disp(RAX, RSP, sret_disp, MemWidth::I64);
                     }
                 }
                 self.emit_export_float_return(func);
-                self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+                self.emit_epilogue(&layout.frame);
             }
             Terminator::Unreachable => {
                 self.emit(&[0x0f, 0x0b]);
@@ -1071,23 +1034,25 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    fn emit_overlap_safe_memcpy(&mut self, size: i32) -> Result<(), String> {
+    fn emit_overlap_safe_memcpy(&mut self, to: Reg, from: Reg, size: i32) -> Result<(), String> {
         match size {
             1 => {
-                self.emit_load_reg_disp(RAX, RDX, 0, MemWidth::U8);
-                self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::U8);
+                self.emit_load_reg_disp(RAX, from, 0, MemWidth::U8);
+                self.emit_store_reg_disp(to, 0, RAX, MemWidth::U8);
             }
             8 => {
-                self.emit_load_reg_disp(RAX, RDX, 0, MemWidth::I64);
-                self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::I64);
+                self.emit_load_reg_disp(RAX, from, 0, MemWidth::I64);
+                self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64);
             }
             16 => {
-                self.emit_load_reg_disp(RAX, RDX, 0, MemWidth::I64);
-                self.emit_load_reg_disp(R8, RDX, 8, MemWidth::I64);
-                self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::I64);
-                self.emit_store_reg_disp(RCX, 8, R8, MemWidth::I64);
+                self.emit_load_reg_disp(RAX, from, 0, MemWidth::I64);
+                self.emit_load_reg_disp(R8, from, 8, MemWidth::I64);
+                self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64);
+                self.emit_store_reg_disp(to, 8, R8, MemWidth::I64);
             }
             n => {
+                self.emit_mov_reg_reg(RCX, to);
+                self.emit_mov_reg_reg(RDX, from);
                 self.emit(&[0x48, 0x39, 0xd1]);
                 let je_done = self.emit_jz_placeholder();
                 let jb_fwd = self.emit_jcc_placeholder(0x82);
@@ -1122,16 +1087,17 @@ impl CodegenPe64 {
         Ok(())
     }
 
-    fn emit_memzero(&mut self, size: i32) -> Result<(), String> {
+    fn emit_memzero(&mut self, to: Reg, size: i32) -> Result<(), String> {
         self.emit(&[0x31, 0xc0]);
         match size {
-            1 => self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::U8),
-            8 => self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::I64),
+            1 => self.emit_store_reg_disp(to, 0, RAX, MemWidth::U8),
+            8 => self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64),
             16 => {
-                self.emit_store_reg_disp(RCX, 0, RAX, MemWidth::I64);
-                self.emit_store_reg_disp(RCX, 8, RAX, MemWidth::I64);
+                self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64);
+                self.emit_store_reg_disp(to, 8, RAX, MemWidth::I64);
             }
             n => {
+                self.emit_mov_reg_reg(RCX, to);
                 self.emit_mov_reg_imm64(R8, n as i64);
                 let top = self.code.len();
                 self.emit(&[0x49, 0xff, 0xc8]);
@@ -1145,14 +1111,7 @@ impl CodegenPe64 {
     }
 
     fn emit_runtime_win_write(&mut self) {
-        self.targets.insert(CallTarget::WinWrite, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit_push_reg(RBX);
-        self.emit_push_reg(R12);
-        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        self.emit(&[0x48, 0x83, 0xec, 0x30]);
-
+        let frame = self.emit_enter(CallTarget::WinWrite, 48, &[RBX, R12]);
         self.emit_mov_reg_reg(RBX, RDX);
         self.emit_mov_reg_reg(R12, R8);
 
@@ -1199,19 +1158,11 @@ impl CodegenPe64 {
 
         let done_off = self.code.len();
         self.patch_rel32_unchecked(jmp_done, done_off);
-        self.emit(&[0x48, 0x8d, 0x65, 0xf0]);
-        self.emit_pop_reg(R12);
-        self.emit_pop_reg(RBX);
-        self.emit(&[0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_win_writeln(&mut self) {
-        self.targets.insert(CallTarget::WinWriteln, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit_push_reg(RBX);
-        self.emit(&[0x48, 0x83, 0xec, 0x28]);
-
+        let frame = self.emit_enter(CallTarget::WinWriteln, 40, &[RBX]);
         self.emit(&[0x31, 0xdb]);
         self.emit(&[0x48, 0x85, 0xd2]);
         let jz_nl = self.emit_jz_placeholder();
@@ -1242,16 +1193,13 @@ impl CodegenPe64 {
 
         let done_off = self.code.len();
         self.patch_rel32_unchecked(jmp_done, done_off);
-        self.emit(&[0x48, 0x83, 0xc4, 0x28]);
-        self.emit_pop_reg(RBX);
-        self.emit(&[0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_print_i64(&mut self) {
-        self.targets.insert(CallTarget::PrintI64, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x40]);
-        self.emit(&[0x49, 0x89, 0xe8, 0x49, 0x89, 0xe9]);
+        let frame = self.emit_enter(CallTarget::PrintI64, 64, &[]);
+        self.emit_lea_disp(R8, RSP, 64);
+        self.emit_mov_reg_reg(R9, R8);
 
         self.emit(&[0x48, 0x85, 0xd2]);
         let skip_nl = self.emit_jz_placeholder();
@@ -1285,15 +1233,11 @@ impl CodegenPe64 {
         self.emit_mov_reg_imm64(RCX, 1);
         self.emit_call_target(CallTarget::WinWrite);
 
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_win_alloc(&mut self) {
-        self.targets.insert(CallTarget::WinAlloc, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        self.emit(&[0x48, 0x83, 0xec, 0x20]);
+        let frame = self.emit_enter(CallTarget::WinAlloc, 32, &[]);
         self.emit_mov_reg_reg(RDX, RCX);
         self.emit(&[0x31, 0xc9]);
         self.emit(&[0x41, 0xb8, 0x00, 0x30, 0x00, 0x00]);
@@ -1308,15 +1252,11 @@ impl CodegenPe64 {
 
         let ok_off = self.code.len();
         self.patch_rel32_unchecked(jnz_ok, ok_off);
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_win_free(&mut self) {
-        self.targets.insert(CallTarget::WinFree, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        self.emit(&[0x48, 0x83, 0xec, 0x20]);
+        let frame = self.emit_enter(CallTarget::WinFree, 32, &[]);
         self.emit(&[0x31, 0xd2]);
         self.emit(&[0x41, 0xb8, 0x00, 0x80, 0x00, 0x00]);
         self.emit_iat_call("VirtualFree");
@@ -1332,21 +1272,17 @@ impl CodegenPe64 {
 
         let done_off = self.code.len();
         self.patch_rel32_unchecked(jmp_done, done_off);
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_win_qpc(&mut self) {
-        self.targets.insert(CallTarget::WinQpc, self.code.len());
-
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        self.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        self.emit(&[0x48, 0x83, 0xec, 0x30]);
+        let frame = self.emit_enter(CallTarget::WinQpc, 40, &[]);
         self.emit(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
         self.emit(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
         self.emit_iat_call("QueryPerformanceCounter");
         self.emit(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
         self.emit(&[0x48, 0x6b, 0xc0, 0x64]);
-        self.emit(&[0x48, 0x89, 0xec, 0x5d, 0xc3]);
+        self.emit_epilogue(&frame);
     }
 
     fn patch_calls(&mut self) -> Result<(), String> {
@@ -1672,6 +1608,32 @@ impl CodegenPe64 {
         self.code.extend_from_slice(&v.to_le_bytes());
     }
 
+    fn emit_enter(&mut self, target: CallTarget, locals: u32, saved: &[Reg]) -> StackFrame {
+        self.targets.insert(target, self.code.len());
+        let frame = StackFrame::new(saved.to_vec(), locals).expect("fixed runtime frame");
+        self.emit_prologue(&frame);
+        frame
+    }
+
+    fn emit_prologue(&mut self, frame: &StackFrame) {
+        for &reg in &frame.saved {
+            self.emit_push_reg(reg);
+        }
+        if frame.local_bytes() != 0 {
+            self.emit_alloc_stack(frame.local_bytes());
+        }
+    }
+
+    fn emit_epilogue(&mut self, frame: &StackFrame) {
+        if frame.local_bytes() != 0 {
+            self.emit_add_rsp_imm(frame.local_bytes());
+        }
+        for &reg in frame.saved.iter().rev() {
+            self.emit_pop_reg(reg);
+        }
+        self.emit(&[0xc3]);
+    }
+
     fn emit_sub_rsp_imm(&mut self, bytes: u32) {
         if bytes <= 127 {
             self.emit(&[0x48, 0x83, 0xec, bytes as u8]);
@@ -1693,6 +1655,9 @@ impl CodegenPe64 {
     fn emit_alloc_stack(&mut self, bytes: u32) {
         if bytes <= PAGE_SIZE {
             self.emit_sub_rsp_imm(bytes);
+            if bytes == PAGE_SIZE {
+                self.emit(&[0x85, 0x04, 0x24]);
+            }
             return;
         }
         self.emit(&[0xb8]);
@@ -1796,81 +1761,83 @@ impl CodegenPe64 {
         }
     }
 
+    fn emit_reg_op(&mut self, wide: bool, op: &[u8], reg: Reg, rm: Reg) {
+        self.emit(&[rex(wide, reg.ext, false, rm.ext)]);
+        self.emit(op);
+        self.emit(&[0xc0 | (reg.code << 3) | rm.code]);
+    }
+
     fn emit_mov_reg_reg(&mut self, dst: Reg, src: Reg) {
-        if dst == src {
-            return;
+        if dst != src {
+            self.emit_reg_op(true, &[0x89], src, dst);
         }
-        self.emit(&[
-            rex(true, src.ext, false, dst.ext),
-            0x89,
-            0xc0 | (src.code << 3) | dst.code,
-        ]);
+    }
+
+    fn emit_operand(&mut self, loc: Location, scratch: Reg, layout: &FnLayout) -> Reg {
+        if let Location::Reg(id) = loc {
+            return Reg::gpr(id);
+        }
+        self.emit_load_location(scratch, loc, layout);
+        scratch
+    }
+
+    fn emit_input(&mut self, val: ValueId, scratch: Reg, layout: &FnLayout) -> Result<Reg, String> {
+        Ok(self.emit_operand(layout.location(val)?, scratch, layout))
+    }
+
+    fn emit_load_location(&mut self, dst: Reg, src: Location, layout: &FnLayout) {
+        match src {
+            Location::Reg(id) => self.emit_mov_reg_reg(dst, Reg::gpr(id)),
+            Location::Stack(slot) => {
+                self.emit_load_reg_disp(dst, RSP, layout.spill_disp(slot), MemWidth::I64);
+            }
+            Location::Immediate(val) => self.emit_mov_reg_imm64(dst, val),
+            Location::FReg(_) => unreachable!("empty PE64 FPR pool"),
+        }
+    }
+
+    fn emit_store_location(&mut self, dst: Location, src: Reg, layout: &FnLayout) {
+        match dst {
+            Location::Reg(id) => self.emit_mov_reg_reg(Reg::gpr(id), src),
+            Location::Stack(slot) => {
+                self.emit_store_reg_disp(RSP, layout.spill_disp(slot), src, MemWidth::I64);
+            }
+            _ => unreachable!("non-writable PE64 location"),
+        }
     }
 
     fn emit_load_val(&mut self, dst: Reg, val: ValueId, layout: &FnLayout) -> Result<(), String> {
-        let disp = layout.val_disp(val)?;
-        self.emit_load_rbp(dst, disp, 8);
+        self.emit_load_location(dst, layout.location(val)?, layout);
         Ok(())
     }
 
     fn emit_store_val(&mut self, val: ValueId, src: Reg, layout: &FnLayout) -> Result<(), String> {
-        let disp = layout.val_disp(val)?;
-        self.emit_store_rbp(disp, src, 8);
+        self.emit_store_location(layout.location(val)?, src, layout);
         Ok(())
     }
 
-    fn emit_load_rbp(&mut self, dst: Reg, disp: i32, size: u8) {
-        if size == 1 {
-            self.emit(&[
-                rex(true, dst.ext, false, false),
-                0x0f,
-                0xb6,
-                0x85 | (dst.code << 3),
-            ]);
-            self.emit_i32(disp);
-        } else {
-            self.emit(&[
-                rex(true, dst.ext, false, false),
-                0x8b,
-                0x85 | (dst.code << 3),
-            ]);
-            self.emit_i32(disp);
-        }
-    }
-
-    fn emit_store_rbp(&mut self, disp: i32, src: Reg, size: u8) {
-        if size == 1 {
-            self.emit(&[
-                rex(false, src.ext, false, false),
-                0x88,
-                0x85 | (src.code << 3),
-            ]);
-            self.emit_i32(disp);
-        } else {
-            self.emit(&[
-                rex(true, src.ext, false, false),
-                0x89,
-                0x85 | (src.code << 3),
-            ]);
-            self.emit_i32(disp);
-        }
-    }
-
-    fn emit_lea_rbp(&mut self, dst: Reg, disp: i32) {
-        self.emit(&[
-            rex(true, dst.ext, false, false),
-            0x8d,
-            0x85 | (dst.code << 3),
-        ]);
-        self.emit_i32(disp);
-    }
-
     fn emit_mem_operand(&mut self, reg: Reg, base: Reg, disp: i32) {
-        self.emit(&[0x80 | (reg.code << 3) | base.code]);
+        let mode = if disp == 0 && base.code != 5 {
+            0
+        } else if i8::try_from(disp).is_ok() {
+            0x40
+        } else {
+            0x80
+        };
+        self.emit(&[mode | (reg.code << 3) | base.code]);
         if base.code == 4 {
             self.emit(&[0x24]);
         }
-        self.emit_i32(disp);
+        match mode {
+            0 => {}
+            0x40 => self.emit(&[disp as u8]),
+            _ => self.emit_i32(disp),
+        }
+    }
+
+    fn emit_lea_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.emit(&[rex(true, dst.ext, false, base.ext), 0x8d]);
+        self.emit_mem_operand(dst, base, disp);
     }
 
     fn emit_load_reg_disp(&mut self, dst: Reg, base: Reg, disp: i32, width: MemWidth) {
@@ -3082,9 +3049,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn register_alu_shift_and_compare_need_no_local_stack() {
+        use ValueId as V;
+        let mut module = one_block_module(
+            vec![IrType::I64; 6],
+            vec![
+                Inst::ConstInt { dst: V(2), val: 3, ty: IrType::I64 },
+                Inst::BinOp { dst: V(3), op: IrBinOp::Add, lhs: V(0), rhs: V(1) },
+                Inst::BinOp { dst: V(4), op: IrBinOp::Shl, lhs: V(3), rhs: V(2) },
+                Inst::BinOp { dst: V(5), op: IrBinOp::Lt, lhs: V(4), rhs: V(1) },
+            ],
+        );
+        let func = &mut module.functions[0];
+        func.params = (0..2).map(|id| IrParam::Scalar {
+            name: format!("p{id}"),
+            val: V(id),
+            ty: IrType::I64,
+        }).collect();
+        func.value_types[5] = IrType::Bool;
+        func.ret_ty = IrRetTy::Scalar(IrType::Bool);
+        func.blocks[0].term = Terminator::Return { val: Some(V(5)), len: None };
+        word_ir::verify_module(&module).unwrap();
+
+        let mut cg = CodegenPe64::new(&module);
+        cg.compile_func(&module.functions[0]).unwrap();
+        assert_eq!(cg.code, [
+            0x53, 0x56, 0x57,
+            0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6,
+            0x48, 0x89, 0xdf, 0x48, 0x01, 0xf7,
+            0x48, 0x89, 0xfb, 0x48, 0xc1, 0xe3, 0x03,
+            0x48, 0x39, 0xf3, 0x40, 0x0f, 0x9c, 0xc7, 0x40, 0x0f, 0xb6, 0xff,
+            0x48, 0x89, 0xf8, 0x5f, 0x5e, 0x5b, 0xc3,
+        ]);
+    }
+
+    #[test]
+    fn extended_bases_and_low_byte_registers_encode_rex_sib_and_displacement() {
+        let mut cg = CodegenPe64::new(&one_block_module(vec![], vec![]));
+        let r13 = Reg::gpr(13);
+        cg.emit_store_reg_disp(R12, 0, RSI, MemWidth::U8);
+        cg.emit_store_reg_disp(r13, 0, RDI, MemWidth::U8);
+        cg.emit_load_reg_disp(r13, R12, -8, MemWidth::I64);
+        cg.emit_load_reg_disp(R12, r13, 128, MemWidth::I32);
+        cg.emit_canonical(RDI, RSI, IrType::U8);
+        assert_eq!(cg.code, [
+            0x41, 0x88, 0x34, 0x24,
+            0x41, 0x88, 0x7d, 0x00,
+            0x4d, 0x8b, 0x6c, 0x24, 0xf8,
+            0x4d, 0x63, 0xa5, 0x80, 0x00, 0x00, 0x00,
+            0x40, 0x0f, 0xb6, 0xfe,
+        ]);
+    }
+
+    #[test]
+    fn win64_call_space_spills_and_page_probes() {
+        use word_ir::{SlotId, StackSlot};
+        for count in 0..=10 {
+            let mut module = one_block_module(vec![IrType::I64; count], vec![]);
+            let func = &mut module.functions[0];
+            func.params = (0..count).map(|id| IrParam::Scalar {
+                name: format!("p{id}"),
+                val: ValueId(id as u32),
+                ty: IrType::I64,
+            }).collect();
+            func.blocks[0].insts.push(Inst::Call {
+                dst: None,
+                dst_len: None,
+                callee: func.id,
+                args: (0..count as u32).map(ValueId).collect(),
+                sret: None,
+            });
+            let layout = FnLayout::build(func).unwrap();
+            assert_eq!(layout.frame.saved.len(), count.min(7));
+            assert_eq!(layout.allocation.spills, count.saturating_sub(7));
+            assert_eq!(layout.spill_base, 8 * count.max(4) as i32);
+            let bytes = 8 * (count.max(4) + count) as u32;
+            assert_eq!(layout.frame.size, (bytes + 8).next_multiple_of(16) - 8);
+            assert_eq!(layout.incoming_disp(4).unwrap(), layout.frame.size as i32 + 40);
+        }
+
+        let mut module = one_block_module(vec![IrType::Ptr], vec![
+            Inst::SlotAddr { dst: ValueId(0), slot: SlotId(0) },
+        ]);
+        for pages in [1, 2, 3] {
+            let size = PAGE_SIZE * pages;
+            module.functions[0].slots = vec![StackSlot {
+                id: SlotId(0), size: size as i32, align: 16,
+            }];
+            let mut cg = CodegenPe64::new(&module);
+            cg.compile_func(&module.functions[0]).unwrap();
+            assert!(cg.code.windows(10).any(|w| w == [
+                0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00, 0x85, 0x04, 0x24,
+            ]));
+            if pages > 1 {
+                assert!(cg.code.windows(6).any(|w| w == [0x48, 0x29, 0xc4, 0x85, 0x04, 0x24]));
+            }
+        }
+    }
+
     fn rejected(module: &IrModule, needle: &str) {
         let err = CodegenPe64::compile_module(module).expect_err(needle);
         assert!(err.contains(needle), "{err}");
+    }
+
+    #[test]
+    fn invalid_value_ids_are_rejected_before_allocation() {
+        let mut module = one_block_module(vec![IrType::I64], vec![]);
+        module.functions[0].blocks[0].term = Terminator::Return {
+            val: Some(ValueId(9)),
+            len: None,
+        };
+        let err = compile_ir_to_pe64_bytes(&module).unwrap_err();
+        assert!(err.contains("v9"), "{err}");
     }
 
     #[test]

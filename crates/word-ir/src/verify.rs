@@ -1,3 +1,4 @@
+use crate::cfg::ControlFlow;
 use crate::ir::{
     BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType,
     IrUnOp, MemWidth, SlotId, Terminator, ValueId,
@@ -264,9 +265,9 @@ fn verify_func(module: &IrModule, fn_idx: usize, func: &IrFunc, errors: &mut Vec
         }
     }
 
-    let (rpo, rpo_num, doms) = compute_dominators(block_count, &succ_list);
+    let cfg = ControlFlow::from_successors(&succ_list);
 
-    for (b_rpo, &bb_idx) in rpo.iter().enumerate() {
+    for &bb_idx in &cfg.rpo {
         let bb = &func.blocks[bb_idx];
         for (inst_idx, inst) in bb.insts.iter().enumerate() {
             for u in inst.uses() {
@@ -274,7 +275,7 @@ fn verify_func(module: &IrModule, fn_idx: usize, func: &IrFunc, errors: &mut Vec
                 let Some(Some(site)) = def_sites.get(idx) else {
                     continue;
                 };
-                if !def_dominates_inst(*site, bb_idx, inst_idx, b_rpo, &rpo_num, &doms) {
+                if !def_dominates(*site, bb_idx, inst_idx, &cfg) {
                     errors.push(format!(
                         "{}: bb{} inst {}: use of v{} not dominated by its definition ({:?})",
                         fctx, bb_idx, inst_idx, u.0, site
@@ -288,7 +289,7 @@ fn verify_func(module: &IrModule, fn_idx: usize, func: &IrFunc, errors: &mut Vec
             let Some(Some(site)) = def_sites.get(idx) else {
                 continue;
             };
-            if !def_dominates_term(*site, b_rpo, &rpo_num, &doms) {
+            if !def_dominates(*site, bb_idx, bb.insts.len(), &cfg) {
                 errors.push(format!(
                     "{}: bb{} term: use of v{} not dominated by its definition ({:?})",
                     fctx, bb_idx, u.0, site
@@ -796,134 +797,12 @@ fn verify_edge(
     }
 }
 
-fn compute_dominators(
-    block_count: usize,
-    succ_list: &[Vec<usize>],
-) -> (Vec<usize>, Vec<Option<usize>>, Vec<Option<usize>>) {
-    let mut visited = vec![false; block_count];
-    let mut postorder = Vec::with_capacity(block_count);
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    visited[0] = true;
-
-    while let Some((b, si)) = stack.last_mut() {
-        let b_idx = *b;
-        let succs = &succ_list[b_idx];
-        if *si < succs.len() {
-            let next = succs[*si];
-            *si += 1;
-            if !visited[next] {
-                visited[next] = true;
-                stack.push((next, 0));
-            }
-        } else {
-            postorder.push(b_idx);
-            stack.pop();
-        }
-    }
-
-    postorder.reverse();
-    let rpo = postorder;
-    let reachable_count = rpo.len();
-    let mut rpo_num = vec![None; block_count];
-    for (rank, &b) in rpo.iter().enumerate() {
-        rpo_num[b] = Some(rank);
-    }
-
-    let mut preds_rpo: Vec<Vec<usize>> = vec![Vec::new(); reachable_count];
-    for (u_rpo, &u_bb) in rpo.iter().enumerate() {
-        for &v_bb in &succ_list[u_bb] {
-            if let Some(v_rpo) = rpo_num[v_bb] {
-                preds_rpo[v_rpo].push(u_rpo);
-            }
-        }
-    }
-
-    let mut doms: Vec<Option<usize>> = vec![None; reachable_count];
-    doms[0] = Some(0);
-
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for b in 1..reachable_count {
-            let mut new_idom: Option<usize> = None;
-            for &p in &preds_rpo[b] {
-                if doms[p].is_some() {
-                    new_idom = Some(match new_idom {
-                        None => p,
-                        Some(cur) => intersect(p, cur, &doms),
-                    });
-                }
-            }
-            if new_idom != doms[b] {
-                doms[b] = new_idom;
-                changed = true;
-            }
-        }
-    }
-
-    (rpo, rpo_num, doms)
-}
-
-fn intersect(mut f1: usize, mut f2: usize, doms: &[Option<usize>]) -> usize {
-    while f1 != f2 {
-        while f1 > f2 {
-            f1 = doms[f1].expect("processed predecessor must have idom");
-        }
-        while f2 > f1 {
-            f2 = doms[f2].expect("processed predecessor must have idom");
-        }
-    }
-    f1
-}
-
-fn dominates(dom_rpo: usize, mut cur: usize, doms: &[Option<usize>]) -> bool {
-    loop {
-        if cur == dom_rpo {
-            return true;
-        }
-        if cur == 0 || cur < dom_rpo {
-            return false;
-        }
-        match doms[cur] {
-            Some(parent) => cur = parent,
-            None => return false,
-        }
-    }
-}
-
-fn def_dominates_inst(
-    site: DefSite,
-    use_bb: usize,
-    use_inst_idx: usize,
-    use_rpo: usize,
-    rpo_num: &[Option<usize>],
-    doms: &[Option<usize>],
-) -> bool {
+fn def_dominates(site: DefSite, use_bb: usize, use_inst_idx: usize, cfg: &ControlFlow) -> bool {
     match site {
         DefSite::FuncParam => true,
-        DefSite::BlockParam { block } => {
-            rpo_num[block].is_some_and(|def_rpo| dominates(def_rpo, use_rpo, doms))
-        }
-        DefSite::Inst { block, inst_idx } => {
-            if block == use_bb {
-                inst_idx < use_inst_idx
-            } else {
-                rpo_num[block].is_some_and(|def_rpo| dominates(def_rpo, use_rpo, doms))
-            }
-        }
-    }
-}
-
-fn def_dominates_term(
-    site: DefSite,
-    use_rpo: usize,
-    rpo_num: &[Option<usize>],
-    doms: &[Option<usize>],
-) -> bool {
-    match site {
-        DefSite::FuncParam => true,
+        DefSite::Inst { block, inst_idx } if block == use_bb => inst_idx < use_inst_idx,
         DefSite::BlockParam { block } | DefSite::Inst { block, .. } => {
-            rpo_num[block].is_some_and(|def_rpo| dominates(def_rpo, use_rpo, doms))
+            cfg.dominates(block, use_bb)
         }
     }
 }

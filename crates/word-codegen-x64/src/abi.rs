@@ -1,6 +1,6 @@
 use word_ir::{Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, ValueId};
 
-use super::{CodegenX64, FrameLayout, Reg, ABI_ARG_REGS, RAX};
+use super::{CodegenX64, FrameLayout, Operand, Reg, ABI_ARG_REGS, RAX};
 
 const XMM_ARG_COUNT: u8 = 8;
 
@@ -54,53 +54,47 @@ fn param_types(func: &IrFunc) -> Vec<IrType> {
 }
 
 impl CodegenX64 {
-    pub(super) fn emit_param_spills(
+    pub(super) fn emit_params(
         &mut self,
         func: &IrFunc,
         frame: &FrameLayout,
     ) -> Result<(), String> {
         let tys = param_types(func);
-        let mut disps = Vec::with_capacity(tys.len());
-        disps.extend(frame.sret_disp);
+        let mut destinations = Vec::with_capacity(tys.len());
+        destinations.extend(frame.sret_disp.map(Operand::Stack));
         for param in &func.params {
             match param {
                 IrParam::Scalar { val, .. } | IrParam::AggPtr { ptr: val, .. } => {
-                    disps.push(frame.val_disp(*val)?);
+                    destinations.push(frame.value(*val)?);
                 }
                 IrParam::Slice { ptr, len, .. } => {
-                    disps.push(frame.val_disp(*ptr)?);
-                    disps.push(frame.val_disp(*len)?);
+                    destinations.push(frame.value(*ptr)?);
+                    destinations.push(frame.value(*len)?);
                 }
             }
         }
 
         let (locs, _) = assign_locs(&tys);
-        for ((ty, loc), dst) in tys.into_iter().zip(locs).zip(disps) {
-            let canon = func.is_extern_c && is_narrow(ty);
-            match loc {
-                Loc::Gpr(reg) if !canon => self.emit_store_rbp(dst, reg, 8),
-                Loc::Gpr(reg) => {
-                    self.emit_mov_reg_reg(RAX, reg);
-                    self.emit_canonicalize(ty);
-                    self.emit_store_rbp(dst, RAX, 8);
-                }
-                Loc::Xmm(x) if ty == IrType::F32 => {
-                    self.emit_movd_eax_xmm(x);
-                    self.emit_store_rbp(dst, RAX, 8);
-                }
-                Loc::Xmm(x) => self.emit_movq_rbp_xmm(dst, x),
-                Loc::Stack(i) => {
-                    let src = 16 + (i as i32) * 8;
+        for ((ty, loc), dst) in tys.into_iter().zip(locs).zip(destinations) {
+            let src = match loc {
+                Loc::Gpr(reg) => Operand::Reg(reg),
+                Loc::Stack(i) => Operand::Stack(16 + (i as i32) * 8),
+                Loc::Xmm(x) => {
                     if ty == IrType::F32 {
-                        self.emit_load32_rbp(src);
+                        self.emit_movd_eax_xmm(x);
+                        self.emit_write(dst, RAX);
                     } else {
-                        self.emit_load_rbp(RAX, src, 8);
+                        self.emit_movq_rbp_xmm(dst.float_disp()?, x);
                     }
-                    if canon {
-                        self.emit_canonicalize(ty);
-                    }
-                    self.emit_store_rbp(dst, RAX, 8);
+                    continue;
                 }
+            };
+            if ty == IrType::F32 {
+                self.emit_int_cast(dst, src, IrType::U32);
+            } else if func.is_extern_c && is_narrow(ty) {
+                self.emit_int_cast(dst, src, ty);
+            } else {
+                self.emit_copy(dst, src);
             }
         }
         Ok(())
@@ -119,14 +113,24 @@ impl CodegenX64 {
         }
         for (&arg, loc) in args.iter().zip(&locs).rev() {
             if matches!(loc, Loc::Stack(_)) {
-                self.emit_load_rbp(RAX, frame.val_disp(arg)?, 8);
-                self.emit(&[0x50]);
+                match frame.value(arg)? {
+                    Operand::Reg(reg) => self.emit_push_pop(reg, 0x50),
+                    Operand::Stack(disp) => {
+                        self.emit(&[0xff]);
+                        self.emit_rbp_operand(6, disp);
+                    }
+                    Operand::Imm(v) if i8::try_from(v).is_ok() => self.emit(&[0x6a, v as u8]),
+                    Operand::Imm(v) => {
+                        self.emit(&[0x68]);
+                        self.emit_i32(v);
+                    }
+                }
             }
         }
         for (&arg, loc) in args.iter().zip(&locs) {
             match *loc {
-                Loc::Gpr(reg) => self.emit_load_rbp(reg, frame.val_disp(arg)?, 8),
-                Loc::Xmm(x) => self.emit_movq_xmm_rbp(x, frame.val_disp(arg)?),
+                Loc::Gpr(reg) => self.emit_read(reg, frame.value(arg)?),
+                Loc::Xmm(x) => self.emit_movq_xmm_rbp(x, frame.value(arg)?.float_disp()?),
                 Loc::Stack(_) => {}
             }
         }
@@ -143,14 +147,6 @@ impl CodegenX64 {
         } else {
             self.emit(&[0x48, 0x81, 0xc4]);
             self.emit_u32(bytes);
-        }
-    }
-
-    fn emit_float_result_to_rax(&mut self, ty: IrType) {
-        match ty {
-            IrType::F32 => self.emit_movd_eax_xmm(0),
-            IrType::F64 => self.emit_movq_rax_xmm(0),
-            _ => {}
         }
     }
 
@@ -188,13 +184,14 @@ impl CodegenX64 {
                 self.emit_call_placeholder(&callee_fn.name);
                 self.emit_arg_cleanup(cleanup);
                 if let Some(d) = dst {
-                    if let IrRetTy::Scalar(ty) = callee_fn.ret_ty {
-                        self.emit_float_result_to_rax(ty);
+                    let dst = frame.value(*d)?;
+                    match callee_fn.ret_ty {
+                        IrRetTy::Scalar(ty) if ty.is_float() => self.emit_float_result(dst, ty)?,
+                        _ => self.emit_write(dst, RAX),
                     }
-                    self.emit_store_rbp(frame.val_disp(*d)?, RAX, 8);
                 }
                 if let Some(dl) = dst_len {
-                    self.emit_store_rbp(frame.val_disp(*dl)?, super::RDX, 8);
+                    self.emit_write(frame.value(*dl)?, super::RDX);
                 }
             }
             Inst::ExternCall {
@@ -216,14 +213,16 @@ impl CodegenX64 {
                 self.emit_i32(0);
                 self.emit_arg_cleanup(cleanup);
                 if let Some(d) = dst {
+                    let dst = frame.value(*d)?;
                     if ret_ty.is_float() {
-                        self.emit_float_result_to_rax(*ret_ty);
+                        self.emit_float_result(dst, *ret_ty)?;
                     } else if *ret_ty == IrType::Bool {
-                        self.emit(&[0x84, 0xc0, 0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0]);
+                        self.emit(&[0x84, 0xc0]);
+                        self.emit_setcc(dst.output(), 0x95);
+                        self.emit_write(dst, dst.output());
                     } else {
-                        self.emit_canonicalize(*ret_ty);
+                        self.emit_int_cast(dst, Operand::Reg(RAX), *ret_ty);
                     }
-                    self.emit_store_rbp(frame.val_disp(*d)?, RAX, 8);
                 }
             }
             _ => return Err("codegen (x64): instruction is not a call".to_string()),

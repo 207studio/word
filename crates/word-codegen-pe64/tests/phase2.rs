@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use word_ast::ast::Program;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_codegen_pe64::compile_to_pe64_bytes;
+use word_codegen_pe64::{compile_ir_to_pe64_bytes, compile_to_pe64_bytes};
 use word_ir_interp::{
     interpret_entry_with_hosts, interpret_fn_with_hosts, HostRegistry, InterpVal,
 };
-use word_ir_lower::{compile_to_ir, LowerOptions};
+use word_ir_lower::{compile_to_ir, compile_to_ir_with_opt, LowerOptions, OptLevel};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -498,6 +498,159 @@ fn executed_images_match_interpreter() {
     eprintln!("executed {} images under x86_64", outcomes.len());
 }
 
+#[test]
+fn mixed_spill_cycle_on_loop_and_exit_edges() {
+    use word_ir::{BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrType, Terminator, ValueId as V};
+
+    let prog = parse("fn main() -> i64 { ret 0; }");
+    let mut module = compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
+    module.used_intrinsics.insert(IntrinsicKind::IoPrintln);
+    let func = &mut module.functions[0];
+    func.value_types = vec![IrType::I64; 40];
+    func.value_types[27] = IrType::Bool;
+    let params = |start| (start..start + 12).map(|id| (V(id), IrType::I64)).collect();
+    let mut rotate: Vec<_> = (15..24).map(V).collect();
+    rotate.extend([V(14), V(14), V(26)]);
+    func.blocks = vec![
+        BasicBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: (0..14).map(|id| Inst::ConstInt {
+                dst: V(id),
+                val: match id {
+                    11 => 0,
+                    12 => 1,
+                    13 => 3,
+                    _ => 100 + i64::from(id),
+                },
+                ty: IrType::I64,
+            }).collect(),
+            term: Terminator::Jump { target: BlockId(1), args: (0..12).map(V).collect() },
+        },
+        BasicBlock {
+            id: BlockId(1),
+            params: params(14),
+            insts: vec![
+                Inst::BinOp { dst: V(26), op: IrBinOp::Add, lhs: V(25), rhs: V(12) },
+                Inst::BinOp { dst: V(27), op: IrBinOp::Lt, lhs: V(26), rhs: V(13) },
+            ],
+            term: Terminator::Branch {
+                cond: V(27),
+                then_bb: BlockId(1),
+                then_args: rotate,
+                else_bb: BlockId(2),
+                else_args: (14..26).rev().map(V).collect(),
+            },
+        },
+        BasicBlock {
+            id: BlockId(2),
+            params: params(28),
+            insts: (28..40).map(|id| Inst::Intrinsic {
+                kind: IntrinsicKind::IoPrintln,
+                dst: None,
+                dst_len: None,
+                args: vec![V(id)],
+            }).collect(),
+            term: Terminator::Return { val: Some(V(39)), len: None },
+        },
+    ];
+    check_ir_execution(&module, 102);
+}
+
+fn check_ir_execution(module: &word_ir::IrModule, code: i64) {
+    word_ir::verify_module(module).unwrap();
+    let expected = interpret_entry_with_hosts(module, &hosts()).unwrap();
+    assert_eq!(expected.ret, InterpVal::Scalar(code));
+    let pe = compile_ir_to_pe64_bytes(module).unwrap();
+    let Some((out, stderr)) = execute(&[("ir.exe".into(), pe)]) else {
+        return;
+    };
+    assert_eq!(out[0].status, "0", "{stderr}");
+    assert_eq!(out[0].code, code.to_string());
+    assert_eq!(out[0].stdout, expected.stdout);
+}
+
+#[test]
+fn memmove_preserves_swapped_and_repeated_pointer_operands() {
+    use word_ir::{Inst, IntrinsicKind, IrBinOp, IrType, MemWidth, SlotId, StackSlot, Terminator, ValueId as V};
+
+    let prog = parse("fn main() -> i64 { ret 0; }");
+    let mut module = compile_to_ir_with_opt(&prog, LowerOptions::default(), OptLevel::Fast).unwrap();
+    module.used_intrinsics.insert(IntrinsicKind::MemMove);
+    let func = &mut module.functions[0];
+    func.slots = (0..3).map(|id| StackSlot { id: SlotId(id), size: 8, align: 32 }).collect();
+    func.value_types = vec![IrType::I64; 10];
+    func.value_types[..3].fill(IrType::Ptr);
+    let copy = |dst| Inst::Intrinsic {
+        kind: IntrinsicKind::MemMove,
+        dst: None,
+        dst_len: None,
+        args: vec![dst, V(2), V(3)],
+    };
+    let load = |dst, addr| Inst::Load { dst, addr, offset: 0, width: MemWidth::I64 };
+    func.blocks[0].insts = vec![
+        Inst::SlotAddr { dst: V(0), slot: SlotId(0) },
+        Inst::SlotAddr { dst: V(1), slot: SlotId(1) },
+        Inst::SlotAddr { dst: V(2), slot: SlotId(2) },
+        Inst::ConstInt { dst: V(3), val: 8, ty: IrType::I64 },
+        Inst::ConstInt { dst: V(4), val: 21, ty: IrType::I64 },
+        Inst::Store { addr: V(2), val: V(4), offset: 0, width: MemWidth::I64 },
+        Inst::MemZero { dst: V(1), size: 8 },
+        copy(V(1)),
+        copy(V(2)),
+        Inst::MemCopy { dst: V(0), src: V(1), size: 8 },
+        load(V(5), V(0)),
+        load(V(6), V(1)),
+        load(V(7), V(2)),
+        Inst::BinOp { dst: V(8), op: IrBinOp::Add, lhs: V(5), rhs: V(6) },
+        Inst::BinOp { dst: V(9), op: IrBinOp::Add, lhs: V(8), rhs: V(7) },
+    ];
+    func.blocks[0].term = Terminator::Return { val: Some(V(9)), len: None };
+    check_ir_execution(&module, 63);
+}
+
+#[test]
+fn stack_arguments_straddle_slices_and_hidden_sret_in_both_modes() {
+    let src = r#"
+struct ResultPair { x: i64, y: i64 }
+fn choose(a: i64, b: i64, c: i64, s: Slice<u8>, d: i64) -> Slice<u8> {
+    if a + b + c == d { ret s; }
+    ret "bad";
+}
+fn pack(a: i64, b: i64, s: Slice<u8>, c: i64, d: i64, e: i64, f: i64, g: i64) -> ResultPair eff { ffi } {
+    let n: i64 = t_i64(s.len);
+    ret ResultPair { x: a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7, y: slice.load_u8(s, 1) + n };
+}
+fn main() -> i64 eff { ffi, io } {
+    let n: i64 = t_i64(9);
+    let s: Slice<u8> = choose(n, n, 3, "hello", 21);
+    let p: ResultPair = pack(n, 2, s, 3, 4, n, 6, n);
+    io.println(p.x);
+    io.println(s);
+    ret p.y;
+}
+"#;
+    let prog = parse(&format!("{PRELUDE}{src}"));
+    let mut images = Vec::new();
+    for level in [OptLevel::Fast, OptLevel::Release] {
+        let module = compile_to_ir_with_opt(&prog, LowerOptions::default(), level).unwrap();
+        let expected = interpret_entry_with_hosts(&module, &hosts()).unwrap();
+        assert_eq!(expected.ret, InterpVal::Scalar(106));
+        assert_eq!(expected.stdout, b"182\nhello\n");
+        let pe = compile_ir_to_pe64_bytes(&module).unwrap();
+        assert_eq!(pe, compile_ir_to_pe64_bytes(&module).unwrap());
+        images.push((format!("abi_{level:?}.exe"), pe));
+    }
+    let Some((out, stderr)) = execute(&images) else {
+        return;
+    };
+    for actual in out {
+        assert_eq!(actual.status, "0", "{stderr}");
+        assert_eq!(actual.code, "106");
+        assert_eq!(actual.stdout, b"182\nhello\n");
+    }
+}
+
 const EXPORTS: &str = r#"
 extern "C" fn x_add(a: i64, b: i8, c: u8, d: bool, e: i16, f: u32) -> i64 {
     ret a + (b as i64) + (c as i64) * 3 + (d as i64) * 7 + (e as i64) * 11 + (f as i64) * 13;
@@ -515,9 +668,18 @@ extern "C" fn x_slice(view s: Slice<u8>) -> i64 { ret slice.load_u8(s, 0) * 100 
 extern "C" fn x_const() -> f64 { ret 2.5; }
 extern "C" fn x_const32() -> f32 { ret -1.5; }
 extern "C" fn x_busy() -> i64 eff { io, ffi } {
+    let a: i64 = t_i64(1);
+    let b: i64 = t_i64(2);
+    let c: i64 = t_i64(3);
+    let e: i64 = t_i64(4);
+    let f: i64 = t_i64(5);
+    let g: i64 = t_i64(6);
+    let h: i64 = t_i64(7);
+    let i: i64 = t_i64(8);
     let s: f32 = x_f32(t_f32(2.0), 3.0);
     let d: f64 = x_fmix(x_const(), s, 1, 2.0, x_const32(), 3.0, 4, true, -5);
     io.println(d as i64);
+    io.println(a + b * 2 + c * 3 + e * 4 + f * 5 + g * 6 + h * 7 + i * 8);
     ret (d as i64) + (x_u64(100, 7) as i64);
 }
 "#;

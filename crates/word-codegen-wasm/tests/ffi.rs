@@ -337,6 +337,23 @@ fn imports_shift_function_indices_and_export_section_is_well_formed() {
 }
 
 #[test]
+fn scalar_imports_can_access_memory_even_without_stack_slots() {
+    let wasm = compile(
+        r#"
+        extern "C" fn seed() -> i64 eff { ffi };
+        fn main() -> i64 eff { ffi } { ret seed(); }
+        "#,
+    );
+    if let Some(out) = node(
+        &wasm,
+        "seed:()=>dv().getBigInt64(0,true)",
+        "dv().setBigInt64(0,42n,true);console.log(e.main().toString());",
+    ) {
+        assert_eq!(out, "42");
+    }
+}
+
+#[test]
 fn conflicting_export_names_are_rejected() {
     let program = parse("pub extern \"C\" fn memory(inout x: i64) { x = 1; }");
     let error = CodegenWasm::compile_to_wasm_bytes(&program).expect_err("duplicate export");

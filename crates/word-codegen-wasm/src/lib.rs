@@ -287,16 +287,13 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         }
     }
 
-    let pointer_abi = module
-        .externs
+    let exports_pointer = module
+        .functions
         .iter()
-        .any(|e| e.arg_tys.contains(&IrType::Ptr))
-        || module
-            .functions
-            .iter()
-            .any(|f| f.is_extern_c && abi::export_has_pointer(f));
+        .any(|f| f.is_extern_c && abi::export_has_pointer(f));
     let used_helpers = runtime::used_helpers(module);
-    let needs_memory = pointer_abi
+    let needs_memory = !imports.is_empty()
+        || exports_pointer
         || !data_buf.is_empty()
         || !used_helpers.is_empty()
         || module_uses_memory(module);

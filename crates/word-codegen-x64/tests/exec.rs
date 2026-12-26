@@ -937,3 +937,185 @@ fn linked_object_resolves_rodata_strings_and_slice_returns() {
         "positive\n0000000000000008\nother\n0000000000000005\n"
     );
 }
+
+#[test]
+fn branch_rotates_registers_and_spills_then_fans_out_on_exit() {
+    use word_ir::regalloc::{allocate_with_immediates, CopyOp, Location};
+    use ValueId as V;
+
+    let mut module = module_of("fn main() -> i64 eff { io } { io.println(1); ret 1; }");
+    module.used_intrinsics.insert(IntrinsicKind::IoPrintln);
+    let f = &mut module.functions[0];
+    f.leaf_const_ret = None;
+    f.value_types = vec![IrType::I64; 41];
+    f.value_types[27] = IrType::Bool;
+    let params = |range: std::ops::Range<u32>| range.map(|i| (V(i), IrType::I64)).collect();
+    let rotate: Vec<_> = (14..25).map(V).chain([V(13), V(26)]).collect();
+    let finish = (13..25).rev().map(V).chain([V(13)]).collect();
+    f.blocks = vec![
+        BasicBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: (0..13)
+                .map(|i| Inst::ConstInt {
+                    dst: V(i),
+                    val: i64::from(i),
+                    ty: IrType::I64,
+                })
+                .collect(),
+            term: Terminator::Jump {
+                target: BlockId(1),
+                args: (1..13).map(V).chain([V(3)]).collect(),
+            },
+        },
+        BasicBlock {
+            id: BlockId(1),
+            params: params(13..26),
+            insts: vec![
+                Inst::BinOp {
+                    dst: V(26),
+                    op: IrBinOp::Sub,
+                    lhs: V(25),
+                    rhs: V(1),
+                },
+                Inst::BinOp {
+                    dst: V(27),
+                    op: IrBinOp::Gt,
+                    lhs: V(25),
+                    rhs: V(0),
+                },
+            ],
+            term: Terminator::Branch {
+                cond: V(27),
+                then_bb: BlockId(1),
+                then_args: rotate.clone(),
+                else_bb: BlockId(2),
+                else_args: finish,
+            },
+        },
+        BasicBlock {
+            id: BlockId(2),
+            params: params(28..41),
+            insts: (28..41)
+                .map(|i| Inst::Intrinsic {
+                    dst: None,
+                    dst_len: None,
+                    kind: IntrinsicKind::IoPrintln,
+                    args: vec![V(i)],
+                })
+                .collect(),
+            term: Terminator::Return {
+                val: Some(V(28)),
+                len: None,
+            },
+        },
+    ];
+    let allocation =
+        allocate_with_immediates(f, &[3, 12, 13, 14, 15], &[], |v| i32::try_from(v).is_ok());
+    let copies = allocation.edge_copies(&f.blocks[1], &rotate).unwrap();
+    let mut cycle = copies
+        .iter()
+        .skip_while(|op| !matches!(op, CopyOp::SaveToScratch { .. }));
+    assert!(cycle.clone().any(|op| matches!(
+        op,
+        CopyOp::Move {
+            src: Location::Stack(_),
+            dst: Location::Stack(_),
+        }
+    )));
+    assert!(cycle.any(|op| matches!(
+        op,
+        CopyOp::Move {
+            src: Location::Stack(_),
+            dst: Location::Reg(_),
+        }
+    )));
+    verify_module(&module).unwrap();
+    let expected = interpret_entry(&module).unwrap();
+    assert_eq!(
+        expected.stdout,
+        b"3\n2\n1\n12\n11\n10\n9\n8\n7\n6\n5\n4\n4\n"
+    );
+    let exe = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    let Some(_) = toolchain() else { return };
+    assert_eq!(run_elf(&exe).unwrap(), (3, expected.stdout));
+}
+
+#[test]
+fn live_values_survive_nested_calls_and_odd_stack_arguments() {
+    use word_ir_lower::{compile_to_ir_with_opt, OptLevel};
+
+    let program = parse(
+        r#"
+        extern "C" {
+            fn probe(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64;
+        }
+        fn nested(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 eff { ffi } {
+            let x = probe(a, b, c, d, e, f, g);
+            if x < 0 { ret x - g; }
+            ret x + g;
+        }
+        pub extern "C" fn keep(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 eff { ffi } {
+            let r = nested(g, e, d, c, b, a, g);
+            ret r + a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g;
+        }
+    "#,
+    );
+    let decls = r#"
+        extern long keep(long, long, long, long, long, long, long);
+        long probe(long a, long b, long c, long d, long e, long f, long g) {
+            CHECK_ALIGN();
+            if (a != g || b != 5 || c != 4 || d != 3 || e != 2 || f != 1) sys_exit(98);
+            __asm__ volatile("xor %%r10d, %%r10d\n\txor %%r11d, %%r11d" ::: "r10", "r11", "cc");
+            return a * 3;
+        }
+    "#;
+    let body = "put(keep(1,2,3,4,5,6,7)); put(keep(1,2,3,4,5,6,-7));";
+    let Some(tools) = toolchain() else { return };
+    for opt in [OptLevel::Fast, OptLevel::Release] {
+        let module = compile_to_ir_with_opt(
+            &program,
+            LowerOptions {
+                keep_pub_exports: true,
+            },
+            opt,
+        )
+        .unwrap();
+        let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+        let (status, out) = link_and_run(tools, &object, &c_program(decls, body));
+        assert_eq!(
+            status, 0,
+            "{opt:?}: 98 = argument mismatch, 99 = misaligned stack"
+        );
+        assert_eq!(hex_lines(&out), [168, 28], "{opt:?}");
+    }
+}
+
+#[test]
+fn float_spills_keep_nan_payloads_and_signed_zero() {
+    let program = parse(
+        r#"
+        fn choose32(a: f32, b: f32, swap: bool) -> f32 {
+            if swap { ret -b; }
+            ret a;
+        }
+        pub extern "C" fn flip32(a: f32) -> f32 { ret choose32(a, a, true); }
+        pub extern "C" fn flip64(a: f64) -> f64 { ret -a; }
+    "#,
+    );
+    let object = CodegenX64::compile_to_elf_object_bytes(&program).unwrap();
+    let decls = "extern float flip32(float); extern double flip64(double);";
+    let body = r#"
+        put(bf(flip32(f32_(0x7fc12345))));
+        put(bf(flip32(f32_(0x80000000))));
+        put(bd(flip64(d64(0xfff8123456789abcUL))));
+        put(bd(flip64(d64(0))));
+    "#;
+    let Some(tools) = toolchain() else { return };
+    let (status, out) = link_and_run(tools, &object, &c_program(decls, body));
+    assert_eq!(status, 0);
+    assert_eq!(
+        hex_lines(&out),
+        [0xffc12345, 0, 0x7ff8123456789abc, 1 << 63]
+    );
+}

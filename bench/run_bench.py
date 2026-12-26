@@ -32,9 +32,11 @@ def find_wordc(explicit):
     if explicit:
         path = Path(explicit).resolve()
     else:
-        meta = json.loads(capture(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=ROOT))
-        capture(["cargo", "build", "--release", "-p", "word-cli"], cwd=ROOT)
-        path = (Path(meta["target_directory"]) / "release" / "wordc").resolve()
+        target = Path.home() / ".cache" / "cargo-target-word"
+        env = dict(os.environ, HSTN_CARGO=capture(["rustup", "which", "cargo"]).strip(),
+                   CARGO_TARGET_DIR=str(target), RUSTFLAGS="-D warnings", CARGO_BUILD_JOBS="2")
+        capture(["hstn", "cargo", "build", "--release", "--bin", "wordc"], cwd=ROOT, env=env)
+        path = target / "release" / "wordc"
     if not path.is_file():
         sys.exit(f"FAIL: wordc not found at {path}")
     return path
@@ -43,33 +45,35 @@ def find_wordc(explicit):
 def find_blood(explicit):
     if explicit:
         p = Path(explicit).expanduser().resolve()
-        return p if p.is_file() else None
+        return [p] if p.is_file() else None
     found = shutil.which("blood")
-    if found:
-        return Path(found).resolve()
-    home_bin = Path.home() / ".blood" / "bin" / "blood"
-    return home_bin.resolve() if home_bin.is_file() else None
+    path = Path(found) if found else Path.home() / ".blood" / "bin" / "blood"
+    if not path.is_file():
+        return None
+    vein = shutil.which("vein")
+    return [vein, "blood"] if vein else [path.resolve()]
 
 
-def build(wordc, blood, variants, out):
+def build(wordc, blood, variants, out, baseline=None):
     binaries = {}
     build_times = {}
     blood_dir = BENCH / "kernels" / "blood"
+    if baseline:
+        (out / "old").mkdir()
     for kernel in KERNELS:
         for variant in variants:
-            binary = out / f"{kernel}-{variant}"
+            previous = variant.startswith("old-")
+            folder = out / "old" if previous else out
+            name = variant.removeprefix("old-")
+            binary = folder / f"{kernel}-{name}"
             cwd = None
-            if variant == "word":
-                cmd = [wordc, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64",
-                       "--release", "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
-            elif variant == "word-fast":
-                cmd = [wordc, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64",
+            if name in ("word", "word-fast"):
+                compiler = baseline if previous else wordc
+                profile = [] if name == "word-fast" else ["--release"]
+                cmd = [compiler, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64", *profile,
                        "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
-            elif variant == "blood-release":
-                cmd = [blood, "build", "--release", f"bench_kernels.{kernel}.main", "-o", binary]
-                cwd = blood_dir
-            elif variant == "blood-dev":
-                cmd = [blood, "build", "--dev", f"bench_kernels.{kernel}.main", "-o", binary]
+            elif variant in ("blood-release", "blood-dev"):
+                cmd = [*blood, "build", "--" + variant[6:], f"bench_kernels.{kernel}.main", "-o", binary]
                 cwd = blood_dir
             else:
                 cmd = ["cc", variant[2:], "-Wall", "-Wextra", "-Werror", BENCH / "kernels" / f"{kernel}.c", "-o", binary]
@@ -93,12 +97,12 @@ def run_once(binary):
     wall = time.perf_counter() - start
     if done.returncode != 0:
         sys.exit(f"FAIL: {binary} exited {done.returncode}\n{done.stdout}{done.stderr}")
-    lines = done.stdout.split()
-    if len(lines) != 2:
-        sys.exit(f"FAIL: {binary} printed {lines!r}, expected result and nanoseconds")
+    output = re.fullmatch(r"(-?[0-9]+)\n([0-9]+)\n", done.stdout)
+    if not output or int(output[2]) == 0:
+        sys.exit(f"FAIL: {binary} printed {done.stdout!r}, expected result and positive nanoseconds")
     m = re.search(r"(\d+)\s+maximum resident set size", done.stderr)
     rss = int(m.group(1)) if m else 0
-    return lines[0], int(lines[1]) / 1e9, wall, rss
+    return output[1], int(output[2]) / 1e9, wall, rss
 
 
 def stats(samples):
@@ -149,10 +153,11 @@ def machine():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--json", required=True, help="where to write the JSON report")
+    parser.add_argument("--json", help="also write a JSON report with all samples")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--attempts", type=int, default=3, help="max measurement rounds per kernel")
-    parser.add_argument("--wordc", help="prebuilt wordc; default: release build")
+    parser.add_argument("--wordc", help="prebuilt wordc; default: release build using hstn")
+    parser.add_argument("--baseline-wordc", help="interleave the same WORD variants built by a previous compiler")
     parser.add_argument("--blood", help="prebuilt blood compiler path")
     parser.add_argument("--include-blood", action="store_true", help="include blood-release variant")
     parser.add_argument("--variants", help="comma-separated variants override")
@@ -166,9 +171,22 @@ def main():
     if args.variants:
         variants = tuple(v.strip() for v in args.variants.split(",") if v.strip())
     else:
-        variants = DEFAULT_VARIANTS + (("blood-release",) if (args.include_blood and blood) else ())
+        variants = DEFAULT_VARIANTS
+    if args.include_blood and blood and "blood-release" not in variants:
+        variants += ("blood-release",)
     if any(v.startswith("blood") for v in variants) and not blood:
         sys.exit("FAIL: blood variant requested but blood binary not found")
+    if not variants or len(set(variants)) != len(variants):
+        parser.error("choose at least one variant and list each only once")
+    if any(v not in ("word", "word-fast", "blood-release", "blood-dev") and not v.startswith("cc-")
+           for v in variants):
+        parser.error("expected word, word-fast, cc-*, blood-release or blood-dev")
+    baseline = find_wordc(args.baseline_wordc) if args.baseline_wordc else None
+    if baseline:
+        profiles = [v for v in variants if v in ("word", "word-fast")]
+        if not profiles:
+            parser.error("--baseline-wordc requires a WORD variant")
+        variants = tuple(label for v in variants for label in ((f"old-{v}", v) if v in profiles else (v,)))
 
     report = {"date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
               "machine": machine(), "runs": args.runs, "variants": list(variants)}
@@ -177,11 +195,14 @@ def main():
                        "sha256": hashlib.sha256(wordc.read_bytes()).hexdigest(),
                        "git_head": capture(["git", "rev-parse", "HEAD"], cwd=ROOT).strip(),
                        "tree_dirty": bool(capture(["git", "status", "--porcelain", "--", "crates", "std"], cwd=ROOT).strip())}
+    if baseline:
+        report["baseline_wordc"] = {"path": str(baseline), "bytes": baseline.stat().st_size,
+                                    "sha256": hashlib.sha256(baseline.read_bytes()).hexdigest()}
     if blood and any(v.startswith("blood") for v in variants):
-        report["blood"] = {"path": str(blood), "version": capture([blood, "--version"]).strip()}
+        report["blood"] = {"command": list(map(str, blood)), "version": capture([*blood, "--version"]).strip()}
 
     with tempfile.TemporaryDirectory() as tmp:
-        binaries, build_times = build(wordc, blood, variants, Path(tmp))
+        binaries, build_times = build(wordc, blood, variants, Path(tmp), baseline)
         sizes = {f"{k}-{v}": {"file": b.stat().st_size, "text": text_bytes(b)} for (k, v), b in binaries.items()}
         for binary in binaries.values():
             run_once(binary)
@@ -194,18 +215,26 @@ def main():
                 print(f"{name}: spread {worst_spread(tries[-1]):.0%} > {SPREAD_LIMIT:.0%}, rerunning", file=sys.stderr)
                 tries.append(measure(binaries, (name,), variants, args.runs)[name])
             best = min(tries, key=worst_spread)
-            if best["result"] != first[name]["result"]:
+            if any(t["result"] != first[name]["result"] for t in tries):
                 sys.exit(f"FAIL: {name} result changed between attempts")
             kernels[name] = dict(best, attempts=tries, attempt_spreads=[worst_spread(t) for t in tries],
                                  noisy=worst_spread(best) > SPREAD_LIMIT)
         report.update(load_1m_before=load_before, load_1m_after=os.getloadavg()[0],
                       build_s=build_times, sizes=sizes, kernels=kernels)
 
-    Path(args.json).write_text(json.dumps(report, indent=2) + "\n")
+    if args.json:
+        destination = Path(args.json)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+            saved = Path(folder) / "results.json"
+            saved.write_text(json.dumps(report, indent=2) + "\n")
+            saved.replace(destination)
     m = report["machine"]
     print(f"{m['cpu']}, {m['cpus']} CPUs, {m['os']} {m['arch']}; {m['cc']}")
     w = report["wordc"]
     print(f"wordc {w['bytes']} B, sha256 {w['sha256'][:16]}, git {w['git_head'][:7]}, dirty: {w['tree_dirty']}")
+    if baseline:
+        old = report["baseline_wordc"]
+        print(f"old wordc {old['bytes']} B, sha256 {old['sha256'][:16]}")
     if "blood" in report:
         print(f"blood: {report['blood']['version']}")
     print(f"load: {report['load_1m_before']:.2f} -> {report['load_1m_after']:.2f}; {args.runs} runs/cell\n")
@@ -219,7 +248,7 @@ def main():
             size = sizes[f"{name}-{variant}"]
             bt = build_times[f"{name}-{variant}"]
             rss_kb = v["rss_bytes"] // 1024
-            print(f"| {name} | {variant} | {k['median']:.3f} [{k['min']:.3f}, {k['max']:.3f}] | {k['spread']:.0%} "
+            print(f"| {name} | {variant} | {k['median']:.9f} [{k['min']:.9f}, {k['max']:.9f}] | {k['spread']:.0%} "
                   f"| {ratio} | {bt:.3f}s | {rss_kb} KB | {size['file']} | {size['text']} |")
     print()
     for name, entry in kernels.items():

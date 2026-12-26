@@ -1,6 +1,8 @@
+pub mod cfg;
 pub mod fmt;
 pub mod ir;
 pub mod layout;
+pub mod regalloc;
 pub mod verify;
 
 pub use fmt::format_module;
@@ -15,3 +17,6 @@ pub use layout::{
     join_element_types, mem_width_of, validate_program_ast, ConstEnv, EnumLayout, StructLayout, TypeLayouts,
 };
 pub use verify::verify_module;
+
+#[cfg(test)]
+mod analysis_tests;

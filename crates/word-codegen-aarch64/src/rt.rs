@@ -142,38 +142,37 @@ impl CodegenAArch64 {
         args: &[ValueId],
         layout: &FnLayout,
     ) -> Result<bool, String> {
+        let atomic_result = || dst.map_or(Ok(X0), |d| layout.output(d, X0));
+        let mut result = X0;
         match kind {
             IntrinsicKind::Trap => {
                 self.emit_u32(enc_brk(1));
             }
             IntrinsicKind::AtomicLoad => {
-                self.emit_load_val(X9, args[0], layout)?;
-                self.emit_u32(enc_ldar(X0, X9));
+                let addr = self.gpr(args[0], X9, layout)?;
+                result = atomic_result()?;
+                self.emit_u32(enc_ldar(result, addr));
             }
             IntrinsicKind::AtomicStore => {
-                self.emit_load_val(X9, args[0], layout)?;
-                self.emit_load_val(X10, args[1], layout)?;
-                self.emit_u32(enc_stlr(X10, X9));
+                let addr = self.gpr(args[0], X9, layout)?;
+                let value = self.gpr(args[1], X10, layout)?;
+                self.emit_u32(enc_stlr(value, addr));
             }
-            IntrinsicKind::AtomicCas => {
-                self.emit_load_val(X9, args[0], layout)?;
-                self.emit_load_val(X10, args[1], layout)?;
-                self.emit_load_val(X11, args[2], layout)?;
+            IntrinsicKind::AtomicCas | IntrinsicKind::AtomicFetchAdd => {
+                let addr = self.gpr(args[0], X9, layout)?;
+                let arg = self.gpr(args[1], X10, layout)?;
+                let cas = kind == IntrinsicKind::AtomicCas;
+                let value = if cas { self.gpr(args[2], X11, layout)? } else { X11 };
+                result = atomic_result()?;
                 let top = self.code.len();
-                self.emit_u32(enc_ldaxr(X0, X9));
-                self.emit_u32(enc_cmp_reg(X0, X10));
-                self.emit_u32(enc_b_cond(COND_NE, 3));
-                self.emit_u32(enc_stlxr(X12, X11, X9));
-                let back = self.here_branch_back(top);
-                self.emit_u32(enc_cbnz_w(X12, back));
-            }
-            IntrinsicKind::AtomicFetchAdd => {
-                self.emit_load_val(X9, args[0], layout)?;
-                self.emit_load_val(X10, args[1], layout)?;
-                let top = self.code.len();
-                self.emit_u32(enc_ldaxr(X0, X9));
-                self.emit_u32(enc_add_reg(X11, X0, X10));
-                self.emit_u32(enc_stlxr(X12, X11, X9));
+                self.emit_u32(enc_ldaxr(result, addr));
+                if cas {
+                    self.emit_u32(enc_cmp_reg(result, arg));
+                    self.emit_u32(enc_b_cond(COND_NE, 3));
+                } else {
+                    self.emit_u32(enc_add_reg(value, result, arg));
+                }
+                self.emit_u32(enc_stlxr(X12, value, addr));
                 let back = self.here_branch_back(top);
                 self.emit_u32(enc_cbnz_w(X12, back));
             }
@@ -189,7 +188,7 @@ impl CodegenAArch64 {
             _ => return Ok(false),
         }
         if let Some(d) = dst {
-            self.emit_store_val(d, X0, layout)?;
+            self.emit_store_val(d, result, layout)?;
         }
         Ok(true)
     }

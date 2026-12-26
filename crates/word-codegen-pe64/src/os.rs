@@ -147,37 +147,41 @@ impl CodegenPe64 {
             }
             IntrinsicKind::AtomicLoad => {
                 expect_args(kind, args, 1)?;
-                self.emit_load_val(RCX, args[0], layout)?;
-                self.emit(&[0x48, 0x8b, 0x01]);
+                let base = self.emit_input(args[0], RCX, layout)?;
+                let out = dst.map(|v| layout.output(v)).transpose()?.unwrap_or(RAX);
+                self.emit_load_reg_disp(out, base, 0, MemWidth::I64);
+                if let Some(val) = dst {
+                    self.emit_store_val(val, out, layout)?;
+                }
+                return Ok(());
             }
-            IntrinsicKind::AtomicStore => {
+            IntrinsicKind::AtomicStore | IntrinsicKind::AtomicFetchAdd => {
                 expect_args(kind, args, 2)?;
-                self.emit_load_val(RCX, args[0], layout)?;
+                let base = self.emit_input(args[0], RCX, layout)?;
                 self.emit_load_val(RAX, args[1], layout)?;
-                self.emit(&[0x48, 0x87, 0x01]);
+                let prefix = rex(true, false, false, base.ext);
+                if kind == IntrinsicKind::AtomicStore {
+                    self.emit(&[prefix, 0x87]);
+                } else {
+                    self.emit(&[0xf0, prefix, 0x0f, 0xc1]);
+                }
+                self.emit_mem_operand(RAX, base, 0);
             }
             IntrinsicKind::AtomicCas => {
                 expect_args(kind, args, 3)?;
-                self.emit_load_val(RCX, args[0], layout)?;
+                let base = self.emit_input(args[0], RCX, layout)?;
                 self.emit_load_val(RAX, args[1], layout)?;
-                self.emit_load_val(RDX, args[2], layout)?;
-                self.emit(&[0xf0, 0x48, 0x0f, 0xb1, 0x11]);
-            }
-            IntrinsicKind::AtomicFetchAdd => {
-                expect_args(kind, args, 2)?;
-                self.emit_load_val(RCX, args[0], layout)?;
-                self.emit_load_val(RAX, args[1], layout)?;
-                self.emit(&[0xf0, 0x48, 0x0f, 0xc1, 0x01]);
+                let new = self.emit_input(args[2], RDX, layout)?;
+                self.emit(&[0xf0, rex(true, new.ext, false, base.ext), 0x0f, 0xb1]);
+                self.emit_mem_operand(new, base, 0);
             }
             IntrinsicKind::OsExit => {
                 expect_args(kind, args, 1)?;
-                self.emit_load_val(RBX, args[0], layout)?;
-                self.emit_sub_rsp_imm(32);
                 if self.uses_crt {
                     self.emit(&[0x31, 0xc9]);
                     self.emit_import_call(MSVCRT, "fflush");
                 }
-                self.emit_mov_reg_reg(RCX, RBX);
+                self.emit_load_val(RCX, args[0], layout)?;
                 self.emit_iat_call("ExitProcess");
                 self.emit(&[0xcc]);
             }
@@ -204,19 +208,18 @@ impl CodegenPe64 {
                     }
                 };
                 expect_args(kind, args, arity)?;
-                self.emit_sub_rsp_imm(32);
+                if kind == IntrinsicKind::OsEnv && dst_len.is_none() {
+                    return Err("codegen (pe64): OsEnv without a length result".to_string());
+                }
                 for (&arg, &reg) in args.iter().zip(ABI_ARG_REGS.iter()) {
                     self.emit_load_val(reg, arg, layout)?;
                 }
                 self.emit_call_target(target);
-                self.emit_add_rsp_imm(32);
                 if kind == IntrinsicKind::OsEnvLen {
                     self.emit_mov_reg_reg(RAX, RDX);
                 }
-                if kind == IntrinsicKind::OsEnv {
+                if let (IntrinsicKind::OsEnv, Some(len)) = (kind, dst_len) {
                     self.emit(&[0x48, 0x85, 0xd2, 0x79, 0x02, 0x31, 0xd2]);
-                    let len = dst_len
-                        .ok_or_else(|| "codegen (pe64): OsEnv without a length result".to_string())?;
                     self.emit_store_val(len, RDX, layout)?;
                 }
             }
@@ -228,11 +231,13 @@ impl CodegenPe64 {
     }
 
     fn emit_memmove(&mut self, args: &[ValueId], layout: &FnLayout) -> Result<(), String> {
-        self.emit_push_reg(RSI);
-        self.emit_push_reg(RDI);
-        self.emit_load_val(RDI, args[0], layout)?;
-        self.emit_load_val(RSI, args[1], layout)?;
+        self.emit_load_val(RAX, args[0], layout)?;
+        self.emit_load_val(RDX, args[1], layout)?;
         self.emit_load_val(RCX, args[2], layout)?;
+        self.emit_mov_reg_reg(R10, RSI);
+        self.emit_mov_reg_reg(R11, RDI);
+        self.emit_mov_reg_reg(RDI, RAX);
+        self.emit_mov_reg_reg(RSI, RDX);
         self.emit(&[0x48, 0x39, 0xf7]);
         let forward = self.emit_jcc_placeholder(JBE);
         self.emit(&[0x48, 0x8d, 0x74, 0x0e, 0xff, 0x48, 0x8d, 0x7c, 0x0f, 0xff]);
@@ -241,8 +246,8 @@ impl CodegenPe64 {
         self.bind(forward);
         self.emit(&[0xf3, 0xa4]);
         self.bind(done);
-        self.emit_pop_reg(RDI);
-        self.emit_pop_reg(RSI);
+        self.emit_mov_reg_reg(RDI, R11);
+        self.emit_mov_reg_reg(RSI, R10);
         Ok(())
     }
 
@@ -328,7 +333,7 @@ impl CodegenPe64 {
         self.bss_fixups.push((pos, off));
     }
 
-    fn emit_lea_code(&mut self, dst: Reg, target: CallTarget) {
+    pub(super) fn emit_lea_code(&mut self, dst: Reg, target: CallTarget) {
         self.emit(&[
             rex(true, dst.ext, false, false),
             0x8d,
@@ -339,39 +344,13 @@ impl CodegenPe64 {
         self.call_fixups.push((pos, target));
     }
 
-    pub(super) fn emit_func_addr(&mut self, func: FuncId) {
-        self.emit_lea_code(RAX, CallTarget::Func(func));
-    }
-
-    fn emit_lea_disp(&mut self, dst: Reg, base: Reg, disp: i32) {
-        self.emit(&[rex(true, dst.ext, false, base.ext), 0x8d]);
-        self.emit_mem_operand(dst, base, disp);
-    }
-
     fn emit_set_stack(&mut self, off: i32, value: i64) {
         self.emit_mov_reg_imm64(RAX, value);
         self.emit_store_reg_disp(RSP, off, RAX, MemWidth::I64);
     }
 
-    fn emit_enter(&mut self, target: CallTarget, locals: u32) {
-        self.targets.insert(target, self.code.len());
-        self.emit(&[0x55, 0x48, 0x89, 0xe5]);
-        for reg in [RBX, RSI, RDI, R12] {
-            self.emit_push_reg(reg);
-        }
-        self.emit_alloc_stack(locals);
-    }
-
-    fn emit_leave(&mut self) {
-        self.emit(&[0x48, 0x8d, 0x65, 0xe0]);
-        for reg in [R12, RDI, RSI, RBX] {
-            self.emit_pop_reg(reg);
-        }
-        self.emit(&[0x5d, 0xc3]);
-    }
-
     fn emit_runtime_fd_handle(&mut self) {
-        self.emit_enter(CallTarget::FdHandle, 32);
+        let frame = self.emit_enter(CallTarget::FdHandle, 32, &[]);
         self.emit(&[0x48, 0x83, 0xf9, 0x02]);
         let raw = self.emit_jcc_placeholder(JA);
         self.emit_mov_reg_imm64(RAX, -10);
@@ -382,18 +361,18 @@ impl CodegenPe64 {
         self.bind(raw);
         self.emit_mov_reg_reg(RAX, RCX);
         self.bind(done);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_error(&mut self, target: CallTarget, dll: &'static str, symbol: &str) {
-        self.emit_enter(target, 32);
+        let frame = self.emit_enter(target, 32, &[]);
         self.emit_import_call(dll, symbol);
         self.emit(&[0x89, 0xc0, 0x48, 0x85, 0xc0]);
         let nonzero = self.emit_jnz_placeholder();
         self.emit_mov_reg_imm64(RAX, 1);
         self.bind(nonzero);
         self.emit(&[0x48, 0xf7, 0xd8]);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_create_file_call(&mut self) {
@@ -414,7 +393,7 @@ impl CodegenPe64 {
     }
 
     fn emit_runtime_fs_open(&mut self) {
-        self.emit_enter(CallTarget::FsOpen, 0x1040);
+        let frame = self.emit_enter(CallTarget::FsOpen, 0x1040, &[RBX, RSI, RDI, R12]);
         self.emit_mov_reg_reg(RSI, RCX);
         self.emit_mov_reg_reg(RBX, R8);
         self.emit(&[0x48, 0x85, 0xd2]);
@@ -502,7 +481,7 @@ impl CodegenPe64 {
         self.bind(opened);
         self.bind(failed);
         self.bind(rejected);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_clamp_rbx(&mut self, max: i64) {
@@ -514,7 +493,7 @@ impl CodegenPe64 {
     }
 
     fn emit_runtime_fs_transfer(&mut self, target: CallTarget, symbol: &'static str, is_read: bool) {
-        self.emit_enter(target, 48);
+        let frame = self.emit_enter(target, 48, &[RBX, RSI, RDI]);
         self.emit_mov_reg_reg(RSI, RDX);
         self.emit_mov_reg_reg(RBX, R8);
         self.emit(&[0x48, 0x85, 0xdb]);
@@ -561,11 +540,11 @@ impl CodegenPe64 {
         self.bind(ok);
         self.bind(errored);
         self.bind(at_eof);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_fs_close(&mut self) {
-        self.emit_enter(CallTarget::FsClose, 32);
+        let frame = self.emit_enter(CallTarget::FsClose, 32, &[]);
         self.emit_call_target(CallTarget::FdHandle);
         self.emit_mov_reg_reg(RCX, RAX);
         self.emit_iat_call("CloseHandle");
@@ -576,12 +555,12 @@ impl CodegenPe64 {
         self.bind(failed);
         self.emit_call_target(CallTarget::LastError);
         self.bind(done);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_net_startup(&mut self) {
         let state = self.bss_reserve(4);
-        self.emit_enter(CallTarget::NetStartup, 0x220);
+        let frame = self.emit_enter(CallTarget::NetStartup, 0x220, &[RBX]);
         self.emit_lea_bss(RBX, state);
         let retry = self.code.len();
         self.emit(&[0x8b, 0x03, 0x83, 0xf8, 0x02]);
@@ -607,7 +586,7 @@ impl CodegenPe64 {
         self.emit(&[0xc7, 0x03, 0x00, 0x00, 0x00, 0x00]);
         self.emit(&[0x89, 0xc0, 0x48, 0xf7, 0xd8]);
         self.bind(ok);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_start_or_return(&mut self) -> usize {
@@ -653,7 +632,7 @@ impl CodegenPe64 {
     }
 
     fn emit_runtime_net_listen(&mut self) {
-        self.emit_enter(CallTarget::NetListen, 0x50);
+        let frame = self.emit_enter(CallTarget::NetListen, 0x50, &[RBX, RSI, R12]);
         self.emit_mov_reg_reg(RSI, RCX);
         let not_started = self.emit_start_or_return();
         let no_socket = self.emit_socket_call();
@@ -692,11 +671,11 @@ impl CodegenPe64 {
         self.bind(not_started);
         self.bind(ok);
         self.bind(closed);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_net_connect(&mut self) {
-        self.emit_enter(CallTarget::NetConnect, 0x40);
+        let frame = self.emit_enter(CallTarget::NetConnect, 0x40, &[RBX, RSI, RDI, R12]);
         self.emit_mov_reg_reg(RSI, RCX);
         self.emit_mov_reg_reg(RDI, RDX);
         let not_started = self.emit_start_or_return();
@@ -719,11 +698,11 @@ impl CodegenPe64 {
         self.bind(not_started);
         self.bind(ok);
         self.bind(closed);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_net_accept(&mut self) {
-        self.emit_enter(CallTarget::NetAccept, 32);
+        let frame = self.emit_enter(CallTarget::NetAccept, 32, &[RBX]);
         self.emit_mov_reg_reg(RBX, RCX);
         let not_started = self.emit_start_or_return();
         self.emit_mov_reg_reg(RCX, RBX);
@@ -735,11 +714,11 @@ impl CodegenPe64 {
         self.emit_call_target(CallTarget::WsaError);
         self.bind(not_started);
         self.bind(ok);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_net_transfer(&mut self, target: CallTarget, symbol: &'static str) {
-        self.emit_enter(target, 32);
+        let frame = self.emit_enter(target, 32, &[RBX, RSI, RDI]);
         self.emit_mov_reg_reg(RSI, RCX);
         self.emit_mov_reg_reg(RDI, RDX);
         self.emit_mov_reg_reg(RBX, R8);
@@ -767,11 +746,11 @@ impl CodegenPe64 {
         self.bind(not_started);
         self.bind(ok);
         self.bind(errored);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_net_close(&mut self) {
-        self.emit_enter(CallTarget::NetClose, 32);
+        let frame = self.emit_enter(CallTarget::NetClose, 32, &[RBX]);
         self.emit_mov_reg_reg(RBX, RCX);
         let not_started = self.emit_start_or_return();
         self.emit_mov_reg_reg(RCX, RBX);
@@ -784,7 +763,7 @@ impl CodegenPe64 {
         self.emit(&[0x31, 0xc0]);
         self.bind(not_started);
         self.bind(errored);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_virtual_alloc(&mut self) {
@@ -803,7 +782,7 @@ impl CodegenPe64 {
     }
 
     fn emit_runtime_thread_spawn(&mut self) {
-        self.emit_enter(CallTarget::ThreadSpawn, 48);
+        let frame = self.emit_enter(CallTarget::ThreadSpawn, 48, &[RBX, RSI, RDI, R12]);
         self.emit_mov_reg_reg(RSI, RCX);
         self.emit_mov_reg_reg(RDI, RDX);
         self.emit_mov_reg_imm64(RDX, 32);
@@ -838,19 +817,19 @@ impl CodegenPe64 {
 
         self.bind(ok);
         self.bind(released);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
 
-        self.targets.insert(CallTarget::ThreadStart, self.code.len());
-        self.emit(&[0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x28]);
+        let frame = self.emit_enter(CallTarget::ThreadStart, 32, &[RBX]);
         self.emit_mov_reg_reg(RBX, RCX);
         self.emit_load_reg_disp(RCX, RBX, 8, MemWidth::I64);
         self.emit(&[0xff, 0x13]);
         self.emit_store_reg_disp(RBX, 16, RAX, MemWidth::I64);
-        self.emit(&[0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5d, 0xc3]);
+        self.emit(&[0x31, 0xc0]);
+        self.emit_epilogue(&frame);
     }
 
     fn emit_runtime_thread_join(&mut self) {
-        self.emit_enter(CallTarget::ThreadJoin, 32);
+        let frame = self.emit_enter(CallTarget::ThreadJoin, 32, &[RBX, R12]);
         self.emit_mov_reg_reg(RBX, RCX);
         self.emit_load_reg_disp(RCX, RBX, 24, MemWidth::I64);
         self.emit_mov_reg_imm64(RDX, 0xFFFF_FFFF);
@@ -861,7 +840,7 @@ impl CodegenPe64 {
         self.emit_load_reg_disp(R12, RBX, 16, MemWidth::I64);
         self.emit_virtual_release(RBX);
         self.emit_mov_reg_reg(RAX, R12);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
     }
 
     fn emit_env_query(&mut self) {
@@ -872,7 +851,7 @@ impl CodegenPe64 {
 
     fn emit_runtime_env(&mut self) {
         let head = self.bss_reserve(8);
-        self.emit_enter(CallTarget::Env, 0x130);
+        let frame = self.emit_enter(CallTarget::Env, 0x130, &[RBX, RSI, RDI, R12]);
         self.emit_mov_reg_reg(RSI, RCX);
         self.emit_mov_reg_reg(RBX, RDX);
         self.emit(&[0x48, 0x8d, 0x43, 0xff, 0x48, 0x3d, 0xfe, 0x00, 0x00, 0x00]);
@@ -976,7 +955,7 @@ impl CodegenPe64 {
         self.emit_mov_reg_imm64(RDX, -1);
 
         self.bind(found);
-        self.emit_leave();
+        self.emit_epilogue(&frame);
 
         self.jump_to(again, retry);
     }

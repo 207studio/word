@@ -24,7 +24,7 @@ pub struct StrId(pub u32);
 /// sign-extended (`I*`) or zero-extended (`U*`, `Usize`) canonical value of their
 /// type, `Bool` is 0 or 1, `F64` holds raw IEEE-754 bits and `F32` holds its
 /// 32 raw bits in the low half with the upper half zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrType {
     I8,
     I16,
@@ -168,7 +168,7 @@ impl MemWidth {
 /// `U64`/`Usize` operands (see `IrType::is_unsigned64`). `Shr` is a logical
 /// 64-bit shift otherwise; narrow results that may leave canonical form (wrapping
 /// ops, shifts) are followed by an `Inst::Cast` in the IR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrBinOp {
     Add,
     Sub,
@@ -235,7 +235,7 @@ impl IrBinOp {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrUnOp {
     Neg,
     Not,
@@ -588,6 +588,16 @@ pub struct IrExtern {
 }
 
 impl IrFunc {
+    pub fn use_counts(&self) -> Vec<usize> {
+        let mut counts = vec![0; self.value_types.len()];
+        for block in &self.blocks {
+            for v in block.insts.iter().flat_map(Inst::uses).chain(block.term.uses()) {
+                counts[v.0 as usize] += 1;
+            }
+        }
+        counts
+    }
+
     pub fn abi_param_count(&self) -> usize {
         let sret = if matches!(self.ret_ty, IrRetTy::SRet(_)) {
             1

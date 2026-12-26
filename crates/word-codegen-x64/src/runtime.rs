@@ -25,7 +25,7 @@ impl CodegenX64 {
             ));
         }
         for (&arg, &reg) in args.iter().zip(regs) {
-            self.emit_load_rbp(reg, frame.val_disp(arg)?, 8);
+            self.emit_read(reg, frame.value(arg)?);
         }
         Ok(())
     }
@@ -61,14 +61,16 @@ impl CodegenX64 {
 
     pub(super) fn emit_memmove(&mut self) {
         self.emit(&[0x48, 0x39, 0xf7]);
-        let jbe_forward = self.emit_jcc_placeholder(0x86);
+        let je_done = self.emit_jz_placeholder();
+        let jb_forward = self.emit_jcc_placeholder(0x82);
         self.emit(&[0x48, 0x8d, 0x74, 0x0e, 0xff, 0x48, 0x8d, 0x7c, 0x0f, 0xff]);
         self.emit(&[0xfd, 0xf3, 0xa4, 0xfc]);
         let jmp_done = self.emit_jmp_placeholder();
         let forward = self.code.len();
-        self.patch_rel32(jbe_forward, forward);
-        self.emit(&[0xf3, 0xa4]);
+        self.patch_rel32(jb_forward, forward);
+        self.emit(&[0xfc, 0xf3, 0xa4]);
         let done = self.code.len();
+        self.patch_rel32(je_done, done);
         self.patch_rel32(jmp_done, done);
     }
 

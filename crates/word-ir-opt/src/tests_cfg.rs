@@ -100,6 +100,45 @@ fn keeps_a_branch_whose_identical_target_receives_different_arguments() {
 }
 
 #[test]
+fn edges_bypass_an_identity_join_without_duplicating_parallel_copies() {
+    let m = empty_module(vec![func(
+        &[WORD, WORD, WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, vec![], branch(0, 1, &[], 3, &[0])),
+            block(1, vec![], branch(1, 2, &[1], 2, &[2])),
+            param_block(2, &[(3, WORD)], vec![], jump(3, &[3])),
+            param_block(3, &[(4, WORD)], vec![], ret(4)),
+        ],
+        vec![WORD; 5],
+    )]);
+    let opt = assert_same_behaviour(&m, &[&[0, 1, 7], &[1, 4, 8], &[1, 0, -3]]);
+    let blocks = &opt.functions[0].blocks;
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[1].term, branch(1, 2, &[1], 2, &[2]));
+}
+
+#[test]
+fn downstream_uses_of_forwarded_parameters_keep_their_dominator() {
+    let m = empty_module(vec![func(
+        &[WORD, WORD, WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, vec![], branch(0, 1, &[1], 1, &[2])),
+            param_block(1, &[(3, WORD)], vec![], jump(2, &[3])),
+            param_block(2, &[(4, WORD)], vec![], branch(4, 3, &[], 4, &[])),
+            block(3, vec![constant(5, 0)], jump(2, &[5])),
+            block(4, vec![], ret(3)),
+        ],
+        vec![WORD; 6],
+    )]);
+    let opt = assert_same_behaviour(&m, &[&[0, 1, 7], &[1, 4, 8], &[1, 0, -3]]);
+    assert_eq!(run(&opt, &[1, 41, 0]), scalar(41));
+}
+
+#[test]
 fn merges_a_chain_of_single_predecessor_blocks_and_substitutes_params() {
     let step = IrBinOp::WrappingSub;
     let m = empty_module(vec![func(
