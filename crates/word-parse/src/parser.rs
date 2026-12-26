@@ -3724,7 +3724,7 @@ impl Parser {
     }
 
     fn intrinsic_call_ahead(&self, name: &str) -> bool {
-        matches!(name, "thread" | "atomic" | "rt")
+        matches!(name, "thread" | "atomic" | "sync" | "rt")
             && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Ident(_)))
             && self.kind_at(self.pos + 2) == Some(&TokenKind::LParen)
     }

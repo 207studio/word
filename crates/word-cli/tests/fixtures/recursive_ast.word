@@ -1,0 +1,41 @@
+use std_collections::*;
+
+enum Ast {
+    Leaf(i64),
+    List(Vec<Ast>)
+}
+
+fn sum(view ast: Ast, depth: i64) -> i64
+    req depth >= 0
+    dec depth
+    eff { mem }
+{
+    if depth == 0 { ret 0; }
+    match ast {
+        Ast::Leaf(value) => { ret value; }
+        Ast::List(items) => {
+            let total = 0;
+            let i = 0;
+            while i < vec_len(items)
+                inv i >= 0
+                dec vec_len(items) - i
+            {
+                total = wrapping_add(total, sum(vec_at(items, i), depth - 1));
+                i = i + 1;
+            }
+            ret total;
+        }
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    let inner: Vec<Ast> = vec_new();
+    vec_push(inner, Ast::Leaf(5));
+    vec_push(inner, Ast::Leaf(7));
+    let outer: Vec<Ast> = vec_new();
+    vec_push(outer, Ast::Leaf(11));
+    vec_push(outer, Ast::List(inner));
+    vec_push(outer, Ast::Leaf(19));
+    let root = Ast::List(outer);
+    ret sum(root, 3);
+}

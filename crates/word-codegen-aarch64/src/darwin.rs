@@ -5,6 +5,7 @@ const CLOCK_MONOTONIC: u16 = 6;
 const SOL_SOCKET: u16 = 0xFFFF;
 const SO_REUSEADDR: u16 = 4;
 const EINVAL: i64 = 22;
+const ECANCELED: u32 = 89;
 const E2BIG: i64 = 7;
 const MSG_NOSIGNAL_HI: u16 = 0x8;
 const ENAMETOOLONG: i64 = 63;
@@ -12,6 +13,8 @@ const PATH_LIMIT: u32 = 4095;
 const COND_HS: u32 = COND_CS;
 const MAPPED_ALLOCATION_MIN: u64 = 64 * 1024;
 const MAP_PRIVATE_ANON: u16 = 0x1002;
+const UL_COMPARE_AND_WAIT: u64 = 1;
+const ULF_NO_ERRNO: u64 = 1 << 24;
 
 type RuntimeEmitter = fn(&mut CodegenAArch64);
 
@@ -62,6 +65,7 @@ impl CodegenAArch64 {
         layout: &FnLayout,
     ) -> Result<(), String> {
         use IntrinsicKind as K;
+        let load_args = self.code.len();
         for (reg, &arg) in args.iter().enumerate().take(6) {
             self.emit_load_val(reg as u32, arg, layout)?;
         }
@@ -88,6 +92,20 @@ impl CodegenAArch64 {
             K::MemRealloc => self.emit_runtime_call("$rt_realloc"),
             K::MemFree => self.emit_runtime_call("$rt_free"),
             K::MemMove => self.emit_extern_call("memmove"),
+            K::SyncWait => {
+                self.emit_canonical_from(X2, X1, IrType::U32);
+                self.emit_u32(enc_movz(X3, 0, 0));
+                self.emit_ulock_call("__ulock_wait");
+            }
+            K::SyncWakeOne => {
+                self.emit_u32(enc_movz(X2, 0, 0));
+                self.emit_ulock_call("__ulock_wake");
+                for errno in [EINTR, ECANCELED] {
+                    self.emit_u32(enc_add_imm(X9, X0, errno, false));
+                    let retry = self.here_branch_back(load_args);
+                    self.emit_u32(enc_cbz_w(X9, retry));
+                }
+            }
             K::FsOpen => self.emit_runtime_call("$rt_fs_open"),
             K::FsRead => self.emit_darwin_posix("read", false),
             K::FsWrite => self.emit_darwin_posix("write", false),
@@ -158,6 +176,12 @@ impl CodegenAArch64 {
             symbol: symbol.to_string(),
         });
         self.emit_u32(enc_bl(0));
+    }
+
+    fn emit_ulock_call(&mut self, symbol: &'static str) {
+        self.emit_u32(enc_mov_reg(X1, X0));
+        self.emit_mov_imm64(X0, UL_COMPARE_AND_WAIT | ULF_NO_ERRNO);
+        self.emit_extern_call(symbol);
     }
 
     fn emit_darwin_stdout_write(&mut self) {

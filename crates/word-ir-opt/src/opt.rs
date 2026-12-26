@@ -2306,6 +2306,8 @@ mod tests {
             (K::AtomicStore, vec![0, 0], false),
             (K::AtomicCas, vec![0, 0, 0], true),
             (K::AtomicFetchAdd, vec![0, 0], true),
+            (K::SyncWait, vec![0, 0], false),
+            (K::SyncWakeOne, vec![0], false),
             (K::ThreadSpawn, vec![0, 0], true),
             (K::ThreadJoin, vec![0], true),
             (K::OsExit, vec![0], false),

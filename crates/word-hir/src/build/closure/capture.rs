@@ -172,12 +172,7 @@ impl Builder<'_, '_> {
                 }
             }
             HirCallTarget::Intrinsic(_, name, _) => {
-                if let Some(effect) = crate::summary::intrinsic_effect(name) {
-                    frame.effects.insert(effect.to_owned());
-                }
-                if name == "mem.realloc" {
-                    frame.effects.insert("raw_mem".into());
-                }
+                crate::summary::collect_intrinsic_effects(name, &mut frame.effects);
                 if matches!(
                     name.as_str(),
                     "slice.set"

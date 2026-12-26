@@ -407,6 +407,8 @@ fn baremetal_accepts_atomics_and_memmove_but_rejects_os_facilities() {
     );
     CodegenX64::compile_ir_to_baremetal_bytes(&ok).expect("baremetal atomics");
     for body in [
+        "fn main() -> i64 eff { mem, sync, raw_mem, diverge } { sync.wait(4096, 0, 1); ret 0; }",
+        "fn main() -> i64 eff { mem, sync, raw_mem } { sync.wake_one(4096, 0); ret 0; }",
         "pub fn worker(c: i64) -> i64 { ret 0; } fn main() -> i64 eff { ffi } { ret t_join(t_spawn(fn_worker(), 0)); }",
         "fn main() -> i64 eff { ffi } { t_exit(1); ret 0; }",
         "fn main() -> i64 eff { ffi } { ret t_env_len(0, 1); }",

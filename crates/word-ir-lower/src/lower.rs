@@ -546,6 +546,7 @@ pub(crate) struct FnLowerCtx<'a> {
     /// `inout bool` exports: (C `bool*`, local 8-byte slot) copied back on return.
     pub(crate) writebacks: Vec<(ValueId, SlotId)>,
     pub(crate) ret_ownership: Ownership,
+    pub(crate) may_diverge: bool,
     pub(crate) borrow_roots: BTreeSet<ValueId>,
 }
 
@@ -645,6 +646,7 @@ fn lower_function(
     let mut ctx = FnLowerCtx::new(mod_ctx, types, f.ret_ty.clone(), ret_ty);
     ctx.exits = exits;
     ctx.ret_ownership = f.ret_ownership;
+    ctx.may_diverge = f.effects.iter().any(|e| e == "diverge");
     ctx.push_scope();
     for (i, p) in f.params.iter().enumerate() {
         ctx.lower_param(f, i, p)?;
@@ -707,6 +709,7 @@ impl<'a> FnLowerCtx<'a> {
             epilogue: None,
             writebacks: Vec::new(),
             ret_ownership: Ownership::Copy,
+            may_diverge: false,
             borrow_roots: BTreeSet::new(),
         }
     }

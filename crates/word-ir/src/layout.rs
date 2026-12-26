@@ -459,7 +459,8 @@ fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
         "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed,
         "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
         | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"
-        | "mem.move_bytes" | "rt.trap" | "atomic.store" | "os.exit" => BuiltinRet::Fixed,
+        | "mem.move_bytes" | "rt.trap" | "atomic.store" | "sync.wait" | "sync.wake_one"
+        | "os.exit" => BuiltinRet::Fixed,
         "slice.from_buf" | "slice.from_str" | "os.argv" | "os.env" => BuiltinRet::Fixed,
         "slice.sub" | "slice.subslice" => BuiltinRet::SameAsFirst,
         "slice.get" => BuiltinRet::ElemOfFirst,

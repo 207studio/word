@@ -1,6 +1,6 @@
 use word_ir::{IntrinsicKind, ValueId};
 
-use super::{CodegenX64, FrameLayout, Reg, PAGE_SIZE};
+use super::{CodegenX64, FrameLayout, Reg, PAGE_SIZE, R10, RSI};
 
 const GUARD_SIZE: u32 = 64 * 1024;
 const STACK_SIZE: u32 = 8 * 1024 * 1024;
@@ -129,14 +129,20 @@ impl CodegenX64 {
         self.emit(&[0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b]);
     }
 
+    pub(super) fn emit_futex(&mut self, op: i64) {
+        self.emit_mov_reg_imm64(RSI, op);
+        self.emit_mov_reg_imm64(R10, 0);
+        self.emit(&[0xb8, 202, 0, 0, 0, 0x0f, 0x05]);
+    }
+
     pub(super) fn emit_runtime_thread_join(&mut self) {
         self.fn_offsets
             .insert("__word_thread_join".to_string(), self.code.len());
         let wait = self.code.len();
         self.emit(&[0x8b, 0x07, 0x85, 0xc0]);
         let jz_done = self.emit_jz_placeholder();
-        self.emit(&[0x89, 0xc2, 0x31, 0xf6, 0x45, 0x31, 0xd2]);
-        self.emit(&[0xb8, 202, 0, 0, 0, 0x0f, 0x05]);
+        self.emit(&[0x89, 0xc2]);
+        self.emit_futex(0);
         let jmp_wait = self.emit_jmp_placeholder();
         self.patch_rel32(jmp_wait, wait);
 

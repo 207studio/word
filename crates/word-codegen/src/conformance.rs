@@ -562,8 +562,21 @@ const GROUPS: &[Group] = &[
                 if now < 0 && old > 0 { ret 1; }
                 ret 0;
             }
+            pub fn mismatched_wait() -> i64 eff { mem, sync, raw_mem, diverge } {
+                let p = mem.alloc(16);
+                atomic.store(p, 8, 4294967297);
+                sync.wait(p, 8, 2);
+                sync.wake_one(p, 8);
+                let after = atomic.load(p, 8);
+                mem.free(p, 16);
+                ret after;
+            }
         "#,
-        probes: &[("sequence", 10015100100), ("wraps", 1)],
+        probes: &[
+            ("sequence", 10015100100),
+            ("wraps", 1),
+            ("mismatched_wait", 4294967297),
+        ],
     },
     Group {
         name: "projections",
@@ -1133,6 +1146,8 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
         ("atomic.store", "atomic.store(4096, 0, 1);", NONE),
         ("atomic.cas", "let a = atomic.cas(4096, 0, 1, 2);", NONE),
         ("atomic.fetch_add", "let a = atomic.fetch_add(4096, 0, 1);", NONE),
+        ("sync.wait", "sync.wait(4096, 0, 2);", &[Baremetal]),
+        ("sync.wake_one", "sync.wake_one(4096, 0);", &[Baremetal]),
         ("fs.open", r#"fs.open("/tmp/a", 0, 0);"#, HOSTED),
         ("fs.read", r#"fs.read(0, "ab");"#, HOSTED),
         ("fs.write", r#"fs.write(1, "ab");"#, HOSTED),

@@ -744,12 +744,7 @@ impl<'a> CallScope<'a> {
                     callees.extend(local.callees.iter().cloned());
                     effects.extend(local.effects.iter().cloned());
                 } else {
-                    if let Some(eff) = intrinsic_effect(callee) {
-                        effects.insert(eff.to_string());
-                    }
-                    if callee == "mem.realloc" {
-                        effects.insert("raw_mem".to_string());
-                    }
+                    collect_intrinsic_effects(callee, effects);
                     if callee == "thread.spawn" {
                         if let Some(Expr {
                             kind: ExprKind::Var(target),
@@ -842,7 +837,18 @@ impl<'a> CallScope<'a> {
     }
 }
 
-pub(crate) fn intrinsic_effect(callee: &str) -> Option<&'static str> {
+pub(crate) fn collect_intrinsic_effects(callee: &str, effects: &mut BTreeSet<String>) {
+    if let Some(required) = word_ast::synchronization_effects(callee) {
+        effects.extend(required.iter().map(|e| e.to_string()));
+    } else if let Some(effect) = intrinsic_effect(callee) {
+        effects.insert(effect.to_owned());
+        if callee == "mem.realloc" {
+            effects.insert("raw_mem".into());
+        }
+    }
+}
+
+fn intrinsic_effect(callee: &str) -> Option<&'static str> {
     if callee.starts_with("io.") {
         Some("io")
     } else if callee.starts_with("fs.") {
@@ -853,8 +859,6 @@ pub(crate) fn intrinsic_effect(callee: &str) -> Option<&'static str> {
         Some("os")
     } else if callee.starts_with("hw.") {
         Some("hw")
-    } else if callee.starts_with("thread.") || callee.starts_with("atomic.") {
-        Some("sync")
     } else if matches!(
         callee,
         "mem.alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set"

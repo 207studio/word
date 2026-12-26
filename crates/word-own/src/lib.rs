@@ -1469,7 +1469,15 @@ impl<'t, 'a> Pass<'t, 'a> {
         let borrowed_payload = on_self
             || (droppable
                 && (custom_drop || borrowed_root || self.is_borrow_call(scrutinee) || partial));
-        if droppable && !on_self {
+        let match_view = droppable
+            && !custom_drop
+            && matches!(&scrutinee.kind, ExprKind::Var(n) if self.var(n).is_some_and(|v| v.view))
+            && enum_decl.is_some_and(|d| {
+                d.variants
+                    .iter()
+                    .all(|v| !v.payload.as_ref().is_some_and(Type::is_linear))
+            });
+        if droppable && !on_self && !match_view {
             if self.is_borrow_call(scrutinee) {
                 self.diag(
                     "E_STACK_ESCAPE",
@@ -1558,7 +1566,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     })
             });
             if let Some(b) = &arm.binding {
-                let own = if on_self {
+                let own = if on_self || match_view {
                     Ownership::View
                 } else {
                     Ownership::Copy
@@ -1568,7 +1576,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.declare(self.index.arm(arm), b, payload, own, false, derived);
-                if borrowed_payload && !on_self {
+                if borrowed_payload && !on_self && !match_view {
                     let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
                     v.binding = None;
                     v.live = partial;

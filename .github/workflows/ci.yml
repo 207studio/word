@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: 207studio-oss/houston@v1
       - uses: actions/setup-node@v4
         with:
@@ -115,6 +117,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Select Cargo toolchain
         shell: bash
@@ -122,6 +127,9 @@ jobs:
 
       - name: Build release compiler
         run: hstn cargo build --frozen --release --bin wordc
+
+      - name: Run recursive ownership and four-worker mutex tests
+        run: hstn cargo test --frozen -p word-cli --test shared_ownership
 
       - name: ARM64 runtime, collections and native showcase
         if: runner.os != 'Windows'
@@ -168,6 +176,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Select Cargo toolchain
         shell: bash
@@ -180,6 +191,8 @@ jobs:
         shell: bash
         run: |
           test "$(uname -sm)" = "Darwin arm64"
+          hstn cargo test --frozen -p word-codegen-aarch64 --test live sync_wait_and_wake_interoperate_with_libsystem_on_the_low_word
+          hstn cargo test --frozen -p word-cli --test shared_ownership
           hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
           test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
           ./target/release/wordc test examples/collections_test.word --std=std/word-std --release

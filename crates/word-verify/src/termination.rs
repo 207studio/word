@@ -3,10 +3,15 @@ use word_ast::ast::*;
 
 use crate::cap::fn_canonical_key;
 
+mod descent;
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CallGraph {
     pub(crate) fn_scc_id: BTreeMap<String, usize>,
     pub(crate) recursive_sccs: BTreeSet<usize>,
+    implicit_drops: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Scan<'p> {
@@ -39,16 +44,27 @@ impl CallGraph {
         }
 
         let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut implicit_drops = BTreeMap::new();
         for (f, implicit) in items.functions() {
             let key = fn_canonical_key(f);
-            let edges = adj.entry(key).or_default();
+            let edges = adj.entry(key.clone()).or_default();
             let mut scan = Scan {
                 fn_sigs: &fn_sigs,
                 structs: &items.program.structs,
                 expanded: BTreeSet::new(),
             };
             collect_stmt_calls(&f.crate_name, &f.body, &mut scan, edges);
+            let glue = edges.is_empty() && items.generics.drop_types.contains_key(&key);
             collect_stmt_calls(&f.crate_name, implicit, &mut scan, edges);
+            if glue && !edges.is_empty() {
+                if let Some(targets) = edges
+                    .iter()
+                    .map(|k| items.generics.drop_types.get(k).cloned())
+                    .collect::<Option<_>>()
+                {
+                    implicit_drops.insert(key, targets);
+                }
+            }
         }
 
         let mut index = 0usize;
@@ -165,6 +181,7 @@ impl CallGraph {
         Self {
             fn_scc_id,
             recursive_sccs,
+            implicit_drops,
         }
     }
 

@@ -21,6 +21,7 @@ const ELSE: u8 = 0x05;
 const END: u8 = 0x0b;
 const VOID: u8 = 0x40;
 const I32_EQZ: u8 = 0x45;
+const I32_EQ: u8 = 0x46;
 const I32_NE: u8 = 0x47;
 const I32_LE_U: u8 = 0x4d;
 const I32_GE_U: u8 = 0x4f;
@@ -65,10 +66,11 @@ impl Heap {
 
 pub(crate) fn param_count(kind: IntrinsicKind) -> Option<usize> {
     match kind {
-        IntrinsicKind::MemAlloc | IntrinsicKind::AtomicLoad => Some(1),
-        IntrinsicKind::MemFree | IntrinsicKind::AtomicStore | IntrinsicKind::AtomicFetchAdd => {
-            Some(2)
-        }
+        IntrinsicKind::MemAlloc | IntrinsicKind::AtomicLoad | IntrinsicKind::SyncWakeOne => Some(1),
+        IntrinsicKind::MemFree
+        | IntrinsicKind::AtomicStore
+        | IntrinsicKind::AtomicFetchAdd
+        | IntrinsicKind::SyncWait => Some(2),
         IntrinsicKind::MemMove | IntrinsicKind::MemRealloc | IntrinsicKind::AtomicCas => Some(3),
         _ => None,
     }
@@ -423,6 +425,22 @@ pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Ve
             o.push(I64_ADD);
             mem(&mut o, 0x37, 3, 0);
             get(&mut o, 2);
+        }
+        IntrinsicKind::SyncWait | IntrinsicKind::SyncWakeOne => {
+            o.push(0);
+            trap_unless_addr32(&mut o, 0);
+            atomic_addr(&mut o, 0);
+            c32(&mut o, 7);
+            o.push(I32_AND);
+            trap_if(&mut o);
+            if kind == IntrinsicKind::SyncWait {
+                atomic_addr(&mut o, 0);
+                load32(&mut o, 0);
+                get(&mut o, 1);
+                o.extend_from_slice(&[WRAP, I32_EQ]);
+                trap_if(&mut o);
+            }
+            c64(&mut o, 0);
         }
         other => return Err(format!("wasm: no runtime helper for '{:?}'", other)),
     }

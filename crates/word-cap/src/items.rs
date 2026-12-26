@@ -218,18 +218,24 @@ fn rewrite_stmts(
     }
 }
 
+pub(super) fn spawn_target<'a>(callee: &str, args: &'a [Expr]) -> Option<(&'a str, &'a Expr)> {
+    match (callee, args) {
+        (
+            "thread.spawn",
+            [Expr {
+                kind: ExprKind::Var(target),
+                ..
+            }, arg],
+        ) => Some((target, arg)),
+        _ => None,
+    }
+}
+
 fn spawn_calls(stmts: &[Stmt], out: &mut Vec<Stmt>) {
     fn expr(e: &Expr, out: &mut Vec<Stmt>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
-            if let (
-                "thread.spawn",
-                [Expr {
-                    kind: ExprKind::Var(target),
-                    ..
-                }, arg],
-            ) = (callee.as_str(), args.as_slice())
-            {
-                out.push(call_stmt(target.clone(), vec![arg.clone()], e.span));
+            if let Some((target, arg)) = spawn_target(callee, args) {
+                out.push(call_stmt(target.to_string(), vec![arg.clone()], e.span));
             }
         }
         children(e).into_iter().for_each(|c| expr(c, out));

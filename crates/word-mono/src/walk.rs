@@ -1461,9 +1461,8 @@ impl Mono<'_> {
             "net.tcp_accept" | "net.tcp_connect" => Some(Type::Enum("TcpStreamResult".to_string())),
             "slice.store_u8" | "slice.store_i64" | "slice.set" | "mem.store_u8"
             | "mem.store_i64" | "mem.store_u64" | "mem.free" | "mem.put" | "mem.move_bytes"
-            | "rt.trap" | "atomic.store" | "os.exit" | "hw.out" | "hw.mmio_write64" => {
-                Some(Type::Unit)
-            }
+            | "rt.trap" | "atomic.store" | "sync.wait" | "sync.wake_one" | "os.exit" | "hw.out"
+            | "hw.mmio_write64" => Some(Type::Unit),
             _ => Some(Type::I64),
         };
         Ok((

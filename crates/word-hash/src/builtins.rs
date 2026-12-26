@@ -23,6 +23,8 @@ pub fn is_builtin_callee(callee: &str) -> bool {
                 | "atomic.store"
                 | "atomic.cas"
                 | "atomic.fetch_add"
+                | "sync.wait"
+                | "sync.wake_one"
                 | "thread.spawn"
                 | "thread.join"
         )

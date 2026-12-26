@@ -1602,6 +1602,7 @@ impl<'a> Scan<'a> {
         let elem = type_args.first().cloned();
         let out = match rule {
             MemRule::Pure => Val::scalar(Type::I64),
+            MemRule::Synchronize => Val::scalar(Type::Unit),
             MemRule::Alloc => Val::holding(&Atoms::from([self.site(site)]), Some(Type::I64)),
             MemRule::Realloc => {
                 let old = atoms(0);

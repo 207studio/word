@@ -156,6 +156,26 @@ fn a_match_drops_only_what_no_arm_moved() {
 }
 
 #[test]
+fn matching_a_view_borrows_its_payload_without_consuming_either_value() {
+    let reading = "match m { Msg::Data(b) => { peek(b) } Msg::Empty => {} }";
+    expect(
+        &run(&format!("fn f(view m: Msg) {{ {reading} {reading} }}")),
+        &[],
+        &[],
+    );
+    expect(
+        &run("fn f(view m: Msg) {\n match m { Msg::Data(b) => { take(b) } Msg::Empty => {} }\n}"),
+        &[("E_STACK_ESCAPE", 3, "b")],
+        &[],
+    );
+    expect(
+        &run("fn edit(inout b: Buf) {} fn f(view m: Msg) {\n match m { Msg::Data(b) => { edit(b) } Msg::Empty => {} }\n}"),
+        &[("E_VIEW_MUTATE", 3, "view")],
+        &[],
+    );
+}
+
+#[test]
 fn matching_an_owned_enum_consumes_it_and_drops_unmoved_payloads() {
     expect(
         &run("fn f(m: Msg) {\n match m { Msg::Data(b) => { take(b) } Msg::Empty => {} }\n}"),

@@ -393,6 +393,57 @@ fn net_round_trip_over_winsock_imports() {
     assert_disassembles(&pe);
 }
 
+#[test]
+fn sync_wait_and_wake_exchange_signals_on_windows() {
+    let pe = compile(
+        r#"
+        fn worker(p: i64) -> i64 eff { mem, sync, raw_mem, diverge } {
+            for i in 0..64 {
+                while atomic.load(p, 8) == 4294967297 { sync.wait(p, 8, 1); }
+                atomic.store(p, 8, 4294967297);
+                sync.wake_one(p, 8);
+            }
+            ret 42;
+        }
+        fn main() -> i64 eff { mem, thread, sync, raw_mem, diverge } {
+            let p = mem.alloc(16);
+            atomic.store(p, 8, 4294967297);
+            sync.wake_one(p, 8);
+            sync.wait(p, 8, 2);
+            let h = thread.spawn(worker, p);
+            for i in 0..64 {
+                atomic.store(p, 8, 2);
+                sync.wake_one(p, 8);
+                while atomic.load(p, 8) == 2 { sync.wait(p, 8, 4294967298); }
+            }
+            let result = thread.join(h);
+            mem.free(p, 16);
+            ret result;
+        }
+    "#,
+    );
+    assert_disassembles(&pe);
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        let dir = TempDir::new();
+        let exe = dir.0.join("sync.exe");
+        std::fs::write(&exe, pe).unwrap();
+        let mut child = Command::new(exe).spawn().unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(42));
+                break;
+            }
+            if start.elapsed().as_secs() >= 15 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("sync handshake timed out");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
 const THREADS: &str = r#"
 fn worker(cell: i64) -> i64 eff { sync, raw_mem } {
     let i: i64 = 0;

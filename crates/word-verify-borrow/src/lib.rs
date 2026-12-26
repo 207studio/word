@@ -179,6 +179,7 @@ pub struct Context<'t, 'a> {
     pub returns: &'t BTreeMap<String, BTreeSet<usize>>,
     pub placements: &'t prov::Placements,
     pub drops: &'t BTreeMap<String, String>,
+    pub element_sweeps: &'t BTreeSet<String>,
     pub explicit: &'t BTreeMap<String, BTreeSet<usize>>,
     pub track: bool,
 }
@@ -979,7 +980,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                 .find('*')
                 .filter(|c| *c == 0 || !full[..*c].ends_with('['))
             {
-                self.kill_content(&prov, &full[..cut], &full[cut + 1..], span, &|| what(*i));
+                self.kill_content(&prov, &full[..cut], &full[cut + 1..], sweep, span, &|| {
+                    what(*i)
+                });
                 continue;
             }
             let slot = flatten(&self.project(&prov, &full, sweep));
@@ -993,18 +996,32 @@ impl<'t, 'a> Flow<'t, 'a> {
         prov: &Paths,
         holder: &str,
         inside: &str,
+        sweep: Mask,
         span: Span,
         what: &dyn Fn() -> String,
     ) {
-        let cells = self.project(prov, holder, 0).remove("").unwrap_or_default();
+        let sweep = match &self.unit {
+            Some(Type::Struct(name))
+                if sweep != 0
+                    && self
+                        .cx
+                        .element_sweeps
+                        .contains(&self.cx.table.type_key(&self.crate_name, name)) =>
+            {
+                sweep
+            }
+            _ => 0,
+        };
+        let cells = self
+            .project(prov, holder, sweep)
+            .remove("")
+            .unwrap_or_default();
         for o in cells.into_keys() {
-            let held = self
-                .st
-                .cells
-                .get(&o)
-                .cloned()
-                .unwrap_or_else(|| content(&mut self.ids, o));
-            let mut slot = flatten(&self.project(&held, inside, 0));
+            let (held, sweep) = match self.st.cells.get(&o) {
+                Some(cell) => (cell.clone(), 0),
+                None => (content(&mut self.ids, o), sweep),
+            };
+            let mut slot = flatten(&self.project(&held, inside, sweep));
             if is_exact(inside) {
                 self.live(&slot, span, what);
             } else {
@@ -1016,7 +1033,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                         .for_each(|s| s.retain(|x, _| !slot.contains_key(x)));
                 }
             }
-            self.kill(&slot, 0, span, &BTreeSet::new());
+            self.kill(&slot, sweep, span, &BTreeSet::new());
         }
     }
 

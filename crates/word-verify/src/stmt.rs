@@ -32,7 +32,8 @@ impl<'a> UnitCx<'_, 'a> {
         st.array_escapes = Some(Rc::new(self.array_escapes(f, &body)));
         self.report_undefined_names(f);
         self.report_seal_purity(f);
-        self.report_ownership(f);
+        let needs_measure = self.needs_recursion_measure(f, &fn_canonical_key(f));
+        self.report_ownership(f, needs_measure);
         self.report_borrows(f);
         self.report_projections(f);
         self.seed_drop_fields(f, &mut st);
@@ -168,9 +169,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.check_old_uses(f, &st);
 
         // Recursion termination setup (direct & mutual recursion via SCC):
-        let fn_key = fn_canonical_key(f);
-        let allows_diverge = f.effects.iter().any(|e| e == "diverge");
-        if self.call_graph.is_recursive(&fn_key) && !allows_diverge && f.decreases.is_none() {
+        if needs_measure && f.decreases.is_none() {
             self.emit_fn_diag(
                 f,
                 "E_RECURSION_NON_TOTAL",

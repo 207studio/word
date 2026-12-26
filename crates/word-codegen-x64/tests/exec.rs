@@ -92,6 +92,50 @@ fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
     Some((out.status.code()?, out.stdout))
 }
 
+#[test]
+fn sync_wait_and_wake_use_private_futexes() {
+    let prog = parse(
+        r#"
+        fn worker(p: i64) -> i64 eff { mem, sync, raw_mem, diverge } {
+            while atomic.load(p, 8) == 4294967297 { sync.wait(p, 8, 1); }
+            atomic.store(p, 0, 42);
+            sync.wake_one(p, 0);
+            ret 7;
+        }
+        fn main() -> i64 eff { mem, sync, raw_mem, diverge, os, thread } {
+            let _ = os.syscall6(37, 10, 0, 0, 0, 0, 0);
+            let p = mem.alloc(16);
+            atomic.store(p, 0, 0);
+            atomic.store(p, 8, 4294967297);
+            sync.wake_one(p, 8);
+            sync.wait(p, 8, 2);
+            let h = thread.spawn(worker, p);
+            let woken = 0;
+            while woken == 0 { woken = os.syscall6(202, p + 8, 129, 1, 0, 0, 0); }
+            if woken != 1 { ret 1; }
+            atomic.store(p, 8, 3);
+            sync.wake_one(p, 8);
+            while atomic.load(p, 0) == 0 { sync.wait(p, 0, 0); }
+            let result = thread.join(h) + atomic.load(p, 0);
+            mem.free(p, 16);
+            ret result;
+        }
+        "#,
+    );
+    let elf = CodegenX64::compile_to_elf_bytes(&prog).unwrap();
+    for prefix in [
+        &[0x89, 0xd2, 0xbe, 128][..],
+        &[0xba, 1, 0, 0, 0, 0xbe, 129][..],
+    ] {
+        let mut seq = prefix.to_vec();
+        seq.extend([0, 0, 0, 0x45, 0x31, 0xd2, 0xb8, 202, 0, 0, 0, 0x0f, 0x05]);
+        assert!(elf.windows(seq.len()).any(|w| w == seq));
+    }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(run_elf(&elf), Some((49, Vec::new())));
+    }
+}
+
 fn find_toolchain() -> Result<Toolchain, String> {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])

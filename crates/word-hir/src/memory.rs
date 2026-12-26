@@ -63,6 +63,7 @@ pub(crate) enum MemRule {
     Load { word: bool },
     Store { value: usize, word: bool },
     Exchange { value: usize },
+    Synchronize,
     Move { dst: usize, src: usize },
     Opaque,
 }
@@ -118,10 +119,13 @@ const MEM_RULES: &[(&str, MemRule)] = &[
     ),
     ("atomic.fetch_add", MemRule::Exchange { value: 2 }),
     ("atomic.cas", MemRule::Exchange { value: 3 }),
+    ("sync.wait", MemRule::Synchronize),
+    ("sync.wake_one", MemRule::Synchronize),
 ];
 
 pub(crate) fn mem_rule(callee: &str) -> Option<MemRule> {
-    if !callee.starts_with("mem.") && !callee.starts_with("atomic.") {
+    if !callee.starts_with("mem.") && !callee.starts_with("atomic.") && !callee.starts_with("sync.")
+    {
         return None;
     }
     let known = MEM_RULES.iter().find(|(name, _)| *name == callee);

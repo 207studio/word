@@ -687,6 +687,26 @@ fn realloc_transfers_contents_and_revokes_the_previous_owner() {
 }
 
 #[test]
+fn wait_propagates_divergence_through_spawn_but_wake_does_not() {
+    for (body, waits) in [("sync.wait(p, 0, 2)", true), ("sync.wake_one(p, 0)", false)] {
+        let src = format!(
+            "fn work(p: i64) -> i64 {{ {body}; ret 0; }}
+            fn start(p: i64) -> i64 {{ let t = thread.spawn(work, p); ret thread.join(t); }}"
+        );
+        let start = summary(&src, "start");
+        assert_eq!(
+            start.direct_effects,
+            BTreeSet::from(["thread".into(), "mem".into()])
+        );
+        for effect in ["thread", "mem", "sync", "raw_mem"] {
+            assert!(start.transitive_effects.contains(effect), "{start:?}");
+        }
+        assert_eq!(start.transitive_effects.contains("diverge"), waits);
+        assert!(start.memory.stores.is_empty());
+    }
+}
+
+#[test]
 fn every_memory_intrinsic_has_an_explicit_rule() {
     use crate::memory::{mem_rule, MemRule};
     for name in [
@@ -710,6 +730,8 @@ fn every_memory_intrinsic_has_an_explicit_rule() {
         "atomic.store",
         "atomic.cas",
         "atomic.fetch_add",
+        "sync.wait",
+        "sync.wake_one",
     ] {
         assert!(
             !matches!(mem_rule(name), None | Some(MemRule::Opaque)),

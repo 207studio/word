@@ -37,6 +37,8 @@ fn is_ext_intrinsic(callee: &str) -> bool {
             | "atomic.store"
             | "atomic.cas"
             | "atomic.fetch_add"
+            | "sync.wait"
+            | "sync.wake_one"
             | "thread.spawn"
             | "thread.join"
             | "os.exit"
@@ -469,6 +471,15 @@ impl<'a> FnLowerCtx<'a> {
                 let delta = self.lower_word(delta)?;
                 self.intrinsic_value(IntrinsicKind::AtomicFetchAdd, vec![addr, delta])?
             }
+            ("sync.wait", [p, off, expected]) => {
+                let addr = self.lower_offset_ptr(p, off)?;
+                let expected = self.lower_word(expected)?;
+                self.intrinsic_unit(IntrinsicKind::SyncWait, vec![addr, expected])
+            }
+            ("sync.wake_one", [p, off]) => {
+                let addr = self.lower_offset_ptr(p, off)?;
+                self.intrinsic_unit(IntrinsicKind::SyncWakeOne, vec![addr])
+            }
             ("thread.spawn", [f, arg]) => self.lower_thread_spawn(f, arg)?,
             ("thread.join", [t]) => {
                 let handle = self.lower_word(t)?;
@@ -646,11 +657,15 @@ impl<'a> FnLowerCtx<'a> {
             || decl.mono_origin.is_some()
             || decl.ret_ownership != Ownership::Copy
             || decl.ret_ty != Type::I64
-            || decl.effects.iter().any(|e| e == "diverge")
         {
             return Err(format!(
-                "lower: E_THREAD_TARGET: '{}' must be a plain non-diverging function returning i64",
+                "lower: E_THREAD_TARGET: '{}' must be a plain function returning i64",
                 name
+            ));
+        }
+        if !self.may_diverge && decl.effects.iter().any(|e| e == "diverge") {
+            return Err(format!(
+                "lower: E_THREAD_TARGET: spawning '{name}' requires the caller to declare `diverge`"
             ));
         }
         let borrowed = self.is_projection_expr(arg)

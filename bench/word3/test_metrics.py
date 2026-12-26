@@ -211,8 +211,12 @@ class MetricsTests(unittest.TestCase):
                     metrics.bind_candidate(run)
 
     def test_loop_trace_requires_complete_coverage_and_semantic_parity(self):
+        snapshot = tempfile.TemporaryDirectory()
+        self.addCleanup(snapshot.cleanup)
+        root = Path(snapshot.name).resolve()
+        metrics.frozen_tree(root)
         expected = json.loads((metrics.CORPUS / "loops/instances.json").read_bytes())
-        commands = metrics.loop_commands(metrics.loop_manifest(metrics.ROOT))
+        commands = metrics.loop_commands(metrics.loop_manifest(root))
         responses, traces = {}, {}
         for file in commands:
             key = "verify-" + Path(file).stem
@@ -227,7 +231,7 @@ class MetricsTests(unittest.TestCase):
             file = "std" if action == "ws" else path
             return exits[0], json.dumps({"ok": exits[0] == 0, "functions": 1}), traces[file]
 
-        run = SimpleNamespace(root=metrics.ROOT, observed=responses, command=command)
+        run = SimpleNamespace(root=root, observed=responses, command=command)
         self.assertEqual(metrics.instance_map(run, "observer"), expected)
         traces["std"] = ""
         with self.assertRaisesRegex(metrics.Gate, "observed loop instances"):

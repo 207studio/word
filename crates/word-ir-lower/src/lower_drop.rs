@@ -761,6 +761,7 @@ pub(crate) fn lower_drop_fn<'a>(
     });
     if let Some(decl) = decl {
         ctx.exits = BodyExits::destructor(plans, crate_name, decl)?;
+        ctx.may_diverge = decl.effects.iter().any(|e| e == "diverge");
         let epilogue = ctx.new_block();
         ctx.epilogue = Some(epilogue);
         ctx.bind_named(

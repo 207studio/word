@@ -202,6 +202,17 @@ pub fn is_builtin_os_result_enum(name: &str) -> bool {
     matches!(name, "FileResult" | "TcpListenerResult" | "TcpStreamResult")
 }
 
+pub fn synchronization_effects(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "thread.spawn" => &["thread", "mem"],
+        "thread.join" => &["thread"],
+        "sync.wait" => &["mem", "sync", "raw_mem", "diverge"],
+        "sync.wake_one" => &["mem", "sync", "raw_mem"],
+        n if n.starts_with("atomic.") => &["sync", "raw_mem"],
+        _ => return None,
+    })
+}
+
 pub fn builtin_os_resources() -> Vec<ResourceDecl> {
     let sp = Span::new(0, 0);
     ["File", "TcpListener", "TcpStream"]

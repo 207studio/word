@@ -500,6 +500,8 @@ fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
         IntrinsicKind::AtomicStore => "atomic_store",
         IntrinsicKind::AtomicCas => "atomic_cas",
         IntrinsicKind::AtomicFetchAdd => "atomic_fetch_add",
+        IntrinsicKind::SyncWait => "sync_wait",
+        IntrinsicKind::SyncWakeOne => "sync_wake_one",
         IntrinsicKind::ThreadSpawn => "thread_spawn",
         IntrinsicKind::ThreadJoin => "thread_join",
         IntrinsicKind::OsExit => "os_exit",

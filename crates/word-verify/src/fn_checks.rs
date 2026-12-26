@@ -106,7 +106,7 @@ impl<'a> UnitCx<'_, 'a> {
         generic
     }
 
-    pub(crate) fn report_ownership(&mut self, f: &FnDecl) {
+    pub(crate) fn report_ownership(&mut self, f: &FnDecl, needs_measure: bool) {
         let key = fn_canonical_key(f);
         let Some(report) = self.items.own.get(&key) else {
             return;
@@ -141,7 +141,7 @@ impl<'a> UnitCx<'_, 'a> {
                 self.check_crate_cap_budget(f, &effect, Some(&label), &span);
             }
         }
-        let through_drop = !f.effects.iter().any(|e| e == "diverge")
+        let through_drop = needs_measure
             && self.items.units.iter().any(|u| {
                 let node = fn_canonical_key(&u.function);
                 node != key
@@ -239,8 +239,12 @@ impl<'a> UnitCx<'_, 'a> {
             bodies.insert(fn_canonical_key(f), (f, false));
         }
         let mut drops = BTreeMap::new();
+        let mut element_sweeps = BTreeSet::new();
         for u in &self.items.units {
             let key = fn_canonical_key(&u.function);
+            if !u.function.body.is_empty() && self.has_structural_drop(&u.function, &key) {
+                element_sweeps.insert(u.key.clone());
+            }
             drops.insert(u.key.clone(), key.clone());
             bodies.insert(key, (&u.function, true));
         }
@@ -252,6 +256,7 @@ impl<'a> UnitCx<'_, 'a> {
                 explicit: &self.fn_explicit_frees,
                 placements: &prov::Placements::new(),
                 drops: &drops,
+                element_sweeps: &element_sweeps,
                 track: bodies
                     .values()
                     .any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),

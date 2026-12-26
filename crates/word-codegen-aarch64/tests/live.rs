@@ -86,6 +86,64 @@ fn link_and_run(prog: &Program, c_src: &str) -> String {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn sync_wait_and_wake_interoperate_with_libsystem_on_the_low_word() {
+    let prog = parse(
+        r#"
+        pub extern "C" fn wait_word(p: i64, expected: i64) eff { mem, sync, raw_mem, diverge } {
+            sync.wait(p, 8, expected);
+        }
+        pub extern "C" fn wake_word(p: i64) eff { mem, sync, raw_mem } {
+            sync.wake_one(p, 8);
+        }
+        "#,
+    );
+    let driver = r#"
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#include "w.h"
+extern int __ulock_wait(uint32_t, void *, uint64_t, uint32_t);
+extern int __ulock_wake(uint32_t, void *, uint64_t);
+static int64_t cells[] = {0, 0x180000001LL};
+static _Atomic int release, done;
+static void *generated_wait(void *p) {
+    while (!release) wait_word((intptr_t)p, 0x280000001LL);
+    done = 1;
+    return NULL;
+}
+static void *native_wait(void *p) {
+    int result;
+    do {
+        result = __ulock_wait(1, p, 0x80000001, 0);
+    } while (result < 0 && (errno == EINTR || errno == EFAULT));
+    done = result >= 0 ? 1 : -1;
+    return NULL;
+}
+int main(void) {
+    alarm(10);
+    wake_word((intptr_t)cells);
+    wait_word((intptr_t)cells, 1);
+    pthread_t t;
+    if (pthread_create(&t, NULL, generated_wait, cells)) return 1;
+    while (__ulock_wake(1, &cells[1], 0) < 0) {
+        if (errno != ENOENT && errno != EINTR) return 2;
+    }
+    release = 1;
+    while (!done) wake_word((intptr_t)cells);
+    if (pthread_join(t, NULL) || done != 1) return 3;
+    done = 0;
+    if (pthread_create(&t, NULL, native_wait, &cells[1])) return 4;
+    while (!done) wake_word((intptr_t)cells);
+    if (pthread_join(t, NULL) || done != 1) return 5;
+    return cells[1] != 0x180000001LL;
+}
+"#;
+    assert!(link_and_run(&prog, driver).is_empty());
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const HELPERS: &str = r#"
 #include <stdint.h>
 #include <stdbool.h>

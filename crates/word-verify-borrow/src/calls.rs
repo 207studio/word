@@ -279,7 +279,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         let pointers: &[usize] = match callee {
             "mem.free" | "mem.alloc" | "mem.realloc" | "mem.size_of" => &[],
             "mem.move_bytes" => &[0, 2],
-            "slice.from_buf" => &[0],
+            "slice.from_buf" | "sync.wait" | "sync.wake_one" => &[0],
             _ if callee.starts_with("mem.") || callee.starts_with("atomic.") => &[0],
             _ => &[],
         };

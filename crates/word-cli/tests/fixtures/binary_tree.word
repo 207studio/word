@@ -1,0 +1,48 @@
+use std_core::*;
+use std_alloc::*;
+
+struct Node {
+    value: i64,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>
+}
+
+fn leaf(value: i64) -> Node {
+    ret Node { value: value, left: Option::None, right: Option::None };
+}
+
+fn sum_child(view child: Option<Box<Node>>, depth: i64) -> i64
+    req depth >= 0
+    dec 2 * depth
+    eff { mem }
+{
+    if depth == 0 { ret 0; }
+    match child {
+        Option::Some(next) => { ret sum(box_at(next), depth - 1); }
+        Option::None => { ret 0; }
+    }
+}
+
+fn sum(view node: Node, depth: i64) -> i64
+    req depth >= 0
+    dec 2 * depth + 1
+    eff { mem }
+{
+    if depth == 0 { ret 0; }
+    let children = wrapping_add(sum_child(node.left, depth), sum_child(node.right, depth));
+    ret wrapping_add(node.value, children);
+}
+
+fn main() -> i64 eff { mem } {
+    let branch = Node {
+        value: 5,
+        left: Option::None,
+        right: Option::Some(box_new(leaf(7)))
+    };
+    let root = Node {
+        value: 11,
+        left: Option::Some(box_new(branch)),
+        right: Option::Some(box_new(leaf(19)))
+    };
+    ret sum(root, 3);
+}

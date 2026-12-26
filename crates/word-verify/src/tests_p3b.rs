@@ -656,7 +656,6 @@ fn spawned_functions_keep_their_contract() {
     let fx = TFX;
     rejects(&format!("fn w(x: i64) -> i64 req x > 0 {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_PRECOND_FAIL");
     rejects(&format!("fn w(x: i64) -> i64 eff {{ raw_mem, mem }} {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_EFFECT_DENIED");
-    rejects(&format!("fn w(x: i64) -> i64 eff {{ diverge }} {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_THREAD_TARGET");
     rejects(&format!("fn w(x: i64, y: i64) -> i64 {{ ret x }} fn f() {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); }}"), "E_THREAD_TARGET");
     rejects(
         &format!("fn w(x: i64) -> i64 {fx} {{ let t = thread.spawn(w, x); ret thread.join(t) }}"),
@@ -667,6 +666,73 @@ fn spawned_functions_keep_their_contract() {
         "E_EFFECT_DENIED",
     );
     rejects(&format!("fn w(x: i64) -> i64 ens ret > x && ret < x {{ rt.trap(); }} fn f(n: i64) {fx} {{ let t = thread.spawn(w, 0); let y = thread.join(t); let z = 1 / n; }}"), "E_DIV_BY_ZERO");
+}
+
+#[test]
+fn spawn_requires_diverge_only_for_a_diverging_worker() {
+    let launch = |fx: &str| {
+        format!(
+            "fn launch(p: i64) -> i64 {fx} {{ let t = thread.spawn(work, p); ret thread.join(t) }}"
+        )
+    };
+    let allowed = launch("eff { thread, mem, diverge }");
+    let sync = "eff { thread, mem, sync, raw_mem }";
+    let wake = "fn work(p: i64) -> i64 eff { mem, sync, raw_mem } { sync.wake_one(p, 0); ret p }";
+    ok(&format!("{wake} {}", launch(sync)));
+    let wait =
+        "fn park(p: i64) -> i64 eff { mem, sync, raw_mem, diverge } { sync.wait(p, 0, 1); ret p }
+                fn work(p: i64) -> i64 eff { mem, sync, raw_mem, diverge } { ret park(p) }";
+    for (worker, caller, missing) in [
+        (
+            "fn work(x: i64) -> i64 eff { diverge } { ret x }",
+            &allowed,
+            TFX,
+        ),
+        (
+            wait,
+            &launch("eff { thread, mem, sync, raw_mem, diverge }"),
+            sync,
+        ),
+    ] {
+        ok(&format!("{worker} {caller}"));
+        for fx in [missing, ""] {
+            let d = run(&parse(&format!("{worker} {}", launch(fx))));
+            let denied: Vec<_> = d
+                .iter()
+                .filter(|x| {
+                    x.code == "E_EFFECT_DENIED"
+                        && x.function == "launch"
+                        && x.violated_contract.as_deref() == Some("eff { diverge }")
+                })
+                .collect();
+            assert_eq!(denied.len(), 1, "{:?}", summary(&d));
+            assert!(denied[0].message.contains("thread.spawn"));
+            assert!(!d.iter().any(|x| x.code == "E_THREAD_TARGET"));
+        }
+    }
+    rejects(
+        &format!("fn work(view x: i64) -> i64 eff {{ diverge }} {{ ret x }} {allowed}"),
+        "E_THREAD_TARGET",
+    );
+    rejects(
+        &format!("fn work(x: i64) -> i64 eff {{ diverge, raw_mem }} {{ ret x }} {allowed}"),
+        "E_EFFECT_DENIED",
+    );
+}
+
+#[test]
+fn a_spawn_edge_cannot_hide_recursion() {
+    let launch =
+        format!("fn launch(x: i64) -> i64 {TFX} {{ ret thread.join(thread.spawn(work, x)) }}");
+    for worker in [
+        format!("fn work(x: i64) -> i64 {TFX} {{ ret launch(x) }}"),
+        format!(
+            "struct Job {{ result: i64 = launch(1) }}
+                 fn work(x: i64) -> i64 {TFX} {{ let job = Job {{}}; ret job.result }}"
+        ),
+    ] {
+        rejects(&format!("{launch} {worker}"), "E_RECURSION_NON_TOTAL");
+    }
 }
 
 #[test]

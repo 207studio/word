@@ -302,6 +302,41 @@ fn atomics_behave_like_plain_memory_single_threaded() {
 }
 
 #[test]
+fn sync_wait_returns_on_mismatch_and_wake_is_a_noop() {
+    let (v, _) = matches_interp(
+        "fn main() -> i64 eff { mem, raw_mem, sync, diverge } {
+            let p = mem.alloc(16);
+            atomic.store(p, 0, 6);
+            atomic.store(p, 8, 4294967301);
+            sync.wait(p, 8, 6);
+            sync.wake_one(p, 8);
+            let v = atomic.load(p, 8);
+            mem.free(p, 16);
+            ret v;
+        }",
+    );
+    assert_eq!(v, 4294967301);
+}
+
+#[test]
+fn sync_traps_on_equal_low_words_or_unaligned_addresses() {
+    for call in [
+        "sync.wait(p, 8, 8589934597)",
+        "sync.wait(p, 4, 7)",
+        "sync.wake_one(p, 4)",
+    ] {
+        traps(&format!(
+            "fn main() -> i64 eff {{ mem, raw_mem, sync, diverge }} {{
+                let p = mem.alloc(16);
+                atomic.store(p, 8, 4294967301);
+                {call};
+                ret 0;
+            }}"
+        ));
+    }
+}
+
+#[test]
 fn runtime_is_emitted_only_when_used() {
     let plain = "fn main() -> i64 { let s = slice.from_str(\"a\"); ret s[0]; }";
     let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(plain)).expect("wasm");

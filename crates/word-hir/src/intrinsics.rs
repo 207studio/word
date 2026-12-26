@@ -83,6 +83,8 @@ const TABLE: &[(&str, Intrinsic)] = &[
     row("atomic.cas", K::Atomic, R::Word),
     row("atomic.fetch_add", K::Atomic, R::Word),
     row("atomic.store", K::Atomic, R::Unit),
+    row("sync.wait", K::Atomic, R::Unit),
+    row("sync.wake_one", K::Atomic, R::Unit),
     row("thread.spawn", K::Thread, R::ThreadRunning),
     row("thread.join", K::Thread, R::Word),
     row("os.argc", K::Os, R::Word),

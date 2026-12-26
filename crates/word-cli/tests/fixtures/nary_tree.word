@@ -1,0 +1,39 @@
+use std_collections::*;
+
+struct Tree {
+    value: i64,
+    children: Vec<Tree>
+}
+
+fn leaf(value: i64) -> Tree eff { mem } {
+    let children: Vec<Tree> = vec_new();
+    ret Tree { value: value, children: children };
+}
+
+fn sum(view tree: Tree, depth: i64) -> i64
+    req depth >= 0
+    dec depth
+    eff { mem }
+{
+    if depth == 0 { ret 0; }
+    let total = tree.value;
+    let i = 0;
+    while i < vec_len(tree.children)
+        inv i >= 0
+        dec vec_len(tree.children) - i
+    {
+        total = wrapping_add(total, sum(vec_at(tree.children, i), depth - 1));
+        i = i + 1;
+    }
+    ret total;
+}
+
+fn main() -> i64 eff { mem } {
+    let branch = leaf(5);
+    vec_push(branch.children, leaf(7));
+    let root = leaf(11);
+    vec_push(root.children, leaf(2));
+    vec_push(root.children, branch);
+    vec_push(root.children, leaf(17));
+    ret sum(root, 3);
+}

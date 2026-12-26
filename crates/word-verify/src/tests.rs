@@ -208,6 +208,76 @@ fn diag_codes_for(report: &VerifyReport, fn_name: &str) -> Vec<&'static str> {
         .collect()
 }
 
+#[test]
+fn address_wait_and_wake_enforce_effects_layout_and_liveness() {
+    let wait = "sync.wait(p, 8, 2)";
+    let wake = "sync.wake_one(p, 8)";
+    let full = "mem, sync, raw_mem, diverge";
+    let source = |eff: &str, body: &str| format!("fn f(p: i64) eff {{ {eff} }} {{ {body}; }}");
+    for target in ["linux-x64", "macos-arm64", "windows-x64", "wasm32"] {
+        for (eff, call) in [(full, wait), ("mem, sync, raw_mem", wake)] {
+            let report = verify_src_target(&source(eff, call), target);
+            assert!(
+                report.diagnostics.is_empty(),
+                "{target}: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+    for call in [wait, wake] {
+        let local = call.replace(", 8", ", offset");
+        let report = verify_src_raw(&source(full, &format!("let offset = 8; {local}")));
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let report = verify_src_target(&source(full, call), "baremetal-x64");
+        assert!(diag_codes_for(&report, "f").contains(&"E_TARGET_UNSUPPORTED"));
+        for eff in [
+            "mem, sync, diverge",
+            "mem, raw_mem, diverge",
+            "sync, raw_mem, diverge",
+        ] {
+            let report = verify_src_raw(&source(eff, call));
+            assert!(
+                diag_codes_for(&report, "f").contains(&"E_EFFECT_DENIED"),
+                "{eff} {call}"
+            );
+        }
+        for (body, expected) in [
+            (
+                format!("let offset = 8; offset = 3; {local}"),
+                "E_MEM_BOUNDS_UNPROVEN",
+            ),
+            (
+                format!("let addr = 5; {}", call.replace("(p,", "(addr,")),
+                "E_MEM_BOUNDS_UNPROVEN",
+            ),
+            (call.replace(", 8", ", 3"), "E_MEM_BOUNDS_UNPROVEN"),
+            (call.replace(", 8", ", -8"), "E_MEM_BOUNDS_UNPROVEN"),
+            (call.replace(", 8", ""), "E_ARITY_MISMATCH"),
+            (call.replace(", 8", ", true"), "E_TYPE_MISMATCH"),
+            (
+                format!(
+                    "let q = mem.alloc(16); let alias = q; mem.free(q, 16); {}",
+                    call.replace("(p,", "(alias,")
+                ),
+                "E_USE_AFTER_FREE",
+            ),
+            (
+                format!("let q = mem.alloc(8); {}", call.replace("(p,", "(q,")),
+                "E_MEM_BOUNDS_UNPROVEN",
+            ),
+        ] {
+            let report = verify_src_raw(&source(full, &body));
+            assert!(
+                diag_codes_for(&report, "f").contains(&expected),
+                "{body}: {:?}",
+                report.diagnostics
+            );
+        }
+    }
+    let denied = verify_src_raw(&source("mem, sync, raw_mem", wait));
+    assert!(diag_codes_for(&denied, "f").contains(&"E_EFFECT_DENIED"));
+}
+
 // =========================================================================
 // 1. 16/16 v1 Soundness Regressions (100% Backward Compatibility)
 // =========================================================================

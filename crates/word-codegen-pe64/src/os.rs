@@ -186,6 +186,22 @@ impl CodegenPe64 {
                 self.emit(&[0xf0, rex(true, new.ext, false, base.ext), 0x0f, 0xb1]);
                 self.emit_mem_operand(new, base, 0);
             }
+            IntrinsicKind::SyncWait => {
+                expect_args(kind, args, 2)?;
+                self.emit_load_val(RCX, args[0], layout)?;
+                let expected = self.emit_input(args[1], RAX, layout)?;
+                let disp = (WAIT_COMPARE_SLOT * 8) as i32;
+                self.emit_store_reg_disp(RSP, disp, expected, MemWidth::U32);
+                self.emit_lea_disp(RDX, RSP, disp);
+                self.emit_mov_reg_imm64(R8, 4);
+                self.emit_mov_reg_imm64(R9, 0);
+                self.emit_import_call(NTDLL, RTL_WAIT);
+            }
+            IntrinsicKind::SyncWakeOne => {
+                expect_args(kind, args, 1)?;
+                self.emit_load_val(RCX, args[0], layout)?;
+                self.emit_import_call(NTDLL, RTL_WAKE_ONE);
+            }
             IntrinsicKind::OsExit => {
                 expect_args(kind, args, 1)?;
                 if self.uses_crt {

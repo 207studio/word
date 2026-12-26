@@ -17,7 +17,9 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
     let hosted = linux || apple || windows;
     let module = callee.split('.').next().unwrap_or_default();
     match callee {
-        "mem.alloc" | "mem.realloc" | "mem.free" => hosted || target == "wasm32",
+        "mem.alloc" | "mem.realloc" | "mem.free" | "sync.wait" | "sync.wake_one" => {
+            hosted || target == "wasm32"
+        }
         "os.argc" | "os.argv" => linux || apple,
         "os.env" | "os.env_len" | "os.exit" => hosted,
         "os.exec_sh" => linux || target == "macos-arm64",
@@ -37,8 +39,8 @@ fn arity_of(callee: &str) -> Option<(usize, usize)> {
         "mem.slice" => (3, 1),
         "mem.move_bytes" => (5, 0),
         "rt.trap" => (0, 0),
-        "atomic.load" => (2, 0),
-        "atomic.store" | "atomic.fetch_add" => (3, 0),
+        "atomic.load" | "sync.wake_one" => (2, 0),
+        "atomic.store" | "atomic.fetch_add" | "sync.wait" => (3, 0),
         "atomic.cas" => (4, 0),
         "os.exit" | "os.env" | "os.env_len" => (1, 0),
         "os.syscall6" => (7, 0),
@@ -236,6 +238,57 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn check_sync_word(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        call: &CallArgs<'_>,
+        span: &Span,
+    ) {
+        let Some(offset) = &call.lins[1] else {
+            return;
+        };
+        let offset = self.resolve_operand(st, offset);
+        let base = call.lins[0]
+            .as_ref()
+            .and_then(|ptr| self.resolve_operand(st, ptr).as_const());
+        if base.is_some_and(|p| p <= 0 || p % 8 != 0)
+            || offset.constant % 8 != 0
+            || offset.coeffs.values().any(|c| c % 8 != 0)
+        {
+            self.intrinsic_error(
+                f,
+                "E_MEM_BOUNDS_UNPROVEN",
+                span,
+                format!(
+                    "`{}` requires an aligned atomic word and an offset divisible by 8",
+                    call.callee
+                ),
+            );
+            return;
+        }
+        if let ExprKind::Var(name) = &call.args[0].kind {
+            if let Some(cap) = st.buf_caps.get(name) {
+                let goal = offset.checked_add(&LinExpr::constant(8)).map_or_else(
+                    || Formula::Unknown("atomic word offset overflow".into()),
+                    |end| Formula::le(end, cap.clone()),
+                );
+                self.check_obligation(
+                    f,
+                    st,
+                    &goal,
+                    Obligation {
+                        code: "E_MEM_BOUNDS_UNPROVEN",
+                        msg: "the synchronization word must fit inside its allocation",
+                        violated: Some(format!("{} + 8 <= cap({name})", call.args[1].to_source())),
+                        span,
+                        hint: "reserve an entire aligned atomic word",
+                    },
+                );
+            }
+        }
+    }
+
     fn value_of_type(&mut self, st: &mut VerifyState, ty: &Type, stem: &str) -> ExprInfo {
         let name = st.fresh(stem);
         self.assume_range_for_type(st, ty, &name);
@@ -295,7 +348,7 @@ impl<'a> UnitCx<'_, 'a> {
         let span = &expr.span;
         let Some((arity, type_arity)) = arity_of(callee) else {
             let module = callee.split('.').next().unwrap_or_default();
-            if matches!(module, "mem" | "os" | "rt" | "atomic" | "thread")
+            if matches!(module, "mem" | "os" | "rt" | "atomic" | "thread" | "sync")
                 && !is_known_elsewhere(callee)
             {
                 self.intrinsic_error(
@@ -308,14 +361,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
             return None;
         };
-        let effects: &[&str] = match callee {
-            "mem.size_of" | "rt.trap" => &[],
-            "os.syscall6" => &["os", "raw_mem"],
-            c if c.starts_with("mem.") => &["mem", "raw_mem"],
-            c if c.starts_with("atomic.") => &["sync", "raw_mem"],
-            _ => &["os"],
-        };
-        for eff in effects {
+        for eff in crate::cap::intrinsic_required_effects(callee) {
             self.require_effect(f, eff, callee, span);
         }
         if args.len() != arity || type_args.len() != type_arity {
@@ -343,7 +389,9 @@ impl<'a> UnitCx<'_, 'a> {
             let is_value = address
                 || (callee == "mem.put" && i == 2)
                 || matches!(callee, "os.env" | "os.env_len");
-            if callee == "mem.realloc" && info.ty.as_ref() != Some(&Type::I64) {
+            if matches!(callee, "mem.realloc" | "sync.wait" | "sync.wake_one")
+                && info.ty.as_ref() != Some(&Type::I64)
+            {
                 self.type_mismatch(
                     f,
                     &arg.span,
@@ -368,7 +416,7 @@ impl<'a> UnitCx<'_, 'a> {
             "mem.take" | "mem.copy" | "mem.place" | "mem.put" => vec![offset(1)],
             "mem.slice" => vec![offset(1), (2, (0, Some(max)))],
             "mem.move_bytes" => vec![offset(1), offset(3), offset(4)],
-            c if c.starts_with("atomic.") => vec![offset(1)],
+            c if c.starts_with("atomic.") || c.starts_with("sync.") => vec![offset(1)],
             _ => Vec::new(),
         };
         for (i, bounds) in offsets {
@@ -389,8 +437,11 @@ impl<'a> UnitCx<'_, 'a> {
             if callee == "mem.move_bytes" {
                 self.check_live_ptr(f, st, &args[2], callee);
             }
-        } else if callee.starts_with("atomic.") {
+        } else if callee.starts_with("atomic.") || callee.starts_with("sync.") {
             self.check_live_ptr(f, st, &args[0], callee);
+        }
+        if callee.starts_with("sync.") {
+            self.check_sync_word(f, st, &call, span);
         }
 
         let unit = ExprInfo::with_ty(Type::Unit);
@@ -462,7 +513,8 @@ impl<'a> UnitCx<'_, 'a> {
                     ..ExprInfo::none()
                 }
             }
-            "mem.move_bytes" | "atomic.store" | "rt.trap" | "os.exit" => unit,
+            "mem.move_bytes" | "atomic.store" | "sync.wait" | "sync.wake_one" | "rt.trap"
+            | "os.exit" => unit,
             "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "os.syscall6" => {
                 self.value_of_type(st, &Type::I64, "sys")
             }

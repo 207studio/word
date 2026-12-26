@@ -173,6 +173,38 @@ fn move_bytes_is_overlap_safe_and_atomics_return_the_old_value() {
 }
 
 #[test]
+fn sync_calls_use_byte_offsets_and_survive_optimization() {
+    let src = "fn main() -> i64 eff { mem, raw_mem, sync, diverge } {
+        let p = mem.alloc(16);
+        atomic.store(p, 0, 7);
+        atomic.store(p, 8, 9);
+        sync.wait(p, 8, 7);
+        sync.wake_one(p, 8);
+        let v = atomic.load(p, 8);
+        mem.free(p, 16);
+        ret v;
+    }";
+    assert_eq!(run(src).0, 9);
+    let m = compile_to_ir(&parse(src), LowerOptions::default()).unwrap();
+    let text = format_module(&m);
+    assert!(text.contains("intrinsic sync_wait("), "{text}");
+    assert!(text.contains("intrinsic sync_wake_one("), "{text}");
+}
+
+#[test]
+fn sync_calls_reject_wrong_source_arity() {
+    for call in [
+        "sync.wait(0, 0)",
+        "sync.wait(0, 0, 0, 0)",
+        "sync.wake_one(0)",
+        "sync.wake_one(0, 0, 0)",
+    ] {
+        let err = lower_err(&format!("fn main() -> i64 {{ {call}; ret 0; }}"));
+        assert!(err.contains("wrong number of arguments"), "{call}: {err}");
+    }
+}
+
+#[test]
 fn put_moves_the_source_and_take_owns_the_result() {
     let src = format!(
         "{TRACED}
@@ -371,6 +403,21 @@ fn a_moved_thread_argument_is_dropped_once_by_the_thread() {
         }}"
     ));
     assert_eq!(t, [50, 3, 3]);
+}
+
+#[test]
+fn spawning_a_diverging_worker_requires_a_diverging_caller() {
+    let source = "fn work(n: i64) -> i64 eff { diverge } { ret n; }
+        fn main() -> i64 eff { thread, mem, diverge } {
+            let h = thread.spawn(work, 42);
+            ret thread.join(h);
+        }";
+    assert_eq!(run(source).0, 42);
+    let denied = lower_err(&source.replace("mem, diverge", "mem"));
+    assert!(
+        denied.contains("requires the caller to declare `diverge`"),
+        "{denied}"
+    );
 }
 
 #[test]

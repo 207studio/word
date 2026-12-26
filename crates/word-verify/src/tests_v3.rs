@@ -602,7 +602,8 @@ fn moves_across_branches_matches_and_returns() {
     ok(&buf(
         "enum E { A(Buf), B } fn f(e: E) eff { mem } { match e { E::A(b) => {} E::B => {} } }",
     ));
-    rejects(&buf("enum E { A(Buf), B } fn f(view e: E) eff { mem } { match e { E::A(b) => {} E::B => {} } }"), "E_STACK_ESCAPE");
+    ok(&buf("enum E { A(Buf), B } fn f(view e: E) { match e { E::A(b) => { let n = peek(b) } E::B => {} } }"));
+    rejects(&buf("enum E { A(Buf), B } fn f(view e: E) eff { mem } { match e { E::A(b) => { let moved = b } E::B => {} } }"), "E_STACK_ESCAPE");
 }
 
 #[test]

@@ -55,6 +55,8 @@ const SYS_EXECVE: u64 = 221;
 const SYS_MMAP: u64 = 222;
 const SYS_WAIT4: u64 = 260;
 const MSG_NOSIGNAL: u16 = 0x4000;
+const FUTEX_WAIT_PRIVATE: u16 = 128;
+const FUTEX_WAKE_PRIVATE: u16 = 129;
 const APPLE_LIMIT: &str = "E_TARGET_UNSUPPORTED";
 
 const X0: u32 = 0;
@@ -2129,6 +2131,17 @@ impl CodegenAArch64 {
                     self.emit_u32(enc_cmp_imm(X1, 0));
                     self.emit_u32(enc_csel(X1, XZR, X1, COND_LT));
                 }
+            }
+            IntrinsicKind::SyncWait => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_load_val(X2, args[1], layout)?;
+                self.emit_canonical(X2, IrType::U32);
+                self.emit_linux_futex(FUTEX_WAIT_PRIVATE);
+            }
+            IntrinsicKind::SyncWakeOne => {
+                self.emit_load_val(X0, args[0], layout)?;
+                self.emit_u32(enc_movz(X2, 1, 0));
+                self.emit_linux_futex(FUTEX_WAKE_PRIVATE);
             }
             IntrinsicKind::OsSyscall6 => {
                 for (reg, &arg) in [X8, X0, X1, X2, X3, X4, X5].iter().zip(args) {

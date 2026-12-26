@@ -1,0 +1,86 @@
+use std_sync::*;
+use std_collections::*;
+
+struct Job {
+    counter: Mutex<i64>,
+    values: Mutex<Vec<i64>>,
+    ready: AtomicI64
+}
+
+fn job(view counter: Mutex<i64>, view values: Mutex<Vec<i64>>, view ready: AtomicI64) -> Job eff { mem, sync } {
+    ret Job {
+        counter: mutex_clone(counter),
+        values: mutex_clone(values),
+        ready: atomic_clone(ready)
+    };
+}
+
+fn increment(inout value: i64) {
+    value = wrapping_add(value, 1);
+}
+
+fn read(view value: i64) -> i64 {
+    ret value;
+}
+
+fn count(view counter: Mutex<i64>) eff { mem, sync, diverge } {
+    let g = mutex_lock(counter);
+    increment(guard_at_mut(g));
+}
+
+fn append(view values: Mutex<Vec<i64>>, value: i64) eff { mem, sync, diverge } {
+    let g = mutex_lock(values);
+    vec_push(guard_at_mut(g), value);
+}
+
+fn worker(own j: Job) -> i64 eff { mem, sync, diverge } {
+    let arrived = atomic_fetch_add(j.ready, 1);
+    while atomic_load(j.ready) != 4
+        inv true
+    {}
+    let i = 0;
+    while i < 2048
+        inv i >= 0
+        dec 2048 - i
+    {
+        count(j.counter);
+        i = i + 1;
+        append(j.values, i);
+    }
+    ret i;
+}
+
+fn sum(view values: Vec<i64>) -> i64 eff { mem } {
+    let i = 0;
+    let total = 0;
+    while i < vec_len(values)
+        inv i >= 0
+        dec vec_len(values) - i
+    {
+        total = wrapping_add(total, vec_get(values, i));
+        i = i + 1;
+    }
+    ret total;
+}
+
+fn main() -> i64 eff { mem, thread, sync, diverge } {
+    let counter: Mutex<i64> = mutex_new(0);
+    let empty: Vec<i64> = vec_new();
+    let values: Mutex<Vec<i64>> = mutex_new(empty);
+    let ready = atomic_new(0);
+    let a = thread.spawn(worker, job(counter, values, ready));
+    let b = thread.spawn(worker, job(counter, values, ready));
+    let c = thread.spawn(worker, job(counter, values, ready));
+    let d = thread.spawn(worker, job(counter, values, ready));
+    let ra = thread.join(a);
+    let rb = thread.join(b);
+    let rc = thread.join(c);
+    let rd = thread.join(d);
+    if ra != 2048 || rb != 2048 || rc != 2048 || rd != 2048 { ret 1; }
+    let scalar = mutex_lock(counter);
+    if read(guard_at(scalar)) != 8192 { ret 2; }
+    let vector = mutex_lock(values);
+    if vec_len(guard_at(vector)) != 8192 { ret 3; }
+    if sum(guard_at(vector)) != 8392704 { ret 4; }
+    ret 0;
+}

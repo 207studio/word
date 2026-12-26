@@ -216,6 +216,9 @@ pub fn fn_canonical_key(f: &FnDecl) -> String {
 
 /// Intrinsic capabilities required by a direct built-in call (used for effect auditing).
 pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
+    if let Some(effects) = synchronization_effects(callee) {
+        return effects;
+    }
     match callee {
         "io.println" | "io.print" | "io.write_str" | "io.write_slice" | "io.write"
         | "io.print_i64" => &["io"],
@@ -225,9 +228,6 @@ pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
         "mem.size_of" | "rt.trap" => &[],
         "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice"
         | "mem.move_bytes" => &["mem", "raw_mem"],
-        "thread.spawn" => &["thread", "mem"],
-        "thread.join" => &["thread"],
-        c if c.starts_with("atomic.") => &["sync", "raw_mem"],
         "os.syscall6" => &["os", "raw_mem"],
         "fs.read" => &["fs", "mem"],
         "net.recv" => &["net", "mem"],
@@ -795,6 +795,9 @@ fn collect_expr_direct_calls_and_effects(
         ExprKind::Call { callee, args, .. } => {
             for a in args {
                 collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
+            }
+            if let Some((target, _)) = items::spawn_target(callee, args) {
+                callees.insert(target.to_string());
             }
             if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
                 intrinsic_effs.insert("mem".to_string());

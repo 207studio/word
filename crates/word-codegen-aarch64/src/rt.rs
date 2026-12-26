@@ -64,6 +64,7 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::NetClose
         | K::HwIn
         | K::AtomicLoad
+        | K::SyncWakeOne
         | K::ThreadJoin
         | K::OsExit => (1, 1),
         K::IoWriteStr
@@ -73,6 +74,7 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::HwOut
         | K::AtomicStore
         | K::AtomicFetchAdd
+        | K::SyncWait
         | K::ThreadSpawn
         | K::OsEnvLen
         | K::OsEnv => (2, 2),

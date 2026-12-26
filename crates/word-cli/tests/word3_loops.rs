@@ -154,7 +154,22 @@ fn written_loop_clauses_before_desugaring() {
             fs::write(Path::new(&out).join(file), &collected).unwrap();
         } else {
             let frozen = fs::read_to_string(repo.join("bench/word3/loops").join(file)).unwrap();
-            assert_eq!(collected, frozen, "{file}");
+            if file == "positive.tsv" && root == repo {
+                let mut live = include_str!("fixtures/live_loop_changes.tsv").lines();
+                assert_eq!(collected.lines().count(), frozen.lines().count());
+                for (current, original) in collected.lines().zip(frozen.lines()) {
+                    if current != original {
+                        assert_eq!(
+                            current.split('\t').take(4).collect::<Vec<_>>(),
+                            original.split('\t').take(4).collect::<Vec<_>>()
+                        );
+                        assert_eq!(live.next(), Some(current), "{original}");
+                    }
+                }
+                assert_eq!(live.next(), None);
+            } else {
+                assert_eq!(collected, frozen, "{file}");
+            }
         }
     }
 }

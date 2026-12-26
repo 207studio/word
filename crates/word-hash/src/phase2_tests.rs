@@ -492,6 +492,8 @@ fn phase3_builtins_are_recognised_exactly() {
         "atomic.store",
         "atomic.cas",
         "atomic.fetch_add",
+        "sync.wait",
+        "sync.wake_one",
         "thread.spawn",
         "thread.join",
         "os.exit",
@@ -504,6 +506,7 @@ fn phase3_builtins_are_recognised_exactly() {
     for name in [
         "rt.halt",
         "atomic.swap",
+        "sync.wake_all",
         "thread.kill",
         "olden",
         "thread::spawn",

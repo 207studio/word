@@ -139,6 +139,13 @@ impl CodegenAArch64 {
         self.emit_u32(enc_brk(1));
     }
 
+    pub(super) fn emit_linux_futex(&mut self, op: u16) {
+        self.emit_u32(enc_movz(X1, op, 0));
+        self.emit_u32(enc_movz(X3, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_FUTEX, 0));
+        self.emit_u32(enc_svc0());
+    }
+
     pub(crate) fn emit_linux_runtime_thread_join(&mut self) {
         self.begin_runtime("$rt_thread_join");
         self.emit_u32(enc_mov_reg(X9, X0));
@@ -146,11 +153,8 @@ impl CodegenAArch64 {
         self.emit_u32(enc_ldar_w(X10, X9));
         let done = self.emit_cbz_placeholder(X10);
         self.emit_u32(enc_mov_reg(X0, X9));
-        self.emit_u32(enc_movz(X1, 0, 0));
         self.emit_u32(enc_mov_reg(X2, X10));
-        self.emit_u32(enc_movz(X3, 0, 0));
-        self.emit_u32(enc_movz(X8, SYS_FUTEX, 0));
-        self.emit_u32(enc_svc0());
+        self.emit_linux_futex(0);
         self.emit_loop_back(wait);
 
         let done_off = self.code.len();

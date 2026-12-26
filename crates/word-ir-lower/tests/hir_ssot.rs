@@ -290,7 +290,7 @@ fn builtin_calls_without_a_result_type_stop_before_lowering() {
         str.ptr str.len mem.alloc mem.free mem.load_u8 mem.load_i64 mem.load_u64 \
         mem.store_u8 mem.store_i64 mem.store_u64 mem.size_of mem.take mem.copy mem.put \
         mem.place mem.slice mem.move_bytes rt.trap atomic.load atomic.store atomic.cas \
-        atomic.fetch_add thread.spawn thread.join os.argc os.argv os.env os.env_len \
+        atomic.fetch_add sync.wait sync.wake_one thread.spawn thread.join os.argc os.argv os.env os.env_len \
         os.exit os.exec_sh os.syscall6 fs.open fs.read fs.write fs.close net.tcp_listen \
         net.tcp_accept net.tcp_connect net.send net.recv net.close";
     for name in names.split_whitespace() {

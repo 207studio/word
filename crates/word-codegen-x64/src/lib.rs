@@ -23,6 +23,8 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 const EHDR_SIZE: u64 = 64;
 const PHDR_SIZE: u64 = 56;
 const PAGE_SIZE: u32 = 4096;
+const FUTEX_WAIT_PRIVATE: i64 = 128;
+const FUTEX_WAKE_PRIVATE: i64 = 129;
 const CLOCK_FORBIDDEN: &str = "E_TARGET_UNSUPPORTED: codegen (baremetal-x64): Linux-only intrinsic 'clock.now_ns' is forbidden on bare-metal target";
 const INITIAL_STACK_INTRINSICS: [IntrinsicKind; 4] = [
     IntrinsicKind::OsArgc,
@@ -107,6 +109,8 @@ fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
             | IntrinsicKind::OsArgc
             | IntrinsicKind::OsArgv
             | IntrinsicKind::OsExecSh
+            | IntrinsicKind::SyncWait
+            | IntrinsicKind::SyncWakeOne
             | IntrinsicKind::ThreadSpawn
             | IntrinsicKind::ThreadJoin
             | IntrinsicKind::OsExit
@@ -1332,6 +1336,16 @@ impl CodegenX64 {
             IntrinsicKind::AtomicFetchAdd => {
                 self.load_args(frame, kind, args, &[RCX, RAX])?;
                 self.emit(&[0xf0, 0x48, 0x0f, 0xc1, 0x01]);
+            }
+            IntrinsicKind::SyncWait => {
+                self.load_args(frame, kind, args, &[RDI, RDX])?;
+                self.emit(&[0x89, 0xd2]);
+                self.emit_futex(FUTEX_WAIT_PRIVATE);
+            }
+            IntrinsicKind::SyncWakeOne => {
+                self.load_args(frame, kind, args, &[RDI])?;
+                self.emit_mov_reg_imm64(RDX, 1);
+                self.emit_futex(FUTEX_WAKE_PRIVATE);
             }
             IntrinsicKind::ThreadSpawn => {
                 self.load_args(frame, kind, args, &[RDI, RSI])?;

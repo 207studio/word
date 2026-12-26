@@ -93,6 +93,7 @@ fn realloc_invalidates_only_the_old_pointer_across_calls() {
             returns: &empty,
             placements: &prov::Placements::new(),
             drops: &BTreeMap::new(),
+            element_sweeps: &BTreeSet::new(),
             explicit: &empty,
             track: true,
         },

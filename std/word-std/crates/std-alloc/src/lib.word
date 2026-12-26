@@ -479,7 +479,10 @@ drop Shared<T>(self) eff { mem, sync, raw_mem } {
 }
 
 drop Locked<T>(self) eff { mem, sync, raw_mem } {
-    atomic.store(self.ptr, 8, 0);
+    if atomic.cas(self.ptr, 8, 1, 0) == 2 {
+        atomic.store(self.ptr, 8, 0);
+        sync.wake_one(self.ptr, 8);
+    }
     let owners = atomic.fetch_add(self.ptr, 0, -1);
     if owners == 1 {
         if true {
@@ -513,9 +516,14 @@ pub fn shared_lock<T>(view s: Shared<T>) -> Locked<T>
     eff { mem, sync, raw_mem, diverge }
 {
     let owners = atomic.fetch_add(s.ptr, 0, 1);
-    while atomic.cas(s.ptr, 8, 0, 1) != 0
+    let state = atomic.cas(s.ptr, 8, 0, 1);
+    while state != 0
         inv true
     {
+        if state == 2 || atomic.cas(s.ptr, 8, 1, 2) != 0 {
+            sync.wait(s.ptr, 8, 2);
+        }
+        state = atomic.cas(s.ptr, 8, 0, 2);
     }
     ret Locked { ptr: s.ptr };
 }

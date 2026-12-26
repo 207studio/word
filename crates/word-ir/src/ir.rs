@@ -275,6 +275,8 @@ pub enum IntrinsicKind {
     OsEnvLen,       // (ptr, len) -> i64
     OsEnv,          // (ptr, len) -> (ptr, len)
     OsSyscall6,     // (n, a, b, c, d, e, f) -> i64
+    SyncWait,
+    SyncWakeOne,
 }
 
 impl IntrinsicKind {

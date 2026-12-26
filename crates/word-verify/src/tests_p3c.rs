@@ -205,6 +205,61 @@ fn a_sealed_crate_cannot_hide_another_crates_effects_behind_a_signature() {
 }
 
 #[test]
+fn audit_follows_spawned_workers_and_their_callees() {
+    let program = joined(&[
+        (
+            "workers",
+            "fn declared(p: i64) -> i64 eff { diverge } { ret p }
+             fn wait(p: i64) -> i64 { sync.wait(p, 0, 1); ret p }
+             fn relay(p: i64) -> i64 { ret wait(p) }
+             fn wake(p: i64) -> i64 { sync.wake_one(p, 0); ret p }",
+        ),
+        (
+            "app",
+            "fn direct() -> i64 { ret thread.join(thread.spawn(declared, 8)) }
+             fn indirect() -> i64 { ret thread.join(thread.spawn(relay, 8)) }
+             fn outer() -> i64 { ret indirect() }
+             fn ready() -> i64 { ret thread.join(thread.spawn(wake, 8)) }",
+        ),
+    ]);
+    let base = set(&["thread", "mem", "raw_mem", "sync"]);
+    let budgets = BTreeMap::from([("app".to_string(), base.clone())]);
+    let report = audit_program_effects_sealed(&program, &budgets, &BTreeMap::new());
+    assert_eq!(
+        report.fn_direct_effects["workers::wait"],
+        set(&["mem", "sync", "raw_mem", "diverge"])
+    );
+    assert_eq!(
+        report.fn_direct_effects["workers::wake"],
+        set(&["mem", "sync", "raw_mem"])
+    );
+    assert_eq!(report.fn_transitive_effects["app::ready"], base);
+    assert_eq!(report.violations.len(), 3);
+    let (_, effects) = word_cap::compute_transitive_effects(
+        &program,
+        &BTreeMap::new(),
+        "",
+        &word_cap::Generics::default(),
+    );
+    for (caller, via) in [
+        ("direct", "workers::declared"),
+        ("indirect", "workers::relay"),
+        ("outer", "app::indirect"),
+    ] {
+        assert!(
+            report.violations.iter().any(|v| v.fn_name == caller
+                && v.effect == "diverge"
+                && v.via_callee.as_deref() == Some(via)),
+            "{:?}",
+            report.violations
+        );
+        assert!(effects[&format!("app::{caller}")]
+            .keys()
+            .any(|s| s.effect == "diverge"));
+    }
+}
+
+#[test]
 fn audit_charges_the_user_of_the_instance() {
     let program = workspace(&[
         ("alloc", BOXES),

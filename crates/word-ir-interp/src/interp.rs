@@ -1377,6 +1377,17 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(())
             }
+            IntrinsicKind::SyncWait => {
+                let [ptr, expected] = expect_args::<2>("SyncWait", args)?;
+                if self.atomic_read(ptr)? as u32 == expected as u32 {
+                    return Err("interpreter: trap: sync.wait would block".to_string());
+                }
+                Ok(())
+            }
+            IntrinsicKind::SyncWakeOne => {
+                let [ptr] = expect_args::<1>("SyncWakeOne", args)?;
+                check_atomic_align(ptr)
+            }
             IntrinsicKind::ThreadSpawn => {
                 Err("interpreter: ThreadSpawn outside an instruction frame".to_string())
             }
@@ -2837,6 +2848,39 @@ mod tests {
             ),
             "unaligned atomic",
         );
+    }
+
+    #[test]
+    fn sync_wait_compares_only_the_low_word_and_wake_preserves_memory() {
+        let lock = 0x1234_5678_ffff_ffff;
+        let program = |expected| {
+            with(
+                alloc16(),
+                vec![
+                    konst(2, lock),
+                    intr(None, IntrinsicKind::AtomicStore, &[1, 2]),
+                    konst(3, expected),
+                    intr(None, IntrinsicKind::SyncWait, &[1, 3]),
+                    intr(None, IntrinsicKind::SyncWakeOne, &[1]),
+                    intr(Some(4), IntrinsicKind::AtomicLoad, &[1]),
+                ],
+            )
+        };
+        assert_eq!(
+            run(program(lock - 1), 4).unwrap().ret,
+            InterpVal::Scalar(lock)
+        );
+        fails(program(-1), "sync.wait would block");
+    }
+
+    #[test]
+    fn sync_rejects_unaligned_addresses() {
+        for op in [
+            intr(None, IntrinsicKind::SyncWait, &[0, 0]),
+            intr(None, IntrinsicKind::SyncWakeOne, &[0]),
+        ] {
+            fails(vec![konst(0, 4), op], "unaligned atomic");
+        }
     }
 
     fn thread_module(main: Vec<Inst>, ret: u32) -> IrModule {

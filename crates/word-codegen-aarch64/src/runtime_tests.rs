@@ -751,6 +751,93 @@ fn four_threads_fetch_add_cas_and_repeated_join() {
     both(thread_module, &[], &[], |os, out| assert_code(os, &out, 0));
 }
 
+fn sync_module(os: Os) -> IrModule {
+    let src = match os {
+        Os::Linux => {
+            r#"
+                fn signal(p: i64) -> i64 eff { mem, sync, raw_mem, diverge } {
+                    while atomic.load(p, 8) == 4294967297 { sync.wait(p, 8, 1); }
+                    atomic.store(p, 0, 42);
+                    sync.wake_one(p, 0);
+                    ret 7;
+                }
+                fn main() -> i64 eff { mem, sync, raw_mem, diverge, thread, os } {
+                    let p = mem.alloc(16);
+                    atomic.store(p, 0, 0);
+                    atomic.store(p, 8, 4294967297);
+                    sync.wait(p, 8, 2);
+                    let h = thread.spawn(signal, p);
+                    let woken = 0;
+                    while woken == 0 { woken = os.syscall6(98, p + 8, 129, 1, 0, 0, 0); }
+                    if woken != 1 { ret 1; }
+                    atomic.store(p, 8, 3);
+                    sync.wake_one(p, 8);
+                    while atomic.load(p, 0) == 0 { sync.wait(p, 0, 0); }
+                    let result = thread.join(h) + atomic.load(p, 0);
+                    mem.free(p, 16);
+                    ret result;
+                }
+                "#
+        }
+        Os::Mac => {
+            r#"
+                fn signal(p: i64) -> i64 eff { mem, sync, raw_mem } {
+                    atomic.store(p, 8, 42);
+                    sync.wake_one(p, 8);
+                    ret 7;
+                }
+                fn main() -> i64 eff { mem, sync, raw_mem, diverge, thread } {
+                    let p = mem.alloc(16);
+                    atomic.store(p, 8, 4294967297);
+                    sync.wake_one(p, 8);
+                    sync.wait(p, 8, 2);
+                    let h = thread.spawn(signal, p);
+                    while atomic.load(p, 8) == 4294967297 { sync.wait(p, 8, 1); }
+                    let result = thread.join(h) + atomic.load(p, 8);
+                    mem.free(p, 16);
+                    ret result;
+                }
+                "#
+        }
+    };
+    let tokens = word_parse::lexer::tokenize(src).unwrap();
+    let prog = word_parse::parser::Parser::new(tokens)
+        .parse_program()
+        .unwrap();
+    word_ir_lower::compile_to_ir(
+        &prog,
+        word_ir_lower::LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn sync_wait_and_wake_use_private_futexes_or_libsystem() {
+    let module = sync_module(Os::Linux);
+    let elf = elf_from_module(&module).unwrap();
+    for (arg, op) in [(0x2a02_03e2, 128), (crate::enc_movz(2, 1, 0), 129)] {
+        let seq = [
+            arg,
+            crate::enc_movz(1, op, 0),
+            crate::enc_movz(3, 0, 0),
+            crate::enc_movz(8, 98, 0),
+            crate::enc_svc0(),
+        ]
+        .map(u32::to_le_bytes)
+        .concat();
+        assert!(elf.windows(seq.len()).any(|w| w == seq));
+    }
+    let obj = apple_artifact(&sync_module(Os::Mac), ApplePlatform::MacOS).unwrap();
+    let words = instruction_words(&obj.code);
+    assert!(!words.contains(&crate::enc_svc0()));
+    for symbol in ["__ulock_wait", "__ulock_wake"] {
+        assert!(obj.extern_relocs.iter().any(|r| r.symbol == symbol));
+    }
+    both(sync_module, &[], &[], |os, out| assert_code(os, &out, 49));
+}
+
 fn misc_module(os: Os) -> IrModule {
     let mut m = M::default();
     let (mut f, _) = F::new(0, "main", None);
@@ -964,6 +1051,7 @@ fn ios_objects_link_against_the_device_sdk() {
         tcp_module(Os::Mac),
         env_module(Os::Mac),
         thread_module(Os::Mac),
+        sync_module(Os::Mac),
     ] {
         let obj = macho(&module, ApplePlatform::IOS).expect("ios object");
         if sdk.is_none() {

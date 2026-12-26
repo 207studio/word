@@ -83,6 +83,10 @@ const ABI_ARG_REGS: [Reg; 4] = [RCX, RDX, R8, R9];
 
 const KERNEL32: &str = "KERNEL32.dll";
 const MSVCRT: &str = "msvcrt.dll";
+const NTDLL: &str = "ntdll.dll";
+const RTL_WAIT: &str = "RtlWaitOnAddress";
+const RTL_WAKE_ONE: &str = "RtlWakeAddressSingle";
+const WAIT_COMPARE_SLOT: usize = ABI_ARG_REGS.len();
 const EXPORT_MODULE_NAME: &str = "word.exe";
 const PAGE_SIZE: u32 = 0x1000;
 
@@ -208,6 +212,10 @@ fn call_slots(inst: &Inst) -> usize {
     match inst {
         Inst::Call { args, sret, .. } => (args.len() + usize::from(sret.is_some())).max(4),
         Inst::ExternCall { args, .. } => args.len().max(4),
+        Inst::Intrinsic {
+            kind: IntrinsicKind::SyncWait,
+            ..
+        } => WAIT_COMPARE_SLOT + 1,
         Inst::Intrinsic {
             kind:
                 IntrinsicKind::Trap
@@ -423,6 +431,19 @@ impl CodegenPe64 {
             imports.push(DllImports {
                 dll: os::WS2_32,
                 names: ws2.iter().map(|n| n.to_string()).collect(),
+            });
+        }
+        let mut ntdll = Vec::new();
+        if module.uses_intrinsic(IntrinsicKind::SyncWait) {
+            ntdll.push(RTL_WAIT.to_string());
+        }
+        if module.uses_intrinsic(IntrinsicKind::SyncWakeOne) {
+            ntdll.push(RTL_WAKE_ONE.to_string());
+        }
+        if !ntdll.is_empty() {
+            imports.push(DllImports {
+                dll: NTDLL,
+                names: ntdll,
             });
         }
 
@@ -2318,6 +2339,51 @@ mod tests {
     }
 
     #[test]
+    fn sync_imports_are_conditional_and_wait_uses_space_above_shadow_store() {
+        for (body, names) in [
+            ("sync.wait(8, 0, 1);", vec!["RtlWaitOnAddress"]),
+            ("sync.wake_one(8, 0);", vec!["RtlWakeAddressSingle"]),
+            (
+                "sync.wake_one(8, 0); sync.wait(8, 0, 1); sync.wake_one(8, 0);",
+                vec!["RtlWaitOnAddress", "RtlWakeAddressSingle"],
+            ),
+        ] {
+            let program = parse(&format!("fn main() -> i64 {{ {body} ret 0; }}"));
+            let module = compile_to_ir(
+                &program,
+                LowerOptions {
+                    keep_pub_exports: false,
+                },
+            )
+            .unwrap();
+            let pe = compile_ir_to_pe64_bytes(&module).unwrap();
+            assert_eq!(compile_to_pe64_bytes(&program).unwrap(), pe);
+            assert_eq!(
+                parse_pe_imports(&pe),
+                vec![
+                    ("KERNEL32.dll".into(), vec!["ExitProcess".into()]),
+                    (
+                        "ntdll.dll".into(),
+                        names.iter().map(|s| s.to_string()).collect()
+                    ),
+                ]
+            );
+            let layout = FnLayout::build(&module.functions[0]).unwrap();
+            assert_eq!((layout.frame.size + 8) % 16, 0);
+            if names.contains(&"RtlWaitOnAddress") {
+                assert!(layout.spill_base >= 40);
+                let setup = [
+                    0x40, 0x89, 0x44, 0x24, 32, 0x48, 0x8d, 0x54, 0x24, 32, 0x41, 0xb8, 4, 0, 0, 0,
+                    0x45, 0x31, 0xc9, 0xff, 0x15,
+                ];
+                assert!(pe.windows(setup.len()).any(|w| w == setup));
+            } else {
+                assert_eq!(layout.spill_base, 32);
+            }
+        }
+    }
+
+    #[test]
     fn test_dce_omits_unused_imports_from_dead_functions() {
         let src = r#"
             fn dead_io_and_mem() -> i64 {
@@ -3395,6 +3461,8 @@ mod tests {
             (IntrinsicKind::Trap, 0),
             (IntrinsicKind::MemMove, 3),
             (IntrinsicKind::AtomicCas, 3),
+            (IntrinsicKind::SyncWait, 2),
+            (IntrinsicKind::SyncWakeOne, 1),
             (IntrinsicKind::FsOpen, 4),
             (IntrinsicKind::NetSend, 3),
             (IntrinsicKind::ThreadJoin, 1),

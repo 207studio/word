@@ -117,6 +117,16 @@ The verifier checks each proposed bound at entry, on every ordinary back-edge an
 
 If inference cannot prove the loop, supply `inv` clauses and a `dec` expression. Every written clause remains mandatory. A second `dec` on the same loop gives `E_DUPLICATE_DEC`. The `diverge` effect explicitly permits a loop without a termination proof. See the [loop replay checks](bench/word3/README.md#stage-2-checks) for the deletion experiment.
 
+### Recursive values and threads
+
+The verifier accepts automatic destruction of [binary trees](crates/word-cli/tests/fixtures/binary_tree.word), [n-ary trees](crates/word-cli/tests/fixtures/nary_tree.word) and [recursive enums](crates/word-cli/tests/fixtures/recursive_ast.word). Member cleanup descends into owned fields and variant payloads. The sealed `Box<T>` and `RawBuf<T>` destructors take their own elements and drop each one in scope. Each such step reduces the remaining depth of a finite owned value. User recursion still needs a decreasing measure or the `diverge` effect. Matching a named `view` parameter borrows a droppable enum payload for the arm. It cannot be moved or mutated through that borrow.
+
+`thread.spawn` requires `thread`, `mem` and the worker's visible effects, including `diverge` when the worker can block. The effect is charged at spawn. A `Thread@Running` handle does not encode the worker's effect set. Join every handle exactly once. See the [four-worker example](crates/word-cli/tests/fixtures/mutex_contention.word).
+
+`mutex_lock` tries a single compare-and-swap from 0 to 1. Contenders mark state 2 and wait in the OS. A woken contender acquires as state 2 so that dropping its guard wakes the next waiter. Dropping an uncontended guard needs no wake call.
+
+The raw intrinsics use an 8-byte aligned atomic slot at `ptr + offset` with a byte offset. `sync.wait(ptr, offset, expected)` compares the low 32 bits, may return spuriously and requires `mem, sync, raw_mem, diverge`. Recheck the condition on return. `sync.wake_one(ptr, offset)` requires `mem, sync, raw_mem` and wakes at most one waiter. Linux uses private futexes, Apple uses libSystem ulocks, and Windows uses the native address wait and wake functions. In the interpreter and WASM32, a matching wait traps, a mismatch returns immediately and wake has no effect.
+
 ## Targets
 
 `linux-x64`, `linux-arm64`, `android-arm64`, `macos-arm64`, `ios-arm64`, `windows-x64`, `wasm32`, `baremetal-x64`. Not every library or intrinsic is available on every target; each `Word.toml` under `std/` lists what its crate supports.

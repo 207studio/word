@@ -113,7 +113,7 @@ impl CodegenAArch64 {
         self.emit_canonical_from(reg, reg, ty);
     }
 
-    fn emit_canonical_from(&mut self, reg: u32, src: u32, ty: IrType) {
+    pub(super) fn emit_canonical_from(&mut self, reg: u32, src: u32, ty: IrType) {
         match ty {
             IrType::Bool => {
                 self.emit_u32(enc_and_u8(reg, src));

@@ -115,10 +115,9 @@ impl<'a> UnitCx<'_, 'a> {
             || !sig.type_params.is_empty()
             || sig.ret_ownership != Ownership::Copy
             || sig.ret_ty != Type::I64
-            || sig.effects.iter().any(|e| e == "diverge")
         {
             let message = format!(
-                "`thread.spawn`: `{}` must be a plain non-diverging function with one `own` or scalar parameter returning i64",
+                "`thread.spawn`: `{}` must be a plain function with one `own` or scalar parameter returning i64",
                 name
             );
             self.thread_error(
@@ -128,6 +127,10 @@ impl<'a> UnitCx<'_, 'a> {
                 message,
                 "wrap the work in such a function",
             );
+            return result;
+        }
+        if sig.effects.iter().any(|e| e == "diverge") && !f.effects.iter().any(|e| e == "diverge") {
+            self.require_effect(f, "diverge", "thread.spawn", &expr.span);
             return result;
         }
 

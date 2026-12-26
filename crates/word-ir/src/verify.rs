@@ -695,6 +695,8 @@ fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
         IntrinsicKind::AtomicStore => (2, None, None),
         IntrinsicKind::AtomicCas => (3, word, None),
         IntrinsicKind::AtomicFetchAdd => (2, word, None),
+        IntrinsicKind::SyncWait => (2, None, None),
+        IntrinsicKind::SyncWakeOne => (1, None, None),
         IntrinsicKind::ThreadSpawn => (2, word, None),
         IntrinsicKind::ThreadJoin => (1, word, None),
         IntrinsicKind::OsExit => (1, None, None),
@@ -1349,6 +1351,8 @@ mod tests {
             (K::AtomicStore, 2, None, false),
             (K::AtomicCas, 3, w, false),
             (K::AtomicFetchAdd, 2, w, false),
+            (K::SyncWait, 2, None, false),
+            (K::SyncWakeOne, 1, None, false),
             (K::ThreadSpawn, 2, w, false),
             (K::ThreadJoin, 1, w, false),
             (K::OsExit, 1, None, false),
@@ -1379,6 +1383,7 @@ mod tests {
                 rejects(bad, "dst has type I8");
             }
             if argc > 0 {
+                rejects(intrinsic_module(kind, argc - 1, dst, len), "args, expected");
                 let mut bad = intrinsic_module(kind, argc, dst, len);
                 bad.functions[0].value_types[0] = IrType::I8;
                 bad.functions[0].blocks[0].insts[0] = Inst::ConstInt {
