@@ -931,7 +931,7 @@ def mut_struct_param_launder(rng: random.Random) -> Tuple[str, str]:
     if variant == "alias":
         src = f"""
 struct Boxed {{ val: i64 }}
-fn clash(a: Boxed, b: Boxed) -> i64 {{
+fn clash(inout a: Boxed, inout b: Boxed) -> i64 {{
     a.val = {v};
     b.val = {v + 1};
     ret a.val;
