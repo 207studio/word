@@ -1,0 +1,474 @@
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const GRAPH: &str = "fn a() -> i64 ens ret > 0 { ret 1; }
+fn b() -> i64 ens ret > 0 { ret a(); }
+fn c() -> i64 { ret 7; }";
+const PROGRAM: &str = "fn a() -> i64 ens ret > 0 { ret 1; }
+fn b() -> i64 ens ret > 0 { ret a(); }
+fn c() -> i64 { ret 7; }
+fn main() -> i64 { ret b(); }";
+const BUILD: &[&str] = &[
+    "build",
+    "app.word",
+    "--target=wasm32",
+    "--release",
+    "-o",
+    "out.wasm",
+];
+const VERIFY: &[&str] = &["verify", "app.word"];
+const PROOF: &str = "WORD_PROOF_3";
+const LOWER: &str = "WORD_LOWER_3";
+const OPT: &str = "WORD_OPT_3";
+
+struct Case(PathBuf);
+
+impl Case {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("word_v3_{}_{name}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, name: &str, source: &str) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wordc"));
+        cmd.current_dir(&self.0)
+            .env_remove("WORD_STD")
+            .env("WORD_CACHE_DIR", self.0.join("cache"))
+            .args(args)
+            .arg("--format=agent");
+        cmd
+    }
+
+    fn run(&self, args: &[&str], flags: &[&str], status: i32) -> String {
+        checked(self.command(args).args(flags).output().unwrap(), status)
+    }
+
+    fn build(&self, args: &[&str], flags: &[&str]) -> (String, Vec<u8>) {
+        let json = self.run(args, flags, 0);
+        let bytes = fs::read(self.0.join("out.wasm")).unwrap();
+        assert!(bytes.starts_with(b"\0asm"));
+        assert!(json.contains(&word_hash::sha256_hex(&bytes)), "{json}");
+        (json, bytes)
+    }
+
+    fn records(&self, domain: &str) -> Vec<PathBuf> {
+        let files = fs::read_dir(self.0.join("cache").join(domain))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "v3"))
+            .collect::<Vec<_>>();
+        assert!(!files.is_empty(), "{domain}");
+        files
+    }
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn checked(output: Output, status: i32) -> String {
+    assert_eq!(output.status.code(), Some(status), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn count(json: &str, name: &str) -> usize {
+    let (_, raw) = json
+        .split_once(&format!("\"{name}\": "))
+        .unwrap_or_else(|| panic!("missing {name}: {json}"));
+    raw.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn semantic(json: &str) -> String {
+    let mut value = json.to_owned();
+    for key in [
+        "parse_us",
+        "verify_us",
+        "codegen_us",
+        "total_us",
+        "jobs",
+        "cache_hits",
+        "fresh_queries",
+        "lower_runs",
+        "lower_hits",
+        "opt_runs",
+        "opt_hits",
+    ] {
+        let prefix = format!("\"{key}\": ");
+        let mut offset = 0;
+        while let Some(pos) = value[offset..].find(&prefix) {
+            offset += pos + prefix.len();
+            let len = value[offset..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            assert!(len > 0);
+            value.replace_range(offset..offset + len, "0");
+            offset += 1;
+        }
+    }
+    value
+}
+
+fn equivalent_builds(case: &Case, args: &[&str]) -> Vec<u8> {
+    let (cold, bytes) = case.build(args, &["--jobs=1"]);
+    assert!(count(&cold, "fresh_queries") > 0, "{cold}");
+    assert!(
+        count(&cold, "lower_runs") > 0 && count(&cold, "opt_runs") > 0,
+        "{cold}"
+    );
+    assert!(cold.contains("\"trust_assumptions\""), "{cold}");
+    let (warm, cached) = case.build(args, &["--jobs", "2"]);
+    assert_eq!(bytes, cached);
+    assert_eq!(semantic(&cold), semantic(&warm));
+    for key in ["fresh_queries", "lower_runs", "opt_runs"] {
+        assert_eq!(count(&warm, key), 0, "{warm}");
+    }
+    for key in ["cache_hits", "lower_hits", "opt_hits"] {
+        assert!(count(&warm, key) > 0, "{warm}");
+    }
+    for jobs in ["--jobs=1", "--jobs=2"] {
+        let (forced, rebuilt) = case.build(args, &[jobs, "--no-cache"]);
+        assert_eq!(bytes, rebuilt);
+        assert_eq!(semantic(&cold), semantic(&forced));
+        for key in ["cache_hits", "lower_hits", "opt_hits"] {
+            assert_eq!(count(&forced, key), 0, "{forced}");
+        }
+    }
+    bytes
+}
+
+#[test]
+fn stable_summary_invalidates_only_the_leaf_and_contract_invalidates_its_reader() {
+    let case = Case::new("graph");
+    let edit = GRAPH.replace("ret 1;", "ret 2;");
+    let contract = edit.replacen("ret > 0", "ret >= 1", 1);
+    for (source, expected) in [
+        (GRAPH, 0),
+        (edit.as_str(), 2),
+        (contract.as_str(), 1),
+        (GRAPH, 3),
+    ] {
+        case.write("app.word", source);
+        let changed = case.run(VERIFY, &["--jobs=1"], 0);
+        assert_eq!(count(&changed, "cache_hits"), expected, "{changed}");
+        assert_eq!(count(&changed, "proven_obligations"), 2);
+        let warm = case.run(VERIFY, &["--jobs=2"], 0);
+        assert_eq!(count(&warm, "cache_hits"), 3);
+        assert_eq!(count(&warm, "fresh_queries"), 0);
+        for jobs in ["--jobs=1", "--jobs=2"] {
+            let forced = case.run(VERIFY, &[jobs, "--no-cache"], 0);
+            assert_eq!(semantic(&changed), semantic(&forced));
+            assert_eq!(semantic(&warm), semantic(&forced));
+        }
+    }
+}
+
+#[test]
+fn binary_diagnostics_and_proof_gate_survive_rescheduling() {
+    let case = Case::new("gate");
+    case.write("app.word", PROGRAM);
+    let bytes = equivalent_builds(&case, BUILD);
+    case.write("app.word", &PROGRAM.replace("ret 1;", "ret 0;"));
+    fs::remove_file(case.0.join("out.wasm")).unwrap();
+    let reject = case.run(BUILD, &["--jobs=2"], 1);
+    assert!(reject.contains("E_POSTCOND"), "{reject}");
+    assert_eq!(
+        semantic(&reject),
+        semantic(&case.run(BUILD, &["--jobs=1", "--no-cache"], 1))
+    );
+    assert!(!case.0.join("out.wasm").exists());
+    case.write(
+        "app.word",
+        &format!(
+            "{}\n{}",
+            PROGRAM.replace("ret 1;", "ret 0;"),
+            "fn unknown(x: f64) -> f64 ens ret == x { ret x }"
+        ),
+    );
+    let serial = case.run(BUILD, &["--jobs=1"], 1);
+    assert!(
+        serial.contains("E_PROOF_UNKNOWN") && serial.contains("E_POSTCOND"),
+        "{serial}"
+    );
+    for flags in [&["--jobs=2"][..], &["--jobs=2", "--no-cache"]] {
+        assert_eq!(semantic(&serial), semantic(&case.run(BUILD, flags, 1)));
+    }
+    assert!(!case.0.join("out.wasm").exists());
+    case.write("app.word", PROGRAM);
+    assert_eq!(bytes, case.build(BUILD, &["--jobs=2"]).1);
+}
+
+#[test]
+fn corrupt_records_are_misses_even_with_stale_success_markers() {
+    let case = Case::new("damage");
+    case.write("app.word", PROGRAM);
+    let (original, bytes) = case.build(BUILD, &["--jobs=1"]);
+    let id = word_hash::record::build_id().as_bytes();
+    for (domain, metric) in [
+        (PROOF, "cache_hits"),
+        (LOWER, "lower_runs"),
+        (OPT, "opt_runs"),
+    ] {
+        let paths = case.records(domain);
+        let path = &paths[0];
+        let key = path.file_stem().unwrap().to_str().unwrap();
+        case.write(".wordcache/proofs.db", key);
+        case.write(&format!(".wordcache/crates/root/{key}.ok"), "ok");
+        let good = fs::read(path).unwrap();
+        let mut foreign = good.clone();
+        let offset = foreign.windows(id.len()).position(|w| w == id).unwrap();
+        foreign[offset] = if foreign[offset] == b'a' { b'b' } else { b'a' };
+        let (data, checksum) = foreign.split_at_mut(good.len() - 32);
+        checksum.copy_from_slice(&word_hash::sha256_bytes(data));
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        for damage in [good[..good.len() / 2].to_vec(), foreign, bad] {
+            fs::write(path, &damage).unwrap();
+            assert_eq!(case.build(BUILD, &["--no-cache", "--jobs=2"]).1, bytes);
+            assert_eq!(fs::read(path).unwrap(), damage);
+            let (repaired, rebuilt) = case.build(BUILD, &["--jobs=2"]);
+            assert_eq!(rebuilt, bytes);
+            assert_eq!(semantic(&repaired), semantic(&original));
+            if domain == PROOF {
+                assert_eq!(
+                    count(&repaired, metric) + 1,
+                    count(&original, "functions"),
+                    "{repaired}"
+                );
+            } else {
+                assert!(count(&repaired, metric) > 0, "{repaired}");
+            }
+            assert_eq!(fs::read(path).unwrap(), good);
+            let (warm, rebuilt) = case.build(BUILD, &["--jobs=1"]);
+            assert_eq!(rebuilt, bytes);
+            assert_eq!(
+                count(&warm, "fresh_queries")
+                    + count(&warm, "lower_runs")
+                    + count(&warm, "opt_runs"),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_linked_and_crate_results_match_under_pressure() {
+    let case = Case::new("workspace");
+    case.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    for name in ["one", "two", "three", "app"] {
+        let (kind, source) = if name == "app" {
+            (
+                "kind = \"bin\"\ndeps = [\"one\", \"two\", \"three\"]",
+                "use one::answer\nfn main() -> i64 { ret answer() }",
+            )
+        } else {
+            (
+                "kind = \"lib\"",
+                "pub fn answer() -> i64 ens ret > 0 { ret 7 }",
+            )
+        };
+        case.write(
+            &format!("crates/{name}/Word.toml"),
+            &format!("[package]\nname = \"{name}\"\nentry = \"entry.word\"\n{kind}\n"),
+        );
+        case.write(&format!("crates/{name}/entry.word"), source);
+    }
+    let args = [
+        "ws",
+        "build",
+        ".",
+        "--crate=app",
+        "--release",
+        "--target=wasm32",
+        "-o",
+        "out.wasm",
+    ];
+    let bypassed = checked(
+        case.command(&args)
+            .args(["--jobs=2", "--no-cache"])
+            .env("TMPDIR", case.0.join("missing"))
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(!case.0.join("cache").exists());
+    equivalent_builds(&case, &args);
+    let pressured = checked(
+        case.command(&args)
+            .arg("--jobs=8")
+            .env("WORD_MEMORY_BUDGET_MB", "1")
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert_eq!(semantic(&bypassed), semantic(&pressured));
+    let verify = ["ws", "verify", ".", "--target=wasm32"];
+    let warm = case.run(&verify, &["--jobs=2"], 0);
+    assert_eq!(count(&warm, "fresh_queries"), 0);
+    assert_eq!(
+        semantic(&warm),
+        semantic(&case.run(&verify, &["--no-cache", "--jobs=1"], 0))
+    );
+    for name in ["two", "three"] {
+        case.write(
+            &format!("crates/{name}/entry.word"),
+            "pub fn answer() -> i64 ens ret > 0 { ret 0 }",
+        );
+    }
+    let serial = case.run(&verify, &["--jobs=1"], 1);
+    assert_eq!(
+        semantic(&serial),
+        semantic(&case.run(&verify, &["--jobs=2"], 1))
+    );
+}
+
+#[test]
+fn forced_unknown_cannot_publish_a_success() {
+    let case = Case::new("unknown");
+    case.write(
+        "app.word",
+        "fn step(n: i64) -> i64 req n >= 0 {\n let i = 0\n while i < n { i = i + 1 }\n ret i\n}",
+    );
+    case.write("replay", "");
+    let force = |jobs| {
+        checked(
+            case.command(VERIFY)
+                .args(["--no-cache", jobs])
+                .env("WORD_LOOP_REPLAY", case.0.join("replay"))
+                .env("WORD_LOOP_FORCE_UNKNOWN", "1")
+                .output()
+                .unwrap(),
+            1,
+        )
+    };
+    let rejection = force("--jobs=1");
+    assert!(rejection.contains("E_PROOF_UNKNOWN"), "{rejection}");
+    assert_eq!(semantic(&rejection), semantic(&force("--jobs=2")));
+    assert!(!case.0.join("cache").exists());
+    let cold = case.run(VERIFY, &[], 0);
+    assert_eq!(count(&cold, "cache_hits"), 0);
+    assert_eq!(count(&case.run(VERIFY, &[], 0), "cache_hits"), 1);
+    assert_eq!(semantic(&rejection), semantic(&force("--jobs=2")));
+}
+
+#[test]
+fn cancellation_and_concurrent_writers_leave_reusable_records() {
+    let case = Case::new("writers");
+    let mut source = PROGRAM.to_owned();
+    for i in 0..256 {
+        source.push_str(&format!(
+            "\npub fn extra{i}() -> i64 ens ret >= 0 {{ ret {i} }}"
+        ));
+    }
+    case.write("app.word", &source);
+    let mut cancelled = case
+        .command(BUILD)
+        .arg("--jobs=2")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !case.0.join("cache").join(PROOF).is_dir() {
+        assert!(cancelled.try_wait().unwrap().is_none());
+        if start.elapsed() > Duration::from_secs(30) {
+            cancelled.kill().unwrap();
+            cancelled.wait().unwrap();
+            panic!("no proof publication");
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    cancelled.kill().unwrap();
+    assert!(!cancelled.wait().unwrap().success());
+    assert!(!case.0.join("out.wasm").exists());
+    let writer = |jobs, dest| {
+        case.command(&[
+            "build",
+            "app.word",
+            "--target=wasm32",
+            "--release",
+            "-o",
+            dest,
+        ])
+        .arg(jobs)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+    };
+    let left = writer("--jobs=1", "left.wasm");
+    let right = writer("--jobs=2", "right.wasm");
+    let left = checked(left.wait_with_output().unwrap(), 0);
+    let right = checked(right.wait_with_output().unwrap(), 0);
+    assert_eq!(
+        semantic(&left).replace("left.wasm", "out.wasm"),
+        semantic(&right).replace("right.wasm", "out.wasm")
+    );
+    let (warm, bytes) = case.build(BUILD, &["--jobs=2"]);
+    assert_eq!(count(&warm, "cache_hits"), count(&warm, "functions"));
+    assert_eq!(
+        count(&warm, "fresh_queries") + count(&warm, "lower_runs") + count(&warm, "opt_runs"),
+        0
+    );
+    for name in ["left.wasm", "right.wasm"] {
+        assert_eq!(fs::read(case.0.join(name)).unwrap(), bytes);
+    }
+    assert_eq!(bytes, case.build(BUILD, &["--no-cache", "--jobs=1"]).1);
+}
+
+#[test]
+fn changed_range_rechecks_its_users_and_preserves_trust() {
+    let case = Case::new("range");
+    let write = |bound| {
+        case.write(
+            "app.word",
+            &format!(
+                "type Digit = i64{{0..={bound}}}
+         struct Unused<T> {{ value: T }}
+         fn pick() -> Digit {{ ret 9 }}
+         fn c() -> i64 {{ ret 7 }}
+         fn main() -> i64 {{ ret pick() }}"
+            ),
+        )
+    };
+    write(9);
+    let bytes = equivalent_builds(&case, BUILD);
+    write(10);
+    let (changed, rebuilt) = case.build(BUILD, &["--jobs=2"]);
+    assert_eq!(count(&changed, "cache_hits"), 1);
+    assert!(changed.contains("\"unverified_generic\""), "{changed}");
+    assert_eq!(bytes, rebuilt);
+    for flags in [
+        &["--jobs=1"][..],
+        &["--jobs=1", "--no-cache"],
+        &["--jobs=2", "--no-cache"],
+    ] {
+        let (report, rebuilt) = case.build(BUILD, flags);
+        assert_eq!(semantic(&report), semantic(&changed));
+        assert_eq!(rebuilt, bytes);
+    }
+    write(8);
+    let reject = case.run(BUILD, &["--jobs=2"], 1);
+    assert!(reject.contains("E_POSTCOND_FAIL"), "{reject}");
+    assert_eq!(
+        semantic(&reject),
+        semantic(&case.run(BUILD, &["--jobs=1", "--no-cache"], 1))
+    );
+    write(9);
+    let (reverted, original) = case.build(BUILD, &["--jobs=2"]);
+    assert_eq!(count(&reverted, "cache_hits"), 3);
+    assert_eq!(original, bytes);
+}

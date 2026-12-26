@@ -13,8 +13,8 @@ use crate::UnitCx;
 
 #[derive(Debug, Default)]
 pub(crate) struct ParamWrites {
-    bits: Vec<bool>,
-    callees: BTreeSet<String>,
+    pub(crate) bits: Vec<bool>,
+    pub(crate) callees: BTreeSet<String>,
 }
 
 pub(crate) type WriteTable = BTreeMap<String, ParamWrites>;
@@ -424,29 +424,6 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         table
-    }
-
-    pub(crate) fn param_writes_digest(&self, f: &FnDecl) -> String {
-        let table = &self.param_writes;
-        let own = fn_canonical_key(f);
-        let callees = table
-            .get(&own)
-            .map(|w| w.callees.iter())
-            .into_iter()
-            .flatten();
-        let mut out = String::new();
-        for key in std::iter::once(&own).chain(callees) {
-            let Some(writes) = table.get(key).filter(|w| w.bits.contains(&true)) else {
-                continue;
-            };
-            let bits: String = writes
-                .bits
-                .iter()
-                .map(|b| if *b { '1' } else { '0' })
-                .collect();
-            out.push_str(&format!("|w:{key}={bits}"));
-        }
-        out
     }
 
     pub(crate) fn array_escapes(&mut self, f: &FnDecl, body: &[Stmt]) -> BTreeSet<String> {

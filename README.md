@@ -30,11 +30,28 @@ Functional correctness is only as strong as the contracts you write. Properties 
 
 A successful `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `rt.trap` and `unverified_generic`. An empty array still assumes a correct compiler and host environment.
 
-The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated. The local verification cache stores hashes of successful checks. Use `--no-cache` to recompute them.
+The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated.
 
 To cross-check the solver, build `smt_oracle` and `wordc` in the same directory and run `python3 tools/smt_z3_check.py --oracle /path/to/smt_oracle --queries 1000 --require-z3`. Linear queries exercise the solver directly. For nonlinear integer arithmetic, array reads after writes and bitwise operations, the driver also checks each generated WORD obligation with the verifier. The corpus covers selected identities and counterexamples in these theories.
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
+
+### Incremental verification and builds
+
+`wordc verify` and `wordc build` reuse successful function checks. Recursive functions share an invalidation group. If a callee changes its contract, effects, or memory behavior, the compiler rechecks the functions that depend on those facts. A successful caller check never excuses a failed callee. Builds also reuse relocatable IR and check the assembled module before and after optimization.
+
+The default cache is `~/.cache/word/v3` on Unix and `%LOCALAPPDATA%\word\v3` on Windows. Set `WORD_CACHE_DIR` to an absolute, private directory outside a checkout to keep a separate cache. Old project-local `.wordcache` markers are ignored. Only use a cache whose writers you trust. Checksums detect damage, and the saved success records depend on the local compiler build. Pass `--no-cache` to bypass persistent reads and writes for both proofs and IR.
+
+`--jobs=N` sets the process-wide work limit for verification and builds. It defaults to the smaller of two and the available parallelism. `WORD_MEMORY_BUDGET_MB` sets the admission budget in MiB (default 1024). The scheduler samples unfamiliar workloads one at a time and can run a large unit alone. This budget limits concurrency and does not cap the memory required by an individual compilation.
+
+With `--format=agent`, compare `cache_hits` and `fresh_queries` to see verification work. Build reports also include `lower_hits`, `lower_runs`, `opt_hits`, and `opt_runs`. Logical obligation counts and trust assumptions carry the same meaning on a hit. Run the regression matrices with a release compiler.
+
+```sh
+python3 bench/word3_metrics.py check cache-matrix --wordc /path/to/wordc
+python3 bench/word3_metrics.py check ir-equivalence --wordc /path/to/wordc
+python3 bench/word3_metrics.py check scheduler --wordc /path/to/wordc
+python3 bench/word3_metrics.py cache-bench --wordc /path/to/wordc --baseline-wordc /path/to/previous/wordc
+```
 
 ### Static closures
 

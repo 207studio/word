@@ -1,6 +1,6 @@
 pub mod opt;
 
-pub use opt::optimize_module;
+pub use opt::{optimize_cached, optimize_module, OptReport};
 
 #[cfg(test)]
 mod testkit;

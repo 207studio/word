@@ -391,7 +391,13 @@ fn callee_order(module: &IrModule) -> Vec<usize> {
     order
 }
 
-pub(super) fn run(module: &mut IrModule, stable: bool) {
+pub(super) struct Order {
+    recursive: Vec<bool>,
+    calls: Vec<usize>,
+    traversal: Vec<usize>,
+}
+
+pub(super) fn order(module: &IrModule) -> Order {
     let recursive = recursive_functions(module);
     let mut calls = vec![0; module.functions.len()];
     for inst in module
@@ -404,13 +410,67 @@ pub(super) fn run(module: &mut IrModule, stable: bool) {
             calls[callee.0 as usize] += 1;
         }
     }
-    let mut bodies: Vec<Option<Body>> = (0..module.functions.len()).map(|_| None).collect();
-    for id in callee_order(module) {
-        let caller = &mut module.functions[id];
+    Order {
+        recursive,
+        calls,
+        traversal: callee_order(module),
+    }
+}
+
+pub(super) fn run(module: &mut IrModule, stable: bool) {
+    let plan = order(module);
+    expand(&mut module.functions, stable, plan, None);
+}
+
+enum Candidate {
+    Deferred(IrFunc, bool),
+    Ready(Option<Body>),
+}
+
+impl Candidate {
+    fn body(&mut self) -> Option<&Body> {
+        if let Self::Deferred(input, shared) = self {
+            *self = Self::Ready(Body::new(input, *shared));
+        }
+        match self {
+            Self::Ready(body) => body.as_ref(),
+            Self::Deferred(..) => unreachable!(),
+        }
+    }
+}
+
+pub(super) fn expand(
+    functions: &mut [IrFunc],
+    stable: bool,
+    plan: Order,
+    mut cache: Option<&mut super::cache::Pass>,
+) {
+    let Order {
+        recursive,
+        calls,
+        traversal,
+    } = plan;
+    if let Some(pass) = &mut cache {
+        pass.classify(functions, &recursive, &calls);
+    }
+    let mut bodies: Vec<_> = (0..functions.len())
+        .map(|_| Candidate::Ready(None))
+        .collect();
+    for id in traversal {
+        let caller = &mut functions[id];
         let shared = calls[id] > 1;
         let candidate = !recursive[id] && calls[id] != 0;
+        if let Some(before) = cache
+            .as_mut()
+            .and_then(|pass| pass.replay(id, stable, caller))
+        {
+            if candidate {
+                bodies[id] = Candidate::Deferred(before, shared);
+            }
+            continue;
+        }
         if candidate {
-            bodies[id] = Body::new(caller, shared);
+            bodies[id] = Candidate::Ready(Body::new(caller, shared));
         }
         let mut expanded_sret = false;
         if caller.is_extern_c {
@@ -449,21 +509,21 @@ pub(super) fn run(module: &mut IrModule, stable: bool) {
                 let Inst::Call { callee, .. } = inst else {
                     continue;
                 };
-                let Some(body) = &bodies[callee.0 as usize] else {
-                    continue;
-                };
-                if matches!(caller.blocks[b].insts.first(), Some(Inst::Debug(_)))
-                    && !matches!(
-                        caller.blocks[b].insts[..pos].last(),
-                        Some(Inst::SourceLine(_))
-                    )
-                {
-                    continue;
+                let target = callee.0 as usize;
+                let body = bodies[target].body().filter(|body| {
+                    (!matches!(caller.blocks[b].insts.first(), Some(Inst::Debug(_)))
+                        || matches!(
+                            caller.blocks[b].insts[..pos].last(),
+                            Some(Inst::SourceLine(_))
+                        ))
+                        && (!body.hot_only || depths[b] > 0)
+                        && body.accepts(caller, inst, &storage)
+                        && growth.reserve(body)
+                });
+                if let Some(pass) = &mut cache {
+                    pass.decision(id, target, body.is_some());
                 }
-                if body.hot_only && depths[b] == 0 {
-                    continue;
-                }
-                if body.accepts(caller, inst, &storage) && growth.reserve(body) {
+                if let Some(body) = body {
                     expanded_sret |= matches!(body.func.ret_ty, IrRetTy::SRet(_));
                     let first = caller.blocks.len();
                     body.expand(caller, b, pos);
@@ -483,9 +543,12 @@ pub(super) fn run(module: &mut IrModule, stable: bool) {
         if growth.code != 0 && super::merge_single_pred_blocks(caller) {
             super::prune_unreachable_blocks(caller);
         }
-        if candidate && expanded_sret && bodies[id].is_none() {
+        if candidate && expanded_sret && bodies[id].body().is_none() {
             super::optimize_func(caller, stable);
-            bodies[id] = Body::new(caller, shared);
+            if let Some(pass) = &mut cache {
+                pass.retry(id, caller);
+            }
+            bodies[id] = Candidate::Ready(Body::new(caller, shared));
         }
     }
 }

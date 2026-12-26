@@ -243,9 +243,14 @@ fn workspace(
             "source is not selected for this target",
         )));
     };
-    let summary =
-        ws::try_verify_workspace_crates(&ws, &order, req.target, ws::default_jobs(), None)
-            .map_err(io::Error::other)?;
+    let summary = ws::try_verify_workspace_crates(
+        &ws,
+        &order,
+        req.target,
+        &crate::scheduler::Scheduler::new(req.jobs),
+        None,
+    )
+    .map_err(io::Error::other)?;
     let unverified = summary.unverified_generics();
     let mut review = if summary.is_ok() {
         Review {

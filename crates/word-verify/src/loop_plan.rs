@@ -12,9 +12,11 @@ use word_smt::{Formula, LinExpr};
 use word_verify_logic::affine::Affine;
 
 type Value = Affine<Place>;
-const ATOMS: usize = 32;
-const LOOP_QUERIES: usize = 256;
-const FUNCTION_QUERIES: usize = 1024;
+pub(crate) const RANKS: usize = 4;
+pub(crate) const REMOVALS: usize = 8;
+pub(crate) const ATOMS: usize = 32;
+pub(crate) const LOOP_QUERIES: usize = 256;
+pub(crate) const FUNCTION_QUERIES: usize = 1024;
 
 #[derive(Default)]
 pub(crate) struct Discovery {
@@ -80,6 +82,67 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn digest(&self, cx: &UnitCx<'_, '_>, st: &VerifyState) -> String {
+        let bindings: BTreeSet<_> = st
+            .locals
+            .values()
+            .chain(cx.facts.params.values())
+            .copied()
+            .collect();
+        let locals: BTreeMap<_, _> = bindings
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| (id, i as u64))
+            .collect();
+        let env = cx
+            .facts
+            .params
+            .iter()
+            .chain(st.locals.iter())
+            .map(|(name, id)| (name.clone(), format!("$l{}", locals[id])))
+            .collect();
+        let mut h = word_hash::DomainHasher::new("WORD_PLAN_3");
+        h.write_u64(self.clauses.len() as u64);
+        for clause in &self.clauses {
+            let (kind, first, second) = match clause {
+                Clause::Le(a) => ("le", a, None),
+                Clause::Eq(a) => ("eq", a, None),
+                Clause::WhenZero(a, b) => ("zero", a, Some(b)),
+            };
+            h.write_tag(kind);
+            for value in std::iter::once(first).chain(second) {
+                h.write_bytes(&value.constant_term().to_le_bytes());
+                h.write_u64(value.terms().len() as u64);
+                for (place, coefficient) in value.terms() {
+                    h.write_bytes(&coefficient.to_le_bytes());
+                    h.write_u64(locals[&place.root]);
+                    h.write_u64(place.version as u64);
+                    h.write_u64(place.projections.len() as u64);
+                    for projection in &place.projections {
+                        match projection {
+                            Projection::Field(name) => {
+                                h.write_tag("field");
+                                h.write_str(name);
+                            }
+                            Projection::Length => h.write_tag("length"),
+                            Projection::Model(id) => {
+                                let def = cx.view.program.defs.get(*id);
+                                h.write_tag("model");
+                                h.write_str(&def.crate_name);
+                                h.write_str(&def.name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        h.write_u64(self.ranks.len() as u64);
+        for rank in &self.ranks {
+            h.write_expression(rank, &env);
+        }
+        h.finish_hex()
+    }
+
     fn encode(&self, value: &Value, st: &VerifyState) -> Option<LinExpr> {
         value.checked_encode(|p| {
             let (key, entry) = self.bindings.get(p)?;
@@ -145,6 +208,7 @@ impl Plan {
 impl UnitCx<'_, '_> {
     pub(crate) fn isolated(&self) -> Self {
         Self {
+            fresh_queries: self.fresh_queries.clone(),
             facts: self.facts.clone(),
             entry_ssa: self.entry_ssa.clone(),
             lemma: self.lemma,
@@ -621,7 +685,7 @@ impl Generator<'_, '_, '_> {
         let Some(upper) = self.value(hi) else {
             if let ExprKind::Call { callee, args, .. } = &hi.kind {
                 if op == BinOp::Lt
-                    && self.plan.ranks.len() < 4
+                    && self.plan.ranks.len() < RANKS
                     && self
                         .cx
                         .definition_of(&self.st.crate_name, callee, args, 0)
@@ -658,7 +722,7 @@ impl Generator<'_, '_, '_> {
         self.plan.le(&zero, &upper);
         let distance = binary(BinOp::Sub, hi, lo);
         for offset in [pad, 0] {
-            if self.plan.ranks.len() == 4 {
+            if self.plan.ranks.len() == RANKS {
                 break;
             }
             if offset == 0 {

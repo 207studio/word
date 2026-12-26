@@ -4,7 +4,7 @@ use word_ast::{ast, Span};
 use word_hash::ProofCache;
 use word_hir::{HirError, HirIssue, HirIssueKind, HirProgram};
 use word_ir::ir::IrModule;
-use word_ir_lower::{LowerOptions, OptLevel};
+use word_ir_lower::{CacheStats, CompileOptions, LowerOptions, OptLevel};
 use word_verify::{CrateCapPolicy, Diagnostic, Verifier, VerifyReport};
 
 use crate::json::{extract_line_col, json_str, json_str_array};
@@ -109,7 +109,25 @@ pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) 
         .unwrap_or(("E_MONO", "fix the generic declaration or instantiation"))
 }
 
+pub fn order_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|a, b| {
+        fn key(d: &Diagnostic) -> (&str, &str, usize, usize, &str, &str, &str) {
+            (
+                &d.owner_crate,
+                &d.file,
+                d.line,
+                d.col,
+                d.code,
+                &d.function,
+                &d.message,
+            )
+        }
+        key(a).cmp(&key(b))
+    });
+}
+
 pub struct CheckedUnit {
+    fragments: crate::fragments::Fragments,
     program: ast::Program,
     hir: HirProgram,
     exits: word_verify::ExitPlans,
@@ -125,15 +143,15 @@ impl CheckedUnit {
         sources: &word_ast::SourceMap,
         policy: CrateCapPolicy,
         cache: Option<&mut ProofCache>,
+        scheduler: &crate::scheduler::Scheduler,
     ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
         let mut verifier = Verifier::new_for_target(&program, target)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
-        let report = match cache {
-            Some(cache) => verifier.verify_program(cache, true),
-            None => verifier.verify_uncached(),
-        };
+        let enabled = cache.is_some();
+        let mut report = verifier.verify_scheduled(cache, scheduler);
         if !report.diagnostics.is_empty() {
+            order_diagnostics(&mut report.diagnostics);
             return Err(report.diagnostics);
         }
         let hir_fallbacks = verifier.hir_fallbacks();
@@ -143,6 +161,7 @@ impl CheckedUnit {
             .map_err(|error| vec![hir_diagnostic(error, sources)])?;
         Ok((
             Self {
+                fragments: crate::fragments::Fragments::new(target, &report.proof_hashes, enabled),
                 program,
                 hir,
                 exits,
@@ -196,28 +215,33 @@ impl CheckedUnit {
     }
 
     pub fn to_ir(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
-        self.emit(opts, opt, false)
+        self.emit(opts, opt, false).map(|(module, _)| module)
     }
 
+    #[cfg(test)]
     pub fn to_ir_with_lines(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
-        self.emit(opts, opt, true)
+        self.emit(opts, opt, true).map(|(module, _)| module)
     }
 
-    fn emit(
+    pub fn emit(
         &self,
         opts: LowerOptions,
         opt: OptLevel,
         track_lines: bool,
-    ) -> Result<IrModule, String> {
-        word_ir_lower::compile_checked(
+    ) -> Result<(IrModule, CacheStats), String> {
+        word_ir_lower::compile_cached(
             &self.hir,
             &self.program,
             &self.exits,
-            opts,
-            opt,
-            track_lines,
-            &self.excluded_exports,
+            CompileOptions {
+                opts,
+                opt_level: opt,
+                track_lines,
+                contract_only: &self.excluded_exports,
+            },
+            &self.fragments,
         )
+        .inspect(|_| self.fragments.commit())
     }
 }
 
@@ -538,6 +562,53 @@ mod tests {
     }
 
     #[test]
+    fn jobs_preserve_checked_hir_and_live_functions() {
+        let check = |jobs| {
+            let program = parse(
+                "fn a() -> i64 ens ret > 0 { ret 1; }
+                fn b() -> i64 ens ret > 0 { ret a(); }
+                fn c() -> i64 { ret 7; }
+                fn dead() -> i64 { ret 8; }
+                fn main() -> i64 { ret b(); }",
+            );
+            let (unit, report) = CheckedUnit::verify(
+                program,
+                "wasm32",
+                &word_ast::SourceMap::new(),
+                CrateCapPolicy::unrestricted(),
+                None,
+                &crate::scheduler::Scheduler::new(jobs),
+            )
+            .unwrap();
+            let identities = unit
+                .hir
+                .fns
+                .iter()
+                .map(|f| {
+                    let summary = unit
+                        .hir
+                        .summaries
+                        .get_for_callee(&f.crate_name, &f.name)
+                        .unwrap();
+                    (
+                        f.def_id,
+                        f.owner_crate,
+                        f.name.clone(),
+                        summary.canonical_bytes(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let ir = unit
+                .to_ir(LowerOptions::default(), OptLevel::Release)
+                .unwrap();
+            assert!(ir.fn_index.contains_key("main"));
+            assert!(!ir.fn_index.contains_key("dead"));
+            (identities, report.proof_hashes, ir.fn_index, ir.entry)
+        };
+        assert_eq!(check(1), check(2));
+    }
+
+    #[test]
     fn both_emitters_consume_the_checked_body() {
         let program = parse("fn main() -> i64 { ret 7; }");
         let (mut unit, _) = CheckedUnit::verify(
@@ -546,6 +617,7 @@ mod tests {
             &word_ast::SourceMap::new(),
             CrateCapPolicy::unrestricted(),
             None,
+            &crate::scheduler::Scheduler::new(1),
         )
         .unwrap();
         let opts = LowerOptions::default();
@@ -591,6 +663,7 @@ mod tests {
                 &word_ast::SourceMap::new(),
                 CrateCapPolicy::unrestricted(),
                 Some(&mut cache),
+                &crate::scheduler::Scheduler::new(2),
             )
         };
         for case in [

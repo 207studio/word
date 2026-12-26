@@ -216,10 +216,7 @@ impl<'a> FnLowerCtx<'a> {
             ),
         };
         if self.mod_ctx.track_lines && call.span.line != 0 {
-            self.emit(Inst::SourceLine(word_ir::debug::SourceLocation {
-                file_id: call.span.file_id,
-                line: u32::try_from(call.span.line).map_err(|_| "source line overflow")?,
-            }));
+            self.emit(Inst::SourceLine(self.mod_ctx.origins.marker(&call.span)?));
         }
         self.emit(Inst::Call {
             dst,

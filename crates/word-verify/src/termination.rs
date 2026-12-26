@@ -12,6 +12,7 @@ pub(crate) struct CallGraph {
     pub(crate) fn_scc_id: BTreeMap<String, usize>,
     pub(crate) recursive_sccs: BTreeSet<usize>,
     implicit_drops: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) edges: BTreeMap<String, BTreeSet<String>>,
 }
 
 struct Scan<'p> {
@@ -67,6 +68,18 @@ impl CallGraph {
             }
         }
 
+        let (fn_scc_id, recursive_sccs) = Self::components(&adj);
+        Self {
+            fn_scc_id,
+            recursive_sccs,
+            implicit_drops,
+            edges: adj,
+        }
+    }
+
+    pub(crate) fn components(
+        adj: &BTreeMap<String, BTreeSet<String>>,
+    ) -> (BTreeMap<String, usize>, BTreeSet<usize>) {
         let mut index = 0usize;
         let mut indices: BTreeMap<String, usize> = BTreeMap::new();
         let mut lowlink: BTreeMap<String, usize> = BTreeMap::new();
@@ -113,7 +126,7 @@ impl CallGraph {
             };
             enter(
                 start,
-                &adj,
+                adj,
                 &mut index,
                 &mut indices,
                 &mut lowlink,
@@ -128,7 +141,7 @@ impl CallGraph {
                     if !indices.contains_key(&w) {
                         enter(
                             w,
-                            &adj,
+                            adj,
                             &mut index,
                             &mut indices,
                             &mut lowlink,
@@ -178,11 +191,7 @@ impl CallGraph {
             }
         }
 
-        Self {
-            fn_scc_id,
-            recursive_sccs,
-            implicit_drops,
-        }
+        (fn_scc_id, recursive_sccs)
     }
 
     pub(crate) fn is_recursive(&self, fn_key: &str) -> bool {

@@ -17,6 +17,7 @@ use word_verify::{CrateCapPolicy, Diagnostic};
 
 use crate::json::{diag_to_json, emit_error, emit_human_diag};
 use crate::pipeline;
+use crate::scheduler::Scheduler;
 use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
 
 pub const OBJ_WORKFLOW_HINT: &str =
@@ -217,10 +218,10 @@ pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {
 pub enum LinkError {
     Pkg(PkgError),
     Rejected(Vec<Diagnostic>),
-    Io(String),
 }
 
 pub struct LinkStats {
+    pub fresh_queries: usize,
     pub functions_removed: usize,
     pub verify_us: u128,
 }
@@ -239,17 +240,21 @@ pub fn linked_target_program(
     bin_crate: &str,
     target: &str,
     export_pub: bool,
+    scheduler: &Scheduler,
+    use_cache: bool,
 ) -> Result<(pipeline::CheckedUnit, LinkStats), LinkError> {
     let mut linked = ws
         .linked_program(bin_crate, target)
         .map_err(LinkError::Pkg)?;
     let dce = retain_reachable(&mut linked, export_pub);
     let start = Instant::now();
-    let unit = check_linked(ws, linked, bin_crate, target)?.with_contract_only(dce.contract_only);
+    let (unit, fresh_queries) = check_linked(ws, linked, bin_crate, target, scheduler, use_cache)?;
+    let unit = unit.with_contract_only(dce.contract_only);
     let verify_us = start.elapsed().as_micros();
     Ok((
         unit,
         LinkStats {
+            fresh_queries,
             functions_removed: dce.functions_removed,
             verify_us,
         },
@@ -261,16 +266,29 @@ pub fn check_linked(
     linked: ast::Program,
     bin_crate: &str,
     target: &str,
-) -> Result<pipeline::CheckedUnit, LinkError> {
+    scheduler: &Scheduler,
+    use_cache: bool,
+) -> Result<(pipeline::CheckedUnit, usize), LinkError> {
     let mut policy = CrateCapPolicy::from_budgets(crate::ws::collect_all_budgets(ws));
     policy.sealed = crate::load::sealed_sets(ws);
     let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map, &policy)
         .map_err(|d| LinkError::Rejected(vec![*d]))?;
-    let scratch = TempDir::create().map_err(LinkError::Io)?;
-    let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
-    pipeline::CheckedUnit::verify(program, target, &ws.source_map, policy, Some(&mut cache))
-        .map(|(unit, _)| unit)
-        .map_err(LinkError::Rejected)
+    drop(linked);
+    let mut cache =
+        crate::single::cache_root(use_cache).and_then(|path| path.to_str().map(ProofCache::load));
+    let (unit, report) = pipeline::CheckedUnit::verify(
+        program,
+        target,
+        &ws.source_map,
+        policy,
+        cache.as_mut(),
+        scheduler,
+    )
+    .map_err(LinkError::Rejected)?;
+    if let Some(cache) = cache {
+        let _ = cache.save();
+    }
+    Ok((unit, report.fresh_queries))
 }
 
 pub fn reject_link(diagnostics: &[Diagnostic], agent_fmt: bool) -> ! {
@@ -449,10 +467,17 @@ mod tests {
         .unwrap();
         let target = "linux-x64";
         let mut ws = ResolvedWorkspace::load_for_target(root, target, None).unwrap();
-        let summary =
-            crate::ws::verify_workspace_crates(&ws, &ws.graph.topo_order, target, 1, true);
+        let summary = crate::ws::verify_workspace_crates(
+            &ws,
+            &ws.graph.topo_order,
+            target,
+            &Scheduler::new(1),
+            true,
+        );
         assert!(summary.is_ok());
-        let Ok((_, stats)) = linked_target_program(&ws, "app", target, false) else {
+        let Ok((_, stats)) =
+            linked_target_program(&ws, "app", target, false, &Scheduler::new(2), true)
+        else {
             panic!("valid linked program rejected");
         };
         assert!(stats.verify_us > 0);
@@ -466,7 +491,7 @@ mod tests {
         };
         value.kind = ast::ExprKind::Int(41);
         let Err(LinkError::Rejected(diagnostics)) =
-            linked_target_program(&ws, "app", target, false)
+            linked_target_program(&ws, "app", target, false, &Scheduler::new(2), true)
         else {
             panic!("changed body accepted after linking");
         };

@@ -13,7 +13,7 @@ fn key(crate_name: &str, name: &str) -> String {
     }
 }
 
-fn drop_name(crate_name: &str, name: &str) -> String {
+pub(crate) fn drop_name(crate_name: &str, name: &str) -> String {
     word_own::drop_node_name(&word_hir::canonical_key(crate_name, name))
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn analyze(program: &Program) -> ExitPlans {
 
 pub(crate) struct BodyExits<'a> {
     pub(crate) index: ExitIndex,
-    plan: &'a BodyPlan,
+    pub(crate) plan: &'a BodyPlan,
     writebacks: Vec<String>,
     transfer: Option<Vec<NodeKey>>,
     writes: BTreeMap<(SlotId, usize), bool>,

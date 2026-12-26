@@ -196,6 +196,7 @@ impl Options<'_> {
             target: self.target,
             std_dir: self.std,
             use_cache: false,
+            jobs: crate::ws::default_jobs(),
             link: true,
             export_pub: false,
         };
@@ -270,8 +271,9 @@ impl Options<'_> {
             .filter(|k| selected.contains(*k))
             .cloned()
             .collect();
+        let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs());
         let mut summary =
-            ws::verify_workspace_crates(&workspace, &order, self.target, ws::default_jobs(), false);
+            ws::verify_workspace_crates(&workspace, &order, self.target, &scheduler, false);
         let mut rejected = BTreeSet::new();
         summary.results.retain_mut(|result| {
             if result.diagnostics.is_empty() {
@@ -294,9 +296,9 @@ impl Options<'_> {
                 .map_err(|e| report.package(&e))?;
             linked.functions.push(suite.dispatch.clone());
             let dce = word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
-            let unit = match check_linked(&workspace, linked, &name, self.target) {
-                Ok(unit) => unit.with_contract_only(dce.contract_only),
-                Err(LinkError::Io(e)) => return Err(e),
+            let unit = match check_linked(&workspace, linked, &name, self.target, &scheduler, false)
+            {
+                Ok((unit, _)) => unit.with_contract_only(dce.contract_only),
                 Err(LinkError::Rejected(diagnostics)) => {
                     report.diagnostics.extend(diagnostics);
                     continue;

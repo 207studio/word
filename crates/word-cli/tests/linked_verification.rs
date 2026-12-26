@@ -42,11 +42,11 @@ fn open_iface_types_survive_concrete_verification() {
 
 #[cfg(unix)]
 #[test]
-fn final_link_temp_failure_reports_agent_io_error() {
+fn final_output_failure_reports_agent_io_error() {
     let root = workspace("io", "fn main() -> i64 { ret 0; }");
+    fs::write(root.join("target"), "blocked").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_wordc"))
         .current_dir(&root)
-        .env("TMPDIR", root.join("missing"))
         .args(["ws", "build", ".", "--target=linux-x64", "--format=agent"])
         .output()
         .unwrap();

@@ -107,16 +107,9 @@ pub fn cmd_ws_run(args: &[String]) {
                 ),
             }
         } else if let Some(j) = arg.strip_prefix("--jobs=") {
-            match j.parse::<usize>() {
-                Ok(n) if n >= 1 => jobs = n,
-                _ => fail(
-                    agent_fmt,
-                    "E_CLI_USAGE",
-                    "invalid --jobs value",
-                    Some(USAGE),
-                    2,
-                ),
-            }
+            jobs = crate::ws::parse_jobs(j, agent_fmt);
+        } else if arg == "--jobs" {
+            jobs = crate::ws::parse_jobs(iter.next().unwrap_or_default(), agent_fmt);
         } else if arg == "--no-cache" {
             use_cache = false;
         } else if arg == "--format=agent" || arg == "--json" || arg == "--format=human" {
@@ -143,7 +136,7 @@ pub fn cmd_ws_run(args: &[String]) {
         );
     };
     let dir = Path::new(dir.unwrap_or("."));
-    let ws = match load::workspace(dir, target, std_dir.as_deref()) {
+    let mut ws = match load::workspace(dir, target, std_dir.as_deref()) {
         Ok(l) => l.ws,
         Err(e) => {
             emit_pkg_error(&e, agent_fmt);
@@ -201,7 +194,9 @@ pub fn cmd_ws_run(args: &[String]) {
             2,
         );
     }
-    let summary = verify_workspace_crates(&ws, &closure, target, jobs, use_cache);
+    crate::ws::prepare_verification(&mut ws);
+    let scheduler = crate::scheduler::Scheduler::new(jobs);
+    let summary = verify_workspace_crates(&ws, &closure, target, &scheduler, use_cache);
     if !summary.is_ok() {
         let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
         if agent_fmt {
@@ -216,17 +211,17 @@ pub fn cmd_ws_run(args: &[String]) {
         process::exit(summary.failure_exit_code());
     }
 
-    let unit = match linked_target_program(&ws, &bin, target, false) {
+    crate::ws::release_verification(&mut ws);
+    let unit = match linked_target_program(&ws, &bin, target, false, &scheduler, use_cache) {
         Ok((p, _)) => p,
         Err(LinkError::Pkg(e)) => {
             emit_pkg_error(&e, agent_fmt);
             process::exit(2);
         }
         Err(LinkError::Rejected(diagnostics)) => crate::link::reject_link(&diagnostics, agent_fmt),
-        Err(LinkError::Io(message)) => fail(agent_fmt, "E_IO", &message, None, 4),
     };
     let bytes = match lower_unit(&unit, word_ir_lower::OptLevel::Release)
-        .and_then(|module| compile_module_bytes(&unit, &module))
+        .and_then(|(module, _)| compile_module_bytes(&unit, &module))
     {
         Ok(b) => b,
         Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),

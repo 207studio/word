@@ -27,6 +27,7 @@ mod float_order;
 mod iface;
 mod intrinsics;
 mod invariant;
+mod keys;
 mod loop_plan;
 pub mod loop_replay;
 mod loops;
@@ -70,6 +71,7 @@ pub use cap::{
     CrateCapPolicy, CrateEffectAudit, EffectAuditReport, EffectBudgetViolation,
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
+pub use unit::UnitScheduler;
 
 use crate::names::{in_source_terms, in_source_witness};
 use std::borrow::Cow;
@@ -158,142 +160,8 @@ pub(crate) struct Frozen<'a> {
     const_types: BTreeMap<String, Type>,
     types: TypeTable<'a>,
     layouts: Option<TypeLayouts>,
-    /// Type invariants and contract-position definitions that proofs may rely on indirectly.
-    contract_digest: String,
     placed: borrow::Placed,
     param_writes: array_alias::WriteTable,
-}
-
-fn bound_text(bound: &Bound) -> String {
-    match bound {
-        Bound::Interface(b) => {
-            let args: Vec<_> = b.args.iter().map(Type::display).collect();
-            format!("{}<{}>", b.iface, args.join(","))
-        }
-        Bound::Callable(b) => format!(
-            "{:?}({:?})->{:?} eff{:?}",
-            b.kind, b.inputs, b.result, b.allowed_effects
-        ),
-    }
-}
-
-fn contract_digest(program: &Program) -> String {
-    let mut text = String::new();
-    for s in program.structs.iter().filter(|s| s.is_opaque) {
-        let invariants: Vec<String> = s.invariants.iter().map(Expr::to_source).collect();
-        let models: Vec<String> = s
-            .models
-            .iter()
-            .map(|m| format!("{}:{}={}", m.name, m.ty.display(), m.expr.to_source()))
-            .collect();
-        text.push_str(&format!(
-            "{}::{}[{}][{}];",
-            s.crate_name,
-            s.name,
-            invariants.join("&&"),
-            models.join(",")
-        ));
-    }
-    for iface in &program.ifaces {
-        text.push_str(&format!("iface {}::{}<", iface.crate_name, iface.name));
-        text.push_str(&iface.type_params.join(","));
-        text.push_str(">{");
-        for m in &iface.methods {
-            let ps: Vec<String> = m
-                .params
-                .iter()
-                .map(|p| {
-                    let ref_s = p
-                        .refinement
-                        .as_ref()
-                        .map_or_else(String::new, |r| format!("{{{}}}", r.to_source()));
-                    format!("{:?}:{}:{}{}", p.ownership, p.name, p.ty.display(), ref_s)
-                })
-                .collect();
-            let ret_ref = m
-                .ret_refinement
-                .as_ref()
-                .map_or_else(String::new, |r| format!("{{{}}}", r.to_source()));
-            let reqs: Vec<String> = m.requires.iter().map(Expr::to_source).collect();
-            let enss: Vec<String> = m.ensures.iter().map(Expr::to_source).collect();
-            let dec_s = m
-                .decreases
-                .as_ref()
-                .map_or_else(String::new, Expr::to_source);
-            text.push_str(&format!(
-                "fn {}({})->{:?} {}{} eff[{}] req[{}] ens[{}] dec[{}];",
-                m.name,
-                ps.join(","),
-                m.ret_ownership,
-                m.ret_ty.display(),
-                ret_ref,
-                m.effects.join(","),
-                reqs.join("&&"),
-                enss.join("&&"),
-                dec_s
-            ));
-        }
-        text.push_str("};");
-    }
-    for imp in &program.iface_impls {
-        let iargs: Vec<String> = imp.iface_args.iter().map(Type::display).collect();
-        let mfs: Vec<String> = imp
-            .method_fns
-            .iter()
-            .map(|(m, f)| format!("{}={}", m, f))
-            .collect();
-        let ibs: Vec<String> = imp
-            .type_bounds
-            .iter()
-            .map(|(tp, list)| {
-                let names: Vec<String> = list.iter().map(bound_text).collect();
-                format!("{}:{}", tp, names.join("+"))
-            })
-            .collect();
-        text.push_str(&format!(
-            "impl<{}>[{}] {}::{}<{}> for {}[{}];",
-            imp.type_params.join(","),
-            ibs.join(","),
-            imp.crate_name,
-            imp.iface_name,
-            iargs.join(","),
-            imp.target_ty.display(),
-            mfs.join(",")
-        ));
-    }
-    for f in &program.functions {
-        if !f.type_bounds.is_empty() {
-            let bs: Vec<String> = f
-                .type_bounds
-                .iter()
-                .map(|(tp, list)| {
-                    let names: Vec<String> = list.iter().map(bound_text).collect();
-                    format!("{}:{}", tp, names.join("+"))
-                })
-                .collect();
-            text.push_str(&format!(
-                "bounds {}::{}[{}];",
-                f.crate_name,
-                f.name,
-                bs.join(",")
-            ));
-        }
-        if f.ret_ownership != Ownership::Copy {
-            text.push_str(&format!(
-                "{}::{} {:?};",
-                f.crate_name, f.name, f.ret_ownership
-            ));
-        } else if f.effects.is_empty() && f.requires.is_empty() && !f.ensures.is_empty() {
-            let ensures: Vec<String> = f.ensures.iter().map(Expr::to_source).collect();
-            text.push_str(&format!(
-                "{}::{}={};",
-                f.crate_name,
-                f.name,
-                ensures.join("&&")
-            ));
-        }
-    }
-    text
 }
 
 impl<'a> Verifier<'a> {
@@ -479,7 +347,6 @@ impl<'a> Verifier<'a> {
                 const_types: BTreeMap::new(),
                 types: TypeTable::new(program),
                 layouts: TypeLayouts::build(program).ok(),
-                contract_digest: contract_digest(program),
                 placed: borrow::Placed::default(),
                 param_writes: array_alias::WriteTable::new(),
             },
@@ -635,34 +502,6 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             &self.cap_policy.crate_name
         }
-    }
-
-    fn cap_hash_for_fn(&self, f: &FnDecl) -> String {
-        let cname = self.owning_crate_for(f);
-        let budget = cap_policy_hash(self.cap_policy.budget_for_crate(cname));
-        format!(
-            "{}|{}|{:?}|{}",
-            RULES_VERSION, budget, self.cap_policy.sealed, self.contract_digest
-        )
-    }
-
-    fn proof_hash_for_fn(&self, f: &FnDecl) -> String {
-        let mut cap_hash = self.cap_hash_for_fn(f);
-        let placed = &self.placed;
-        for key in placed.asked.get(&fn_canonical_key(f)).into_iter().flatten() {
-            cap_hash.push_str(&format!("|{key}={:?}", placed.placements.get(key)));
-        }
-        cap_hash.push_str(&self.param_writes_digest(f));
-        if self.collection_models {
-            cap_hash.push_str("|std-contents-v1");
-        }
-        self.program_index.proof_unit_hash_v2_with_origin(
-            f,
-            self.instance_drop.or(f.mono_origin.as_deref()),
-            &self.target,
-            &cap_hash,
-            &self.dep_abi_hashes,
-        )
     }
 
     fn emit_item_diags(&mut self, only_crate: &str) {

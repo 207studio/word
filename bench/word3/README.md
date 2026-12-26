@@ -129,6 +129,21 @@ Use a separately built compiler for `$W`. The fault suite builds the Rust test t
 
 `repair-faults` requires named Rust tests for stale snapshots, concurrent changes, overlapping edits, invalid boundaries, cycles, forbidden changes, interruption and rename failure. The supplied compiler must also preserve rejected inputs, links and the package capability budget. The evidence directory contains the JSON report, command receipts, raw output, byte snapshots and unified diffs. Empty diffs document unchanged files.
 
+## Stage 8 checks
+
+```bash
+python3 bench/word3_metrics.py check cache-matrix --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check ir-equivalence --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check scheduler --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py cache-bench --wordc "$W" --baseline-wordc "$PRE_STAGE8" --out "$OUT"
+```
+
+Use release binaries for the candidate and the previous compiler. These commands do no Rust builds. Each run creates private sources and absolute cache directories. The proof and IR matrices replay each edit with the existing cache, on a repeat, with caching disabled and from an empty cache across jobs 1 and 2. The comparison retains logical obligation counts, diagnostics, trust and output digests. Work counters appear separately. The scheduler suite also checks a 1 MiB budget and independent failures in two workspace components. The CLI tests cover internal HIR and live sets.
+
+`cache-bench` uses the frozen 1,000-function package and ten 100-function packages. Workspace verification and release object generation each start with their own empty cache. Each pair changes only the return value of `a_leaf` from 1 to 2. Warmup includes a forced cold control for the edited source on each compiler. The previous compiler reports only freshly proven obligations on hits. Its edited verification must report one in the edited package and zero elsewhere. The candidate must retain all logical counts. Each object must be freshly materialized and match the reported size and SHA-256.
+
+The benchmark runs five baseline/candidate rounds after warmup at two jobs targeting macOS arm64. In `report.json`, `samples` contains each observation and `counters` gives medians, minima, maxima and baseline/candidate ratios. Wall time spans compiler spawn through exit. Compiler time comes from agent `total_us`. Peak RSS comes from `wait4` for that compiler process. Build hit totals include dependencies once per artifact. Treat overlapping ranges as inconclusive. A passing run establishes output parity and complete measurements. Review timing and memory ranges separately before claiming an improvement.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

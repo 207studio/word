@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod cache;
+pub use cache::{optimize_cached, OptReport};
 mod cse;
 mod inline;
 mod loops;
@@ -41,20 +43,27 @@ fn single_threaded(module: &IrModule) -> bool {
         })
 }
 
-pub fn optimize_module(module: &mut IrModule) {
-    let mut stable = single_threaded(module);
-    if module
+fn has_calls(module: &IrModule) -> bool {
+    module
         .functions
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
         .any(|i| matches!(i, Inst::Call { .. }))
-    {
+}
+
+fn prepare(func: &mut IrFunc, stable: bool) {
+    if !func.blocks.is_empty() {
+        prune_unreachable_blocks(func);
+        simplify(func, stable);
+    }
+}
+
+pub fn optimize_module(module: &mut IrModule) {
+    let mut stable = single_threaded(module);
+    if has_calls(module) {
         for func in &mut module.functions {
-            if !func.blocks.is_empty() {
-                prune_unreachable_blocks(func);
-                simplify(func, stable);
-            }
+            prepare(func, stable);
         }
         stable = stable || single_threaded(module);
         inline::run(module, stable);

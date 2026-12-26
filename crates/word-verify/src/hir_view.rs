@@ -517,3 +517,45 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 }
+
+impl crate::Frozen<'_> {
+    pub(crate) fn typed_body(
+        &self,
+        unit: UnitId,
+        input: &mut word_hash::ProofBody<'_>,
+    ) -> Option<()> {
+        let f = unit.declaration(self);
+        let hir = &self.view.program;
+        let (index, mut pending) = match unit {
+            UnitId::Function(i) | UnitId::Modular(i) => {
+                let typed = hir.fns.get(i)?;
+                input.locals(&typed.locals);
+                input.ty(&typed.ret_ty);
+                (HirNodeIndex::for_fn(f, typed).ok()?, declared_nodes(f))
+            }
+            UnitId::Drop { index, .. } => {
+                let ty = &self.items.units[index].type_name;
+                let Some((i, decl)) = self.program.drops.iter().enumerate().find(|(_, d)| {
+                    d.span == f.span && d.crate_name == f.crate_name && d.type_name == *ty
+                }) else {
+                    return f.body.is_empty().then_some(());
+                };
+                let typed = hir.drops.get(i)?;
+                input.locals(&typed.locals);
+                (
+                    HirNodeIndex::for_drop(decl, typed).ok()?,
+                    stmt_nodes(&decl.body).collect(),
+                )
+            }
+        };
+        while let Some(node) = pending.pop() {
+            if let Node::Expr(e) = node {
+                if let Some(typed) = index.expr(e) {
+                    input.expression(typed);
+                }
+            }
+            children(node, &mut pending);
+        }
+        Some(())
+    }
+}

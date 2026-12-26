@@ -1,26 +1,47 @@
 use super::*;
+use crate::keys::ProofKey;
 
-enum Cache<'c> {
-    File(Option<&'c mut word_hash::ProofCache>),
-    Crate(&'c word_hash::CrateProofCache),
+pub trait UnitScheduler {
+    fn map<T: Send>(&self, weights: &[usize], run: impl Fn(usize) -> T + Sync) -> Vec<T>;
 }
 
-impl Cache<'_> {
-    fn is_verified(&self, hash: &str) -> bool {
-        match self {
-            Self::File(c) => c.as_ref().is_some_and(|c| c.is_verified(hash)),
-            Self::Crate(c) => c.is_verified(hash),
-        }
-    }
+struct Serial;
 
-    fn mark_verified(&mut self, hash: String) {
-        match self {
-            Self::File(Some(c)) => c.mark_verified(hash),
-            Self::File(None) => {}
-            Self::Crate(c) => {
-                let _ = c.mark_verified(&hash);
-            }
-        }
+impl UnitScheduler for Serial {
+    fn map<T: Send>(&self, weights: &[usize], run: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        (0..weights.len()).map(run).collect()
+    }
+}
+
+enum Cache<'c> {
+    File(Option<&'c ProofCache>),
+    Crate(&'c CrateProofCache),
+}
+
+use word_hash::record::{digest, Store};
+
+impl Cache<'_> {
+    fn store(&self, frozen: &Frozen<'_>, modular: bool, count: usize) -> Option<Store> {
+        let (root, owner) = match self {
+            Self::File(c) => (c.as_ref()?.record_root(), ""),
+            Self::Crate(c) => (c.record_root()?, c.crate_name()),
+        };
+        let owners: BTreeSet<_> = frozen
+            .program
+            .functions
+            .iter()
+            .map(|f| f.crate_name.as_bytes())
+            .collect();
+        let scope = digest(
+            "WORD_PROOF_SCOPE_3",
+            &[
+                frozen.target.as_bytes(),
+                owner.as_bytes(),
+                &[modular as u8],
+                digest("WORD_OWNERS_3", &owners.into_iter().collect::<Vec<_>>()).as_bytes(),
+            ],
+        );
+        Some(Store::new(root, word_hash::DOMAIN_PROOF, &scope, count))
     }
 }
 
@@ -91,69 +112,106 @@ impl UnitSelection<'_> {
     }
 }
 
-enum Verdict {
-    Cached,
-    Proven,
-    Failed,
-}
-
 struct Outcome {
-    unit: UnitId,
-    verdict: Verdict,
-    proof_digest: String,
-    counts: (usize, usize, usize),
+    key: ProofKey,
+    cached: bool,
+    counts: [usize; 3],
+    fresh_queries: usize,
     diagnostics: Vec<Diagnostic>,
     fallbacks: usize,
+    plan: Option<String>,
 }
 
 impl Frozen<'_> {
-    fn verify_unit(&self, unit: UnitId, cache: &Cache<'_>, use_cache: bool) -> Outcome {
-        let f = unit.declaration(self);
-        let mut cx = UnitCx::new(self);
-        if let UnitId::Drop {
-            index,
-            instance: true,
-        } = unit
-        {
-            cx.instance_drop = Some(&self.items.units[index].type_name);
-        }
-        let proof_digest = cx.proof_hash_for_fn(f);
-        let (counts, verdict) = if use_cache && cache.is_verified(&proof_digest) {
-            ((0, 0, 0), Verdict::Cached)
+    fn verify_group(&self, group: &[ProofKey], store: Option<&Store>) -> Vec<Outcome> {
+        let reusable = store.is_some() && group.iter().all(|key| key.reusable);
+        let hits = if reusable {
+            group
+                .iter()
+                .map(|key| {
+                    let entry = store?.get(&key.digest, key.dependencies.as_bytes())?;
+                    (entry.payload.len() == 64 && entry.payload.iter().all(u8::is_ascii_hexdigit))
+                        .then_some(entry.counts)
+                })
+                .collect::<Option<Vec<_>>>()
         } else {
-            let counts = cx.verify_fn(unit);
-            (
-                counts,
-                if cx.diagnostics.is_empty() {
-                    Verdict::Proven
-                } else {
-                    Verdict::Failed
-                },
-            )
+            None
         };
-        Outcome {
-            unit,
-            verdict,
-            proof_digest,
-            counts,
-            diagnostics: cx.diagnostics,
-            fallbacks: cx.fallbacks,
-        }
+        group
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let mut cx = UnitCx::new(self);
+                if let UnitId::Drop {
+                    index,
+                    instance: true,
+                } = key.unit
+                {
+                    cx.instance_drop = Some(&self.items.units[index].type_name);
+                }
+                let counts = if let Some(hits) = &hits {
+                    hits[i]
+                } else {
+                    let (obligations, bounds, divisions) = cx.verify_fn(key.unit);
+                    [obligations, bounds, divisions]
+                };
+                let plan = (reusable && hits.is_none() && cx.diagnostics.is_empty()).then(|| {
+                    let mut h = word_hash::DomainHasher::new("WORD_SYNTHESIS_3");
+                    h.write_u64(cx.accepted_plans.len() as u64);
+                    for plan in cx.accepted_plans {
+                        h.write_str(&plan);
+                    }
+                    h.finish_hex()
+                });
+                Outcome {
+                    key: key.clone(),
+                    cached: hits.is_some(),
+                    counts,
+                    fresh_queries: cx.fresh_queries.get(),
+                    diagnostics: cx.diagnostics,
+                    fallbacks: cx.fallbacks,
+                    plan,
+                }
+            })
+            .collect()
     }
 }
 
 impl Verifier<'_> {
+    pub fn verify_scheduled(
+        &mut self,
+        cache: Option<&mut ProofCache>,
+        scheduler: &impl UnitScheduler,
+    ) -> VerifyReport {
+        self.verify_selected(
+            Cache::File(cache.as_deref()),
+            cache.is_some(),
+            false,
+            scheduler,
+        )
+        .1
+    }
+
+    pub fn verify_crate_scheduled(
+        &mut self,
+        cache: &CrateProofCache,
+        use_cache: bool,
+        scheduler: &impl UnitScheduler,
+    ) -> VerifyReport {
+        self.verify_selected(Cache::Crate(cache), use_cache, false, scheduler)
+            .1
+    }
+
     pub fn verify_uncached(&mut self) -> VerifyReport {
-        self.verify_selected(Cache::File(None), false, false).1
+        self.verify_scheduled(None, &Serial)
     }
 
     pub fn verify_modular_generics_uncached(&mut self) -> (Vec<String>, VerifyReport) {
-        self.verify_selected(Cache::File(None), false, true)
+        self.verify_selected(Cache::File(None), false, true, &Serial)
     }
 
     pub fn verify_program(&mut self, cache: &mut ProofCache, use_cache: bool) -> VerifyReport {
-        self.verify_selected(Cache::File(Some(cache)), use_cache, false)
-            .1
+        self.verify_scheduled(use_cache.then_some(cache), &Serial)
     }
 
     pub fn verify_program_with_crate_cache(
@@ -161,8 +219,7 @@ impl Verifier<'_> {
         cache: &CrateProofCache,
         use_cache: bool,
     ) -> VerifyReport {
-        self.verify_selected(Cache::Crate(cache), use_cache, false)
-            .1
+        self.verify_crate_scheduled(cache, use_cache, &Serial)
     }
 
     pub fn verify_modular_generics(
@@ -170,7 +227,7 @@ impl Verifier<'_> {
         cache: &mut ProofCache,
         use_cache: bool,
     ) -> (Vec<String>, VerifyReport) {
-        self.verify_selected(Cache::File(Some(cache)), use_cache, true)
+        self.verify_selected(Cache::File(Some(cache)), use_cache, true, &Serial)
     }
 
     pub fn verify_modular_generics_with_crate_cache(
@@ -178,14 +235,15 @@ impl Verifier<'_> {
         cache: &CrateProofCache,
         use_cache: bool,
     ) -> (Vec<String>, VerifyReport) {
-        self.verify_selected(Cache::Crate(cache), use_cache, true)
+        self.verify_selected(Cache::Crate(cache), use_cache, true, &Serial)
     }
 
     fn verify_selected(
         &mut self,
-        mut cache: Cache<'_>,
+        cache: Cache<'_>,
         use_cache: bool,
         modular: bool,
+        scheduler: &impl UnitScheduler,
     ) -> (Vec<String>, VerifyReport) {
         if let Err(error) = &self.frozen.view.contracts {
             let mut cx = UnitCx::new(&self.frozen);
@@ -246,45 +304,73 @@ impl Verifier<'_> {
         let mut names = Vec::new();
         let mut report = VerifyReport {
             total_functions: units.len(),
-            cached_hits: 0,
-            proven_obligations: 0,
-            eliminated_bounds_checks: 0,
-            eliminated_div_checks: 0,
-            proof_hashes: BTreeMap::new(),
+            fresh_queries: cx.fresh_queries.get(),
             diagnostics: cx.diagnostics,
+            ..VerifyReport::default()
         };
-        let canonical_hir =
-            matches!(self.frozen.view.program, Cow::Owned(_)) && !crate::loop_replay::enabled();
-        for unit in units {
-            let outcome = self
-                .frozen
-                .verify_unit(unit, &cache, use_cache && canonical_hir);
-            let f = outcome.unit.declaration(&self.frozen);
+        let frozen = &self.frozen;
+        let reusable = use_cache
+            && matches!(frozen.view.program, Cow::Owned(_))
+            && !crate::loop_replay::enabled();
+        let mut store = reusable
+            .then(|| cache.store(frozen, modular, units.len()))
+            .flatten();
+        let groups = frozen.proof_groups(units);
+        let weights: Vec<_> = groups
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|key| key.unit.declaration(frozen).body.len().max(1))
+                    .sum()
+            })
+            .collect();
+        let mut outcomes: Vec<_> = scheduler
+            .map(&weights, |i| {
+                frozen.verify_group(&groups[i], store.as_ref())
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        outcomes.sort_by_key(|outcome| outcome.key.order);
+        assert_eq!(outcomes.len(), report.total_functions);
+        let publish =
+            report.diagnostics.is_empty() && outcomes.iter().all(|o| o.diagnostics.is_empty());
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            assert_eq!(index, outcome.key.order);
+            let f = outcome.key.unit.declaration(frozen);
+            if publish {
+                if let (Some(store), Some(plan)) = (&mut store, &outcome.plan) {
+                    store.put(
+                        &outcome.key.digest,
+                        outcome.key.dependencies.as_bytes(),
+                        outcome.counts,
+                        plan.as_bytes(),
+                    );
+                }
+            }
             report
                 .proof_hashes
-                .insert(fn_canonical_key(f), outcome.proof_digest.clone());
+                .insert(fn_canonical_key(f), outcome.key.digest.clone());
             if !modular && !f.crate_name.is_empty() {
                 report
                     .proof_hashes
                     .entry(f.name.clone())
-                    .or_insert_with(|| outcome.proof_digest.clone());
+                    .or_insert(outcome.key.digest);
             }
             self.fallbacks += outcome.fallbacks;
-            report.proven_obligations += outcome.counts.0;
-            report.eliminated_bounds_checks += outcome.counts.1;
-            report.eliminated_div_checks += outcome.counts.2;
-            report.diagnostics.extend(outcome.diagnostics);
-            match outcome.verdict {
-                Verdict::Failed => continue,
-                Verdict::Cached => report.cached_hits += 1,
-                Verdict::Proven if use_cache && canonical_hir => {
-                    cache.mark_verified(outcome.proof_digest)
-                }
-                Verdict::Proven => {}
-            }
-            if modular {
+            report.proven_obligations += outcome.counts[0];
+            report.eliminated_bounds_checks += outcome.counts[1];
+            report.eliminated_div_checks += outcome.counts[2];
+            report.fresh_queries += outcome.fresh_queries;
+            report.cached_hits += usize::from(outcome.cached);
+            if modular && outcome.diagnostics.is_empty() {
                 names.push(f.name.clone());
             }
+            report.diagnostics.extend(outcome.diagnostics);
+        }
+        if let Some(store) = &mut store {
+            store.commit();
         }
         (names, report)
     }

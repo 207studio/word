@@ -1,0 +1,219 @@
+use crate::hasher::DomainHasher;
+use crate::{sha256_bytes, DOMAIN_PROOF};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+mod batch;
+pub use batch::Store;
+
+const SCHEMA: &[u8] = b"WORD-CACHE\x03";
+const SUCCESS: u8 = 1;
+const LIMIT: usize = 32 * 1024 * 1024;
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Record {
+    pub counts: [usize; 3],
+    pub payload: Vec<u8>,
+}
+
+pub fn build_id() -> &'static str {
+    env!("WORD_BUILD_ID")
+}
+
+pub fn digest(domain: &str, fields: &[&[u8]]) -> String {
+    let mut hash = DomainHasher::new(domain);
+    hash.write_u64(fields.len() as u64);
+    for field in fields {
+        hash.write_bytes(field);
+    }
+    hash.finish_hex()
+}
+
+fn valid_root(root: &Path) -> bool {
+    root.is_absolute()
+        && root.parent().is_some()
+        && !root.components().any(|part| {
+            part == Component::ParentDir
+                || part.as_os_str().eq_ignore_ascii_case(".wordcache")
+                || part.as_os_str().eq_ignore_ascii_case(".git")
+        })
+}
+
+pub fn root() -> Option<PathBuf> {
+    let path = if let Some(override_dir) = std::env::var_os("WORD_CACHE_DIR") {
+        PathBuf::from(override_dir)
+    } else {
+        #[cfg(windows)]
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        #[cfg(not(windows))]
+        let base = std::env::home_dir()?.join(".cache");
+        base.join("word").join("v3")
+    };
+    if !valid_root(&path) {
+        return None;
+    }
+    for dir in path.ancestors() {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if !meta.is_dir() && !matches!(dir.to_str(), Some("/tmp" | "/var")) {
+                    return None;
+                }
+                if dir.join(".git").try_exists().ok()? {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(path)
+}
+
+#[cfg(unix)]
+fn owned(meta: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    meta.uid() == unsafe { geteuid() }
+        && meta.mode() & 0o022 == 0
+        && (meta.is_dir() || meta.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn owned(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 == 0
+}
+
+#[cfg(not(any(unix, windows)))]
+fn owned(_: &Metadata) -> bool {
+    false
+}
+
+fn directory(path: &Path, create: bool) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(path)?;
+            fs::symlink_metadata(path)?
+        }
+        result => result?,
+    };
+    if !meta.is_dir() || !owned(&meta) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+fn location(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<PathBuf> {
+    if !valid_root(root)
+        || !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3")
+        || key.len() != 64
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    directory(root, create)?;
+    let shard = root.join(domain);
+    directory(&shard, create)?;
+    Ok(shard.join(format!("{key}.v3")))
+}
+
+fn header(domain: &str, key: &str, dependencies: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(192);
+    bytes.extend_from_slice(SCHEMA);
+    bytes.push(domain.len() as u8);
+    bytes.extend_from_slice(domain.as_bytes());
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.extend_from_slice(build_id().as_bytes());
+    bytes.extend_from_slice(&sha256_bytes(dependencies));
+    bytes.push(SUCCESS);
+    bytes
+}
+
+fn counts_valid(domain: &str, counts: [usize; 3]) -> bool {
+    match domain {
+        DOMAIN_PROOF => counts.into_iter().all(|n| u32::try_from(n).is_ok()),
+        _ => counts == [0; 3],
+    }
+}
+
+pub fn read(root: &Path, domain: &str, key: &str, dependencies: &[u8]) -> Option<Record> {
+    let path = location(root, domain, key, false).ok()?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || !owned(&meta) || meta.len() > LIMIT as u64 {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+    file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let (data, checksum) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
+    let mut body = data.strip_prefix(header(domain, key, dependencies).as_slice())?;
+    let mut next = || {
+        let (value, rest) = body.split_first_chunk::<8>()?;
+        body = rest;
+        usize::try_from(u64::from_le_bytes(*value)).ok()
+    };
+    let counts = [next()?, next()?, next()?];
+    if !counts_valid(domain, counts) || next()? != body.len() || sha256_bytes(data) != checksum {
+        return None;
+    }
+    Some(Record {
+        counts,
+        payload: body.to_vec(),
+    })
+}
+
+pub fn write(
+    root: &Path,
+    domain: &str,
+    key: &str,
+    dependencies: &[u8],
+    counts: [usize; 3],
+    payload: &[u8],
+) -> io::Result<()> {
+    let path = location(root, domain, key, true)?;
+    let mut bytes = header(domain, key, dependencies);
+    if !counts_valid(domain, counts) || payload.len() > LIMIT - bytes.len() - 64 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    bytes.reserve_exact(64 + payload.len());
+    for n in counts.into_iter().chain([payload.len()]) {
+        bytes.extend_from_slice(&(n as u64).to_le_bytes());
+    }
+    bytes.extend_from_slice(payload);
+    bytes.extend_from_slice(&sha256_bytes(&bytes));
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.create_new(true).write(true).open(&temp)?;
+    let written = file.write_all(&bytes);
+    drop(file);
+    written
+        .and_then(|()| fs::rename(&temp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+}
+
+#[cfg(test)]
+mod tests;

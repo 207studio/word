@@ -66,6 +66,7 @@ impl UnitCx<'_, '_> {
     }
 
     pub(crate) fn replay_reachable(&self, state: &VerifyState) -> bool {
+        self.fresh_queries.set(self.fresh_queries.get() + 1);
         let config = SolverConfig {
             coi_dead_branch_limit: usize::MAX,
             ..SolverConfig::default()

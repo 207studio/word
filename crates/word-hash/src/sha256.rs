@@ -167,8 +167,62 @@ impl Sha256 {
     }
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+))]
 #[inline]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::aarch64::*;
+    let words = block.as_chunks::<16>().0;
+    let load =
+        |bytes: &[u8; 16]| unsafe { vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes.as_ptr()))) };
+    let mut schedule = [
+        load(&words[0]),
+        load(&words[1]),
+        load(&words[2]),
+        load(&words[3]),
+    ];
+    let (left, right) = state.split_at_mut(4);
+    unsafe {
+        let first = vld1q_u32(left.as_ptr());
+        let second = vld1q_u32(right.as_ptr());
+        let (mut a, mut e) = (first, second);
+        for (i, constants) in K.as_chunks::<4>().0.iter().enumerate() {
+            let k = vld1q_u32(constants.as_ptr());
+            let wk = vaddq_u32(schedule[0], k);
+            let prev = a;
+            a = vsha256hq_u32(a, e, wk);
+            e = vsha256h2q_u32(e, prev, wk);
+            if i < 12 {
+                let partial = vsha256su0q_u32(schedule[0], schedule[1]);
+                schedule[0] = vsha256su1q_u32(partial, schedule[2], schedule[3]);
+            }
+            schedule.rotate_left(1);
+        }
+        vst1q_u32(left.as_mut_ptr(), vaddq_u32(first, a));
+        vst1q_u32(right.as_mut_ptr(), vaddq_u32(second, e));
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "aarch64",
+    target_feature = "sha2",
+    target_endian = "little"
+)))]
+use compress_portable as compress;
+
+#[cfg(any(
+    test,
+    not(all(
+        target_arch = "aarch64",
+        target_feature = "sha2",
+        target_endian = "little"
+    ))
+))]
+#[inline]
+fn compress_portable(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
     for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
         *word = u32::from_be_bytes(*bytes);
@@ -242,6 +296,18 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_matches_portable_for_chained_blocks() {
+        let mut portable = H0;
+        let mut selected = H0;
+        for n in 0..=u8::MAX {
+            let block = std::array::from_fn(|i| n.wrapping_mul(i as u8).rotate_left(i as u32));
+            compress_portable(&mut portable, &block);
+            compress(&mut selected, &block);
+            assert_eq!(selected, portable);
+        }
+    }
 
     #[test]
     fn nist_fips_180_4_vectors() {

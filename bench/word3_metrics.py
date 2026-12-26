@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import run_bench
 from word3 import ranges
-from word3.cache import scale
+from word3.cache import measure, scale
 from word3.proof import observe
 
 
@@ -118,12 +119,12 @@ def corpus_hashes():
             if path.endswith((".tsv", ".json", ".word", ".word.in", ".toml"))}
 
 
-def normalize(value, root):
+def normalize(value, root, omit=TIMINGS):
     if isinstance(value, dict):
-        return {k: normalize(v, root) for k, v in value.items() if k not in TIMINGS}
+        return {k: normalize(v, root, omit) for k, v in value.items() if k not in omit}
     if isinstance(value, list):
-        return [normalize(x, root) for x in value]
-    if isinstance(value, str):
+        return [normalize(x, root, omit) for x in value]
+    if isinstance(value, str) and root is not None:
         return value.replace(str(root), "$ROOT")
     return value
 
@@ -176,7 +177,7 @@ class Run:
         self.inputs = {"corpus": corpus_hashes()}
         harness = {p.relative_to(ROOT).as_posix(): digest(p.read_bytes())
                    for p in [Path(__file__).resolve(), Path(run_bench.__file__), Path(observe.__file__),
-                             Path(scale.__file__), Path(ranges.__file__)]}
+                             Path(scale.__file__), Path(measure.__file__), Path(ranges.__file__)]}
         self.report = {
             "revision": git("rev-parse", "HEAD").decode().strip(), "baseline": BASE,
             "host": HOST, "target": TARGET, "suite": args.suite, "seed": 2026, "harness": harness,
@@ -466,18 +467,24 @@ def ablate(run, loops):
 def cache_experiments(run):
     root = run.root / "incremental"
     root.mkdir()
+    capture = run.args.command == "capture"
+    run.env["WORD_CACHE_DIR"] = str(run.root / "work-cache")
     source = (CORPUS / "cache/edits.word").read_text()
     body = source.replace("ret 1", "ret 2")
     contract = body.replace("ret > 0", "ret >= 1", 1)
     bad = source.replace("ret 1", "ret 0")
     for label, text, hits in (("cold", source, 0), ("warm", source, 3), ("body", body, 2),
-                              ("contract", contract, 0), ("failed", bad, None)):
+                              ("contract", contract, 0 if capture else 1), ("failed", bad, None)):
         (root / "edit.word").write_text(text, encoding="utf-8", newline="\n")
         data = run.agent("edit-" + label, "verify", "edit.word", cwd=root, exits=(int(hits is None),))
         if hits is None:
             semantic(data, {"E_POSTCOND_FAIL"})
         else:
             same([3, hits], [data["functions"], data["cache_hits"]], label)
+            if not capture:
+                same(2, data["proven_obligations"], label + " logical obligations")
+                if label == "warm":
+                    same(0, data["fresh_queries"], "warm queries")
     for name, leaf in scale.generate(root).items():
         project = root / name
         texts = sorted(project.rglob("*.word"))
@@ -502,6 +509,10 @@ def cache_experiments(run):
                 run.counters[name] = {"source_functions": sum(sizes), "verified_units": sum(counts)}
             if label == "warm":
                 same(data["functions_verified"], data["cache_hits"], f"{name} warm")
+                if not capture:
+                    same(0, data["fresh_queries"], f"{name} warm queries")
+                    cold = run.observed[f"{name}-cold"]["result"]
+                    same(cache_semantics(cold, run.root), cache_semantics(data, run.root), f"{name} warm semantics")
 
 
 def artifact(run, label, source, target, *flags, workspace=False):
@@ -785,7 +796,8 @@ def instance_map(run, observer):
         response = json.loads(text)
         same(code == 0, response["ok"], file)
         label = "verify-" + Path(file).stem
-        same(run.observed[label]["result"], normalize(response, run.root), f"observer parity {file}")
+        same(cache_semantics(run.observed[label]["result"], run.root), cache_semantics(response, run.root),
+             f"observer parity {file}")
         _, instances = observe.trace(log, run.root)
         for location, names in instances.items():
             if location in locations:
@@ -870,7 +882,8 @@ def profile_reference(run, archive, build):
     for state in states:
         name = f"word-{state}"
         data = profile_build(run, observer, archive, state, True)
-        same(expected[state], data, f"{name} instrumentation parity")
+        same(cache_semantics(expected[state], archive), cache_semantics(data, archive), f"{name} instrumentation parity")
+        same(expected[state]["cache_hits"], data["cache_hits"], f"{name} instrumentation hits")
         log = (run.raw / run.commands[-1]["stderr"]).read_text(encoding="utf-8")
         phases, _ = observe.trace(log, archive)
         if state == "cold":
@@ -906,6 +919,8 @@ def baseline_diagnostics_v3(value):
     projected = {key: baseline_diagnostics_v3(item) for key, item in value.items()}
     if {"code", "file", "message", "line", "col", "fix_hint"} <= value.keys():
         projected.update(schema="word.diagnostic.v3", edits=[], trust_assumptions=[])
+        if value["code"] == "E_POSTCOND_FAIL" and value["file"] in ("./src/lib.word", "./crates/a/src/lib.word"):
+            projected["file"] = value["file"].removeprefix("./")
         if value["code"] == "E_PARSE" and value["file"] == "bench/word3/dx/repair.word.in":
             source = (CORPUS / "dx/repair.word.in").read_bytes()
             same(REPAIR_SHA, digest(source), "baseline repair input")
@@ -918,6 +933,17 @@ def compare_baseline(frozen, actual):
     expected = baseline_diagnostics_v3(frozen)
     same(sorted(frozen), sorted(actual), "baseline observations")
     expected["packages"] = stage_one_packages(frozen["packages"], actual["packages"])
+    if "edit-cold" in expected:
+        for state, hits in (("warm", 3), ("body", 2), ("contract", 1)):
+            expected[f"edit-{state}"]["result"].update(
+                cache_hits=hits, proven_obligations=expected["edit-cold"]["result"]["proven_obligations"])
+    for fixture in SCALE_COUNTS:
+        if f"{fixture}-cold" in expected:
+            cold = expected[f"{fixture}-cold"]["result"]["crates"]
+            for state in ("warm", "edited", "broken"):
+                crates = expected[f"{fixture}-{state}"]["result"]["crates"]
+                for i, (crate, original) in enumerate(zip(crates, cold, strict=True)):
+                    crate["proven_obligations"] = original["proven_obligations"] - int(state == "broken" and i == 0)
     for name in frozen:
         if re.fullmatch(r"rows-(linux-x64|macos-arm64)-(fast|release)", name):
             report = actual[name]["result"]
@@ -933,14 +959,14 @@ def compare_baseline(frozen, actual):
                 require(all(left[0] < right[0] for left, right in zip(rows, rows[1:])),
                         "DWARF instruction order", key)
                 expected[key] = rows
-    same(expected, actual, "baseline")
+    same(expected, normalize(actual, None, {"fresh_queries", "debug_key", *IR_COUNTS}), "baseline")
 
 
 def baseline(run, reference):
     capture = run.args.command == "capture"
     run.report["flags"].update(verification_target="linux-x64", workspace_jobs=1)
     run.report["expected"].update(loop_counts=DENOMINATOR, holdout_pairs=40, ablated_clauses=51,
-                                  local_crates=23 if capture else 26, cache_hits=[0, 3, 2, 0])
+                                  local_crates=23 if capture else 26, cache_hits=[0, 3, 2, 0 if capture else 1])
     if not capture:
         run.report["expected"]["minimum_rust_tests"] = reference["counters"]["rust_passed"]
     require(TARGET in ("macos-arm64", "linux-x64"), "baseline host", HOST, "BLOCKED")
@@ -2539,6 +2565,382 @@ def repair_faults(run, reference):
     run.counters["repair-faults"] = {"internal": len(faults), "refused": len(cases) + 1}
 
 
+IR_COUNTS = ("lower_hits", "lower_runs", "opt_hits", "opt_runs")
+TELEMETRY = {"jobs", "fresh_queries", "cache_hits", *IR_COUNTS}
+CACHE_TARGET = "macos-arm64"
+
+
+def cache_semantics(data, root):
+    return normalize(data, root, TIMINGS | TELEMETRY)
+
+
+def counters(data, fields, label):
+    values = {field: data[field] for field in fields}
+    require(all(type(n) is int and n >= 0 for n in values.values()), "invalid counters", label)
+    return values
+
+
+def check_output(path, report, label):
+    binary = path.read_bytes()
+    require(binary, "empty artifact", label)
+    same([len(binary), digest(binary)], [report["bytes"], report["sha256"]], label)
+    return binary
+
+
+def cache_case(run, name, source, *, hits=None, flags=None, reject=None, target=CACHE_TARGET):
+    folder = run.root / ("objects" if flags is not None else "proofs") / "project"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "case.word").write_text(source, encoding="utf-8")
+    shared = folder.parent / "shared"
+    build = flags is not None
+    command = ("build", "case.word", *flags, "-o", "case.o") if build else ("verify", "case.word")
+    expected = None
+    for mode, jobs, cache in (("edit", 1, shared), ("repeat", 2, shared),
+                              ("forced", 1, shared), ("clean", 2, folder.parent / ("empty-" + name))):
+        label = f"{name}-{mode}"
+        run.env["WORD_CACHE_DIR"] = str(cache)
+        output = folder / "case.o"
+        extra = ("--no-cache",) if mode == "forced" else ()
+        if extra:
+            before = hashes(cache)
+        data = run.agent(label, *command, f"--target={target}", f"--jobs={jobs}", *extra,
+                         cwd=folder, record=False, exits=(int(bool(reject)),))
+        if extra:
+            same(before, hashes(cache), label + " cache writes")
+        if reject:
+            semantic(data, {reject})
+            require(not output.exists(), "emission after rejection", label)
+        else:
+            same("built" if build else "proven", data["status"], label)
+            same(target, data["target"], label)
+            count = data["functions"]
+            require(count > 0 and not data.get("diagnostics"), "empty proof", label)
+            fields = ("cache_hits", "fresh_queries", *(IR_COUNTS if build else ()))
+            work = counters(data, fields, label)
+            run.counters[label] = work
+            expected_hits = {"edit": hits, "repeat": count, "forced": 0, "clean": 0}[mode]
+            if expected_hits is not None:
+                same(expected_hits, work["cache_hits"], label + " proof hits")
+            if work["cache_hits"] == count:
+                same(0, work["fresh_queries"], label + " repeated queries")
+            if build:
+                for phase in ("lower", "opt"):
+                    if mode in ("forced", "clean"):
+                        same(0, work[phase + "_hits"], label + " " + phase)
+                    if mode == "repeat" and (phase == "lower" or "--release" in flags):
+                        same(0, work[phase + "_runs"], label + " " + phase)
+                        require(work[phase + "_hits"] > 0, "no reusable " + phase, label)
+                binary = check_output(output, data, label)
+                if expected is None:
+                    first_binary = binary
+                else:
+                    require(first_binary == binary, "binary mismatch", label)
+                output.rename(folder / (mode + ".o"))
+        result = cache_semantics(data, folder)
+        if expected is None:
+            expected = result
+        else:
+            same(expected, result, label)
+    run.record(name, expected)
+    return expected
+
+
+def damage_cache(run, domain, kind):
+    cache = run.root / ("proofs" if domain == "WORD_PROOF_3" else "objects") / "shared" / domain
+    records = sorted(cache.glob("*.v3"))
+    require(records, "missing cache records", domain)
+    for record in records:
+        raw = record.read_bytes()
+        require(len(raw) > 1, "short cache record", record)
+        if kind == "foreign-build":
+            start = raw.index(record.stem.encode()) + len(record.stem)
+            body = raw[:start] + b"f" * 64 + raw[start + 64:-32]
+            require(body != raw[:-32], "unchanged build id", record)
+            damaged = body + hashlib.sha256(body).digest()
+        elif kind == "truncated":
+            damaged = raw[:len(raw) // 2]
+        else:
+            damaged = raw[:-1] + bytes([raw[-1] ^ 1])
+        record.write_bytes(damaged)
+    run.counters[f"{domain}-{kind}"] = len(records)
+
+
+def cache_matrix(run, reference):
+    source = (CORPUS / "cache/edits.word").read_text()
+    body = source.replace("ret 1", "ret 2")
+    contract = body.replace("ret > 0", "ret >= 1", 1)
+    initial = cache_case(run, "initial", source, hits=0)
+    same(3, initial["functions"], "fixture units")
+    require(initial["proven_obligations"] > 0 and run.counters["initial-edit"]["fresh_queries"] > 0,
+            "no proof work", "initial")
+    cache_case(run, "body", body, hits=2)
+    cache_case(run, "contract", contract, hits=1)
+    cache_case(run, "missing-contract", body.replace(" ens ret > 0", "", 1), reject="E_POSTCOND_FAIL")
+    cache_case(run, "callee", source.replace("ret 1", "ret 0"), reject="E_POSTCOND_FAIL")
+    same(initial, cache_case(run, "revert", source, hits=3), "proof revert")
+    root = run.root / "proofs"
+    stale = shutil.copytree(root / "shared", root / "project/.wordcache")
+    (stale / "proofs.db").write_text("".join(p.stem + "\n" for p in (stale / "WORD_PROOF_3").glob("*.v3")))
+    stale_hashes = hashes(stale)
+    for fault in ("truncated", "checksum", "foreign-build"):
+        damage_cache(run, "WORD_PROOF_3", fault)
+        same(initial, cache_case(run, fault, source, hits=0), fault)
+    same(stale_hashes, hashes(stale), "legacy cache writes")
+    bounded = "const N: i64 = 3;\nfn pick(a: [i64; N]) -> i64 { ret a[2] }\n"
+    cache_case(run, "bounds", bounded, hits=0)
+    cache_case(run, "shortened", bounded.replace("= 3", "= 2"), reject="E_BOUNDS_UNPROVEN")
+    read = ("fn mutate(a: [i64; 2]) { }\n"
+            "fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }\n")
+    cache_case(run, "read", read, hits=0)
+    cache_case(run, "write", read.replace("{ }", "{ a[0] = 9; }"), reject="E_POSTCOND_FAIL")
+    cache_case(run, "unknown", (CORPUS / "proof/unknown.word").read_text(), reject="E_PROOF_UNKNOWN")
+    cache_case(run, "target", source, hits=0, target="wasm32")
+
+
+def ir_equivalence(run, reference):
+    release = ("--emit=obj", "--release")
+    source = (CORPUS / "cache/edits.word").read_text() + (
+        'fn show() eff { io } { io.println("answer") io.println(b()) }\n'
+        'fn main() -> i64 eff { io } { show() ret c() }\n')
+    original = cache_case(run, "original", source, flags=release, hits=0)
+    for domain, phase in (("WORD_LOWER_3", "lower"), ("WORD_OPT_3", "opt")):
+        damage_cache(run, domain, "checksum")
+        same(original, cache_case(run, phase, source, flags=release), phase + " recovery")
+        require(run.counters[phase + "-edit"][phase + "_runs"] > 0, "no recovery", phase)
+    shifted = ('fn first() eff { io } { io.println("first") }\n' +
+               source.replace("{ show()", "{ first() show()"))
+    moved = cache_case(run, "relocated", shifted, flags=release)
+    require(run.counters["relocated-edit"]["lower_hits"] > 0 and moved["sha256"] != original["sha256"],
+            "relocation not exercised", "function and literal insertion")
+    caller = shifted.replace("ret c()", "ret adjust(c())")
+    large = "fn adjust(x: i64) -> i64 { let y = x; " + "y = wrapping_mul(y, y); " * 80 + "ret y }\n"
+    big = cache_case(run, "large", large + caller, flags=release)
+    small = cache_case(run, "shrunk", "fn adjust(x: i64) -> i64 { ret x }\n" + caller, flags=release)
+    require(small["sha256"] != big["sha256"] and run.counters["shrunk-edit"]["opt_runs"] >= 2,
+            "stale inline", "shrunk")
+    cache_case(run, "blocked", source.replace("ret 1", "ret 0"), flags=release, reject="E_POSTCOND_FAIL")
+    same(original, cache_case(run, "restored", source, flags=release), "artifact revert")
+    same(original, cache_case(run, "rows", "\n\n" + source, flags=release), "release row shift")
+    rows = (CORPUS / "proof/rows.word").read_text()
+    for label, extra in (("debug", ()), ("debug-release", ("--release",))):
+        flags = ("--emit=obj", "--debug", *extra)
+        first = cache_case(run, label, rows, flags=flags)
+        second = cache_case(run, label + "-moved", "\n\n" + rows, flags=flags)
+        require(first["sha256"] != second["sha256"] and first["debug_key"] != second["debug_key"],
+                "stale debug rows", label)
+        work = run.counters[label + "-moved-edit"]
+        require(work["lower_hits"] > 0 and (not extra or work["opt_hits"] > 0),
+                "debug relocation not exercised", label)
+
+
+SCALE_COUNTS = {"single": {"single": 1004}, "graph": dict(zip("abcdefghij", [102, 104, 104, 108, 110] * 2))}
+
+
+def workspace_result(data, folder, fixture, op, label, legacy=False):
+    counts = SCALE_COUNTS[fixture]
+    same([True, [], []], [data["ok"], data["warnings"], data["trust_assumptions"]], label)
+    if op == "verify":
+        same(["proven", CACHE_TARGET, len(counts), sum(counts.values()), []],
+             [data[k] for k in ("status", "target", "crates_verified", "functions_verified", "diagnostics")], label)
+        crates = data["crates"]
+        same(list(counts.items()), [(c["crate"], c["functions_verified"]) for c in crates], label)
+        hits = sum(c["cache_hits"] for c in crates)
+        same(data["cache_hits"], hits, label + " hits")
+        require(all(0 <= c["cache_hits"] <= c["functions_verified"] and not c["diagnostics"] for c in crates),
+                "crate results", label)
+        work = counters(data, ("cache_hits",) if legacy else ("cache_hits", "fresh_queries"), label)
+    else:
+        same(["built", True], [data["status"], data["release"]], label)
+        items = data["artifacts"]
+        same(list(counts), [a["crate"] for a in items], label)
+        fields = ("cache_hits",) if legacy else ("cache_hits", "fresh_queries", *IR_COUNTS)
+        work = dict.fromkeys(fields, 0)
+        for artifact in items:
+            file = f"out/{artifact['crate']}.macos.arm64.o"
+            same([CACHE_TARGET, file], [artifact["target"], artifact["output"]], label)
+            check_output(folder / file, artifact, label)
+            for key, value in counters(artifact, fields, label).items():
+                work[key] += value
+        (folder / "out").rename(folder / label)
+    return cache_semantics(data, folder), work
+
+
+def workspace_flags(op, jobs):
+    extra = ("--release", "-o", "out/") if op == "build" else ()
+    return ("ws", op, ".", f"--target={CACHE_TARGET}", f"--jobs={jobs}", *extra)
+
+
+def scheduler(run, reference):
+    root = run.root / "scheduler"
+    leaf = scale.generate(root)["graph"]
+    folder = root / "graph"
+    for op in ("verify", "build"):
+        first = None
+        for mode, jobs, budget in (("serial", 1, None), ("parallel", 2, None), ("limited", 2, "1")):
+            if budget:
+                run.env["WORD_MEMORY_BUDGET_MB"] = budget
+            else:
+                run.env.pop("WORD_MEMORY_BUDGET_MB", None)
+            run.env["WORD_CACHE_DIR"] = str(root / f"cache-{op}-{mode}")
+            for state in ("cold", "warm"):
+                label = f"{op}-{mode}-{state}"
+                data = run.agent(label, *workspace_flags(op, jobs), cwd=folder, record=False)
+                result, work = workspace_result(data, folder, "graph", op, label)
+                run.counters[label] = work
+                if op == "verify":
+                    same(jobs, data["jobs"], label)
+                    if state == "warm":
+                        same([data["functions_verified"], 0], [work["cache_hits"], work["fresh_queries"]], label)
+                elif state == "warm":
+                    same([0, 0, 0], [work[k] for k in ("fresh_queries", "lower_runs", "opt_runs")], label)
+                    for phase in ("lower", "opt"):
+                        same(cold[phase + "_runs"], work[phase + "_hits"], label + " " + phase)
+                if state == "cold":
+                    same(0, work["cache_hits"], label)
+                    require(work["fresh_queries"] > 0, "missing cold queries", label)
+                    if op == "build":
+                        cold = work
+                        require(cold["lower_runs"] > 0 and cold["opt_runs"] > 0, "missing cold passes", label)
+                if first is None:
+                    first = result
+                else:
+                    same(first, result, label)
+        run.record(op + "-parity", first)
+    run.env.pop("WORD_MEMORY_BUDGET_MB", None)
+    for file in (leaf, folder / "crates/f/src/lib.word"):
+        file.write_text(file.read_text().replace("ens ret > 0 { ret 1 }", "ens ret > 0 { ret 0 }", 1))
+    for name, args, cwd, rejected in (
+        ("broken", ("ws", "verify", "."), folder, True),
+        ("trust", ("verify", "trust.word"), root, False),
+    ):
+        if name == "trust":
+            shutil.copyfile(CORPUS / "proof/unverified.word", root / "trust.word")
+        for jobs in (1, 2):
+            label = f"{name}-{jobs}"
+            data = run.agent(label, *args, f"--target={CACHE_TARGET}", f"--jobs={jobs}", "--no-cache",
+                             cwd=cwd, record=False, exits=(int(rejected),))
+            if rejected:
+                semantic(data, {"E_POSTCOND_FAIL"})
+                require(len(data["diagnostics"]) >= 2, "parallel diagnostics", label)
+            else:
+                same(["unverified_generic"], data["trust_assumptions"], label)
+            result = cache_semantics(data, cwd)
+            if jobs == 1:
+                run.record(name, result)
+            else:
+                same(run.observed[name], result, label)
+
+
+def distribution(values):
+    same(5, len(values), "measured trials")
+    require(all(v > 0 for v in values), "missing measurement", values)
+    return {"median": statistics.median(values), "min": min(values), "max": max(values)}
+
+
+def compare_samples(samples):
+    summary = {}
+    for metric in ("wall_ns", "compiler_ns", "compiler_share", "peak_rss_bytes"):
+        a, b = [distribution([s[metric] for s in samples[key]]) for key in ("baseline", "candidate")]
+        change = "overlap"
+        if b["max"] < a["min"]:
+            change = "smaller"
+        elif b["min"] > a["max"]:
+            change = "larger"
+        summary[metric] = dict(baseline=a, candidate=b, baseline_over_candidate=a["median"] / b["median"],
+                               ranges=change)
+    return summary
+
+
+def scale_sample(run, label, compiler, folder, fixture, op, legacy, forced=False):
+    args = workspace_flags(op, 2)
+    if forced:
+        args += ("--no-cache",)
+    _, stdout, stderr = run.command(label, sys.executable, measure.__file__, compiler, *args, "--format=agent",
+                                    cwd=folder)
+    data = json.loads(stdout)
+    sample = json.loads(stderr.strip().splitlines()[-1])
+    sample["compiler_ns"] = data["total_us"] * 1000
+    require(0 < sample["compiler_ns"] <= sample["wall_ns"] and sample["peak_rss_bytes"] > 0,
+            "invalid sample", label)
+    sample["compiler_share"] = sample["compiler_ns"] / sample["wall_ns"]
+    result, work = workspace_result(data, folder, fixture, op, label, legacy)
+    sample["work"] = work
+    sample["output_sha256"] = digest(canonical(result))
+    run.samples[label] = sample
+    return result, sample
+
+
+def scale_trial(run, root, fixture, op, trial, side, compiler, pairs):
+    group = f"{fixture}-{op}"
+    label = f"{group}-{trial}-{side}"
+    leaf = scale.generate(root)[fixture]
+    project = root / fixture
+    run.env["WORD_CACHE_DIR"] = str(root / "records")
+    inputs = hashes(project)
+    same(run.inputs.setdefault(fixture, inputs), inputs, label)
+    original = leaf.read_text()
+    same(1, original.count(scale.LEAF), "single leaf")
+    legacy = side == "baseline"
+    invoke = partial(scale_sample, run, compiler=compiler, folder=project, fixture=fixture, op=op, legacy=legacy)
+    cold, first = invoke(f"{label}-cold")
+    same(0, first["work"]["cache_hits"], label + " cold")
+    if not trial and legacy:
+        run.record(group + "-cold", cold)
+    same(run.observed[group + "-cold"], cold, label + " cold")
+    leaf.write_text(original.replace(scale.LEAF, scale.LEAF.replace("ret 1", "ret 2")))
+    edited, second = invoke(f"{label}-leaf")
+    hits = second["work"]["cache_hits"]
+    require(hits > 0, "no warm reuse", label)
+    if op == "verify":
+        require(hits < sum(SCALE_COUNTS[fixture].values()), "leaf skipped", label)
+    else:
+        require(cold["artifacts"][0]["sha256"] != edited["artifacts"][0]["sha256"],
+                "unchanged edited object", label)
+    key = group + "-leaf"
+    if not trial:
+        oracle, control = invoke(f"{label}-oracle", forced=True)
+        same(0, control["work"]["cache_hits"], label + " forced cold")
+        if legacy:
+            run.record(key, oracle)
+        same(run.observed[key], oracle, label + " forced cold")
+    expected = run.observed[key]
+    if legacy and op == "verify":
+        expected = dict(expected, crates=[dict(crate, proven_obligations=int(i == 0))
+                                         for i, crate in enumerate(expected["crates"])])
+    same(expected, edited, label + " leaf")
+    if trial:
+        pairs["cold"][side].append(first)
+        pairs["leaf"][side].append(second)
+
+
+def cache_bench(run):
+    baseline = run.args.baseline_wordc
+    require(baseline.is_file() and os.access(baseline, os.X_OK), "baseline compiler", baseline, "BLOCKED")
+    require(sys.platform in ("darwin", "linux"), "wait4 host", HOST, "BLOCKED")
+    run.inputs["baseline_compiler_sha256"] = digest(baseline.read_bytes())
+    run.env.pop("WORD_MEMORY_BUDGET_MB", None)
+    run.report["flags"].update(jobs=2, target=CACHE_TARGET, release=True, warmups=1, trials=5,
+                               order=["baseline", "candidate"])
+    run.report["profiling"] = dict(wall_ns="perf_counter_ns spawn through wait4", compiler_ns="agent total_us * 1000",
+                                   peak_rss_bytes="wait4 wordc ru_maxrss", compiler_share="compiler_ns / wall_ns")
+    run.report["work"].update(measured=0, warmups=0, controls=0)
+    for fixture in SCALE_COUNTS:
+        for op in ("verify", "build"):
+            group = f"{fixture}-{op}"
+            print(f"Measuring {group}", flush=True)
+            pairs = {state: {"baseline": [], "candidate": []} for state in ("cold", "leaf")}
+            for trial in range(6):
+                for side, compiler in (("baseline", baseline), ("candidate", run.wordc)):
+                    with tempfile.TemporaryDirectory(dir=run.root) as temp:
+                        scale_trial(run, Path(temp), fixture, op, trial, side, compiler, pairs)
+                        run.report["work"]["measured" if trial else "warmups"] += 2
+                        run.report["work"]["controls"] += int(not trial)
+            for state, samples in pairs.items():
+                run.counters[f"{group}-{state}"] = compare_samples(samples)
+    run.report["work"]["errors"] = 0
+
+
+CACHE_SUITES = {"cache-matrix": cache_matrix, "ir-equivalence": ir_equivalence, "scheduler": scheduler}
 REPAIR_SUITES = {"edits": edits, "repair-faults": repair_faults}
 
 
@@ -2546,21 +2948,21 @@ STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": 
               "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()},
-              **LIBRARY_SUITES, **REPAIR_SUITES}
+              **LIBRARY_SUITES, **REPAIR_SUITES, **CACHE_SUITES}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
 def arguments():
     parser = argparse.ArgumentParser(description="WORD 3.0 frozen experiments (Python 3.11+)")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("capture", "check", "compare", "release"):
+    for name in ("capture", "check", "compare", "release", "cache-bench"):
         command = commands.add_parser(name)
         command.set_defaults(suite=name)
         if name == "check":
             command.add_argument("suite", choices=(*SUITES, "all"))
         if name in ("capture", "release"):
             command.add_argument("--revision", required=True)
-        if name in ("capture", "compare"):
+        if name in ("capture", "compare", "cache-bench"):
             command.add_argument("--baseline-wordc", type=Path, required=True)
         command.add_argument("--wordc", type=Path)
         command.add_argument("--reference", type=Path)
@@ -2569,10 +2971,11 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES, "closures") and not args.wordc:
+    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES,
+                      *CACHE_SUITES, "cache-bench", "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
-    if args.suite not in STANDALONE:
+    if args.suite not in STANDALONE and args.command != "cache-bench":
         if not args.reference or not args.out:
             parser.error("--reference and --out are required")
         if args.command in ("check", "compare") and not args.wordc:
@@ -2589,6 +2992,8 @@ def execute(run):
     if run.wordc:
         require(run.wordc.is_file() and os.access(run.wordc, os.X_OK), "compiler", run.wordc, "BLOCKED")
         run.env["WORDC"] = str(run.wordc)
+    if args.command == "cache-bench":
+        return cache_bench(run)
     if args.command == "capture":
         same(BASE, args.revision, "capture revision")
         run.report["revision"] = BASE
@@ -2626,7 +3031,7 @@ def main():
         execute(run)
         if wordc:
             same(run.report["compiler_sha256"], digest(wordc.read_bytes()), "input compiler changed")
-        if args.command == "compare":
+        if args.command in ("compare", "cache-bench"):
             same(run.inputs["baseline_compiler_sha256"], digest(args.baseline_wordc.read_bytes()), "baseline changed")
         if "compiler_build" in run.report:
             same(run.inputs["candidate_sources_sha256"], compiler_sources(ROOT), "candidate sources changed")

@@ -27,7 +27,7 @@
 - **모델 특성**: 512K~1M 컨텍스트로 대규모 저장소 전체를 한 번에 조망하며 빠른 처리와 비용 효율을 동시에 달성.
 - **네온에게 필요한 것**:
   1. **계약 전용 투영(Contract-Only Projection)**: 수만 줄의 구현 본문(body)을 전부 읽지 않고도 함수의 타입, 정제 조건(`req`/`ens`), 권한 이펙트(`eff`), 상태 전이(Typestate)만 압축 JSON으로 즉시 로드하는 인터페이스 (`wordc inspect`).
-  2. **의미 해시 기반 머클 그래프(Content-Addressed Merkle DAG)**: 파일 경로·텍스트 diff가 아니라 알파-정규화(Alpha-Normalized)된 함수 계약 해시(`contract_hash`)로 의존성을 표현해, 구현체 리팩터링이 호출부에 영향을 주는지 0ms 만에 판별.
+  2. **의미 해시 기반 머클 그래프(Content-Addressed Merkle DAG)**: 함수의 의미 키와 계약, 메모리 사용 요약, 실제로 참조한 선언을 바탕으로 호출부의 재검증 여부를 결정한다.
   3. **무모호성 정규 문법(Zero-Ambiguity Canonical Syntax)**: 매크로 변형·포매팅 논쟁·암묵적 타입 변환을 제거해 대규모 컨텍스트 안의 토큰 노이즈를 극소화.
 
 ### 2.2 아스트라 (GPT-6.3 Astra) — 24시간 장기 자율 실행(Persistent Mode) · 초고추론 플래너
@@ -35,7 +35,7 @@
 - **아스트라에게 필요한 것**:
   1. **초고밀도 토큰 효율성(Ultra-Low Token Tax)**: 계약으로 증명되는 속성에 대한 테스트·모킹 보일러플레이트와 라이프타임 주석(`'a`)을 줄여 토큰 소비량을 절감.
   2. **종료성(Totality) 및 프로토콜 정적 증명**: `diverge`를 선언하지 않은 반복문·재귀에는 감소 변량(`dec`, 카운팅 루프는 자동 합성)을 요구하고, 리소스에 선형 타입상태(`Channel@Closed -> Channel@Open -> consume`)를 부여해 신뢰 경계(`diverge`, `raw_mem`, `ffi`) 밖의 무한 루프·파일/소켓 누수·프로토콜 역전을 컴파일 단계에서 차단.
-  3. **해시 기반 증분 검증**: `.wordcache/proofs.db`는 검증에 성공한 함수의 해시 집합을 저장한다. 크레이트별 캐시는 `.wordcache/crates/<crate>/<hash>.ok`에 검증 성공을 표시한다. 동일한 키가 있으면 이전 결과를 신뢰해 검증을 생략한다. 독립적으로 재검사할 수 있는 증명서는 저장하지 않는다. 로컬 캐시를 신뢰할 수 없으면 `--no-cache`로 다시 검증한다.
+  3. **해시 기반 증분 검증**: 컴파일러는 사용자 전용 캐시에서 빌드, 환경, 의존성, 체크섬을 확인한 뒤 성공한 함수의 검증 결과와 논리적 의무 수를 복원한다. 재귀 그룹은 전체가 일치해야 한다. 모든 의존 단위가 검증을 통과하면 하향 변환과 최적화에서 재배치 가능한 IR을 재사용한다. 저장된 성공 기록은 독립적으로 검사할 수 있는 증명서가 아니다. `--no-cache`는 증명과 IR의 영속 캐시를 모두 끈다.
 
 ### 2.3 미토스 (Claude Mythos 5.2) — 제로데이 취약점 탐지 · 형식 보안 검증 전문가
 - **모델 특성**: 기존 OS·브라우저의 수십 년 묵은 제로데이 취약점을 찾아내는 압도적 보안·수학적 추론 모델. 메모리 틈새(`unsafe`), 정수 경계 오류, 암묵적 부수효과, 논리 불변식 붕괴를 가장 집요하게 파고듦.
@@ -85,7 +85,7 @@
 ### 목표 2: 컴파일이 가볍고 빠른 언어 (Sub-ms, Zero-LLVM)
 - **컴파일러 자체 경량화** — 외부 Rust 크레이트 없이 기계어를 직접 생성한다. macOS 실행 파일을 링크할 때는 시스템 `cc`가 필요하다. `wordc` 바이너리는 v0.1 당시 **711 KB**였으며 이후 크기가 증가했다([기준 측정](bench/BASELINE_M0.md)).
 - **직접 네이티브 x86-64 ELF64 코드 생성** — `crates/word-codegen-x64`는 검증을 거친 IR에서 어셈블러와 외부 링커 없이 ELF64 실행 파일을 생성한다.
-- **알파-정규화 머클 증명 캐시 (`crates/word-hash/src/proof.rs`, `cache.rs`)**: 지역 변수명을 바꾸거나 주석을 고쳐도 시맨틱 해시가 유지되며, 호출부는 피호출부의 **계약 해시(`contract_hash`)**에만 의존하므로 본문 수정 시 호출부를 재검증하지 않음.
+- **알파-정규화 머클 증명 캐시 (`crates/word-hash/src/proof.rs`, `cache.rs`)**: 지역 변수와 원점은 렉시컬 순서로 정규화한다. 호출부는 피호출부의 계약, 효과, 대여와 쓰기 요약에 의존한다. 재귀 그룹 안의 한 본문이 바뀌면 그룹 전체를 재검증한다.
 
 ### 목표 3: Rust vs Blood vs WORD 기술 비교
 
@@ -228,7 +228,7 @@ The layout below describes v2.0. The current workspace has 26 crates, including 
 
 - `crates/word-ast`: `Span { file_id, line, col }`, `SourceMap`, `pub`, `use`, `const`, `u8`, `Slice<T>`, explicit `enum` discriminants, struct `defaults`, nested `a.b.c = v`, `[val; N]`, `for i in lo..hi` / `lo..=hi` (overflow-safe peeled last iteration), `StmtKind::LetMatch`, multiline `"""..."""`, qualified struct literals.
 - `crates/word-smt`: Checked `i128` QF_LIA SMT solver with Cone-of-Influence (COI) O(E) slicing, O(N) equality substitution, isolated box-variable pruning, deterministic work budgets.
-- `crates/word-hash`: Pure-`std` NIST FIPS 180-4 SHA-256, domain-separated `ABI_V2`/`PROOF_V2` Merkle hashing, fail-closed `ProofCache` locking, sharded atomic `CrateProofCache` (`.wordcache/crates/<crate>/`).
+- `crates/word-hash`: Pure-`std` NIST FIPS 180-4 SHA-256, domain-separated ABI and v3 proof keys, validated success records and same-directory atomic replacement for proof and IR caches.
 - `crates/word-pkg`: Zero-dep `Word.toml` workspace/crate manifest parser, deterministic Kahn topological DAG (`E_CYCLE`, `E_DEP_MISSING`), visibility & anti-spoofing (`E_VISIBILITY_DENIED`, `E_PRIVATE_IN_PUBLIC`), target crate filtering, cross-crate BFS link-time DCE.
 - `crates/word-verify`: Per-crate `allowed_effects` capability budgets (`E_CAP_BUDGET_EXCEEDED`, capability audit), zero-copy `Slice<T>`/`u8` bounds verification (ZERO `raw_mem`), fixed-point `.rodata`/`view` mutability protection (including opaque cross-crate stubs), UAF tracking across `if`/`match`/`LetMatch`/`while` and derived slices, checked shifts (`0..64`), struct return `ens ret.<field>` propagation, v1 soundness regressions intact.
 - `crates/word-codegen`: 100% deterministic `BTreeMap` lowering across **3 ISAs (`x86-64`, `AArch64`, `WASM32`) × 4 Containers (`ELF64`, `PE32+`, `Mach-O 64`, `WASM32`) + C11 ABI `.h` header generator** covering all 6 platforms + bare-metal:

@@ -315,6 +315,7 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
 
     // Cold ws verify (jobs=2)
     let cold = Command::new(wordc_bin())
+        .env("WORD_CACHE_DIR", dir.join("user-cache"))
         .args([
             "ws",
             "verify",
@@ -342,6 +343,7 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
 
     // Warm ws verify -> 100% cache hits!
     let warm = Command::new(wordc_bin())
+        .env("WORD_CACHE_DIR", dir.join("user-cache"))
         .args([
             "ws",
             "verify",
@@ -395,6 +397,7 @@ pub fn bump_sum(x: i64, y: i64) -> i64
 
     // Only private_bump (1 fn) should miss cache; all 5 other fns across core-types/math-lib/io-svc/uni-app hit cache!
     let inc = Command::new(wordc_bin())
+        .env("WORD_CACHE_DIR", dir.join("user-cache"))
         .args([
             "ws",
             "verify",

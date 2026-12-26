@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use word_ast::ast::Program;
+use word_ast::ast::{Ownership, Program};
 
 use crate::builtins::is_builtin_callee;
 use crate::contract::{drop_decl_hash, fn_body_hash};
@@ -14,10 +14,12 @@ use crate::refs::{
     collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
     collect_type_refs, SymbolRefs,
 };
+use crate::DependencyKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Closure {
     Proof,
+    Verified,
     Abi,
 }
 
@@ -71,8 +73,14 @@ impl<'a> ProgramIndex<'a> {
                 progressed = true;
                 if let Some(matches) = self.fn_by_name.get(&callee) {
                     for (cf, _) in matches {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(cf.crate_name.clone());
+                        }
                         collect_fn_sig_refs(cf, refs);
-                        if closure == Closure::Abi && !cf.type_params.is_empty() {
+                        if (closure != Closure::Proof && !cf.type_params.is_empty())
+                            || (closure == Closure::Verified
+                                && cf.ret_ownership == Ownership::Inout)
+                        {
                             let digest = fn_body_hash(cf, refs);
                             template_digests.insert((callee.clone(), digest));
                         }
@@ -80,6 +88,9 @@ impl<'a> ProgramIndex<'a> {
                 }
                 if let Some(matches) = self.extern_by_name.get(&callee) {
                     for (ext, _) in matches {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(ext.crate_name.clone());
+                        }
                         collect_extern_sig_refs(ext, refs);
                     }
                 }
@@ -96,6 +107,9 @@ impl<'a> ProgramIndex<'a> {
                 progressed = true;
                 if let Some(decls) = self.struct_map.get(tname.as_str()) {
                     for s in decls {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(s.crate_name.clone());
+                        }
                         for (_, fty) in &s.fields {
                             collect_type_refs(fty, refs);
                         }
@@ -121,6 +135,9 @@ impl<'a> ProgramIndex<'a> {
                 }
                 if let Some(decls) = self.enum_map.get(tname.as_str()) {
                     for e in decls {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(e.crate_name.clone());
+                        }
                         for pty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
                             collect_type_refs(pty, refs);
                         }
@@ -128,7 +145,10 @@ impl<'a> ProgramIndex<'a> {
                 }
                 if let Some(drops) = self.drop_map.get(last_segment(&tname)) {
                     for d in drops {
-                        let with_body = closure == Closure::Proof || !d.type_params.is_empty();
+                        if closure == Closure::Verified {
+                            refs.owners.insert(d.crate_name.clone());
+                        }
+                        let with_body = closure != Closure::Abi || !d.type_params.is_empty();
                         refs.types.insert(d.type_name.clone());
                         let digest = drop_decl_hash(d, with_body, refs);
                         drop_digests.insert((d.type_name.clone(), digest));
@@ -160,6 +180,9 @@ impl<'a> ProgramIndex<'a> {
                 progressed = true;
                 if let Some(decls) = self.const_map.get(cname.as_str()) {
                     for c in decls {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(c.crate_name.clone());
+                        }
                         collect_type_refs(&c.ty, refs);
                         collect_expr_refs(&c.value, &empty_env, refs);
                     }
@@ -176,6 +199,9 @@ impl<'a> ProgramIndex<'a> {
                 progressed = true;
                 if let Some(decls) = self.alias_map.get(aname.as_str()) {
                     for ta in decls {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(ta.crate_name.clone());
+                        }
                         collect_type_refs(&ta.base, refs);
                         if let Some(r) = &ta.refinement {
                             let mut renv = HashMap::new();
@@ -197,13 +223,47 @@ impl<'a> ProgramIndex<'a> {
                 progressed = true;
                 if let Some(decls) = self.iface_map.get(iname.as_str()) {
                     for iface in decls {
+                        if closure == Closure::Verified {
+                            refs.owners.insert(iface.crate_name.clone());
+                        }
                         collect_iface_refs(iface, refs);
                     }
                 }
             }
 
+            if closure == Closure::Verified && progressed {
+                for imp in &self.iface_impls {
+                    if !refs
+                        .ifaces
+                        .iter()
+                        .any(|name| last_segment(name) == last_segment(&imp.iface_name))
+                        && !imp
+                            .method_fns
+                            .iter()
+                            .any(|(_, name)| refs.callees.contains(name))
+                    {
+                        continue;
+                    }
+                    refs.owners.insert(imp.crate_name.clone());
+                    refs.ifaces.insert(imp.iface_name.clone());
+                    collect_type_refs(&imp.target_ty, refs);
+                    for arg in &imp.iface_args {
+                        collect_type_refs(arg, refs);
+                    }
+                    crate::refs::collect_type_bound_refs(&imp.type_bounds, refs);
+                    refs.callees
+                        .extend(imp.method_fns.iter().map(|(_, name)| name.clone()));
+                }
+            }
             if !progressed {
                 break;
+            }
+        }
+        if closure == Closure::Verified {
+            for name in &refs.resources {
+                for r in self.resource_map.get(name).into_iter().flatten() {
+                    refs.owners.insert(r.crate_name.clone());
+                }
             }
         }
         Expansion {
@@ -227,6 +287,13 @@ impl<'a> ProgramIndex<'a> {
             ref_consts,
             ref_aliases,
         } = expansion;
+        let edge = |h: &mut DomainHasher, kind, legacy| {
+            if closure == Closure::Verified {
+                h.write_dependency(kind);
+            } else {
+                h.write_tag(legacy);
+            }
+        };
         h.write_tag("CALLEES");
         h.write_u64(refs.callees.len() as u64);
         for callee in &refs.callees {
@@ -240,15 +307,15 @@ impl<'a> ProgramIndex<'a> {
                 }
             }
             if let Some(matches) = self.fn_by_name.get(callee) {
-                h.write_tag("callee_contract");
+                edge(h, DependencyKind::Contract, "callee_contract");
                 h.write_str(callee);
                 h.write_u64(matches.len() as u64);
                 for (cf, ch) in matches {
                     h.write_str(ch);
-                    if closure == Closure::Proof {
+                    if closure != Closure::Abi {
                         let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
                         if let Some(sum) = self.summaries.by_key.get(&key) {
-                            h.write_tag("callee_summary");
+                            edge(h, DependencyKind::Summary, "callee_summary");
                             h.write_bytes(&sum.canonical_bytes());
                         }
                     }
@@ -256,7 +323,7 @@ impl<'a> ProgramIndex<'a> {
             } else if self.extern_by_name.contains_key(callee) {
                 continue;
             } else if is_builtin_callee(callee) {
-                h.write_tag("callee_builtin");
+                edge(h, DependencyKind::Builtin, "callee_builtin");
                 h.write_str(callee);
             } else {
                 h.write_tag("callee_unresolved");
@@ -264,7 +331,7 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        h.write_tag("REF_TYPES");
+        edge(h, DependencyKind::TypeLayout, "REF_TYPES");
         h.write_u64(refs.types.len() as u64);
         for tname in &refs.types {
             h.write_str(tname);
@@ -280,6 +347,14 @@ impl<'a> ProgramIndex<'a> {
                 .unwrap_or(&[]);
             h.write_u64(structs.len() as u64);
             for s in structs {
+                if closure == Closure::Verified {
+                    if s.defaults.iter().any(Option::is_some) {
+                        h.write_dependency(DependencyKind::Default);
+                    }
+                    if !s.models.is_empty() {
+                        h.write_dependency(DependencyKind::Model);
+                    }
+                }
                 hash_struct_decl(h, s);
             }
             h.write_u64(enums.len() as u64);
@@ -295,11 +370,15 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        for (tag, digests) in [
-            ("REF_DROPS", &drop_digests),
-            ("TEMPLATE_BODIES", &template_digests),
+        for (kind, tag, digests) in [
+            (DependencyKind::Drop, "REF_DROPS", &drop_digests),
+            (
+                DependencyKind::TemplateBody,
+                "TEMPLATE_BODIES",
+                &template_digests,
+            ),
         ] {
-            h.write_tag(tag);
+            edge(h, kind, tag);
             h.write_u64(digests.len() as u64);
             for (name, digest) in digests {
                 h.write_str(name);
@@ -323,7 +402,7 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        h.write_tag("REF_CONSTS");
+        edge(h, DependencyKind::ConstValue, "REF_CONSTS");
         h.write_u64(ref_consts.len() as u64);
         for cname in &ref_consts {
             h.write_str(cname);
@@ -339,7 +418,7 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        h.write_tag("REF_TYPE_ALIASES");
+        edge(h, DependencyKind::Alias, "REF_TYPE_ALIASES");
         h.write_u64(ref_aliases.len() as u64);
         for aname in &ref_aliases {
             h.write_str(aname);
@@ -367,10 +446,17 @@ impl<'a> ProgramIndex<'a> {
             }
         }
 
-        if closure == Closure::Proof && !refs.ifaces.is_empty() {
-            h.write_tag("REF_IFACE_IMPLS");
-            h.write_u64(self.iface_impls.len() as u64);
-            for imp in &self.iface_impls {
+        if closure != Closure::Abi && !refs.ifaces.is_empty() {
+            edge(h, DependencyKind::ImplSet, "REF_IFACE_IMPLS");
+            let candidates = self.iface_impls.iter().filter(|imp| {
+                closure == Closure::Proof
+                    || refs
+                        .ifaces
+                        .iter()
+                        .any(|name| last_segment(name) == last_segment(&imp.iface_name))
+            });
+            h.write_u64(candidates.clone().count() as u64);
+            for imp in candidates {
                 hash_iface_impl_decl(h, imp);
             }
         }

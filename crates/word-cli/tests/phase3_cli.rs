@@ -76,7 +76,10 @@ impl Run {
 
 fn wordc_env(cwd: &Path, args: &[&str], std_env: Option<&str>) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wordc"));
-    cmd.args(args).current_dir(cwd).env_remove("WORD_STD");
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_remove("WORD_STD")
+        .env("WORD_CACHE_DIR", cwd.join("user-cache"));
     if let Some(v) = std_env {
         cmd.env("WORD_STD", v);
     }

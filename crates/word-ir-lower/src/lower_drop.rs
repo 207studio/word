@@ -773,7 +773,7 @@ pub(crate) fn lower_drop_fn<'a>(
             Binding::new(Place::Ptr(ptr), ty.clone(), true),
             true,
         )?;
-        ctx.set_exit_source(decl.span, &decl.body)?;
+        ctx.set_exit_source(&decl.span, &decl.body)?;
         ctx.lower_block(&decl.body)?;
         ctx.emit_exit(0, ctx.exits.index.root(), ExitKind::Fallthrough, decl.span)?;
         ctx.terminate(Terminator::Jump {

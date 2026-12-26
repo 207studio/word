@@ -52,6 +52,7 @@ fn options(args: &[String]) -> Option<Options<'_>> {
             target,
             std_dir: std_dir.map(Path::new),
             use_cache: false,
+            jobs: crate::ws::default_jobs(),
             link: false,
             export_pub: false,
         },

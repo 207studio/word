@@ -65,6 +65,7 @@ fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, sin
             target,
             std_dir: None,
             use_cache: false,
+            jobs: crate::ws::default_jobs(),
             link: false,
             export_pub: false,
         },
@@ -693,7 +694,7 @@ fn verify_and_publish(
     }
     let graph = WorkspaceGraph::load_for_target(staged.path(), "linux-x64", std_root.as_deref())
         .map_err(|e| package_error(e.into()))?;
-    let jobs = default_jobs();
+    let scheduler = crate::scheduler::Scheduler::new(default_jobs());
     let mut verified_crates: BTreeSet<String> = BTreeSet::new();
     let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
     let mut total_fns = 0usize;
@@ -750,7 +751,7 @@ fn verify_and_publish(
             .map_err(package_error)?;
         let scratch = link::TempDir::create().map_err(MergeFailure::Io)?;
         let summary =
-            try_verify_workspace_crates(&ws, &to_verify, target, jobs, Some(&scratch.path))
+            try_verify_workspace_crates(&ws, &to_verify, target, &scheduler, Some(&scratch.path))
                 .map_err(MergeFailure::Io)?;
         total_verify_us += summary.total_verify_us;
         trust = trust.union(Trust::of_crates(

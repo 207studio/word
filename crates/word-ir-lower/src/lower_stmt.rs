@@ -1320,10 +1320,7 @@ impl<'a> FnLowerCtx<'a> {
         }
         let saved = self.source;
         if stmt.span.line != 0 {
-            self.source = Some(word_ir::debug::SourceLocation {
-                file_id: stmt.span.file_id,
-                line: u32::try_from(stmt.span.line).map_err(|_| "source line overflow")?,
-            });
+            self.source = Some(self.mod_ctx.origins.marker(&stmt.span)?);
             self.emit_line();
         }
         let result = self.lower_stmt_body(stmt);

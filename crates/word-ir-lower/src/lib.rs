@@ -1,3 +1,5 @@
+mod cache;
+pub use cache::{compile_cached, CacheStats, CompileOptions, FragmentCache};
 mod exits;
 mod hir_types;
 pub mod lower;

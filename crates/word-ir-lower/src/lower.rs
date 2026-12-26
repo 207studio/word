@@ -48,6 +48,26 @@ pub(crate) fn lower_typed(
     track_lines: bool,
     contract_only: &BTreeSet<String>,
 ) -> Result<IrModule, String> {
+    assemble(
+        hir,
+        program,
+        plans,
+        opts,
+        track_lines,
+        contract_only,
+        &mut crate::cache::Session::default(),
+    )
+}
+
+pub(crate) fn assemble(
+    hir: &HirProgram,
+    program: &Program,
+    plans: &ExitPlans,
+    opts: LowerOptions,
+    track_lines: bool,
+    contract_only: &BTreeSet<String>,
+    session: &mut crate::cache::Session,
+) -> Result<IrModule, String> {
     validate_program_ast(program)?;
     let layouts = TypeLayouts::build(program)?;
     let mut enums = build_enum_map(program);
@@ -92,7 +112,33 @@ pub(crate) fn lower_typed(
         }
     }
 
+    let mut origins = crate::cache::Origins {
+        enabled: track_lines && session.cache.is_some(),
+        ..Default::default()
+    };
+    if session.cache.is_some() {
+        session.prepare(program, &consts, &mut origins);
+        if fn_index.len() != reachable.len() + drop_types.len() {
+            return Err("lower: ambiguous function identity".into());
+        }
+        session.names.resize(fn_index.len(), String::new());
+        for (name, &id) in &fn_index {
+            session.names[id.0 as usize] = name.clone();
+        }
+        for (f, h) in program.functions.iter().zip(&hir.fns) {
+            session.helpers.insert(
+                crate::lower_ext::thread_fn_name(&f.name),
+                Helper::Thread(h.def_id),
+            );
+        }
+        session.helpers.insert("float$text".into(), Helper::Decimal);
+        session.helpers.insert("float$scale".into(), Helper::Scale);
+    }
     let mut mod_ctx = ModuleLowerCtx {
+        origins,
+        recording: session.cache.is_some(),
+        literal_order: Vec::new(),
+        helper_order: Vec::new(),
         track_lines,
         helpers: Vec::new(),
         helper_base: 0,
@@ -125,8 +171,20 @@ pub(crate) fn lower_typed(
         let f = &program.functions[i];
         let types = &bodies.functions[i];
         let exits = BodyExits::function(plans, f)?;
-        let ir_fn = lower_function(FuncId(idx as u32), f, types, exits, &mut mod_ctx)?;
-        functions.push(ir_fn);
+        let id = FuncId(idx as u32);
+        if session.cache.is_some() {
+            session.body_key(
+                &f.name,
+                &word_hir::canonical_key(&f.crate_name, &f.name),
+                (&f.span, &f.body),
+                types,
+                (&exits.index, exits.plan),
+                &mut mod_ctx.origins,
+            );
+        }
+        functions.push(session.lower(&mut mod_ctx, id, |ctx| {
+            lower_function(id, f, types, exits, ctx)
+        })?);
     }
     for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
         let id = FuncId((reachable.len() + i) as u32);
@@ -135,15 +193,29 @@ pub(crate) fn lower_typed(
             .iter()
             .zip(&bodies.drops)
             .find(|(d, _)| drop_decl_matches(d, ty));
-        functions.push(lower_drop_fn(
-            id,
-            ty,
-            crate_name,
-            body,
-            plans,
-            &bodies.glue,
-            &mut mod_ctx,
-        )?);
+        if session.cache.is_some() {
+            let name = session.names[id.0 as usize].clone();
+            if let Some((decl, types)) = body {
+                let exits = BodyExits::destructor(plans, crate_name, decl)?;
+                let proof_name = word_hir::canonical_key(
+                    crate_name,
+                    &exits::drop_name(crate_name, &decl.type_name),
+                );
+                session.body_key(
+                    &name,
+                    &proof_name,
+                    (&decl.span, &decl.body),
+                    types,
+                    (&exits.index, exits.plan),
+                    &mut mod_ctx.origins,
+                );
+            } else {
+                session.helper_key(&name, None);
+            }
+        }
+        functions.push(session.lower(&mut mod_ctx, id, |ctx| {
+            lower_drop_fn(id, ty, crate_name, body, plans, &bodies.glue, ctx)
+        })?);
     }
 
     while let Some(&helper) = mod_ctx
@@ -151,12 +223,18 @@ pub(crate) fn lower_typed(
         .get(functions.len() - mod_ctx.helper_base as usize)
     {
         let id = FuncId(functions.len() as u32);
-        let function = match helper {
-            Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, &mut mod_ctx)?,
-            Helper::Decimal | Helper::Scale => {
-                lower_decimal(id, helper, &bodies.glue, &mut mod_ctx)?
-            }
-        };
+        if session.cache.is_some() {
+            let name = session.names[id.0 as usize].clone();
+            let target = match helper {
+                Helper::Thread(target) => bodies.glue.function(target).map(|f| f.name.as_str()),
+                _ => None,
+            };
+            session.helper_key(&name, target);
+        }
+        let function = session.lower(&mut mod_ctx, id, |ctx| match helper {
+            Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, ctx),
+            Helper::Decimal | Helper::Scale => lower_decimal(id, helper, &bodies.glue, ctx),
+        })?;
         mod_ctx.fn_index.insert(function.name.clone(), id);
         functions.push(function);
     }
@@ -165,6 +243,7 @@ pub(crate) fn lower_typed(
         .iter()
         .map(|&i| program.functions[i].name.as_str())
         .collect();
+    session.origins = mod_ctx.origins.table;
     let mut fn_index = mod_ctx.fn_index;
     prune_functions(
         &mut functions,
@@ -484,19 +563,23 @@ pub(crate) enum Helper {
 }
 
 pub(crate) struct ModuleLowerCtx {
+    pub(crate) origins: crate::cache::Origins,
+    recording: bool,
+    pub(crate) literal_order: Vec<StrId>,
+    pub(crate) helper_order: Vec<FuncId>,
     pub(crate) track_lines: bool,
     pub(crate) layouts: TypeLayouts,
     pub(crate) consts: ConstEnv,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, i64>>,
     pub(crate) fn_index: BTreeMap<String, FuncId>,
-    strings: Vec<String>,
-    string_map: BTreeMap<String, StrId>,
+    pub(crate) strings: Vec<String>,
+    pub(crate) string_map: BTreeMap<String, StrId>,
     used_intrinsics: BTreeSet<IntrinsicKind>,
     pub(crate) drops: DropInfo,
     pub(crate) drop_fns: BTreeMap<String, (FuncId, String)>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
-    helpers: Vec<Helper>,
-    helper_base: u32,
+    pub(crate) helpers: Vec<Helper>,
+    pub(crate) helper_base: u32,
 }
 
 impl ModuleLowerCtx {
@@ -508,16 +591,22 @@ impl ModuleLowerCtx {
                 self.helpers.len() - 1
             }
         };
-        FuncId(self.helper_base + i as u32)
+        let id = FuncId(self.helper_base + i as u32);
+        if self.recording && !self.helper_order.contains(&id) {
+            self.helper_order.push(id);
+        }
+        id
     }
 
     fn intern_string(&mut self, s: &str) -> StrId {
-        if let Some(&id) = self.string_map.get(s) {
-            return id;
+        let id = *self.string_map.entry(s.to_owned()).or_insert_with(|| {
+            let id = StrId(self.strings.len() as u32);
+            self.strings.push(s.to_owned());
+            id
+        });
+        if self.recording {
+            self.literal_order.push(id);
         }
-        let id = StrId(self.strings.len() as u32);
-        self.strings.push(s.to_string());
-        self.string_map.insert(s.to_string(), id);
         id
     }
 }
@@ -693,7 +782,7 @@ fn lower_function(
     for (i, p) in f.params.iter().enumerate() {
         ctx.lower_param(f, i, p)?;
     }
-    ctx.set_exit_source(f.span, &f.body)?;
+    ctx.set_exit_source(&f.span, &f.body)?;
     ctx.lower_block(&f.body)?;
 
     if !ctx.cur_terminated {
@@ -999,7 +1088,7 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn set_exit_source(
         &mut self,
-        declaration: Span,
+        declaration: &Span,
         body: &[Stmt],
     ) -> Result<(), String> {
         if self.mod_ctx.track_lines {
@@ -1007,12 +1096,9 @@ impl<'a> FnLowerCtx<'a> {
                 .iter()
                 .rev()
                 .find(|s| !self.types.proof_stmt(s))
-                .map_or(declaration, |stmt| stmt.span);
+                .map_or(declaration, |stmt| &stmt.span);
             if span.line != 0 {
-                self.source = Some(word_ir::debug::SourceLocation {
-                    file_id: span.file_id,
-                    line: u32::try_from(span.line).map_err(|_| "source line overflow")?,
-                });
+                self.source = Some(self.mod_ctx.origins.marker(span)?);
             }
         }
         Ok(())

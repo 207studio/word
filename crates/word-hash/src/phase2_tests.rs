@@ -928,3 +928,33 @@ fn proof_hashes_bind_names_and_distinguish_evidence() {
         unit("fn main() { ghost let x: i64 = 2; assert(x > 0); }"),
     ]);
 }
+
+#[test]
+fn projection_bodies_and_nested_definitions_are_proof_reads() {
+    let reads = |field: &str, value: i64| {
+        let program = parse(&format!(
+            "struct Pair {{ left: i64, right: i64 }}
+             fn project(inout p: Pair) -> inout i64 {{ ret p.{field} }}
+             fn base() -> i64 ens ret == {value} {{ ret {value} }}
+             fn bound() -> i64 ens ret == base() {{ ret base() }}
+             fn main(inout p: Pair) -> i64 {{ let x = project(p); ret bound() }}"
+        ));
+        let hir = word_hir::build_hir(&program);
+        let index = ProgramIndex::with_hir(&program, &hir);
+        index.proof_inputs(
+            ProofBody::new(&program.functions[3], None, &hir.defs),
+            &BTreeSet::new(),
+        )
+    };
+    let original = reads("left", 1);
+    let projected = reads("right", 1);
+    let nested = reads("left", 2);
+    assert_eq!(original.body, projected.body);
+    assert_eq!(original.body, nested.body);
+    assert!(original.calls.contains("base"));
+    assert_all_distinct(&[
+        original.dependencies,
+        projected.dependencies,
+        nested.dependencies,
+    ]);
+}

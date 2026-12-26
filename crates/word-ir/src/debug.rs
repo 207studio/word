@@ -16,9 +16,9 @@ pub struct SourceLocation {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DebugType {
-    name: String,
-    size: u32,
-    encoding: Option<u8>,
+    pub(crate) name: String,
+    pub(crate) size: u32,
+    pub(crate) encoding: Option<u8>,
 }
 
 impl DebugType {
@@ -737,6 +737,23 @@ impl DwarfSection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_position_at_the_same_pc_wins() {
+        let mut lines = LineTable::default();
+        let first = SourceLocation {
+            file_id: 0,
+            line: 5,
+        };
+        let moved = SourceLocation {
+            file_id: 2,
+            line: 42,
+        };
+        lines.record(3, first);
+        lines.record(3, moved);
+        lines.record(7, first);
+        assert_eq!(lines.range(3, 8), &[(3, moved), (7, first)]);
+    }
 
     #[test]
     fn line_deltas_use_signed_leb128_in_both_directions() {

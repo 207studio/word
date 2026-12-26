@@ -4,8 +4,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::Instant;
 
 use word_ast::ast;
@@ -35,7 +33,7 @@ use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
 use crate::pipeline::{self, CheckedUnit};
 use crate::run;
-use crate::stack;
+use crate::scheduler::{Phase, Scheduler};
 use crate::trust::Trust;
 
 pub fn target_list() -> String {
@@ -57,13 +55,14 @@ pub fn is_apple_object_target(target: &str) -> bool {
 pub fn lower_unit(
     unit: &CheckedUnit,
     opt: word_ir_lower::OptLevel,
-) -> Result<word_ir::IrModule, String> {
+) -> Result<(word_ir::IrModule, word_ir_lower::CacheStats), String> {
     let target = unit.target();
-    unit.to_ir(
+    unit.emit(
         word_ir_lower::LowerOptions {
             keep_pub_exports: target == "wasm32" || is_apple_object_target(target),
         },
         opt,
+        false,
     )
 }
 
@@ -91,13 +90,10 @@ pub fn write_sibling_c_header(
     prog: &ast::Program,
     stem: &str,
 ) -> Result<(), String> {
-    let mut header_path = out_path.to_path_buf();
-    header_path.set_extension("h");
-    if header_path == out_path {
-        let mut os = out_path.as_os_str().to_os_string();
-        os.push(".h");
-        header_path = PathBuf::from(os);
-    }
+    write_header(out_path, c_header_source(prog, stem))
+}
+
+fn c_header_source(prog: &ast::Program, stem: &str) -> String {
     let guard: String = stem
         .chars()
         .map(|c| {
@@ -108,7 +104,17 @@ pub fn write_sibling_c_header(
             }
         })
         .collect();
-    let header_src = c_header::generate_c_header(prog, &format!("WORD_{}_H", guard));
+    c_header::generate_c_header(prog, &format!("WORD_{}_H", guard))
+}
+
+fn write_header(out_path: &Path, header_src: String) -> Result<(), String> {
+    let mut header_path = out_path.to_path_buf();
+    header_path.set_extension("h");
+    if header_path == out_path {
+        let mut os = out_path.as_os_str().to_os_string();
+        os.push(".h");
+        header_path = PathBuf::from(os);
+    }
     fs::write(&header_path, header_src).map_err(|e| {
         format!(
             "failed to write C ABI header '{}': {}",
@@ -120,7 +126,7 @@ pub fn write_sibling_c_header(
 
 pub fn default_jobs() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(|n| n.get().min(2))
         .unwrap_or(1)
 }
 
@@ -130,6 +136,7 @@ pub struct CrateVerifyResult {
     pub abi_hash: String,
     pub functions_verified: usize,
     pub cache_hits: usize,
+    pub fresh_queries: usize,
     pub proven_obligations: usize,
     pub eliminated_bounds_checks: usize,
     pub eliminated_div_checks: usize,
@@ -251,7 +258,7 @@ pub fn ws_usage() {
     eprintln!("  Targets: {}", target_list());
 }
 
-fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
+pub fn parse_jobs(raw: &str, agent_fmt: bool) -> usize {
     match raw.parse::<usize>() {
         Ok(n) if n >= 1 => n,
         _ => {
@@ -409,12 +416,25 @@ pub fn build_dag_waves(selected: &[String], ws: &ResolvedWorkspace) -> Vec<Vec<S
     waves
 }
 
+pub(crate) fn prepare_verification(ws: &mut ResolvedWorkspace) {
+    for unit in ws.crates.values_mut() {
+        unit.own_program = ast::Program::default();
+    }
+}
+
+pub(crate) fn release_verification(ws: &mut ResolvedWorkspace) {
+    for unit in ws.crates.values_mut() {
+        unit.verify_program = ast::Program::default();
+    }
+}
+
 fn verify_single_crate(
     ws: &ResolvedWorkspace,
     cname: &str,
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
     cache_dir: Option<&Path>,
+    scheduler: &Scheduler,
 ) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
@@ -435,44 +455,48 @@ fn verify_single_crate(
     let mut proof_context = rc.dep_abi_hashes.clone();
     proof_context.extend(target_source_hashes(ws, cname, target));
 
-    let templates = pipeline::generic_templates(&rc.own_program);
+    let templates = pipeline::generic_templates(&rc.resolved_program);
     let mut modular_verified = BTreeSet::new();
+    let mut modular_queries = 0;
     if rc
-        .own_program
+        .resolved_program
         .functions
         .iter()
         .any(|f| !f.type_params.is_empty())
         || rc
-            .own_program
+            .resolved_program
             .structs
             .iter()
             .any(|s| !s.type_params.is_empty())
         || rc
-            .own_program
+            .resolved_program
             .enums
             .iter()
             .any(|e| !e.type_params.is_empty())
         || rc
-            .own_program
+            .resolved_program
             .drops
             .iter()
             .any(|d| !d.type_params.is_empty())
-        || !rc.own_program.iface_impls.is_empty()
-        || !rc.own_program.ifaces.is_empty()
+        || !rc.resolved_program.iface_impls.is_empty()
+        || !rc.resolved_program.ifaces.is_empty()
     {
         if let Ok(raw_resolved) = word_mono::elaborate_templates(&rc.verify_program) {
-            let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, target)
+            let (verified_fns, mut mod_report) = Verifier::new_for_target(&raw_resolved, target)
                 .with_sourcemap(&ws.source_map)
                 .with_cap_policy(policy.clone())
                 .with_crate_budgets(all_budgets.clone())
                 .with_dep_abi_hashes(proof_context.clone())
                 .verify_modular_generics_with_crate_cache(&cache, use_cache);
+            modular_queries = mod_report.fresh_queries;
             if !mod_report.diagnostics.is_empty() {
+                pipeline::order_diagnostics(&mut mod_report.diagnostics);
                 return Ok(CrateVerifyResult {
                     crate_name: rc.name.clone(),
                     abi_hash: rc.crate_abi_hash.clone(),
                     functions_verified: mod_report.total_functions,
                     cache_hits: mod_report.cached_hits,
+                    fresh_queries: modular_queries,
                     proven_obligations: mod_report.proven_obligations,
                     eliminated_bounds_checks: mod_report.eliminated_bounds_checks,
                     eliminated_div_checks: mod_report.eliminated_div_checks,
@@ -498,6 +522,7 @@ fn verify_single_crate(
                     abi_hash: rc.crate_abi_hash.clone(),
                     functions_verified: 0,
                     cache_hits: 0,
+                    fresh_queries: modular_queries,
                     proven_obligations: 0,
                     eliminated_bounds_checks: 0,
                     eliminated_div_checks: 0,
@@ -515,7 +540,7 @@ fn verify_single_crate(
         .with_crate_budgets(all_budgets.clone())
         .with_dep_abi_hashes(proof_context);
 
-    let report = verifier.verify_program_with_crate_cache(&cache, use_cache);
+    let report = verifier.verify_crate_scheduled(&cache, use_cache, scheduler);
 
     // Filter out diagnostics emitted only for upstream empty-body pub fn stubs (which were
     // already verified in full in their own earlier DAG wave).
@@ -553,11 +578,13 @@ fn verify_single_crate(
     }
     let mut instantiated = pipeline::instantiated_templates(&program);
     instantiated.extend(modular_verified);
+    pipeline::order_diagnostics(&mut own_diags);
     let result = CrateVerifyResult {
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
         functions_verified: report.total_functions,
         cache_hits: report.cached_hits,
+        fresh_queries: modular_queries + report.fresh_queries,
         proven_obligations: report.proven_obligations,
         eliminated_bounds_checks: report.eliminated_bounds_checks,
         eliminated_div_checks: report.eliminated_div_checks,
@@ -602,11 +629,11 @@ pub fn verify_workspace_crates(
     ws: &ResolvedWorkspace,
     selected: &[String],
     target: &str,
-    jobs: usize,
+    scheduler: &Scheduler,
     use_cache: bool,
 ) -> WorkspaceVerifySummary {
-    let cache = use_cache.then(|| ws.graph.root_dir.join(".wordcache"));
-    try_verify_workspace_crates(ws, selected, target, jobs, cache.as_deref())
+    let cache = crate::single::cache_root(use_cache);
+    try_verify_workspace_crates(ws, selected, target, scheduler, cache.as_deref())
         .unwrap_or_else(verification_io_error)
 }
 
@@ -614,50 +641,26 @@ pub(crate) fn try_verify_workspace_crates(
     ws: &ResolvedWorkspace,
     selected: &[String],
     target: &str,
-    jobs: usize,
+    scheduler: &Scheduler,
     cache_dir: Option<&Path>,
 ) -> Result<WorkspaceVerifySummary, String> {
     let t_total = Instant::now();
     let all_budgets = collect_all_budgets(ws);
     let waves = build_dag_waves(selected, ws);
     let mut by_name: BTreeMap<String, CrateVerifyResult> = BTreeMap::new();
-    let verify = |cname: &str| verify_single_crate(ws, cname, target, &all_budgets, cache_dir);
-    for wave in &waves {
-        if jobs <= 1 || wave.len() <= 1 {
-            for cname in wave {
-                let res = verify(cname)?;
-                by_name.insert(res.crate_name.clone(), res);
-            }
-        } else {
-            let worker_count = jobs.min(wave.len());
-            let next_idx = AtomicUsize::new(0);
-            let collected = Mutex::new(Vec::with_capacity(wave.len()));
-
-            std::thread::scope(|s| {
-                for _ in 0..worker_count {
-                    let worker = || loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= wave.len() {
-                            break;
-                        }
-                        let res = verify(&wave[idx]);
-                        collected.lock().expect("verification results").push(res);
-                    };
-                    stack::compiler_thread()
-                        .spawn_scoped(s, worker)
-                        .map_err(|e| format!("cannot start a verification worker: {e}"))?;
-                }
-                Ok::<_, String>(())
-            })?;
-
-            for result in collected.into_inner().expect("verification results") {
-                let res = result?;
-                by_name.insert(res.crate_name.clone(), res);
-            }
+    for wave in waves {
+        let weights: Vec<_> = wave
+            .iter()
+            .map(|name| ws.crates[name].verify_program.functions.len())
+            .collect();
+        for result in scheduler.batch(Phase::Crate, &weights, |i, worker| {
+            verify_single_crate(ws, &wave[i], target, &all_budgets, cache_dir, worker)
+        }) {
+            let res = result?;
+            by_name.insert(res.crate_name.clone(), res);
         }
     }
 
-    // Reassemble strictly in deterministic topological order (`selected`).
     let mut ordered = Vec::with_capacity(selected.len());
     for cname in selected {
         let res = by_name
@@ -712,11 +715,12 @@ fn select_crates_for_verify(
 fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
     let diags: Vec<String> = r.diagnostics.iter().map(diag_to_json).collect();
     format!(
-        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
         json_str(&r.crate_name),
         json_str(&r.abi_hash),
         r.functions_verified,
         r.cache_hits,
+        r.fresh_queries,
         r.proven_obligations,
         r.eliminated_bounds_checks,
         r.eliminated_div_checks,
@@ -878,7 +882,8 @@ fn cmd_ws_verify(args: &[String]) {
     let t0 = Instant::now();
     let t_parse = Instant::now();
     let loaded = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
-    let ws = loaded.ws;
+    let mut ws = loaded.ws;
+    prepare_verification(&mut ws);
     let std_used = loaded.std_used;
     let parse_us = t_parse.elapsed().as_micros();
 
@@ -891,7 +896,9 @@ fn cmd_ws_verify(args: &[String]) {
         }
     };
 
-    let summary = verify_workspace_crates(&ws, &selected, &target, jobs, use_cache);
+    let summary =
+        verify_workspace_crates(&ws, &selected, &target, &Scheduler::new(jobs), use_cache);
+    release_verification(&mut ws);
     let total_us = t0.elapsed().as_micros();
     let ok = summary.is_ok();
     let unverified = summary.unverified_generics();
@@ -913,7 +920,7 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "proven" } else { "rejected" }),
@@ -922,6 +929,7 @@ fn cmd_ws_verify(args: &[String]) {
             summary.results.len(),
             summary.total_functions(),
             summary.total_cache_hits(),
+            summary.results.iter().map(|r| r.fresh_queries).sum::<usize>(),
             summary.total_eliminated_bounds(),
             parse_us,
             summary.total_verify_us,
@@ -976,6 +984,54 @@ fn cmd_ws_verify(args: &[String]) {
     }
 }
 
+struct Assembled {
+    bytes: Vec<u8>,
+    header: Option<String>,
+    link_stats: crate::link::LinkStats,
+    link_exe: bool,
+    ir: word_ir_lower::CacheStats,
+    elapsed: u128,
+}
+
+enum AssemblyError {
+    Link(LinkError),
+    Linker(String),
+    Codegen(String),
+}
+
+impl AssemblyError {
+    fn exit(self, name: &str, agent_fmt: bool) -> ! {
+        let (status, code, message, hint) = match self {
+            Self::Link(LinkError::Pkg(e)) => {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+            Self::Link(LinkError::Rejected(diagnostics)) => {
+                crate::link::reject_link(&diagnostics, agent_fmt)
+            }
+            Self::Linker(message) => (2, "E_LINKER", message, OBJ_WORKFLOW_HINT),
+            Self::Codegen(message) => (
+                4,
+                "E_CODEGEN",
+                message,
+                "ensure all linked functions are supported by the selected target backend",
+            ),
+        };
+        emit_error(
+            agent_fmt,
+            code,
+            Some(name),
+            None,
+            None,
+            None,
+            None,
+            &message,
+            Some(hint),
+        );
+        process::exit(status);
+    }
+}
+
 struct BuildArtifactTelemetry {
     crate_name: String,
     target: String,
@@ -985,6 +1041,8 @@ struct BuildArtifactTelemetry {
     dce_removed_fns: usize,
     eliminated_bounds_checks: usize,
     cache_hits: usize,
+    fresh_queries: usize,
+    ir: word_ir_lower::CacheStats,
     parse_us: u128,
     verify_us: u128,
     codegen_us: u128,
@@ -1233,9 +1291,17 @@ fn cmd_ws_build(args: &[String]) {
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
     let t_parse = Instant::now();
-    let mut loads: BTreeMap<String, LoadedWorkspace> = BTreeMap::new();
-    for target in &targets {
-        let loaded = load_or_exit(Path::new(ws_dir), target, std_dir.as_deref(), agent_fmt);
+    let scheduler = Scheduler::new(jobs);
+    let prepared = scheduler.batch(Phase::Prepare, &vec![1; targets.len()], |i, _| {
+        load::workspace(Path::new(ws_dir), &targets[i], std_dir.as_deref())
+    });
+    let mut loads = BTreeMap::new();
+    for (target, result) in targets.iter().zip(prepared) {
+        let mut loaded = result.unwrap_or_else(|e| {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        });
+        prepare_verification(&mut loaded.ws);
         loads.insert(target.clone(), loaded);
     }
     let parse_us = t_parse.elapsed().as_micros();
@@ -1362,7 +1428,7 @@ fn cmd_ws_build(args: &[String]) {
             .filter(|c| needed_set.contains(*c))
             .cloned()
             .collect();
-        let summary = verify_workspace_crates(ws, &ordered_needed, target, jobs, use_cache);
+        let summary = verify_workspace_crates(ws, &ordered_needed, target, &scheduler, use_cache);
         if !summary.is_ok() {
             if agent_fmt {
                 let crates_json: Vec<String> = summary
@@ -1394,6 +1460,7 @@ fn cmd_ws_build(args: &[String]) {
             }
             process::exit(summary.failure_exit_code());
         }
+        release_verification(&mut loads.get_mut(target).expect("loaded target").ws);
         target_summaries.insert(target.clone(), summary);
     }
 
@@ -1417,86 +1484,80 @@ fn cmd_ws_build(args: &[String]) {
         .fold(Trust::default(), Trust::union)
         .with_unverified(&unverified);
 
-    for (bin_crate, target) in &plan {
-        let t_cg = Instant::now();
-        let ws = &loads[target].ws;
-        let (mut linked, link_stats) =
-            match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
-                Ok(v) => v,
-                Err(LinkError::Pkg(e)) => {
-                    emit_pkg_error(&e, agent_fmt);
-                    process::exit(2);
-                }
-                Err(LinkError::Io(message)) => {
-                    emit_error(
-                        agent_fmt,
-                        "E_IO",
-                        Some(bin_crate),
-                        None,
-                        None,
-                        None,
-                        None,
-                        &message,
-                        None,
-                    );
-                    process::exit(4);
-                }
-                Err(LinkError::Rejected(diagnostics)) => {
-                    crate::link::reject_link(&diagnostics, agent_fmt)
-                }
+    let weights: Vec<_> = plan
+        .iter()
+        .map(|(name, target)| {
+            let ws = &loads[target].ws;
+            ws.graph
+                .transitive_closure(name)
+                .expect("validated closure")
+                .iter()
+                .map(|dep| ws.crates[dep].resolved_program.functions.len())
+                .sum()
+        })
+        .collect();
+    let assembled: Vec<Result<Assembled, AssemblyError>> =
+        scheduler.batch(Phase::Assemble, &weights, |i, worker| {
+            let (bin_crate, target) = &plan[i];
+            let ws = &loads[target].ws;
+            let t_cg = Instant::now();
+            let (mut linked, link_stats) = linked_target_program(
+                ws,
+                bin_crate,
+                target,
+                is_apple_object_target(target),
+                worker,
+                use_cache,
+            )
+            .map_err(AssemblyError::Link)?;
+            let opt = if release {
+                word_ir_lower::OptLevel::Release
+            } else {
+                word_ir_lower::OptLevel::Fast
             };
-
-        let opt = if release {
-            word_ir_lower::OptLevel::Release
-        } else {
-            word_ir_lower::OptLevel::Fast
-        };
-        let link_exe = linker == Some(Linker::System)
-            && is_apple_object_target(target)
-            && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
-        if link_exe {
-            linked.select_executable_exports();
-        }
-        let module = lower_unit(&linked, opt);
-        if linker == Some(Linker::System) {
-            if let Err(msg) =
-                check_system_linker(target, module.as_ref().is_ok_and(|m| !m.externs.is_empty()))
-            {
-                emit_error(
-                    agent_fmt,
-                    "E_LINKER",
-                    Some(bin_crate),
-                    None,
-                    None,
-                    None,
-                    None,
-                    &msg,
-                    Some(OBJ_WORKFLOW_HINT),
-                );
-                process::exit(2);
+            let link_exe = linker == Some(Linker::System)
+                && is_apple_object_target(target)
+                && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+            if link_exe {
+                linked.select_executable_exports();
             }
-        }
-        let bytes = module.and_then(|m| compile_module_bytes(&linked, &m));
-        let bytes = match bytes {
-            Ok(b) => b,
-            Err(e) => {
-                emit_error(
-                    agent_fmt,
-                    "E_CODEGEN",
-                    Some(bin_crate),
-                    None,
-                    None,
-                    None,
-                    None,
-                    &e,
-                    Some(
-                        "ensure all linked functions are supported by the selected target backend",
-                    ),
-                );
-                process::exit(4);
+            let module = lower_unit(&linked, opt);
+            if linker == Some(Linker::System) {
+                check_system_linker(
+                    target,
+                    module.as_ref().is_ok_and(|(m, _)| !m.externs.is_empty()),
+                )
+                .map_err(AssemblyError::Linker)?;
             }
-        };
-
+            let (module, ir) = module.map_err(AssemblyError::Codegen)?;
+            let bytes = compile_module_bytes(&linked, &module).map_err(AssemblyError::Codegen)?;
+            let header = is_apple_object_target(target)
+                .then(|| c_header_source(&linked.header_program(), bin_crate));
+            Ok(Assembled {
+                bytes,
+                header,
+                link_stats,
+                link_exe,
+                ir,
+                elapsed: t_cg.elapsed().as_micros(),
+            })
+        });
+    let ready: Vec<_> = assembled
+        .into_iter()
+        .zip(&plan)
+        .map(|(result, (name, _))| result.unwrap_or_else(|err| err.exit(name, agent_fmt)))
+        .collect();
+    for ((bin_crate, target), artifact) in plan.iter().zip(ready) {
+        let Assembled {
+            bytes,
+            header,
+            link_stats,
+            link_exe,
+            ir,
+            elapsed,
+        } = artifact;
+        let ws = &loads[target].ws;
+        let t_cg = Instant::now();
         let mut out_path = resolve_artifact_output_path(
             &ws.graph.root_dir,
             out_opt.as_deref(),
@@ -1556,10 +1617,8 @@ fn cmd_ws_build(args: &[String]) {
                 process::exit(4);
             }
         };
-        if is_apple_object_target(target) {
-            if let Err(e) =
-                write_sibling_c_header(&header_base, &linked.header_program(), bin_crate)
-            {
+        if let Some(header) = header {
+            if let Err(e) = write_header(&header_base, header) {
                 emit_error(
                     agent_fmt,
                     "E_IO",
@@ -1597,7 +1656,7 @@ fn cmd_ws_build(args: &[String]) {
         }
 
         let sha256 = sha256_hex(&bytes);
-        let link_and_codegen_us = t_cg.elapsed().as_micros();
+        let link_and_codegen_us = elapsed + t_cg.elapsed().as_micros();
 
         // Aggregate verification stats for this binary's dependency closure.
         let closure: BTreeSet<String> = ws
@@ -1606,22 +1665,25 @@ fn cmd_ws_build(args: &[String]) {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let (eliminated_bounds_checks, cache_hits, crate_verify_us) = target_summaries
-            .get(target)
-            .map(|s| {
-                let mut b = 0usize;
-                let mut h = 0usize;
-                let mut v = 0u128;
-                for r in &s.results {
-                    if closure.contains(&r.crate_name) {
-                        b += r.eliminated_bounds_checks;
-                        h += r.cache_hits;
-                        v += r.verify_us;
+        let (eliminated_bounds_checks, cache_hits, fresh_queries, crate_verify_us) =
+            target_summaries
+                .get(target)
+                .map(|s| {
+                    let mut b = 0usize;
+                    let mut h = 0usize;
+                    let mut v = 0u128;
+                    let mut q = 0usize;
+                    for r in &s.results {
+                        if closure.contains(&r.crate_name) {
+                            b += r.eliminated_bounds_checks;
+                            h += r.cache_hits;
+                            q += r.fresh_queries;
+                            v += r.verify_us;
+                        }
                     }
-                }
-                (b, h, v)
-            })
-            .unwrap_or((0, 0, 0));
+                    (b, h, q, v)
+                })
+                .unwrap_or_default();
 
         let (verify_us, codegen_us) = link_stats.timings(crate_verify_us, link_and_codegen_us);
         artifacts.push(BuildArtifactTelemetry {
@@ -1633,6 +1695,8 @@ fn cmd_ws_build(args: &[String]) {
             dce_removed_fns: link_stats.functions_removed,
             eliminated_bounds_checks,
             cache_hits,
+            fresh_queries: fresh_queries + link_stats.fresh_queries,
+            ir,
             parse_us,
             verify_us,
             codegen_us,
@@ -1645,7 +1709,7 @@ fn cmd_ws_build(args: &[String]) {
             .iter()
             .map(|a| {
                 format!(
-                    "{{\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    "{{\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
                     json_str(&a.crate_name),
                     json_str(&a.target),
                     json_str(&a.output),
@@ -1654,6 +1718,8 @@ fn cmd_ws_build(args: &[String]) {
                     a.dce_removed_fns,
                     a.eliminated_bounds_checks,
                     a.cache_hits,
+                    a.fresh_queries,
+                    a.ir.lower_hits, a.ir.lower_runs, a.ir.opt_hits, a.ir.opt_runs,
                     a.parse_us,
                     a.verify_us,
                     a.codegen_us,

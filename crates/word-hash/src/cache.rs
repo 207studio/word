@@ -3,7 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fs, io};
 
-use crate::SCHEMA_VERSION;
+use crate::record;
+
+pub const DOMAIN_PROOF: &str = "WORD_PROOF_3";
+
+fn manual_key(hash: &str) -> String {
+    record::digest("WORD_MANUAL_3", &[hash.as_bytes()])
+}
 
 pub(crate) static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -19,6 +25,7 @@ impl Drop for LockFileGuard {
 
 pub struct ProofCache {
     pub(crate) path: String,
+    root: PathBuf,
     verified_hashes: BTreeSet<String>,
 }
 
@@ -28,34 +35,30 @@ impl ProofCache {
             .join("proofs.db")
             .to_string_lossy()
             .into_owned();
-        let mut verified_hashes = BTreeSet::new();
-        if let Ok(content) = fs::read_to_string(&path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    verified_hashes.insert(trimmed.to_string());
-                }
-            }
-        }
         Self {
+            root: PathBuf::from(cache_dir),
             path,
-            verified_hashes,
+            verified_hashes: BTreeSet::new(),
         }
+    }
+
+    pub fn record_root(&self) -> &Path {
+        &self.root
     }
 
     pub fn is_verified(&self, hash: &str) -> bool {
         self.verified_hashes.contains(hash)
+            || record::read(&self.root, DOMAIN_PROOF, &manual_key(hash), hash.as_bytes()).is_some()
     }
 
     pub fn mark_verified(&mut self, hash: String) {
         self.verified_hashes.insert(hash);
     }
 
-    /// Saves the merged proof cache atomically while holding an exclusive lockfile.
-    ///
-    /// Fail-closed: if the lockfile cannot be acquired after retries, returns `Err`
-    /// without touching `proofs.db`.
     pub fn save(&self) -> io::Result<()> {
+        if self.verified_hashes.is_empty() {
+            return Ok(());
+        }
         if let Some(parent) = Path::new(&self.path).parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -109,26 +112,15 @@ impl ProofCache {
         }
         let _guard = LockFileGuard { path: lock_path };
 
-        let mut merged = self.verified_hashes.clone();
-        if let Ok(existing) = fs::read_to_string(&self.path) {
-            for line in existing.lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    merged.insert(t.to_string());
-                }
-            }
-        }
-
-        let data = merged.into_iter().collect::<Vec<_>>().join("\n");
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = format!("{}.tmp.{}.{}", self.path, std::process::id(), seq);
-        if let Err(e) = fs::write(&tmp, data) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
+        for hash in &self.verified_hashes {
+            record::write(
+                &self.root,
+                DOMAIN_PROOF,
+                &manual_key(hash),
+                hash.as_bytes(),
+                [0; 3],
+                &[],
+            )?;
         }
         Ok(())
     }
@@ -153,6 +145,7 @@ fn is_safe_path_segment(s: &str) -> bool {
 pub struct CrateProofCache {
     crate_name: String,
     crate_dir: PathBuf,
+    root: PathBuf,
 }
 
 impl CrateProofCache {
@@ -160,6 +153,7 @@ impl CrateProofCache {
         let crate_name = crate_name.into();
         let crate_dir = cache_dir.as_ref().join("crates").join(&crate_name);
         Self {
+            root: cache_dir.as_ref().into(),
             crate_name,
             crate_dir,
         }
@@ -182,9 +176,22 @@ impl CrateProofCache {
         Some(self.crate_dir.join(format!("{}.ok", proof_hash)))
     }
 
+    pub fn record_root(&self) -> Option<&Path> {
+        is_safe_path_segment(&self.crate_name).then_some(&self.root)
+    }
+
     pub fn is_verified(&self, proof_hash: &str) -> bool {
         match self.entry_path(proof_hash) {
-            Some(path) => path.is_file(),
+            Some(path) => {
+                path.is_file()
+                    && record::read(
+                        &self.crate_dir,
+                        DOMAIN_PROOF,
+                        &manual_key(proof_hash),
+                        proof_hash.as_bytes(),
+                    )
+                    .is_some()
+            }
             None => false,
         }
     }
@@ -201,12 +208,19 @@ impl CrateProofCache {
                 ),
             )
         })?;
-        fs::create_dir_all(&self.crate_dir)?;
+        record::write(
+            &self.crate_dir,
+            DOMAIN_PROOF,
+            &manual_key(proof_hash),
+            proof_hash.as_bytes(),
+            [0; 3],
+            &[],
+        )?;
 
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".tmp.{}.{}.{}", std::process::id(), seq, proof_hash);
         let tmp_path = self.crate_dir.join(tmp_name);
-        if let Err(e) = fs::write(&tmp_path, format!("{}\n", SCHEMA_VERSION)) {
+        if let Err(e) = fs::write(&tmp_path, manual_key(proof_hash)) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
@@ -231,7 +245,13 @@ impl CrateProofCache {
                 e.path()
                     .extension()
                     .and_then(|ext| ext.to_str())
-                    .map(|ext| ext == "ok")
+                    .map(|ext| {
+                        ext == "ok"
+                            && e.path()
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|hash| self.is_verified(hash))
+                    })
                     .unwrap_or(false)
             })
             .count()

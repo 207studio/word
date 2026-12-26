@@ -1,3 +1,4 @@
+pub mod record;
 pub mod sha256;
 pub use sha256::{sha256_bytes, sha256_hex, Sha256};
 
@@ -14,15 +15,18 @@ mod index;
 mod proof;
 mod refs;
 mod sealed;
+mod semantic;
 mod stmt;
 
 pub use abi::{cap_policy_hash, crate_abi_hash};
 pub use builtins::is_builtin_callee;
-pub use cache::{CrateProofCache, ProofCache};
+pub use cache::{CrateProofCache, ProofCache, DOMAIN_PROOF};
 pub use contract::{contract_hash, extern_contract_hash};
 pub use expr::collect_fn_callees;
+pub use hasher::DomainHasher;
 pub use index::ProgramIndex;
 pub use proof::{proof_unit_hash, proof_unit_hash_v2, target_data_model, ProofUnitContext};
+pub use semantic::{DependencyKind, ProofBody, ProofInputs};
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.

@@ -52,19 +52,23 @@ impl<'a> UnitCx<'_, 'a> {
         if !self.discovery_query() {
             return Err(ProveErr::Unknown("loop discovery budget".into()));
         }
+        self.fresh_queries.set(self.fresh_queries.get() + 1);
         let config = SolverConfig::default();
         let outcome = word_verify_logic::prove(conds, &self.definitions, goal, &config);
         if outcome.is_ok() || self.theory.borrow().is_empty() {
             return outcome;
         }
-        word_verify_logic::prove::bounded(
+        let bounded = word_verify_logic::prove::bounded(
             conds,
             &self.definitions,
             goal,
             config,
             &self.theory.borrow(),
-        )
-        .unwrap_or(outcome)
+        );
+        if bounded.is_some() {
+            self.fresh_queries.set(self.fresh_queries.get() + 1);
+        }
+        bounded.unwrap_or(outcome)
     }
 
     pub(crate) fn mentions_float_atom(&self, conds: &Facts, goal: &Formula) -> bool {

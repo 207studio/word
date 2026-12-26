@@ -236,6 +236,7 @@ impl<'a> UnitCx<'_, 'a> {
                 };
 
                 let mut cx = UnitCx::new(self.frozen);
+                cx.fresh_queries = self.fresh_queries.clone();
                 cx.verify_liskov_method(iface, im, imp, impl_fn, &ty_subst);
                 self.diagnostics.extend(cx.diagnostics);
             }

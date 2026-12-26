@@ -1533,9 +1533,15 @@ fn file_and_crate_selection_preserve_foreign_drop_instances() {
         assert_eq!(v.hir_fallbacks(), 0);
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
         assert_eq!(report.total_functions, 2);
-        assert_eq!(
+        let mut plain = program.clone();
+        plain.drops[0].mono_origin = None;
+        let regular = Verifier::new(&plain)
+            .with_cap_policy(policy.clone())
+            .verify_program_with_crate_cache(&CrateProofCache::new(&dir, "dep"), false);
+        assert!(regular.diagnostics.is_empty(), "{:?}", regular.diagnostics);
+        assert_ne!(
             report.proof_hashes["dep::drop$dep$Boxed"],
-            "42d91fed99e2ba0ea91665a33c8462dfe9fb881779f3319b261e31dc5fd99db1"
+            regular.proof_hashes["dep::drop$dep$Boxed"]
         );
         assert_eq!(
             report.proof_hashes["dep::inst"],
@@ -3528,3 +3534,5 @@ fn test_phase1_real_linear_os_handles() {
         rep_clean.diagnostics
     );
 }
+
+mod incremental;

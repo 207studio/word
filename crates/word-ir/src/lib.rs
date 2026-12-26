@@ -4,6 +4,7 @@ pub mod fmt;
 pub mod ir;
 pub mod layout;
 pub mod regalloc;
+pub mod reloc;
 pub mod verify;
 
 pub use fmt::format_module;

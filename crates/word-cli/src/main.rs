@@ -1,6 +1,7 @@
 mod audit;
 mod fix;
 mod fmt;
+mod fragments;
 mod json;
 mod link;
 mod load;
@@ -9,6 +10,7 @@ mod merge;
 mod pipeline;
 mod run;
 mod scan;
+mod scheduler;
 mod single;
 mod source;
 mod stack;
@@ -66,10 +68,10 @@ impl LoadError {
 fn usage() {
     eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
     eprintln!("Usage:");
-    eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
-    eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!(
         "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]"
     );
@@ -548,6 +550,7 @@ fn cmd_ir(args: &[String]) {
             target: &target,
             std_dir: std_dir.as_deref(),
             use_cache: false,
+            jobs: crate::ws::default_jobs(),
             link: true,
             export_pub: false,
         },
@@ -1068,6 +1071,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut file: Option<String> = None;
     let mut format_agent = false;
     let mut use_cache = true;
+    let mut jobs = ws::default_jobs();
     let mut out_path = String::from("a.word.out");
     let mut out_explicit = false;
     let mut target = String::from("linux-x64");
@@ -1127,6 +1131,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--jobs=") {
+            jobs = ws::parse_jobs(value, agent_fmt_early);
+        } else if arg == "--jobs" {
+            i += 1;
+            jobs = ws::parse_jobs(args.get(i).map_or("", String::as_str), agent_fmt_early);
         } else if arg == "--no-cache" {
             use_cache = false;
         } else if cmd == "run" && arg == "--interp" {
@@ -1388,6 +1397,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         target: &target,
         std_dir: std_dir.as_deref(),
         use_cache,
+        jobs,
         link: cmd != "verify",
         export_pub: emit_obj || (ws::is_apple_object_target(&target) && cmd == "build"),
     };
@@ -1407,11 +1417,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 json_str(&target),
                 report.total_functions,
                 report.cached_hits,
+                report.fresh_queries,
                 report.proven_obligations,
                 report.eliminated_bounds_checks,
                 report.eliminated_div_checks,
@@ -1473,13 +1484,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let opts = word_ir_lower::LowerOptions {
         keep_pub_exports: elf_object || target == "wasm32" || ws::is_apple_object_target(&target),
     };
-    let module = if debug {
-        unit.to_ir_with_lines(opts, opt)
-    } else {
-        unit.to_ir(opts, opt)
-    };
+    let module = unit.emit(opts, opt, debug);
     if linker == Some(Linker::System) {
-        let has_externs = module.as_ref().is_ok_and(|m| !m.externs.is_empty());
+        let has_externs = module.as_ref().is_ok_and(|(m, _)| !m.externs.is_empty());
         let checked = check_system_linker(&target, has_externs).and_then(|()| {
             if can_link_apple(&target) && !has_main {
                 Err(
@@ -1505,7 +1512,18 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             process::exit(2);
         }
     }
-    let compiled = module.and_then(|module| {
+    let debug_field = if debug && format_agent {
+        module
+            .as_ref()
+            .map(|(ir, _)| {
+                let key = fragments::debug_key(ir, &source_map, &target);
+                format!("\"debug_key\": {}, ", json_str(&key))
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let compiled = module.and_then(|(module, stats)| {
         if debug {
             let info = word_ir::debug::DebugInfo::new(program, &source_map);
             word_codegen::compile_ir_with_debug(&module, &target, &info)
@@ -1515,8 +1533,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         } else {
             ws::compile_module_bytes(&unit, &module).map(Artifact::Bytes)
         }
+        .map(|artifact| (artifact, stats))
     });
-    let artifact = match compiled {
+    let (artifact, ir) = match compiled {
         Ok(b) => b,
         Err(e) => {
             emit_error(
@@ -1687,7 +1706,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{}{debug_field}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 release,
                 json_str(&target),
@@ -1696,6 +1715,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 json_str(&sha256),
                 report.total_functions,
                 report.cached_hits,
+                report.fresh_queries,
+                ir.lower_hits, ir.lower_runs, ir.opt_hits, ir.opt_runs,
                 report.hir_fallbacks,
                 report.proven_obligations,
                 report.eliminated_bounds_checks,

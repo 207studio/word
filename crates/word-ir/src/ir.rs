@@ -576,7 +576,7 @@ pub struct BasicBlock {
     pub term: Terminator,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrFunc {
     pub id: FuncId,
     pub name: String,

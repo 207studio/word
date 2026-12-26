@@ -117,6 +117,7 @@ impl Diagnostic {
 pub struct VerifyReport {
     pub total_functions: usize,
     pub cached_hits: usize,
+    pub fresh_queries: usize,
     pub proven_obligations: usize,
     pub eliminated_bounds_checks: usize,
     pub eliminated_div_checks: usize,

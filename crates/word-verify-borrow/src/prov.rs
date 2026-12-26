@@ -443,6 +443,79 @@ pub struct Placement {
 pub type Placements = BTreeMap<String, Placement>;
 
 impl Placement {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        fn number(out: &mut Vec<u8>, value: usize) {
+            out.extend_from_slice(&(value as u64).to_le_bytes());
+        }
+
+        fn text(out: &mut Vec<u8>, value: &str) {
+            number(out, value.len());
+            out.extend_from_slice(value.as_bytes());
+        }
+
+        fn place(out: &mut Vec<u8>, index: usize, path: &str) {
+            number(out, index);
+            text(out, path);
+        }
+
+        fn places(out: &mut Vec<u8>, set: &BTreeSet<(usize, String)>) {
+            number(out, set.len());
+            for (index, path) in set {
+                place(out, *index, path);
+            }
+        }
+
+        fn slot(out: &mut Vec<u8>, slot: &OutSlot) {
+            number(out, slot.len());
+            for (source, dead) in slot {
+                match source {
+                    Outside::Zero => out.push(0),
+                    Outside::Entry(index, path) => {
+                        out.push(1);
+                        place(out, *index, path);
+                    }
+                    Outside::Fresh(id) => {
+                        out.push(2);
+                        out.extend_from_slice(&id.to_le_bytes());
+                    }
+                }
+                out.push(u8::from(*dead));
+            }
+        }
+
+        let Self {
+            kills,
+            uses,
+            exits,
+            rets,
+            cells,
+        } = self;
+        let mut out = Vec::new();
+        number(&mut out, kills.len());
+        for ((index, path), guards) in kills {
+            place(&mut out, *index, path);
+            places(&mut out, guards);
+        }
+        places(&mut out, uses);
+        number(&mut out, exits.len());
+        for ((index, path), value) in exits {
+            place(&mut out, *index, path);
+            slot(&mut out, value);
+        }
+        number(&mut out, rets.len());
+        for (path, value) in rets {
+            text(&mut out, path);
+            slot(&mut out, value);
+        }
+        number(&mut out, cells.len());
+        for ((index, path, field), value) in cells {
+            place(&mut out, *index, path);
+            text(&mut out, field);
+            slot(&mut out, value);
+        }
+        out
+    }
+
     pub(crate) fn coarsen(&mut self) {
         while self.kills.len() > KILL_LIMIT {
             let deepest = self

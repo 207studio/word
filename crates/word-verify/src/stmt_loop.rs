@@ -80,6 +80,9 @@ impl<'a> UnitCx<'_, 'a> {
             self.discovery.remember(stmt, &plan);
             plan
         };
+        if !self.discovery.in_trial() {
+            self.accepted_plans.push(plan.digest(self, st));
+        }
         let outer = std::mem::take(&mut self.rejected);
         let returns = self.check_loop(&context, st, Rc::new(plan));
         self.rejected = outer;
@@ -128,7 +131,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if trial.rejected.is_empty() {
                     break;
                 }
-                if removals == 8 {
+                if removals == crate::loop_plan::REMOVALS {
                     return baseline();
                 }
                 plan.prune(&trial.rejected);

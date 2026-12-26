@@ -79,6 +79,7 @@ pub(crate) fn collect_type_bound_refs(bounds: &[(String, Vec<Bound>)], refs: &mu
 /// Collected references from a function's signature, contracts, and body.
 #[derive(Default)]
 pub(crate) struct SymbolRefs {
+    pub(crate) owners: BTreeSet<String>,
     pub(crate) has_closure: bool,
     pub(crate) callees: BTreeSet<String>,
     pub(crate) types: BTreeSet<String>,

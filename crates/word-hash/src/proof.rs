@@ -77,7 +77,7 @@ impl<'a> ProgramIndex<'a> {
                 h.write_tag("CLOSURE_PLANS");
                 h.write_u64(sites.len() as u64);
                 for site in sites {
-                    hash_plan(&mut h, site, &mut refs);
+                    hash_plan(&mut h, site, &mut refs, |id| u64::from(id.0));
                 }
             } else {
                 h.write_tag("UNRESOLVED_CLOSURES");
@@ -139,7 +139,12 @@ impl<'a> ProgramIndex<'a> {
     }
 }
 
-fn hash_plan(h: &mut DomainHasher, plan: &word_hir::ClosurePlan, refs: &mut SymbolRefs) {
+pub(crate) fn hash_plan(
+    h: &mut DomainHasher,
+    plan: &word_hir::ClosurePlan,
+    refs: &mut SymbolRefs,
+    mut local: impl FnMut(word_hir::LocalId) -> u64,
+) {
     use crate::canon::{hash_effects, hash_strs, hash_type, hash_types};
     use crate::refs::collect_type_refs;
     h.write_str(&plan.key.owner_template);
@@ -158,7 +163,7 @@ fn hash_plan(h: &mut DomainHasher, plan: &word_hir::ClosurePlan, refs: &mut Symb
     h.write_str(&plan.body_definition);
     h.write_u64(plan.captures.len() as u64);
     for capture in &plan.captures {
-        h.write_u64(u64::from(capture.source.root.0));
+        h.write_u64(local(capture.source.root));
         h.write_u64(capture.source.fields.len() as u64);
         for index in &capture.source.fields {
             h.write_u64(*index as u64);

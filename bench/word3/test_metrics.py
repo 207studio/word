@@ -12,6 +12,46 @@ import word3_metrics as metrics
 
 
 class MetricsTests(unittest.TestCase):
+    def test_cache_comparisons_preserve_semantics(self):
+        cold = dict(jobs=1, trust_assumptions=[], crates=[dict(cache_hits=0, fresh_queries=8,
+                    verify_us=300, proven_obligations=4, diagnostics=[], lower_runs=5)])
+        warm = dict(cold, jobs=2, crates=[dict(cold["crates"][0], cache_hits=4, fresh_queries=0,
+                    verify_us=50, lower_runs=0)])
+        expected = metrics.cache_semantics(cold, None)
+        self.assertEqual(expected, metrics.cache_semantics(warm, None))
+        for field, value in (("proven_obligations", 0), ("diagnostics", [{"code": "E_PROOF_UNKNOWN"}])):
+            changed = dict(warm, crates=[warm["crates"][0] | {field: value}])
+            self.assertNotEqual(expected, metrics.cache_semantics(changed, None))
+        self.assertNotEqual(expected, metrics.cache_semantics(dict(warm, trust_assumptions=["ffi"]), None))
+
+    def test_stage8_keeps_capture_immutable_and_requires_contract_hit(self):
+        graph, _ = metrics.product_graph(metrics.ROOT)
+        frozen = {"packages": sorted(set(graph) - metrics.VERIFIER_LEAVES)}
+        candidate = {"packages": sorted(graph)}
+        for state, hits, old in (("cold", 0, 2), ("warm", 3, 0), ("body", 2, 1), ("contract", 0, 2)):
+            key = f"edit-{state}"
+            frozen[key] = dict(result=dict(cache_hits=hits, proven_obligations=old))
+            candidate[key] = dict(result=dict(cache_hits=1 if state == "contract" else hits,
+                                              proven_obligations=2, fresh_queries=2 - min(hits, 2)))
+        before = metrics.canonical(frozen)
+        metrics.compare_baseline(frozen, candidate)
+        self.assertEqual(before, metrics.canonical(frozen))
+        for state in ("warm", "body", "contract"):
+            key = f"edit-{state}"
+            with self.subTest(state=state), self.assertRaises(metrics.Gate):
+                metrics.compare_baseline(frozen, candidate | {key: frozen[key]})
+
+    def test_measurements_require_five_positive_trials_and_report_overlap(self):
+        samples = {side: [dict.fromkeys(("wall_ns", "compiler_ns", "compiler_share", "peak_rss_bytes"), n)
+                          for n in values] for side, values in (("baseline", [8, 4, 6, 5, 7]),
+                                                               ("candidate", [1, 3, 2, 5, 4]))}
+        wall = metrics.compare_samples(samples)["wall_ns"]
+        self.assertEqual(wall["baseline"], dict(median=6, min=4, max=8))
+        self.assertEqual((wall["baseline_over_candidate"], wall["ranges"]), (2, "overlap"))
+        for values in ([1, 2, 3, 4], [0, 2, 3, 4, 5]):
+            with self.assertRaises(metrics.Gate):
+                metrics.distribution(values)
+
     def invoke(self, out, *args):
         return subprocess.run([sys.executable, metrics.__file__, *args, "--out", out],
                               capture_output=True, text=True, timeout=60)
