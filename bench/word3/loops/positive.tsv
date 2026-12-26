@@ -1,0 +1,119 @@
+file	owner	ordinal	path	line	col	start	end	guard	clause	kind	from	to	predicate	sha256
+examples/collections_test.word	test_growth_and_indices	1	1	99	5	3489	3880	i < 257	1	inv	3511	3533	i >= 0 && i <= 257	c2980e259c84f04fb7f359b56755fee79515b06c1b6a8975c081fed52427fcca
+examples/collections_test.word	test_growth_and_indices	1	1	99	5	3489	3880	i < 257	2	dec	3542	3553	257 - i	d140f019fb89589e100156ec29736a3cad4b0268f9a93c4e362be40f0cde8dc4
+examples/collections_test.word	test_growth_and_indices	2	2	120	5	4308	4901	j < 256	1	inv	4330	4368	j >= 0 && j <= 256 && m . len == 256	13366af2c05611bc8a746f93f4bdeaa1819cea4019bf90274074feca1e64a572
+examples/collections_test.word	test_growth_and_indices	2	2	120	5	4308	4901	j < 256	2	dec	4377	4388	256 - j	85642da208a2216fab356d66dcfafc1d7b06b63e5cc2b9e1d447396bbd358fc5
+examples/collections_test.word	test_owned_growth	1	1	151	5	5454	5806	i < 32	1	inv	5475	5496	i >= 0 && i <= 32	48ce85c81d09a2e83426f80bb10fa7ef4a7466028f389279ef2bb3c043af2655
+examples/collections_test.word	test_owned_growth	1	1	151	5	5454	5806	i < 32	2	dec	5505	5515	32 - i	36caa673496260c7c5faf4cb31d6c25bdfe9e99ef7b42f027806152d5e0fedb5
+examples/collections_test.word	test_owned_growth	2	2	173	5	6201	6514	j < 31	1	inv	6222	6261	j >= 0 && j <= 31 && rows . len == 31	42302619d53a9abdd409120d218a7c353e53449d9e29d3a34af6bc7771b1dfce
+examples/collections_test.word	test_owned_growth	2	2	173	5	6201	6514	j < 31	2	dec	6270	6280	31 - j	32a109bf9c460820d176d8cf75bf953574793bb4851d0f51704d8ab7a01d7266
+examples/collections_test.word	test_unsigned_collisions	1	1	212	5	7517	8009	i < 3	1	inv	7537	7571	i >= 0 && i <= 3 && m . len == 3	6811042ac65f67611c265f1864cac398b7b86f70d48b12e647e3a51fd1c5e051
+examples/collections_test.word	test_unsigned_collisions	1	1	212	5	7517	8009	i < 3	2	dec	7580	7589	3 - i	ba2a6a479893ec9f2ea95b9629e9478afd832892ee1e06fa49db30777c4cd7d0
+examples/collections_test.word	test_owned_collisions	1	1	253	5	9068	9587	i < 2	1	inv	9088	9122	i >= 0 && i <= 2 && m . len == 2	b0d89b9631a626be998e387f4cbe271ccc63cf1d1bc1d95cfd5ef991a03afec0
+examples/collections_test.word	test_owned_collisions	1	1	253	5	9068	9587	i < 2	2	dec	9131	9140	2 - i	321f5193973dd11f42ec9c339f783b0ec5220777b60156659861a7b4f1ff2f97
+examples/collections_test.word	test_probe_chains_after_repeated_removals	1	1	290	5	10481	10629	n < 128	1	inv	10503	10546	n >= 0 && n <= 128 && expected . len == n	17ce8e5a9e1faa7938d45040d39f4114f2cd282d8333af9160595dc5a659c7cf
+examples/collections_test.word	test_probe_chains_after_repeated_removals	1	1	290	5	10481	10629	n < 128	2	dec	10555	10566	128 - n	5fbcd6d73dc02dcb58c6c418372d1af24e496fd09221f36ce3561a36a076f527
+examples/collections_test.word	test_probe_chains_after_repeated_removals	2	2	300	5	10714	11459	step < 2048	1	inv	10740	10792	step >= 0 && step <= 2048 && expected . len == 128	bfc60800a13fb8d8b0f226e2f0f00cdc436b6aaded67e2b451571b01b10ae190
+examples/collections_test.word	test_probe_chains_after_repeated_removals	2	2	300	5	10714	11459	step < 2048	2	dec	10801	10816	2048 - step	6754e20ff4db084301ccdfd509f312d93f5ac4015449d8c10762e9c906e963ab
+examples/collections_test.word	test_probe_chains_after_repeated_removals	3	3	320	5	11498	11803	i < 128	1	inv	11520	11593	i >= 0 && i <= 128 && expected . len == 128 && count >= 0 && count <= i	35f39c6131eb30e5faee956efc63bbdfd38c221cc2cd8e496a5302eab4002090
+examples/collections_test.word	test_probe_chains_after_repeated_removals	3	3	320	5	11498	11803	i < 128	2	dec	11602	11613	128 - i	bffe8a464913d13d759bd57000a341f210d42c9e9a08489925d87d8536ef02d4
+examples/ergonomic_parallel.word	sum_array	1	1	7	5	208	391	i < 4	1	inv	228	248	i >= 0 && i <= 4	862f0960b04f6504b78d1d186d5af17f2e427e6108d929e84854443713df8d2f
+examples/ergonomic_parallel.word	sum_array	1	1	7	5	208	391	i < 4	2	inv	257	312	total >= i * - 2147483648 && total <= i * 2147483647	3682cbbe003e0b6e459e33d260333ac77fcc4a3bc19d901e2d2c28867611ef80
+examples/ergonomic_parallel.word	sum_array	1	1	7	5	208	391	i < 4	3	dec	321	330	4 - i	b05135468ec5a9a866e8be8a857ddcb6a3009201fb5d70ad41192730c803c6ab
+examples/universal_app.word	find_first_over	1	1	28	5	865	1063	i < 5	1	inv	885	933	i >= 0 && i <= 5 && found >= - 1 && found < 5	ee10b24e1838147161310a89a2694f89a9a1b7c4518a271cd7f4355116a3e1f3
+examples/universal_app.word	find_first_over	1	1	28	5	865	1063	i < 5	2	dec	942	951	5 - i	55faf2034f9247cdb9c1c040df3dcf24639a0b1d1358ed5ef5acc63ec5ba3aff
+examples/v2_1_showcase.word	binary_search_half_open	1	1	24	5	593	932	lo < hi	1	inv	615	655	lo >= 0 && lo <= hi && hi <= arr . len	41e28976baf59e4052e1d8d934bd89d3c4d6d7ca3278f96c36e7b9fa924ff384
+examples/v2_1_showcase.word	binary_search_half_open	1	1	24	5	593	932	lo < hi	2	dec	664	675	hi - lo	d6d11dda47c1f686a8ee30a41433ab6de4f04a0be8c9bc5f6464bab3e4a75d36
+examples/verified_showcase.word	sum_to	1	1	37	5	887	1030	i < n	1	inv	907	960	i >= 0 && i <= n && acc >= 0 && acc <= i * 100000	f4588d74de7e61e3afaeae465de0ccd475c44714d3e97e4c0ff4715eb1a423a3
+examples/verified_showcase.word	sum_to	1	1	37	5	887	1030	i < n	2	dec	969	978	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+examples/verified_showcase.word	sum_arr5	1	1	52	5	1207	1390	i < 5	1	inv	1227	1247	i >= 0 && i <= 5	c90a12f4f5626ffce8b9e70988841db7f7a0ac8ab09e34faf552bbb7f2e9fb1c
+examples/verified_showcase.word	sum_arr5	1	1	52	5	1207	1390	i < 5	2	inv	1256	1311	total >= i * - 2147483648 && total <= i * 2147483647	3682cbbe003e0b6e459e33d260333ac77fcc4a3bc19d901e2d2c28867611ef80
+examples/verified_showcase.word	sum_arr5	1	1	52	5	1207	1390	i < 5	3	dec	1320	1329	5 - i	55faf2034f9247cdb9c1c040df3dcf24639a0b1d1358ed5ef5acc63ec5ba3aff
+bench/kernels/bsearch.word	search	1	1	14	5	258	498	lo < hi	1	inv	280	325	lo >= 0 && lo <= hi && hi <= slice . len ( s )	063c95eb7685738a1ca868a1f4f6a7fe6b17d0a24825a76e8f4e3a804480917e
+bench/kernels/bsearch.word	search	1	1	14	5	258	498	lo < hi	2	dec	334	345	hi - lo	d6d11dda47c1f686a8ee30a41433ab6de4f04a0be8c9bc5f6464bab3e4a75d36
+bench/kernels/bsearch.word	kernel	1	1	34	5	668	979	q < queries	1	inv	694	720	q >= 0 && q <= queries	646853093cf6dbb7b585fc28bce6f6e9f8f06cb55be1b296bbf95b21420d472a
+bench/kernels/bsearch.word	kernel	1	1	34	5	668	979	q < queries	2	dec	729	744	queries - q	1ca1029bf3d611e5e8e947d97953d3b266bacbf59e7b3d5e2d8120334b3d44ea
+bench/kernels/bsearch.word	main	1	1	54	5	1209	1343	i < count	1	inv	1233	1257	i >= 0 && i <= count	d0a25079bd340ce116afd7d9648f83794d481978af2dba9cc1bc143b3a88af3c
+bench/kernels/bsearch.word	main	1	1	54	5	1209	1343	i < count	2	dec	1266	1279	count - i	bba9ed9b13c5edbb60c8de4a32adcfefc9990b83178710a82e02d3052fcf9f31
+bench/kernels/collections.word	kernel	1	1	16	5	303	499	i < count	1	inv	327	351	i >= 0 && i <= count	d0a25079bd340ce116afd7d9648f83794d481978af2dba9cc1bc143b3a88af3c
+bench/kernels/collections.word	kernel	1	1	16	5	303	499	i < count	2	dec	360	373	count - i	bba9ed9b13c5edbb60c8de4a32adcfefc9990b83178710a82e02d3052fcf9f31
+bench/kernels/collections.word	kernel	2	2	26	5	597	818	j < count	1	inv	621	645	j >= 0 && j <= count	aa8667049403ffe591a96c7b546b1929b6c2e839c148342ccd9bf126c1bdd368
+bench/kernels/collections.word	kernel	2	2	26	5	597	818	j < count	2	dec	654	667	count - j	168d19f9a8489cdabe006eb92b7008ff8e8b0ecd945ad5447e6b3f22fbae2ef0
+bench/kernels/collections.word	kernel	3	3	36	5	842	1432	r < rounds	1	inv	867	892	r >= 0 && r <= rounds	c6886f633cea76a0b5206dbd617d72e59cf7b713b6f766e693653075e151fe96
+bench/kernels/collections.word	kernel	3	3	36	5	842	1432	r < rounds	2	dec	901	915	rounds - r	99a77ac9b2a21370337a0ae2c3b356ae2c5e40d6254cbd21853e17d926a49854
+bench/kernels/collections.word	kernel	4	3.4	41	9	953	1408	k < count	1	inv	981	1005	k >= 0 && k <= count	08871ffc8bc7a635fbd79aee50237c7f5accd18b71a54f0f90a60efa0969b4bc
+bench/kernels/collections.word	kernel	4	3.4	41	9	953	1408	k < count	2	dec	1018	1031	count - k	f2056b38b01a475de3c848d5f3336b814b33ec5f5a55f6175dda512ee3e0c2a7
+bench/kernels/hash_churn.word	scan	1	1	20	5	377	591	i < count	1	inv	401	425	i >= 0 && i <= count	d0a25079bd340ce116afd7d9648f83794d481978af2dba9cc1bc143b3a88af3c
+bench/kernels/hash_churn.word	scan	1	1	20	5	377	591	i < count	2	dec	434	447	count - i	bba9ed9b13c5edbb60c8de4a32adcfefc9990b83178710a82e02d3052fcf9f31
+bench/kernels/hash_churn.word	kernel	1	1	37	5	792	944	i < count	1	inv	816	840	i >= 0 && i <= count	d0a25079bd340ce116afd7d9648f83794d481978af2dba9cc1bc143b3a88af3c
+bench/kernels/hash_churn.word	kernel	1	1	37	5	792	944	i < count	2	dec	849	862	count - i	bba9ed9b13c5edbb60c8de4a32adcfefc9990b83178710a82e02d3052fcf9f31
+bench/kernels/hash_churn.word	kernel	2	2	46	5	979	1735	r < rounds	1	inv	1004	1029	r >= 0 && r <= rounds	c6886f633cea76a0b5206dbd617d72e59cf7b713b6f766e693653075e151fe96
+bench/kernels/hash_churn.word	kernel	2	2	46	5	979	1735	r < rounds	2	dec	1038	1052	rounds - r	99a77ac9b2a21370337a0ae2c3b356ae2c5e40d6254cbd21853e17d926a49854
+bench/kernels/hash_churn.word	kernel	3	2.3	51	9	1089	1358	j < count	1	inv	1117	1145	j >= 0 && j <= count + 1	e5ff86240c6f6b48ebe19e0047dd99d83d0b039f40156c6376244cb5ad7af19a
+bench/kernels/hash_churn.word	kernel	3	2.3	51	9	1089	1358	j < count	2	dec	1158	1175	count + 1 - j	70cf7060940d1a66ce913051b8ccaf2efd1db30eae38e9ec3d35847c84dd4b49
+bench/kernels/hash_churn.word	kernel	4	2.4	61	9	1423	1677	k < count	1	inv	1451	1479	k >= 0 && k <= count + 1	8665960bef137a582eaf0bab6cec1482f21da95f02d16ed4d5e616ad8945a0e4
+bench/kernels/hash_churn.word	kernel	4	2.4	61	9	1423	1677	k < count	2	dec	1492	1509	count + 1 - k	7ef6bf7392279f86a6c3dbc2721ff056f34aee77f8cbd801ea997f1eddabe626
+bench/kernels/sum.word	kernel	1	1	12	5	201	439	i < iters	1	inv	225	235	i >= 0	61a035d3f11ba2cef4cf4d8150546713e2df40604b5e9136e684d7341eec1c93
+bench/kernels/sum.word	kernel	1	1	12	5	201	439	i < iters	2	dec	244	257	iters - i	098b5c8c973abb32d0dce84c69cafe60dab645b6d0e16176c813749b41bbc47b
+std/word-std/crates/std-alloc/src/lib.word	drop RawBuf	1	1	13	5	311	475	i > 0	1	inv	331	359	i >= 0 && i <= self . init	bf4f5cd4160d44524c75d5a2d8c2f2106fef9620607855fb1c6f7f20a8608eed
+std/word-std/crates/std-alloc/src/lib.word	drop RawBuf	1	1	13	5	311	475	i > 0	2	dec	368	373	i	ee919a0a56ea722701d90cc632c10d119ee92e1e97a12bdc06a8a1839377b01b
+std/word-std/crates/std-alloc/src/lib.word	drop TableBuf	1	1	186	5	4943	5182	i > 0	1	inv	4963	4991	i >= 0 && i <= self . init	bf4f5cd4160d44524c75d5a2d8c2f2106fef9620607855fb1c6f7f20a8608eed
+std/word-std/crates/std-alloc/src/lib.word	drop TableBuf	1	1	186	5	4943	5182	i > 0	2	dec	5000	5005	i	ee919a0a56ea722701d90cc632c10d119ee92e1e97a12bdc06a8a1839377b01b
+std/word-std/crates/std-alloc/src/lib.word	shared_lock	1	1	516	5	14058	14124	atomic . cas ( s . ptr , 8 , 0 , 1 ) != 0	1	inv	14104	14112	true	6cda1569fe90abc07159490f6e69760ce8f395f938102f1b561ed63666b8390a
+std/word-std/crates/std-collections/src/lib.word	vec_clear	1	1	144	5	3218	3355	xs . buf . init > 0	1	inv	3248	3285	xs . len >= 0 && xs . cap == capacity	be51d4b6a8810ac88b3dd82f753646e680c645fd02bcb72722e8007ffdb2eb14
+std/word-std/crates/std-collections/src/lib.word	vec_clear	1	1	144	5	3218	3355	xs . buf . init > 0	2	dec	3294	3304	xs . len	ab6c061dd75ffb4a81193d72fbc1596d300507519889187db441ec47e8ba7a3f
+std/word-std/crates/std-collections/src/lib.word	vec_extend_bytes	1	1	170	5	3848	4055	i < n	1	inv	3868	3953	i >= 0 && i <= n && n == slice . len ( data ) && n <= 268435456 && xs . len == start + i	f5098f5e9c7338be5901c909e63c86bd7a7fc9251e6ba61f71090e8fba840c70
+std/word-std/crates/std-collections/src/lib.word	vec_extend_bytes	1	1	170	5	3848	4055	i < n	2	dec	3962	3971	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-collections/src/lib.word	string_eq	1	1	238	5	5340	5592	i < n	1	inv	5360	5408	i >= 0 && i <= n && n == a . len && n == b . len	a8fc6fa8ca75f7101220d7b10a6cff55c034e666eb0fb80470e9527a21aaad79
+std/word-std/crates/std-collections/src/lib.word	string_eq	1	1	238	5	5340	5592	i < n	2	dec	5417	5426	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-collections/src/lib.word	string_eq_bytes	1	1	262	5	5918	6160	i < n	1	inv	5938	5996	i >= 0 && i <= n && n == s . len && n == slice . len ( data )	7236d7cf11b6cbbdea40c7b2b34150599304c57cce611425bfba36ecfdf2f0a5
+std/word-std/crates/std-collections/src/lib.word	string_eq_bytes	1	1	262	5	5918	6160	i < n	2	dec	6005	6014	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-collections/src/lib.word	string_push_i64	1	1	296	5	6675	7086	step < 19	1	inv	6699	6839	step >= 0 && step <= 19 && count >= 0 && count <= step && ( step == 0 || count >= 1 ) && rest <= 0 && s . len >= start && s . len <= start + 1	3a8a9286b7c0e24843a82ce78150b035357cc770c455487920ed88cca85e567e
+std/word-std/crates/std-collections/src/lib.word	string_push_i64	1	1	296	5	6675	7086	step < 19	2	dec	6848	6861	19 - step	33863013ea17b7beff0ec69ca5cb954d3c6930d56fca49e71a6c3a5dda87bd06
+std/word-std/crates/std-collections/src/lib.word	string_push_i64	2	2	310	5	7156	7353	left > 0	1	inv	7179	7258	left >= 0 && left <= count && count <= 19 && s . len == base + ( count - left )	0542128598893f580dc2b83f7958c9fddc250dfd22bf9e1b57a7a81db286a877
+std/word-std/crates/std-collections/src/lib.word	string_push_i64	2	2	310	5	7156	7353	left > 0	2	dec	7267	7275	left	7b98b306ea3b5573eea61828da7a70d6255df7f441c6839dbe2451cb723db4e1
+std/word-std/crates/std-collections/src/lib.word	string_is_utf8	1	1	369	5	8222	9018	i < n	1	inv	8242	8276	i >= 0 && i <= n && n == s . len	7aba62bf44f621a0529b6e2f6503e7f91c185e7fb64341dc4058dbb4f9081a4b
+std/word-std/crates/std-collections/src/lib.word	string_is_utf8	1	1	369	5	8222	9018	i < n	2	dec	8285	8294	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-collections/src/lib.word	string_is_utf8	2	1.2	379	9	8488	8989	k < width	1	inv	8516	8591	k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == s . len	4e4f511650926476d7f0074b0173820d72d0902bee7dd55d481f32c2d5e43699
+std/word-std/crates/std-collections/src/lib.word	string_is_utf8	2	1.2	379	9	8488	8989	k < width	2	dec	8604	8617	width - k	5fdb2dc0844d5a609a4a9e1896a48a8579cd44c0e15276f4b9477dc91120987c
+std/word-std/crates/std-collections/src/lib.word	map_gap	1	1	480	5	10817	11156	c < size	1	inv	10840	10913	c >= 0 && c <= size && p >= 0 && p < size && size == m . table . capacity	251d9adaf946bd2aebe4d17e8f3beb6a6ff528e93f11133c434678f06b486ff3
+std/word-std/crates/std-collections/src/lib.word	map_gap	1	1	480	5	10817	11156	c < size	2	inv	10922	10958	m . len == count && m . used == used	1b8ddf3d10453bcc01a0d5c18b56a18151d8b611a597a16bfa6b9f7c2076c6a5
+std/word-std/crates/std-collections/src/lib.word	map_gap	1	1	480	5	10817	11156	c < size	3	dec	10967	10979	size - c	d2e0980a62dbc2bf811ef8a3e691393bc57d7ada2e0a0deb5a0a219a96da80d9
+std/word-std/crates/std-collections/src/lib.word	map_probe_i64	1	1	581	5	13329	13957	c < size	1	inv	13352	13425	c >= 0 && c <= size && p >= 0 && p < size && size == m . table . capacity	251d9adaf946bd2aebe4d17e8f3beb6a6ff528e93f11133c434678f06b486ff3
+std/word-std/crates/std-collections/src/lib.word	map_probe_i64	1	1	581	5	13329	13957	c < size	2	dec	13434	13446	size - c	d2e0980a62dbc2bf811ef8a3e691393bc57d7ada2e0a0deb5a0a219a96da80d9
+std/word-std/crates/std-collections/src/lib.word	map_insert_i64	1	1	625	5	14571	14871	j < count	1	inv	14595	14655	j >= 0 && j <= count && count <= m . len && m . len == start	b3de51e17d2cb34ae11c1f7ec0a4e1c6a8f430a3406f4559be9e1fec3cd38570
+std/word-std/crates/std-collections/src/lib.word	map_insert_i64	1	1	625	5	14571	14871	j < count	2	inv	14664	14721	m . len < m . table . capacity && m . used < m . table . capacity	db253a2e179b4db120ee194ba9fecac3d90c1cd7d2940c57968e5ca9a893ab51
+std/word-std/crates/std-collections/src/lib.word	map_insert_i64	1	1	625	5	14571	14871	j < count	3	dec	14730	14743	count - j	168d19f9a8489cdabe006eb92b7008ff8e8b0ecd945ad5447e6b3f22fbae2ef0
+std/word-std/crates/std-collections/src/lib.word	map_slot_of	1	1	669	5	15633	16009	c < size	1	inv	15656	15729	c >= 0 && c <= size && p >= 0 && p < size && size == m . table . capacity	251d9adaf946bd2aebe4d17e8f3beb6a6ff528e93f11133c434678f06b486ff3
+std/word-std/crates/std-collections/src/lib.word	map_slot_of	1	1	669	5	15633	16009	c < size	2	dec	15738	15750	size - c	d2e0980a62dbc2bf811ef8a3e691393bc57d7ada2e0a0deb5a0a219a96da80d9
+std/word-std/crates/std-collections/src/lib.word	map_probe_u64	1	1	740	5	17596	18224	c < size	1	inv	17619	17692	c >= 0 && c <= size && p >= 0 && p < size && size == m . table . capacity	251d9adaf946bd2aebe4d17e8f3beb6a6ff528e93f11133c434678f06b486ff3
+std/word-std/crates/std-collections/src/lib.word	map_probe_u64	1	1	740	5	17596	18224	c < size	2	dec	17701	17713	size - c	d2e0980a62dbc2bf811ef8a3e691393bc57d7ada2e0a0deb5a0a219a96da80d9
+std/word-std/crates/std-collections/src/lib.word	map_insert_u64	1	1	784	5	18842	19146	j < count	1	inv	18866	18926	j >= 0 && j <= count && count <= m . len && m . len == start	b3de51e17d2cb34ae11c1f7ec0a4e1c6a8f430a3406f4559be9e1fec3cd38570
+std/word-std/crates/std-collections/src/lib.word	map_insert_u64	1	1	784	5	18842	19146	j < count	2	inv	18935	18992	m . len < m . table . capacity && m . used < m . table . capacity	db253a2e179b4db120ee194ba9fecac3d90c1cd7d2940c57968e5ca9a893ab51
+std/word-std/crates/std-collections/src/lib.word	map_insert_u64	1	1	784	5	18842	19146	j < count	3	dec	19001	19014	count - j	168d19f9a8489cdabe006eb92b7008ff8e8b0ecd945ad5447e6b3f22fbae2ef0
+std/word-std/crates/std-collections/src/lib.word	map_probe_str	1	1	860	5	20819	21453	c < size	1	inv	20842	20915	c >= 0 && c <= size && p >= 0 && p < size && size == m . table . capacity	251d9adaf946bd2aebe4d17e8f3beb6a6ff528e93f11133c434678f06b486ff3
+std/word-std/crates/std-collections/src/lib.word	map_probe_str	1	1	860	5	20819	21453	c < size	2	dec	20924	20936	size - c	d2e0980a62dbc2bf811ef8a3e691393bc57d7ada2e0a0deb5a0a219a96da80d9
+std/word-std/crates/std-collections/src/lib.word	map_insert_str	1	1	904	5	22113	22423	j < count	1	inv	22137	22197	j >= 0 && j <= count && count <= m . len && m . len == start	b3de51e17d2cb34ae11c1f7ec0a4e1c6a8f430a3406f4559be9e1fec3cd38570
+std/word-std/crates/std-collections/src/lib.word	map_insert_str	1	1	904	5	22113	22423	j < count	2	inv	22206	22263	m . len < m . table . capacity && m . used < m . table . capacity	db253a2e179b4db120ee194ba9fecac3d90c1cd7d2940c57968e5ca9a893ab51
+std/word-std/crates/std-collections/src/lib.word	map_insert_str	1	1	904	5	22113	22423	j < count	3	dec	22272	22285	count - j	168d19f9a8489cdabe006eb92b7008ff8e8b0ecd945ad5447e6b3f22fbae2ef0
+std/word-std/crates/std-core/src/lib.word	cmp_bytes	1	1	1220	5	31114	31432	i < n	1	inv	31134	31176	i >= 0 && i <= n && n <= na && n <= nb	a1beff00bfd84f624e981987d762dc9734a1fb6afe5ab2ae08561b55a3aa2f12
+std/word-std/crates/std-core/src/lib.word	cmp_bytes	1	1	1220	5	31114	31432	i < n	2	dec	31185	31194	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-core/src/lib.word	bytes_eq	1	1	1342	5	33796	34016	i < n	1	inv	33816	33878	i >= 0 && i <= n && n == slice . len ( a ) && n == slice . len ( b )	524eceeea0bb16ea46a15868b9464cddaf57109a4f34dad34f9c4bac48b3e2b3
+std/word-std/crates/std-core/src/lib.word	bytes_eq	1	1	1342	5	33796	34016	i < n	2	dec	33887	33896	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-core/src/lib.word	bytes_find	1	1	1360	5	34229	34410	i < n	1	inv	34249	34292	i >= 0 && i <= n && n == slice . len ( hay )	ff42a2645b26a5c29f085ee5c472664c992efc91bb080aa64513a6afa931a099
+std/word-std/crates/std-core/src/lib.word	bytes_find	1	1	1360	5	34229	34410	i < n	2	dec	34301	34310	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-core/src/lib.word	hash_bytes	1	1	1378	5	34623	34849	i < n	1	inv	34643	34725	i >= 0 && i <= n && n == slice . len ( s ) && ( i != 0 || h == - 3750763034362895579 )	b36fe06847de804e429ddfe5a1e3428d3bfb376e19f2259ad1612a764a556b89
+std/word-std/crates/std-core/src/lib.word	hash_bytes	1	1	1378	5	34623	34849	i < n	2	dec	34734	34743	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-core/src/lib.word	parse_i64	1	1	1411	5	35373	35887	i < n	1	inv	35393	35446	i >= 0 && i <= n && n == slice . len ( s ) && acc <= 0	51c836fbeb9883c0302896868a65dd1890a6a5b27924b4553d04f3315710d128
+std/word-std/crates/std-core/src/lib.word	parse_i64	1	1	1411	5	35373	35887	i < n	2	dec	35455	35464	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+std/word-std/crates/std-fs/src/lib.word	file_read	1	1	102	5	2680	3233	live == 1	1	inv	2704	2846	total >= 0 && live >= 0 && live <= 1 && ( max > 0 || ( total == 0 && live == 0 ) ) && ( max <= 0 || total <= max ) && ( live == 0 || total < max )	88e293c91a6eda4c2dd2912b9d3bbb80e0f194ffdc32d99b2e21e535ea1e64f8
+std/word-std/crates/std-fs/src/lib.word	file_read	1	1	102	5	2680	3233	live == 1	2	inv	2855	2883	out . len == start + total	a166d0fbc282a3103ef26c64d4a1d2e9cf3713619e2f98d41c2548a402ea8f4b
+std/word-std/crates/std-fs/src/lib.word	file_read	1	1	102	5	2680	3233	live == 1	3	dec	2892	2914	max - total + live	ff0ae37f9dae4c10f009237a91430c791e65d2745bf49153eaa38531d56dc2c6
+std/word-std/crates/std-fs/src/lib.word	file_write_all	1	1	143	5	3770	4101	done < size	1	inv	3796	3845	done >= 0 && done <= size && size == data . len	d1c600811256775cc7b5a6e3871559a304302bc640116196096510e8896fc8ca
+std/word-std/crates/std-fs/src/lib.word	file_write_all	1	1	143	5	3770	4101	done < size	2	dec	3854	3869	size - done	efb6b64133783951db57594e89bdc796bcf776e1b53fc50a2d27971a97ccd362
+std/word-std/crates/std-fs/src/lib.word	read_to_string	1	1	175	13	4624	5264	live == 1	1	inv	4656	4738	total >= 0 && total <= TEXT_MAX && live >= 0 && live <= 1 && text . len == total	89e6f2b350663529b56afc6f3fee0dfd160583c680b5fefd5d48a9c5661a496b
+std/word-std/crates/std-fs/src/lib.word	read_to_string	1	1	175	13	4624	5264	live == 1	2	dec	4755	4782	TEXT_MAX - total + live	1069c2ad567bc9eaa77c88850e17a786565d3740205df1b12633006db0711884
+std/word-std/crates/std-net/src/lib.word	stream_write_all	1	1	123	5	2980	3301	off < total	1	inv	3006	3034	off >= 0 && off <= total	027cc9e8f6039051a1ce2a109d1b98da46388ccb849f343c9b4a6857d095dc8c
+std/word-std/crates/std-net/src/lib.word	stream_write_all	1	1	123	5	2980	3301	off < total	2	dec	3043	3058	total - off	a7d73f6aef25538c492d623c30f9e0347058be40b98abb09463def1f080460eb
+std/word-std/crates/std-os/src/lib.word	args	1	1	11	5	202	391	i < argc	1	inv	225	264	i >= 0 && i <= argc && out . len == i	93939a43e7b90597120d24d085c11521cd1e3977a7a3ff5085395e96e34a1c16
+std/word-std/crates/std-os/src/lib.word	args	1	1	11	5	202	391	i < argc	2	dec	273	285	argc - i	6c8221d565a4d68412027a3f96404d4df2589173ec91c0afd42652b83b026fd3

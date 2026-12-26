@@ -1309,8 +1309,24 @@ pub fn f2(y: i64) -> i64
         "expected E_TARGET_UNSUPPORTED on macos-arm64, got: {}",
         fail_out
     );
-    // Also verify comment after `eff { io }` did NOT truncate f1 during merge!
-    let merged_src = fs::read_to_string(merged_fail.join("crates/multi/src/lib.word")).unwrap();
+    assert!(!merged_fail.exists());
+    for d in [&base, &agent_a, &agent_b] {
+        let manifest = d.join("crates/multi/Word.toml");
+        let linux = fs::read_to_string(&manifest)
+            .unwrap()
+            .replace(", \"macos-arm64\"", "");
+        write_file(&manifest, &linux);
+    }
+    let linux_out = dir.join("merged_linux");
+    let linux = Command::new(wordc_bin())
+        .args(["ws", "parallel-merge"])
+        .args([&base, &agent_a, &agent_b])
+        .arg("-o")
+        .arg(&linux_out)
+        .output()
+        .unwrap();
+    assert!(linux.status.success(), "{linux:?}");
+    let merged_src = fs::read_to_string(linux_out.join("crates/multi/src/lib.word")).unwrap();
     assert!(
         merged_src.contains("io.println(x)") && merged_src.contains("ret y + 3"),
         "eff comment must not truncate merged fn body! got:\n{}",
@@ -1416,6 +1432,7 @@ allowed_effects = []
         zero_out
     );
     assert!(zero_out.contains("\"ok\": false"), "got: {}", zero_out);
+    assert!(!merged_zero.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

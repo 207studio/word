@@ -8,6 +8,7 @@ mod select;
 
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
@@ -455,11 +456,9 @@ impl CodegenX64 {
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
         let elf = Self::compile_to_elf_bytes(program)?;
         fs::write(out_path, &elf).map_err(|e| format!("failed to write {}: {}", out_path, e))?;
-        let mut perms = fs::metadata(out_path)
-            .map_err(|e| e.to_string())?
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(out_path, perms).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        fs::set_permissions(out_path, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
         Ok(elf.len())
     }
 

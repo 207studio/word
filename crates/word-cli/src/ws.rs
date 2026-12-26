@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -467,16 +468,10 @@ fn verify_single_crate(
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
     use_cache: bool,
-) -> (CrateVerifyResult, Option<VerifiedUnit>) {
+) -> Result<(CrateVerifyResult, Option<VerifiedUnit>), String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
-    let cache_dir = match CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache")) {
-        Ok(d) => d,
-        Err(message) => {
-            eprintln!("error: {}", message);
-            process::exit(4);
-        }
-    };
+    let cache_dir = CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache"))?;
     let cache = CrateProofCache::new(cache_dir.path(), cname);
 
     let mut policy = match &rc.allowed_effects {
@@ -527,7 +522,7 @@ fn verify_single_crate(
                 .with_dep_abi_hashes(proof_context.clone())
                 .verify_modular_generics_with_crate_cache(&cache, use_cache);
             if !mod_report.diagnostics.is_empty() {
-                return (
+                return Ok((
                     CrateVerifyResult {
                         crate_name: rc.name.clone(),
                         abi_hash: rc.crate_abi_hash.clone(),
@@ -542,7 +537,7 @@ fn verify_single_crate(
                         instantiated: BTreeSet::new(),
                     },
                     None,
-                );
+                ));
             }
             for name in verified_fns {
                 let bare = name.rsplit("::").next().unwrap_or(&name);
@@ -554,7 +549,7 @@ fn verify_single_crate(
     let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
         Ok(p) => p,
         Err(d) => {
-            return (
+            return Ok((
                 CrateVerifyResult {
                     crate_name: rc.name.clone(),
                     abi_hash: rc.crate_abi_hash.clone(),
@@ -569,7 +564,7 @@ fn verify_single_crate(
                     instantiated: BTreeSet::new(),
                 },
                 None,
-            );
+            ));
         }
     };
 
@@ -625,14 +620,19 @@ fn verify_single_crate(
     };
     let hir_fallbacks = verifier.hir_fallbacks();
     let hir = verifier.into_hir();
-    (
+    Ok((
         result,
         Some(VerifiedUnit {
             program,
             hir,
             hir_fallbacks,
         }),
-    )
+    ))
+}
+
+fn verification_io_error<T>(message: String) -> T {
+    eprintln!("error: {message}");
+    process::exit(4);
 }
 
 pub fn verify_single_file(
@@ -646,7 +646,8 @@ pub fn verify_single_file(
         .expect("entry crate in its own closure");
     let mut results =
         verify_workspace_crates(ws, dependencies, target, default_jobs(), use_cache).results;
-    let (result, unit) = verify_single_crate(ws, root, target, &collect_all_budgets(ws), use_cache);
+    let (result, unit) = verify_single_crate(ws, root, target, &collect_all_budgets(ws), use_cache)
+        .unwrap_or_else(verification_io_error);
     results.push(result);
     if results.iter().any(|r| !r.diagnostics.is_empty()) {
         return Err(results.into_iter().flat_map(|r| r.diagnostics).collect());
@@ -682,22 +683,34 @@ pub fn verify_workspace_crates(
     jobs: usize,
     use_cache: bool,
 ) -> WorkspaceVerifySummary {
+    try_verify_workspace_crates(ws, selected, target, jobs, use_cache)
+        .unwrap_or_else(verification_io_error)
+}
+
+pub(crate) fn try_verify_workspace_crates(
+    ws: &ResolvedWorkspace,
+    selected: &[String],
+    target: &str,
+    jobs: usize,
+    use_cache: bool,
+) -> Result<WorkspaceVerifySummary, String> {
     let t_total = Instant::now();
     let all_budgets = collect_all_budgets(ws);
     let waves = build_dag_waves(selected, ws);
     let mut by_name: BTreeMap<String, CrateVerifyResult> = BTreeMap::new();
-
+    let verify = |cname: &str| {
+        verify_single_crate(ws, cname, target, &all_budgets, use_cache).map(|(result, _)| result)
+    };
     for wave in &waves {
         if jobs <= 1 || wave.len() <= 1 {
             for cname in wave {
-                let (res, _) = verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+                let res = verify(cname)?;
                 by_name.insert(res.crate_name.clone(), res);
             }
         } else {
             let worker_count = jobs.min(wave.len());
             let next_idx = AtomicUsize::new(0);
-            let collected: Mutex<Vec<CrateVerifyResult>> =
-                Mutex::new(Vec::with_capacity(wave.len()));
+            let collected = Mutex::new(Vec::with_capacity(wave.len()));
 
             std::thread::scope(|s| {
                 for _ in 0..worker_count {
@@ -706,24 +719,19 @@ pub fn verify_workspace_crates(
                         if idx >= wave.len() {
                             break;
                         }
-                        let cname = &wave[idx];
-                        let (res, _) =
-                            verify_single_crate(ws, cname, target, &all_budgets, use_cache);
-                        if let Ok(mut guard) = collected.lock() {
-                            guard.push(res);
-                        }
+                        let res = verify(&wave[idx]);
+                        collected.lock().expect("verification results").push(res);
                     };
-                    if let Err(e) = stack::compiler_thread().spawn_scoped(s, worker) {
-                        eprintln!("error: cannot start a verification worker: {}", e);
-                        process::exit(4);
-                    }
+                    stack::compiler_thread()
+                        .spawn_scoped(s, worker)
+                        .map_err(|e| format!("cannot start a verification worker: {e}"))?;
                 }
-            });
+                Ok::<_, String>(())
+            })?;
 
-            if let Ok(guard) = collected.into_inner() {
-                for res in guard {
-                    by_name.insert(res.crate_name.clone(), res);
-                }
+            for result in collected.into_inner().expect("verification results") {
+                let res = result?;
+                by_name.insert(res.crate_name.clone(), res);
             }
         }
     }
@@ -731,15 +739,16 @@ pub fn verify_workspace_crates(
     // Reassemble strictly in deterministic topological order (`selected`).
     let mut ordered = Vec::with_capacity(selected.len());
     for cname in selected {
-        if let Some(res) = by_name.remove(cname) {
-            ordered.push(res);
-        }
+        let res = by_name
+            .remove(cname)
+            .ok_or_else(|| format!("missing verification result for '{cname}' on '{target}'"))?;
+        ordered.push(res);
     }
 
-    WorkspaceVerifySummary {
+    Ok(WorkspaceVerifySummary {
         results: ordered,
         total_verify_us: t_total.elapsed().as_micros(),
-    }
+    })
 }
 
 fn select_crates_for_verify(
@@ -1631,6 +1640,7 @@ fn cmd_ws_build(args: &[String]) {
                 process::exit(4);
             }
         }
+        #[cfg(unix)]
         if is_elf_exec_target(target) {
             if let Ok(meta) = fs::metadata(&out_path) {
                 let mut perms = meta.permissions();

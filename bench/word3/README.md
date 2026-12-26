@@ -1,0 +1,59 @@
+# WORD 3.0 measurements
+
+Stage 0 compares the current compiler with WORD 2.2.0 at `9313f6221c690609c34f032d8f1b20f10c51e973`. Use Python 3.11 or later. The Python modules use the standard library. Run the commands from the repository root and keep the evidence outside the checkout.
+
+## Running the gates
+
+Build the reference on the unchanged revision before changing any compiler sources. Save its executable, then build the candidate with the same flags. Use a separate reference directory for each host.
+
+```bash
+export HSTN_CARGO="$(rustup which cargo)"
+export CARGO_TARGET_DIR="$HOME/.cache/cargo-target-word"
+export RUSTFLAGS="-D warnings"
+export CARGO_BUILD_JOBS=2
+export PYTHONDONTWRITEBYTECODE=1
+BASE=9313f6221c690609c34f032d8f1b20f10c51e973
+HOST="$(uname -s)-$(uname -m)"
+REF="$EVIDENCE/reference/$BASE/$HOST"
+OUT="$EVIDENCE/runs/$HOST"
+W="$CARGO_TARGET_DIR/release/wordc"
+BASE_WORDC="$EVIDENCE/baseline-9313f62-$HOST"
+TRIPLE="$(rustc -vV | awk '/^host: / {print $2}')"
+hstn cargo --no-reuse build --frozen --release --target="$TRIPLE" --bin wordc --bin smt_oracle
+test ! -e "$BASE_WORDC" && cp -p "$CARGO_TARGET_DIR/$TRIPLE/release/wordc" "$BASE_WORDC"
+python3 bench/word3_metrics.py capture --revision "$BASE" --baseline-wordc "$BASE_WORDC" --reference "$REF" --out "$OUT"
+```
+
+The explicit host target isolates the archived build from the current release executable. Cargo's default host build can produce different bytes. The original Darwin ARM64 release used the default target. `BASE_RELEASES` pins the two SHA-256 values reproduced independently from the same 454 files at the base commit. Capture accepts the freshly rebuilt explicit digest or that exact pair. Reusing a reference always requires the original executable digest.
+
+Run the following with the candidate executable built from the current checkout.
+
+```bash
+hstn cargo build --frozen --release --bin wordc --bin smt_oracle
+python3 bench/word3_metrics.py check baseline --wordc "$W" --reference "$REF" --out "$OUT"
+python3 bench/word3_metrics.py check detector-controls --wordc "$W" --reference "$REF" --out "$OUT"
+python3 -m unittest discover -s bench/word3
+python3 bench/word3_metrics.py compare --wordc "$W" --baseline-wordc "$BASE_WORDC" --reference "$REF" --out "$OUT"
+```
+
+Each invocation prints a new evidence directory. Its `report.json` contains the first difference on failure. `raw/commands.json` associates each command, working directory, elapsed time and exit code with its original output streams. The first passing capture publishes a reference with a checksum and read-only reports. Repeating it validates the stored inputs, compiler and evidence without rewriting them. To record another host or an independent trial, use a new path.
+
+Capture and baseline replay run the actual Rust workspace tests. Install the same host tools as the compiler tests, including the disassembler, line-table dumper, SDK and applicable runtime images. A missing execution path can block the gate. Baseline and comparison runs check the candidate executable against Cargo's release artifact for the current checkout. The report links the input digest and source digest to that build command. The instrumented compiler uses a separate `word3-observer` profile that inherits release settings.
+
+## Frozen inputs
+
+- `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.
+- `loops/instances.json` joins each original file, line and column to the verification units observed in a separate instrumented archive. A generic definition or drop may have several concrete instances. The denominator counts its source loop once. Replaying whole-loop deletions in file and source order removes 12, 18 and 21 clauses respectively on the pinned compiler. This is one reproducible ordering.
+- `loops/holdout.word` and `loops/mutations.json` define 40 independent pairs. Each replacement applies once inside its named function. Run both halves in isolation. A parse failure, unsupported diagnostic, missing body or lost test case fails the gate. Keep these cases out of template tuning.
+- `cache/edits.word` exercises a repeated check, a body edit, a contract edit and a broken callee. `cache/scale.py` emits a single library and two disjoint five-library components. Each contains branching call graphs, recursion, generic substitutions and drops. Source function counts and observed verification unit counts are separate.
+- `dx/repair.word.in` deliberately lacks a closing parenthesis. It is 25 bytes with the final LF. Insert at byte 22. The `.in` suffix keeps the invalid input out of formatting. `reach/println.word` exposes the known 131 unused bytes before the string helper in Linux x64 ELF. `abi/` separates public object symbols, executable exports and the little-endian PAL page vector. `proof/` includes negative capability and solver controls, a warning, a minimal workspace and debug statement rows.
+
+## Interpreting evidence
+
+The pinned compiler sees only archived sources and matching std. All edits and cache experiments run in private copies. The timing observer adds scope guards to a second private archive. Its loop traces must match the original diagnostics. Its cold and warm builds must match separate uninstrumented builds in verification work, trust and artifact hashes. Each phase reports inclusive nanoseconds and invocation counts. Nested times overlap. Process group RSS is sampled with `ps` and includes the command wrapper. Reserved worker stack space is reported separately. Cold and warm measurements retain the original commands and samples. Timing fields and the temporary root are normalized for semantic comparisons.
+
+The detector suite also works on prepared data without a compiler or reference. On supported hosts, supplying `--wordc` adds a live positive and no-match selector. Each detector must accept its control and reject the intended mutation. Register future suites in `SUITES`. A suite must record observations and return a nonzero exit on missing or inconsistent evidence.
+
+`compare` uses the Apple Silicon benchmark tools and `vein blood` 0.0.22. It keeps every raw sample after a warmup, rotates seven measured rounds and checks all four checksums. A noisy or ambiguous comparison is `INCONCLUSIVE`. It cannot establish a speedup or satisfy the release gate.
+
+`python3 bench/word3_metrics.py release --revision "$REV" --reference "$REF" --out "$OUT"` joins a clean candidate's receipts under `$OUT`. Later stages must supply the native, CI, renderer, input and device evidence. Missing receipts, different revisions or an incomplete platform set block release. Stage 0 alone cannot authorize publication.

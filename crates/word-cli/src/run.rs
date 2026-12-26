@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{self, Command};
 
@@ -20,10 +19,15 @@ fn fail(agent_fmt: bool, code: &str, message: &str, hint: Option<&str>, exit: i3
     process::exit(exit);
 }
 
-fn exit_code_of(status: process::ExitStatus) -> i32 {
-    status
-        .code()
-        .unwrap_or_else(|| status.signal().map_or(1, |s| 128 + s))
+pub fn exit_code_of(status: process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
 }
 
 pub fn interpret(unit: Lowerable<'_>, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {

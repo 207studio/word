@@ -1,3 +1,6 @@
+#[path = "support/objdump.rs"]
+mod objdump;
+
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -986,17 +989,7 @@ fn objdump(bytes: &[u8], flag: &str) -> String {
     let dir = TempDir::new();
     let path = dir.0.join("image.exe");
     std::fs::write(&path, bytes).expect("write");
-    let out = Command::new("objdump")
-        .arg(flag)
-        .arg(&path)
-        .output()
-        .expect("objdump");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    objdump::inspect(&path, flag)
 }
 
 #[test]

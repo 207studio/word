@@ -1,0 +1,1232 @@
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import run_bench
+from word3.cache import scale
+from word3.proof import observe
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CORPUS = ROOT / "bench/word3"
+BASE = "9313f6221c690609c34f032d8f1b20f10c51e973"
+BASE_RELEASES = {
+    "Darwin-arm64": {
+        "default": "359ada61792e6a2c8e90d0f5670db28e4017ac38ec28d23b80f009308ce7e57c",
+        "explicit": "b06b8b97708cb75157f0027895d0cd3f95a4fa50555026f1c08fd67d2bb39f70",
+    },
+}
+HOST = f"{platform.system()}-{platform.machine()}"
+TARGET = {
+    "Darwin-arm64": "macos-arm64", "Linux-x86_64": "linux-x64",
+    "Linux-aarch64": "linux-arm64", "Windows-AMD64": "windows-x64",
+}.get(HOST)
+STD = "--std=std/word-std"
+FAMILIES = ("count-up", "count-down", "stride", "two-bound-search", "sum", "length", "mask", "branch-exits")
+DENOMINATOR = {"examples": (14, 16, 14), "bench": (13, 13, 13), "std": (29, 34, 28), "negative": (6, 6, 6)}
+BAD_EXAMPLES = {
+    "examples/bug_counterexamples.word": {"E_LOOP_NO_PROGRESS", "E_POSTCOND_FAIL"},
+    "examples/v1_soundness_regressions.word": {"E_LOOP_INV_BREAK", "E_LINEAR_LOOP_VIOLATION", "E_DIV_BY_ZERO"},
+}
+REPAIR_SHA = "bc13ca733eca284d685b0d45dc74c0a403056c402199097ad209a28f2a6b4993"
+GUARD = Path.home() / "dev/fstack/bin/fstack"
+TIMINGS = {"codegen_us", "duration_us", "elapsed_us", "parse_us", "total_us", "verify_us"}
+BENCH_TIMER = """import subprocess
+import sys
+import time
+
+start = time.perf_counter_ns()
+status = subprocess.call(sys.argv[1:])
+elapsed = time.perf_counter_ns() - start
+print(f"word3-wall-ns={elapsed}", file=sys.stderr)
+raise SystemExit(status)
+"""
+
+
+class Gate(Exception):
+    def __init__(self, code, message, verdict="FAIL"):
+        self.code, self.verdict = code, verdict
+        super().__init__(f"{code}: {message}")
+
+
+def require(ok, code, detail, verdict="FAIL"):
+    if not ok:
+        raise Gate(code, detail, verdict)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+
+
+def write_json(path, value):
+    data = json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2, allow_nan=False)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data.encode() + b"\n")
+    tmp.replace(path)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def frozen_tree(path):
+    require(git("rev-parse", BASE).decode().strip() == BASE, "revision", BASE)
+    data = git("archive", "--format=tar", BASE)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        for entry in archive:
+            require(entry.isdir() or entry.isfile(), "archive member", entry.name)
+            require((path / entry.name).resolve().is_relative_to(path), "archive path", entry.name)
+            if entry.isfile():
+                target = path / entry.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(archive.extractfile(entry).read())
+                target.chmod(entry.mode & 0o755)
+    return digest(data)
+
+
+def hashes(root):
+    return {p.relative_to(root).as_posix(): digest(p.read_bytes())
+            for p in sorted(root.rglob("*")) if p.is_file() and "__pycache__" not in p.parts}
+
+
+def corpus_hashes():
+    return {path: value for path, value in hashes(CORPUS).items()
+            if path.endswith((".tsv", ".json", ".word", ".word.in", ".toml"))}
+
+
+def normalize(value, root):
+    if isinstance(value, dict):
+        return {k: normalize(v, root) for k, v in value.items() if k not in TIMINGS}
+    if isinstance(value, list):
+        return [normalize(x, root) for x in value]
+    if isinstance(value, str):
+        return value.replace(str(root), "$ROOT")
+    return value
+
+
+def first_difference(expected, actual, path="$"):
+    if type(expected) is type(actual):
+        if isinstance(expected, dict):
+            for key in sorted(expected.keys() | actual.keys()):
+                if key not in expected or key not in actual:
+                    return f"{path}.{key}: {'unexpected' if key in actual else 'missing'}"
+                diff = first_difference(expected[key], actual[key], f"{path}.{key}")
+                if diff:
+                    return diff
+            return None
+        if isinstance(expected, list):
+            if len(expected) != len(actual):
+                return f"{path}: expected {len(expected)} entries, got {len(actual)}"
+            for i, pair in enumerate(zip(expected, actual)):
+                diff = first_difference(*pair, f"{path}[{i}]")
+                if diff:
+                    return diff
+            return None
+        if actual == expected:
+            return None
+    return f"{path}: expected {str(expected)[:180]!r}, got {str(actual)[:180]!r}"
+
+
+def same(expected, actual, label):
+    diff = first_difference(expected, actual, label)
+    if diff:
+        raise Gate("mismatch", diff)
+
+
+def tree_rss(group):
+    output = subprocess.check_output(["ps", "-axo", "pgid=,rss="], text=True)
+    return 1024 * sum(int(rss) for pgid, rss in map(str.split, output.splitlines()) if int(pgid) == group)
+
+
+class Run:
+    def __init__(self, args, wordc, directory):
+        self.args, self.wordc, self.out = args, wordc, directory
+        self.raw = directory / "raw"
+        self.raw.mkdir()
+        self.root = directory / "work"
+        self.root.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if k != "WORD_STD"}
+        self.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        self.commands = []
+        self.observed, self.counters, self.samples = {}, {}, {}
+        self.inputs = {"corpus": corpus_hashes()}
+        harness = {p.relative_to(ROOT).as_posix(): digest(p.read_bytes())
+                   for p in [Path(__file__).resolve(), Path(run_bench.__file__), Path(observe.__file__), Path(scale.__file__)]}
+        self.report = {
+            "revision": git("rev-parse", "HEAD").decode().strip(), "baseline": BASE,
+            "host": HOST, "target": TARGET, "suite": args.suite, "seed": 2026, "harness": harness,
+            "compiler_sha256": digest(wordc.read_bytes()) if wordc and wordc.is_file() else None,
+            "flags": {"target": TARGET, "seed": 2026},
+            "inputs": self.inputs, "work": {}, "counters": self.counters,
+            "expected": {}, "observed": self.observed, "samples": self.samples,
+            "verdict": "BLOCKED", "first_difference": None,
+        }
+
+    def record(self, name, result):
+        require(name not in self.observed, "duplicate result", name)
+        self.observed[name] = result
+
+    def command(self, name, *arguments, cwd=None, exits=(0,), profile=False):
+        cwd = cwd or self.root
+        args = list(map(str, arguments))
+        prefix = f"{len(self.commands):04d}-{name}"
+        stdout, stderr = (self.raw / f"{prefix}.{stream}" for stream in ("out", "err"))
+        invoked = args
+        if GUARD.is_file() and cwd != ROOT:
+            invoked = [str(GUARD), "guard", "run", "--repo", str(ROOT), "--cwd", str(cwd), "--", *args]
+        start = time.perf_counter_ns()
+        rss = []
+        with stdout.open("wb") as out, stderr.open("wb") as err:
+            child = subprocess.Popen(invoked, cwd=cwd, env=self.env, stdout=out, stderr=err,
+                                     start_new_session=os.name == "posix")
+            try:
+                if profile:
+                    while child.poll() is None:
+                        rss.append([time.perf_counter_ns() - start, tree_rss(child.pid)])
+                        time.sleep(0.05)
+                code = child.wait()
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        wall = time.perf_counter_ns() - start
+        receipt = {"command": invoked, "cwd": str(cwd), "exit": code, "wall_ns": wall,
+                   "stdout": stdout.name, "stderr": stderr.name}
+        self.commands.append(receipt)
+        if profile:
+            peak = max((v for _, v in rss), default=0)
+            self.samples[name] = {"wall_ns": wall, "clock": "perf_counter_ns", "tree_peak_rss_bytes": peak,
+                                  "source": "ps pgid,rss (KiB) for isolated process group", "rss": rss}
+            require(peak > 0, "missing RSS", name, "BLOCKED")
+        require(code in exits, "exit", f"{name}: expected {exits}, got {code} (see {prefix})")
+        return code, stdout.read_text(encoding="utf-8"), stderr.read_text(encoding="utf-8")
+
+    def agent(self, name, *args, exits=(0,), cwd=None, record=True, compiler=None, profile=False):
+        code, stdout, _ = self.command(name, compiler or self.wordc, *args, "--format=agent",
+                                       exits=exits, cwd=cwd, profile=profile)
+        data = json.loads(stdout)
+        require(data.get("ok") is (code == 0), "agent status", name)
+        if "--no-cache" in args:
+            require(data.get("cache_hits", 0) == 0, "cache hit with --no-cache", name)
+        if record:
+            self.record(name, {"exit": code, "result": normalize(data, self.root)})
+        return data
+
+    def finish(self):
+        self.report["work"].update(commands=len(self.commands), assertions=len(self.observed))
+        write_json(self.raw / "commands.json", self.commands)
+        self.report["raw_sha256"] = digest(canonical(hashes(self.raw)))
+        write_json(self.out / "report.json", self.report)
+
+
+def checksum(kernel, actual):
+    require(actual == run_bench.EXPECTED[kernel], "checksum", kernel)
+
+
+def oracle(report, name, cases):
+    result = report.get(name, {})
+    require(cases > 0 and result.get("available") is True and result.get("executed") == cases
+            and result.get("release_executed") == cases and result.get("mismatches") == 0
+            and result.get("release_mismatches") == 0, "oracle", name)
+
+
+def cache_record(record, key):
+    payload = record.get("payload")
+    require(payload == {"schema": 1, "key": key, "verdict": "proven"}
+            and digest(canonical(payload)) == record.get("checksum"), "cache record", key)
+
+
+def helpers(graph):
+    live, todo = set(), ["main"]
+    while todo:
+        node = todo.pop()
+        require(node in graph, "missing helper", node)
+        if node not in live:
+            live.add(node)
+            todo.extend(graph[node])
+    require(set(graph) == live, "dead helper", sorted(set(graph) - live))
+
+
+def repair(source, offset):
+    require(digest(source) == REPAIR_SHA and len(source) == 25, "repair input", len(source))
+    patched = source[:offset] + b")" + source[offset:]
+    require(patched == b"fn f() -> i64 { ret (1) }\n", "byte edit", offset)
+    return patched
+
+
+def selected(report):
+    tests = report["tests"]
+    require(tests and report["passed"] == len(tests) and report["failed"] == 0
+            and all(t["status"] == "passed" for t in tests), "test selection", report["passed"])
+
+
+def detector_controls(run, reference=None):
+    run.report["expected"]["rejected_controls"] = 6
+    source = (CORPUS / "dx/repair.word.in").read_bytes()
+    payload = {"schema": 1, "key": REPAIR_SHA, "verdict": "proven"}
+    record = {"payload": payload, "checksum": digest(canonical(payload))}
+    graph = {"main": ["println"], "println": ["write"], "write": []}
+    reports = {"linux-x64": {"available": True, "executed": 1, "release_executed": 1,
+                             "mismatches": 0, "release_mismatches": 0}}
+    tests = {"passed": 1, "failed": 0, "tests": [{"status": "passed"}]}
+    cases = [
+        ("checksum", lambda value: checksum("sum", value), "379213923212553708", "379213923212553709"),
+        ("oracle", lambda value: oracle(value, "linux-x64", 1), reports, {}),
+        ("cache record", lambda value: cache_record(value, REPAIR_SHA), record,
+         {**record, "payload": {**payload, "verdict": "rejected"}}),
+        ("dead helper", helpers, graph, {**graph, "dummy": []}),
+        ("byte edit", lambda at: repair(source, at), 22, 23),
+        ("test selection", selected, tests, {"passed": 0, "failed": 0, "tests": []}),
+    ]
+    for name, check, good, bad in cases:
+        check(good)
+        try:
+            check(bad)
+        except Gate as error:
+            require(error.code == name, "wrong detector", error)
+            run.record(name, {"valid": "accepted", "mutation": "rejected", "reason": str(error)})
+        else:
+            raise Gate("escaped control", name)
+    run.counters["controls"] = len(cases)
+    same(6, run.counters["controls"], "controls")
+    if run.wordc and TARGET in ("macos-arm64", "linux-x64", "linux-arm64"):
+        (run.root / "selector.word").write_bytes(b"fn test_one() -> i64 { ret 0 }\n")
+        valid = run.agent("selected-case", "test", "selector.word", record=False)
+        selected(valid)
+        empty = run.agent("empty-selection", "test", "selector.word", "--filter=absent",
+                          exits=(1,), record=False)
+        require(not empty["tests"] and any("no tests matched" in msg for msg in empty["errors"]),
+                "no-match behavior", empty)
+        run.counters["selector_tests"] = valid["passed"]
+
+
+def packages(source):
+    lock = tomllib.loads((source / "Cargo.lock").read_text())["package"]
+    members = tomllib.loads((source / "Cargo.toml").read_text())["workspace"]["members"]
+    for member in members:
+        path = (source / member).resolve()
+        require(path.is_relative_to((source / "crates").resolve()), "nonlocal member", member)
+        package = tomllib.loads((path / "Cargo.toml").read_text())
+        same(path.name, package["package"]["name"], "package identity")
+    names = sorted(Path(member).name for member in members)
+    require(len(set(names)) == len(lock) == 23, "package count", len(lock))
+    same(names, sorted(p["name"] for p in lock), "workspace packages")
+    for package in lock:
+        require("source" not in package and "checksum" not in package, "external package", package["name"])
+    return names
+
+
+def loop_manifest(source):
+    loops = defaultdict(list)
+    counts = defaultdict(Counter)
+    for filename in ("positive", "negative"):
+        with (CORPUS / f"loops/{filename}.tsv").open(encoding="utf-8", newline="") as f:
+            for record in csv.DictReader(f, delimiter="\t"):
+                file = record["file"]
+                require((file in BAD_EXAMPLES) == (filename == "negative"), "corpus partition", file)
+                group = "negative" if file in BAD_EXAMPLES else file.split("/")[0]
+                require(group in DENOMINATOR and (source / file).resolve().is_relative_to(source),
+                        "corpus path", file)
+                start, end, left, right = (int(record[k]) for k in ("start", "end", "from", "to"))
+                data = (source / file).read_bytes()
+                key = (file, start)
+                require(0 <= start < left < right < end <= len(data) and data[start:].startswith(b"while ")
+                        and data[end - 1:end] == b"}", "loop span", key)
+                same(record["sha256"], digest(data[left:right]), f"{key} clause")
+                kind = record["kind"]
+                require(kind in ("inv", "dec") and data[left:right].startswith(kind.encode() + b" "),
+                        "clause kind", key)
+                same(len(loops[key]) + 1, int(record["clause"]), f"{key} ordinal")
+                counts[group]["loops"] += int(not loops[key])
+                counts[group][kind] += 1
+                loops[key].append(record)
+    totals = {group: tuple(counts[group][k] for k in ("loops", "inv", "dec")) for group in counts}
+    same(DENOMINATOR, totals, "loop denominator")
+    return loops
+
+
+def semantic(data, required):
+    codes = {diagnostic["code"] for diagnostic in data["diagnostics"]}
+    require(data["status"] == "rejected" and codes and required <= codes and "E_PARSE" not in codes,
+            "semantic rejection", sorted(codes))
+    return sorted(codes)
+
+
+def holdout(run):
+    source = (CORPUS / "loops/holdout.word").read_text()
+    mutations = json.loads((CORPUS / "loops/mutations.json").read_bytes())
+    same({family: 5 for family in FAMILIES}, dict(Counter(m["family"] for m in mutations)), "families")
+    starts = list(re.finditer(r"^(?:pub )?fn (\w+)\(", source, re.M))
+    names = [match[1] for match in starts]
+    same(names, [m["name"] for m in mutations], "holdout declarations")
+    same(40, len(set(names)), "holdout identities")
+    run.agent("holdout-all", "verify", "bench/word3/loops/holdout.word", "--target=linux-x64", "--no-cache")
+    histogram = Counter()
+    for i, mutation in enumerate(mutations):
+        name, old, new = (mutation[k] for k in ("name", "before", "after"))
+        end = starts[i + 1].start() if i + 1 < len(starts) else len(source)
+        positive = source[starts[i].start():end]
+        same(["while", "inv", "dec"], re.findall(r"^\s*(while|inv|dec)\b", positive, re.M), name)
+        require(positive.count(old) == 1 and old != new, "mutation site", name)
+        path = f"{name}.word"
+        args = ("verify", path, "--target=linux-x64", "--no-cache")
+        (run.root / path).write_bytes(positive.encode())
+        data = run.agent(f"valid-{name}", *args)
+        require(data["status"] == "proven" and data["functions"] == 1 and data["proven_obligations"] > 0,
+                "holdout work", name)
+        (run.root / path).write_bytes(positive.replace(old, new).encode())
+        data = run.agent(f"invalid-{name}", *args, exits=(1,))
+        codes = semantic(data, set(mutation["codes"]))
+        same(mutation["codes"], codes, name)
+        require(any(code.startswith("E_LOOP_") or code in {
+            "E_POSTCOND_FAIL", "E_BOUNDS_UNPROVEN", "E_SLICE_BOUNDS", "E_INT_OVERFLOW"
+        } for code in codes), "non-verification error", name)
+        histogram.update(codes)
+    run.counters.update(positive_holdout=len(names), rejected_holdout=len(mutations),
+                        holdout_diagnostics=dict(histogram))
+
+
+def loop_commands(loops):
+    files = sorted({path for path, _ in loops if not path.startswith("std/")})
+    return {file: ("verify", file, STD) for file in files} | {"std": ("ws", "verify", "std/word-std", "--jobs=1")}
+
+
+def ablate(run, loops):
+    copy = run.root / "ablation"
+    for path in ("examples", "bench/kernels", "std/word-std"):
+        shutil.copytree(run.root / path, copy / path)
+    commands = loop_commands(loops)
+    removals = Counter()
+    accepted = []
+    for (file, start), clauses in sorted(loops.items()):
+        if file in BAD_EXAMPLES:
+            continue
+        path = copy / file
+        old = path.read_bytes()
+        changed = bytearray(old)
+        for clause in clauses:
+            left, right = int(clause["from"]), int(clause["to"])
+            changed[left:right] = b" " * (right - left)
+        path.write_bytes(changed)
+        group = file.split("/")[0]
+        args = commands["std" if group == "std" else file]
+        label = f"ablate-{path.stem}-{group}-{start}"
+        data = run.agent(label, *args, "--target=linux-x64", "--no-cache", cwd=copy, exits=(0, 1), record=False)
+        if data["ok"]:
+            removals[group] += len(clauses)
+            accepted.append([file, start])
+        else:
+            semantic(data, set())
+            path.write_bytes(old)
+    for i, (file, args) in enumerate(commands.items()):
+        if file not in BAD_EXAMPLES:
+            run.agent(f"combined-{i}", *args, "--target=linux-x64", "--no-cache", cwd=copy)
+    same({"examples": 12, "bench": 18, "std": 21}, dict(removals), "ablation")
+    same(26, len(accepted), "fully omitted loops")
+    run.counters.update(ablated_clauses=sum(removals.values()), ablated_loops=len(accepted))
+    run.record("ablation", {"removed": accepted, "clauses": dict(removals)})
+
+
+def cache_experiments(run):
+    root = run.root / "incremental"
+    root.mkdir()
+    source = (CORPUS / "cache/edits.word").read_text()
+    body = source.replace("ret 1", "ret 2")
+    contract = body.replace("ret > 0", "ret >= 1", 1)
+    bad = source.replace("ret 1", "ret 0")
+    for label, text, hits in (("cold", source, 0), ("warm", source, 3), ("body", body, 2),
+                              ("contract", contract, 0), ("failed", bad, None)):
+        (root / "edit.word").write_text(text, encoding="utf-8", newline="\n")
+        data = run.agent("edit-" + label, "verify", "edit.word", cwd=root, exits=(int(hits is None),))
+        if hits is None:
+            semantic(data, {"E_POSTCOND_FAIL"})
+        else:
+            same([3, hits], [data["functions"], data["cache_hits"]], label)
+    for name, leaf in scale.generate(root).items():
+        project = root / name
+        texts = sorted(project.rglob("*.word"))
+        sizes = [len(re.findall(rb"^(?:pub )?fn ", p.read_bytes(), re.M)) for p in texts]
+        same([1000] if name == "single" else [100] * 10, sizes, name)
+        run.inputs[name] = hashes(project)
+        original = leaf.read_text()
+        require(original.count(scale.LEAF) == 1, "scale leaf", name)
+        for label, result in (("cold", 1), ("warm", 1), ("edited", 2), ("broken", 0)):
+            replacement = scale.LEAF.replace("ret 1", f"ret {result}")
+            leaf.write_bytes(original.replace(scale.LEAF, replacement).encode())
+            data = run.agent(f"{name}-{label}", "ws", "verify", ".", "--target=linux-x64", "--jobs=1",
+                             cwd=project, exits=(int(result == 0),))
+            if result == 0:
+                semantic(data, {"E_POSTCOND_FAIL"})
+                continue
+            same(len(sizes), data["crates_verified"], f"{name} crates")
+            if label == "cold":
+                counts = [c["functions_verified"] for c in data["crates"]]
+                same([1004] if name == "single" else [102, 104, 104, 108, 110] * 2, counts, name)
+                require(not data["warnings"] and data["cache_hits"] == 0, "scale cold", name)
+                run.counters[name] = {"source_functions": sum(sizes), "verified_units": sum(counts)}
+            if label == "warm":
+                same(data["functions_verified"], data["cache_hits"], f"{name} warm")
+
+
+def artifact(run, label, source, target, *flags, workspace=False):
+    name = f"artifacts/{label}"
+    path = run.root / name
+    command = ("ws", "build") if workspace else ("build",)
+    data = run.agent(label, *command, source, f"--target={target}", "--no-cache", *flags, "-o", name)
+    same("built", data["status"], label)
+    if workspace:
+        require(len(data["artifacts"]) == 1, "artifact count", label)
+        data = data["artifacts"][0]
+    binary = path.read_bytes()
+    require(binary, "empty build", label)
+    same([len(binary), digest(binary)], [data["bytes"], data["sha256"]], label)
+    return name
+
+
+def pal_vector(run):
+    vector = json.loads((CORPUS / "abi/pal.json").read_bytes())
+    page = bytearray(65536)
+    same(len(page), vector["page_bytes"], "PAL bytes")
+    for kind in ("input", "output"):
+        for offset, values in vector[f"{kind}_words"].items():
+            struct.pack_into(f"<{len(values)}q", page, 8 * int(offset), *values)
+        if kind == "output":
+            page[49152:49156] = vector["text"].encode("utf-8")
+        same(vector[f"{kind}_sha256"], digest(page), f"PAL {kind}")
+        run.record(f"pal-{kind}", digest(page))
+
+
+def debug_rows(run, target, profile, *flags):
+    name = f"rows-{target}-{profile}"
+    path = artifact(run, name, "bench/word3/proof/rows.word", target, "--debug", *flags)
+    if platform.system() == "Darwin":
+        _, output, _ = run.command(name + "-lines", "dwarfdump", "--debug-line", path)
+        rows = [[int(a, 16), int(line), int(file)] for a, line, file in re.findall(
+            r"^(0x\w+)\s+(\d+)\s+\d+\s+(\d+)\s+", output, re.M)]
+    else:
+        _, output, _ = run.command(name + "-lines", "readelf", "--debug-dump=decodedline", path)
+        rows = [[int(a, 16), int(line), 1] for line, a in re.findall(
+            r"rows\.word\s+(\d+)\s+(0x\w+)", output)]
+    require("rows.word" in output and set(range(2, 8)) <= {r[1] for r in rows}
+            and len({r[0] for r in rows}) >= 6, "DWARF statement rows", name)
+    run.record(name + "-lines", rows)
+
+
+def artifacts(run):
+    (run.root / "artifacts").mkdir()
+    targets = ("linux-x64", "linux-arm64", "windows-x64", "macos-arm64", "ios-arm64",
+               "android-arm64", "wasm32", "baremetal-x64")
+    for target in targets:
+        flags = ["--emit=obj"] if target == "macos-arm64" and TARGET != target else []
+        artifact(run, f"minimal-{target}", "bench/word3/reach/minimal.word", target, "--release", *flags)
+    artifact(run, "minimal-project", "bench/word3/proof/minimal", "linux-x64", "--release", workspace=True)
+    artifact(run, "ui-module", "std/word-ui", "wasm32", "--crate=word-ui-draw", "--release", workspace=True)
+    bootstrap = artifact(run, "bootstrap-1", "selfhost/wordc_bootstrap.word", "linux-x64", "--release")
+    if TARGET == "linux-x64":
+        hashes_by_stage = []
+        for stage in (2, 3):
+            dest = f"artifacts/bootstrap-{stage}"
+            run.command(f"bootstrap-{stage}", bootstrap, "selfhost/wordc_bootstrap.word", dest)
+            bootstrap = dest
+            binary = run.root / dest
+            require(binary.stat().st_size > 0, "empty bootstrap", stage)
+            binary.chmod(0o700)
+            hashes_by_stage.append(digest(binary.read_bytes()))
+        same(*hashes_by_stage, "bootstrap fixed point")
+        run.record("bootstrap-fixed-point", hashes_by_stage)
+    for target in ("linux-x64", "macos-arm64") if TARGET == "macos-arm64" else ("linux-x64",):
+        for kind in ("public-object", "executable"):
+            name = f"{kind}-{target}"
+            flags = ("--emit=obj",) if kind == "public-object" else ()
+            path = artifact(run, name, "bench/word3/abi/exports.word", target, "--release", *flags)
+            _, symbols, _ = run.command(name + "-symbols", "nm", "-g", path)
+            exports = sorted(line.split()[-1] for line in symbols.splitlines() if len(line.split()) == 3)
+            if flags:
+                require({"visible", "word_entry"} <= {s.lstrip("_") for s in exports},
+                        "public symbols", name)
+            run.record(name + "-symbols", exports)
+        for profile, flags in (("fast", ()), ("release", ("--release",))):
+            debug_rows(run, target, profile, *flags)
+    specimen = "bench/word3/reach/println.word"
+    obj = artifact(run, "println", specimen, "linux-x64", "--release", "--emit=obj")
+    _, asm, _ = run.command("println-disassembly", "objdump", "-d", obj)
+    main = re.search(r"^([0-9a-f]+) <main>:", asm, re.M)
+    calls = re.findall(r"\bcallq?\s+(?:0x)?([0-9a-f]+)\b", asm)
+    require(main and len(calls) == 1, "println call graph", calls)
+    positions = [int(main[1], 16), int(calls[0], 16)]
+    same([195, 131], positions, "known unused integer printer")
+    run.record("println-main-and-call", positions)
+    for name, file in (("println", specimen), ("showcase", "examples/verified_v1_showcase.word")):
+        _, ir, _ = run.command(f"ir-{name}", run.wordc, "ir", file, "--target=linux-x64")
+        require("entry @main" in ir and "fn @main(" in ir, "IR entry", name)
+        run.record(f"ir-{name}", ir)
+    run.counters["artifact_targets"] = len(targets)
+
+
+def visible_contract(run, loops):
+    for path, args in loop_commands(loops).items():
+        label = "verify-" + Path(path).stem
+        failure = path in BAD_EXAMPLES
+        data = run.agent(label, *args, "--target=linux-x64", "--no-cache", exits=(int(failure),))
+        if failure:
+            semantic(data, BAD_EXAMPLES[path])
+        else:
+            require(data["status"] == "proven" and data.get("functions", data.get("functions_verified", 0)) > 0,
+                    "verify work", path)
+    for file in ("examples/verified_v1_showcase.word", "examples/http_loopback_demo.word",
+                 "selfhost/wordc_bootstrap.word", "bench/word3/proof/unverified.word"):
+        data = run.agent("verify-" + Path(file).stem, "verify", file, "--no-cache")
+        if file.endswith("/unverified.word"):
+            same(["unverified_generic"], data["trust_assumptions"], "unverified trust")
+            same(["W_UNVERIFIED_GENERIC"], [w["code"] for w in data["warnings"]], "generic warning")
+    data = run.agent("solver-unknown", "verify", "bench/word3/proof/unknown.word", "--no-cache", exits=(1,))
+    semantic(data, {"E_PROOF_UNKNOWN"})
+    data = run.agent("cap-denied", "ws", "verify", "bench/word3/proof/denied",
+                     "--jobs=1", "--no-cache", exits=(3,))
+    semantic(data, {"E_CAP_BUDGET_EXCEEDED"})
+    for path in ("std/word-std", "std/word-ui", "bench/word3/proof/minimal"):
+        if path != "std/word-std":
+            run.agent(f"verify-{Path(path).name}", "ws", "verify", path, "--no-cache", "--jobs=1")
+        audit = run.agent(f"audit-{Path(path).name}", "ws", "audit", path)
+        require(audit["status"] == "audit_ok" and audit["violations"] == [] and audit["crates"],
+                "workspace audit", path)
+    collections = "examples/collections_test.word"
+    run.agent("inspect", "inspect", collections)
+    for name, flags in (("fast", ()), ("release", ("--release",))):
+        tests = run.agent("test-" + name, "test", collections, STD, *flags)
+        selected(tests)
+        same(10, tests["passed"], name)
+    run.counters["collection_tests_per_profile"] = tests["passed"]
+    run.agent("empty-filter", "test", collections, STD, "--filter=__word3_none__", exits=(1,))
+    broken = "bench/word3/dx/repair.word.in"
+    error = run.agent("before-repair", "verify", broken, "--no-cache", exits=(2,))
+    same(["E_PARSE", 1, 24], [error["code"], error["line"], error["col"]], "repair span")
+    (run.root / "fixed.word").write_bytes(repair((run.root / broken).read_bytes(), 22))
+    run.agent("after-repair", "verify", "fixed.word", "--no-cache")
+    bounds = "bench/bounds_rattle_bench.word"
+    run.command("format-bounds", run.wordc, "fmt", bounds)
+    same((ROOT / bounds).read_bytes(), (run.root / bounds).read_bytes(), "formatted benchmark")
+    _, stdout, stderr = run.command("format-check", run.wordc, "fmt", "--check", "examples",
+                                    "std/word-std", "std/word-ui", "bench/kernels", bounds, "selfhost", "bench/word3")
+    run.record("format-check", [stdout, stderr])
+    pal_vector(run)
+    artifacts(run)
+
+
+def cargo_environment(run):
+    _, cargo, _ = run.command("cargo-path", "rustup", "which", "cargo", cwd=ROOT)
+    run.env.update(HSTN_CARGO=cargo.strip(), CARGO_TARGET_DIR=str(Path.home() / ".cache/cargo-target-word"),
+                   CARGO_BUILD_JOBS="2", RUSTFLAGS="-D warnings", CARGO_TERM_COLOR="never")
+    run.report["flags"].update({k: run.env[k] for k in ("HSTN_CARGO", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS", "RUSTFLAGS")})
+
+
+def toolchain(run):
+    _, version, _ = run.command("toolchain", "rustc", "-vV")
+    _, houston, _ = run.command("houston", "hstn", "status", cwd=ROOT)
+    run.report["machine"].update(rustc=version.strip(), houston=houston.splitlines()[0])
+    run.triple = re.search(r"^host: (\S+)", version, re.M)[1]
+    tools = {"cargo": run.env["HSTN_CARGO"], "hstn": shutil.which("hstn"), "python": sys.executable}
+    if sysroot := run.env.get("HSTN_SYSROOT"):
+        tools["hstn_rustc"] = Path(sysroot) / "bin/rustc"
+        _, driver, _ = run.command("houston-rustc", tools["hstn_rustc"], "-vV", cwd=ROOT)
+        run.report["machine"]["hstn_rustc"] = driver.strip()
+    run.inputs["tools"] = {name: digest(Path(path).read_bytes()) for name, path in tools.items()}
+
+
+def compiler_sources(root):
+    files = [root / "Cargo.toml", root / "Cargo.lock"]
+    files.extend(p for p in (root / "crates").rglob("*")
+                 if p.is_file() and p.suffix in (".rs", ".toml", ".c", ".h")
+                 and not {".wordcache", "target"}.intersection(p.relative_to(root).parts))
+    return digest(canonical({p.relative_to(root).as_posix(): digest(p.read_bytes()) for p in files}))
+
+
+def cargo_executable(log, root):
+    messages = [json.loads(line) for line in log.splitlines()]
+    outputs = [m for m in messages if m["reason"] == "compiler-artifact" and m["target"]["name"] == "wordc"]
+    same(1, len(outputs), "candidate artifact count")
+    artifact = outputs[0]
+    same(str(root / "crates/word-cli/src/main.rs"), artifact["target"]["src_path"], "candidate entry")
+    same(["bin"], artifact["target"]["kind"], "candidate target")
+    require(artifact["profile"]["opt_level"] == "3" and not artifact["profile"]["test"]
+            and artifact["executable"], "candidate release build", artifact["profile"])
+    return Path(artifact["executable"])
+
+
+def copy_candidate(run, archive):
+    shutil.copytree(ROOT / "crates", archive / "crates", copy_function=shutil.copy,
+                    ignore=shutil.ignore_patterns("target", ".wordcache", "__pycache__"))
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy(ROOT / name, archive / name)
+    same(run.inputs["candidate_sources_sha256"], compiler_sources(archive), "candidate sources")
+
+
+def bind_candidate(run):
+    run.inputs["candidate_sources_sha256"] = compiler_sources(ROOT)
+    target = Path(run.env["CARGO_TARGET_DIR"])
+    prefer_explicit = run.wordc == target / run.triple / "release/wordc"
+    checked = {}
+    for explicit in (prefer_explicit, not prefer_explicit):
+        root = ROOT
+        flags = []
+        if explicit:
+            root = run.root / "candidate-build"
+            copy_candidate(run, root)
+            flags = [f"--target={run.triple}"]
+        _, log, _ = run.command("candidate-build", "hstn", "cargo", "--no-reuse", "build", "--frozen",
+                                "--release", "--bin", "wordc", "--bin", "smt_oracle",
+                                "--message-format=json-render-diagnostics", *flags, cwd=root)
+        artifact = cargo_executable(log, root)
+        built = digest(artifact.read_bytes())
+        checked[str(artifact)] = built
+        if run.report["compiler_sha256"] == built:
+            run.report["compiler_build"] = {"command": len(run.commands) - 1, "artifact": str(artifact),
+                                            "revision": run.report["revision"], "sha256": built,
+                                            "source_sha256": run.inputs["candidate_sources_sha256"]}
+            return
+    raise Gate("candidate compiler", f"{run.report['compiler_sha256']} does not match {checked}")
+
+
+def rust_cases(stdout, stderr):
+    targets = []
+    for path, binary in re.findall(r"^\s*Running (?:unittests )?(\S+) \((.+)\)$", stderr, re.M):
+        package = re.search(r"/build/(word-[^/]+)/", binary)
+        owner = package[1] if package else Path(binary).stem.rsplit("-", 1)[0]
+        targets.append(f"{owner}/{path}")
+    groups = re.findall(r"^running (\d+) tests?\n(.*?)^test result: ok\. (\d+) passed; 0 failed; 0 ignored;",
+                        stdout, re.M | re.S)
+    require(targets and len(groups) >= len(targets), "Rust test groups", [len(targets), len(groups)])
+    registry = {}
+    for i, (total, output, passed) in enumerate(groups):
+        if int(total) == 0:
+            continue
+        target = targets[i] if i < len(targets) else f"doctest-{i}"
+        cases = sorted(re.findall(r"^test (.+?) \.\.\. ok$", output.partition("\nsuccesses:")[0], re.M))
+        require(target not in registry and len(set(cases)) == len(cases) == int(total) == int(passed),
+                "Rust selection", target)
+        registry[target] = cases
+    count = sum(map(len, registry.values()))
+    if TARGET == "macos-arm64":
+        require(count >= 1687, "Rust test count", count)
+    for group in ("gate_v12", "hir_ssot", "test_command", "os_runtime", "phase2", "exec", "intrinsics"):
+        require(any(key.endswith(f"/tests/{group}.rs") for key in registry), "missing Rust group", group)
+    return registry
+
+
+def rust_gate(run, capture, reference):
+    directory = run.root if capture else ROOT
+    flags = [f"--target={run.triple}"] if capture else []
+    mode = ["--no-reuse"] if capture else []
+    _, stdout, stderr = run.command("rust-tests", "hstn", "cargo", *mode, "test", "--workspace", "--no-fail-fast",
+                                    *flags, "--", "--show-output", cwd=directory)
+    cases = rust_cases(stdout, stderr)
+    skips = sorted(set(re.findall(r"\bSKIP(?:PED)?\b[^\n]*", stdout + stderr)))
+    if TARGET == "linux-x64":
+        skips = [s for s in skips if not s.startswith(("SKIP: not a macos-arm64 host", "SKIP: no iphoneos SDK"))]
+    require(not skips, "skipped Rust execution", skips, "BLOCKED")
+    if not capture:
+        for key, expected in reference["rust_cases"].items():
+            missing = sorted(set(expected) - set(cases.get(key, ())))
+            require(not missing, "lost Rust tests", f"{key}: {missing}")
+    run.report["rust_cases"] = cases
+    run.counters.update(rust_groups=len(cases), rust_passed=sum(map(len, cases.values())))
+
+
+def instance_map(run, observer):
+    loops = loop_manifest(run.root)
+    locations = {f"{file}:{rows[0]['line']}:{rows[0]['col']}" for (file, _), rows in loops.items()}
+    result = defaultdict(set)
+    for i, (file, arguments) in enumerate(loop_commands(loops).items()):
+        code, text, log = run.command(f"loop-trace-{i}", observer, *arguments,
+                                      "--no-cache", "--target=linux-x64", "--format=agent",
+                                      exits=(int(file in BAD_EXAMPLES),))
+        response = json.loads(text)
+        same(code == 0, response["ok"], file)
+        label = "verify-" + Path(file).stem
+        same(run.observed[label]["result"], normalize(response, run.root), f"observer parity {file}")
+        _, instances = observe.trace(log, run.root)
+        for location, names in instances.items():
+            if location in locations:
+                result[location].update(names)
+    same(sorted(locations), sorted(result), "observed loop instances")
+    return {key: sorted(names) for key, names in sorted(result.items())}
+
+
+def snapshot_observer(run, archive):
+    product = Path(run.env["CARGO_TARGET_DIR"]) / run.triple / "word3-observer/wordc"
+    require(product.resolve() != run.wordc, "observer path", product)
+    observe.instrument(archive)
+    run.command("observer-build", "hstn", "cargo", "--no-reuse", "build", "--frozen",
+                "--config", 'profile.word3-observer.inherits="release"', "--profile", "word3-observer",
+                f"--target={run.triple}", "--bin", "wordc", cwd=archive)
+    observer = run.out / "observer"
+    shutil.copy2(product, observer)
+    run.inputs["observer_sha256"] = digest(observer.read_bytes())
+    instances = instance_map(run, observer)
+    same(json.loads((CORPUS / "loops/instances.json").read_bytes()), instances, "instance map")
+    run.report["instances"] = instances
+    run.counters["loop_instances"] = sum(map(len, instances.values()))
+    return observer
+
+
+def profile_build(run, compiler, project, state, measured):
+    name = f"word-{state}" if measured else f"control-{state}"
+    data = run.agent(name, "build", "bench/kernels/bsearch.word", "--release", STD,
+                     f"--target={TARGET}", "-o", "profile-app", cwd=project, compiler=compiler,
+                     record=False, profile=measured)
+    binary = (project / "profile-app").read_bytes()
+    require(data["functions"] > 0 and binary and data["status"] == "built", "profile work", name)
+    same([len(binary), digest(binary)], [data["bytes"], data["sha256"]], name)
+    return normalize(data, project)
+
+
+def verify_capture_compiler(report):
+    rebuilt = report["samples"]["rust-clean"]["sha256"]
+    same(rebuilt, report["samples"]["rust-incremental"]["sha256"], "pristine rebuild")
+    supplied = report["compiler_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", rebuilt), "compiler digest", rebuilt)
+    if supplied == rebuilt:
+        return "explicit"
+    same(BASE_RELEASES.get(report["host"]), {"default": supplied, "explicit": rebuilt}, "BASE compiler")
+    return "default"
+
+
+def profile_reference(run, archive, build):
+    require(TARGET in ("macos-arm64", "linux-x64"), "profiling host", HOST, "BLOCKED")
+    product = Path(run.env["CARGO_TARGET_DIR"]) / run.triple / "release/wordc"
+    sources = list((archive / "crates").rglob("*.rs"))
+    run.inputs["rust_sources"] = {"files": len(sources), "bytes": sum(p.stat().st_size for p in sources)}
+    project = archive / "bench/kernels/bsearch.word"
+    run.inputs["word_profile"] = {
+        "source": project.relative_to(archive).as_posix(), "sha256": digest(project.read_bytes()),
+        "std": hashes(archive / "std/word-std"),
+    }
+    for state in ("clean", "incremental"):
+        if state == "incremental":
+            (archive / "crates/word-cli/src/main.rs").touch()
+        print(f"Profiling Rust {state} build", flush=True)
+        _, _, log = run.command(f"rust-{state}", *build, "--bin", "smt_oracle", cwd=archive, profile=True)
+        compiled = re.findall(r"Compiling (word-[\w-]+) ", log)
+        expected = packages(archive) if state == "clean" else ["word-cli"]
+        same(expected, sorted(compiled), f"{state} build work")
+        run.samples[f"rust-{state}"]["packages"] = compiled
+        run.samples[f"rust-{state}"]["sha256"] = digest(product.read_bytes())
+    run.inputs["reference_build_target"] = verify_capture_compiler(run.report)
+    print("Profiling compiler phases in a private archive", flush=True)
+    control = run.root / "profile-control"
+    for path in ("bench/kernels", "std/word-std"):
+        shutil.copytree(archive / path, control / path)
+    states = ("cold", "warm")
+    expected = {state: profile_build(run, run.wordc, control, state, False) for state in states}
+    observer = snapshot_observer(run, archive)
+    run.report["profiling"] = {
+        "clock": "std::time::Instant", "measurement": "inclusive spans in an instrumented 9313f62 archive",
+        "stack_reservation_bytes_per_worker": 60 * 1024 * 1024,
+        "memory_scope": "process group, sampled across the entire command, not additive across phases",
+        "source": "bench/word3/proof/observe.py",
+    }
+    for state in states:
+        name = f"word-{state}"
+        data = profile_build(run, observer, archive, state, True)
+        same(expected[state], data, f"{name} instrumentation parity")
+        log = (run.raw / run.commands[-1]["stderr"]).read_text(encoding="utf-8")
+        phases, _ = observe.trace(log, archive)
+        if state == "cold":
+            required = {phase for phase, _, _ in observe.TIMERS}
+            if TARGET == "linux-x64":
+                required.remove("link")
+            require(required <= phases.keys() and data["cache_hits"] == 0, "phase coverage", required - phases.keys())
+        else:
+            require(data["cache_hits"] > 0, "warm profile", name)
+        for phase in phases.values():
+            phase["inclusive_wall_fraction"] = phase["inclusive_ns"] / run.samples[name]["wall_ns"]
+        run.samples[name].update(phases=phases, control=expected[state], functions=data["functions"],
+                                 cache_hits=data["cache_hits"],
+                                 input_bytes=project.stat().st_size, output_sha256=data["sha256"])
+    same(run.samples["word-cold"]["functions"], run.samples["word-warm"]["functions"], "profile function count")
+    same(run.samples["word-cold"]["output_sha256"], run.samples["word-warm"]["output_sha256"], "profile artifact")
+
+
+def baseline(run, reference):
+    capture = run.args.command == "capture"
+    run.report["flags"].update(verification_target="linux-x64", workspace_jobs=1)
+    run.report["expected"].update(loop_counts=DENOMINATOR, holdout_pairs=40, ablated_clauses=51,
+                                  local_crates=23, cache_hits=[0, 3, 2, 0])
+    if not capture:
+        run.report["expected"]["minimum_rust_tests"] = reference["counters"]["rust_passed"]
+    require(TARGET in ("macos-arm64", "linux-x64"), "baseline host", HOST, "BLOCKED")
+    cargo_environment(run)
+    run.inputs["archive_sha256"] = frozen_tree(run.root)
+    run.report["machine"] = {"python": platform.python_version(), "os": platform.platform(),
+                             "cpus": os.cpu_count(), "load": os.getloadavg(),
+                             "pe64_image": os.environ.get("WORD_PE64_EXEC_IMAGE", "debian:bookworm-slim")}
+    run.report["machine"]["cpu"] = (run_bench.machine()["cpu"] if TARGET == "macos-arm64"
+                                     else platform.processor())
+    _, compiler_version, _ = run.command("compiler-version", run.wordc, "--version")
+    run.report["machine"]["compiler"] = compiler_version.strip()
+    toolchain(run)
+    if not capture:
+        bind_candidate(run)
+        same(reference["inputs"]["archive_sha256"], run.inputs["archive_sha256"], "pinned archive")
+    run.record("packages", packages(run.root if capture else ROOT))
+    same(packages(run.root), run.observed["packages"], "local dependencies")
+    print("Checking named Rust tests", flush=True)
+    rust_gate(run, capture, reference)
+    shutil.copytree(CORPUS, run.root / "bench/word3", ignore=shutil.ignore_patterns("__pycache__"))
+    loops = loop_manifest(run.root)
+    for sign in ("positive", "negative"):
+        items = [rows for (file, _), rows in loops.items() if (file in BAD_EXAMPLES) == (sign == "negative")]
+        run.counters[f"{sign}_loops"] = len(items)
+        run.counters[f"{sign}_clauses"] = sum(map(len, items))
+    run.record("loop-counts", {k: list(v) for k, v in DENOMINATOR.items()})
+    print("Checking CLI results, artifact hashes, symbols and line tables", flush=True)
+    visible_contract(run, loops)
+    print("Verifying each holdout pair and the incremental fixtures", flush=True)
+    holdout(run)
+    cache_experiments(run)
+    print("Replaying cumulative clause removal", flush=True)
+    ablate(run, loops)
+    archive = run.out / "profile-source"
+    if capture:
+        build = ("hstn", "cargo", "--no-reuse", "build", "--frozen", "--release", f"--target={run.triple}", "--bin", "wordc")
+        frozen_tree(archive)
+        profile_reference(run, archive, build)
+    else:
+        same(reference["observed"], run.observed, "baseline")
+        print("Tracing the candidate's verification instances", flush=True)
+        copy_candidate(run, archive)
+        snapshot_observer(run, archive)
+        same(reference["instances"], run.report["instances"], "candidate loop instances")
+        for kind in ("single", "graph"):
+            same(reference["inputs"][kind], run.inputs[kind], kind)
+        run.report["expected"]["observed_sha256"] = digest(canonical(reference["observed"]))
+
+
+def benchmark_sample(kernel, output, err):
+    match = re.fullmatch(r"(-?\d+)\n(\d+)\n", output)
+    rss = re.search(r"(\d+)\s+maximum resident set size", err)
+    clock = re.search(r"^word3-wall-ns=(\d+)$", err, re.M)
+    require(match and rss and clock and 0 < int(match[2]) <= int(clock[1]) and int(rss[1]) > 0,
+            "benchmark sample", kernel)
+    checksum(kernel, match[1])
+    return int(match[2]), int(clock[1]), int(rss[1])
+
+
+def compare(run, reference):
+    require(TARGET == "macos-arm64", "benchmark platform", HOST, "BLOCKED")
+    run.inputs["baseline_compiler_sha256"] = digest(run.args.baseline_wordc.read_bytes())
+    same(reference["compiler_sha256"], run.inputs["baseline_compiler_sha256"], "reference binary")
+    old = run.root / "pinned"
+    current = run.root / "current"
+    same(reference["inputs"]["archive_sha256"], frozen_tree(old), "pinned archive")
+    for path in ("bench/kernels", "std/word-std"):
+        shutil.copytree(ROOT / path, current / path, ignore=shutil.ignore_patterns(".wordcache", ".blood", "target"))
+        same(hashes(old / path), hashes(current / path), path)
+    run.inputs["workloads"] = {path: hashes(current / path) for path in ("bench/kernels", "std/word-std")}
+    require(shutil.which("vein") and shutil.which("blood"), "Blood toolchain", "vein blood", "BLOCKED")
+    _, version, err = run.command("blood-version", "vein", "blood", "--version")
+    require("0.0.22" in version + err, "Blood version", version + err, "BLOCKED")
+    run.report["machine"] = run_bench.machine()
+    cargo_environment(run)
+    toolchain(run)
+    bind_candidate(run)
+    run.report["machine"]["load"] = os.getloadavg()
+    run.report["machine"]["blood"] = (version + err).strip()
+    variants = ["baseline", "candidate", "blood"]
+    run.report["flags"].update(variants=variants, profile="release", warmups=1, paired_samples=7,
+                               spread_limit=run_bench.SPREAD_LIMIT,
+                               wall_clock="perf_counter_ns around /usr/bin/time -l inside the workspace guard")
+    results, failures, noisy = {}, [], []
+    for kernel in run_bench.KERNELS:
+        tests = {}
+        for variant in variants:
+            label = f"{kernel}-{variant}"
+            folder = old if variant == "baseline" else current
+            binary = folder / (kernel + ("-blood" if variant == "blood" else "-word"))
+            if variant == "blood":
+                run.command(f"{label}-build", "vein", "blood", "build", "--release",
+                            f"bench_kernels.{kernel}.main", "-o", binary, cwd=folder / "bench/kernels/blood")
+            else:
+                compiler = run.wordc if variant == "candidate" else run.args.baseline_wordc
+                source = f"bench/kernels/{kernel}.word"
+                _, ir, _ = run.command(label + "-ir", compiler, "ir", source, STD, "--target=macos-arm64", cwd=folder)
+                run_bench.input_graph(ir, kernel, run_bench.INPUTS[kernel])
+                run.agent(label + "-build", "build", source, "--target=macos-arm64", "--release",
+                          "--no-cache", STD, "-o", binary.name, cwd=folder, compiler=compiler, record=False, profile=True)
+            require(binary.stat().st_size > 0, "empty benchmark", label)
+            _, size, _ = run.command(label + "-size", "size", "-m", binary)
+            text = re.search(r"Section __text: (\d+)", size)
+            require(text and int(text[1]) > 0, "code bytes", label)
+            tests[variant] = {"binary": binary, "file_bytes": binary.stat().st_size, "code_bytes": int(text[1]),
+                              "sha256": digest(binary.read_bytes()), "kernel_ns": [], "wall_ns": [], "rss_bytes": []}
+        for iteration in range(8):
+            shift = iteration % len(variants)
+            for variant in variants[shift:] + variants[:shift]:
+                cell = tests[variant]
+                label = f"{kernel}-{variant}-{iteration}"
+                _, output, err = run.command(label, sys.executable, "-c", BENCH_TIMER,
+                                             "/usr/bin/time", "-l", cell["binary"])
+                elapsed, wall, rss = benchmark_sample(kernel, output, err)
+                if iteration:
+                    cell["kernel_ns"].append(elapsed)
+                    cell["wall_ns"].append(wall)
+                    cell["rss_bytes"].append(rss)
+        for variant, cell in tests.items():
+            del cell["binary"]
+            for metric in ("kernel_ns", "wall_ns", "rss_bytes"):
+                cell[metric] = run_bench.stats(cell[metric])
+                if cell[metric]["spread"] > run_bench.SPREAD_LIMIT:
+                    noisy.append(f"{kernel}/{variant}/{metric}")
+        for other in ("baseline", "blood"):
+            for field in ("code_bytes", "file_bytes", "kernel_ns", "rss_bytes"):
+                a, b = tests["candidate"][field], tests[other][field]
+                label = f"{kernel}/{other}/{field}"
+                if isinstance(a, dict):
+                    if a["max"] >= b["min"] and b["max"] >= a["min"] and (
+                        other == "blood" or a["median"] != b["median"]
+                    ):
+                        noisy.append(label)
+                    a, b = a["median"], b["median"]
+                if a > b or (other == "blood" and a == b):
+                    failures.append(label)
+        results[kernel] = tests
+        run.record(kernel, {"checksum": run_bench.EXPECTED[kernel], "paired_samples": 7})
+    run.samples["kernels"] = results
+    run.counters.update(kernel_count=len(results), noisy=noisy, regressions=failures)
+    require(len(results) == 4, "missing benchmark", len(results))
+    require(not noisy, "uncertain samples", noisy, "INCONCLUSIVE")
+    require(not failures, "regression", failures)
+
+
+def reference_at(path):
+    source = path / "report.json"
+    require(source.is_file(), "missing reference", path, "BLOCKED")
+    data = source.read_bytes()
+    same((path / "SHA256").read_text().strip(), digest(data), "reference checksum")
+    report = json.loads(data)
+    same([BASE, BASE, HOST, "capture", "PASS"], [report[k] for k in
+         ("revision", "baseline", "host", "suite", "verdict")], "reference identity")
+    verify_capture_compiler(report)
+    same(report["inputs"]["corpus"], corpus_hashes(), "frozen corpus")
+    same(report["raw_sha256"], digest(canonical(hashes(path / "raw"))), "reference logs")
+    return report
+
+
+def publish_reference(run):
+    path = run.args.reference
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".word3-") as tmp:
+        staging = Path(tmp) / "reference"
+        shutil.copytree(run.raw, staging / "raw")
+        report = (run.out / "report.json").read_bytes()
+        (staging / "report.json").write_bytes(report)
+        (staging / "SHA256").write_text(digest(report) + "\n")
+        reference_at(staging)
+        for file in staging.rglob("*"):
+            if file.is_file():
+                file.chmod(0o444)
+        staging.rename(path)
+
+
+def check_compiler_receipt(data, raw, commands, sources, compilers):
+    compiler = data["compiler_sha256"]
+    require(re.fullmatch(r"[0-9a-f]{64}", compiler), "compiler checksum", raw)
+    same(compilers.setdefault(data["host"], compiler), compiler, f"compiler on {data['host']}")
+    if data["suite"] not in ("baseline", "compare", "all"):
+        return
+    build = data["compiler_build"]
+    same([data["revision"], compiler, sources, sources],
+         [build["revision"], build["sha256"], build["source_sha256"], data["inputs"]["candidate_sources_sha256"]],
+         "candidate build")
+    index = build["command"]
+    require(type(index) is int and 0 <= index < len(commands), "build command", index)
+    command = commands[index]
+    args = command["command"]
+    if args[1:4] == ["guard", "run", "--repo"] and args[5:8] == ["--cwd", command["cwd"], "--"]:
+        args = args[8:]
+    require(command["exit"] == 0 and args[:4] == ["hstn", "cargo", "--no-reuse", "build"]
+            and "--frozen" in args and "--release" in args, "candidate build command", args)
+    artifact = cargo_executable((raw / command["stdout"]).read_text(encoding="utf-8"), Path(command["cwd"]))
+    same(build["artifact"], str(artifact), "candidate executable")
+
+
+def release(run, reference):
+    require(run.args.revision == run.report["revision"] and re.fullmatch(r"[0-9a-f]{40}", run.args.revision),
+            "release revision", run.args.revision)
+    require(not git("status", "--porcelain"), "dirty release", ROOT, "BLOCKED")
+    hosts = {
+        ("macos-arm64", "metal", "default"), ("windows-x64", "d2d", "default"),
+        ("linux-x64", "x11", "default"), ("linux-x64", "wayland", "default"),
+        ("wasm32", "canvas2d", "default"), ("wasm32", "webgl2", "default"),
+        ("ios-arm64", "metal", "simulator"), ("ios-arm64", "metal", "physical"),
+        ("android-arm64", "gles", "physical"),
+    }
+    apps = set()
+    required = {
+        ("linux-x64", "baseline"), ("linux-x64", "detector-controls"), ("linux-x64", "ci"),
+        ("macos-arm64", "compare"), ("macos-arm64", "host-evidence"), ("windows-x64", "host-evidence"),
+        ("linux-x64", "host-evidence"), ("wasm32", "host-evidence"), ("android-arm64", "host-evidence"),
+        ("ios-arm64", "host-evidence"), ("linux-arm64", "native"), ("baremetal-x64", "compatibility"),
+    }
+    receipts = {}
+    compilers = {}
+    sources = compiler_sources(ROOT)
+    for path in sorted(run.args.out.rglob("report.json")):
+        if path.is_relative_to(run.args.reference):
+            continue
+        data = json.loads(path.read_bytes())
+        if data["suite"] in {"capture", "release"}:
+            continue
+        key = (data["target"], data["suite"])
+        require(data["revision"] == run.args.revision and data["baseline"] == BASE, "mixed revisions", path)
+        require(not data["dirty"] and data["verdict"] == "PASS" and data["first_difference"] is None,
+                "invalid platform receipt", path)
+        require(data["observed"] and data["work"]["assertions"] > 0 and data["compiler_sha256"],
+                "empty receipt", path)
+        raw = path.parent / "raw"
+        same(data["raw_sha256"], digest(canonical(hashes(raw))), str(path))
+        commands = json.loads((raw / "commands.json").read_bytes())
+        require(commands and data["work"]["commands"] == len(commands), "missing commands", path)
+        for entry in commands:
+            for stream in ("stdout", "stderr"):
+                log = raw / entry[stream]
+                require(log.is_file() and log.resolve().is_relative_to(raw), "missing raw stream", log)
+        check_compiler_receipt(data, raw, commands, sources, compilers)
+        if key[1] == "ci":
+            same(run.args.revision, data["observed"]["head_sha"], "CI commit")
+            same("success", data["observed"]["conclusion"], "CI status")
+        if key[1] == "detector-controls":
+            same(6, data["counters"]["controls"], "release controls")
+        if key[1] == "host-evidence":
+            require(all(data["observed"].get(k) for k in
+                        ("renderer", "sdk", "build_sha256", "source_sha256", "frame", "event", "timestamp")),
+                    "host evidence", path)
+            obs = data["observed"]
+            hosts.discard((key[0], obs["renderer"], obs["device"]))
+            apps.add(obs["source_sha256"])
+        receipts.setdefault(key, []).append(digest(path.read_bytes()))
+    run.record("receipts", {f"{t}/{s}": value for (t, s), value in receipts.items()})
+    missing = sorted(required - receipts.keys())
+    require(not missing and not hosts, "missing platform evidence", missing + sorted(hosts), "BLOCKED")
+    same(1, len(apps), "shared application digest")
+
+
+SUITES = {"baseline": baseline, "detector-controls": detector_controls}
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description="WORD 3.0 frozen experiments (Python 3.11+)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("capture", "check", "compare", "release"):
+        command = commands.add_parser(name)
+        command.set_defaults(suite=name)
+        if name == "check":
+            command.add_argument("suite", choices=(*SUITES, "all"))
+        if name in ("capture", "release"):
+            command.add_argument("--revision", required=True)
+        if name in ("capture", "compare"):
+            command.add_argument("--baseline-wordc", type=Path, required=True)
+        command.add_argument("--wordc", type=Path)
+        command.add_argument("--reference", type=Path)
+        command.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    for key in ("wordc", "baseline_wordc", "reference", "out"):
+        if path := getattr(args, key, None):
+            setattr(args, key, path.expanduser().resolve())
+    if args.suite != "detector-controls":
+        if not args.reference or not args.out:
+            parser.error("--reference and --out are required")
+        if args.command in ("check", "compare") and not args.wordc:
+            parser.error("--wordc is required")
+    if args.out and args.reference and args.out.is_relative_to(args.reference):
+        parser.error("output must be outside the immutable reference")
+    return args
+
+
+def execute(run):
+    args = run.args
+    run.report["dirty"] = bool(git("status", "--porcelain"))
+    run.report["harness_revision"] = run.report["revision"]
+    if run.wordc:
+        require(run.wordc.is_file() and os.access(run.wordc, os.X_OK), "compiler", run.wordc, "BLOCKED")
+        run.env["WORDC"] = str(run.wordc)
+    if args.command == "capture":
+        same(BASE, args.revision, "capture revision")
+        run.report["revision"] = BASE
+        if args.reference.exists() and any(args.reference.iterdir()):
+            previous = reference_at(args.reference)
+            same(previous["compiler_sha256"], run.report["compiler_sha256"], "immutable compiler")
+            same(previous["inputs"]["archive_sha256"], digest(git("archive", "--format=tar", BASE)), "immutable sources")
+            run.record("existing-reference", digest(canonical(previous)))
+            return
+        baseline(run, None)
+        return
+    reference = None
+    if args.suite != "detector-controls":
+        reference = reference_at(args.reference)
+        run.report["reference_sha256"] = digest(canonical(reference))
+    if args.command == "compare":
+        return compare(run, reference)
+    if args.command == "release":
+        return release(run, reference)
+    for suite in SUITES if args.suite == "all" else [args.suite]:
+        old = len(run.observed)
+        SUITES[suite](run, reference)
+        require(len(run.observed) > old, "empty suite", suite)
+
+
+def main():
+    args = arguments()
+    wordc = args.baseline_wordc if args.command == "capture" else args.wordc
+    if args.out:
+        args.out.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=f"{args.suite}-", dir=args.out)).resolve()
+    print(f"Evidence: {out}", flush=True)
+    run = Run(args, wordc, out)
+    try:
+        execute(run)
+        if wordc:
+            same(run.report["compiler_sha256"], digest(wordc.read_bytes()), "input compiler changed")
+        if args.command == "compare":
+            same(run.inputs["baseline_compiler_sha256"], digest(args.baseline_wordc.read_bytes()), "baseline changed")
+        if "compiler_build" in run.report:
+            same(run.inputs["candidate_sources_sha256"], compiler_sources(ROOT), "candidate sources changed")
+            same(run.report["revision"], git("rev-parse", "HEAD").decode().strip(), "candidate revision changed")
+        require(run.observed, "empty suite", args.suite)
+        run.report["verdict"] = "PASS"
+        run.finish()
+        if args.command == "capture" and "existing-reference" not in run.observed:
+            publish_reference(run)
+    except (Gate, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, SystemExit) as error:
+        run.report["verdict"] = error.verdict if isinstance(error, Gate) else "BLOCKED"
+        run.report["first_difference"] = str(error)
+        run.finish()
+        print(f"{run.report['verdict']}: {error}", file=sys.stderr)
+        return 1
+    finally:
+        shutil.rmtree(run.root, ignore_errors=True)
+    print(f"PASS {args.suite}: {len(run.observed)} observations, {len(run.commands)} commands")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -10,6 +10,7 @@ use word_hash::{contract_hash, proof_unit_hash};
 use word_manifest::manifest::TARGET_NAMES;
 use word_pkg::graph::WorkspaceGraph;
 use word_pkg::resolve::ResolvedWorkspace;
+use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, extract_line_col, json_str,
@@ -21,8 +22,11 @@ use crate::single;
 use crate::source;
 use crate::trust::Trust;
 use crate::units::{declarations, three_way_merge_word_source};
-use crate::ws::{default_jobs, target_list, verify_workspace_crates};
+use crate::ws::{default_jobs, target_list, try_verify_workspace_crates};
 use crate::LoadError;
+
+mod publication;
+use publication::StagedMerge;
 
 fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let mut ch_b = BTreeMap::new();
@@ -348,49 +352,6 @@ fn collect_workspace_rel_files(
     Ok(())
 }
 
-fn stale_workspace_files(
-    root: &Path,
-    cur: &Path,
-    keep: &BTreeMap<PathBuf, String>,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    let inspect =
-        |p: &Path, e: std::io::Error| format!("failed to inspect '{}': {}", p.display(), e);
-    for entry in fs::read_dir(cur).map_err(|e| inspect(cur, e))? {
-        let path = entry.map_err(|e| inspect(cur, e))?.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, ".wordcache" | "target" | ".git") {
-            continue;
-        }
-        let meta = fs::symlink_metadata(&path).map_err(|e| inspect(&path, e))?;
-        if meta.is_dir() {
-            stale_workspace_files(root, &path, keep, out)?;
-        } else if meta.is_file()
-            && (name == "Word.toml" || path.extension().is_some_and(|e| e == "word"))
-        {
-            if let Ok(rel) = path.strip_prefix(root) {
-                if !keep.contains_key(rel) {
-                    out.insert(rel.to_path_buf());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn remove_stale(root: &Path, rel: &Path) -> Result<(), String> {
-    let path = root.join(rel);
-    fs::remove_file(&path).map_err(|e| format!("failed to remove '{}': {}", path.display(), e))?;
-    let mut parent = rel.parent();
-    while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
-        if fs::remove_dir(root.join(dir)).is_err() {
-            break;
-        }
-        parent = dir.parent();
-    }
-    Ok(())
-}
-
 fn read_opt_file(root: &Path, rel: &Path) -> Result<Option<String>, String> {
     let full = root.join(rel);
     match fs::symlink_metadata(&full) {
@@ -621,375 +582,23 @@ pub fn run_ws_parallel_merge(
         process::exit(1);
     }
 
-    // Write merged workspace to `out_dir`, rejecting any symlinks fail-closed.
-    match fs::symlink_metadata(out_dir) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(&out_dir.display().to_string()),
-                None,
-                None,
-                None,
-                &format!(
-                    "refusing to write to symlink output directory '{}'",
-                    out_dir.display()
-                ),
-                Some("specify a non-symlink output directory for ws parallel-merge"),
-            );
-            process::exit(4);
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(&out_dir.display().to_string()),
-                None,
-                None,
-                None,
-                &format!("failed to inspect out_dir: {}", e),
-                None,
-            );
-            process::exit(4);
-        }
-    }
-    let in_place = fs::canonicalize(out_dir).is_ok_and(|out| {
-        [base_dir, a_dir, b_dir]
-            .iter()
-            .any(|d| fs::canonicalize(d).is_ok_and(|input| input == out))
-    });
-    let mut stale = BTreeSet::new();
-    let scanned = if out_dir.is_dir() {
-        stale_workspace_files(out_dir, out_dir, &merged_files, &mut stale)
-    } else {
-        Ok(())
+    let MergeProof {
+        crates_verified,
+        total_fns,
+        total_verify_us,
+        skipped_targets,
+        trust,
+    } = match verify_and_publish([base_dir, a_dir, b_dir], out_dir, &merged_files, std_dir) {
+        Ok(proof) => proof,
+        Err(error) => process::exit(error.emit(out_dir, agent_fmt)),
     };
-    let refusal = match (scanned, stale.iter().next()) {
-        (Err(e), _) => Some(e),
-        (Ok(()), Some(first)) if !in_place => Some(format!(
-            "output directory '{}' already holds '{}', which is not part of the merge result",
-            out_dir.display(),
-            first.display()
-        )),
-        _ => None,
-    };
-    if let Some(message) = refusal {
-        emit_error(
-            agent_fmt,
-            "E_IO",
-            None,
-            Some(&out_dir.display().to_string()),
-            None,
-            None,
-            None,
-            &message,
-            Some("pass an empty or new directory, or one of the input directories, to `-o`"),
-        );
-        process::exit(4);
-    }
-    if let Err(e) = fs::create_dir_all(out_dir) {
-        emit_error(
-            agent_fmt,
-            "E_IO",
-            None,
-            Some(&out_dir.display().to_string()),
-            None,
-            None,
-            None,
-            &format!("failed to create out_dir: {}", e),
-            None,
-        );
-        process::exit(4);
-    }
-    for (rel, content) in &merged_files {
-        let mut cur = out_dir.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    emit_error(
-                        agent_fmt,
-                        "E_IO",
-                        None,
-                        Some(&cur.display().to_string()),
-                        None,
-                        None,
-                        None,
-                        &format!(
-                            "refusing to write through symlink '{}' in output directory",
-                            cur.display()
-                        ),
-                        Some("remove symlinks from the output directory before running ws parallel-merge"),
-                    );
-                    process::exit(4);
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => {
-                    emit_error(
-                        agent_fmt,
-                        "E_IO",
-                        None,
-                        Some(&cur.display().to_string()),
-                        None,
-                        None,
-                        None,
-                        &format!("failed to inspect output path '{}': {}", cur.display(), e),
-                        None,
-                    );
-                    process::exit(4);
-                }
-            }
-        }
-        let dst = out_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                emit_error(
-                    agent_fmt,
-                    "E_IO",
-                    None,
-                    Some(&dst.display().to_string()),
-                    None,
-                    None,
-                    None,
-                    &format!("failed to create directory: {}", e),
-                    None,
-                );
-                process::exit(4);
-            }
-        }
-        if let Ok(meta) = fs::symlink_metadata(&dst) {
-            if meta.file_type().is_symlink() {
-                emit_error(
-                    agent_fmt,
-                    "E_IO",
-                    None,
-                    Some(&dst.display().to_string()),
-                    None,
-                    None,
-                    None,
-                    &format!("refusing to overwrite symlink '{}'", dst.display()),
-                    Some("remove symlinks from the output directory before running ws parallel-merge"),
-                );
-                process::exit(4);
-            }
-        }
-        if let Err(e) = fs::write(&dst, content) {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(&dst.display().to_string()),
-                None,
-                None,
-                None,
-                &format!("failed to write merged file: {}", e),
-                None,
-            );
-            process::exit(4);
-        }
-    }
-
-    for rel in &stale {
-        if let Err(e) = remove_stale(out_dir, rel) {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(&rel.display().to_string()),
-                None,
-                None,
-                None,
-                &e,
-                None,
-            );
-            process::exit(4);
-        }
-    }
-
-    // Immediately verify the merged workspace with `ws verify` to prove `"merged_and_proven"`!
-    let std_root = match load::std_root(base_dir, std_dir) {
-        Ok(r) => r,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
-    let graph = match WorkspaceGraph::load_for_target(out_dir, "linux-x64", std_root.as_deref()) {
-        Ok(g) => g,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
-
-    let jobs = default_jobs();
-    let mut verified_crates: BTreeSet<String> = BTreeSet::new();
-    let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
-    let mut total_fns = 0usize;
-    let mut total_verify_us = 0u128;
-    let mut skipped_targets: Vec<&str> = Vec::new();
-    let mut trust = Trust::default();
-    let mut uninstantiated: BTreeSet<String> = BTreeSet::new();
-
-    // Verify EVERY crate on EVERY declared target it supports across all 8 WORD v2.0 targets
-    // (using CrateProofCache per (crate, target) so repeated proofs stay fast and target-isolated).
-    for target in TARGET_NAMES {
-        let mut to_verify = Vec::new();
-        for cname in &graph.topo_order {
-            let spec = &graph.crates[cname];
-            if !spec.supports_target(target) {
-                continue;
-            }
-            match graph.transitive_closure(cname) {
-                Ok(closure) => {
-                    if closure
-                        .iter()
-                        .all(|c| graph.crate_supports_target(c, target))
-                    {
-                        to_verify.push(cname.clone());
-                    } else if spec.targets.is_some() {
-                        // Crate explicitly declares `target`, yet a dependency does not support it -> fail-closed!
-                        let bad_dep = closure
-                            .iter()
-                            .find(|c| !graph.crate_supports_target(c, target))
-                            .cloned()
-                            .unwrap_or_else(|| cname.clone());
-                        let dep_spec = &graph.crates[&bad_dep];
-                        let supported = dep_spec
-                            .targets
-                            .as_ref()
-                            .map(|t| t.iter().cloned().collect::<Vec<_>>().join(", "))
-                            .unwrap_or_else(|| "all".to_string());
-                        emit_error(
-                            agent_fmt,
-                            "E_TARGET_UNSUPPORTED",
-                            Some(cname),
-                            Some(&spec.manifest_path.display().to_string()),
-                            None,
-                            None,
-                            None,
-                            &format!(
-                                "crate '{}' declares target '{}' but depends on '{}' which only supports [{}]",
-                                cname, target, bad_dep, supported
-                            ),
-                            Some(&format!(
-                                "either remove \"{}\" from `{}` targets or add \"{}\" to `{}` targets",
-                                target, cname, target, bad_dep
-                            )),
-                        );
-                        process::exit(2);
-                    }
-                }
-                Err(e) => {
-                    emit_pkg_error(&e, agent_fmt);
-                    process::exit(2);
-                }
-            }
-        }
-        if to_verify.is_empty() {
-            skipped_targets.push(target);
-            continue;
-        }
-        let ws = match ResolvedWorkspace::load_for_target(out_dir, target, std_root.as_deref()) {
-            Ok(w) => w,
-            Err(e) => {
-                emit_pkg_error(&e, agent_fmt);
-                process::exit(2);
-            }
-        };
-        let summary = verify_workspace_crates(&ws, &to_verify, target, jobs, true);
-        total_verify_us += summary.total_verify_us;
-        trust = trust.union(Trust::of_crates(
-            &ws,
-            summary.results.iter().map(|r| &r.crate_name),
-        ));
-        uninstantiated.extend(summary.unverified_generics());
-        for r in summary.results {
-            verified_crates.insert(r.crate_name);
-            total_fns += r.functions_verified;
-            all_diagnostics.extend(r.diagnostics);
-        }
-    }
-
-    if !all_diagnostics.is_empty() {
-        let has_cap = all_diagnostics
-            .iter()
-            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-        if agent_fmt {
-            let diags: Vec<String> = all_diagnostics.iter().map(diag_to_json).collect();
-            println!(
-                "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"output_dir\": {}, \"diagnostics\": [{}]}}",
-                json_str(&out_dir.display().to_string()),
-                diags.join(", "),
-            );
-        } else {
-            eprintln!(
-                "WS PARALLEL-MERGE VERIFICATION FAILED ({} error(s)):",
-                all_diagnostics.len()
-            );
-            for d in &all_diagnostics {
-                emit_human_diag(d);
-            }
-        }
-        process::exit(if has_cap { 3 } else { 1 });
-    }
-
-    if graph.topo_order.is_empty() {
-        emit_error(
-            agent_fmt,
-            "E_MANIFEST_PARSE",
-            None,
-            Some(&out_dir.display().to_string()),
-            None,
-            None,
-            None,
-            "the merged workspace has no crates: nothing was checked",
-            Some("list at least one crate directory in `members` of the workspace Word.toml"),
-        );
-        process::exit(2);
-    }
-    let unverified: Vec<String> = graph
-        .topo_order
-        .iter()
-        .filter(|c| !verified_crates.contains(*c))
-        .cloned()
-        .collect();
-    if !unverified.is_empty() {
-        let msg = format!(
-            "workspace crate(s) had 0 verifiable targets: {}",
-            unverified.join(", ")
-        );
-        emit_error(
-            agent_fmt,
-            "E_TARGET_UNSUPPORTED",
-            Some(&unverified[0]),
-            None,
-            None,
-            None,
-            None,
-            &msg,
-            Some(&format!(
-                "ensure every crate and its dependency closure share at least one supported target ({})",
-                target_list()
-            )),
-        );
-        process::exit(2);
-    }
-
-    let uninstantiated: Vec<String> = uninstantiated.into_iter().collect();
-    let trust = trust.with_unverified(&uninstantiated);
     let elapsed_us = t0.elapsed().as_micros();
     if agent_fmt {
         println!(
             "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
-            verified_crates.len(),
+            crates_verified,
             total_fns,
             json_str_array(skipped_targets.iter().copied()),
             json_str_array(a_changed_files.iter().map(String::as_str)),
@@ -1009,7 +618,7 @@ pub fn run_ws_parallel_merge(
             elapsed_us,
             out_dir.display(),
             merged_files.len(),
-            verified_crates.len(),
+            crates_verified,
             total_fns,
             total_verify_us,
         );
@@ -1020,4 +629,212 @@ pub fn run_ws_parallel_merge(
             );
         }
     }
+}
+
+struct MergeProof {
+    crates_verified: usize,
+    total_fns: usize,
+    total_verify_us: u128,
+    skipped_targets: Vec<&'static str>,
+    trust: Trust,
+}
+
+enum MergeFailure {
+    Io(String),
+    Package(PkgError),
+    Diagnostics(Vec<word_verify::Diagnostic>),
+}
+
+impl MergeFailure {
+    fn emit(self, out_dir: &Path, agent_fmt: bool) -> i32 {
+        let out = out_dir.display().to_string();
+        match self {
+            Self::Io(message) => {
+                emit_error(
+                    agent_fmt,
+                    "E_IO",
+                    None,
+                    Some(&out),
+                    None,
+                    None,
+                    None,
+                    &message,
+                    None,
+                );
+                4
+            }
+            Self::Package(error) => {
+                emit_pkg_error(&error, agent_fmt);
+                2
+            }
+            Self::Diagnostics(diagnostics) => {
+                if agent_fmt {
+                    let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
+                    println!(
+                        r#"{{"ok": false, "status": "merge_verify_failed", "output_dir": {}, "diagnostics": [{}]}}"#,
+                        json_str(&out),
+                        diags.join(", "),
+                    );
+                } else {
+                    eprintln!(
+                        "WS PARALLEL-MERGE VERIFICATION FAILED ({} error(s)):",
+                        diagnostics.len()
+                    );
+                    for diagnostic in &diagnostics {
+                        emit_human_diag(diagnostic);
+                    }
+                }
+                if diagnostics
+                    .iter()
+                    .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+                {
+                    3
+                } else {
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn verify_and_publish(
+    inputs: [&Path; 3],
+    out_dir: &Path,
+    files: &BTreeMap<PathBuf, String>,
+    std_dir: Option<&Path>,
+) -> Result<MergeProof, MergeFailure> {
+    let output = out_dir.display().to_string();
+    let staged = StagedMerge::create(out_dir, inputs, files)
+        .map_err(|e| MergeFailure::Io(format!("failed to stage merge for '{output}': {e}")))?;
+    let staging = staged.path().display().to_string();
+    let display = |text: &str| text.replace(&staging, &output);
+    let package_error = |mut e: PkgError| {
+        e.file = e.file.as_deref().map(display);
+        e.message = display(&e.message);
+        e.fix_hint = e.fix_hint.as_deref().map(display);
+        MergeFailure::Package(e)
+    };
+    let std_root = load::std_root(staged.path(), std_dir).map_err(package_error)?;
+    if let Some(root) = &std_root {
+        staged
+            .check_standard_library(root)
+            .map_err(|e| MergeFailure::Io(e.to_string()))?;
+    }
+    let graph = WorkspaceGraph::load_for_target(staged.path(), "linux-x64", std_root.as_deref())
+        .map_err(package_error)?;
+    let jobs = default_jobs();
+    let mut verified_crates: BTreeSet<String> = BTreeSet::new();
+    let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
+    let mut total_fns = 0usize;
+    let mut total_verify_us = 0u128;
+    let mut skipped_targets: Vec<&str> = Vec::new();
+    let mut trust = Trust::default();
+    let mut uninstantiated: BTreeSet<String> = BTreeSet::new();
+
+    for target in TARGET_NAMES {
+        let mut to_verify = Vec::new();
+        for cname in &graph.topo_order {
+            let spec = &graph.crates[cname];
+            if !spec.supports_target(target) {
+                continue;
+            }
+            let closure = graph.transitive_closure(cname).map_err(package_error)?;
+            if closure
+                .iter()
+                .all(|c| graph.crate_supports_target(c, target))
+            {
+                to_verify.push(cname.clone());
+            } else if spec.targets.is_some() {
+                let bad_dep = closure
+                    .iter()
+                    .find(|c| !graph.crate_supports_target(c, target))
+                    .cloned()
+                    .unwrap_or_else(|| cname.clone());
+                let dep_spec = &graph.crates[&bad_dep];
+                let supported = dep_spec
+                    .targets
+                    .as_ref()
+                    .map(|t| t.iter().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_else(|| "all".to_string());
+                return Err(MergeFailure::Package(
+                    PkgError::new(
+                        PkgErrorCode::TargetUnsupported,
+                        format!("crate '{cname}' declares target '{target}' but depends on '{bad_dep}' which only supports [{supported}]"),
+                    )
+                    .with_crate(cname)
+                    .with_file(display(&spec.manifest_path.display().to_string()))
+                    .with_hint(format!(
+                        r#"either remove "{target}" from `{cname}` targets or add "{target}" to `{bad_dep}` targets"#
+                    )),
+                ));
+            }
+        }
+        if to_verify.is_empty() {
+            skipped_targets.push(target);
+            continue;
+        }
+        let ws = ResolvedWorkspace::load_for_target(staged.path(), target, std_root.as_deref())
+            .map_err(package_error)?;
+        let summary = try_verify_workspace_crates(&ws, &to_verify, target, jobs, false)
+            .map_err(MergeFailure::Io)?;
+        total_verify_us += summary.total_verify_us;
+        trust = trust.union(Trust::of_crates(
+            &ws,
+            summary.results.iter().map(|r| &r.crate_name),
+        ));
+        uninstantiated.extend(summary.unverified_generics());
+        for r in summary.results {
+            verified_crates.insert(r.crate_name);
+            total_fns += r.functions_verified;
+            all_diagnostics.extend(r.diagnostics);
+        }
+    }
+
+    if !all_diagnostics.is_empty() {
+        for diag in &mut all_diagnostics {
+            diag.file = display(&diag.file);
+            diag.message = display(&diag.message);
+        }
+        return Err(MergeFailure::Diagnostics(all_diagnostics));
+    }
+    if graph.topo_order.is_empty() {
+        return Err(MergeFailure::Package(
+            PkgError::new(
+                PkgErrorCode::ManifestParse,
+                "the merged workspace has no crates: nothing was checked",
+            )
+            .with_file(&output)
+            .with_hint("list at least one crate directory in `members` of the workspace Word.toml"),
+        ));
+    }
+    let unverified: Vec<String> = graph
+        .topo_order
+        .iter()
+        .filter(|c| !verified_crates.contains(*c))
+        .cloned()
+        .collect();
+    if !unverified.is_empty() {
+        let msg = format!(
+            "workspace crate(s) had 0 verifiable targets: {}",
+            unverified.join(", ")
+        );
+        return Err(MergeFailure::Package(
+            PkgError::new(PkgErrorCode::TargetUnsupported, msg)
+                .with_crate(&unverified[0])
+                .with_hint(format!("ensure every crate and its dependency closure share at least one supported target ({})", target_list())),
+        ));
+    }
+
+    let uninstantiated: Vec<String> = uninstantiated.into_iter().collect();
+    let trust = trust.with_unverified(&uninstantiated);
+    staged
+        .publish(files)
+        .map_err(|e| MergeFailure::Io(format!("failed to publish merge to '{output}': {e}")))?;
+    Ok(MergeProof {
+        crates_verified: verified_crates.len(),
+        total_fns,
+        total_verify_us,
+        skipped_targets,
+        trust,
+    })
 }

@@ -87,7 +87,11 @@ RUSTFLAGS="-D warnings" cargo build --release --bin wordc
 python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
 ```
 
-`wordc run` supports `linux-x64`, or `macos-arm64` on an Apple Silicon Mac. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
+`wordc run` selects the native target on Linux x64, Linux ARM64 and macOS ARM64. On Windows x64, use `wordc build --target=windows-x64 -o app.exe` with the source path and run the executable directly. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
+
+`wordc ws parallel-merge base a b -o out` verifies a staged sibling directory before publishing. A conflict or verification failure leaves `out` untouched. Use a dedicated output directory. A successful merge replaces its contents, including any old auxiliary files. Existing workspaces with unrelated WORD sources are protected.
+
+Replacing an existing directory first saves a recovery copy of its files. Reserve space for both the staged workspace and the old contents. The two renames leave a short interval when concurrent readers can see an absent path. If publication or backup cleanup fails, WORD restores the original directory. If the filesystem also prevents restoration, the error identifies the backup and recovery archive.
 
 `wordc inspect examples/collections_test.word --std=std/word-std --format=agent` lists the declaring program's contracts, including private functions. Omit `--std` to use standard library discovery. Single-file builds with standard library imports lower the same typed HIR that the verifier checked.
 
@@ -137,7 +141,10 @@ Defined in `.github/workflows/ci.yml`:
 - verification of the showcase examples, `std/word-std`, `std/word-ui` and the bootstrap compiler
 - byte comparison of the UI's tracked and embedded WASM against a fresh workspace build, plus a Node smoke test of the Canvas host
 - `wordc ws audit` on `std/word-std` and `std/word-ui` (capability budgets, fail-closed)
-- `examples/v1_soundness_regressions.word` must be rejected
+- both negative example files must fail verification with semantic diagnostics
+- [WORD 3.0 detector controls](bench/word3/README.md) and formatting across the tracked WORD corpus
+- ARM64 runtime tests, native showcases, collection tests and differential checks on macOS and Linux, plus the macOS application smoke test
+- PE64 tests and a native Windows x64 showcase with exact output and exit status checks
 - the 3-stage self-hosting fixed point
 - differential fuzzing: `tools/diff_fuzz.py` compares the reference interpreter with fast and `--release` builds of each available compiled target, and checks that adversarial mutations are rejected
 

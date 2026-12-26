@@ -1,0 +1,726 @@
+fn fold_prefix(tags: [i64; 7], take: i64) -> i64
+    req take >= 0 && take <= 7
+    ens ret == 0 || take > 0
+{
+    let bits: i64 = 0
+    let next = 0
+
+    while take > next
+        inv next >= 0 && next <= take && (next > 0 || bits == 0)
+        dec take - next
+    {
+        bits = bits ^ tags[next]
+        next = next + 1
+    }
+    ret bits
+}
+
+fn without_padding(view data: Slice<u8>) -> i64
+    req data.len >= 0
+    ens ret >= 0 && ret <= data.len
+{
+    let length = data.len
+    while length > 0
+        inv 0 <= length && length <= data.len
+        dec length
+    {
+        if slice.load_u8(data, length - 1) != 0 {
+            break
+        }
+        length = length - 1
+    }
+    ret length
+}
+
+pub fn consume_until_zero(tokens: [i64; 9]) -> i64
+    ens ret >= 0 && ret <= 9
+{
+    let consumed = 0
+
+    while consumed < 9
+        inv consumed >= 0 && consumed <= 9
+        dec 9 - consumed
+    {
+        let token = tokens[consumed]
+        if token < 0 {
+            ret 0
+        }
+        consumed = consumed + 1
+        if token == 0 {
+            break
+        }
+    }
+    ret consumed
+}
+
+fn ascending_run(view seq: Slice<i64>) -> i64
+    req seq.len > 0
+    ens ret >= 1 && ret <= seq.len
+{
+    let span = 1
+    while span < seq.len
+        inv 1 <= span && span <= seq.len
+        dec seq.len - span
+    {
+        if seq[span] < seq[span - 1] {
+            ret span
+        }
+        span = span + 1
+    }
+    ret span
+}
+
+pub fn trim_blocks(size: i64) -> i64
+    req size >= 0
+    ens ret >= 0 && ret < 16
+{
+    let tail = size
+
+    while tail >= 16
+        inv tail >= 0 && tail <= size
+        dec tail
+    {
+        tail = tail - 16
+    }
+    ret tail
+}
+
+fn net_delta(deltas: [i32; 6]) -> i64
+    ens ret >= -12884901888 && ret <= 12884901882
+{
+    let total: i64 = 0
+    let done = 0
+    while done < 6
+        inv done >= 0 && done <= 6 && total >= done * -2147483648 && total <= done * 2147483647
+        dec 6 - done
+    {
+        total = total + deltas[5 - done]
+        done = done + 1
+    }
+    ret total
+}
+
+fn next_page(bytes: i64) -> i64
+    req 0 <= bytes && bytes <= 1048576
+    ens ret >= bytes && ret < bytes + 4096
+{
+    let pos = 0
+
+    while pos < bytes
+        inv 0 <= pos && pos <= bytes + 4095
+        dec bytes + 4095 - pos
+    {
+        pos = pos + 4096
+    }
+    ret pos
+}
+
+fn first_deficit(stock: [i64; 6], demand: i64) -> i64
+    ens ret == -1 || (ret >= 0 && ret < 6)
+{
+    let answer = -1
+    let bin = 0
+
+    while bin < 6
+        inv bin >= 0 && bin <= 6 && answer >= -1 && answer < 6
+        dec 6 - bin
+    {
+        if stock[bin] < demand {
+            answer = bin
+            break
+        }
+        bin = bin + 1
+    }
+    ret answer
+}
+
+pub fn filtered_length(view samples: Slice<i64>, cutoff: i64) -> i64
+    req samples.len >= 0
+    ens ret >= 0 && ret <= samples.len
+{
+    let kept = 0
+    let seen = 0
+
+    while seen < samples.len
+        inv 0 <= kept && kept <= seen && seen <= samples.len
+        dec samples.len - seen
+    {
+        if samples[seen] >= cutoff {
+            kept = kept + 1
+        }
+        seen = seen + 1
+    }
+    ret kept
+}
+
+pub fn reserve_header(last: i64) -> i64
+    req last >= 0 && last < 4096
+    ens ret == last + 1
+{
+    let free: i64 = 0
+
+    while free <= last
+        inv 0 <= free && free <= last + 1
+        dec last + 1 - free
+    {
+        free = free + 1
+    }
+    ret free
+}
+
+pub fn nearest_end_match(slots: [i64; 11], token: i64) -> i64
+    ens ret >= -1 && ret < 11
+{
+    let right = 10
+    let left = 0
+
+    while left <= right
+        inv left >= 0 && right < 11 && left <= right + 2
+        dec right + 2 - left
+    {
+        if slots[left] == token {
+            ret left
+        }
+        if slots[right] == token {
+            ret right
+        }
+        left = left + 1
+        right = right - 1
+    }
+    ret -1
+}
+
+pub fn project_income(opening: i64, days: i64) -> i64
+    req opening >= 0 && opening <= 9223372036854775707 && days >= 0 && days <= 10
+    ens ret == opening + days * 10
+{
+    let balance = opening
+    let pending = days
+
+    while pending > 0
+        inv pending >= 0 && pending <= days && balance == opening + (days - pending) * 10
+        dec pending
+    {
+        balance = balance + 10
+        pending = pending - 1
+    }
+    ret balance
+}
+
+fn advance_clock(tick: i64, alarm: i64) -> i64
+    req 0 <= tick && tick <= alarm
+    ens ret == alarm
+{
+    let now = tick
+
+    while now != alarm
+        inv tick <= now && now <= alarm
+        dec alarm - now
+    {
+        now = now + 1
+    }
+    ret now
+}
+
+pub fn mirror_mismatch(view data: Slice<i64>) -> i64
+    req slice.len(data) >= 0
+    ens ret == -1 || (ret >= 0 && ret < slice.len(data))
+{
+    let size = slice.len(data)
+    let k = 0
+    while k < size / 2
+        inv k >= 0 && k <= size && size == slice.len(data)
+        dec size - k
+    {
+        if data[k] != data[size - 1 - k] {
+            ret k
+        }
+        k = k + 1
+    }
+    ret -1
+}
+
+pub fn previous_marker(flags: [i64; 16], cursor: i64) -> i64
+    ens ret == -1 || (ret >= 0 && ret < 16)
+{
+    let room = 16
+    let pos = cursor & 15
+
+    while room > 0
+        inv 0 <= room && room <= 16 && 0 <= pos && pos <= 15
+        dec room
+    {
+        pos = (pos - 1) & 15
+        if flags[pos] != 0 {
+            ret pos
+        }
+        room = room - 1
+    }
+    ret -1
+}
+
+pub fn permuted_fold(table: [i64; 4], key: i64) -> i64
+    ens ret >= 0 && ret < 4
+{
+    let bucket = key & 3
+    let passes = 4
+
+    while passes != 0
+        inv passes >= 0 && passes <= 4 && bucket >= 0 && bucket < 4
+        dec passes
+    {
+        let word = table[bucket]
+        bucket = (bucket ^ word) & 3
+        passes = passes - 1
+    }
+
+    ret bucket
+}
+
+fn pair_for_total(entries: [i32; 9], target: i64) -> i64
+    ens ret == -1 || (ret >= 0 && ret < 8)
+{
+    let front = 0
+    let back = 8
+
+    while front < back
+        inv front >= 0 && front <= back && back < 9
+        dec back - front
+    {
+        let a: i64 = entries[front]
+        let b: i64 = entries[back]
+        if a + b == target {
+            ret front
+        }
+        if a + b < target {
+            front = front + 1
+        } else {
+            back = back - 1
+        }
+    }
+    ret -1
+}
+
+fn unpack_slots(items: i64, spare: i64) -> i64
+    req items >= 0 && spare >= 0 && items <= 1024 && spare <= 1024
+    ens ret == spare + items
+{
+    let available = spare
+    let packed = items
+    while packed > 0
+        inv packed >= 0 && available >= spare && available + packed == spare + items
+        dec packed
+    {
+        packed = packed - 1
+        available = available + 1
+    }
+
+    ret available
+}
+
+pub fn settle_debt(balance: i64) -> i64
+    req balance >= -100000 && balance <= 0
+    ens ret == -balance
+{
+    let credit = balance
+
+    while credit < 0
+        inv balance <= credit && credit <= 0
+        dec -credit
+    {
+        credit = 1 + credit
+    }
+    ret credit - balance
+}
+
+pub fn rewind_to(epoch: i64, checkpoint: i64) -> i64
+    req epoch >= checkpoint && checkpoint >= 0
+    ens ret == checkpoint
+{
+    let cursor = epoch
+    while checkpoint < cursor
+        inv cursor >= checkpoint && cursor <= epoch
+        dec cursor - checkpoint
+    {
+        cursor = cursor - 1
+    }
+    ret cursor
+}
+
+pub fn safe_batch(sizes: [i64; 5], limit: i64) -> i64
+    req limit >= 0
+    ens ret >= 0 && ret <= limit
+{
+    let filled = 0
+    let batch = 0
+    while batch < 5
+        inv 0 <= filled && filled <= limit && batch >= 0 && batch <= 5
+        dec 5 - batch
+    {
+        let size = sizes[batch]
+        if size < 0 {
+            ret 0
+        }
+        if size > limit - filled {
+            break
+        }
+        filled = filled + size
+        batch = batch + 1
+    }
+    ret filled
+}
+
+fn stop_on_even(seed: i64, floor: i64) -> i64
+    req 0 <= floor && floor <= seed
+    ens ret >= floor && ret <= seed
+{
+    let value = seed
+
+    while value > floor
+        inv floor <= value && value <= seed
+        dec value - floor
+    {
+        if (value & 1) == 0 {
+            break
+        } else {
+            value = value - 1
+        }
+    }
+    ret value
+}
+
+fn subtract_fares(view fares: Slice<u8>) -> i64
+    req fares.len >= 0 && fares.len <= 4096
+    ens ret <= 0 && ret >= -255 * fares.len
+{
+    let debit: i64 = 0
+    let n: i64 = 0
+
+    while n < fares.len
+        inv 0 <= n && n <= fares.len && debit <= 0 && debit >= -255 * n
+        dec fares.len - n
+    {
+        debit = debit - (slice.load_u8(fares, n) as i64)
+        n = n + 1
+    }
+
+    ret debit
+}
+
+fn drain_quota(units: i64) -> i64
+    req units >= 0
+    ens ret == 0
+{
+    let quota: i64 = units
+    while quota > 0
+        inv quota >= 0
+        dec quota
+    {
+        if quota >= 100 {
+            quota = quota - 100
+        } else {
+            quota = quota - 1
+        }
+    }
+
+    ret quota
+}
+
+pub fn cycle_lane(seed: i64, rounds: i64, width: i64) -> i64
+    req width >= 1 && width <= 1024 && rounds >= 0
+    ens ret >= 0 && ret < width
+{
+    let mask = width - 1
+    let lane = seed & mask
+    let turn = 0
+
+    while turn < rounds
+        inv 0 <= turn && turn <= rounds && lane >= 0 && lane < width
+        dec rounds - turn
+    {
+        lane = (lane + 3) & mask
+        turn = turn + 1
+    }
+    ret lane
+}
+
+fn walk_back(origin: i64) -> i64
+    req origin >= 0 && origin <= 2048
+    ens ret >= -2 && ret <= 0
+{
+    let mark = origin
+
+    while mark > 0
+        inv mark >= -2 && mark <= origin
+        dec mark + 2
+    {
+        mark = mark - 3
+    }
+
+    ret mark
+}
+
+pub fn triangular_cost(rows: i64) -> i64
+    req 0 <= rows && rows <= 10000
+    ens ret >= rows && ret <= rows * 10000
+{
+    let row = 0
+    let cost: i64 = 0
+    while row < rows
+        inv 0 <= row && row <= rows && row <= cost && cost <= row * 10000
+        dec rows - row
+    {
+        row = row + 1
+        cost = cost + row
+    }
+    ret cost
+}
+
+fn last_affordable(budget: i64, ceiling: i64) -> i64
+    req budget >= 0 && ceiling >= 0 && ceiling <= 10000
+    ens ret >= 0 && ret <= ceiling && ret * 7 <= budget
+{
+    let best = 0
+    let cap = ceiling
+    while best != cap
+        inv 0 <= best && best <= cap && cap <= ceiling && best * 7 <= budget
+        dec cap - best
+    {
+        let offer = best + (cap - best + 1) / 2
+        if offer * 7 > budget {
+            cap = offer - 1
+        } else {
+            best = offer
+        }
+    }
+
+    ret best
+}
+
+fn equal_prefix(view a: Slice<i64>, view b: Slice<i64>) -> i64
+    req a.len >= 0 && b.len >= 0
+    ens ret >= 0 && ret <= a.len && ret <= b.len
+{
+    let matched = 0
+    while matched < a.len && matched < b.len
+        inv matched >= 0 && matched <= a.len && matched <= b.len
+        dec a.len - matched
+    {
+        if a[matched] != b[matched] {
+            ret matched
+        }
+        matched = matched + 1
+    }
+
+    ret matched
+}
+
+fn locate_descending(view scores: Slice<i64>, start: i64, wanted: i64) -> i64
+    req start >= 0 && start <= scores.len
+    ens ret == -1 || (ret >= start && ret < scores.len)
+{
+    let lower = start
+    let upper = scores.len
+
+    while lower < upper
+        inv start <= lower && lower <= upper && upper <= scores.len
+        dec upper - lower
+    {
+        let at = lower + (upper - lower) / 2
+        let value = scores[at]
+        if value == wanted {
+            ret at
+        }
+        if value > wanted {
+            lower = at + 1
+        } else {
+            upper = at
+        }
+    }
+    ret -1
+}
+
+fn odd_lane(values: [i64; 10]) -> i64
+    ens ret >= 0 && ret <= 5
+{
+    let lane = 1
+    let hits = 0
+    while lane < 10
+        inv lane >= 1 && lane <= 11 && hits >= 0 && 2 * hits < lane
+        dec 11 - lane
+    {
+        if values[lane] > 0 {
+            hits = hits + 1
+        }
+        lane = lane + 2
+    }
+    ret hits
+}
+
+fn probe_empty(cells: [i64; 8], hash: i64) -> i64
+    ens ret >= -1 && ret < 8
+{
+    let slot = hash & 7
+    let probes = 0
+
+    while probes < 8
+        inv 0 <= slot && slot < 8 && 0 <= probes && probes <= 8
+        dec 8 - probes
+    {
+        if cells[slot] == 0 {
+            ret slot
+        }
+        slot = (slot + 1) & 7
+        probes = probes + 1
+    }
+    ret -1
+}
+
+pub fn ring_xor(view ring: Slice<i64>, start: i64) -> i64
+    req ring.len >= 1 && ring.len <= 65536
+    ens ret >= 0 && ret <= 255
+{
+    let offset = 0
+    let acc = 0
+    let mask = ring.len - 1
+
+    while offset < ring.len
+        inv offset >= 0 && offset <= ring.len && acc >= 0 && acc <= 255
+        dec ring.len - offset
+    {
+        let index = wrapping_add(start, offset) & mask
+        acc = (acc ^ ring[index]) & 255
+        offset = offset + 1
+    }
+
+    ret acc
+}
+
+pub fn replenish(base: i64, goal: i64, fuel: i64) -> i64
+    req base >= 0 && base <= goal && fuel >= 0
+    ens ret >= base && ret <= goal
+{
+    let level = base
+    let left = fuel
+    while level < goal && left > 0
+        inv base <= level && level <= goal && left >= 0
+        dec goal - level
+    {
+        left = left - 1
+        level = level + 1
+    }
+
+    ret level
+}
+
+fn sample_edge(offset: i64, end: i64, pitch: i64) -> i64
+    req offset >= 0 && offset <= end && end <= 4096 && pitch >= 1 && pitch <= 64
+    ens ret >= end && ret < end + pitch
+{
+    let sample = offset
+
+    while sample < end
+        inv sample >= offset && sample < end + pitch
+        dec end + pitch - sample
+    {
+        sample = sample + pitch
+    }
+    ret sample
+}
+
+pub fn insert_after(keys: [i64; 12], target: i64) -> i64
+    ens ret >= 0 && ret <= 12
+{
+    let high = 12
+    let low = 0
+    while low < high
+        inv 0 <= low && low <= high && high <= 12
+        dec high - low
+    {
+        let pivot = (low + high) / 2
+        if keys[pivot] <= target {
+            low = pivot + 1
+        } else {
+            high = pivot
+        }
+    }
+    ret low
+}
+
+pub fn reverse_digest(words: [i64; 8], used: i64) -> i64
+    req used > 0 && used <= 8
+    ens ret >= 0 && ret <= 255
+{
+    let remaining = used
+    let hash: i64 = 0
+
+    while remaining != 0
+        inv 0 <= remaining && remaining <= used && hash >= 0 && hash <= 255
+        dec remaining
+    {
+        remaining = remaining - 1
+        hash = (hash ^ words[remaining]) & 255
+    }
+
+    ret hash
+}
+
+pub fn sum_charges(charges: [i64; 8]) -> i64
+    ens ret >= 0 && ret <= 800
+{
+    let paid = 0
+    let item = 0
+    while item != 8
+        inv 0 <= item && item <= 8 && paid >= 0 && paid <= 100 * item
+        dec 8 - item
+    {
+        let fee = charges[item]
+        if fee > 0 && fee <= 100 {
+            paid = paid + fee
+        }
+        item = item + 1
+    }
+    ret paid
+}
+
+fn sentinel_distance(view text: Slice<u8>, delimiter: u8) -> i64
+    req text.len >= 0
+    ens ret >= 0 && ret <= text.len
+{
+    let end = text.len
+    let scan = 0
+
+    while scan < end
+        inv 0 <= scan && scan <= end && end <= text.len
+        dec end - scan
+    {
+        let byte = slice.load_u8(text, scan)
+        if byte == delimiter {
+            end = scan
+            break
+        }
+        if byte == 0 {
+            ret scan
+        }
+        scan = scan + 1
+    }
+    ret end
+}
+
+pub fn last_open_day(calendar: [i64; 7], today: i64) -> i64
+    req today >= 0 && today < 7
+    ens ret >= -1 && ret <= today
+{
+    let day = today
+
+    while day >= 0
+        inv day >= -1 && day <= today
+        dec day + 1
+    {
+        if calendar[day] != 0 {
+            ret day
+        }
+        day = day - 1
+    }
+    ret day
+}

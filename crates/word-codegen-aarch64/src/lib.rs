@@ -13,6 +13,7 @@ mod select;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use abi::{AbiArg, AbiAssigner, ArgLoc};
@@ -755,9 +756,8 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
 pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
     let elf = compile_to_elf_arm64_bytes(prog)?;
     fs::write(path, &elf).map_err(|e| format!("failed to write {}: {}", path, e))?;
-    let mut perms = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     Ok(())
 }
 

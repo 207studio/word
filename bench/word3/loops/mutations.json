@@ -1,0 +1,376 @@
+[
+  {
+    "name": "fold_prefix",
+    "family": "count-up",
+    "before": "tags[next]",
+    "after": "tags[next + 1]",
+    "codes": [
+      "E_BOUNDS_UNPROVEN"
+    ]
+  },
+  {
+    "name": "without_padding",
+    "family": "length",
+    "before": "data, length - 1",
+    "after": "data, length",
+    "codes": [
+      "E_SLICE_BOUNDS"
+    ]
+  },
+  {
+    "name": "consume_until_zero",
+    "family": "branch-exits",
+    "before": "ret 0",
+    "after": "ret -1",
+    "codes": [
+      "E_POSTCOND_FAIL"
+    ]
+  },
+  {
+    "name": "ascending_run",
+    "family": "length",
+    "before": "let span = 1",
+    "after": "let span = 0",
+    "codes": [
+      "E_LOOP_INV_ENTRY"
+    ]
+  },
+  {
+    "name": "trim_blocks",
+    "family": "stride",
+    "before": "tail >= 16",
+    "after": "tail >= 15",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "net_delta",
+    "family": "sum",
+    "before": "total + deltas[5 - done]",
+    "after": "total - deltas[5 - done]",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "next_page",
+    "family": "stride",
+    "before": "pos + 4096",
+    "after": "pos + 4097",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "first_deficit",
+    "family": "branch-exits",
+    "before": "answer = bin",
+    "after": "answer = bin + 1",
+    "codes": [
+      "E_LOOP_INV_BREAK"
+    ]
+  },
+  {
+    "name": "filtered_length",
+    "family": "length",
+    "before": "kept = kept + 1",
+    "after": "kept = kept + 2",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "reserve_header",
+    "family": "count-up",
+    "before": "free = free + 1",
+    "after": "free = 1",
+    "codes": [
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "nearest_end_match",
+    "family": "two-bound-search",
+    "before": "ret right",
+    "after": "ret right + 1",
+    "codes": [
+      "E_POSTCOND_FAIL"
+    ]
+  },
+  {
+    "name": "project_income",
+    "family": "sum",
+    "before": "balance + 10",
+    "after": "balance + 11",
+    "codes": [
+      "E_INT_OVERFLOW",
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "advance_clock",
+    "family": "count-up",
+    "before": "now + 1",
+    "after": "now + 2",
+    "codes": [
+      "E_INT_OVERFLOW",
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "mirror_mismatch",
+    "family": "length",
+    "before": "data[size - 1 - k]",
+    "after": "data[size - k]",
+    "codes": [
+      "E_SLICE_BOUNDS"
+    ]
+  },
+  {
+    "name": "previous_marker",
+    "family": "mask",
+    "before": "(pos - 1) & 15",
+    "after": "pos - 1",
+    "codes": [
+      "E_BOUNDS_UNPROVEN",
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "permuted_fold",
+    "family": "mask",
+    "before": "table[bucket]",
+    "after": "table[bucket ^ 4]",
+    "codes": [
+      "E_BOUNDS_UNPROVEN"
+    ]
+  },
+  {
+    "name": "pair_for_total",
+    "family": "two-bound-search",
+    "before": "back - 1",
+    "after": "back - 2",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "unpack_slots",
+    "family": "count-down",
+    "before": "available + 1",
+    "after": "available + 2",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "settle_debt",
+    "family": "count-up",
+    "before": "credit < 0",
+    "after": "credit < -1",
+    "codes": [
+      "E_POSTCOND_FAIL"
+    ]
+  },
+  {
+    "name": "rewind_to",
+    "family": "count-down",
+    "before": "cursor - 1",
+    "after": "cursor - 2",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "safe_batch",
+    "family": "branch-exits",
+    "before": "size > limit - filled",
+    "after": "size > limit",
+    "codes": [
+      "E_INT_OVERFLOW",
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "stop_on_even",
+    "family": "branch-exits",
+    "before": "break",
+    "after": "value = seed",
+    "codes": [
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "subtract_fares",
+    "family": "sum",
+    "before": "debit - (slice.load_u8(fares, n) as i64)",
+    "after": "debit + (slice.load_u8(fares, n) as i64)",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "drain_quota",
+    "family": "count-down",
+    "before": "quota - 100",
+    "after": "quota + 100",
+    "codes": [
+      "E_INT_OVERFLOW",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "cycle_lane",
+    "family": "mask",
+    "before": "seed & mask",
+    "after": "seed & width",
+    "codes": [
+      "E_LOOP_INV_ENTRY"
+    ]
+  },
+  {
+    "name": "walk_back",
+    "family": "stride",
+    "before": "mark > 0",
+    "after": "mark >= 0",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "triangular_cost",
+    "family": "sum",
+    "before": "cost + row",
+    "after": "cost + (row - 1)",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "last_affordable",
+    "family": "two-bound-search",
+    "before": "cap = offer - 1",
+    "after": "cap = offer",
+    "codes": [
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "equal_prefix",
+    "family": "length",
+    "before": "matched < b.len",
+    "after": "matched <= b.len",
+    "codes": [
+      "E_LOOP_INV_PRESERVE",
+      "E_SLICE_BOUNDS"
+    ]
+  },
+  {
+    "name": "locate_descending",
+    "family": "two-bound-search",
+    "before": "scores[at]",
+    "after": "scores[upper]",
+    "codes": [
+      "E_SLICE_BOUNDS"
+    ]
+  },
+  {
+    "name": "odd_lane",
+    "family": "stride",
+    "before": "lane + 2",
+    "after": "lane + 1",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "probe_empty",
+    "family": "mask",
+    "before": "(slot + 1) & 7",
+    "after": "(slot + 1) & 15",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "ring_xor",
+    "family": "mask",
+    "before": "let mask = ring.len - 1",
+    "after": "let mask = ring.len",
+    "codes": [
+      "E_SLICE_BOUNDS"
+    ]
+  },
+  {
+    "name": "replenish",
+    "family": "count-up",
+    "before": "let level = base",
+    "after": "let level = 0",
+    "codes": [
+      "E_LOOP_INV_ENTRY"
+    ]
+  },
+  {
+    "name": "sample_edge",
+    "family": "stride",
+    "before": "sample + pitch",
+    "after": "sample + (pitch - 1)",
+    "codes": [
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "insert_after",
+    "family": "two-bound-search",
+    "before": "low = pivot + 1",
+    "after": "low = pivot",
+    "codes": [
+      "E_LOOP_NO_PROGRESS"
+    ]
+  },
+  {
+    "name": "reverse_digest",
+    "family": "count-down",
+    "before": "words[remaining]",
+    "after": "words[remaining - 1]",
+    "codes": [
+      "E_BOUNDS_UNPROVEN"
+    ]
+  },
+  {
+    "name": "sum_charges",
+    "family": "sum",
+    "before": "fee <= 100",
+    "after": "fee <= 101",
+    "codes": [
+      "E_LOOP_INV_PRESERVE"
+    ]
+  },
+  {
+    "name": "sentinel_distance",
+    "family": "branch-exits",
+    "before": "end = scan",
+    "after": "end = scan - 1",
+    "codes": [
+      "E_LOOP_INV_BREAK"
+    ]
+  },
+  {
+    "name": "last_open_day",
+    "family": "count-down",
+    "before": "while day >= 0",
+    "after": "while day >= -1",
+    "codes": [
+      "E_BOUNDS_UNPROVEN",
+      "E_LOOP_INV_PRESERVE",
+      "E_LOOP_NO_PROGRESS"
+    ]
+  }
+]

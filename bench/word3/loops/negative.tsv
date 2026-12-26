@@ -1,0 +1,13 @@
+file	owner	ordinal	path	line	col	start	end	guard	clause	kind	from	to	predicate	sha256
+examples/bug_counterexamples.word	infinite_loop	1	1	32	5	721	836	i < n	1	inv	741	761	i >= 0 && i <= n	fa17d772611c9e17ee8e931379f364e80b01fc65dd41332aced1e18ba559a80c
+examples/bug_counterexamples.word	infinite_loop	1	1	32	5	721	836	i < n	2	dec	770	779	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+examples/v1_soundness_regressions.word	attack_while_linear	1	1	54	5	1305	1411	i < n	1	inv	1325	1345	i >= 0 && i <= n	fa17d772611c9e17ee8e931379f364e80b01fc65dd41332aced1e18ba559a80c
+examples/v1_soundness_regressions.word	attack_while_linear	1	1	54	5	1305	1411	i < n	2	dec	1354	1363	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+examples/v1_soundness_regressions.word	attack_while_mut_struct	1	1	102	5	2354	2466	i < n	1	inv	2374	2394	i >= 0 && i <= n	fa17d772611c9e17ee8e931379f364e80b01fc65dd41332aced1e18ba559a80c
+examples/v1_soundness_regressions.word	attack_while_mut_struct	1	1	102	5	2354	2466	i < n	2	dec	2403	2412	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+examples/v1_soundness_regressions.word	attack_while_cond_div0	1	1	116	5	2604	2694	( 1 / 0 ) < 1	1	inv	2630	2650	i >= 0 && i <= 1	40ca3c3c6e078988ce5d59ecf2fa89a9194a9ba1215cef8d738b2875b0092992
+examples/v1_soundness_regressions.word	attack_while_cond_div0	1	1	116	5	2604	2694	( 1 / 0 ) < 1	2	dec	2659	2668	1 - i	718ec60b29224f22747d495cadc5547a07b6689f5fc83864bd8c8e556c19d853
+examples/v1_soundness_regressions.word	attack_while_break_inv	1	1	130	5	2862	2961	i < n	1	inv	2882	2902	i >= 0 && i <= n	fa17d772611c9e17ee8e931379f364e80b01fc65dd41332aced1e18ba559a80c
+examples/v1_soundness_regressions.word	attack_while_break_inv	1	1	130	5	2862	2961	i < n	2	dec	2911	2920	n - i	f5e5af601e94f63f9bd08b8fb44b63c33f3e8e0a7c687a1dcd7f8598f5ccdf46
+examples/v1_soundness_regressions.word	attack_while_cond_mut_struct	1	1	195	5	4269	4381	clobber_and_stop ( s ) == 1 && i < 1	1	inv	4317	4337	i >= 0 && i <= 1	40ca3c3c6e078988ce5d59ecf2fa89a9194a9ba1215cef8d738b2875b0092992
+examples/v1_soundness_regressions.word	attack_while_cond_mut_struct	1	1	195	5	4269	4381	clobber_and_stop ( s ) == 1 && i < 1	2	dec	4346	4355	1 - i	718ec60b29224f22747d495cadc5547a07b6689f5fc83864bd8c8e556c19d853

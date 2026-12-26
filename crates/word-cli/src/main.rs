@@ -10,6 +10,7 @@ mod scan;
 mod single;
 mod source;
 mod stack;
+#[cfg(unix)]
 mod test;
 mod trust;
 mod units;
@@ -18,6 +19,7 @@ mod ws;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -63,6 +65,7 @@ fn usage() {
     eprintln!(
         "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]"
     );
+    #[cfg(unix)]
     eprintln!("  wordc test           {}", test::USAGE);
     eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
     eprintln!("  wordc fmt            [--check] <file.word|dir>...");
@@ -320,6 +323,7 @@ fn report_rejection(
     }
 }
 
+#[cfg(unix)]
 const SIGPIPE: i32 = 13;
 
 #[cfg(unix)]
@@ -424,7 +428,23 @@ fn compiler_main() {
         "fmt" => {
             fmt::cmd_fmt(&args[2..]);
         }
+        #[cfg(unix)]
         "test" => test::command(&args[2..]),
+        #[cfg(not(unix))]
+        "test" => {
+            emit_error(
+                agent_fmt_any,
+                "E_TARGET_UNSUPPORTED",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "native tests are unsupported on this host",
+                None,
+            );
+            process::exit(2);
+        }
         "verify" | "build" | "run" => {
             cmd_single_file(cmd, &args[2..]);
         }
@@ -1267,12 +1287,13 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    let native_macos = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    if cmd == "run" && native_macos && !target_explicit && !interp {
-        target = "macos-arm64".to_string();
+    if cmd == "run" && !target_explicit && !interp {
+        if let Some(host) = link::host_target() {
+            target = host.to_string();
+        }
     }
-    let link_native = cmd == "run" && native_macos && target == "macos-arm64";
-    if cmd == "run" && !interp && target != "linux-x64" && !link_native {
+    let link_native = cmd == "run" && link::can_link_apple(&target);
+    if cmd == "run" && !interp && link::host_target() != Some(target.as_str()) {
         emit_error(
             format_agent,
             "E_CLI_USAGE",
@@ -1282,7 +1303,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             None,
             None,
             &format!(
-                "`wordc run` only supports target `linux-x64`, or `macos-arm64` on a macOS arm64 host (got '{}')",
+                "`wordc run` requires a matching linux-x64, linux-arm64 or macos-arm64 host (got '{}')",
                 target
             ),
             Some(&format!(
@@ -1631,6 +1652,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 process::exit(4);
             }
         }
+        #[cfg(unix)]
         if ws::is_elf_exec_target(&target) && !elf_object {
             if let Ok(meta) = fs::metadata(&out_path) {
                 let mut perms = meta.permissions();
@@ -1705,15 +1727,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     drop(run_dir_guard);
     match status {
         Ok(st) => {
-            #[cfg(unix)]
-            let code = {
-                use std::os::unix::process::ExitStatusExt;
-                st.code()
-                    .or_else(|| st.signal().map(|sig| 128 + sig))
-                    .unwrap_or(1)
-            };
-            #[cfg(not(unix))]
-            let code = st.code().unwrap_or(1);
+            let code = run::exit_code_of(st);
             if !format_agent {
                 let assumed = trust
                     .qualifier()

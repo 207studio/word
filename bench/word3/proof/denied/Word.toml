@@ -1,0 +1,4 @@
+[package]
+name = "denied"
+kind = "lib"
+allowed_effects = []

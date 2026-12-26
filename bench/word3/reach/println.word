@@ -1,0 +1,1 @@
+fn main() -> i64 eff { io } { io.println("abc") ret 0 }

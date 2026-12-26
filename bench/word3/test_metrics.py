@@ -1,0 +1,218 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import word3_metrics as metrics
+
+
+class MetricsTests(unittest.TestCase):
+    def invoke(self, out, *args):
+        return subprocess.run([sys.executable, metrics.__file__, *args, "--out", out],
+                              capture_output=True, text=True, timeout=60)
+
+    def test_prepared_controls_reject_each_mutation(self):
+        with tempfile.TemporaryDirectory() as out:
+            result = self.invoke(out, "check", "detector-controls")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            [path] = Path(out).glob("*/report.json")
+            report = json.loads(path.read_bytes())
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertEqual(set(report["observed"]), {
+                "checksum", "oracle", "cache record", "dead helper", "byte edit", "test selection",
+            })
+            for name, control in report["observed"].items():
+                self.assertEqual(control["valid"], "accepted")
+                self.assertEqual(control["mutation"], "rejected")
+                self.assertTrue(control["reason"].startswith(name + ":"))
+
+    def test_missing_inputs_and_empty_selections_fail_closed(self):
+        with tempfile.TemporaryDirectory() as out:
+            root = Path(out)
+            reference = root / "absent"
+            attempts = [
+                ("check", "baseline", "--reference", reference, "--wordc", sys.executable),
+                ("check", "detector-controls", "--wordc", root / "missing"),
+                ("capture", "--revision", "0" * 40, "--reference", reference, "--baseline-wordc", sys.executable),
+                ("check", "unregistered"),
+            ]
+            for args in attempts:
+                result = self.invoke(out, *args)
+                self.assertNotEqual(result.returncode, 0, args)
+            self.assertFalse(reference.exists())
+            reports = [json.loads(p.read_bytes()) for p in root.glob("*/report.json")]
+            self.assertEqual(len(reports), 3)
+            for report in reports:
+                self.assertIn(report["verdict"], ("FAIL", "BLOCKED"))
+                self.assertTrue(report["first_difference"])
+
+    def test_normalization_preserves_diagnostic_and_work_changes(self):
+        data = {"verify_us": 100, "functions": 2, "diagnostics": [
+            {"code": "E_PROOF_UNKNOWN", "line": 1, "file": "/old/source.word", "cause": "unsupported_theory"},
+        ]}
+        old = metrics.normalize(data, Path("/old"))
+        raw = json.loads(json.dumps(data).replace("/old", "/new"))
+        raw["verify_us"] = 500
+        self.assertEqual(old, metrics.normalize(raw, Path("/new")))
+        raw["diagnostics"][0]["line"] = 2
+        self.assertIn("diagnostics[0].line", metrics.first_difference(old, metrics.normalize(raw, Path("/new"))))
+        self.assertIn("functions", metrics.first_difference(old, {**old, "functions": 0}))
+
+    def test_invalid_cache_and_helper_graph_do_not_pass(self):
+        payload = {"schema": 1, "key": "a", "verdict": "proven"}
+        record = {"payload": payload, "checksum": metrics.digest(metrics.canonical(payload))}
+        metrics.cache_record(record, "a")
+        for invalid, key in ((record, "b"), ({**record, "checksum": "b"}, "a"), ({}, "a")):
+            with self.assertRaisesRegex(metrics.Gate, "cache record"):
+                metrics.cache_record(invalid, key)
+        metrics.helpers({"main": ["helper"], "helper": ["main"]})
+        with self.assertRaisesRegex(metrics.Gate, "missing helper"):
+            metrics.helpers({"main": ["absent"]})
+        with self.assertRaisesRegex(metrics.Gate, "dead helper"):
+            metrics.helpers({"main": [], "a": ["b"], "b": ["a"]})
+
+    def test_subcentisecond_wall_time_and_missing_samples(self):
+        output = "-3404350292748359104\n6793000\n"
+        err = "0.00 real\n 7979008  maximum resident set size\nword3-wall-ns=8575000\n"
+        self.assertEqual(metrics.benchmark_sample("collections", output, err), (6793000, 8575000, 7979008))
+        for invalid in (err.replace("8575000", "0"), err.replace("7979008", "0"), err.split("word3-")[0]):
+            with self.assertRaisesRegex(metrics.Gate, "benchmark sample"):
+                metrics.benchmark_sample("collections", output, invalid)
+        with self.assertRaisesRegex(metrics.Gate, "benchmark sample"):
+            metrics.benchmark_sample("collections", output.replace("6793000", "0"), err)
+        with self.assertRaisesRegex(metrics.Gate, "checksum"):
+            metrics.benchmark_sample("collections", output.replace("9104", "9105"), err)
+
+    def test_no_suite_can_write_into_the_reference(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path in (root, root / "child"):
+                result = self.invoke(path, "check", "detector-controls", "--reference", root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(list(root.iterdir()))
+
+    def test_a_first_capture_must_match_the_pristine_build(self):
+        builds = metrics.BASE_RELEASES["Darwin-arm64"]
+        evidence = {
+            "host": "Darwin-arm64", "compiler_sha256": builds["default"],
+            "samples": {k: {"sha256": builds["explicit"]} for k in ("rust-clean", "rust-incremental")},
+        }
+        self.assertEqual(metrics.verify_capture_compiler(evidence), "default")
+        evidence["compiler_sha256"] = "0" * 64
+        with self.assertRaisesRegex(metrics.Gate, "BASE compiler"):
+            metrics.verify_capture_compiler(evidence)
+        evidence["compiler_sha256"] = builds["explicit"]
+        self.assertEqual(metrics.verify_capture_compiler(evidence), "explicit")
+        evidence["samples"]["rust-incremental"]["sha256"] = "1" * 64
+        with self.assertRaisesRegex(metrics.Gate, "pristine rebuild"):
+            metrics.verify_capture_compiler(evidence)
+
+    def test_release_requires_consistent_builds_and_real_cargo_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = {"cwd": tmp, "exit": 0, "stdout": "build.out",
+                       "command": ["hstn", "cargo", "--no-reuse", "build", "--frozen", "--release"]}
+            artifact = {"reason": "compiler-artifact", "executable": str(root / "release/wordc"),
+                        "profile": {"test": False, "opt_level": "3"},
+                        "target": {"kind": ["bin"], "name": "wordc", "src_path": str(root / "crates/word-cli/src/main.rs")}}
+            path = root / command["stdout"]
+            path.write_text(json.dumps(artifact))
+            compiler, source = "a" * 64, "b" * 64
+            build = {"sha256": compiler, "source_sha256": source, "revision": "c" * 40,
+                     "command": 0, "artifact": artifact["executable"]}
+            data = {"host": "test", "suite": "baseline", "compiler_sha256": compiler,
+                    "revision": build["revision"], "compiler_build": build, "inputs": {"candidate_sources_sha256": source}}
+            compilers = {}
+            metrics.check_compiler_receipt(data, root, [command], source, compilers)
+            with self.assertRaisesRegex(metrics.Gate, "compiler on"):
+                metrics.check_compiler_receipt({**data, "compiler_sha256": "0" * 64}, root, [command], source, compilers)
+            with self.assertRaisesRegex(metrics.Gate, "candidate build"):
+                metrics.check_compiler_receipt(data, root, [command], "d" * 64, compilers)
+            path.write_text("")
+            with self.assertRaisesRegex(metrics.Gate, "artifact count"):
+                metrics.check_compiler_receipt(data, root, [command], source, compilers)
+
+    def test_copied_candidate_is_matched_by_bytes_across_host_builds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entry = Path("crates/word-cli/src/main.rs")
+            (root / entry).parent.mkdir(parents=True)
+            for name in (entry, "Cargo.toml", "Cargo.lock"):
+                (root / name).touch()
+            copy = root / "renamed"
+            copy.write_bytes(b"explicit")
+
+            def build(label, *args, cwd):
+                mode = "explicit" if "--target=host" in args else "default"
+                artifact = root / mode
+                artifact.write_bytes(mode.encode())
+                run.commands.append(mode)
+                result = {"reason": "compiler-artifact", "executable": str(artifact),
+                          "profile": {"test": False, "opt_level": "3"},
+                          "target": {"kind": ["bin"], "name": "wordc", "src_path": str(cwd / entry)}}
+                return 0, json.dumps(result), ""
+
+            run = SimpleNamespace(wordc=copy, root=root / "work", triple="host", commands=[], command=build,
+                                  inputs={}, env={"CARGO_TARGET_DIR": tmp},
+                                  report={"compiler_sha256": metrics.digest(copy.read_bytes()), "revision": "a" * 40})
+            with patch.object(metrics, "ROOT", root):
+                metrics.bind_candidate(run)
+                self.assertEqual(run.commands, ["default", "explicit"])
+                self.assertEqual(run.report["compiler_build"]["command"], 1)
+                self.assertEqual(copy.read_bytes(), b"explicit")
+                run.root = root / "other"
+                run.report["compiler_sha256"] = metrics.digest(b"foreign build")
+                with self.assertRaisesRegex(metrics.Gate, "candidate compiler"):
+                    metrics.bind_candidate(run)
+
+    def test_loop_trace_requires_complete_coverage_and_semantic_parity(self):
+        expected = json.loads((metrics.CORPUS / "loops/instances.json").read_bytes())
+        commands = metrics.loop_commands(metrics.loop_manifest(metrics.ROOT))
+        responses, traces = {}, {}
+        for file in commands:
+            key = "verify-" + Path(file).stem
+            responses[key] = {"result": {"ok": file not in metrics.BAD_EXAMPLES, "functions": 1}}
+            prefix = "std/" if file == "std" else file + ":"
+            traces[file] = "".join(
+                "word3-loop\t" + location.replace(":", "\t") + "\t" + name + "\n"
+                for location, names in expected.items() if location.startswith(prefix) for name in names
+            )
+
+        def command(label, observer, action, path, *flags, exits):
+            file = "std" if action == "ws" else path
+            return exits[0], json.dumps({"ok": exits[0] == 0, "functions": 1}), traces[file]
+
+        run = SimpleNamespace(root=metrics.ROOT, observed=responses, command=command)
+        self.assertEqual(metrics.instance_map(run, "observer"), expected)
+        traces["std"] = ""
+        with self.assertRaisesRegex(metrics.Gate, "observed loop instances"):
+            metrics.instance_map(run, "observer")
+        responses["verify-std"]["result"]["functions"] = 0
+        with self.assertRaisesRegex(metrics.Gate, "observer parity"):
+            metrics.instance_map(run, "observer")
+
+    def test_rust_gate_rejects_missing_groups_duplicate_names_and_runtime_skips(self):
+        groups = ("gate_v12", "hir_ssot", "test_command", "os_runtime", "phase2", "exec", "intrinsics")
+        stderr = "".join(f"    Running tests/{g}.rs (/build/word-cli/id/out/{g}-xyz)\n" for g in groups)
+        pair = "running 2 tests\ntest a ... ok\ntest b ... ok\ntest result: ok. 2 passed; 0 failed; 0 ignored;\n"
+        stdout = pair * len(groups)
+        with patch.object(metrics, "TARGET", "linux-x64"):
+            cases = metrics.rust_cases(stdout, stderr)
+            self.assertEqual(len(cases), len(groups))
+            empty = "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;\n"
+            with self.assertRaisesRegex(metrics.Gate, "missing Rust group"):
+                metrics.rust_cases(stdout.replace(pair, empty, 1), stderr)
+            with self.assertRaisesRegex(metrics.Gate, "Rust selection"):
+                metrics.rust_cases(stdout.replace("test b", "test a", 1), stderr)
+            run = SimpleNamespace(command=lambda *args, **kw: (0, stdout + "SKIPPED execution: no image\n", stderr))
+            with self.assertRaisesRegex(metrics.Gate, "skipped Rust execution"):
+                metrics.rust_gate(run, False, {"rust_cases": cases})
+
+
+if __name__ == "__main__":
+    unittest.main()

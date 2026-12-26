@@ -1,0 +1,4 @@
+pub extern "C" fn word_entry(x: i64) -> i64 { ret wrapping_add(x, 1) }
+pub fn visible() -> i64 { ret 7 }
+fn hidden() -> i64 { ret 99 }
+fn main() -> i64 { ret 0 }

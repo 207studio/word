@@ -2024,6 +2024,10 @@ fn emit_section_header(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/objdump.rs"]
+mod objdump;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
@@ -2035,6 +2039,27 @@ mod tests {
     use word_parse::parser::Parser;
 
     static PE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn image_path() -> std::path::PathBuf {
+        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("word_pe64_{}_{id}.exe", std::process::id()))
+    }
+
+    fn write_image(prog: &Program, expected: &[u8]) -> std::path::PathBuf {
+        let path = image_path();
+        compile_to_pe64(prog, path.to_str().unwrap()).expect("compile_to_pe64 failed");
+        assert_eq!(fs::read(&path).unwrap(), expected);
+        #[cfg(unix)]
+        {
+            let out = Command::new("file").arg(&path).output().expect("file");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{text}");
+            for needle in ["PE32+ executable", "(console)", "x86-64", "MS Windows"] {
+                assert!(text.contains(needle), "{text}");
+            }
+        }
+        path
+    }
 
     fn parse(src: &str) -> Program {
         let tokens = tokenize(src).expect("lex failed");
@@ -2286,23 +2311,10 @@ mod tests {
             vec![("KERNEL32.dll".to_string(), vec!["ExitProcess".to_string()])]
         );
 
-        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = format!("/tmp/word_pe64_min_{}_{}.exe", std::process::id(), id);
-        compile_to_pe64(&prog, &tmp_path).expect("compile_to_pe64 failed");
-        let out = Command::new("/usr/bin/file")
-            .arg(&tmp_path)
-            .output()
-            .expect("failed to run /usr/bin/file");
-        let _ = fs::remove_file(&tmp_path);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("PE32+ executable")
-                && stdout.contains("(console)")
-                && stdout.contains("x86-64")
-                && stdout.contains("MS Windows"),
-            "unexpected /usr/bin/file output: {}",
-            stdout
-        );
+        let path = write_image(&prog, &pe1);
+        #[cfg(windows)]
+        assert_eq!(Command::new(&path).status().unwrap().code(), Some(42));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -2438,33 +2450,9 @@ mod tests {
         let pe2 = compile_to_pe64_bytes(&prog).expect("second complex compile failed");
         assert_eq!(sha256(&pe), sha256(&pe2));
 
-        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = format!("/tmp/word_pe64_complex_{}_{}.exe", std::process::id(), id);
-        compile_to_pe64(&prog, &tmp_path).expect("compile_to_pe64 failed");
-        let out = Command::new("/usr/bin/file")
-            .arg(&tmp_path)
-            .output()
-            .expect("failed to run /usr/bin/file");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            stdout.contains("PE32+ executable")
-                && stdout.contains("(console)")
-                && stdout.contains("x86-64")
-                && stdout.contains("MS Windows"),
-            "unexpected /usr/bin/file output: {}",
-            stdout
-        );
-        let obj = Command::new("/usr/bin/objdump")
-            .args(["-p", &tmp_path])
-            .output()
-            .expect("failed to run objdump");
-        let _ = fs::remove_file(&tmp_path);
-        let obj_stdout = String::from_utf8_lossy(&obj.stdout);
-        assert!(
-            obj.status.success(),
-            "objdump -p failed: {}",
-            String::from_utf8_lossy(&obj.stderr)
-        );
+        let path = write_image(&prog, &pe);
+        let obj_stdout = objdump::inspect(&path, "-p");
+        fs::remove_file(path).unwrap();
         assert!(
             obj_stdout.contains("KERNEL32.dll"),
             "objdump missing KERNEL32.dll"
@@ -3112,22 +3100,12 @@ mod tests {
         word_ir::verify_module(&module).expect("synthetic IR module must verify");
         let pe = CodegenPe64::compile_module(&module).expect("compile_module failed");
 
-        let id = PE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = format!("/tmp/word_pe64_all_ops_{}_{}.exe", std::process::id(), id);
-        fs::write(&tmp_path, &pe).expect("write temp exe");
-        let dis = Command::new("/usr/bin/objdump")
-            .args(["-d", &tmp_path])
-            .output()
-            .expect("failed to run objdump -d");
-        let _ = fs::remove_file(&tmp_path);
+        let path = image_path();
+        fs::write(&path, &pe).expect("write temp exe");
+        let asm = objdump::inspect(&path, "-d");
+        fs::remove_file(path).unwrap();
         assert!(
-            dis.status.success(),
-            "objdump -d failed: {}",
-            String::from_utf8_lossy(&dis.stderr)
-        );
-        let asm = String::from_utf8_lossy(&dis.stdout);
-        assert!(
-            !asm.contains("(bad)"),
+            !asm.contains("(bad)") && !asm.contains("<unknown>"),
             "objdump -d found invalid x86-64 opcode:\n{}",
             asm
         );

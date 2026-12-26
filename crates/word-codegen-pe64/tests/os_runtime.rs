@@ -1,3 +1,6 @@
+#[path = "support/objdump.rs"]
+mod objdump;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -202,13 +205,7 @@ fn assert_disassembles(pe: &[u8]) {
     let dir = TempDir::new();
     let path = dir.0.join("app.exe");
     std::fs::write(&path, pe).expect("write exe");
-    let out = Command::new("/usr/bin/objdump")
-        .arg("-d")
-        .arg(&path)
-        .output()
-        .expect("objdump");
-    assert!(out.status.success());
-    let asm = String::from_utf8_lossy(&out.stdout);
+    let asm = objdump::inspect(&path, "-d");
     assert!(
         !asm.contains("(bad)") && !asm.contains("<unknown>"),
         "{asm}"

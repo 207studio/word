@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
@@ -78,7 +79,8 @@ impl TempDir {
                 .unwrap_or(0)
                 .wrapping_add(attempt as u128);
             let dir = base.join(format!("word_run_{}_{}", pid, nanos));
-            let mut builder = fs::DirBuilder::new();
+            let builder = &mut fs::DirBuilder::new();
+            #[cfg(unix)]
             builder.mode(0o700);
             match builder.create(&dir) {
                 Ok(()) => return Ok(Self { path: dir }),
@@ -97,10 +99,12 @@ impl TempDir {
 
     pub fn write_executable(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         let path = self.path.join(name);
-        fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o700);
+        options
             .write(true)
             .create_new(true)
-            .mode(0o700)
             .open(&path)
             .and_then(|mut f| f.write_all(bytes))
             .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;

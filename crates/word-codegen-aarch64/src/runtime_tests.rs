@@ -351,6 +351,15 @@ fn docker_ready() -> bool {
 
 fn run_linux(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
     let elf = elf_from_module(module).expect("elf codegen");
+    #[cfg(unix)]
+    if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let bin = dir.join("p");
+        std::fs::write(&bin, elf).expect("write ELF");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        return Some(run_native(dir, bin, env, args));
+    }
     if !docker_ready() {
         eprintln!("SKIP: docker linux/arm64 unavailable; ELF compiled but not executed");
         return None;
@@ -404,7 +413,11 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
         "{}",
         String::from_utf8_lossy(&cc.stderr)
     );
-    let mut cmd = Command::new(&bin);
+    Some(run_native(dir, bin, env, args))
+}
+
+fn run_native(dir: PathBuf, bin: PathBuf, env: &[&str], args: &[&str]) -> Output {
+    let mut cmd = Command::new(bin);
     cmd.current_dir(&dir).args(args);
     for e in env {
         let (k, v) = e.split_once('=').expect("env");
@@ -412,7 +425,7 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
     }
     let out = finish(cmd, None);
     let _ = std::fs::remove_dir_all(&dir);
-    Some(out)
+    out
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -449,11 +462,7 @@ fn fs_module(os: Os) -> IrModule {
     };
     let mut m = M::default();
     let (mut f, _) = F::new(0, "main", None);
-    let path = match os {
-        Os::Mac => "roundtrip.dat",
-        Os::Linux => "/tmp/roundtrip.dat",
-    };
-    let (p, pl) = m.str(&mut f, path);
+    let (p, pl) = m.str(&mut f, "roundtrip.dat");
     let (data, dl) = m.str(&mut f, "roundtrip-payload");
     let flags = f.int(creat_trunc);
     let mode = f.int(0o640);
@@ -833,11 +842,13 @@ fn trap_and_failed_alloc_abort() {
             &[],
             &[],
             |os, out| match os {
-                Os::Mac => {
+                Os::Linux if !cfg!(all(target_os = "linux", target_arch = "aarch64")) => {
+                    assert_code(os, &out, 133);
+                }
+                Os::Mac | Os::Linux => {
                     use std::os::unix::process::ExitStatusExt;
                     assert_eq!(out.status.signal(), Some(5), "{:?}", out.status);
                 }
-                Os::Linux => assert_code(os, &out, 133),
             },
         );
     }

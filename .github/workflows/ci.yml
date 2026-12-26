@@ -6,13 +6,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+env:
+  RUSTFLAGS: "-D warnings"
+  CARGO_BUILD_JOBS: "2"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
 jobs:
   test-and-verify:
     runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: "-D warnings"
-      CARGO_BUILD_JOBS: "2"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@v4
       - uses: 207studio-oss/houston@v1
@@ -33,25 +34,39 @@ jobs:
         run: hstn cargo test --workspace --no-fail-fast
 
       - name: Release Build (-D warnings)
-        run: hstn cargo build --release --bin wordc
+        run: hstn cargo build --frozen --release --bin wordc
+
+      - name: Exercise WORD 3.0 negative controls
+        run: |
+          python3 -m unittest discover -s bench/word3
+          python3 bench/word3_metrics.py check detector-controls --wordc ./target/release/wordc --out "$RUNNER_TEMP/word3"
 
       - name: Check benchmark runtime inputs in optimized IR
         run: python3 bench/run_bench.py --wordc ./target/release/wordc --check-inputs
 
-      - name: Install Z3
+      - name: Verify and extract the Z3 5.5.0 Linux x64 executable
+        shell: bash
         run: |
-          sudo apt-get update && sudo apt-get install -y z3
-          z3 --version
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o z3.whl https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3_solver-5.5.0.0-py3-none-manylinux_2_27_x86_64.whl
+          echo 'fd14a8733748c4e5a6f8aa458ab592753436c97ee0900a17bcfd6f618bc7d060  z3.whl' | sha256sum --check
+          unzip -p z3.whl '*/data/bin/z3' > z3
+          chmod +x z3
+          ./z3 --version
 
       - name: Build SMT Oracle (-D warnings)
-        run: hstn cargo build --release --bin smt_oracle -p word-smt
+        run: hstn cargo build --frozen --release --bin smt_oracle -p word-smt
 
       - name: SMT Soundness Cross-Check (word-smt vs Z3)
-        run: python3 tools/smt_z3_check.py --oracle ./target/release/smt_oracle --queries=1000 --seed=2026 --require-z3
+        shell: bash
+        run: |
+          python3 tools/smt_z3_check.py --oracle ./target/release/smt_oracle --z3 "$RUNNER_TEMP/z3" --queries=1000 --seed=2026 --require-z3 | tee "$RUNNER_TEMP/z3.log"
+          awk '$1 == "total" && $2 == 1000 && $5 == 0 && $6 == 1000 && $7 == 0 { agreed = 1 }
+               END { exit !agreed }' "$RUNNER_TEMP/z3.log"
 
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
-          ./target/release/wordc fmt --check examples std/word-std std/word-ui bench/kernels selfhost
+          ./target/release/wordc fmt --check examples std/word-std std/word-ui bench/kernels bench/bounds_rattle_bench.word selfhost bench/word3
           ./target/release/wordc inspect examples/collections_test.word --format=agent
           ./target/release/wordc test examples/collections_test.word --std=std/word-std
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
@@ -62,7 +77,14 @@ jobs:
           ./target/release/wordc ws verify std/word-ui --no-cache
           ./target/release/wordc ws audit std/word-ui
           ./target/release/wordc verify selfhost/wordc_bootstrap.word --no-cache
-          ! ./target/release/wordc verify examples/v1_soundness_regressions.word --no-cache
+          for input in examples/bug_counterexamples.word examples/v1_soundness_regressions.word; do
+            if ./target/release/wordc verify "$input" --no-cache --format=agent > rejected.json; then
+              exit 1
+            else
+              test "$?" -eq 1
+            fi
+            jq -e '.ok == false and (.diagnostics | length > 0 and all(.code != "E_PARSE"))' rejected.json
+          done
 
       - name: Check WORD UI WASM and Canvas host
         run: |
@@ -77,4 +99,73 @@ jobs:
           cmp /tmp/wordc_s2 /tmp/wordc_s3
 
       - name: Differential Fuzzing (interp == fast == release on linux-x64 & wasm32 + Adversarial Soundness)
-        run: python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026 --release --require-oracle linux-x64,wasm32
+        run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases=100 --mutations=60 --seed=2026 --min-acceptance=1.0 --release --oracles interp,linux-x64,wasm32 --require-oracle interp,linux-x64,wasm32
+
+  native-platform-matrix:
+    name: Native execution (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: macos-arm64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: windows-latest
+            target: windows-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: 207studio-oss/houston@v1
+
+      - name: Select Cargo toolchain
+        shell: bash
+        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+
+      - name: Build release compiler
+        run: hstn cargo build --frozen --release --bin wordc
+
+      - name: ARM64 runtime, collections and native showcase
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          case "$(uname -sm)" in
+            "Darwin arm64"|"Linux aarch64") ;;
+            *) exit 1 ;;
+          esac
+          hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
+          test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
+          ./target/release/wordc test examples/collections_test.word --std=std/word-std --release
+          ./target/release/wordc run examples/verified_v1_showcase.word > showcase.txt
+          printf '144\n47\n7\n42\n254\n1\n' | cmp - showcase.txt
+
+      - name: Build and smoke-test the macOS host
+        if: runner.os == 'macOS'
+        run: WORDC="$CARGO_TARGET_DIR/release/wordc" bash std/word-ui/macos-host/build_macos.sh --check
+
+      - name: Compare interpreter and native fast and release output
+        if: runner.os != 'Windows'
+        run: python3 tools/diff_fuzz.py --wordc ./target/release/wordc --cases 40 --seed 2026 --min-acceptance 1.0 --release --oracles interp,${{ matrix.target }} --require-oracle ${{ matrix.target }}
+
+      - name: Test PE64 and run the native showcase
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          hstn cargo test --frozen -p word-codegen-pe64 -- --show-output | Tee-Object -Variable results
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($results -match '^test .+ \.\.\. ok$').Count -lt 37) { throw "Incomplete PE64 suite" }
+          if (-not ($results -match '^test tests::test_minimal_ret42_.* \.\.\. ok$')) { throw "Missing native PE64 exit test" }
+          $skips = @($results -match '^SKIP(PED)? (x86_64 )?execution:')
+          if ($skips.Count) { Write-Host "::notice::$($skips.Count) optional Linux shim executions unavailable on Windows" }
+          $wordc = Join-Path $env:CARGO_TARGET_DIR 'release/wordc.exe'
+          $exe = Join-Path $env:RUNNER_TEMP 'showcase.exe'
+          & $wordc build examples/verified_v1_showcase.word --target=windows-x64 --release --no-cache -o $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $start = [System.Diagnostics.ProcessStartInfo]::new($exe)
+          $start.UseShellExecute = $false
+          $start.RedirectStandardOutput = $true
+          $app = [System.Diagnostics.Process]::Start($start)
+          $stdout = $app.StandardOutput.ReadToEnd()
+          $app.WaitForExit()
+          if ($app.ExitCode -ne 0) { exit $app.ExitCode }
+          if ($stdout -cne "144`n47`n7`n42`n254`n1`n") { throw "Unexpected showcase output: $stdout" }

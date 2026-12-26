@@ -1,0 +1,4 @@
+[package]
+name = "minimal"
+kind = "bin"
+allowed_effects = ["io"]

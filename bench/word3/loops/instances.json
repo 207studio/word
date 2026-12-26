@@ -1,0 +1,221 @@
+{
+  "bench/kernels/bsearch.word:14:5": [
+    "root::root__search"
+  ],
+  "bench/kernels/bsearch.word:34:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/bsearch.word:54:5": [
+    "root::main"
+  ],
+  "bench/kernels/collections.word:16:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/collections.word:26:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/collections.word:36:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/collections.word:41:9": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/hash_churn.word:20:5": [
+    "root::root__scan"
+  ],
+  "bench/kernels/hash_churn.word:37:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/hash_churn.word:46:5": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/hash_churn.word:51:9": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/hash_churn.word:61:9": [
+    "root::root__kernel"
+  ],
+  "bench/kernels/sum.word:12:5": [
+    "kernel"
+  ],
+  "examples/bug_counterexamples.word:32:5": [
+    "infinite_loop"
+  ],
+  "examples/collections_test.word:120:5": [
+    "root::root__test_growth_and_indices"
+  ],
+  "examples/collections_test.word:151:5": [
+    "root::root__test_owned_growth"
+  ],
+  "examples/collections_test.word:173:5": [
+    "root::root__test_owned_growth"
+  ],
+  "examples/collections_test.word:212:5": [
+    "root::root__test_unsigned_collisions"
+  ],
+  "examples/collections_test.word:253:5": [
+    "root::root__test_owned_collisions"
+  ],
+  "examples/collections_test.word:290:5": [
+    "root::root__test_probe_chains_after_repeated_removals"
+  ],
+  "examples/collections_test.word:300:5": [
+    "root::root__test_probe_chains_after_repeated_removals"
+  ],
+  "examples/collections_test.word:320:5": [
+    "root::root__test_probe_chains_after_repeated_removals"
+  ],
+  "examples/collections_test.word:99:5": [
+    "root::root__test_growth_and_indices"
+  ],
+  "examples/ergonomic_parallel.word:7:5": [
+    "sum_array"
+  ],
+  "examples/universal_app.word:28:5": [
+    "find_first_over"
+  ],
+  "examples/v1_soundness_regressions.word:102:5": [
+    "attack_while_mut_struct"
+  ],
+  "examples/v1_soundness_regressions.word:116:5": [
+    "attack_while_cond_div0"
+  ],
+  "examples/v1_soundness_regressions.word:130:5": [
+    "attack_while_break_inv"
+  ],
+  "examples/v1_soundness_regressions.word:195:5": [
+    "attack_while_cond_mut_struct"
+  ],
+  "examples/v1_soundness_regressions.word:54:5": [
+    "attack_while_linear"
+  ],
+  "examples/v2_1_showcase.word:24:5": [
+    "binary_search_half_open"
+  ],
+  "examples/verified_showcase.word:37:5": [
+    "sum_to"
+  ],
+  "examples/verified_showcase.word:52:5": [
+    "sum_arr5"
+  ],
+  "std/word-std/crates/std-alloc/src/lib.word:13:5": [
+    "std-alloc::drop$std-alloc$std_alloc__RawBuf__i64",
+    "std-alloc::drop$std-alloc$std_alloc__RawBuf__std_alloc__RawBuf__i64",
+    "std-alloc::drop$std-alloc$std_alloc__RawBuf__std_collections__String",
+    "std-alloc::drop$std-alloc$std_alloc__RawBuf__std_collections__Vec__i64",
+    "std-alloc::drop$std-alloc$std_alloc__RawBuf__u8"
+  ],
+  "std/word-std/crates/std-alloc/src/lib.word:186:5": [
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__i64__i64",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__i64__std_collections__String",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__i64__std_collections__Vec__std_collections__String",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__std_collections__String__i64",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__std_collections__String__std_collections__String",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__std_collections__String__std_collections__Vec__i64",
+    "std-alloc::drop$std-alloc$std_alloc__TableBuf__u64__i64"
+  ],
+  "std/word-std/crates/std-alloc/src/lib.word:516:5": [
+    "std-alloc::std_alloc__shared_lock__i64",
+    "std-alloc::std_alloc__shared_lock__std_alloc__RawBuf__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:144:5": [
+    "std-collections::std_collections__vec_clear__i64",
+    "std-collections::std_collections__vec_clear__std_collections__Vec__i64",
+    "std-collections::std_collections__vec_clear__u8"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:170:5": [
+    "std-collections::std_collections__vec_extend_bytes"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:238:5": [
+    "std-collections::std_collections__string_eq"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:262:5": [
+    "std-collections::std_collections__string_eq_bytes"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:296:5": [
+    "std-collections::std_collections__string_push_i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:310:5": [
+    "std-collections::std_collections__string_push_i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:369:5": [
+    "std-collections::std_collections__string_is_utf8"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:379:9": [
+    "std-collections::std_collections__string_is_utf8"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:480:5": [
+    "std-collections::std_collections__map_gap__i64__i64",
+    "std-collections::std_collections__map_gap__i64__std_collections__String",
+    "std-collections::std_collections__map_gap__i64__std_collections__Vec__std_collections__String",
+    "std-collections::std_collections__map_gap__std_collections__String__i64",
+    "std-collections::std_collections__map_gap__std_collections__String__std_collections__String",
+    "std-collections::std_collections__map_gap__std_collections__String__std_collections__Vec__i64",
+    "std-collections::std_collections__map_gap__u64__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:581:5": [
+    "std-collections::std_collections__map_probe_i64__i64",
+    "std-collections::std_collections__map_probe_i64__std_collections__String",
+    "std-collections::std_collections__map_probe_i64__std_collections__Vec__std_collections__String"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:625:5": [
+    "std-collections::std_collections__map_insert_i64__i64",
+    "std-collections::std_collections__map_insert_i64__std_collections__String",
+    "std-collections::std_collections__map_insert_i64__std_collections__Vec__std_collections__String"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:669:5": [
+    "std-collections::std_collections__map_slot_of__i64__i64",
+    "std-collections::std_collections__map_slot_of__i64__std_collections__String",
+    "std-collections::std_collections__map_slot_of__i64__std_collections__Vec__std_collections__String",
+    "std-collections::std_collections__map_slot_of__std_collections__String__i64",
+    "std-collections::std_collections__map_slot_of__std_collections__String__std_collections__String",
+    "std-collections::std_collections__map_slot_of__std_collections__String__std_collections__Vec__i64",
+    "std-collections::std_collections__map_slot_of__u64__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:740:5": [
+    "std-collections::std_collections__map_probe_u64__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:784:5": [
+    "std-collections::std_collections__map_insert_u64__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:860:5": [
+    "std-collections::std_collections__map_probe_str__i64",
+    "std-collections::std_collections__map_probe_str__std_collections__String",
+    "std-collections::std_collections__map_probe_str__std_collections__Vec__i64"
+  ],
+  "std/word-std/crates/std-collections/src/lib.word:904:5": [
+    "std-collections::std_collections__map_insert_str__i64",
+    "std-collections::std_collections__map_insert_str__std_collections__String",
+    "std-collections::std_collections__map_insert_str__std_collections__Vec__i64"
+  ],
+  "std/word-std/crates/std-core/src/lib.word:1220:5": [
+    "std-core::std_core__cmp_bytes"
+  ],
+  "std/word-std/crates/std-core/src/lib.word:1342:5": [
+    "std-core::std_core__bytes_eq"
+  ],
+  "std/word-std/crates/std-core/src/lib.word:1360:5": [
+    "std-core::std_core__bytes_find"
+  ],
+  "std/word-std/crates/std-core/src/lib.word:1378:5": [
+    "std-core::std_core__hash_bytes"
+  ],
+  "std/word-std/crates/std-core/src/lib.word:1411:5": [
+    "std-core::std_core__parse_i64"
+  ],
+  "std/word-std/crates/std-fs/src/lib.word:102:5": [
+    "std-fs::std_fs__file_read"
+  ],
+  "std/word-std/crates/std-fs/src/lib.word:143:5": [
+    "std-fs::std_fs__file_write_all"
+  ],
+  "std/word-std/crates/std-fs/src/lib.word:175:13": [
+    "std-fs::std_fs__read_to_string"
+  ],
+  "std/word-std/crates/std-net/src/lib.word:123:5": [
+    "std-net::std_net__stream_write_all"
+  ],
+  "std/word-std/crates/std-os/src/lib.word:11:5": [
+    "std-os::std_os__args"
+  ]
+}
