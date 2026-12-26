@@ -295,11 +295,22 @@ fn scratch() -> PathBuf {
 }
 
 fn finish(mut cmd: Command, input: Option<&[u8]>) -> Output {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn");
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut attempts = 0u8;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(err)
+                if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    || err.raw_os_error() == Some(26))
+                    && attempts < 20 =>
+            {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("spawn: {err:?}"),
+        }
+    };
     if let Some(input) = input {
         child
             .stdin
