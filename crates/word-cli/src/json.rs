@@ -1,4 +1,5 @@
-use word_ast::ast;
+use crate::LoadError;
+use word_ast::{ast, edits_json, json_escape, EditCandidate};
 use word_hash::{collect_fn_callees, contract_hash};
 use word_pkg::PkgError;
 use word_verify::Diagnostic;
@@ -72,27 +73,6 @@ pub fn wants_agent_format(args: &[String], default_agent: bool) -> bool {
     agent
 }
 
-/// RFC 8259 compliant JSON string escaper (escapes quotes, backslashes, and all control chars `< 0x20`).
-pub fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 pub fn json_str(s: &str) -> String {
     format!("\"{}\"", json_escape(s))
 }
@@ -119,6 +99,67 @@ where
     format!("[{}]", parts.join(", "))
 }
 
+fn relative_file(file: &str) -> &str {
+    let path = std::path::Path::new(file);
+    if path.starts_with("/dev") || path.starts_with("/proc") {
+        return file;
+    }
+    if let Ok(root) = std::env::current_dir() {
+        if let Ok(p) = path.strip_prefix(root) {
+            return p.to_str().unwrap_or(file);
+        }
+    }
+    if path.is_absolute() {
+        let mut root = None;
+        for dir in path.ancestors().skip(1) {
+            let manifest = dir.join("Word.toml");
+            if manifest.is_file() {
+                root.get_or_insert(dir);
+                if word_pkg::ManifestFile::load(&manifest).is_ok_and(|m| m.workspace.is_some()) {
+                    root = Some(dir);
+                    break;
+                }
+            }
+        }
+        let root = root.or_else(|| path.parent());
+        if let Some(relative) = root
+            .and_then(|r| path.strip_prefix(r).ok())
+            .and_then(|p| p.to_str())
+        {
+            return relative;
+        }
+    }
+    path.strip_prefix(".")
+        .ok()
+        .and_then(|p| p.to_str())
+        .unwrap_or(file)
+}
+
+fn mapped_edits(file: Option<&str>, edits: &[EditCandidate]) -> String {
+    let Some(file) = file.filter(|s| !s.is_empty()) else {
+        return "[]".into();
+    };
+    let path = std::path::Path::new(file);
+    if edits.is_empty()
+        || file.contains("://")
+        || path.starts_with("/dev")
+        || path.starts_with("/proc")
+        || !path.is_file()
+        || edits.iter().any(|edit| edit.file != file)
+    {
+        return "[]".into();
+    }
+    let id = relative_file(file);
+    if id == file {
+        return edits_json(edits);
+    }
+    let mut mapped = edits.to_vec();
+    for edit in &mut mapped {
+        edit.file = id.to_owned();
+    }
+    edits_json(&mapped)
+}
+
 pub fn diag_to_json(d: &Diagnostic) -> String {
     let ce = match &d.counterexample {
         Some(map) => {
@@ -130,67 +171,29 @@ pub fn diag_to_json(d: &Diagnostic) -> String {
         }
         None => "null".to_string(),
     };
-    let crate_val = if d.crate_name.is_empty() {
-        "null".to_string()
-    } else {
-        json_str(&d.crate_name)
+    let nonempty = |s: &str| {
+        if s.is_empty() {
+            "null".into()
+        } else {
+            json_str(s)
+        }
     };
-    let file_val = if d.file.is_empty() {
-        "null".to_string()
-    } else {
-        json_str(&d.file)
-    };
-    let fn_val = if d.function.is_empty() {
-        "null".to_string()
-    } else {
-        json_str(&d.function)
-    };
-    let hint = d.hint();
-    let fix_hint_val = if hint.is_empty() {
-        "null".to_string()
-    } else {
-        json_str(hint)
-    };
-    let known_arr = json_str_array(d.known.iter().map(String::as_str));
     format!(
-        "{{\"code\": {}, \"cause\": {}, \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"message\": {}, \"violated\": {}, \"counterexample\": {}, \"known\": {}, \"missing\": {}, \"fix_hint\": {}}}",
+        r#"{{"schema": "word.diagnostic.v3", "code": {}, "cause": {}, "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": {}, "counterexample": {}, "known": {}, "missing": {}, "fix_hint": {}, "trust_assumptions": [], "edits": {}}}"#,
         json_str(d.code),
         json_str(d.cause.as_str()),
-        crate_val,
-        file_val,
+        nonempty(&d.crate_name),
+        nonempty(relative_file(&d.file)),
         d.line,
         d.col,
-        fn_val,
+        nonempty(&d.function),
         json_str(&d.message),
         json_opt_str(d.violated_contract.as_deref()),
         ce,
-        known_arr,
+        json_str_array(d.known.iter().map(String::as_str)),
         json_opt_str(d.missing.as_deref()),
-        fix_hint_val,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn error_json(
-    code: &str,
-    crate_name: Option<&str>,
-    file: Option<&str>,
-    line: Option<usize>,
-    col: Option<usize>,
-    fn_name: Option<&str>,
-    message: &str,
-    fix_hint: Option<&str>,
-) -> String {
-    format!(
-        "{{\"ok\": false, \"status\": \"rejected\", \"code\": {}, \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"message\": {}, \"counterexample\": null, \"fix_hint\": {}}}",
-        json_str(code),
-        json_opt_str(crate_name),
-        json_opt_str(file),
-        json_opt_usize(line),
-        json_opt_usize(col),
-        json_opt_str(fn_name),
-        json_str(message),
-        json_opt_str(fix_hint),
+        nonempty(d.hint()),
+        mapped_edits(Some(&d.file), &d.edits),
     )
 }
 
@@ -206,13 +209,117 @@ pub fn emit_error(
     message: &str,
     fix_hint: Option<&str>,
 ) {
-    let code = diagnostic_code(code, message);
-    if agent_fmt {
-        println!(
-            "{}",
-            error_json(code, crate_name, file, line, col, fn_name, message, fix_hint)
-        );
-    } else {
+    Issue {
+        code,
+        crate_name,
+        file,
+        line,
+        col,
+        fn_name,
+        message,
+        fix_hint,
+        edits: vec![],
+    }
+    .emit(agent_fmt);
+}
+
+#[derive(Default)]
+pub struct Issue<'a> {
+    pub code: &'a str,
+    pub crate_name: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub line: Option<usize>,
+    pub col: Option<usize>,
+    pub fn_name: Option<&'a str>,
+    pub message: &'a str,
+    pub fix_hint: Option<&'a str>,
+    pub edits: Vec<EditCandidate>,
+}
+
+impl<'a> Issue<'a> {
+    pub fn package(err: &'a PkgError) -> Self {
+        let (line, col) = if err.line.is_some() || err.col.is_some() {
+            (err.line, err.col)
+        } else {
+            extract_line_col(&err.message)
+        };
+        Self {
+            code: err.code.as_str(),
+            crate_name: err.crate_name.as_deref().filter(|s| !s.is_empty()),
+            file: err.file.as_deref(),
+            line,
+            col,
+            message: &err.message,
+            fix_hint: err.fix_hint.as_deref(),
+            edits: word_pkg::diagnostic_edits(err),
+            ..Self::default()
+        }
+    }
+
+    pub fn load(err: &'a LoadError) -> Self {
+        match err {
+            LoadError::Pkg(e) => Self::package(e),
+            LoadError::Io { file, message } => Self {
+                code: "E_IO",
+                file: Some(file),
+                message,
+                fix_hint: Some("verify the file path exists and is readable"),
+                ..Self::default()
+            },
+            LoadError::Parse { file, issue } => Self {
+                code: "E_PARSE",
+                file: Some(file),
+                message: &issue.message,
+                line: Some(issue.span.line),
+                col: Some(issue.span.col),
+                edits: issue.edits.clone(),
+                fix_hint: Some(
+                    "fix the syntax error in the WORD source file at the reported line and column",
+                ),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn fields(&self) -> String {
+        format!(
+            r#""schema": "word.diagnostic.v3", "code": {}, "cause": "semantic", "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": null, "counterexample": null, "known": [], "missing": null, "fix_hint": {}, "trust_assumptions": [], "edits": {}"#,
+            json_str(diagnostic_code(self.code, self.message)),
+            json_opt_str(self.crate_name),
+            json_opt_str(self.file.map(relative_file)),
+            json_opt_usize(self.line),
+            json_opt_usize(self.col),
+            json_opt_str(self.fn_name),
+            json_str(self.message),
+            json_opt_str(self.fix_hint),
+            mapped_edits(self.file, &self.edits)
+        )
+    }
+
+    pub fn json(&self) -> String {
+        format!("{{{}}}", self.fields())
+    }
+
+    pub fn emit(&self, agent: bool) {
+        if agent {
+            println!(
+                r#"{{"ok": false, "status": "rejected", {}}}"#,
+                self.fields()
+            );
+            return;
+        }
+        let Self {
+            code,
+            crate_name,
+            file,
+            line,
+            col,
+            fn_name,
+            message,
+            fix_hint,
+            ..
+        } = *self;
+        let code = diagnostic_code(code, message);
         let mut prefix = format!("[{}]", code);
         let mut message = message;
         if let Some(c) = crate_name {
@@ -242,22 +349,7 @@ pub fn emit_error(
 }
 
 pub fn emit_pkg_error(err: &PkgError, agent_fmt: bool) {
-    let (line, col) = if err.line.is_some() || err.col.is_some() {
-        (err.line, err.col)
-    } else {
-        extract_line_col(&err.message)
-    };
-    emit_error(
-        agent_fmt,
-        err.code.as_str(),
-        err.crate_name.as_deref(),
-        err.file.as_deref(),
-        line,
-        col,
-        None,
-        &err.message,
-        err.fix_hint.as_deref(),
-    );
+    Issue::package(err).emit(agent_fmt);
 }
 
 pub fn emit_human_diag(d: &Diagnostic) {

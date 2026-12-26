@@ -4,7 +4,7 @@ pub mod lexer;
 mod origins;
 pub mod parser;
 
-pub use parser::{fold_module_consts, Parser, MAX_PARSE_DEPTH};
+pub use parser::{fold_module_consts, ParseIssue, Parser, MAX_PARSE_DEPTH};
 
 #[cfg(test)]
 mod gate_v12_tests;

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use word_ast::ast::Span;
+use word_ast::{edits_json, json_escape, EditCandidate, Span};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagCause {
@@ -44,6 +44,7 @@ pub struct Diagnostic {
     pub missing: Option<String>,
     pub repair_hint: String,
     pub fix_hint: Option<String>,
+    pub edits: Vec<EditCandidate>,
 }
 
 impl Diagnostic {
@@ -60,53 +61,56 @@ impl Diagnostic {
             Some(map) => {
                 let items: Vec<String> = map
                     .iter()
-                    .map(|(k, v)| format!("\"{}\": {}", escape_json(k), v))
+                    .map(|(k, v)| format!("\"{}\": {}", json_escape(k), v))
                     .collect();
                 format!("{{{}}}", items.join(", "))
             }
             None => "null".to_string(),
         };
         let vc = match &self.violated_contract {
-            Some(s) => format!("\"{}\"", escape_json(s)),
+            Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
         let known_json: Vec<String> = self
             .known
             .iter()
-            .map(|k| format!("\"{}\"", escape_json(k)))
+            .map(|k| format!("\"{}\"", json_escape(k)))
             .collect();
         let missing_json = match &self.missing {
-            Some(s) => format!("\"{}\"", escape_json(s)),
+            Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
         let fh = match &self.fix_hint {
-            Some(s) => format!("\"{}\"", escape_json(s)),
+            Some(s) => format!("\"{}\"", json_escape(s)),
             None => "null".to_string(),
         };
+        let message = json_escape(&self.message);
         format!(
-            "{{\"code\": \"{}\", \"cause\": \"{}\", \"crate\": \"{}\", \"file\": \"{}\", \"fn\": \"{}\", \"line\": {}, \"col\": {}, \"msg\": \"{}\", \"violated\": {}, \"counterexample\": {}, \"known\": [{}], \"missing\": {}, \"repair_hint\": \"{}\", \"fix_hint\": {}}}",
-            self.code,
+            concat!(
+                r#"{{"schema": "word.diagnostic.v3", "code": "{}", "cause": "{}", "#,
+                r#""crate": "{}", "file": "{}", "fn": "{}", "line": {}, "col": {}, "#,
+                r#""message": "{}", "msg": "{}", "violated": {}, "counterexample": {}, "#,
+                r#""known": [{}], "missing": {}, "repair_hint": "{}", "fix_hint": {}, "#,
+                r#""trust_assumptions": [], "edits": {}}}"#,
+            ),
+            json_escape(self.code),
             self.cause.as_str(),
-            escape_json(&self.crate_name),
-            escape_json(&self.file),
-            escape_json(&self.function),
+            json_escape(&self.crate_name),
+            json_escape(&self.file),
+            json_escape(&self.function),
             self.line,
             self.col,
-            escape_json(&self.message),
+            message,
+            message,
             vc,
             ce,
             known_json.join(", "),
             missing_json,
-            escape_json(&self.repair_hint),
-            fh
+            json_escape(&self.repair_hint),
+            fh,
+            edits_json(&self.edits),
         )
     }
-}
-
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
 }
 
 #[derive(Debug, Clone, Default)]

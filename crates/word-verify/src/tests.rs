@@ -446,6 +446,27 @@ fn test_crate_cap_policy_direct_and_transitive_violations() {
 }
 
 #[test]
+fn cold_verification_does_not_read_or_publish_proofs() {
+    let dir = unique_tmp_dir("cold");
+    let program = parse("fn f() -> i64 { ret 7 }");
+    let cache = CrateProofCache::new(&dir, "root");
+    let verify = |enabled| Verifier::new(&program).verify_program_with_crate_cache(&cache, enabled);
+    let first = verify(false);
+    assert_eq!(first.total_functions, 1);
+    assert!(first.diagnostics.is_empty());
+    assert!(!cache.cache_dir().exists());
+    assert_eq!(verify(true).cached_hits, 0);
+    assert_eq!(verify(true).cached_hits, 1);
+    let replay = verify(false);
+    assert_eq!(replay.cached_hits, 0);
+    assert_eq!(replay.proof_hashes, first.proof_hashes);
+    let mut file = ProofCache::load(dir.to_str().unwrap());
+    let checked = Verifier::new(&program).verify_program(&mut file, false);
+    assert!(!file.is_verified(&checked.proof_hashes["f"]));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn test_cap_policy_and_target_change_invalidate_proof_cache() {
     let dir = unique_tmp_dir("cap_cache");
     let prog = parse_with_file(

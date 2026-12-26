@@ -1,0 +1,191 @@
+mod plan;
+mod replay;
+mod snapshot;
+
+use crate::{
+    json::{wants_agent_format, Issue},
+    single,
+};
+use plan::History;
+use replay::Review;
+use snapshot::Snapshot;
+use std::io;
+use std::path::Path;
+
+pub const USAGE: &str = "<file.word> [--check] [--format=agent|human] [--target=<t>] [--std=DIR]";
+
+struct Options<'a> {
+    req: single::Request<'a>,
+    check: bool,
+}
+
+fn options(args: &[String]) -> Option<Options<'_>> {
+    let mut file = None;
+    let mut check = false;
+    let mut target = None;
+    let mut std_dir = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--check" => check = true,
+            "--format=human" | "--format=agent" | "--json" => (),
+            "--format" if matches!(args.next()?, "human" | "agent") => (),
+            "--target" if target.is_none() => target = Some(args.next()?),
+            "--std" if std_dir.is_none() => std_dir = Some(args.next()?),
+            s if s.starts_with("--target=") && target.is_none() => {
+                target = s.strip_prefix("--target=")
+            }
+            s if s.starts_with("--std=") && std_dir.is_none() => std_dir = s.strip_prefix("--std="),
+            s if !s.starts_with('-') && file.is_none() && !s.is_empty() => file = Some(s),
+            _ => return None,
+        }
+    }
+    let target = target.unwrap_or("linux-x64");
+    if !crate::ws::is_valid_target(target)
+        || std_dir.is_some_and(|s| s.is_empty() || s.starts_with('-'))
+    {
+        return None;
+    }
+    Some(Options {
+        req: single::Request {
+            file: file?,
+            target,
+            std_dir: std_dir.map(Path::new),
+            use_cache: false,
+            link: false,
+            export_pub: false,
+        },
+        check,
+    })
+}
+
+fn report_error(agent: bool, exit: i32, issue: Issue) -> i32 {
+    if agent {
+        println!(
+            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}], "trust_assumptions": []}}"#,
+            issue.json()
+        );
+    } else {
+        issue.emit(false);
+    }
+    exit
+}
+
+pub fn command(args: &[String]) -> i32 {
+    let agent = wants_agent_format(args, false);
+    let Some(opts) = options(args) else {
+        return report_error(
+            agent,
+            2,
+            Issue {
+                code: "E_CLI_USAGE",
+                message: "invalid arguments for fix",
+                fix_hint: Some(USAGE),
+                ..Issue::default()
+            },
+        );
+    };
+    match run(&opts, agent) {
+        Ok(exit) => exit,
+        Err(error) => {
+            let invalid = matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData
+            );
+            report_error(
+                agent,
+                if invalid { 2 } else { 4 },
+                Issue {
+                    code: if invalid { "E_INVALID_INPUT" } else { "E_IO" },
+                    file: Some(opts.req.file),
+                    message: &error.to_string(),
+                    ..Issue::default()
+                },
+            )
+        }
+    }
+}
+
+fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
+    if agent {
+        let diagnostics = review
+            .problems
+            .iter()
+            .map(|p| p.json.as_str())
+            .collect::<Vec<_>>();
+        println!(
+            r#"{{"ok": {}, "status": "{status}", "diagnostics": [{}], {}}}"#,
+            exit == 0,
+            diagnostics.join(", "),
+            review.trust.json_field()
+        );
+    } else {
+        for problem in &review.problems {
+            eprintln!(
+                "[{}] {}:{}:{}: {}",
+                problem.code, problem.file, problem.line, problem.col, problem.message
+            );
+            for edit in &problem.edits {
+                eprintln!(
+                    "  {} {}..{} -> {:?}",
+                    edit.applicability.as_str(),
+                    edit.start_byte,
+                    edit.end_byte,
+                    edit.replacement
+                );
+            }
+        }
+        println!("wordc fix: {status}");
+    }
+    exit
+}
+
+fn run(opts: &Options, agent: bool) -> io::Result<i32> {
+    let req = &opts.req;
+    let snapshot = Snapshot::read(req)?;
+    let mut text = snapshot.text.clone();
+    let mut original = replay::verify(req, &snapshot, &text)?;
+    if original.exit == 0 {
+        return Ok(report(agent, "clean", 0, &original));
+    }
+    if original.exit != 1 {
+        return Ok(report(agent, "rejected", original.exit, &original));
+    }
+    let mut history = History::new(&text);
+    let mut current = &original;
+    let mut next;
+    for _ in 0..3 {
+        let Some(candidate) =
+            history.apply(&text, &current.problems, |file| snapshot.matches(file))
+        else {
+            break;
+        };
+        let review = replay::verify(req, &snapshot, &candidate)?;
+        if review.exit >= 3 {
+            return Ok(report(agent, "rejected", review.exit, &review));
+        }
+        if !review.reduces(current) {
+            break;
+        }
+        if review.exit == 0 {
+            let replay = replay::verify(req, &snapshot, &candidate)?;
+            if replay != review {
+                break;
+            }
+            snapshot.validate(req)?;
+            if opts.check || !cfg!(any(unix, windows)) {
+                original.trust = replay.trust;
+                return Ok(report(agent, "planned", 1, &original));
+            }
+            snapshot.publish(req, &candidate)?;
+            return Ok(report(agent, "fixed", 0, &replay));
+        }
+        text = candidate;
+        next = review;
+        current = &next;
+    }
+    Ok(report(agent, "unresolved", 1, &original))
+}
+
+#[cfg(test)]
+mod tests;

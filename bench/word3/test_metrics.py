@@ -16,6 +16,45 @@ class MetricsTests(unittest.TestCase):
         return subprocess.run([sys.executable, metrics.__file__, *args, "--out", out],
                               capture_output=True, text=True, timeout=60)
 
+    def test_baseline_v3_is_additive_and_pins_the_original_repair(self):
+        item = dict(code="E_PARSE", file="bench/word3/dx/repair.word.in", message="old",
+                    line=1, col=24, fix_hint="hint", counterexample=None)
+        frozen = {"before-repair": {"exit": 2, "result": item}}
+        expected = metrics.baseline_diagnostics_v3(frozen)
+        diagnostic = expected["before-repair"]["result"]
+        self.assertEqual({key: diagnostic[key] for key in item}, item)
+        self.assertNotIn("edits", item)
+        self.assertEqual(diagnostic["schema"], "word.diagnostic.v3")
+        self.assertEqual(diagnostic["edits"][0]["source_sha256"], metrics.REPAIR_SHA)
+        self.assertEqual(diagnostic["edits"][0]["start_byte"], 22)
+        for bad in ({"edits": []}, {"message": "changed"}, {"trust_assumptions": ["ffi"]}):
+            with self.assertRaises(metrics.Gate):
+                metrics.same(diagnostic, diagnostic | bad, "diagnostic")
+
+    def test_edit_coordinates_are_scalars_but_offsets_are_bytes(self):
+        source = "\ufeff한\r\n\te\u0301🦀".encode()
+        edit = metrics.expected_edit("f.word", source, 12, 16, "", "suggested")
+        self.assertEqual((edit["start_line"], edit["start_col"], edit["end_line"], edit["end_col"]),
+                         (2, 4, 2, 5))
+        self.assertEqual(edit["replacement"], "")
+        with self.assertRaises(UnicodeDecodeError):
+            metrics.expected_edit("f.word", source, 13, 16, "", "suggested")
+
+    def test_v3_requires_diagnostics_with_legacy_fields_and_no_new_trust(self):
+        item = dict(schema="word.diagnostic.v3", code="E_PARSE", message="missing delimiter", file="f.word",
+                    cause="semantic", line=1, col=24, known=[], missing=None, counterexample=None,
+                    trust_assumptions=[], fix_hint=None, edits=[])
+        def check(data):
+            return metrics.diagnostic_v3(data, "E_PARSE", "f.word", (1, 24))
+
+        self.assertEqual(check(item), [])
+        self.assertEqual(check({"diagnostics": [item]}), [])
+        for bad in ({"diagnostics": []}, {"diagnostics": [item, item]}, item | {"col": 23},
+                    item | {"edits": None}, item | {"trust_assumptions": ["ffi"]},
+                    {key: value for key, value in item.items() if key != "fix_hint"}):
+            with self.subTest(bad=bad), self.assertRaises(metrics.Gate):
+                check(bad)
+
     def test_closure_ir_requires_one_dump_and_measurement_per_form(self):
         records = [f"word3-ir {label}\nentry @main\nword3-end\nword3-cost {label} 4 8 0 0 0 300\n"
                    for label in metrics.closure_labels()]

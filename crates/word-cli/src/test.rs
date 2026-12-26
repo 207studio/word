@@ -13,7 +13,7 @@ use word_verify::Diagnostic;
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
-    wants_agent_format,
+    wants_agent_format, Issue,
 };
 use crate::link::{check_linked, host_target, take_std_flag, LinkError};
 use crate::trust::Trust;
@@ -52,10 +52,12 @@ pub fn command(args: &[String]) {
     let mut filter = None;
     let mut timeout = Duration::from_secs(60);
     let mut opt = OptLevel::Fast;
-    for arg in &args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--release" => opt = OptLevel::Release,
             "--format=agent" | "--json" | "--format=human" => (),
+            "--format" if matches!(args.next().map(String::as_str), Some("agent" | "human")) => (),
             value if value.starts_with("--filter=") => filter = value.strip_prefix("--filter="),
             value if value.starts_with("--timeout=") => {
                 let secs = &value["--timeout=".len()..];
@@ -97,13 +99,14 @@ pub fn command(args: &[String]) {
 
 type Result<T> = std::result::Result<T, String>;
 
-fn project_root(path: &Path) -> Result<Option<PathBuf>> {
+fn project_root(path: &Path, report: &mut Report) -> Result<Option<PathBuf>> {
     let mut package = None;
     for dir in path.ancestors().skip(usize::from(path.is_file())) {
         let manifest = dir.join("Word.toml");
         match fs::symlink_metadata(&manifest) {
             Ok(_) => {
-                let parsed = ManifestFile::load(&manifest).map_err(|e| e.to_string())?;
+                let parsed =
+                    ManifestFile::load(&manifest).map_err(|e| report.package(&e.into()))?;
                 if parsed.workspace.is_some() {
                     return Ok(Some(dir.to_owned()));
                 }
@@ -125,7 +128,7 @@ impl Options<'_> {
         if !path.is_dir() && !(path.is_file() && path.extension().is_some_and(|x| x == "word")) {
             return Err("expected a regular .word file or directory".into());
         }
-        match project_root(&path)? {
+        match project_root(&path, report)? {
             Some(root) => self.project(&root, &path, report),
             None if path.is_dir() => self.directory(&path, report),
             None => self.file(&path, report),
@@ -167,7 +170,8 @@ impl Options<'_> {
     }
 
     fn project(&self, root: &Path, path: &Path, report: &mut Report) -> Result<()> {
-        let loaded = load::workspace(root, self.target, self.std).map_err(|e| e.to_string())?;
+        let loaded =
+            load::workspace(root, self.target, self.std).map_err(|e| report.package(&e))?;
         self.workspace(loaded.ws, path, report)
     }
 
@@ -175,11 +179,12 @@ impl Options<'_> {
         let file = path.to_str().ok_or("non-UTF-8 source path")?;
         let start = Instant::now();
         if let Some(loaded) =
-            load::single_file(file, self.target, self.std).map_err(|e| e.to_string())?
+            load::single_file(file, self.target, self.std).map_err(|e| report.package(&e))?
         {
             return self.workspace(loaded.ws, path, report);
         }
-        let (mut program, map) = load_program_with_imports(file).map_err(load_error)?;
+        let (mut program, map) =
+            load_program_with_imports(file).map_err(|e| report.load_error(e))?;
         let suite = Suite::discover(&program, &map, "", self.filter.unwrap_or_default(), |id| {
             id == 0
         })?;
@@ -196,7 +201,7 @@ impl Options<'_> {
         };
         let checked = match single::check_plain(&req, program, map, start) {
             Ok(checked) => checked,
-            Err(single::Failure::Load(e)) => return Err(load_error(e)),
+            Err(single::Failure::Load(e)) => return Err(report.load_error(e)),
             Err(single::Failure::Rejected { diagnostics, .. }) => {
                 report.diagnostics.extend(diagnostics);
                 return Ok(());
@@ -235,7 +240,7 @@ impl Options<'_> {
             let deps = workspace
                 .graph
                 .transitive_closure(name)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| report.package(&e.into()))?;
             if let Some(dep) = deps
                 .iter()
                 .find(|d| !workspace.graph.crate_supports_target(d, self.target))
@@ -286,17 +291,17 @@ impl Options<'_> {
             }
             let mut linked = workspace
                 .linked_program(&name, self.target)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| report.package(&e))?;
             linked.functions.push(suite.dispatch.clone());
             let dce = word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
             let unit = match check_linked(&workspace, linked, &name, self.target) {
                 Ok(unit) => unit.with_contract_only(dce.contract_only),
+                Err(LinkError::Io(e)) => return Err(e),
                 Err(LinkError::Rejected(diagnostics)) => {
                     report.diagnostics.extend(diagnostics);
                     continue;
                 }
-                Err(LinkError::Pkg(e)) => return Err(e.to_string()),
-                Err(LinkError::Io(e)) => return Err(e),
+                Err(LinkError::Pkg(e)) => return Err(report.package(&e)),
             };
             if let Err(e) = suite.run(&unit, self, report) {
                 report
@@ -305,14 +310,6 @@ impl Options<'_> {
             }
         }
         Ok(())
-    }
-}
-
-fn load_error(error: LoadError) -> String {
-    match error {
-        LoadError::Io { message, .. } => message,
-        LoadError::Parse { file, message } => format!("[E_PARSE] {file}: {message}"),
-        LoadError::Pkg(e) => e.to_string(),
     }
 }
 
@@ -343,10 +340,25 @@ struct Report {
     tests: Vec<Outcome>,
     captured_bytes: usize,
     diagnostics: Vec<Diagnostic>,
+    issues: Vec<String>,
     errors: Vec<String>,
 }
 
 impl Report {
+    fn package(&mut self, error: &word_pkg::PkgError) -> String {
+        self.issues.push(Issue::package(error).json());
+        error.to_string()
+    }
+
+    fn load_error(&mut self, error: LoadError) -> String {
+        self.issues.push(Issue::load(&error).json());
+        match error {
+            LoadError::Io { message, .. } => message,
+            LoadError::Parse { file, issue } => format!("[E_PARSE] {file}: {}", issue.message),
+            LoadError::Pkg(e) => e.to_string(),
+        }
+    }
+
     fn print(&self, agent: bool) -> i32 {
         let failed = self
             .tests
@@ -357,7 +369,12 @@ impl Report {
         let rejected = !self.diagnostics.is_empty() || !self.errors.is_empty();
         let ok = failed == 0 && !rejected;
         if agent {
-            let diagnostics: Vec<_> = self.diagnostics.iter().map(diag_to_json).collect();
+            let diagnostics: Vec<_> = self
+                .diagnostics
+                .iter()
+                .map(diag_to_json)
+                .chain(self.issues.iter().cloned())
+                .collect();
             let status = if rejected {
                 "rejected"
             } else if ok {

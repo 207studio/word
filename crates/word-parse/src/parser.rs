@@ -9,8 +9,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 
 mod closures;
+mod issue;
 mod ranges;
 mod tuples;
+
+pub use issue::ParseIssue;
 
 pub const MAX_PARSE_DEPTH: usize = 48;
 const MAX_STMT_DEPTH: usize = 32;
@@ -200,7 +203,7 @@ fn swap_declarations(units: &mut [Parser], unit: usize) {
     }
 }
 
-fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<String> {
+fn fold_declarations(units: &mut [Parser], mut pending: Declarations) -> Option<ParseIssue> {
     if pending.consts.is_empty() && pending.aliases.is_empty() {
         return None;
     }
@@ -280,6 +283,7 @@ impl Parser {
         let (tokens, ranges) = crate::lexer::tokenize_with_ranges(source.text(), source.file_id())?;
         let mut parser = Self::new_with_file(tokens, source.file_id());
         parser.track_ranges(ranges);
+        parser.tracking.as_mut().unwrap().source = Some(source.text().clone());
         Ok(parser)
     }
 
@@ -422,25 +426,23 @@ impl Parser {
     }
 
     fn expect_member_ident(&mut self) -> Result<(String, Span), String> {
-        let t = self.advance();
-        match t.kind {
-            TokenKind::Ident(s) => Ok((s, t.span)),
-            TokenKind::New => Ok(("new".to_string(), t.span)),
-            _ => Err(format!(
-                "line {}:{}: expected identifier, found {}",
-                t.span.line, t.span.col, t.kind
-            )),
+        if self.peek().kind == TokenKind::New {
+            return Ok(("new".to_string(), self.advance().span));
         }
+        self.expect_ident()
     }
 
     fn expect_ident(&mut self) -> Result<(String, Span), String> {
         let t = self.advance();
         match t.kind {
             TokenKind::Ident(s) => Ok((s, t.span)),
-            _ => Err(format!(
-                "line {}:{}: expected identifier, found {}",
-                t.span.line, t.span.col, t.kind
-            )),
+            _ => {
+                self.record_failure(t.span);
+                Err(format!(
+                    "line {}:{}: expected identifier, found {}",
+                    t.span.line, t.span.col, t.kind
+                ))
+            }
         }
     }
 
@@ -624,6 +626,7 @@ impl Parser {
 
     fn enter_depth(&mut self, span: Span) -> Result<(), String> {
         if self.depth >= MAX_PARSE_DEPTH {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: nesting depth exceeds maximum limit ({})",
                 span.line, span.col, MAX_PARSE_DEPTH
@@ -633,10 +636,11 @@ impl Parser {
         Ok(())
     }
 
-    fn check_chain(&self, links: usize, what: &str, span: Span) -> Result<(), String> {
+    fn check_chain(&mut self, links: usize, what: &str, span: Span) -> Result<(), String> {
         if self.depth + links <= MAX_PARSE_DEPTH {
             return Ok(());
         }
+        self.record_failure(span);
         Err(format!(
             "line {}:{}: {} depth exceeds maximum limit ({})",
             span.line, span.col, what, MAX_PARSE_DEPTH
@@ -649,6 +653,7 @@ impl Parser {
 
     fn enter_stmt_depth(&mut self, span: Span) -> Result<(), String> {
         if self.stmt_depth >= MAX_STMT_DEPTH || self.depth >= MAX_PARSE_DEPTH {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: nesting depth exceeds maximum limit ({})",
                 span.line, span.col, MAX_STMT_DEPTH
@@ -675,6 +680,7 @@ impl Parser {
             ));
         }
         if alias_ref.is_some() {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: refined type alias cannot be used in {}; attach refinements on parameters, `let` bindings, or return types",
                 span.line, span.col, ctx
@@ -698,6 +704,7 @@ impl Parser {
         let (params, bounds) = self.parse_type_params_with_bounds()?;
         if let Some((tp, bs)) = bounds.first() {
             let sp = bs.first().map_or(self.peek().span, Bound::span);
+            self.record_failure(sp);
             return Err(format!(
                 "line {}:{}: interface bounds on type parameter '{}' are only supported on `fn` and `impl` declarations",
                 sp.line, sp.col, tp
@@ -717,12 +724,14 @@ impl Parser {
             let (name, span) = self.expect_ident()?;
             reject_reserved_ident(&name, span)?;
             if name == "u8" || name == "Slice" || Type::from_contextual_numeric(&name).is_some() {
+                self.record_failure(span);
                 return Err(format!(
                     "line {}:{}: type parameter '{}' shadows a builtin type",
                     span.line, span.col, name
                 ));
             }
             if params.contains(&name) {
+                self.record_failure(span);
                 return Err(format!(
                     "line {}:{}: duplicate type parameter '{}'",
                     span.line, span.col, name
@@ -954,7 +963,7 @@ impl Parser {
         true
     }
 
-    fn try_resolve_alias(&mut self, at: usize, original: &[Token]) -> Result<bool, String> {
+    fn try_resolve_alias(&mut self, at: usize, original: &[Token]) -> Result<bool, ParseIssue> {
         self.pos = at;
         let parsed = self.parse_type_alias(false);
         if self.tokens.len() != original.len() {
@@ -963,7 +972,8 @@ impl Parser {
         let Ok(mut alias) = parsed else {
             return Ok(true);
         };
-        check_type_size(&alias.base, &alias.name, alias.span)?;
+        check_type_size(&alias.base, &alias.name, alias.span)
+            .map_err(|e| ParseIssue::new(alias.span, e))?;
         if has_named_array(&alias.base) {
             return Ok(true);
         }
@@ -975,7 +985,7 @@ impl Parser {
         Ok(false)
     }
 
-    fn predeclare_types(&mut self) -> (Rebound, Option<String>) {
+    fn predeclare_types(&mut self) -> (Rebound, Option<ParseIssue>) {
         let mut declarations = Declarations::default();
         self.scan_declarations(0, &mut declarations);
         let rebound = Rebound {
@@ -1031,16 +1041,18 @@ impl Parser {
     }
 
     fn declare_nominal(
-        &self,
+        &mut self,
         declared: &mut Declared,
         rebound: &Rebound,
         name: &str,
         span: Span,
     ) -> Result<(), String> {
         if rebound.aliases.contains(name) {
+            self.record_failure(span);
             return Err(self.rebound_alias(name, span));
         }
         Declared::add(&mut declared.types, "type", name, span)
+            .inspect_err(|_| self.record_failure(span))
     }
 
     fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
@@ -1194,11 +1206,14 @@ impl Parser {
         self.parse_items(true)
     }
 
-    fn reject_reserved_tokens(&self) -> Result<(), String> {
+    fn reject_reserved_tokens(&mut self) -> Result<(), String> {
         for token in &self.tokens {
             match &token.kind {
                 TokenKind::Ident(name) if name.contains("__") => {
-                    reject_reserved_ident(name, token.span)?
+                    if let Err(error) = reject_reserved_ident(name, token.span) {
+                        self.record_failure(token.span);
+                        return Err(error);
+                    }
                 }
                 _ => {}
             }
@@ -1207,6 +1222,10 @@ impl Parser {
     }
 
     fn parse_items(&mut self, opaque_names: bool) -> Result<Program, String> {
+        if let Some(t) = &mut self.tracking {
+            t.failure_span = None;
+            t.closing = None;
+        }
         let root = self.tracking.as_deref().and_then(Tracking::root);
         let result = self.parse_items_inner(opaque_names);
         if let (Some(t), Some(start)) = (&mut self.tracking, root) {
@@ -1234,7 +1253,7 @@ impl Parser {
         let (rebound, error) = self.predeclare_types();
         self.tracking = tracking;
         if let Some(error) = error.filter(|_| !opaque_names) {
-            return Err(error);
+            return Err(self.record_issue(error));
         }
         self.opaque_names = opaque_names;
         let mut declared = Declared::default();
@@ -1252,10 +1271,11 @@ impl Parser {
                         imports.push(p);
                     }
                     _ => {
+                        self.record_failure(tok.span);
                         return Err(format!(
                             "line {}:{}: expected string path after 'import'",
                             tok.span.line, tok.span.col
-                        ))
+                        ));
                     }
                 }
                 continue;
@@ -1279,6 +1299,7 @@ impl Parser {
             if !is_pub && self.peek_contextual("drop") {
                 let d = self.parse_drop()?;
                 if drops.iter().any(|x| x.type_name == d.type_name) {
+                    self.record_failure(d.span);
                     return Err(format!(
                         "line {}:{}: duplicate drop declaration for type '{}'",
                         d.span.line, d.span.col, d.type_name
@@ -1310,11 +1331,13 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Const => {
                     let c = self.parse_const(is_pub)?;
-                    Declared::add(&mut declared.consts, "const", &c.name, c.span)?;
+                    Declared::add(&mut declared.consts, "const", &c.name, c.span)
+                        .inspect_err(|_| self.record_failure(c.span))?;
                     let value = self.local_const_exprs.get(&c.name).cloned();
                     if let Some(known) = rebound.consts.get(&c.name) {
                         if !value.as_ref().is_some_and(|v| same_const(v, known)) {
                             let first = "in an imported source file";
+                            self.record_failure(c.span);
                             return Err(duplicate_declaration("const", &c.name, c.span, first));
                         }
                     }
@@ -1338,15 +1361,19 @@ impl Parser {
                 }
                 TokenKind::Type => {
                     let alias = self.parse_type_alias(is_pub)?;
-                    Declared::add(&mut declared.types, "type", &alias.name, alias.span)?;
+                    Declared::add(&mut declared.types, "type", &alias.name, alias.span)
+                        .inspect_err(|_| self.record_failure(alias.span))?;
                     if rebound.aliases.contains(&alias.name) {
-                        self.check_alias_identity(&alias)?;
+                        self.check_alias_identity(&alias)
+                            .inspect_err(|_| self.record_failure(alias.span))?;
                     }
                     if !self.aliases.contains_key(&alias.name) {
-                        check_type_size(&alias.base, &alias.name, alias.span)?;
+                        check_type_size(&alias.base, &alias.name, alias.span)
+                            .inspect_err(|_| self.record_failure(alias.span))?;
                         let mut refinement = alias.refinement.as_ref().map(copy_expr);
                         if let Some(pred) = &mut refinement {
-                            check_refinement(pred, Some(&self.local_const_exprs), opaque_names)?;
+                            check_refinement(pred, Some(&self.local_const_exprs), opaque_names)
+                                .map_err(|e| self.record_issue(e))?;
                         }
                         self.aliases
                             .insert(alias.name.clone(), (copy_type(&alias.base), refinement));
@@ -1412,6 +1439,7 @@ impl Parser {
                 }
                 self.expect(TokenKind::RBrace)?;
                 if syms.is_empty() {
+                    self.record_failure(tok.span);
                     return Err(format!(
                         "line {}:{}: empty symbol list in 'use' declaration",
                         tok.span.line, tok.span.col
@@ -1468,6 +1496,7 @@ impl Parser {
             self.expect(TokenKind::Colon)?;
             let (fty, range) = self.parse_type_with_opt_refinement(Subject::Binding(()))?;
             if range.as_ref().is_some_and(|r| r.range_spec().is_none()) {
+                self.record_failure(fspan);
                 return Err(format!(
                     "line {}:{}: struct field refinement must be a single integer range",
                     fspan.line, fspan.col
@@ -1495,6 +1524,7 @@ impl Parser {
             if self.peek().kind == TokenKind::Inv {
                 let inv = self.advance();
                 if !is_opaque {
+                    self.record_failure(inv.span);
                     return Err(format!(
                         "line {}:{}: `inv` requires an `opaque struct`, '{}' is not opaque",
                         inv.span.line, inv.span.col, name
@@ -1504,6 +1534,7 @@ impl Parser {
             } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "model") {
                 let mtok = self.advance();
                 if !is_opaque {
+                    self.record_failure(mtok.span);
                     return Err(format!(
                         "line {}:{}: `model` requires an `opaque struct`, '{}' is not opaque",
                         mtok.span.line, mtok.span.col, name
@@ -1558,6 +1589,7 @@ impl Parser {
             let (vname, vspan) = self.expect_ident()?;
             reject_reserved_ident(&vname, vspan)?;
             if !seen_names.insert(vname.clone()) {
+                self.record_failure(vspan);
                 return Err(format!(
                     "line {}:{}: duplicate enum variant '{}' in enum '{}'",
                     vspan.line, vspan.col, vname, name
@@ -1582,6 +1614,7 @@ impl Parser {
                         })?,
                         TokenKind::IntMinMag => i64::MIN,
                         other => {
+                            self.record_failure(vtok.span);
                             return Err(format!(
                                 "line {}:{}: expected integer literal after '-' in enum discriminant, found {}",
                                 vtok.span.line, vtok.span.col, other
@@ -1593,12 +1626,14 @@ impl Parser {
                     match vtok.kind {
                         TokenKind::Int(v) => v,
                         TokenKind::IntMinMag => {
+                            self.record_failure(vtok.span);
                             return Err(format!(
                                 "line {}:{}: enum discriminant exceeds i64::MAX for variant '{}'",
                                 vtok.span.line, vtok.span.col, vname
                             ));
                         }
                         other => {
+                            self.record_failure(vtok.span);
                             return Err(format!(
                                 "line {}:{}: expected integer literal for enum discriminant, found {}",
                                 vtok.span.line, vtok.span.col, other
@@ -1608,6 +1643,7 @@ impl Parser {
                 }
             } else {
                 next_val.ok_or_else(|| {
+                    self.record_failure(vspan);
                     format!(
                         "line {}:{}: enum discriminant overflow for variant '{}'",
                         vspan.line, vspan.col, vname
@@ -1616,6 +1652,7 @@ impl Parser {
             };
 
             if let Some(prev) = seen_vals.get(&val) {
+                self.record_failure(vspan);
                 return Err(format!(
                     "line {}:{}: duplicate enum discriminant {} for variant '{}' (already assigned to '{}')",
                     vspan.line, vspan.col, val, vname, prev
@@ -1721,6 +1758,7 @@ impl Parser {
                         let full_name = self.finish_qualified_ident(const_name)?;
                         if let Some(&v) = self.local_consts.get(&full_name) {
                             if v < 0 {
+                                self.record_failure(len_tok.span);
                                 return Err(format!(
                                     "line {}:{}: negative array length const '{}' = {}",
                                     len_tok.span.line, len_tok.span.col, full_name, v
@@ -1732,10 +1770,11 @@ impl Parser {
                         }
                     }
                     _ => {
+                        self.record_failure(len_tok.span);
                         return Err(format!(
                             "line {}:{}: expected non-negative integer or const identifier for array length",
                             len_tok.span.line, len_tok.span.col
-                        ))
+                        ));
                     }
                 };
                 self.expect(TokenKind::RBracket)?;
@@ -1825,6 +1864,7 @@ impl Parser {
         } else if self.opaque_names {
             Type::Struct(full_name)
         } else {
+            self.record_failure(id_span);
             return Err(format!(
                 "line {}:{}: unknown type '{}'",
                 id_span.line, id_span.col, full_name
@@ -1889,6 +1929,7 @@ impl Parser {
             reject_reserved_ident(&pname, p_id_span)?;
             let (ty, refinement) = if pname == "self" && self.peek().kind != TokenKind::Colon {
                 let Some(ref self_ty) = self.self_ty else {
+                    self.record_failure(p_span);
                     return Err(format!(
                         "line {}:{}: shorthand `self` parameter is only valid inside `impl` blocks",
                         p_span.line, p_span.col
@@ -2141,6 +2182,7 @@ impl Parser {
             let mut combined_tps = impl_type_params.clone();
             for tp in fn_type_params {
                 if combined_tps.contains(&tp) {
+                    self.record_failure(fn_tok.span);
                     return Err(format!(
                         "line {}:{}: method type parameter '{}' shadows enclosing impl type parameter",
                         fn_tok.span.line, fn_tok.span.col, tp
@@ -2242,6 +2284,7 @@ impl Parser {
         self.advance();
         let abi = self.advance();
         if !matches!(&abi.kind, TokenKind::Str(s) if s == "C") {
+            self.record_failure(abi.span);
             return Err(format!(
                 "line {}:{}: expected ABI string \"C\" after 'extern', found {}",
                 abi.span.line, abi.span.col, abi.kind
@@ -2270,6 +2313,7 @@ impl Parser {
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
         if self.peek().kind == TokenKind::Lt {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: extern \"C\" function '{}' cannot be generic",
                 span.line, span.col, name
@@ -2278,6 +2322,7 @@ impl Parser {
         let params = self.parse_params()?;
         let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(allow_body)?;
         if ret_ownership != Ownership::Copy {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: extern \"C\" function '{}' cannot return a borrow",
                 span.line, span.col, name
@@ -2312,6 +2357,7 @@ impl Parser {
         }
         self.advance();
         if ret_refinement.is_some() {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: extern declaration '{}' cannot have a return refinement",
                 span.line, span.col, name
@@ -2377,6 +2423,7 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let lbrace = self.expect(TokenKind::LBrace)?;
+        let body_start = self.pos;
         self.enter_stmt_depth(lbrace.span)?;
         let outer_move = self.move_bound;
         let res = (|| {
@@ -2391,7 +2438,11 @@ impl Parser {
                     self.advance();
                 }
             }
-            self.expect(TokenKind::RBrace)?;
+            let flat_eof = self.peek().kind == TokenKind::Eof
+                && !self.tokens[body_start..self.pos]
+                    .iter()
+                    .any(|token| token.kind == TokenKind::LBrace);
+            self.expect_close(TokenKind::RBrace, flat_eof)?;
             Ok(stmts)
         })();
         self.move_bound = outer_move;
@@ -2511,6 +2562,7 @@ impl Parser {
                     }
                 }
                 if !type_args.is_empty() && segments.len() != generic_at + 1 {
+                    self.record_failure(start_span);
                     return Err(format!(
                         "line {}:{}: expected one variant name after generic arguments in pattern",
                         start_span.line, start_span.col
@@ -2776,6 +2828,7 @@ impl Parser {
                 TokenKind::Dec => {
                     let dec = self.advance().span;
                     if decreases.is_some() {
+                        self.record_failure(dec);
                         return Err(format!(
                             "line {}:{}: E_DUPLICATE_DEC: duplicate `dec` clause on `while` loop",
                             dec.line, dec.col
@@ -2998,6 +3051,7 @@ impl Parser {
             }
         } else {
             if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
+                self.record_failure(span);
                 return Err(expected_expression(span, TokenKind::Ident(name)));
             }
             self.expr_height.has_child = true;
@@ -3206,6 +3260,7 @@ impl Parser {
             }
             let (ty, refinement) = self.parse_type_with_refinement()?;
             if refinement.is_some() || !(ty.is_numeric() || matches!(ty, Type::TypeParam(_))) {
+                self.record_failure(span);
                 return Err(format!(
                     "line {}:{}: cast target must be an unrefined numeric type, found '{}'",
                     span.line,
@@ -3303,6 +3358,7 @@ impl Parser {
                 let (field, _) = self.field_name()?;
                 if numeric && matches!(self.peek().kind, TokenKind::LParen | TokenKind::ColonColon)
                 {
+                    self.record_failure(span);
                     return Err(format!(
                         "line {}:{}: tuple index is not a method name",
                         span.line, span.col
@@ -3402,7 +3458,10 @@ impl Parser {
                 kind: ExprKind::Var("ret".to_string()),
                 span: tok.span,
             }),
-            _ => literal(tok),
+            _ => {
+                let span = tok.span;
+                literal(tok).inspect_err(|_| self.record_failure(span))
+            }
         }
     }
 
@@ -3414,11 +3473,12 @@ impl Parser {
                 span,
             });
         }
+        let start = self.pos;
         let inner = self.parse_expr_allow_struct()?;
         if self.peek().kind == TokenKind::Comma {
             return self.tuple_tail(inner, span);
         }
-        self.expect(TokenKind::RParen)?;
+        self.expect_close(TokenKind::RParen, self.pos == start + 1)?;
         Ok(inner)
     }
 
@@ -3430,6 +3490,7 @@ impl Parser {
                 span,
             });
         }
+        let start = self.pos;
         let first = self.parse_expr_allow_struct()?;
         if self.peek().kind == TokenKind::Semi {
             self.advance();
@@ -3440,6 +3501,7 @@ impl Parser {
                     let full_name = self.finish_qualified_ident(const_name)?;
                     if let Some(&v) = self.local_consts.get(&full_name) {
                         if v < 0 {
+                            self.record_failure(len_tok.span);
                             return Err(format!(
                                 "line {}:{}: negative array repeat length const '{}' = {}",
                                 len_tok.span.line, len_tok.span.col, full_name, v
@@ -3451,6 +3513,7 @@ impl Parser {
                     }
                 }
                 _ => {
+                    self.record_failure(len_tok.span);
                     return Err(format!(
                         "line {}:{}: expected non-negative integer or const identifier in array repeat literal",
                         len_tok.span.line, len_tok.span.col
@@ -3468,7 +3531,7 @@ impl Parser {
             }
             elems.push(self.parse_expr_allow_struct()?);
         }
-        self.expect(TokenKind::RBracket)?;
+        self.expect_close(TokenKind::RBracket, self.pos == start + 1)?;
         Ok(Expr {
             kind: ExprKind::ArrayLit(elems),
             span,
@@ -3559,6 +3622,7 @@ impl Parser {
             });
         }
         if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
+            self.record_failure(span);
             return Err(expected_expression(span, TokenKind::Ident(name)));
         }
         Ok(Expr {
@@ -3642,6 +3706,7 @@ impl Parser {
         if self.peek().kind == TokenKind::ColonColon {
             let sep = self.advance();
             if !full.starts_with("mem.") || self.peek().kind != TokenKind::Lt {
+                self.record_failure(sep.span);
                 return Err(format!(
                     "line {}:{}: unexpected `::` after '{}' (type arguments are only accepted on `mem.*` intrinsics)",
                     sep.span.line, sep.span.col, full
@@ -3649,6 +3714,7 @@ impl Parser {
             }
             type_args = self.parse_type_args()?;
             if self.peek().kind != TokenKind::LParen {
+                self.record_failure(sep.span);
                 return Err(format!(
                     "line {}:{}: type arguments on '{}' must be followed by `(`",
                     sep.span.line, sep.span.col, full
@@ -3707,6 +3773,7 @@ impl Parser {
                     | TokenKind::Eof
             )
         {
+            self.record_failure(keyword.span);
             return Err(expected_expression(keyword.span, keyword.kind));
         }
         self.parse_expr_no_struct()
@@ -3772,6 +3839,7 @@ impl Parser {
         let error = |what: &str| format!("line {}:{}: {}", span.line, span.col, what);
         if segments.len() > generic_at {
             if segments.len() != generic_at + 1 {
+                self.record_failure(span);
                 return Err(error("expected one variant name after generic arguments"));
             }
             let last_seg = segments.last().unwrap().clone();
@@ -3825,6 +3893,7 @@ impl Parser {
         if self.allow_struct_lit && self.peek().kind == TokenKind::LBrace {
             return self.parse_struct_lit(path, type_args, span);
         }
+        self.record_failure(span);
         Err(error(
             "generic arguments must be followed by `(`, `{` or `::`",
         ))
@@ -4268,7 +4337,7 @@ fn combine_refinement(prev: Option<Expr>, pred: Expr) -> Result<Expr, String> {
         span: pred.span,
         kind: ExprKind::BinOp(BinOp::And, Box::new(prev), Box::new(pred)),
     };
-    check_refinement(&mut expr, None, false)?;
+    check_refinement(&mut expr, None, false).map_err(|e| e.message)?;
     Ok(expr)
 }
 
@@ -4289,7 +4358,7 @@ fn check_refinement(
     expr: &mut Expr,
     alias_consts: Option<&BTreeMap<String, ExprKind>>,
     allow_unbound: bool,
-) -> Result<(), String> {
+) -> Result<(), ParseIssue> {
     let mut stack = vec![(expr, ExprHeight::default())];
     while let Some((cur, height)) = stack.pop() {
         if let Some(consts) = alias_consts {
@@ -4298,7 +4367,8 @@ fn check_refinement(
                 .is_some_and(|r| r.subject == Subject::AliasParam)
             {
                 let mut path = height;
-                path.extend(2, 2, cur.span)?;
+                path.extend(2, 2, cur.span)
+                    .map_err(|e| ParseIssue::new(cur.span, e))?;
                 continue;
             }
             let name = const_ref_name(&cur.kind).filter(|n| n != "v");
@@ -4307,26 +4377,33 @@ fn check_refinement(
             }
             match &cur.kind {
                 ExprKind::Var(n) if n != "v" && !allow_unbound => {
-                    return Err(format!(
-                        "line {}:{}: cannot fold module const '{}' in type alias refinement",
-                        cur.span.line, cur.span.col, n
+                    return Err(ParseIssue::new(
+                        cur.span,
+                        format!(
+                            "line {}:{}: cannot fold module const '{}' in type alias refinement",
+                            cur.span.line, cur.span.col, n
+                        ),
                     ));
                 }
                 ExprKind::Closure(_)
                 | ExprKind::IfExpr { .. }
                 | ExprKind::MatchExpr { .. }
                 | ExprKind::ArrayRepeatConst(_, _) => {
-                    return Err(format!(
-                        "line {}:{}: cannot bind expression in type alias refinement",
-                        cur.span.line, cur.span.col
+                    return Err(ParseIssue::new(
+                        cur.span,
+                        format!(
+                            "line {}:{}: cannot bind expression in type alias refinement",
+                            cur.span.line, cur.span.col
+                        ),
                     ));
                 }
                 _ => {}
             }
         }
-        let child = |nested| -> Result<_, String> {
+        let child = |nested| -> Result<_, ParseIssue> {
             let mut path = height;
-            path.extend(1, nested, cur.span)?;
+            path.extend(1, nested, cur.span)
+                .map_err(|e| ParseIssue::new(cur.span, e))?;
             Ok(path)
         };
         match &mut cur.kind {

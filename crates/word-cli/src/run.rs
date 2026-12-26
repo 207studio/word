@@ -182,7 +182,7 @@ pub fn cmd_ws_run(args: &[String]) {
     let closure = match ws.graph.transitive_closure(&bin) {
         Ok(c) => c,
         Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
+            emit_pkg_error(&e.into(), agent_fmt);
             process::exit(2);
         }
     };

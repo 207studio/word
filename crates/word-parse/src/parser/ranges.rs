@@ -4,7 +4,7 @@ use word_ast::{BoundLit, ExpansionRole, Expr, ExprKind, NodeKey, RangeSpec, Span
 const POSITIONAL_RANGE_ITEM: u32 = u32::MAX - 1;
 
 impl Parser {
-    pub(super) fn range_separator(&self) -> Result<Option<usize>, String> {
+    pub(super) fn range_separator(&mut self) -> Result<Option<usize>, String> {
         let mut depth = 0;
         let mut separator = None;
         let mut question = None;
@@ -20,9 +20,11 @@ impl Parser {
                 TokenKind::Question if question.is_none() => question = Some(token.span),
                 TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => {
                     if separator.replace(pos).is_some() {
+                        let span = token.span;
+                        self.record_failure(span);
                         return Err(format!(
                             "line {}:{}: expected only one range separator",
-                            token.span.line, token.span.col
+                            span.line, span.col
                         ));
                     }
                 }
@@ -30,6 +32,7 @@ impl Parser {
             }
         }
         if let (Some(_), Some(span)) = (separator, question) {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: E_TYPE_MISMATCH: `?` is not allowed in a range bound [file_id={}]",
                 span.line, span.col, span.file_id
@@ -56,6 +59,7 @@ impl Parser {
         let span = self.expect(TokenKind::LBrace)?.span;
         let opaque = matches!(ty, Type::Struct(n) if self.is_opaque_type(n));
         if !opaque && (!ty.is_integer() || *ty == Type::Usize) {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: range refinement requires a fixed-width integer type",
                 span.line, span.col
@@ -75,6 +79,7 @@ impl Parser {
         self.expect(TokenKind::RBrace)?;
         if let (Some(lo), Some(hi)) = (literal_value(&lower), literal_value(&upper)) {
             if lo > hi || (lo == hi && !upper_closed) {
+                self.record_failure(span);
                 return Err(format!(
                     "line {}:{}: empty range refinement",
                     span.line, span.col
@@ -126,6 +131,7 @@ impl Parser {
                     && (self.opaque_names || self.module_const_names.contains(&name));
                 match kind {
                     Some(ExprKind::Cast(_, Type::Usize)) => {
+                        self.record_failure(span);
                         return Err(format!(
                             "line {}:{}: range bound '{}' must have a fixed-width integer type",
                             span.line, span.col, name
@@ -136,6 +142,7 @@ impl Parser {
                     }
                     Some(ExprKind::SpecInt(BoundLit(n))) => *n,
                     _ => i128::from(kind.and_then(length_const).ok_or_else(|| {
+                        self.record_failure(span);
                         format!(
                             "line {}:{}: type alias range bound '{}' must be an integer constant",
                             span.line, span.col, name
@@ -144,10 +151,11 @@ impl Parser {
                 }
             }
             _ => {
+                self.record_failure(span);
                 return Err(format!(
                     "line {}:{}: expected integer literal, name or visible path as range bound",
                     span.line, span.col
-                ))
+                ));
             }
         };
         let value = if negative { -value } else { value };
@@ -155,6 +163,7 @@ impl Parser {
             .int_bounds()
             .is_some_and(|(lo, hi)| !(lo..=hi).contains(&value))
         {
+            self.record_failure(span);
             return Err(format!(
                 "line {}:{}: range bound {} is outside {}",
                 span.line,

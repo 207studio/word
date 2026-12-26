@@ -124,13 +124,15 @@ impl CheckedUnit {
         target: &str,
         sources: &word_ast::SourceMap,
         policy: CrateCapPolicy,
-        cache: &mut ProofCache,
-        use_cache: bool,
+        cache: Option<&mut ProofCache>,
     ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
         let mut verifier = Verifier::new_for_target(&program, target)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
-        let report = verifier.verify_program(cache, use_cache);
+        let report = match cache {
+            Some(cache) => verifier.verify_program(cache, true),
+            None => verifier.verify_uncached(),
+        };
         if !report.diagnostics.is_empty() {
             return Err(report.diagnostics);
         }
@@ -340,6 +342,7 @@ pub fn hir_diagnostic(error: HirError, sources: &word_ast::SourceMap) -> Diagnos
         message: error.message,
         violated_contract: None,
         counterexample: None,
+        edits: Vec::new(),
         known: Vec::new(),
         missing: None,
         repair_hint: hint.into(),
@@ -387,6 +390,7 @@ pub fn monomorphize(
             message: message.to_string(),
             violated_contract: None,
             counterexample: None,
+            edits: Vec::new(),
             known: Vec::new(),
             missing: None,
             repair_hint: hint.to_string(),
@@ -536,15 +540,12 @@ mod tests {
     #[test]
     fn both_emitters_consume_the_checked_body() {
         let program = parse("fn main() -> i64 { ret 7; }");
-        let scratch = crate::link::TempDir::create().unwrap();
-        let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
         let (mut unit, _) = CheckedUnit::verify(
             program,
             "macos-arm64",
             &word_ast::SourceMap::new(),
             CrateCapPolicy::unrestricted(),
-            &mut cache,
-            false,
+            None,
         )
         .unwrap();
         let opts = LowerOptions::default();
@@ -589,8 +590,7 @@ mod tests {
                 "macos-arm64",
                 &word_ast::SourceMap::new(),
                 CrateCapPolicy::unrestricted(),
-                &mut cache,
-                true,
+                Some(&mut cache),
             )
         };
         for case in [

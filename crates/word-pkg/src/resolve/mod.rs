@@ -6,7 +6,7 @@ use word_ast::sourcemap::SourceMap;
 
 use crate::graph::WorkspaceGraph;
 use crate::manifest::CrateKind;
-use crate::PkgError;
+use crate::{PkgError, PkgErrorCode};
 
 pub(crate) mod alias_budget;
 mod aliases;
@@ -36,7 +36,7 @@ mod verify;
 
 use aliases::AliasDecl;
 pub(crate) use errors::span_error;
-use sources::single_file_graph;
+pub use sources::{selected_sources, single_file_graph};
 use symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
 
 #[derive(Debug, Clone)]
@@ -87,9 +87,37 @@ impl ResolvedWorkspace {
         Self::from_graph(WorkspaceGraph::load_for_target(root, target, std_root)?)
     }
 
+    pub fn load_with_source(
+        root: &Path,
+        target: &str,
+        std_root: Option<&Path>,
+        entry: &Path,
+        source: &str,
+    ) -> Result<Self, PkgError> {
+        let graph = WorkspaceGraph::load_for_target(root, target, std_root)?;
+        Self::resolve_graph(graph, None, Some((entry, source)))
+    }
+
     /// Builds a virtual workspace holding one crate named `root` made of `entry`, depending on
     /// the std crates named by its `use` items.
     pub fn from_single_file(entry: &Path, target: &str, std_root: &Path) -> Result<Self, PkgError> {
-        Self::resolve_graph(single_file_graph(entry, target, std_root)?, Some("root"))
+        let source = std::fs::read_to_string(entry).map_err(|e| {
+            PkgError::new(
+                PkgErrorCode::InvalidEntry,
+                format!("failed to read source file: {e}"),
+            )
+            .with_file(entry.display().to_string())
+        })?;
+        Self::from_single_source(entry, target, std_root, &source)
+    }
+
+    pub fn from_single_source(
+        entry: &Path,
+        target: &str,
+        std_root: &Path,
+        source: &str,
+    ) -> Result<Self, PkgError> {
+        let graph = single_file_graph(entry, target, std_root, source)?;
+        Self::resolve_graph(graph, Some("root"), Some((entry, source)))
     }
 }

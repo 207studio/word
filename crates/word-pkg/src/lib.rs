@@ -28,6 +28,19 @@ pub use dce::{eliminate_dead_code, DceStats};
 pub use resolve::{ResolvedCrate, ResolvedWorkspace};
 pub use word_manifest::{
     find_std_root, graph, is_valid_crate_name, manifest, normalize_crate_ident, CrateKind,
-    CrateSpec, DepSpec, ManifestFile, PackageManifest, PkgError, PkgErrorCode, WorkspaceGraph,
+    CrateSpec, DepSpec, ManifestFile, PackageManifest, PkgErrorCode, WorkspaceGraph,
     WorkspaceManifest,
 };
+
+pub type PkgError = word_manifest::PackageError<Vec<word_ast::EditCandidate>>;
+
+fn with_parse_issue(mut error: PkgError, issue: word_parse::ParseIssue) -> PkgError {
+    error.line = Some(issue.span.line);
+    error.col = Some(issue.span.col);
+    error.edits = issue.edits;
+    error
+}
+
+pub fn diagnostic_edits(error: &PkgError) -> Vec<word_ast::EditCandidate> {
+    error.edits.clone()
+}

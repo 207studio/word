@@ -102,7 +102,8 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         self.check_caller_store(f, name, StorePath::Whole, &val_info, &stmt.span);
-        let preserved = self.check_range_write(f, st, name, val_info.lin.as_ref(), &stmt.span);
+        let preserved =
+            self.check_range_write(f, st, name, val_info.lin.as_ref(), &stmt.span, Some(value));
 
         if matches!(var_ty, Some(Type::Slice(_))) && val_info.is_view {
             // Prevent laundering a read-only `view` slice into a mutable slice variable!
@@ -467,7 +468,14 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        self.check_range_write(f, st, &full_path, val_info.lin.as_ref(), &stmt.span);
+        self.check_range_write(
+            f,
+            st,
+            &full_path,
+            val_info.lin.as_ref(),
+            &stmt.span,
+            Some(value),
+        );
         self.check_caller_store(f, target, StorePath::Inside, &val_info, &stmt.span);
 
         let ssa = st.fresh(&full_path);
@@ -674,13 +682,13 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let val_info = self.verify_value(f, value, &target_ty, st);
         if let Some(range) = range {
-            self.check_range_value(
+            self.check_range_assignment(
                 f,
                 st,
                 &range,
                 val_info.lin.as_ref(),
                 &stmt.span,
-                "E_RANGE_WRITE",
+                Some(value),
             );
         }
         if st.var_ownership.get(array) == Some(&Ownership::View) {

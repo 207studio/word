@@ -362,14 +362,7 @@ impl<'a> UnitCx<'_, 'a> {
                         .or(default_opt.as_ref());
                     if let Some(range) = self.field_range(&f.crate_name, sname, dfname) {
                         let at = source.map_or(&expr.span, |e| &e.span);
-                        self.check_range_value(
-                            f,
-                            st,
-                            &range,
-                            finfo.lin.as_ref(),
-                            at,
-                            "E_RANGE_WRITE",
-                        );
+                        self.check_range_assignment(f, st, &range, finfo.lin.as_ref(), at, source);
                     }
                     self.record_literal_field(st, dfname, dfty, source, &finfo, &mut field_ssas);
                     buf_origins.extend(finfo.buf_origins.iter().cloned());

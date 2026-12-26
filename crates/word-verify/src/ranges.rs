@@ -24,6 +24,23 @@ pub(crate) struct FrozenRange {
 }
 
 impl FrozenRange {
+    fn closest_literal(&self, value: i128) -> Option<i64> {
+        let mut lower = i128::MIN;
+        let mut upper = i128::MAX;
+        for part in &self.intervals {
+            lower = lower.max(part.lower.as_const()?);
+            upper = upper.min(
+                part.upper
+                    .as_const()?
+                    .checked_sub(i128::from(!part.closed))?,
+            );
+        }
+        if lower > upper || (lower..=upper).contains(&value) {
+            return None;
+        }
+        i64::try_from(value.clamp(lower, upper)).ok()
+    }
+
     pub(crate) fn contains(&self, value: &LinExpr) -> Formula {
         let mut clauses = Vec::new();
         for part in &self.intervals {
@@ -388,6 +405,45 @@ impl UnitCx<'_, '_> {
         )
     }
 
+    pub(crate) fn check_range_assignment(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        range: &FrozenRange,
+        value: Option<&LinExpr>,
+        span: &Span,
+        source: Option<&Expr>,
+    ) -> bool {
+        let first = self.diagnostics.len();
+        if self.check_range_value(f, st, range, value, span, "E_RANGE_WRITE") {
+            return true;
+        }
+        let suggestion = || {
+            let source = source?;
+            if self.discovery.in_trial() || source.span.file_id != span.file_id {
+                return None;
+            }
+            match &source.kind {
+                ExprKind::Int(_) => {}
+                ExprKind::UnOp(UnOp::Neg, inner) if matches!(inner.kind, ExprKind::Int(_)) => {}
+                _ => return None,
+            }
+            let literal = value?.as_const()?;
+            let proposed = range.closest_literal(literal)?;
+            crate::edits::Written::at(self.sourcemap.as_ref()?, source.span)?
+                .literal(literal, proposed)
+        };
+        if let Some(edit) = suggestion() {
+            if let Some(diagnostic) = self.diagnostics[first..]
+                .iter_mut()
+                .find(|d| d.code == "E_RANGE_WRITE" && d.span == *span)
+            {
+                diagnostic.edits.push(edit);
+            }
+        }
+        false
+    }
+
     pub(crate) fn check_range_write(
         &mut self,
         f: &FnDecl,
@@ -395,6 +451,7 @@ impl UnitCx<'_, '_> {
         name: &str,
         value: Option<&LinExpr>,
         span: &Span,
+        source: Option<&Expr>,
     ) -> bool {
         let Some(range) = st
             .persistent
@@ -404,7 +461,7 @@ impl UnitCx<'_, '_> {
         else {
             return true;
         };
-        self.check_range_value(f, st, &range, value, span, "E_RANGE_WRITE")
+        self.check_range_assignment(f, st, &range, value, span, source)
     }
 
     pub(crate) fn check_stored_range(
@@ -418,7 +475,7 @@ impl UnitCx<'_, '_> {
             return true;
         }
         let value = LinExpr::var(st.current_ssa(name));
-        self.check_range_write(f, st, name, Some(&value), span)
+        self.check_range_write(f, st, name, Some(&value), span, None)
     }
 
     pub(crate) fn join_range(&self, st: &mut VerifyState, name: &str, arms: &[&VerifyState]) {

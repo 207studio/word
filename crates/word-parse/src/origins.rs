@@ -16,7 +16,10 @@ pub(crate) struct Operand {
 
 #[derive(Default)]
 pub(crate) struct Tracking {
-    ranges: Vec<ByteRange>,
+    pub(crate) ranges: Vec<ByteRange>,
+    pub(crate) source: Option<std::sync::Arc<str>>,
+    pub(crate) failure_span: Option<Span>,
+    pub(crate) closing: Option<char>,
     item: u32,
     pending: Vec<(NodeKey, Origin)>,
     fixed: Vec<(NodeKey, Origin)>,

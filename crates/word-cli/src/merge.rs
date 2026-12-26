@@ -13,8 +13,7 @@ use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
-    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, extract_line_col, json_str,
-    json_str_array,
+    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_str, json_str_array,
 };
 use crate::link;
 use crate::load;
@@ -41,43 +40,12 @@ fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<S
 }
 
 pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
-    match err {
-        LoadError::Io { file, message } => {
-            emit_error(
-                agent_fmt,
-                "E_IO",
-                None,
-                Some(&file),
-                None,
-                None,
-                None,
-                &message,
-                Some("verify the file path exists and is readable"),
-            );
-            process::exit(4);
-        }
-        LoadError::Parse { file, message } => {
-            let (line, col) = extract_line_col(&message);
-            emit_error(
-                agent_fmt,
-                "E_PARSE",
-                None,
-                Some(&file),
-                line,
-                col,
-                None,
-                &message,
-                Some(
-                    "fix the syntax error in the WORD source file at the reported line and column",
-                ),
-            );
-            process::exit(2);
-        }
-        LoadError::Pkg(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    }
+    crate::json::Issue::load(&err).emit(agent_fmt);
+    process::exit(if matches!(err, LoadError::Io { .. }) {
+        4
+    } else {
+        2
+    });
 }
 
 fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, single::Failure> {
@@ -710,6 +678,9 @@ fn verify_and_publish(
     let display = |text: &str| text.replace(&staging, &output);
     let package_error = |mut e: PkgError| {
         e.file = e.file.as_deref().map(display);
+        for edit in &mut e.edits {
+            edit.file = display(&edit.file);
+        }
         e.message = display(&e.message);
         e.fix_hint = e.fix_hint.as_deref().map(display);
         MergeFailure::Package(e)
@@ -721,7 +692,7 @@ fn verify_and_publish(
             .map_err(|e| MergeFailure::Io(e.to_string()))?;
     }
     let graph = WorkspaceGraph::load_for_target(staged.path(), "linux-x64", std_root.as_deref())
-        .map_err(package_error)?;
+        .map_err(|e| package_error(e.into()))?;
     let jobs = default_jobs();
     let mut verified_crates: BTreeSet<String> = BTreeSet::new();
     let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
@@ -738,7 +709,9 @@ fn verify_and_publish(
             if !spec.supports_target(target) {
                 continue;
             }
-            let closure = graph.transitive_closure(cname).map_err(package_error)?;
+            let closure = graph
+                .transitive_closure(cname)
+                .map_err(|e| package_error(e.into()))?;
             if closure
                 .iter()
                 .all(|c| graph.crate_supports_target(c, target))
@@ -775,8 +748,10 @@ fn verify_and_publish(
         }
         let ws = ResolvedWorkspace::load_for_target(staged.path(), target, std_root.as_deref())
             .map_err(package_error)?;
-        let summary = try_verify_workspace_crates(&ws, &to_verify, target, jobs, false)
-            .map_err(MergeFailure::Io)?;
+        let scratch = link::TempDir::create().map_err(MergeFailure::Io)?;
+        let summary =
+            try_verify_workspace_crates(&ws, &to_verify, target, jobs, Some(&scratch.path))
+                .map_err(MergeFailure::Io)?;
         total_verify_us += summary.total_verify_us;
         trust = trust.union(Trust::of_crates(
             &ws,
@@ -793,6 +768,9 @@ fn verify_and_publish(
     if !all_diagnostics.is_empty() {
         for diag in &mut all_diagnostics {
             diag.file = display(&diag.file);
+            for edit in &mut diag.edits {
+                edit.file = display(&edit.file);
+            }
             diag.message = display(&diag.message);
         }
         return Err(MergeFailure::Diagnostics(all_diagnostics));

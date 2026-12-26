@@ -56,8 +56,13 @@ impl fmt::Display for PkgErrorCode {
     }
 }
 
+pub type PkgError = PackageError<()>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PkgError(Box<PkgErrorDetails>);
+pub struct PackageError<E> {
+    details: Box<PkgErrorDetails>,
+    pub edits: E,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PkgErrorDetails {
@@ -70,31 +75,43 @@ pub struct PkgErrorDetails {
     pub fix_hint: Option<String>,
 }
 
-impl Deref for PkgError {
+impl<T> From<PkgError> for PackageError<Vec<T>> {
+    fn from(error: PkgError) -> Self {
+        Self {
+            details: error.details,
+            edits: Vec::new(),
+        }
+    }
+}
+
+impl<E> Deref for PackageError<E> {
     type Target = PkgErrorDetails;
 
     fn deref(&self) -> &PkgErrorDetails {
-        &self.0
+        &self.details
     }
 }
 
-impl DerefMut for PkgError {
+impl<E> DerefMut for PackageError<E> {
     fn deref_mut(&mut self) -> &mut PkgErrorDetails {
-        &mut self.0
+        &mut self.details
     }
 }
 
-impl PkgError {
+impl<E: Default> PackageError<E> {
     pub fn new(code: PkgErrorCode, message: impl Into<String>) -> Self {
-        Self(Box::new(PkgErrorDetails {
-            code,
-            message: message.into(),
-            crate_name: None,
-            file: None,
-            line: None,
-            col: None,
-            fix_hint: None,
-        }))
+        Self {
+            details: Box::new(PkgErrorDetails {
+                code,
+                message: message.into(),
+                crate_name: None,
+                file: None,
+                line: None,
+                col: None,
+                fix_hint: None,
+            }),
+            edits: E::default(),
+        }
     }
 
     pub fn with_crate(mut self, crate_name: impl Into<String>) -> Self {
@@ -120,7 +137,7 @@ impl PkgError {
     }
 }
 
-impl fmt::Display for PkgError {
+impl<E> fmt::Display for PackageError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{}]", self.code)?;
         if let Some(crate_name) = &self.crate_name {
@@ -142,7 +159,7 @@ impl fmt::Display for PkgError {
     }
 }
 
-impl std::error::Error for PkgError {}
+impl<E: fmt::Debug> std::error::Error for PackageError<E> {}
 
 pub fn normalize_crate_ident(name: &str) -> String {
     name.replace('-', "_")

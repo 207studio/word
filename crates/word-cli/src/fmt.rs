@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -66,7 +66,7 @@ pub fn cmd_fmt(args: &[String]) {
                 eprintln!("would reformat {}", file.display());
                 unformatted += 1;
             } else {
-                if let Err(e) = replace(file, &formatted) {
+                if let Err(e) = replace(file, &src, &formatted) {
                     eprintln!("wordc fmt: failed to write {}: {}", file.display(), e);
                     failed += 1;
                 }
@@ -82,29 +82,21 @@ pub fn cmd_fmt(args: &[String]) {
     }
 }
 
-fn replace(path: &Path, content: &str) -> io::Result<()> {
+fn replace(path: &Path, expected: &str, content: &str) -> io::Result<()> {
     let target = fs::canonicalize(path)?;
-    let meta = fs::metadata(&target)?;
+    let original = source::lock(&target)?;
+    let meta = original.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other(
             "not a regular file; use `--check` to only inspect it",
         ));
     }
-    let mut name = target.file_name().unwrap_or_default().to_os_string();
-    name.push(".fmt.tmp");
-    let tmp = target.with_file_name(name);
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
-    let done = file
-        .write_all(content.as_bytes())
-        .and_then(|()| fs::set_permissions(&tmp, meta.permissions()))
-        .and_then(|()| fs::rename(&tmp, &target));
-    if done.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    done
+    source::replace(&target, content, meta.permissions(), ".fmt.tmp", || {
+        if fs::canonicalize(path)? != target || fs::read(&target)? != expected.as_bytes() {
+            return Err(io::Error::other("source changed during formatting"));
+        }
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -286,6 +278,23 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
 #[cfg(test)]
 mod tests {
     use super::format_source;
+
+    #[test]
+    fn formatting_rejects_a_locked_or_repaired_source() {
+        let dir = crate::link::TempDir::create().unwrap();
+        let file = dir.path.join("f.word");
+        let old = "fn f() {let i = 3; while !(i <= 0) {i=i-1}}";
+        let formatted = format_source(old).unwrap();
+        std::fs::write(&file, old).unwrap();
+        let guard = crate::source::lock(&file).unwrap();
+        assert!(super::replace(&file, old, &formatted).is_err());
+        drop(guard);
+        let repaired = old.replace(" {i=", " dec i {i=");
+        std::fs::write(&file, &repaired).unwrap();
+        assert!(super::replace(&file, old, &formatted).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
+        assert_eq!(std::fs::read_dir(dir.path.as_path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn tuples_ranges_and_indexed_writes_keep_source_syntax() {

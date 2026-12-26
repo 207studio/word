@@ -1,21 +1,22 @@
 use super::*;
 
 enum Cache<'c> {
-    File(&'c mut word_hash::ProofCache),
+    File(Option<&'c mut word_hash::ProofCache>),
     Crate(&'c word_hash::CrateProofCache),
 }
 
 impl Cache<'_> {
     fn is_verified(&self, hash: &str) -> bool {
         match self {
-            Self::File(c) => c.is_verified(hash),
+            Self::File(c) => c.as_ref().is_some_and(|c| c.is_verified(hash)),
             Self::Crate(c) => c.is_verified(hash),
         }
     }
 
     fn mark_verified(&mut self, hash: String) {
         match self {
-            Self::File(c) => c.mark_verified(hash),
+            Self::File(Some(c)) => c.mark_verified(hash),
+            Self::File(None) => {}
             Self::Crate(c) => {
                 let _ = c.mark_verified(&hash);
             }
@@ -142,8 +143,17 @@ impl Frozen<'_> {
 }
 
 impl Verifier<'_> {
+    pub fn verify_uncached(&mut self) -> VerifyReport {
+        self.verify_selected(Cache::File(None), false, false).1
+    }
+
+    pub fn verify_modular_generics_uncached(&mut self) -> (Vec<String>, VerifyReport) {
+        self.verify_selected(Cache::File(None), false, true)
+    }
+
     pub fn verify_program(&mut self, cache: &mut ProofCache, use_cache: bool) -> VerifyReport {
-        self.verify_selected(Cache::File(cache), use_cache, false).1
+        self.verify_selected(Cache::File(Some(cache)), use_cache, false)
+            .1
     }
 
     pub fn verify_program_with_crate_cache(
@@ -160,7 +170,7 @@ impl Verifier<'_> {
         cache: &mut ProofCache,
         use_cache: bool,
     ) -> (Vec<String>, VerifyReport) {
-        self.verify_selected(Cache::File(cache), use_cache, true)
+        self.verify_selected(Cache::File(Some(cache)), use_cache, true)
     }
 
     pub fn verify_modular_generics_with_crate_cache(
@@ -263,7 +273,9 @@ impl Verifier<'_> {
             match outcome.verdict {
                 Verdict::Failed => continue,
                 Verdict::Cached => report.cached_hits += 1,
-                Verdict::Proven if canonical_hir => cache.mark_verified(outcome.proof_digest),
+                Verdict::Proven if use_cache && canonical_hir => {
+                    cache.mark_verified(outcome.proof_digest)
+                }
                 Verdict::Proven => {}
             }
             if modular {

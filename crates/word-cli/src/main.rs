@@ -1,4 +1,5 @@
 mod audit;
+mod fix;
 mod fmt;
 mod json;
 mod link;
@@ -33,8 +34,8 @@ use word_parse::{lexer, parser};
 use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
-    contract_projection_json, diag_to_json, emit_error, emit_human_diag, extract_line_col,
-    generic_suffix, json_opt_usize, json_str, ownership_prefix, wants_agent_format,
+    contract_projection_json, diag_to_json, emit_error, emit_human_diag, generic_suffix, json_str,
+    ownership_prefix, wants_agent_format,
 };
 use crate::link::{
     can_link_apple, check_system_linker, link_executable, link_object, take_linker_flag,
@@ -44,8 +45,14 @@ use crate::ws::is_valid_target;
 
 #[derive(Debug)]
 pub enum LoadError {
-    Io { file: String, message: String },
-    Parse { file: String, message: String },
+    Io {
+        file: String,
+        message: String,
+    },
+    Parse {
+        file: String,
+        issue: Box<word_parse::ParseIssue>,
+    },
     Pkg(Box<PkgError>),
 }
 
@@ -69,6 +76,7 @@ fn usage() {
     #[cfg(unix)]
     eprintln!("  wordc test           {}", test::USAGE);
     eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
+    eprintln!("  wordc fix            {}", fix::USAGE);
     eprintln!("  wordc fmt            [--check] <file.word|dir>...");
     eprintln!("  wordc inspect        <file.word|dir> [--std=DIR] [--format=agent|human]");
     eprintln!(
@@ -141,7 +149,12 @@ impl Loader {
         if !self.visited.insert(canon) {
             return Ok(());
         }
-        let src = source::snapshot(path, 0).map_err(|e| LoadError::Io {
+        let src = if self.replacement.is_some() {
+            fs::read_to_string(path).map(|text| word_ast::SourceSnapshot::new(0, text))
+        } else {
+            source::snapshot(path, 0)
+        }
+        .map_err(|e| LoadError::Io {
             file: path.display().to_string(),
             message: format!("cannot read '{}': {}", path.display(), e),
         })?;
@@ -149,17 +162,19 @@ impl Loader {
     }
 
     fn parse(&mut self, path: &Path, snapshot: word_ast::SourceSnapshot) -> Result<(), LoadError> {
-        let parse_error = |message| LoadError::Parse {
-            file: path.display().to_string(),
-            message,
+        let file = path.display().to_string();
+        let parse_error = |issue| LoadError::Parse {
+            file: file.clone(),
+            issue: Box::new(issue),
         };
         let src = snapshot.text().clone();
         let file_id = self
             .source_map
             .add_snapshot("", path.display().to_string(), snapshot);
 
-        let mut parser = parser::Parser::from_snapshot(self.source_map.snapshot(file_id).unwrap())
-            .map_err(parse_error)?;
+        let (tokens, ranges) = lexer::tokenize_with_issues(&src, file_id).map_err(parse_error)?;
+        let mut parser = parser::Parser::new_with_file(tokens, file_id);
+        parser.track_ranges(ranges);
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         for pair in parser.tokens().windows(2) {
             if let (lexer::TokenKind::Import, lexer::TokenKind::Str(rel)) =
@@ -178,13 +193,19 @@ impl Loader {
         let prog = match parser.parse_program_raw() {
             Ok(prog) => prog,
             Err(e) => {
-                let tokens = lexer::tokenize_with_file(&src, file_id).map_err(parse_error)?;
+                let issue = parser.issue(
+                    e,
+                    self.source_map.snapshot(file_id).unwrap(),
+                    &file,
+                    &sha256_hex(src.as_bytes()),
+                );
+                let tokens = parser.tokens().to_vec();
                 if let Ok(prog) =
                     parser::Parser::new_with_file(tokens, file_id).parse_program_syntax()
                 {
                     self.declare(&prog)?;
                 }
-                return Err(parse_error(e));
+                return Err(parse_error(issue));
             }
         };
         self.declare(&prog)?;
@@ -195,10 +216,15 @@ impl Loader {
             .extend(prog.enums.iter().map(|e| e.name.clone()));
         for a in &prog.type_aliases {
             let bound = parser.bound_alias(&a.name).ok_or_else(|| {
-                parse_error(format!(
-                    "line {}:{}: type alias '{}' could not be bound in its defining file",
-                    a.span.line, a.span.col, a.name
-                ))
+                parse_error(word_parse::ParseIssue {
+                    span: a.span,
+                    range: None,
+                    edits: Vec::new(),
+                    message: format!(
+                        "line {}:{}: type alias '{}' could not be bound in its defining file",
+                        a.span.line, a.span.col, a.name
+                    ),
+                })
             })?;
             self.aliases.insert(a.name.clone(), bound.clone());
         }
@@ -444,6 +470,7 @@ fn compiler_main() {
         "ir" => {
             cmd_ir(&args[2..]);
         }
+        "fix" => process::exit(fix::command(&args[2..])),
         "fmt" => {
             fmt::cmd_fmt(&args[2..]);
         }
@@ -477,14 +504,12 @@ fn compiler_main() {
                 None,
                 None,
                 &format!("unknown command '{}'", other),
-                Some("supported commands: verify, build, run, test, ir, fmt, inspect, parallel-check, parallel-merge, ws"),
+                Some("supported commands: verify, build, run, test, ir, fmt, fix, inspect, parallel-check, parallel-merge, ws"),
             );
             process::exit(2);
         }
     }
 }
-
-type ModuleError = (&'static str, String, Option<usize>, Option<usize>, String);
 
 fn cmd_ir(args: &[String]) {
     let mut file: Option<String> = None;
@@ -918,32 +943,18 @@ fn cmd_inspect(args: &[String]) {
     if path.is_dir() {
         let mut files = BTreeSet::new();
         let mut ok_modules: Vec<(String, ast::Program)> = Vec::new();
-        let mut err_modules: Vec<ModuleError> = Vec::new();
+        let mut err_modules: Vec<LoadError> = Vec::new();
         if let Err(msg) = collect_word_files(path, &mut files) {
-            err_modules.push(("E_IO", file.clone(), None, None, msg));
+            err_modules.push(LoadError::Io {
+                file: file.clone(),
+                message: msg,
+            });
         }
         for f in files {
             let f_str = f.to_string_lossy().to_string();
             match declarations(&f_str) {
                 Ok(prog) => ok_modules.push((f_str, prog)),
-                Err(e) => {
-                    let (code, source, msg) = match e {
-                        LoadError::Parse { file, message } => ("E_PARSE", file, message),
-                        LoadError::Io { file, message } => ("E_IO", file, message),
-                        LoadError::Pkg(e) => {
-                            err_modules.push((
-                                e.code.as_str(),
-                                f_str,
-                                e.line,
-                                e.col,
-                                e.message.clone(),
-                            ));
-                            continue;
-                        }
-                    };
-                    let (line, col) = extract_line_col(&msg);
-                    err_modules.push((code, source, line, col, msg));
-                }
+                Err(e) => err_modules.push(e),
             }
         }
         let ok = err_modules.is_empty();
@@ -958,22 +969,8 @@ fn cmd_inspect(args: &[String]) {
                 println!("  module {}", f_str);
                 print_human_program_contracts(prog, "    ");
             }
-            for (code, f_str, line, col, msg) in &err_modules {
-                emit_error(
-                    false,
-                    code,
-                    None,
-                    Some(f_str),
-                    *line,
-                    *col,
-                    None,
-                    msg,
-                    Some(if *code == "E_PARSE" {
-                        "fix the syntax error at the reported line and column"
-                    } else {
-                        "verify the file path exists and is readable"
-                    }),
-                );
+            for error in &err_modules {
+                json::Issue::load(error).emit(false);
             }
         } else {
             let entries: Vec<String> = ok_modules
@@ -988,20 +985,12 @@ fn cmd_inspect(args: &[String]) {
                 .collect();
             let parse_errors: Vec<String> = err_modules
                 .iter()
-                .map(|(code, f_str, line, col, msg)| {
+                .map(|error| {
+                    let issue = json::Issue::load(error);
                     format!(
-                        "{{\"code\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"error\": {}, \"message\": {}, \"fix_hint\": {}}}",
-                        json_str(json::diagnostic_code(code, msg)),
-                        json_str(f_str),
-                        json_opt_usize(*line),
-                        json_opt_usize(*col),
-                        json_str(msg),
-                        json_str(msg),
-                        json_str(if *code == "E_PARSE" {
-                            "fix the syntax error at the reported line and column"
-                        } else {
-                            "verify the file path exists and is readable"
-                        }),
+                        "{{\"error\": {}, {}}}",
+                        json_str(issue.message),
+                        issue.fields()
                     )
                 })
                 .collect();
@@ -1014,7 +1003,9 @@ fn cmd_inspect(args: &[String]) {
             );
         }
         if !ok {
-            let has_parse_err = err_modules.iter().any(|(code, ..)| *code == "E_PARSE");
+            let has_parse_err = err_modules
+                .iter()
+                .any(|e| matches!(e, LoadError::Parse { .. }));
             if has_parse_err {
                 process::exit(2);
             } else {
@@ -1055,6 +1046,7 @@ fn check_single(request: &single::Request, format_agent: bool) -> single::Checke
             parse_us,
             verify_us,
             std_used,
+            ..
         }) => {
             let has_cap = diagnostics
                 .iter()

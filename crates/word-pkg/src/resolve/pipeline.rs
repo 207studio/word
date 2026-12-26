@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use word_ast::ast::{ConstDecl, Program};
 use word_ast::sourcemap::SourceMap;
@@ -99,15 +99,17 @@ struct Workspace<'g> {
 impl ResolvedWorkspace {
     /// Resolves all crates in an already-loaded [`WorkspaceGraph`].
     pub fn from_graph(graph: WorkspaceGraph) -> Result<Self, PkgError> {
-        Self::resolve_graph(graph, None)
+        Self::resolve_graph(graph, None, None)
     }
 
     pub(super) fn resolve_graph(
         graph: WorkspaceGraph,
         linked_root: Option<&str>,
+        overlay: Option<(&Path, &str)>,
     ) -> Result<Self, PkgError> {
         let mut source_map = SourceMap::new();
-        let (mut tokenized_crates, raw_catalogs) = tokenize_workspace(&graph, &mut source_map)?;
+        let (mut tokenized_crates, raw_catalogs) =
+            tokenize_workspace(&graph, &mut source_map, overlay)?;
         let reserved = reserved_link_names(&graph, &raw_catalogs);
 
         // Phase 2: Parse, resolve, validate visibility/boundaries, evaluate consts, check

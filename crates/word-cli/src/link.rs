@@ -119,31 +119,6 @@ impl Drop for TempDir {
     }
 }
 
-pub struct CacheDir {
-    path: PathBuf,
-    _scratch: Option<TempDir>,
-}
-
-impl CacheDir {
-    pub fn new(use_cache: bool, real: &Path) -> Result<Self, String> {
-        if use_cache {
-            return Ok(Self {
-                path: real.to_path_buf(),
-                _scratch: None,
-            });
-        }
-        let scratch = TempDir::create()?;
-        Ok(Self {
-            path: scratch.path.clone(),
-            _scratch: Some(scratch),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
 pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
     run_linker(Command::new("cc").arg(object).arg("-o").arg(exe))
 }
@@ -293,7 +268,7 @@ pub fn check_linked(
         .map_err(|d| LinkError::Rejected(vec![*d]))?;
     let scratch = TempDir::create().map_err(LinkError::Io)?;
     let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
-    pipeline::CheckedUnit::verify(program, target, &ws.source_map, policy, &mut cache, false)
+    pipeline::CheckedUnit::verify(program, target, &ws.source_map, policy, Some(&mut cache))
         .map(|(unit, _)| unit)
         .map_err(LinkError::Rejected)
 }

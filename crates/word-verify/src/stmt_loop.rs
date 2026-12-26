@@ -142,6 +142,82 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn replay_measure(
+        &self,
+        context: &Loop<'_>,
+        st: &VerifyState,
+    ) -> Option<word_ast::EditCandidate> {
+        if self.discovery.in_trial()
+            || self.unmodeled_assumption
+            || context.guard_writes
+            || crate::loop_replay::enabled()
+        {
+            return None;
+        }
+        let stmt = context.stmt;
+        let StmtKind::While {
+            test_prefix,
+            cond,
+            body,
+            invariants,
+            ..
+        } = &stmt.kind
+        else {
+            return None;
+        };
+        if !test_prefix.is_empty() || !invariants.is_empty() {
+            return None;
+        }
+        let [Stmt {
+            kind: StmtKind::Assign { name, value },
+            ..
+        }] = body.as_slice()
+        else {
+            return None;
+        };
+        let ExprKind::BinOp(BinOp::Sub, counter, step) = &value.kind else {
+            return None;
+        };
+        let ExprKind::Int(step) = step.kind else {
+            return None;
+        };
+        let comparison = match &cond.kind {
+            ExprKind::UnOp(UnOp::Not, inner) => &inner.kind,
+            other => other,
+        };
+        let ExprKind::BinOp(_, left, right) = comparison else {
+            return None;
+        };
+        if !matches!(&left.kind, ExprKind::Var(v) if v == name)
+            || !matches!(right.kind, ExprKind::Int(_))
+            || !matches!(&counter.kind, ExprKind::Var(v) if v == name)
+            || !st.var_types.get(name)?.is_integer()
+            || name.starts_with("__")
+            || matches!(
+                name.as_str(),
+                "diverge" | "raw_mem" | "ffi" | "trap" | "inout" | "budget"
+            )
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+        let source = crate::edits::Written::at(self.sourcemap.as_ref()?, stmt.span)?;
+        let mut trial = self.isolated();
+        let mut entered = st.isolated();
+        let (guard, _) = trial.bool_meaning_of(cond, &entered, &HashMap::new())?;
+        entered.assume_guard(guard);
+        if !trial.replay_reachable(&entered) {
+            return None;
+        }
+        let mut plan = Plan::default();
+        plan.ranks.push(counter.as_ref().clone());
+        trial.check_loop(context, &mut st.isolated(), Rc::new(plan));
+        if !trial.diagnostics.is_empty() || trial.unmodeled_assumption {
+            return None;
+        }
+        source.measure(name, cond, step)
+    }
+
     #[inline(never)]
     fn check_loop(&mut self, context: &Loop<'_>, st: &mut VerifyState, plan: Rc<Plan>) -> bool {
         let Loop {
@@ -207,6 +283,9 @@ impl<'a> UnitCx<'_, 'a> {
                 missing: Some("a non-negative decreasing expression".into()),
                 hint: "provide a decreasing `dec` and sufficient loop invariants".into(),
             });
+            if let Some(edit) = self.replay_measure(context, st) {
+                self.diagnostics.last_mut().unwrap().edits.push(edit);
+            }
         }
 
         let mut freed_in_cond = BTreeSet::new();

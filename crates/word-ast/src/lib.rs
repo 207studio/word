@@ -1,7 +1,9 @@
 pub mod ast;
+mod edits;
 pub mod sourcemap;
 
 pub use ast::*;
+pub use edits::{edits_json, json_escape, Applicability, EditCandidate};
 pub use sourcemap::*;
 
 #[cfg(test)]

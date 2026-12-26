@@ -6,6 +6,87 @@ use crate::test_support::TempDir;
 use crate::PkgErrorCode;
 
 #[test]
+fn single_source_uses_one_overlay_for_std_selection_and_diagnostic_ranges() {
+    let dir = TempDir::new("std_overlay");
+    let original = "fn original() {}\n";
+    let broken = "\u{feff}use std_core::*;\r\nfn f() -> i64 { ret (1 }\r\n";
+    dir.write("entry.word", original);
+    let entry = dir.path().join("entry.word");
+    let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std/word-std");
+    let resolve = |text: &str| ResolvedWorkspace::from_single_source(&entry, "wasm32", &std, text);
+    let error = resolve(broken).unwrap_err();
+    assert_eq!(error.code, PkgErrorCode::ParseError);
+    assert_eq!(error.file.as_deref(), entry.to_str());
+    assert_eq!((error.line, error.col), (Some(2), Some(24)));
+    assert_eq!(error.edits.len(), 1);
+    let edit = &error.edits[0];
+    let at = broken.find("1 }").unwrap() + 1;
+    assert_eq!((edit.start_byte, edit.end_byte), (at, at));
+    assert_eq!((edit.start_line, edit.start_col), (2, 23));
+    assert_eq!(edit.source_sha256, word_hash::sha256_hex(broken.as_bytes()));
+    assert_eq!(edit.file, entry.to_str().unwrap());
+    assert_eq!(edit.applicability, word_ast::Applicability::Certain);
+    let mut fixed = broken.to_owned();
+    fixed.insert_str(at, &edit.replacement);
+    let ws = resolve(&fixed).unwrap();
+    assert_eq!(ws.graph.target, "wasm32");
+    assert!(ws.crates.contains_key("std-core"));
+    let files = &ws.crates["root"].source_files;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].1, entry);
+    let snapshot = ws.source_map.snapshot(files[0].0).unwrap();
+    assert_eq!(snapshot.text().as_ref(), fixed);
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), original);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn workspace_overlay_resolves_callers_and_rejects_unselected_sources() {
+    let dir = TempDir::new("caller_overlay");
+    let original = "pub fn value() -> i64 { ret (1 }\n";
+    crate::test_support::two_crate_ws(&dir, original, "fn main() -> i64 { ret dep::value() }\n");
+    let entry = dir.path().join("dep/src/lib.word");
+    let resolve = |file: &std::path::Path, text: &str| {
+        ResolvedWorkspace::load_with_source(dir.path(), "macos-arm64", None, file, text)
+    };
+    let fixed = "pub fn value() -> i64 { ret (1) }\n";
+    let ws = resolve(&entry, fixed).unwrap();
+    let file_id = ws.crates["dep"].source_files[0].0;
+    assert_eq!(
+        ws.source_map.snapshot(file_id).unwrap().text().as_ref(),
+        fixed
+    );
+    assert_eq!(
+        resolve(&entry, "pub fn renamed() -> i64 { ret 1 }")
+            .unwrap_err()
+            .code,
+        PkgErrorCode::UnresolvedSymbol
+    );
+    dir.write("dep/src/lib.word", fixed);
+    dir.write("ignored.word", original);
+    assert_eq!(
+        resolve(&dir.path().join("ignored.word"), fixed)
+            .unwrap_err()
+            .code,
+        PkgErrorCode::InvalidEntry
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("ignored.word")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn manifest_errors_keep_their_location_without_proposing_source_edits() {
+    let dir = TempDir::new("unmapped_manifest");
+    dir.write("Word.toml", "[workspace]\nmembers = [true]\n");
+    let error = ResolvedWorkspace::load(dir.path()).unwrap_err();
+    assert_eq!(error.code, PkgErrorCode::ManifestParse);
+    assert!(error.edits.is_empty());
+    assert_eq!(error.file.as_deref(), dir.path().join("Word.toml").to_str());
+}
+
+#[test]
 fn test_dce_strips_100_unused_functions_and_types() {
     let td = TempDir::new("dce_100");
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");

@@ -1,5 +1,6 @@
 import argparse
 import csv
+import difflib
 import graphlib
 import hashlib
 import io
@@ -897,8 +898,24 @@ def stage_one_packages(frozen, graph):
     return sorted(graph)
 
 
+def baseline_diagnostics_v3(value):
+    if isinstance(value, list):
+        return [baseline_diagnostics_v3(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    projected = {key: baseline_diagnostics_v3(item) for key, item in value.items()}
+    if {"code", "file", "message", "line", "col", "fix_hint"} <= value.keys():
+        projected.update(schema="word.diagnostic.v3", edits=[], trust_assumptions=[])
+        if value["code"] == "E_PARSE" and value["file"] == "bench/word3/dx/repair.word.in":
+            source = (CORPUS / "dx/repair.word.in").read_bytes()
+            same(REPAIR_SHA, digest(source), "baseline repair input")
+            projected.update(cause="semantic", known=[], missing=None, violated=None,
+                             edits=[expected_edit(value["file"], source, 22, 22, ")", "certain")])
+    return projected
+
+
 def compare_baseline(frozen, actual):
-    expected = dict(frozen)
+    expected = baseline_diagnostics_v3(frozen)
     same(sorted(frozen), sorted(actual), "baseline observations")
     expected["packages"] = stage_one_packages(frozen["packages"], actual["packages"])
     for name in frozen:
@@ -1286,6 +1303,24 @@ STAGE_TESTS = {
     ("word-cli", "origins"): (
         "scan_keeps_raw_literals_and_only_real_comments",
     ),
+    ("word-cli", "fix_v3"): (
+        "delimiter_digest_mode_and_idempotence",
+        "proof_only_variant_replays",
+        "range_requires_a_manual_choice",
+        "preserves_bom_unicode_crlf_and_eof",
+        "empty_replacement_at_scalar_boundaries",
+        "reopens_relative_imports_without_rewriting_dependencies",
+        "explicit_std_and_target_survive_overlay",
+        "failed_proof_rolls_back_syntax_and_preserves_tests",
+        "concurrent_writer_blocks_replacement_until_unlock",
+        "refuses_links_traversal_and_invalid_bytes",
+        "repair_needs_no_cache_or_temporary_workspace",
+        "proof_batch_is_bounded_and_all_or_nothing",
+        "package_rechecks_callers_and_preserves_budget",
+        "ambiguous_call_and_target_mismatch_are_not_applied",
+        "replay_preserves_existing_generic_warning",
+        "workspace_ids_disambiguate_same_named_sources",
+    ) + (("virtual_std_parse_error_never_names_a_spooled_edit",) if os.name == "posix" else ()),
     ("word-cli", "hir_ssot"): (
         "hir_is_complete_on_every_production_program_form",
         "verifier_and_backend_run_on_one_shared_hir",
@@ -2318,11 +2353,200 @@ def libraries(run, reference):
 LIBRARY_SUITES = {"libraries": libraries, "library-targets": library_targets}
 
 
+def scalar_position(source, offset):
+    prefix = source[:offset].decode()
+    return prefix.count("\n") + 1, len(prefix.rpartition("\n")[2]) + 1
+
+
+def diagnostic_v3(data, code, file, position):
+    diagnostics = data["diagnostics"] if "diagnostics" in data else [data]
+    require(isinstance(diagnostics, list) and len(diagnostics) == 1, "single diagnostic", file)
+    item = diagnostics[0]
+    fields = {"schema", "code", "file", "line", "col", "message", "cause", "fix_hint", "counterexample",
+              "known", "missing", "trust_assumptions", "edits"}
+    require(isinstance(item, dict) and fields <= item.keys(), "diagnostic fields", item)
+    same(["word.diagnostic.v3", code, file, *position, []],
+         [item[key] for key in ("schema", "code", "file", "line", "col", "trust_assumptions")], file)
+    require(isinstance(item["message"], str) and item["message"] and isinstance(item["cause"], str)
+            and item["cause"] and isinstance(item["known"], list)
+            and isinstance(item["edits"], list), "diagnostic values", file)
+    return item["edits"]
+
+
+def expected_edit(file, source, start, end, replacement, applicability):
+    start_line, start_col = scalar_position(source, start)
+    end_line, end_col = scalar_position(source, end)
+    return {"group": 0, "file": file, "source_sha256": digest(source),
+            "start_byte": start, "end_byte": end, "start_line": start_line, "start_col": start_col,
+            "end_line": end_line, "end_col": end_col, "replacement": replacement, "applicability": applicability}
+
+
+def file_state(path):
+    info = path.lstat()
+    return [digest(path.read_bytes()), info.st_mode, info.st_ino, info.st_mtime_ns, info.st_nlink]
+
+
+def repair_diff(run, name, before, after):
+    diff = difflib.diff_bytes(difflib.unified_diff, before.splitlines(True), after.splitlines(True),
+                              fromfile=b"original", tofile=b"result")
+    lines = (line if line.endswith(b"\n") else line + b"\n\\ No newline at end of file\n" for line in diff)
+    (run.raw / f"{name}.diff").write_bytes(b"".join(lines))
+    (run.raw / f"{name}.before").write_bytes(before)
+    (run.raw / f"{name}.after").write_bytes(after)
+    run.record(f"{name}-bytes", {"original": digest(before), "result": digest(after)})
+
+
+def check_repair(run, name, file, source, code, position, start, end, replacement, applicability="certain"):
+    path = run.root / file
+    path.write_bytes(source)
+    path.chmod(0o640)
+    original = file_state(path)
+    expected = expected_edit(file, source, start, end, replacement, applicability)
+    run.report["expected"][name] = expected
+    verify = ("verify", file, "--no-cache", f"--target={TARGET}")
+    certain = applicability == "certain"
+
+    def invoke(action, *flags, unresolved):
+        label = f"{name}-{action}"
+        entries = sorted(run.root.iterdir())
+        report = run.agent(label, "fix", file, f"--target={TARGET}", *flags, exits=(int(unresolved),))
+        same(entries, sorted(run.root.iterdir()), f"{label} leftovers")
+        same([], report["trust_assumptions"], f"{label} trust")
+        if unresolved:
+            require("diagnostics" in report, "missing repair plan", label)
+            same([expected], diagnostic_v3(report, code, file, position), label)
+        else:
+            same([], report["diagnostics"], label)
+
+    rejected = 2 if code == "E_PARSE" else 1
+    before = run.agent(f"{name}-original", *verify, exits=(rejected,))
+    same([expected], diagnostic_v3(before, code, file, position), name)
+    invoke("plan", "--check", unresolved=True)
+    same(original, file_state(path), f"{name} dry run")
+    invoke("apply", unresolved=not certain)
+    result = path.read_bytes()
+    repair_diff(run, name, source, result)
+    patched = source[:start] + replacement.encode() + source[end:]
+    same(patched if certain else source, result, f"{name} final bytes")
+    applied = file_state(path)
+    same(original[1], applied[1], f"{name} mode")
+    if certain:
+        proof = run.agent(f"{name}-cold", *verify)
+        same(["proven", 1, 0, []], [proof[k] for k in ("status", "functions", "cache_hits", "trust_assumptions")],
+             f"{name} verification")
+    else:
+        same(original, applied, f"{name} suggestion")
+        failure = run.agent(f"{name}-unresolved", *verify, exits=(1,))
+        same([expected], diagnostic_v3(failure, code, file, position), name)
+        (run.root / "manual.word").write_bytes(patched)
+        run.agent(f"{name}-manual", "verify", "manual.word", "--no-cache", f"--target={TARGET}")
+    invoke("repeat", unresolved=not certain)
+    same(applied, file_state(path), f"{name} repeated fix")
+    invoke("recheck", "--check", unresolved=not certain)
+    same(applied, file_state(path), f"{name} repeated check")
+    return result
+
+
+def edits(run, reference):
+    require(os.name in ("posix", "nt") and TARGET, "native test runner unavailable", HOST, "BLOCKED")
+    run.report["flags"].update(verification_target=TARGET, cache=False)
+    dx = CORPUS / "dx"
+    source = (dx / "repair.word.in").read_bytes()
+    same(REPAIR_SHA, digest(source), "delimiter input")
+    fixed = check_repair(run, "delimiter", "fix.word", source, "E_PARSE", (1, 24), 22, 22, ")")
+    same("301cf23a0183e14c3cb29045cce0c186083847f98043c9720a811e179371b1dd", digest(fixed), "delimiter result")
+    proof = (dx / "proof.word.fixture").read_bytes()
+    unsafe = (dx / "range.word.fixture").read_bytes()
+    run.inputs["repair_fixtures"] = {"proof": digest(proof), "range": digest(unsafe)}
+    same("44a6d6928fdd971732256b8ad68ebbe57e2d16b9c96e94252b7897c791257ac6", digest(proof), "proof input")
+    same("eca4353595047bb73091bfa0df4497f44f5c8438e7b1e3c446abf793af4c38a1", digest(unsafe), "range input")
+    check_repair(run, "proof", "proof.word", proof, "E_LOOP_NON_TOTAL", (1, 21), 36, 36, "dec i ")
+    check_repair(run, "range", "range.word", unsafe, "E_RANGE_WRITE", (1, 10), 29, 31, "9", "suggested")
+    text = '\ufefffn f() -> i64 {\r\n\tlet s = "한글e\u0301🦀"; ret (1 }\r\n'.encode()
+    point = text.index(b" }")
+    file = 'control"\t\x08\x0c\x1f.word' if os.name == "posix" else "unicode.word"
+    check_repair(run, "unicode", file, text, "E_PARSE", scalar_position(text, point + 1), point, point, ")")
+    eof = b"fn f() -> i64 { ret 1"
+    check_repair(run, "eof", "eof.word", eof, "E_PARSE", (1, len(eof) + 1), len(eof), len(eof), "}")
+    (run.root / "lexer.word").write_bytes(b"fn f() { \x01 }")
+    failure = run.agent("lexer-control", "verify", "lexer.word", "--no-cache", exits=(2,))
+    same([], diagnostic_v3(failure, "E_PARSE", "lexer.word", (1, 10)), "unmapped lexer repair")
+    require("\x01" in failure["message"], "control character round trip", failure["message"])
+    folder = shutil.copytree(CORPUS / "proof/minimal", run.root / "package")
+    (folder / "src/main.word").write_bytes(source)
+    package = run.agent("package-parse", "ws", "verify", "package", "--jobs=1", "--no-cache", exits=(2,))
+    file = str(Path("package/src/main.word"))
+    same([expected_edit(file, source, 22, 22, ")", "certain")],
+         diagnostic_v3(package, "E_PARSE_ERROR", file, (1, 24)), "package repair")
+    if os.name == "posix":
+        (run.root / "broken.word").write_bytes(source)
+        failure = run.agent("test-rejected", "test", "broken.word", exits=(1,))
+        same([expected_edit("broken.word", source, 22, 22, ")", "certain")],
+             diagnostic_v3(failure, "E_PARSE", "broken.word", (1, 24)), "test repair")
+    run.counters["edits"] = {"certain": 4, "suggested": 1}
+
+
+def repair_faults(run, reference):
+    require(os.name in ("posix", "nt"), "atomic replacement unavailable", HOST, "BLOCKED")
+    cargo_environment(run)
+    faults = ("interrupted_write", "failed_rename", "changed_stage", "concurrent_edit", "changed_dependency", "stale_hash",
+              "overlapping_groups", "unicode_boundary", "cyclic_proposals", "weakening", "policy_change_invalidates_plan",
+              "strict_reduction_rejects_new_and_persistent_failures", "all_or_nothing_at_eight_candidates",
+              "missing_caller_invalidates_the_replay")
+    stage_tests(run, "word-cli", "repair-faults", *(f"fix::tests::{name}" for name in faults))
+    stage_tests(run, "word-cli", "fix_v3")
+    root = run.root / "faults"
+    root.mkdir()
+    denied = shutil.copytree(CORPUS / "proof/denied", root / "denied")
+    policy = hashes(denied)
+    denied_file = str(Path("denied/src/lib.word"))
+    refusal = run.agent("denied-budget", "fix", denied_file, exits=(3,), cwd=root)
+    same([], diagnostic_v3(refusal, "E_CAP_BUDGET_EXCEEDED", denied_file, (1, 5)), "budget edits")
+    same(policy, hashes(denied), "unchanged policy and source")
+    run.record("preserved-budget", policy)
+    original = (CORPUS / "dx/repair.word.in").read_bytes()
+    cases = {
+        "rollback": (b"fn test_choice() -> i64 ens ret == 0 { ret (1 }\n", 1),
+        "contract": (b"fn test_choice() -> i64 ens ret == 0 { ret 1 }\n", 1),
+        "invalid": (b"fn f() {\xff}", 2),
+        "hard": (original, 2),
+    }
+    if os.name == "posix":
+        cases["soft"] = (original, 2)
+    for name, (source, exit_code) in cases.items():
+        file = root / f"{name}.word"
+        file.write_bytes(source)
+        alias = root / f"{name}-alias.word"
+        if name == "soft":
+            alias.symlink_to(file.name)
+        if name == "hard":
+            alias.hardlink_to(file)
+        paths = [file, alias] if alias.exists() else [file]
+        states = [file_state(path) for path in paths]
+        entries = sorted(root.iterdir())
+        failure = run.agent(f"refused-{name}", "fix", paths[-1].name, exits=(exit_code,), cwd=root)
+        repair_diff(run, name, source, paths[-1].read_bytes())
+        same(states, [file_state(path) for path in paths], f"{name} unchanged")
+        same(entries, sorted(root.iterdir()), f"{name} leftovers")
+        if name == "rollback":
+            same([expected_edit(file.name, source, 45, 45, ")", "certain")],
+                 diagnostic_v3(failure, "E_PARSE", file.name, (1, 47)), "rollback plan")
+        elif name == "contract":
+            proposals = diagnostic_v3(failure, "E_POSTCOND_FAIL", file.name, (1, 40))
+            require(all(edit["applicability"] == "suggested" for edit in proposals), "contract weakening", proposals)
+        else:
+            same([], diagnostic_v3(failure, "E_INVALID_INPUT", paths[-1].name, (None, None)), name)
+    run.counters["repair-faults"] = {"internal": len(faults), "refused": len(cases) + 1}
+
+
+REPAIR_SUITES = {"edits": edits, "repair-faults": repair_faults}
+
+
 STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
               "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()},
-              **LIBRARY_SUITES}
+              **LIBRARY_SUITES, **REPAIR_SUITES}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
@@ -2345,7 +2569,7 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, "closures") and not args.wordc:
+    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES, "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE:

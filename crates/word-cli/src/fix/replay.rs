@@ -1,0 +1,309 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use word_ast::{Applicability, EditCandidate, Program, Stmt, StmtKind};
+use word_hash::ProgramIndex;
+use word_pkg::{PkgError, PkgErrorCode, ResolvedWorkspace};
+use word_verify::Diagnostic;
+
+use super::snapshot::Snapshot;
+use crate::json::{contract_projection_json, diag_to_json, Issue};
+use crate::trust::Trust;
+use crate::{load, load_source_with_imports, single, ws, LoadError};
+
+#[derive(PartialEq, Eq)]
+pub struct Problem {
+    pub code: String,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+    pub edits: Vec<EditCandidate>,
+    pub json: String,
+}
+
+impl Problem {
+    fn diagnostic(d: Diagnostic) -> Self {
+        Self {
+            json: diag_to_json(&d),
+            code: d.code.into(),
+            file: d.file,
+            line: d.line,
+            col: d.col,
+            message: d.message,
+            edits: d.edits,
+        }
+    }
+
+    fn key(&self) -> (&str, &str, usize, usize, &str) {
+        (&self.file, &self.code, self.line, self.col, &self.message)
+    }
+}
+
+fn normalize(body: &mut [Stmt]) {
+    for stmt in body {
+        match &mut stmt.kind {
+            StmtKind::While {
+                decreases,
+                body,
+                test_prefix,
+                ..
+            } => {
+                *decreases = None;
+                normalize(test_prefix);
+                normalize(body);
+            }
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                normalize(then_body);
+                normalize(else_body);
+            }
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                for arm in arms {
+                    normalize(&mut arm.body);
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Semantics {
+    paths: Vec<PathBuf>,
+    api: String,
+    bodies: Vec<(u32, String, String)>,
+    effects: Vec<Vec<u8>>,
+    locals: Vec<Vec<word_hir::HirTy>>,
+    drop_targets: Vec<Option<word_hir::DefId>>,
+    trust: Trust,
+}
+
+impl Semantics {
+    fn of(program: &Program, paths: Vec<PathBuf>) -> Self {
+        let mut normalized = program.clone();
+        for f in &mut normalized.functions {
+            normalize(&mut f.body);
+        }
+        for d in &mut normalized.drops {
+            normalize(&mut d.body);
+        }
+        let hir = word_hir::build_hir(&normalized);
+        let index = ProgramIndex::with_hir(&normalized, &hir);
+        Self {
+            paths,
+            api: contract_projection_json(&normalized),
+            bodies: normalized
+                .functions
+                .iter()
+                .map(|f| (f.span.file_id, f.name.clone(), index.proof_unit_hash(f)))
+                .collect(),
+            locals: hir
+                .fns
+                .iter()
+                .map(|f| &f.locals)
+                .chain(hir.drops.iter().map(|d| &d.locals))
+                .map(|locals| locals.iter().map(|local| local.ty.clone()).collect())
+                .collect(),
+            drop_targets: hir.drops.iter().map(|d| d.target).collect(),
+            effects: hir
+                .summaries
+                .by_key
+                .values()
+                .map(|s| s.canonical_bytes())
+                .collect(),
+            trust: Trust::of_program(program),
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct Review {
+    pub problems: Vec<Problem>,
+    pub trust: Trust,
+    pub exit: i32,
+    unverified: Vec<String>,
+    semantics: Option<Semantics>,
+}
+
+impl Review {
+    fn load(error: LoadError) -> Self {
+        let issue = Issue::load(&error);
+        let exit = match &error {
+            LoadError::Io { .. } => 4,
+            LoadError::Pkg(e) => match e.code {
+                PkgErrorCode::ManifestIo => 4,
+                PkgErrorCode::InvalidEntry
+                | PkgErrorCode::ManifestParse
+                | PkgErrorCode::TargetUnsupported
+                | PkgErrorCode::DepMissing => 2,
+                _ => 1,
+            },
+            LoadError::Parse { .. } => 1,
+        };
+        let problem = Problem {
+            code: issue.code.into(),
+            file: issue.file.unwrap_or_default().into(),
+            line: issue.line.unwrap_or_default(),
+            col: issue.col.unwrap_or_default(),
+            message: issue.message.into(),
+            json: issue.json(),
+            edits: issue.edits,
+        };
+        Self {
+            exit,
+            problems: vec![problem],
+            ..Self::default()
+        }
+    }
+
+    fn package(error: PkgError) -> Self {
+        Self::load(LoadError::pkg(error))
+    }
+
+    fn rejected(diagnostics: Vec<Diagnostic>) -> Self {
+        let exit = if diagnostics
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+        {
+            3
+        } else {
+            1
+        };
+        Self {
+            exit,
+            problems: diagnostics.into_iter().map(Problem::diagnostic).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn single(outcome: Result<single::Checked, single::Failure>) -> Self {
+        match outcome {
+            Ok(checked) => Self {
+                trust: checked.trust,
+                unverified: checked.unverified,
+                ..Self::default()
+            },
+            Err(single::Failure::Rejected {
+                diagnostics,
+                unverified,
+                ..
+            }) => Self {
+                unverified,
+                ..Self::rejected(diagnostics)
+            },
+            Err(single::Failure::Load(e)) => Self::load(e),
+        }
+    }
+
+    pub fn reduces(&self, old: &Self) -> bool {
+        let previous: BTreeSet<_> = old.problems.iter().map(Problem::key).collect();
+        let next: BTreeSet<_> = self.problems.iter().map(Problem::key).collect();
+        self.exit <= 1
+            && next.len() < previous.len()
+            && next.is_subset(&previous)
+            && old.problems.iter().all(|problem| {
+                !next.contains(&problem.key())
+                    || !problem
+                        .edits
+                        .iter()
+                        .any(|edit| edit.applicability == Applicability::Certain)
+            })
+            && self
+                .unverified
+                .iter()
+                .all(|name| old.unverified.contains(name))
+            && (old.semantics.is_none() || self.semantics == old.semantics)
+    }
+}
+
+fn workspace(
+    req: &single::Request,
+    snapshot: &Snapshot,
+    ws: ResolvedWorkspace,
+    text: &str,
+) -> io::Result<Review> {
+    let paths = snapshot.sources_for(&ws.source_map, text)?;
+    let order = match ws.graph.filter_for_target(req.target) {
+        Ok(order) => order,
+        Err(e) => return Ok(Review::package(e.into())),
+    };
+    let Some(owner) = order.iter().find(|name| {
+        ws.crates[*name]
+            .source_files
+            .iter()
+            .any(|(id, _)| paths.get(*id as usize) == Some(&snapshot.entry))
+    }) else {
+        return Ok(Review::package(PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            "source is not selected for this target",
+        )));
+    };
+    let summary =
+        ws::try_verify_workspace_crates(&ws, &order, req.target, ws::default_jobs(), None)
+            .map_err(io::Error::other)?;
+    let unverified = summary.unverified_generics();
+    let mut review = if summary.is_ok() {
+        Review {
+            trust: Trust::of_crates(&ws, &order).with_unverified(&unverified),
+            ..Review::default()
+        }
+    } else {
+        Review::rejected(
+            summary
+                .results
+                .into_iter()
+                .flat_map(|r| r.diagnostics)
+                .collect(),
+        )
+    };
+    review.unverified = unverified;
+    review.semantics = Some(Semantics::of(&ws.crates[owner].verify_program, paths));
+    Ok(review)
+}
+
+pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Result<Review> {
+    if let Some(root) = &snapshot.root {
+        return match ResolvedWorkspace::load_with_source(
+            root,
+            req.target,
+            snapshot.std_root.as_deref(),
+            Path::new(req.file),
+            text,
+        ) {
+            Ok(ws) => workspace(req, snapshot, ws, text),
+            Err(error) => Ok(Review::package(error)),
+        };
+    }
+    let start = Instant::now();
+    let (shape, mut review) =
+        match load::single_input(req.file, req.target, req.std_dir, Some(text)) {
+            Err(e) => return Ok(Review::package(e)),
+            Ok(Some(loaded)) => {
+                let paths = snapshot.sources_for(&loaded.ws.source_map, text)?;
+                let shape = Semantics::of(&loaded.ws.crates["root"].verify_program, paths);
+                (
+                    shape,
+                    Review::single(single::check_std(req, loaded, start.elapsed().as_micros())),
+                )
+            }
+            Ok(None) => {
+                let (program, map) = match load_source_with_imports(req.file, Some(text)) {
+                    Ok(input) => input,
+                    Err(e) => return Ok(Review::load(e)),
+                };
+                let paths = snapshot.sources_for(&map, text)?;
+                let shape = Semantics::of(&program, paths);
+                (
+                    shape,
+                    Review::single(single::check_plain(req, program, map, start)),
+                )
+            }
+        };
+    review.semantics = Some(shape);
+    Ok(review)
+}

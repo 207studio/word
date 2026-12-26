@@ -1,3 +1,4 @@
+use crate::ParseIssue;
 use word_ast::{ByteRange, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,23 +201,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
 }
 
 pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String> {
-    lex(src, file_id, |_| {})
+    lex(src, file_id, |_| {}).map_err(|issue| issue.message)
 }
 
 pub fn tokenize_with_ranges(
     src: &str,
     file_id: u32,
 ) -> Result<(Vec<Token>, Vec<ByteRange>), String> {
+    tokenize_with_issues(src, file_id).map_err(|issue| issue.message)
+}
+
+pub fn tokenize_with_issues(
+    src: &str,
+    file_id: u32,
+) -> Result<(Vec<Token>, Vec<ByteRange>), ParseIssue> {
     let mut ranges = Vec::new();
     let tokens = lex(src, file_id, |range| ranges.push(range))?;
     Ok((tokens, ranges))
 }
 
-fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<Token>, String> {
+fn lex(
+    src: &str,
+    file_id: u32,
+    mut range: impl FnMut(ByteRange),
+) -> Result<Vec<Token>, ParseIssue> {
     let bytes = src.as_bytes();
-    let mut i = 0;
+    let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
     let mut line = 1;
-    let mut col = 1;
+    let mut col = 1 + usize::from(i != 0);
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
@@ -245,6 +257,21 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
 
         let span = Span::with_file(file_id, line, col);
         let token_start = i;
+        let error = |span: Span, start, end, detail: &str| ParseIssue {
+            message: format!("line {}:{}: {detail}", span.line, span.col),
+            span,
+            range: Some(ByteRange {
+                file_id,
+                start,
+                end,
+            }),
+            edits: Vec::new(),
+        };
+        let invalid = |end, detail: &str| error(span, token_start, end, detail);
+        let unexpected = |start: usize, line, col, detail: &str| {
+            let end = start + src[start..].chars().next().map_or(0, char::len_utf8);
+            error(Span::with_file(file_id, line, col), start, end, detail)
+        };
         let mut emit = |tokens: &mut Vec<Token>, kind, end| {
             tokens.push(Token { kind, span });
             range(ByteRange {
@@ -301,10 +328,7 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                 col += 1;
             }
             if !closed {
-                return Err(format!(
-                    "line {}:{}: unterminated multiline string literal",
-                    span.line, span.col
-                ));
+                return Err(invalid(i, "unterminated multiline string literal"));
             }
             emit(&mut tokens, TokenKind::Str(s), i);
             continue;
@@ -349,10 +373,7 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                 }
             }
             if i >= bytes.len() {
-                return Err(format!(
-                    "line {}:{}: unterminated string literal",
-                    span.line, span.col
-                ));
+                return Err(invalid(i, "unterminated string literal"));
             }
             i += 1;
             col += 1;
@@ -364,24 +385,20 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
             i += 1;
             col += 1;
             if i >= bytes.len() {
-                return Err(format!(
-                    "line {}:{}: unterminated char literal",
-                    span.line, span.col
-                ));
+                return Err(invalid(i, "unterminated char literal"));
             }
             let val: u8 = if bytes[i] as char == '\\' {
                 i += 1;
                 col += 1;
                 if i >= bytes.len() {
-                    return Err(format!(
-                        "line {}:{}: unterminated escape in char literal",
-                        span.line, span.col
-                    ));
+                    return Err(invalid(i, "unterminated escape in char literal"));
                 }
                 if !bytes[i].is_ascii() {
-                    return Err(format!(
-                        "line {}:{}: non-ASCII character in char literal",
-                        line, col
+                    return Err(unexpected(
+                        i,
+                        line,
+                        col,
+                        "non-ASCII character in char literal",
                     ));
                 }
                 let esc = match bytes[i] as char {
@@ -400,25 +417,30 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
             } else {
                 let b = bytes[i];
                 if b == b'\'' {
-                    return Err(format!(
-                        "line {}:{}: unescaped `'` in char literal",
-                        line, col
-                    ));
+                    return Err(unexpected(i, line, col, "unescaped `'` in char literal"));
                 }
                 if !b.is_ascii() {
-                    return Err(format!(
-                        "line {}:{}: non-ASCII character in char literal",
-                        line, col
+                    return Err(unexpected(
+                        i,
+                        line,
+                        col,
+                        "non-ASCII character in char literal",
                     ));
                 }
                 i += 1;
                 col += 1;
                 b
             };
+            if bytes[i - 1] == b'\n' {
+                line += 1;
+                col = 1;
+            }
             if i >= bytes.len() || bytes[i] as char != '\'' {
-                return Err(format!(
-                    "line {}:{}: expected closing `'` in char literal",
-                    line, col
+                return Err(unexpected(
+                    i,
+                    line,
+                    col,
+                    "expected closing `'` in char literal",
                 ));
             }
             i += 1;
@@ -440,12 +462,8 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                     col += 1;
                 }
                 let text = &src[start..i];
-                let raw = u64::from_str_radix(text, 16).map_err(|_| {
-                    format!(
-                        "line {}:{}: invalid hex literal '0x{}'",
-                        span.line, span.col, text
-                    )
-                })?;
+                let raw = u64::from_str_radix(text, 16)
+                    .map_err(|_| invalid(i, &format!("invalid hex literal '0x{text}'")))?;
                 emit(&mut tokens, magnitude(raw), i);
                 continue;
             }
@@ -483,21 +501,15 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
                     .ok()
                     .filter(|v| v.is_finite() && (*v != 0.0 || !mantissa_nonzero))
                     .ok_or_else(|| {
-                        format!(
-                            "line {}:{}: float literal '{}' is out of f64 range",
-                            span.line, span.col, text
-                        )
+                        invalid(i, &format!("float literal '{text}' is out of f64 range"))
                     })?;
                 emit(&mut tokens, TokenKind::Float(value.to_bits()), i);
                 continue;
             }
             let text: String = src[start..i].chars().filter(|&c| c != '_').collect();
-            let raw: u64 = text.parse().map_err(|_| {
-                format!(
-                    "line {}:{}: invalid integer literal '{}'",
-                    span.line, span.col, text
-                )
-            })?;
+            let raw: u64 = text
+                .parse()
+                .map_err(|_| invalid(i, &format!("invalid integer literal '{text}'")))?;
             emit(&mut tokens, magnitude(raw), i);
             continue;
         }
@@ -618,10 +630,13 @@ fn lex(src: &str, file_id: u32, mut range: impl FnMut(ByteRange)) -> Result<Vec<
             '>' => TokenKind::Gt,
             '?' => TokenKind::Question,
             _ => {
-                return Err(format!(
-                    "line {}:{}: unexpected character '{}'",
-                    line, col, ch
-                ))
+                let ch = src[i..].chars().next().unwrap();
+                return Err(unexpected(
+                    i,
+                    line,
+                    col,
+                    &format!("unexpected character '{ch}'"),
+                ));
             }
         };
         i += 1;

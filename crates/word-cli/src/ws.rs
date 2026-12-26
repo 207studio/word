@@ -29,7 +29,7 @@ use crate::json::{
 };
 use crate::link::{
     check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
-    take_target_flag, CacheDir, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
+    take_target_flag, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
 use crate::load::{self, sealed_sets, LoadedWorkspace};
 use crate::merge;
@@ -414,12 +414,12 @@ fn verify_single_crate(
     cname: &str,
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
-    use_cache: bool,
+    cache_dir: Option<&Path>,
 ) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
-    let cache_dir = CacheDir::new(use_cache, &ws.graph.root_dir.join(".wordcache"))?;
-    let cache = CrateProofCache::new(cache_dir.path(), cname);
+    let use_cache = cache_dir.is_some();
+    let cache = CrateProofCache::new(cache_dir.unwrap_or_else(|| Path::new("")), cname);
 
     let mut policy = match &rc.allowed_effects {
         Some(allowed) => CrateCapPolicy::for_crate(&rc.name, allowed.clone()),
@@ -586,7 +586,13 @@ fn target_source_hashes(
         .filter_map(|dep| {
             let spec = ws.graph.crates.get(dep)?;
             let path = spec.root_dir.join(spec.target_entries.get(target)?);
-            let digest = fs::read(path).map(|b| sha256_hex(&b)).unwrap_or_default();
+            let (id, _) = ws
+                .crates
+                .get(dep)?
+                .source_files
+                .iter()
+                .find(|(_, p)| *p == path)?;
+            let digest = sha256_hex(ws.source_map.snapshot(*id)?.text().as_bytes());
             Some((format!("target-source:{}", dep), digest))
         })
         .collect()
@@ -599,7 +605,8 @@ pub fn verify_workspace_crates(
     jobs: usize,
     use_cache: bool,
 ) -> WorkspaceVerifySummary {
-    try_verify_workspace_crates(ws, selected, target, jobs, use_cache)
+    let cache = use_cache.then(|| ws.graph.root_dir.join(".wordcache"));
+    try_verify_workspace_crates(ws, selected, target, jobs, cache.as_deref())
         .unwrap_or_else(verification_io_error)
 }
 
@@ -608,13 +615,13 @@ pub(crate) fn try_verify_workspace_crates(
     selected: &[String],
     target: &str,
     jobs: usize,
-    use_cache: bool,
+    cache_dir: Option<&Path>,
 ) -> Result<WorkspaceVerifySummary, String> {
     let t_total = Instant::now();
     let all_budgets = collect_all_budgets(ws);
     let waves = build_dag_waves(selected, ws);
     let mut by_name: BTreeMap<String, CrateVerifyResult> = BTreeMap::new();
-    let verify = |cname: &str| verify_single_crate(ws, cname, target, &all_budgets, use_cache);
+    let verify = |cname: &str| verify_single_crate(ws, cname, target, &all_budgets, cache_dir);
     for wave in &waves {
         if jobs <= 1 || wave.len() <= 1 {
             for cname in wave {
@@ -698,7 +705,7 @@ fn select_crates_for_verify(
         }
         Ok(closure)
     } else {
-        ws.graph.filter_for_target(target)
+        Ok(ws.graph.filter_for_target(target)?)
     }
 }
 
@@ -1342,7 +1349,7 @@ fn cmd_ws_build(args: &[String]) {
                 match ws.graph.transitive_closure(bin_crate) {
                     Ok(closure) => needed_set.extend(closure),
                     Err(e) => {
-                        emit_pkg_error(&e, agent_fmt);
+                        emit_pkg_error(&e.into(), agent_fmt);
                         process::exit(2);
                     }
                 }
@@ -1420,9 +1427,6 @@ fn cmd_ws_build(args: &[String]) {
                     emit_pkg_error(&e, agent_fmt);
                     process::exit(2);
                 }
-                Err(LinkError::Rejected(diagnostics)) => {
-                    crate::link::reject_link(&diagnostics, agent_fmt)
-                }
                 Err(LinkError::Io(message)) => {
                     emit_error(
                         agent_fmt,
@@ -1436,6 +1440,9 @@ fn cmd_ws_build(args: &[String]) {
                         None,
                     );
                     process::exit(4);
+                }
+                Err(LinkError::Rejected(diagnostics)) => {
+                    crate::link::reject_link(&diagnostics, agent_fmt)
                 }
             };
 
@@ -2417,8 +2424,13 @@ fn cmd_ws_audit(args: &[String]) {
             let (code, _) = pipeline::mono_code_and_hint(&e);
             if agent_fmt {
                 println!(
-                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{{\"code\": \"{code}\", \"message\": {}}}]}}",
-                    json_str(&e)
+                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{}]}}",
+                    crate::json::Issue {
+                        code,
+                        message: &e,
+                        ..Default::default()
+                    }
+                    .json()
                 );
             } else {
                 eprintln!("[{code}] {e}");
@@ -2432,6 +2444,35 @@ fn cmd_ws_audit(args: &[String]) {
     let ok = report.is_clean();
 
     if agent_fmt {
+        let violation = |v: &word_cap::EffectBudgetViolation| {
+            let message = format!(
+                "crate '{}' fn '{}' uses disallowed effect '{}'{}",
+                v.crate_name,
+                v.fn_name,
+                v.effect,
+                v.via_callee
+                    .as_ref()
+                    .map(|c| format!(" (transitively via `{}`)", c))
+                    .unwrap_or_default()
+            );
+            let issue = crate::json::Issue {
+                code: "E_CAP_BUDGET_EXCEEDED",
+                crate_name: Some(&v.crate_name),
+                file: ws.source_map.get(v.span.file_id).map(|(_, p)| p),
+                line: Some(v.span.line),
+                col: Some(v.span.col),
+                fn_name: Some(&v.fn_name),
+                message: &message,
+                fix_hint: Some(&v.fix_hint),
+                ..Default::default()
+            };
+            format!(
+                r#"{{{}, "effect": {}, "via_callee": {}}}"#,
+                issue.fields(),
+                json_str(&v.effect),
+                json_opt_str(v.via_callee.as_deref())
+            )
+        };
         let mut crates_json = Vec::with_capacity(ws.graph.topo_order.len());
         for cname in &ws.graph.topo_order {
             let rc = &ws.crates[cname];
@@ -2462,25 +2503,7 @@ fn cmd_ws_audit(args: &[String]) {
             let crate_viols: Vec<String> = report
                 .crates
                 .get(cname)
-                .map(|c| {
-                    c.violations
-                        .iter()
-                        .map(|v| {
-                            let file_opt = ws.source_map.get(v.span.file_id).map(|(_, p)| p);
-                            format!(
-                                "{{\"code\": \"E_CAP_BUDGET_EXCEEDED\", \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"effect\": {}, \"via_callee\": {}, \"fix_hint\": {}}}",
-                                json_str(&v.crate_name),
-                                json_opt_str(file_opt),
-                                v.span.line,
-                                v.span.col,
-                                json_str(&v.fn_name),
-                                json_str(&v.effect),
-                                json_opt_str(v.via_callee.as_deref()),
-                                json_str(&v.fix_hint),
-                            )
-                        })
-                        .collect()
-                })
+                .map(|c| c.violations.iter().map(violation).collect())
                 .unwrap_or_default();
 
             crates_json.push(format!(
@@ -2497,34 +2520,7 @@ fn cmd_ws_audit(args: &[String]) {
             ));
         }
 
-        let all_viols: Vec<String> = report
-            .violations
-            .iter()
-            .map(|v| {
-                let file_opt = ws.source_map.get(v.span.file_id).map(|(_, p)| p);
-                format!(
-                    "{{\"code\": \"E_CAP_BUDGET_EXCEEDED\", \"crate\": {}, \"file\": {}, \"line\": {}, \"col\": {}, \"fn\": {}, \"effect\": {}, \"via_callee\": {}, \"message\": {}, \"counterexample\": null, \"fix_hint\": {}}}",
-                    json_str(&v.crate_name),
-                    json_opt_str(file_opt),
-                    v.span.line,
-                    v.span.col,
-                    json_str(&v.fn_name),
-                    json_str(&v.effect),
-                    json_opt_str(v.via_callee.as_deref()),
-                    json_str(&format!(
-                        "crate '{}' fn '{}' uses disallowed effect '{}'{}",
-                        v.crate_name,
-                        v.fn_name,
-                        v.effect,
-                        v.via_callee
-                            .as_ref()
-                            .map(|c| format!(" (transitively via `{}`)", c))
-                            .unwrap_or_default()
-                    )),
-                    json_str(&v.fix_hint),
-                )
-            })
-            .collect();
+        let all_viols: Vec<String> = report.violations.iter().map(violation).collect();
 
         println!(
             "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}]}}",

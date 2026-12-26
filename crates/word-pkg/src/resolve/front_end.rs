@@ -189,11 +189,18 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
                 source_map,
             )
             .unwrap_or_else(|| {
-                let mut error = syntax_error(&e, false, &spec.name, &tf.path.display().to_string());
+                let file = tf.path.to_string_lossy();
+                let mut error = syntax_error(&e, false, &spec.name, &file);
                 if names_negative_bound_length(&e, &tf.tokens) {
                     error.code = PkgErrorCode::ConstEval;
+                    return error;
                 }
-                error
+                let Some(snapshot) = source_map.snapshot(tf.file_id) else {
+                    return error;
+                };
+                let hash = word_hash::sha256_hex(snapshot.text().as_bytes());
+                let issue = parser.issue(e, snapshot, tf.path.to_str().unwrap_or_default(), &hash);
+                crate::with_parse_issue(error, issue)
             })
         })?;
         reject_builtin_names(&prog, &spec.name, source_map)?;
@@ -214,4 +221,39 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
         alias_nodes,
         crate_consts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TempDir;
+    use crate::{diagnostic_edits, PkgErrorCode, ResolvedWorkspace};
+    use word_ast::Applicability;
+
+    #[test]
+    fn parse_edit_uses_the_failing_file_snapshot() {
+        let dir = TempDir::new("mapped_parse");
+        dir.write("Word.toml", "[workspace]\nmembers = [\"lib\"]\n");
+        dir.write(
+            "lib/Word.toml",
+            "[package]\nname = \"lib\"\nkind = \"lib\"\n",
+        );
+        dir.write("lib/src/a.word", "fn ok() {}\n");
+        let source = "fn f() -> i64 { ret (1 }\n";
+        dir.write("lib/src/b.word", source);
+        let err = ResolvedWorkspace::load(dir.path()).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::ParseError);
+        assert_eq!((err.line, err.col), (Some(1), Some(24)));
+        let edits = diagnostic_edits(&err);
+        assert_eq!(edits.len(), 1, "{err:?}");
+        let edit = &edits[0];
+        assert!(edit.file.ends_with("b.word"));
+        assert_eq!(err.file.as_deref(), Some(edit.file.as_str()));
+        assert_eq!(edit.source_sha256, word_hash::sha256_hex(source.as_bytes()));
+        assert_eq!(
+            (edit.start_byte, edit.end_byte, edit.start_col),
+            (22, 22, 23)
+        );
+        assert_eq!(edit.replacement, ")");
+        assert_eq!(edit.applicability, Applicability::Certain);
+    }
 }

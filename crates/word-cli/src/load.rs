@@ -85,6 +85,14 @@ fn std_crate_idents(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+pub fn uses_std(text: &str, root: &Path) -> bool {
+    let Some((uses, _)) = entry_uses(text) else {
+        return false;
+    };
+    let names = std_crate_idents(root);
+    uses.iter().any(|name| names.contains(name))
+}
+
 pub fn single_file(
     file: &str,
     target: &str,
@@ -127,16 +135,34 @@ pub fn single_input(
     if !uses.iter().any(|u| std_names.contains(u)) {
         return Ok(None);
     }
-    let (entry, spool) = source::reopenable(entry, replacement)
-        .map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e).with_file(file))?;
-    let mut ws = ResolvedWorkspace::from_single_file(&entry, target, &root)?;
-    if spool.is_some() {
-        let spooled = entry.display().to_string();
-        ws.source_map.remap_path(&spooled, file);
-        if let Ok(canon) = std::fs::canonicalize(&entry) {
-            ws.source_map.remap_path(&canon.display().to_string(), file);
+    let mut ws = match replacement {
+        Some(text) => ResolvedWorkspace::from_single_source(entry, target, &root, text)?,
+        None => {
+            let (entry, spool) = source::reopenable(entry)
+                .map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e).with_file(file))?;
+            let mut ws = ResolvedWorkspace::from_single_file(&entry, target, &root).map_err(
+                |mut error| {
+                    if spool.is_some()
+                        && error.file.as_deref().is_some_and(|name| {
+                            Path::new(name) == entry
+                                || fs::canonicalize(&entry).is_ok_and(|p| p == Path::new(name))
+                        })
+                    {
+                        error.file = Some(file.to_owned());
+                        error.edits.clear();
+                    }
+                    error
+                },
+            )?;
+            if spool.is_some() {
+                ws.source_map.remap_path(&entry.display().to_string(), file);
+                if let Ok(canon) = fs::canonicalize(&entry) {
+                    ws.source_map.remap_path(&canon.display().to_string(), file);
+                }
+            }
+            ws
         }
-    }
+    };
     let std_used = std_used(&ws, Some(&root));
     ws.graph.root_dir = PathBuf::from(".");
     Ok(Some(LoadedWorkspace { ws, std_used }))

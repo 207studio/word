@@ -18,6 +18,7 @@ mod construct;
 mod consts;
 mod defaults;
 pub mod diag;
+mod edits;
 mod enum_eq;
 mod escape;
 mod expr;
@@ -597,6 +598,7 @@ impl<'a> UnitCx<'_, 'a> {
             missing: missing.map(in_source_terms),
             repair_hint: hint.clone(),
             fix_hint: Some(hint),
+            edits: Vec::new(),
         });
     }
 

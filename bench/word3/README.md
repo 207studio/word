@@ -109,6 +109,26 @@ The metrics gate matches the supplied compiler's release IR to each original Rus
 
 Code bytes measure the release WASM code section payload including its vector and size prefixes. Body sizes and stack allocations are measured separately for each function and compared as sorted lists. Frame bytes come from the stack pointer subtraction in the emitted prologue. They exclude VM locals and do not estimate peak call stack depth. Missing observations, extra exports, tables, allocations, mismatched results or any cost difference fail the gate.
 
+## Stage 7 checks
+
+```bash
+hstn cargo test -p word-cli --test fix_v3
+python3 bench/word3_metrics.py check edits --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check repair-faults --wordc "$W" --out "$OUT"
+```
+
+Use a separately built compiler for `$W`. The fault suite builds the Rust test targets and the driver checks that the supplied compiler stays unchanged throughout each run.
+
+| Input in `dx/` | Diagnostic | Expected edit in UTF-8 bytes |
+| --- | --- | --- |
+| `repair.word.in` | `E_PARSE` at 1:24 | Insert `)` at 22 (1:23). |
+| `proof.word.fixture` | `E_LOOP_NON_TOTAL` at 1:21 | Insert `dec i` and one space at 36. |
+| `range.word.fixture` | `E_RANGE_WRITE` at 1:10 | Suggest replacing [29, 31) with `9`. Leave the input unchanged. |
+
+`edits` checks the original diagnosis, dry run, applied bytes, cold verification and repeated commands. The manual range edit is verified on a separate copy. The suite also checks control characters, Unicode positions, BOM, CRLF, EOF and diagnostics from package verification and test discovery. The new fixtures have independent pinned hashes so the Stage 0 corpus stays unchanged.
+
+`repair-faults` requires named Rust tests for stale snapshots, concurrent changes, overlapping edits, invalid boundaries, cycles, forbidden changes, interruption and rename failure. The supplied compiler must also preserve rejected inputs, links and the package capability budget. The evidence directory contains the JSON report, command receipts, raw output, byte snapshots and unified diffs. Empty diffs document unchanged files.
+
 ## Frozen inputs
 
 - `loops/positive.tsv` holds 118 clauses on 56 explicit loops. The example, kernel and standard library counts are 14/30, 13/26 and 29/62 respectively. The only unranked loop is the diverging spin in `std-alloc`. `loops/negative.tsv` isolates 12 clauses on six loops. The Rust collector uses the compiler lexer and syntax declarations before lowering. Offsets are half-open UTF-8 byte ranges. `ordinal` counts loops within their original owner, `path` includes enclosing loops, and `from` and `to` delimit each written clause including its keyword. The hash covers those exact bytes.

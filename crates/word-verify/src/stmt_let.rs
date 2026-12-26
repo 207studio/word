@@ -53,7 +53,7 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Type {
         let mut val_info = self.verify_value(f, value, resolved_ty, st);
         let verified = range.filter(|range| {
-            self.check_range_value(f, st, range, val_info.lin.as_ref(), span, "E_RANGE_WRITE")
+            self.check_range_assignment(f, st, range, val_info.lin.as_ref(), span, Some(value))
         });
 
         // String literal passed where Slice<u8> is expected

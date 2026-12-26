@@ -65,7 +65,7 @@ impl UnitCx<'_, '_> {
         );
     }
 
-    fn replay_reachable(&self, state: &VerifyState) -> bool {
+    pub(crate) fn replay_reachable(&self, state: &VerifyState) -> bool {
         let config = SolverConfig {
             coi_dead_branch_limit: usize::MAX,
             ..SolverConfig::default()

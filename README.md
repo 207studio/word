@@ -262,6 +262,30 @@ The [verified showcase](examples/verified_v1_showcase.word) bounds the inputs to
 
 Expected output is `144`, `47`, `7`, `42`, `254` and `1` on separate lines, with exit code 0 and an empty `trust_assumptions` list in agent verification output.
 
+## Reviewing and applying repairs
+
+```bash
+wordc fix example.word --check --format=agent
+wordc fix example.word
+wordc verify example.word --no-cache
+```
+
+Pass the same `--target=<target>` and `--std=<directory>` to each command when selecting a target or an external standard library. A workspace repair respects its manifests and checks dependent callers. The command never executes the program or its tests.
+
+Agent diagnostics use `word.diagnostic.v3` and retain the previous fields. An edit refers to the SHA-256 of the exact input bytes. Its zero-based UTF-8 byte range excludes the end. Display lines and columns start at one and count Unicode scalars, including a tab as one column. CRLF advances one line. A diagnostic can point at a different location from its insertion. For example, in `fn f() -> i64 { ret (1 }` the error is at the closing brace in column 24. The missing parenthesis belongs at byte 22, in column 23.
+
+Each group is one alternative within its diagnostic. Apply the whole group together. An empty `edits` array means there is no mapped repair. The command can insert an unambiguous closing delimiter or a separately verified loop decrease clause. Range suggestions require a manual decision. The command rejects conflicting alternatives and limits each transaction to three rounds and eight candidates.
+
+The dry run leaves the file untouched. On success, apply mode verifies the result again with the proof cache disabled, rechecks the inputs, and replaces one regular file in the same directory. It preserves the original mode, BOM and line endings. Symlinks, multiple hard links and parent traversal are refused. The lock coordinates cooperating writers. An editor that ignores the lock can still race the final filesystem operation.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Clean input or successfully applied repair |
+| 1 | Changes needed in check mode, or no complete safe repair |
+| 2 | Invalid input or command usage |
+| 3 | Capability budget violation |
+| 4 | I/O failure or concurrent change |
+
 ## CI Gates
 
 Defined in `.github/workflows/ci.yml`:

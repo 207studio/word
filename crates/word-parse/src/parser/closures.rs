@@ -47,10 +47,11 @@ impl Parser {
                 "FnMut" => CallableKind::FnMut,
                 "FnOnce" => CallableKind::FnOnce,
                 _ => {
+                    self.record_failure(span);
                     return Err(format!(
                         "line {}:{}: expected Fn, FnMut or FnOnce for callable bound",
                         span.line, span.col
-                    ))
+                    ));
                 }
             };
             self.advance();
@@ -171,6 +172,7 @@ impl Parser {
                 let (name, origin) = self.expect_ident()?;
                 reject_reserved_ident(&name, origin)?;
                 if !names.insert(name.clone()) {
+                    self.record_failure(origin);
                     return Err(format!(
                         "line {}:{}: duplicate closure parameter '{}'",
                         origin.line, origin.col, name

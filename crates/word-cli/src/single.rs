@@ -6,11 +6,10 @@ use word_hash::ProofCache;
 use word_pkg::PkgError;
 use word_verify::{Diagnostic, Verifier};
 
-use crate::link::CacheDir;
 use crate::link::{linked_target_program, LinkError};
 use crate::load::{self, LoadedWorkspace};
 use crate::trust::Trust;
-use crate::ws::{default_jobs, verify_workspace_crates};
+use crate::ws::{default_jobs, try_verify_workspace_crates};
 use crate::{load_source_with_imports, pipeline, LoadError};
 
 pub struct Request<'a> {
@@ -47,6 +46,7 @@ pub enum Failure {
     Load(LoadError),
     Rejected {
         diagnostics: Vec<Diagnostic>,
+        unverified: Vec<String>,
         parse_us: u128,
         verify_us: u128,
         std_used: Option<String>,
@@ -84,20 +84,15 @@ pub fn check_plain(
     let parse_us = t_parse.elapsed().as_micros();
 
     let t_ver = Instant::now();
-    let rejected = |diagnostics: Vec<Diagnostic>| Failure::Rejected {
+    let rejected = |diagnostics: Vec<Diagnostic>, unverified| Failure::Rejected {
         diagnostics,
+        unverified,
         parse_us,
         verify_us: t_ver.elapsed().as_micros(),
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
-    let cache_dir = CacheDir::new(req.use_cache, Path::new(".wordcache")).map_err(|message| {
-        Failure::Load(LoadError::Io {
-            file: req.file.into(),
-            message,
-        })
-    })?;
-    let mut cache = ProofCache::load(&cache_dir.path().to_string_lossy());
+    let mut cache = req.use_cache.then(|| ProofCache::load(".wordcache"));
     let mut modular_verified = std::collections::BTreeSet::new();
     if program.functions.iter().any(|f| !f.type_params.is_empty())
         || program.structs.iter().any(|s| !s.type_params.is_empty())
@@ -107,11 +102,14 @@ pub fn check_plain(
         || !program.ifaces.is_empty()
     {
         if let Ok(raw_resolved) = word_mono::elaborate_templates(&program) {
-            let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, req.target)
-                .with_sourcemap(&source_map)
-                .verify_modular_generics(&mut cache, req.use_cache);
+            let mut verifier =
+                Verifier::new_for_target(&raw_resolved, req.target).with_sourcemap(&source_map);
+            let (verified_fns, mod_report) = match cache.as_mut() {
+                Some(cache) => verifier.verify_modular_generics(cache, true),
+                None => verifier.verify_modular_generics_uncached(),
+            };
             if !mod_report.diagnostics.is_empty() {
-                return Err(rejected(mod_report.diagnostics));
+                return Err(rejected(mod_report.diagnostics, Vec::new()));
             }
             for name in verified_fns {
                 let bare = name.rsplit("::").next().unwrap_or(&name);
@@ -128,20 +126,14 @@ pub fn check_plain(
         &source_map,
         &policy,
     )
-    .map_err(|d| rejected(vec![*d]))?;
+    .map_err(|d| rejected(vec![*d], Vec::new()))?;
     let mut covered = pipeline::instantiated_templates(&program);
     covered.extend(modular_verified);
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
-    let (unit, report) = pipeline::CheckedUnit::verify(
-        program,
-        req.target,
-        &source_map,
-        policy,
-        &mut cache,
-        req.use_cache,
-    )
-    .map_err(rejected)?;
-    if req.use_cache {
+    let (unit, report) =
+        pipeline::CheckedUnit::verify(program, req.target, &source_map, policy, cache.as_mut())
+            .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
+    if let Some(cache) = cache {
         let _ = cache.save();
     }
     let trust = Trust::of_program(&declared)
@@ -166,10 +158,17 @@ pub fn check_plain(
     })
 }
 
-fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<Checked, Failure> {
+pub(crate) fn check_std(
+    req: &Request,
+    loaded: LoadedWorkspace,
+    parse_us: u128,
+) -> Result<Checked, Failure> {
     let LoadedWorkspace { ws, std_used } = loaded;
     let t_ver = Instant::now();
-    let closure = ws.graph.transitive_closure("root")?;
+    let closure = ws
+        .graph
+        .transitive_closure("root")
+        .map_err(PkgError::from)?;
     if let Some(dep) = closure
         .iter()
         .find(|c| !ws.graph.crate_supports_target(c, req.target))
@@ -184,14 +183,34 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
         .with_crate(dep)
         .into());
     }
+    let cache = req.use_cache.then(|| ws.graph.root_dir.join(".wordcache"));
+    let results =
+        try_verify_workspace_crates(&ws, &closure, req.target, default_jobs(), cache.as_deref())
+            .map_err(|message| {
+                Failure::Load(LoadError::Io {
+                    file: req.file.into(),
+                    message,
+                })
+            })?
+            .results;
+    let unverified: Vec<String> = results
+        .iter()
+        .find(|r| r.crate_name == "root")
+        .map(|root| {
+            root.templates
+                .iter()
+                .filter(|t| results.iter().all(|r| !r.instantiated.contains(*t)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     let rejected = |diagnostics| Failure::Rejected {
         diagnostics,
+        unverified: unverified.clone(),
         parse_us,
         verify_us: t_ver.elapsed().as_micros(),
         std_used: std_used.clone(),
     };
-    let results =
-        verify_workspace_crates(&ws, &closure, req.target, default_jobs(), req.use_cache).results;
     if results.iter().any(|result| !result.diagnostics.is_empty()) {
         return Err(rejected(
             results.into_iter().flat_map(|r| r.diagnostics).collect(),
@@ -226,17 +245,6 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
         report.eliminated_bounds_checks += r.eliminated_bounds_checks;
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
-    let unverified: Vec<String> = results
-        .iter()
-        .find(|r| r.crate_name == "root")
-        .map(|root| {
-            root.templates
-                .iter()
-                .filter(|t| results.iter().all(|r| !r.instantiated.contains(*t)))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
     let trust = Trust::of_crates(&ws, &closure).with_unverified(&unverified);
     Ok(Checked {
         trust,

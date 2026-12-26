@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use word_ast::ast::Span;
 use word_ast::sourcemap::SourceMap;
-use word_parse::lexer::{tokenize_with_file, tokenize_with_ranges, TokenKind};
+use word_parse::lexer::{tokenize_with_issues, TokenKind};
 
 use super::errors::{span_error, syntax_error};
 use super::scan::scan_top_level_symbols;
@@ -263,10 +263,22 @@ pub(super) fn collect_word_files(
     Ok(())
 }
 
-pub(super) fn single_file_graph(
+pub fn selected_sources(graph: &WorkspaceGraph) -> Result<Vec<PathBuf>, PkgError> {
+    let mut files = Vec::new();
+    for name in &graph.topo_order {
+        files.extend(discover_crate_source_files(
+            &graph.crates[name],
+            &graph.target,
+        )?);
+    }
+    Ok(files)
+}
+
+pub fn single_file_graph(
     entry: &Path,
     target: &str,
     std_root: &Path,
+    source: &str,
 ) -> Result<WorkspaceGraph, PkgError> {
     check_target_name(target)?;
     let fail = |message: String| {
@@ -290,10 +302,9 @@ pub(super) fn single_file_graph(
         _ => PathBuf::from("."),
     };
 
-    let src = fs::read_to_string(&path).map_err(io)?;
     let path_str = path.display().to_string();
-    let tokens =
-        tokenize_with_file(&src, 0).map_err(|e| syntax_error(&e, true, "root", &path_str))?;
+    let (tokens, _) =
+        tokenize_with_issues(source, 0).map_err(|issue| lexical_error(issue, "root", &path_str))?;
     if let Some(tok) = tokens.iter().find(|t| t.kind == TokenKind::Import) {
         let mut err = fail(
             "`import \"...\"` is not supported in a single file that uses std crates".to_string(),
@@ -363,6 +374,11 @@ pub(super) fn single_file_graph(
         std_root: Some(std_root.to_path_buf()),
         target: target.to_string(),
     })
+    .map_err(Into::into)
+}
+
+fn lexical_error(issue: word_parse::ParseIssue, name: &str, path: &str) -> PkgError {
+    crate::with_parse_issue(syntax_error(&issue.message, true, name, path), issue)
 }
 
 pub(super) fn resolve_declared_dep_crate(
@@ -411,15 +427,30 @@ pub(super) type TokenizedWorkspace = (
     BTreeMap<String, RawCatalog>,
 );
 
+fn canonical_source(path: &Path) -> Result<PathBuf, PkgError> {
+    fs::canonicalize(path).map_err(|e| {
+        PkgError::new(
+            PkgErrorCode::ManifestIo,
+            format!("cannot resolve source: {e}"),
+        )
+        .with_file(path.display().to_string())
+    })
+}
+
 pub(super) fn tokenize_workspace(
     graph: &WorkspaceGraph,
     source_map: &mut SourceMap,
+    overlay: Option<(&Path, &str)>,
 ) -> Result<TokenizedWorkspace, PkgError> {
     // Phase 1: Discover and tokenize all source files for every crate in topological order,
     // and build a lightweight raw symbol catalog across the workspace so that even illegal
     // cross-crate references parse cleanly into AST nodes and receive exact diagnostic codes.
     let mut tokenized_crates: BTreeMap<String, Vec<TokenizedFile>> = BTreeMap::new();
     let mut raw_catalogs: BTreeMap<String, RawCatalog> = BTreeMap::new();
+    let overlay = overlay
+        .map(|(entry, text)| canonical_source(entry).map(|path| (path, text)))
+        .transpose()?;
+    let mut replaced = false;
 
     for cname in &graph.topo_order {
         let spec = &graph.crates[cname];
@@ -429,18 +460,36 @@ pub(super) fn tokenize_workspace(
 
         for path in paths {
             let path_str = path.display().to_string();
-            let src = fs::read_to_string(&path).map_err(|e| {
-                PkgError::new(
-                    PkgErrorCode::ManifestIo,
-                    format!("failed to read source file: {}", e),
-                )
-                .with_crate(&spec.name)
-                .with_file(&path_str)
-            })?;
-            let file_id = source_map.add_source(&spec.name, &path_str, src);
+            let replacement = match &overlay {
+                Some((entry, text)) if canonical_source(&path)? == *entry => {
+                    if replaced {
+                        return Err(PkgError::new(
+                            PkgErrorCode::InvalidEntry,
+                            "source is selected more than once",
+                        )
+                        .with_file(&path_str));
+                    }
+                    replaced = true;
+                    Some(*text)
+                }
+                _ => None,
+            };
+            let file_id = if let Some(text) = replacement {
+                source_map.add_source(&spec.name, &path_str, text)
+            } else {
+                let src = fs::read_to_string(&path).map_err(|e| {
+                    PkgError::new(
+                        PkgErrorCode::ManifestIo,
+                        format!("failed to read source file: {}", e),
+                    )
+                    .with_crate(&spec.name)
+                    .with_file(&path_str)
+                })?;
+                source_map.add_source(&spec.name, &path_str, src)
+            };
             let snapshot = source_map.snapshot(file_id).unwrap();
-            let (tokens, ranges) = tokenize_with_ranges(snapshot.text(), file_id)
-                .map_err(|e| syntax_error(&e, true, &spec.name, &path_str))?;
+            let (tokens, ranges) = tokenize_with_issues(snapshot.text(), file_id)
+                .map_err(|issue| lexical_error(issue, &spec.name, &path_str))?;
 
             let raw_uses = scan_top_level_symbols(&tokens, &mut catalog);
             files.push(TokenizedFile {
@@ -456,5 +505,12 @@ pub(super) fn tokenize_workspace(
         raw_catalogs.insert(cname.clone(), catalog);
     }
 
+    if let Some((path, _)) = overlay.filter(|_| !replaced) {
+        return Err(PkgError::new(
+            PkgErrorCode::InvalidEntry,
+            "source is not selected by the workspace for this target",
+        )
+        .with_file(path.display().to_string()));
+    }
     Ok((tokenized_crates, raw_catalogs))
 }

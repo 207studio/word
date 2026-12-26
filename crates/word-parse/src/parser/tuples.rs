@@ -82,6 +82,7 @@ impl Parser {
             if payload {
                 return Ok(args.remove(0));
             }
+            self.record_failure(span);
             return Err(arity_error(span));
         }
         Ok(Type::Generic {
@@ -123,6 +124,7 @@ impl Parser {
         }
         self.expect(TokenKind::RParen)?;
         if args.len() == 1 {
+            self.record_failure(span);
             return Err(arity_error(span));
         }
         self.payload_expr(args, span)
@@ -155,6 +157,7 @@ impl Parser {
             let (name, at) = self.expect_ident()?;
             reject_reserved_ident(&name, at)?;
             if name != "_" && !seen.insert(name.clone()) {
+                self.record_failure(at);
                 return Err(format!(
                     "line {}:{}: duplicate binding '{name}'",
                     at.line, at.col
@@ -175,6 +178,7 @@ impl Parser {
             if pattern {
                 return Ok((names.remove(0).0, Vec::new()));
             }
+            self.record_failure(span);
             return Err(arity_error(span));
         }
         self.tuples.entry(n).or_insert(span);
