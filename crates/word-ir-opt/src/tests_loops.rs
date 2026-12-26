@@ -159,3 +159,45 @@ fn a_call_with_the_heap_pointer_prevents_load_motion() {
     assert_eq!(load_blocks(&opt), vec![1]);
     assert_eq!(count(&opt, |i| matches!(i, Inst::Call { .. })), 1);
 }
+
+#[test]
+fn conditional_stack_fields_coalesce_in_a_read_only_loop() {
+    let mut m = loop_with(
+        vec![
+            load_at(10, 13, 8, MemWidth::I64),
+            load_at(11, 13, 8, MemWidth::I64),
+            bin(12, WrappingAdd, 10, 11),
+        ],
+        vec![],
+        12,
+    );
+    let f = &mut m.functions[0];
+    f.slots = word_slot();
+    f.slots[0].size = 16;
+    f.blocks[0].insts.extend([
+        slot_addr(13),
+        store_at(13, 8, 1, MemWidth::I64),
+        store(3, 13),
+    ]);
+    let opt = check(&m, &binary_args(&[0, 1, 3], &EDGES));
+    assert_eq!(loads(&opt), 1);
+    assert_eq!(load_blocks(&opt), vec![0]);
+}
+
+#[test]
+fn a_write_between_equivalent_loads_kills_the_cached_value() {
+    let m = loop_with(
+        vec![
+            load(10, 3),
+            cast(13, 3, PTR, PTR),
+            store(13, 5),
+            load(11, 3),
+            bin(12, WrappingSub, 10, 11),
+        ],
+        vec![],
+        12,
+    );
+    let opt = check(&m, &binary_args(&[0, 1, 3], &EDGES));
+    assert_eq!(loads(&opt), 2);
+    assert_eq!(load_blocks(&opt), vec![2]);
+}

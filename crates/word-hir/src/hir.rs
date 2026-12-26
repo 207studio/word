@@ -29,6 +29,7 @@ pub enum IntrinsicKind {
     SlicePtr,
     StrPtr,
     MemAlloc,
+    MemRealloc,
     MemFree,
     MemPut,
     MemTake,

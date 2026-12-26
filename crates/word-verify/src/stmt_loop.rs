@@ -103,7 +103,8 @@ impl<'a> Verifier<'a> {
         let mut freed_in_cond = BTreeSet::new();
         self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
         let mut freed_in_loop = freed_in_cond.clone();
-        self.collect_freed_bufs_deep(f, body, &mut freed_in_loop);
+        let mut resized = BTreeSet::new();
+        self.collect_freed_bufs_deep(f, body, &mut freed_in_loop, &mut resized);
         let body_can_repeat = !stmts_always_exit_loop(body);
 
         let pre_linear = st.linear_state.clone();
@@ -125,7 +126,8 @@ impl<'a> Verifier<'a> {
             }
         }
         if body_can_repeat {
-            self.prescan_while_body_taint(f, body, st, &freed_in_loop, &mut body_st);
+            resized.extend(freed_in_loop.iter().cloned());
+            self.prescan_while_body_taint(f, body, st, &resized, &mut body_st);
         }
 
         for inv in invariants {

@@ -1,6 +1,6 @@
 use crate::struct_ssa::StructTy;
 use crate::smt_bridge::Obligation;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 use crate::state::{ResourceStatus, VerifyState};
@@ -111,10 +111,8 @@ impl<'a> Verifier<'a> {
         st.buf_caps.remove(name);
         st.freed_bufs.remove(name);
         if let ExprKind::Call { callee, args, .. } = &value.kind {
-            if callee == "mem.alloc" && args.len() == 1 {
-                if let Some(cap_lin) = self.expr_to_lin(&args[0], st, &HashMap::new()) {
-                    st.buf_caps.insert(name.clone(), cap_lin);
-                }
+            if let Some(cap) = &val_info.alloc_bytes {
+                st.buf_caps.insert(name.clone(), cap.clone());
             } else if callee == "os.argc" && args.is_empty() {
                 st.argc_ssa = Some(ssa.clone());
             }

@@ -76,13 +76,19 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::ThreadSpawn
         | K::OsEnvLen
         | K::OsEnv => (2, 2),
-        K::FsRead | K::FsWrite | K::NetSend | K::NetRecv | K::MemMove | K::AtomicCas => (3, 3),
+        K::FsRead | K::FsWrite | K::NetSend | K::NetRecv | K::MemMove | K::MemRealloc | K::AtomicCas => (3, 3),
         K::FsOpen => (4, 4),
         K::OsSyscall6 => (7, 7),
     }
 }
 
 impl CodegenAArch64 {
+    pub(crate) fn require_positive(&mut self, reg: u32) {
+        self.emit_u32(enc_cmp_imm(reg, 0));
+        self.emit_u32(enc_b_cond(COND_GT, 2));
+        self.emit_u32(enc_brk(1));
+    }
+
     pub(crate) fn here_branch_back(&mut self, target: usize) -> i32 {
         ((target as isize - self.code.len() as isize) / 4) as i32
     }

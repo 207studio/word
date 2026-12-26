@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use word_ir::cfg::ControlFlow;
-use word_ir::{Inst, IrFunc, IrType, MemWidth, SlotId, ValueId};
+use word_ir::{Inst, IrBinOp, IrFunc, IrType, MemWidth, SlotId, Terminator, ValueId};
 
 use super::{for_edges, rewrite_func_aliases, width_matches, SlotAnalysis};
 
@@ -12,16 +12,121 @@ struct Local {
     live_in: BTreeSet<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Field(SlotId, i32);
+
+pub(super) fn fold_addresses(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
+    let mut constants = None;
+    let mut zeroes = false;
+    let mut addresses = BTreeMap::new();
+    let mut derived = Vec::new();
+    for &b in &cfg.rpo {
+        for inst in &func.blocks[b].insts {
+            match *inst {
+                Inst::SlotAddr { dst, slot } => {
+                    addresses.insert(dst, (dst, 0, func.slots[slot.0 as usize].size));
+                }
+                Inst::BinOp {
+                    dst,
+                    op: IrBinOp::Add | IrBinOp::WrappingAdd,
+                    lhs,
+                    rhs,
+                } if func.value_types[dst.0 as usize] == IrType::Ptr => {
+                    let Some(&(base, offset, size)) = addresses.get(&lhs) else {
+                        continue;
+                    };
+                    let Some(&delta) = constants
+                        .get_or_insert_with(|| super::collect_consts(func))
+                        .get(&rhs)
+                    else {
+                        continue;
+                    };
+                    if (0..i64::from(size - offset)).contains(&delta) {
+                        addresses.insert(dst, (base, offset + delta as i32, size));
+                        derived.push((dst, lhs));
+                    }
+                }
+                Inst::MemZero { size: 8 | 16, .. } => zeroes = true,
+                _ => {}
+            }
+        }
+    }
+    if derived.is_empty() && !zeroes {
+        return false;
+    }
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let old = std::mem::take(&mut block.insts);
+        block.insts.reserve(old.len());
+        for mut inst in old {
+            match &mut inst {
+                Inst::Load { addr, offset, .. } | Inst::Store { addr, offset, .. } => {
+                    if let Some(&(base, delta, _)) = addresses.get(addr) {
+                        if base != *addr {
+                            if let Some(sum) = delta.checked_add(*offset) {
+                                *addr = base;
+                                *offset = sum;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Inst::MemZero { dst, size } if matches!(*size, 8 | 16) => {
+                    if let Some(&(addr, start, limit)) = addresses.get(dst) {
+                        if limit >= 16 && start % 8 == 0 && *size <= limit - start {
+                            let val = fresh(&mut func.value_types, IrType::I64);
+                            block.insts.push(Inst::ConstInt {
+                                dst: val,
+                                val: 0,
+                                ty: IrType::I64,
+                            });
+                            for offset in (start..start + *size).step_by(8) {
+                                block.insts.push(Inst::Store {
+                                    addr,
+                                    offset,
+                                    val,
+                                    width: MemWidth::I64,
+                                });
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            block.insts.push(inst);
+        }
+    }
+    if !derived.is_empty() {
+        let mut uses = func.use_counts();
+        let mut dead = BTreeSet::new();
+        for (dst, lhs) in derived.into_iter().rev() {
+            if uses[dst.0 as usize] == 0 {
+                dead.insert(dst);
+                uses[lhs.0 as usize] -= 1;
+            }
+        }
+        if !dead.is_empty() {
+            for block in &mut func.blocks {
+                block
+                    .insts
+                    .retain(|i| !matches!(i, Inst::BinOp { dst, .. } if dead.contains(dst)));
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn candidates(
     func: &IrFunc,
     analysis: SlotAnalysis,
-) -> (BTreeMap<ValueId, SlotId>, BTreeMap<SlotId, Local>) {
+) -> (BTreeMap<ValueId, SlotId>, BTreeMap<Field, Local>) {
     let addresses = analysis.val_to_slot;
-    let mut locals: BTreeMap<_, _> = addresses
-        .values()
-        .filter(|s| !analysis.escaped.contains(s))
-        .map(|&s| (s, Local::default()))
-        .collect();
+    let mut excluded = analysis.escaped;
+    let mut locals = BTreeMap::<Field, Local>::new();
+    let mut counts = vec![0; func.slots.len()];
     for (b, block) in func.blocks.iter().enumerate() {
         for inst in &block.insts {
             let (addr, offset, value, width, store) = match *inst {
@@ -42,20 +147,25 @@ fn candidates(
             let Some(&slot) = addresses.get(&addr) else {
                 continue;
             };
-            let Some(local) = locals.get_mut(&slot) else {
+            if excluded.contains(&slot) {
                 continue;
-            };
+            }
+            let size = func.slots[slot.0 as usize].size;
+            let scalar = offset == 0 && size == width.bytes() as i32;
+            let field = size >= 16 && offset % 8 == 0 && width.bytes() == 8;
             let ty = func.value_types[value.0 as usize];
-            if offset != 0
+            let local = locals.entry(Field(slot, offset)).or_default();
+            if !(scalar || field)
                 || func.value_types[addr.0 as usize] != IrType::Ptr
-                || func.slots[slot.0 as usize].size != width.bytes() as i32
                 || !width_matches(width, ty)
                 || local.ty.is_some_and(|prev| prev != ty)
             {
-                locals.remove(&slot);
+                excluded.insert(slot);
                 continue;
             }
-            local.ty = Some(ty);
+            if local.ty.replace(ty).is_none() {
+                counts[slot.0 as usize] += 1;
+            }
             if store {
                 local.defs.insert(b);
             } else if !local.defs.contains(&b) {
@@ -63,6 +173,9 @@ fn candidates(
             }
         }
     }
+    locals.retain(|&Field(s, _), _| {
+        !excluded.contains(&s) && (func.slots[s.0 as usize].size <= 8 || counts[s.0 as usize] > 1)
+    });
     (addresses, locals)
 }
 
@@ -81,6 +194,90 @@ fn frontiers(cfg: &ControlFlow) -> Vec<BTreeSet<usize>> {
         }
     }
     result
+}
+
+fn inactive_edges(
+    func: &IrFunc,
+    cfg: &ControlFlow,
+    addresses: &BTreeMap<ValueId, SlotId>,
+    constants: &BTreeMap<ValueId, i64>,
+    field: Field,
+    local: &Local,
+) -> Option<Vec<(usize, ValueId)>> {
+    if field.1 != 8 || local.ty != Some(IrType::I64) || local.live_in.len() != 1 {
+        return None;
+    }
+    let read = *local.live_in.first()?;
+    let &[join] = cfg.preds[read].as_slice() else {
+        return None;
+    };
+    let guard = &func.blocks[join];
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+        ..
+    } = guard.term
+    else {
+        return None;
+    };
+    if read == 0 || join == 0 || then_bb == else_bb || local.defs.contains(&join) {
+        return None;
+    }
+    let &Inst::BinOp {
+        op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+        lhs,
+        rhs,
+        ..
+    } = guard
+        .insts
+        .iter()
+        .find(|i| matches!(i, Inst::BinOp { dst, .. } if *dst == cond))?
+    else {
+        return None;
+    };
+    let (tag, expected) = if let Some(&n) = constants.get(&rhs) {
+        (lhs, n)
+    } else {
+        (rhs, *constants.get(&lhs)?)
+    };
+    let tag_store = |i: &Inst| match *i {
+        Inst::Store {
+            addr,
+            offset: 0,
+            val,
+            ..
+        } if addresses.get(&addr) == Some(&field.0) => Some(val),
+        _ => None,
+    };
+    for inst in &guard.insts {
+        if tag_store(inst).is_some() {
+            return None;
+        }
+    }
+    if !guard.insts.iter().any(|i| {
+        matches!(i, Inst::Load { dst, addr, offset: 0, .. }
+        if *dst == tag && addresses.get(addr) == Some(&field.0))
+    }) {
+        return None;
+    }
+    let on_equal = (then_bb.0 as usize == read) == (op == IrBinOp::Eq);
+    let mut inactive = Vec::new();
+    for &p in &cfg.preds[join] {
+        if local.defs.contains(&p) {
+            continue;
+        }
+        let pred = &func.blocks[p];
+        let val = pred.insts.iter().rev().find_map(tag_store)?;
+        if !matches!(pred.term, Terminator::Jump { .. })
+            || func.value_types[val.0 as usize] != IrType::I64
+            || (*constants.get(&val)? == expected) == on_equal
+        {
+            return None;
+        }
+        inactive.push((p, val));
+    }
+    Some(inactive)
 }
 
 impl Local {
@@ -121,6 +318,26 @@ fn fresh(types: &mut Vec<IrType>, ty: IrType) -> ValueId {
 
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, slots: SlotAnalysis) -> bool {
     let (addresses, mut locals) = candidates(func, slots);
+    let mut inactive = BTreeMap::<usize, Vec<_>>::new();
+    let mut constants = None;
+    for (&field, local) in &mut locals {
+        if field.1 != 8 || local.live_in.len() != 1 {
+            continue;
+        }
+        if let Some(edges) = inactive_edges(
+            func,
+            cfg,
+            &addresses,
+            constants.get_or_insert_with(|| super::collect_consts(func)),
+            field,
+            local,
+        ) {
+            for (p, val) in edges {
+                local.defs.insert(p);
+                inactive.entry(p).or_default().push((field, val));
+            }
+        }
+    }
     locals.retain(|_, local| local.initialized(cfg));
     if locals.is_empty() {
         return false;
@@ -137,9 +354,12 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, slots: SlotAnalysis) -> 
         }
     }
 
-    let mut promoted = addresses;
-    promoted.retain(|_, slot| locals.contains_key(slot));
-    let mut current = vec![None; func.slots.len()];
+    let promoted = |addr: &ValueId, offset| {
+        addresses
+            .get(addr)
+            .is_some_and(|s| locals.contains_key(&Field(*s, offset)))
+    };
+    let mut current = BTreeMap::new();
     let mut undo = Vec::new();
     let mut alias = BTreeMap::new();
     let mut stack = vec![(0usize, None)];
@@ -147,26 +367,28 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, slots: SlotAnalysis) -> 
         if let Some(mark) = checkpoint {
             while undo.len() > mark {
                 let (slot, old) = undo.pop().expect("saved definition");
-                current[slot] = old;
+                if let Some(val) = old {
+                    current.insert(slot, val);
+                } else {
+                    current.remove(&slot);
+                }
             }
             continue;
         }
         stack.push((b, Some(undo.len())));
         for &(slot, param) in &joins[b] {
-            let s = slot.0 as usize;
-            undo.push((s, current[s].replace(param)));
+            undo.push((slot, current.insert(slot, param)));
         }
         let block = &mut func.blocks[b];
         for inst in std::mem::take(&mut block.insts) {
             match inst {
-                Inst::SlotAddr { slot, .. } if locals.contains_key(&slot) => {}
                 Inst::Store {
                     addr,
                     mut val,
                     width,
-                    ..
-                } if promoted.contains_key(&addr) => {
-                    let slot = promoted[&addr];
+                    offset,
+                } if promoted(&addr, offset) => {
+                    let slot = Field(addresses[&addr], offset);
                     if width.bytes() < 8 && width != MemWidth::F32 {
                         let ty = func.value_types[val.0 as usize];
                         let dst = fresh(&mut func.value_types, ty);
@@ -178,22 +400,24 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, slots: SlotAnalysis) -> 
                         });
                         val = dst;
                     }
-                    let s = slot.0 as usize;
-                    undo.push((s, current[s].replace(val)));
+                    undo.push((slot, current.insert(slot, val)));
                 }
-                Inst::Load { addr, dst, .. } if promoted.contains_key(&addr) => {
-                    let s = promoted[&addr].0 as usize;
-                    alias.insert(dst, current[s].expect("initialized load"));
+                Inst::Load {
+                    addr, offset, dst, ..
+                } if promoted(&addr, offset) => {
+                    let field = Field(addresses[&addr], offset);
+                    alias.insert(dst, current[&field]);
                 }
                 _ => block.insts.push(inst),
             }
         }
+        if let Some(edges) = inactive.get(&b) {
+            for &(field, val) in edges {
+                undo.push((field, current.insert(field, val)));
+            }
+        }
         for_edges(&mut block.term, |target, args| {
-            args.extend(
-                joins[target.0 as usize]
-                    .iter()
-                    .map(|&(s, _)| current[s.0 as usize].expect("initialized edge")),
-            );
+            args.extend(joins[target.0 as usize].iter().map(|&(s, _)| current[&s]));
         });
         stack.extend(cfg.children[b].iter().rev().map(|&child| (child, None)));
     }

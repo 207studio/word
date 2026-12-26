@@ -17,7 +17,7 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
     let hosted = linux || apple || windows;
     let module = callee.split('.').next().unwrap_or_default();
     match callee {
-        "mem.alloc" | "mem.free" => hosted || target == "wasm32",
+        "mem.alloc" | "mem.realloc" | "mem.free" => hosted || target == "wasm32",
         "os.argc" | "os.argv" => linux || apple,
         "os.env" | "os.env_len" | "os.exit" => hosted,
         "os.exec_sh" => linux || target == "macos-arm64",
@@ -31,6 +31,7 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
 fn arity_of(callee: &str) -> Option<(usize, usize)> {
     Some(match callee {
         "mem.size_of" => (0, 1),
+        "mem.realloc" => (3, 0),
         "mem.take" | "mem.copy" | "mem.place" => (2, 1),
         "mem.put" => (3, 1),
         "mem.slice" => (3, 1),
@@ -269,13 +270,16 @@ impl<'a> Verifier<'a> {
             // A byte slice passed to a raw syscall is its address.
             let address = callee == "os.syscall6" && info.ty == Some(Type::Slice(Box::new(Type::U8)));
             let is_value = address || (callee == "mem.put" && i == 2) || matches!(callee, "os.env" | "os.env_len");
-            if !is_value && info.ty.as_ref().is_some_and(|t| !t.is_integer()) {
+            if callee == "mem.realloc" && info.ty.as_ref() != Some(&Type::I64) {
+                self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be i64", callee, arg.to_source()));
+            } else if !is_value && info.ty.as_ref().is_some_and(|t| !t.is_integer()) {
                 self.type_mismatch(f, &arg.span, format!("`{}` argument `{}` must be an integer", callee, arg.to_source()));
             }
         }
         let max = MAX_SLICE_LEN;
         let offset = |i: usize| (i, (0, None));
         let offsets: Vec<(usize, (i128, Option<i128>))> = match callee {
+            "mem.realloc" => vec![(1, (1, Some(max))), (2, (1, Some(max)))],
             "mem.take" | "mem.copy" | "mem.place" | "mem.put" => vec![offset(1)],
             "mem.slice" => vec![offset(1), (2, (0, Some(max)))],
             "mem.move_bytes" => vec![offset(1), offset(3), offset(4)],
@@ -296,6 +300,31 @@ impl<'a> Verifier<'a> {
 
         let unit = ExprInfo::with_ty(Type::Unit);
         Some(match callee {
+            "mem.realloc" => {
+                if let ExprKind::Var(name) = &args[0].kind {
+                    if let (Some(cap), Some(old)) = (st.buf_caps.get(name).cloned(), lins[1].clone()) {
+                        self.check_obligation(
+                            f,
+                            st,
+                            &Formula::eq(old, cap),
+                            Obligation {
+                                code: "E_MEM_BOUNDS_UNPROVEN",
+                                msg: "mem.realloc requires the exact previous allocation size",
+                                violated: Some(format!("{} == cap({name})", args[1].to_source())),
+                                span,
+                                hint: "pass the allocation capacity in bytes, including unused space",
+                            },
+                        );
+                    }
+                    st.release_buffer(name);
+                }
+                let mut result = self.value_of_type(st, &Type::I64, "realloc");
+                if let Some(ptr) = &result.lin {
+                    st.path_conds.push(Formula::ge(ptr.clone(), LinExpr::constant(1)));
+                }
+                result.alloc_bytes = lins[2].clone();
+                result
+            }
             "mem.size_of" => {
                 let ty = ty.unwrap_or(Type::I64);
                 ExprInfo::with_lin(self.size_of_lin(st, &ty), Type::I64)

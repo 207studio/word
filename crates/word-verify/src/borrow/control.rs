@@ -270,7 +270,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         match &s.kind {
             StmtKind::Let { name, ty, value, ownership, .. } => {
                 let mut v = self.consume(value);
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
                 self.bind(name, *ownership, ty, v);
                 self.alias_roots(name, value);
                 false
@@ -284,7 +284,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             StmtKind::Assign { name, value } => {
                 let mut v = self.consume(value);
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc");
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
                 if let Some(i) = self.st.find(name) {
                     let old = self.st.vars[i].1.clone();
                     if v.ty.is_none() || !holds_pointer(old.ty.as_ref()) {

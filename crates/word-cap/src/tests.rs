@@ -492,6 +492,12 @@ fn assert_raw(label: &str, body: Vec<Stmt>) {
 }
 
 #[test]
+fn resize_is_a_raw_memory_operation_even_for_a_tracked_allocation() {
+    let resize = call("mem.realloc", vec![var("p"), int(8), int(16)], Vec::new());
+    assert_eq!(direct_effects(vec![bind("p", alloc()), bind("q", resize)]), set(&["mem", "raw_mem"]));
+}
+
+#[test]
 fn error_branch_that_frees_and_returns_keeps_the_buffer_tracked() {
     let chunk = call("slice.from_buf", vec![var("p"), int(0), int(8)], Vec::new());
     assert_owned(

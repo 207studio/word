@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use word_ir::cfg::recursive_functions;
+use word_ir::cfg::{recursive_functions, ControlFlow};
 use word_ir::{
     BasicBlock, BlockId, Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, SlotId, Terminator,
     ValueId,
@@ -9,6 +9,7 @@ use word_ir::{
 use super::{analyze_slots, visit_inst_uses, visit_term_uses};
 
 const MAX_BODY: usize = 40;
+const MAX_HOT_BODY: usize = 64;
 const MAX_EXPANSION: usize = 160;
 const MAX_VALUES: usize = 512;
 const MAX_SLOTS: usize = 16;
@@ -25,7 +26,7 @@ struct Growth {
 impl Growth {
     fn reserve(&mut self, body: &Body) -> bool {
         let next = Self {
-            code: self.code + body.cost + 1,
+            code: self.code + body.cost,
             values: self.values + body.func.value_types.len(),
             slots: self.slots + body.func.slots.len(),
             bytes: self.bytes + body.bytes,
@@ -88,15 +89,17 @@ struct Body {
     func: IrFunc,
     params: Vec<(ValueId, IrType, bool)>,
     results: Vec<IrType>,
+    sret_addrs: Vec<ValueId>,
     cost: usize,
+    hot_only: bool,
     bytes: usize,
 }
 
 impl Body {
-    fn new(func: &IrFunc) -> Option<Self> {
-        let cost = func.blocks.iter().map(|b| b.insts.len() + 1).sum();
+    fn new(func: &IrFunc, shared: bool) -> Option<Self> {
+        let size: usize = func.blocks.iter().map(|b| b.insts.len() + 1).sum();
         if func.is_extern_c
-            || cost > MAX_BODY
+            || size > MAX_HOT_BODY
             || !func.blocks.first()?.params.is_empty()
             || func.value_types.len() > MAX_VALUES
             || func.slots.len() > MAX_SLOTS
@@ -104,11 +107,11 @@ impl Body {
             return None;
         }
         let results = match func.ret_ty {
-            IrRetTy::Unit => vec![],
+            IrRetTy::Unit | IrRetTy::SRet(_) => vec![],
             IrRetTy::Scalar(ty) => vec![ty],
             IrRetTy::Slice => vec![IrType::Ptr, IrType::I64],
-            IrRetTy::SRet(_) => return None,
         };
+        let mut sret_addrs = Vec::new();
         for block in &func.blocks {
             if let Terminator::Return { .. } = block.term {
                 let types = block
@@ -120,12 +123,15 @@ impl Body {
                     return None;
                 }
             }
-            if block
-                .insts
-                .iter()
-                .any(|i| matches!(i, Inst::SRetAddr { .. } | Inst::Call { sret: Some(_), .. }))
-            {
-                return None;
+            for inst in &block.insts {
+                if let Inst::SRetAddr { dst } = *inst {
+                    if !matches!(func.ret_ty, IrRetTy::SRet(_))
+                        || func.value_types[dst.0 as usize] != IrType::Ptr
+                    {
+                        return None;
+                    }
+                    sret_addrs.push(dst);
+                }
             }
         }
         let bytes = func
@@ -153,32 +159,59 @@ impl Body {
         {
             return None;
         }
+        let leaf = func.blocks.len() == 1
+            && func.blocks[0]
+                .insts
+                .iter()
+                .all(|i| i.is_pure() || matches!(i, Inst::Load { .. }));
+        let hot_only = size > MAX_BODY
+            || (shared && func.blocks.len() > 1 && {
+                let cfg = ControlFlow::new(func);
+                cfg.rpo
+                    .iter()
+                    .any(|&b| cfg.preds[b].iter().any(|&p| cfg.dominates(b, p)))
+            });
         Some(Self {
             func: func.clone(),
             params,
             results,
-            cost,
+            sret_addrs,
+            cost: if leaf { (size - 1).max(1) } else { size + 1 },
+            hot_only,
             bytes,
         })
     }
 
-    fn accepts(&self, caller: &IrFunc, call: &Inst, locals: &BTreeSet<ValueId>) -> bool {
+    fn accepts(&self, caller: &IrFunc, call: &Inst, storage: &BTreeMap<ValueId, i32>) -> bool {
         let Inst::Call {
             args,
             dst,
             dst_len,
-            sret: None,
+            sret,
             ..
         } = call
         else {
             return false;
         };
+        match (self.func.ret_ty, sret) {
+            (IrRetTy::SRet(size), Some(out)) => {
+                if size < 0 || caller.value_types[out.0 as usize] != IrType::Ptr {
+                    return false;
+                }
+                if storage.get(out).is_none_or(|&capacity| capacity < size) {
+                    return false;
+                }
+            }
+            (IrRetTy::SRet(_), None) | (_, Some(_)) => return false,
+            _ => {}
+        }
         args.len() == self.params.len()
             && args
                 .iter()
                 .zip(&self.params)
                 .all(|(&a, &(_, ty, aggregate))| {
-                    caller.value_types[a.0 as usize] == ty && (aggregate || !locals.contains(&a))
+                    caller.value_types[a.0 as usize] == ty
+                        && (aggregate || !storage.contains_key(&a))
                 })
             && dst
                 .iter()
@@ -193,7 +226,11 @@ impl Body {
         let block = &mut caller.blocks[b];
         let tail = block.insts.split_off(pos + 1);
         let Some(Inst::Call {
-            args, dst, dst_len, ..
+            args,
+            dst,
+            dst_len,
+            sret,
+            ..
         }) = block.insts.pop()
         else {
             unreachable!()
@@ -219,12 +256,18 @@ impl Body {
         for (&(param, _, _), arg) in self.params.iter().zip(args) {
             values[param.0 as usize] = arg;
         }
+        if let Some(out) = sret {
+            for &addr in &self.sret_addrs {
+                values[addr.0 as usize] = out;
+            }
+        }
         let remap = |v: &mut ValueId| *v = values[v.0 as usize];
         for mut cloned in self.func.blocks.iter().cloned() {
             cloned.id.0 += base;
             for (param, _) in &mut cloned.params {
                 remap(param);
             }
+            cloned.insts.retain(|i| !matches!(i, Inst::SRetAddr { .. }));
             for inst in &mut cloned.insts {
                 visit_inst_uses(inst, remap);
                 remap_defs(inst, remap);
@@ -285,15 +328,51 @@ fn remap_defs(inst: &mut Inst, remap: impl Fn(&mut ValueId)) {
     }
 }
 
-pub(super) fn run(module: &mut IrModule) {
+fn callee_order(module: &IrModule) -> Vec<usize> {
+    let mut order = Vec::new();
+    let mut seen = vec![false; module.functions.len()];
+    let mut pending = Vec::new();
+    for root in 0..module.functions.len() {
+        pending.push((root, false));
+        while let Some((id, visited)) = pending.pop() {
+            if visited {
+                order.push(id);
+            } else if !seen[id] {
+                seen[id] = true;
+                pending.push((id, true));
+                for inst in module.functions[id].blocks.iter().flat_map(|b| &b.insts) {
+                    if let Inst::Call { callee, .. } = inst {
+                        pending.push((callee.0 as usize, false));
+                    }
+                }
+            }
+        }
+    }
+    order
+}
+
+pub(super) fn run(module: &mut IrModule, stable: bool) {
     let recursive = recursive_functions(module);
-    let bodies: Vec<_> = module
+    let mut calls = vec![0; module.functions.len()];
+    for inst in module
         .functions
         .iter()
-        .zip(recursive)
-        .map(|(f, recursive)| if recursive { None } else { Body::new(f) })
-        .collect();
-    for caller in &mut module.functions {
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+    {
+        if let Inst::Call { callee, .. } = inst {
+            calls[callee.0 as usize] += 1;
+        }
+    }
+    let mut bodies: Vec<Option<Body>> = (0..module.functions.len()).map(|_| None).collect();
+    for id in callee_order(module) {
+        let caller = &mut module.functions[id];
+        let shared = calls[id] > 1;
+        let candidate = !recursive[id] && calls[id] != 0;
+        if candidate {
+            bodies[id] = Body::new(caller, shared);
+        }
+        let mut expanded_sret = false;
         if caller.is_extern_c {
             continue;
         }
@@ -301,10 +380,31 @@ pub(super) fn run(module: &mut IrModule) {
         if slots.crosses_boundary {
             continue;
         }
-        let locals = slots.val_to_slot.into_keys().collect();
+        let mut storage: BTreeMap<_, _> = slots
+            .val_to_slot
+            .into_iter()
+            .map(|(v, slot)| (v, caller.slots[slot.0 as usize].size))
+            .collect();
+        if let IrRetTy::SRet(size) = caller.ret_ty {
+            for inst in caller.blocks.iter().flat_map(|b| &b.insts) {
+                if let Inst::SRetAddr { dst } = *inst {
+                    storage.insert(dst, size);
+                }
+            }
+        }
         let mut growth = Growth::default();
-        let mut b = 0;
-        while b < caller.blocks.len() {
+        let cfg = ControlFlow::new(caller);
+        let mut depths = vec![0; caller.blocks.len()];
+        for &header in &cfg.rpo {
+            if let Some((_, members)) = super::loops::natural_loop(&cfg, header) {
+                for b in members {
+                    depths[b] += 1;
+                }
+            }
+        }
+        let mut pending: Vec<_> = (0..caller.blocks.len()).rev().collect();
+        pending.sort_by_key(|&b| depths[b]);
+        while let Some(b) = pending.pop() {
             for (pos, inst) in caller.blocks[b].insts.iter().enumerate() {
                 let Inst::Call { callee, .. } = inst else {
                     continue;
@@ -312,12 +412,32 @@ pub(super) fn run(module: &mut IrModule) {
                 let Some(body) = &bodies[callee.0 as usize] else {
                     continue;
                 };
-                if body.accepts(caller, inst, &locals) && growth.reserve(body) {
+                if body.hot_only && depths[b] == 0 {
+                    continue;
+                }
+                if body.accepts(caller, inst, &storage) && growth.reserve(body) {
+                    expanded_sret |= matches!(body.func.ret_ty, IrRetTy::SRet(_));
+                    let first = caller.blocks.len();
                     body.expand(caller, b, pos);
+                    if !body.func.slots.is_empty() {
+                        for inst in caller.blocks[first..].iter().flat_map(|block| &block.insts) {
+                            if let Inst::SlotAddr { dst, slot } = *inst {
+                                storage.insert(dst, caller.slots[slot.0 as usize].size);
+                            }
+                        }
+                    }
+                    depths.resize(caller.blocks.len(), depths[b]);
+                    pending.extend((first..caller.blocks.len()).rev());
                     break;
                 }
             }
-            b += 1;
+        }
+        if growth.code != 0 && super::merge_single_pred_blocks(caller) {
+            super::prune_unreachable_blocks(caller);
+        }
+        if candidate && expanded_sret && bodies[id].is_none() {
+            super::optimize_func(caller, stable);
+            bodies[id] = Body::new(caller, shared);
         }
     }
 }

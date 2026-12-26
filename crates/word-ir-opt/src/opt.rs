@@ -5,6 +5,8 @@ mod inline;
 mod loops;
 mod promote;
 mod strength;
+mod thread;
+mod unroll;
 
 use word_ir::cfg::ControlFlow;
 use word_ir::ir::{
@@ -14,7 +16,29 @@ use word_ir::ir::{
 
 const MAX_OPT_ITERS: usize = 64;
 
+fn single_threaded(module: &IrModule) -> bool {
+    if module.functions.iter().any(|f| f.is_extern_c) {
+        return false;
+    }
+    !module
+        .functions
+        .iter()
+        .flat_map(|f| &f.blocks)
+        .flat_map(|b| &b.insts)
+        .any(|i| {
+            matches!(
+                i,
+                Inst::ExternCall { .. }
+                    | Inst::Intrinsic {
+                        kind: IntrinsicKind::ThreadSpawn | IntrinsicKind::OsSyscall6,
+                        ..
+                    }
+            )
+        })
+}
+
 pub fn optimize_module(module: &mut IrModule) {
+    let stable = single_threaded(module);
     if module
         .functions
         .iter()
@@ -25,18 +49,18 @@ pub fn optimize_module(module: &mut IrModule) {
         for func in &mut module.functions {
             if !func.blocks.is_empty() {
                 prune_unreachable_blocks(func);
-                simplify(func);
+                simplify(func, stable);
             }
         }
-        inline::run(module);
+        inline::run(module, stable);
     }
     for func in &mut module.functions {
-        optimize_func(func);
+        optimize_func(func, stable);
     }
     recompute_used_intrinsics(module);
 }
 
-fn optimize_func(func: &mut IrFunc) {
+fn optimize_func(func: &mut IrFunc, stable: bool) {
     if func.blocks.is_empty() {
         func.leaf_const_ret = None;
         return;
@@ -45,7 +69,7 @@ fn optimize_func(func: &mut IrFunc) {
     prune_unreachable_blocks(func);
 
     for _ in 0..MAX_OPT_ITERS {
-        if !simplify(func) {
+        if !simplify(func, stable) {
             break;
         }
     }
@@ -53,13 +77,14 @@ fn optimize_func(func: &mut IrFunc) {
     func.leaf_const_ret = detect_leaf_const_ret(func);
 }
 
-fn simplify(func: &mut IrFunc) -> bool {
+fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     let mut changed = false;
     changed |= fold_and_simplify_func(func);
     let cfg = ControlFlow::new(func);
     changed |= cse::simplify_params(func);
     let mut pinned = false;
     if !func.slots.is_empty() {
+        changed |= promote::fold_addresses(func, &cfg);
         let slots = analyze_slots(func);
         pinned = slots.crosses_boundary;
         if !pinned {
@@ -73,9 +98,9 @@ fn simplify(func: &mut IrFunc) -> bool {
     }
     changed |= eliminate_dead_pure_insts(func);
     if !pinned {
-        changed |= loops::run(func, &cfg);
+        changed |= loops::run(func, &cfg, stable);
     }
-    changed |= cse::run(func, &cfg);
+    changed |= cse::run(func, &cfg, stable);
     changed |= fold_const_branches(func);
     changed |= bypass_identity_joins(func);
     changed |= prune_unreachable_blocks(func);
@@ -85,6 +110,9 @@ fn simplify(func: &mut IrFunc) -> bool {
     }
     if !pinned {
         promote::compact_slots(func);
+        if !changed {
+            changed = thread::run(func, &cfg) || unroll::run(func, &cfg);
+        }
     }
     changed
 }
@@ -1047,7 +1075,6 @@ fn bypass_identity_joins(func: &mut IrFunc) -> bool {
         };
         if block.id != *target
             && block.insts.is_empty()
-            && !block.params.is_empty()
             && block.params.iter().map(|p| p.0).eq(args.iter().copied())
         {
             remap.insert(block.id, *target);
@@ -1312,10 +1339,12 @@ fn recompute_used_intrinsics(module: &mut IrModule) {
 #[cfg(test)]
 pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModule)) {
     let mut module = input.clone();
-    inline::run(&mut module);
+    let stable = single_threaded(input);
+    inline::run(&mut module, stable);
     check("inlining", &module);
     for func in &mut module.functions {
         prune_unreachable_blocks(func);
+        promote::fold_addresses(func, &ControlFlow::new(func));
         let slots = analyze_slots(func);
         if !slots.crosses_boundary {
             promote::run(func, &ControlFlow::new(func), slots);
@@ -1330,14 +1359,26 @@ pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModu
     check("strength reduction", &module);
     for func in &mut module.functions {
         if !analyze_slots(func).crosses_boundary {
-            loops::run(func, &ControlFlow::new(func));
+            loops::run(func, &ControlFlow::new(func), stable);
         }
     }
     check("LICM", &module);
     for func in &mut module.functions {
-        cse::run(func, &ControlFlow::new(func));
+        cse::run(func, &ControlFlow::new(func), stable);
     }
     check("CSE", &module);
+    for func in &mut module.functions {
+        if !analyze_slots(func).crosses_boundary {
+            thread::run(func, &ControlFlow::new(func));
+        }
+    }
+    check("jump threading", &module);
+    for func in &mut module.functions {
+        if !analyze_slots(func).crosses_boundary {
+            unroll::run(func, &ControlFlow::new(func));
+        }
+    }
+    check("loop unrolling", &module);
 }
 
 #[cfg(test)]

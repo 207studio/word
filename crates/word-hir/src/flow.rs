@@ -1367,7 +1367,13 @@ impl<'a> Scan<'a> {
         args: &'a [Expr],
         type_args: &'a [Type],
     ) -> Val {
-        let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
+        let vals: Vec<Val> = args.iter().enumerate().map(|(i, a)| {
+            if callee == "mem.put" && i == 2 {
+                Val { temp: false, ..self.consume(a) }
+            } else {
+                self.eval(a)
+            }
+        }).collect();
         if !self.live {
             return Val::default();
         }
@@ -1377,6 +1383,14 @@ impl<'a> Scan<'a> {
         let out = match rule {
             MemRule::Pure => Val::scalar(Type::I64),
             MemRule::Alloc => Val::holding(&Atoms::from([self.site(site)]), Some(Type::I64)),
+            MemRule::Realloc => {
+                let old = atoms(0);
+                let held = self.mem_load(&old, None);
+                self.explicit_free(&old);
+                let fresh = Atoms::from([self.site(site)]);
+                self.mem_store(&fresh, None, &blur(&held));
+                Val::holding(&fresh, Some(Type::I64))
+            }
             MemRule::Free => {
                 self.explicit_free(&atoms(0));
                 Val::scalar(Type::Unit)

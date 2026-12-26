@@ -638,6 +638,16 @@ impl<'t, 'a> Pass<'t, 'a> {
         val
     }
 
+    fn operand(&mut self, op: BinOp, e: &Expr) -> Val {
+        if matches!(op, BinOp::Eq | BinOp::Ne)
+            && matches!(&e.kind, ExprKind::EnumVariant { enum_name, payload: None, .. }
+                if self.table.info.decl(enum_name).is_none())
+        {
+            return self.value_inner(e, Use::Read);
+        }
+        self.value(e, Use::Read)
+    }
+
     fn value_inner(&mut self, e: &Expr, mode: Use) -> Val {
         match &e.kind {
             ExprKind::Int(_) => Val::of(None),
@@ -735,14 +745,14 @@ impl<'t, 'a> Pass<'t, 'a> {
                     chain.push((*op, r.as_ref()));
                     cur = l;
                 }
-                let mut lv = self.value(cur, Use::Read);
+                let mut lv = self.operand(chain.last().unwrap().0, cur);
                 for (op, r) in chain.into_iter().rev() {
                     if matches!(op, BinOp::And | BinOp::Or) {
                         let before = self.scopes.clone();
                         self.value(r, Use::Read);
                         merge_scopes(&mut self.scopes, &before);
                     } else {
-                        self.value(r, Use::Read);
+                        self.operand(op, r);
                     }
                     let ty = match op {
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -1093,7 +1103,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             "thread.spawn" => Some(Type::Resource { name: "Thread".to_string(), state: "Running".to_string() }),
             "thread.join" => Some(Type::I64),
             "os.env" => Some(Type::Slice(Box::new(Type::U8))),
-            "mem.alloc" | "mem.size_of" => Some(Type::I64),
+            "mem.alloc" | "mem.realloc" | "mem.size_of" => Some(Type::I64),
             _ => None,
         };
         let constructs = matches!(

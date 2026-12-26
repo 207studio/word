@@ -1,7 +1,8 @@
 use crate::*;
-use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location::*};
+use word_ir::regalloc::{allocate_with_temporaries, Allocation, CopyOp, Location::*};
 
 const GPRS: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+const TEMP_GPRS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17];
 const FPRS: &[u8] = &[8, 9, 10, 11, 12, 13, 14, 15];
 
 pub(super) fn is_immediate(n: i64) -> bool {
@@ -11,21 +12,27 @@ pub(super) fn is_immediate(n: i64) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Fusion {
     Branch(u32),
+    ZeroBranch { reg: u32, equal: bool },
     Madd {
         dst: ValueId,
         addend: ValueId,
     },
-    ShiftedAdd {
+    IndexedLoad {
+        dst: ValueId,
+        width: MemWidth,
+    },
+    Shifted {
         dst: ValueId,
         base: ValueId,
+        op: IrBinOp,
         right: bool,
         shift: u32,
-        load: Option<ValueId>,
+        load: Option<(ValueId, MemWidth)>,
     },
 }
 
 fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
-    use word_ir::IrBinOp::{Add, Mul, Shl, Shr, WrappingAdd, WrappingMul};
+    use word_ir::IrBinOp::{Add, BitAnd, BitOr, BitXor, Mul, Shl, Shr, WrappingAdd, WrappingMul};
     let uses = func.use_counts();
     let mut fused = vec![None; uses.len()];
     for bb in &func.blocks {
@@ -39,7 +46,19 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                 }
             }
         }
+        let mut next = 0;
         for (index, pair) in bb.insts.windows(2).enumerate() {
+            if index < next {
+                continue;
+            }
+            if let [Inst::BinOp { dst: address, op: Add | WrappingAdd, .. },
+                    Inst::Load { dst, addr, offset: 0, width }] = pair
+            {
+                if address == addr && uses[addr.0 as usize] == 1 && !func.value_types[dst.0 as usize].is_float() {
+                    fused[addr.0 as usize] = Some(Fusion::IndexedLoad { dst: *dst, width: *width });
+                }
+                continue;
+            }
             let [Inst::BinOp {
                 dst: prod,
                 op,
@@ -47,7 +66,7 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                 rhs: b,
             }, Inst::BinOp {
                 dst,
-                op: Add | WrappingAdd,
+                op: combine @ (Add | WrappingAdd | BitAnd | BitOr | BitXor),
                 lhs,
                 rhs,
             }] = pair
@@ -69,8 +88,9 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                     n.trailing_zeros()
                 }
                 (Shl | Shr, Some(Immediate(n @ 0..=63))) => n as u32,
-                (Mul | WrappingMul, _) => {
+                (Mul | WrappingMul, _) if matches!(combine, Add | WrappingAdd) => {
                     fused[prod.0 as usize] = Some(Fusion::Madd { dst: *dst, addend });
+                    next = index + 2;
                     continue;
                 }
                 _ => continue,
@@ -81,15 +101,19 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                     addr,
                     dst: result,
                     offset: 0,
-                    width: MemWidth::I64 | MemWidth::U64,
-                }) if addr == dst && !right && shift == 3 && uses[dst.0 as usize] == 1 => {
-                    Some(*result)
+                    width,
+                }) if addr == dst && matches!(combine, Add | WrappingAdd)
+                    && !right && shift == width.bytes().trailing_zeros()
+                    && !func.value_types[result.0 as usize].is_float() && uses[dst.0 as usize] == 1 => {
+                    Some((*result, *width))
                 }
                 _ => None,
             };
-            fused[prod.0 as usize] = Some(Fusion::ShiftedAdd {
+            next = index + 2 + usize::from(load.is_some());
+            fused[prod.0 as usize] = Some(Fusion::Shifted {
                 dst: *dst,
                 base: addend,
+                op: *combine,
                 right,
                 shift,
                 load,
@@ -112,12 +136,28 @@ pub(super) struct FnLayout {
 
 impl FnLayout {
     pub(super) fn build(func: &IrFunc, apple: bool) -> Result<Self, String> {
-        let mut allocation = allocate_with_immediates(func, GPRS, FPRS, is_immediate);
-        let fused = fusions(func, &allocation);
+        let mut allocation = allocate_with_temporaries(func, GPRS, FPRS, TEMP_GPRS, is_immediate);
+        let mut fused = fusions(func, &allocation);
         let exits = select::plan(func, &allocation, &fused);
+        for (bb, exit) in func.blocks.iter().zip(&exits) {
+            if !matches!(exit, select::Exit::Normal) {
+                continue;
+            }
+            let Some(&Inst::BinOp { dst, lhs, rhs, .. }) = bb.insts.last() else {
+                continue;
+            };
+            if let (Some(Fusion::Branch(cc @ (COND_EQ | COND_NE))), Some(Reg(reg)), Some(Immediate(0))) =
+                (fused[dst.0 as usize], allocation.location(lhs), allocation.location(rhs))
+            {
+                fused[dst.0 as usize] = Some(Fusion::ZeroBranch {
+                    reg: u32::from(reg),
+                    equal: cc == COND_EQ,
+                });
+            }
+        }
         let mut materialized: Vec<_> = fused.iter().map(Option::is_none).collect();
         for fusion in fused.iter().flatten() {
-            if let Fusion::ShiftedAdd {
+            if let Fusion::Shifted {
                 dst, load: Some(_), ..
             } = *fusion
             {

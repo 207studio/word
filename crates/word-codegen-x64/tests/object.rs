@@ -397,3 +397,94 @@ fn check_tools(elf: &[u8]) {
         }
     }
 }
+
+fn emitted_text(src: &str) -> Vec<u8> {
+    let obj = CodegenX64::compile_to_elf_object_bytes(&parse(src)).unwrap();
+    find(&sections(&obj, 1), ".text").data.clone()
+}
+
+#[test]
+fn pure_diamonds_select_signed_and_unsigned_values_without_jcc() {
+    let bounds = emitted_text(
+        r#"
+        pub extern "C" fn bounds(a: i64, b: i64, x: i64, y: i64) -> i64 {
+            let lo = x; let hi = y;
+            if a < b { lo = b + 1; } else { hi = a; }
+            ret lo - hi;
+        }"#,
+    );
+    let direct = emitted_text(
+        r#"
+        pub extern "C" fn direct(a: u64, b: u64, x: i64) -> i64 {
+            let z = x;
+            if a < b { z = 0; }
+            ret z;
+        }"#,
+    );
+    for (code, cc, count) in [(&bounds, 0x4c, 2), (&direct, 0x42, 1)] {
+        assert_eq!(
+            code.windows(2)
+                .filter(|w| w[0] == 0x0f && w[1] & !1 == cc)
+                .count(),
+            count
+        );
+        assert!(!code.windows(2).any(|w| matches!(w, [0x0f, 0x80..=0x8f])));
+    }
+}
+
+#[test]
+fn division_and_stores_remain_conditional() {
+    for stmt in ["x = a / b;", "out = a; x = b;"] {
+        let code = emitted_text(&format!(
+            r#"
+            pub extern "C" fn guarded(a: i64, b: i64, inout out: i64) -> i64 {{
+                let x = a;
+                if a < b {{ {stmt} }}
+                ret x;
+            }}"#
+        ));
+        assert!(code.windows(2).any(|w| matches!(w, [0x0f, 0x84 | 0x85])));
+        assert!(!code.windows(2).any(|w| matches!(w, [0x0f, 0x40..=0x4f])));
+    }
+}
+
+#[test]
+fn slice_loads_fold_only_integer_scales_and_keep_extension() {
+    for (ty, shift, opcode, wide) in [
+        ("i8", 0, &[0x0f, 0xbe][..], true),
+        ("u8", 0, &[0x0f, 0xb6], true),
+        ("i16", 1, &[0x0f, 0xbf], true),
+        ("u16", 1, &[0x0f, 0xb7], true),
+        ("i32", 2, &[0x63], true),
+        ("u32", 2, &[0x8b], false),
+        ("i64", 3, &[0x8b], true),
+        ("u64", 3, &[0x8b], true),
+    ] {
+        let code = emitted_text(&format!(
+            r#"
+            pub extern "C" fn read(view s: Slice<{ty}>, i: i64) -> {ty} {{ ret s[i]; }}"#
+        ));
+        assert!(
+            code.windows(opcode.len() + 3).any(|w| {
+                let sib = w.len() - 1;
+                w[0] & 0xf8 == if wide { 0x48 } else { 0x40 }
+                    && w[1..].starts_with(opcode)
+                    && w[sib - 1] & 0xc7 == 4
+                    && w[sib] >> 6 == shift
+                    && (w[sib] & 0x38 != 0x20 || w[0] & 2 != 0)
+            }),
+            "{ty}: {code:02x?}"
+        );
+    }
+}
+
+#[test]
+fn shared_scaled_index_stays_available_after_the_load() {
+    let code = emitted_text(
+        r#"
+        pub extern "C" fn shared(view s: Slice<i64>, i: i64) -> i64 {
+            ret s[i] ^ (i * 8);
+        }"#,
+    );
+    assert!(code.windows(3).any(|w| matches!(w, [0x6b, _, 8])));
+}

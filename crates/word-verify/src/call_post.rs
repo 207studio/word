@@ -462,6 +462,7 @@ impl<'a> Verifier<'a> {
 
         ExprInfo {
             lin: Some(LinExpr::var(ret_var)),
+            alloc_bytes: None,
             ty: Some(callee_ret_ty),
             slice_len: ret_slice_len,
             is_view: ret_is_view,

@@ -1,5 +1,5 @@
 use word_ir::regalloc::{Allocation, Location};
-use word_ir::{BlockId, Inst, IrBinOp, IrFunc, Terminator, ValueId};
+use word_ir::{BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator, ValueId};
 
 use crate::{enc_csel, enc_mov_reg, Fusion, X9, XZR};
 
@@ -44,6 +44,7 @@ fn arm(
                     rhs,
                 } if increment.is_none()
                     && args.contains(&dst)
+                    && matches!(func.value_types[dst.0 as usize], IrType::I64 | IrType::U64 | IrType::Usize)
                     && allocation.location(rhs) == Some(Location::Immediate(1)) =>
                 {
                     increment = Some((dst, lhs));
@@ -160,4 +161,43 @@ pub(super) fn plan(func: &IrFunc, allocation: &Allocation, fused: &[Option<Fusio
         }
     }
     exits
+}
+
+pub(super) fn order(func: &IrFunc, exits: &[Exit]) -> Vec<usize> {
+    let depth = word_ir::cfg::loop_depths(func);
+    let mut seen: Vec<_> = exits.iter().map(|exit| matches!(exit, Exit::Omit)).collect();
+    let mut order = Vec::with_capacity(seen.len());
+    let mut pending = Vec::new();
+    for start in 0..seen.len() {
+        pending.push(start);
+        while let Some(index) = pending.pop() {
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            order.push(index);
+            if let Exit::Select { target, .. } = exits[index] {
+                pending.push(target.0 as usize);
+                continue;
+            }
+            let bb = &func.blocks[index];
+            match bb.term {
+                Terminator::Jump { target, .. } => pending.push(target.0 as usize),
+                Terminator::Branch { then_bb, else_bb, .. } => {
+                    let (yes, no) = (then_bb.0 as usize, else_bb.0 as usize);
+                    let priority = |b: usize| {
+                        let target = &func.blocks[b];
+                        let continuing = matches!(target.term, Terminator::Jump { .. } | Terminator::Branch { .. });
+                        (depth[b], continuing, matches!(target.term, Terminator::Branch { .. }))
+                    };
+                    if priority(no) > priority(yes) {
+                        pending.extend([yes, no]);
+                    } else {
+                        pending.extend([no, yes]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    order
 }

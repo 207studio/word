@@ -325,7 +325,7 @@ fn register_compatible_but_different_argument_type_is_rejected() {
 }
 
 #[test]
-fn sret_keeps_the_original_storage_and_call() {
+fn sret_writes_directly_into_the_callers_storage() {
     let callee = make_func(
         vec![],
         IrRetTy::SRet(8),
@@ -369,7 +369,8 @@ fn sret_keeps_the_original_storage_and_call() {
         &empty_module(vec![caller, named(callee, 1, "make")]),
         &[vec![]],
     );
-    assert_eq!(calls(&opt), 1);
+    assert_eq!((calls(&opt), loads(&opt), stores(&opt)), (0, 0, 0));
+    assert!(opt.functions[0].slots.is_empty());
     assert_eq!(run(&opt, &[]), scalar(17));
 }
 
@@ -598,4 +599,353 @@ fn many_small_bodies_share_one_code_budget() {
     }
     assert_eq!(calls(&opt), 3);
     assert_eq!(count(&opt, |i| matches!(i, Inst::Intrinsic { .. })), 140);
+}
+
+fn sret_call(callee: u32, out: u32, args: &[u32]) -> Inst {
+    Inst::Call {
+        dst: None,
+        dst_len: None,
+        callee: FuncId(callee),
+        args: args.iter().copied().map(ValueId).collect(),
+        sret: Some(ValueId(out)),
+    }
+}
+
+fn finish() -> Terminator {
+    Terminator::Return {
+        val: None,
+        len: None,
+    }
+}
+
+fn option_match(zero: bool, forward: bool) -> IrModule {
+    let mut none = vec![
+        Inst::SRetAddr { dst: ValueId(1) },
+        constant(2, 1),
+        store(1, 2),
+    ];
+    if zero {
+        none.extend([
+            constant(3, 8),
+            bin(4, Add, 1, 3),
+            Inst::MemZero {
+                dst: ValueId(4),
+                size: 8,
+            },
+        ]);
+    }
+    let mut callee = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, vec![], branch(0, 1, &[], 2, &[])),
+            block(
+                1,
+                vec![
+                    Inst::SRetAddr { dst: ValueId(5) },
+                    constant(6, 0),
+                    store(5, 6),
+                    constant(7, 8),
+                    bin(8, Add, 5, 7),
+                    constant(9, 64),
+                    bin(10, Div, 9, 0),
+                    store(8, 10),
+                ],
+                finish(),
+            ),
+            block(2, none, finish()),
+        ],
+        vec![WORD, PTR, WORD, WORD, PTR, PTR, WORD, WORD, PTR, WORD, WORD],
+    );
+    callee.ret_ty = IrRetTy::SRet(16);
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[16],
+        vec![
+            block(
+                0,
+                vec![
+                    slot_addr(1),
+                    sret_call(1, 1, &[0]),
+                    load(2, 1),
+                    constant(3, 0),
+                    bin(4, Eq, 2, 3),
+                ],
+                branch(4, 1, &[], 2, &[]),
+            ),
+            block(
+                1,
+                vec![constant(5, 8), bin(6, Add, 1, 5), load(7, 6)],
+                ret(7),
+            ),
+            block(2, vec![], ret(2)),
+        ],
+        vec![WORD, PTR, WORD, WORD, IrType::Bool, WORD, PTR, WORD],
+    );
+    let mut functions = vec![caller];
+    if forward {
+        let mut wrapper = func(
+            &[WORD],
+            WORD,
+            &[],
+            vec![block(
+                0,
+                vec![Inst::SRetAddr { dst: ValueId(1) }, sret_call(2, 1, &[0])],
+                finish(),
+            )],
+            vec![WORD, PTR],
+        );
+        wrapper.ret_ty = IrRetTy::SRet(16);
+        functions.push(named(wrapper, 1, "forward"));
+    }
+    functions.push(named(callee, functions.len() as u32, "lookup"));
+    empty_module(functions)
+}
+
+#[test]
+fn forwarded_option_promotes_both_return_paths_without_speculating_division() {
+    for zero in [false, true] {
+        for forward in [false, true] {
+            let m = option_match(zero, forward);
+            let opt = check(&m, &unary_args(&EDGES));
+            assert_eq!(run(&opt, &[0]), scalar(1));
+            assert_eq!(run(&opt, &[-1]), scalar(-64));
+            assert_eq!(
+                (calls(&opt), loads(&opt), stores(&opt)),
+                (0, 0, 0),
+                "zero={zero} forward={forward}"
+            );
+            assert!(opt.functions[0].slots.is_empty());
+            assert_eq!(
+                count(&opt, |i| matches!(
+                    i,
+                    Inst::SRetAddr { .. } | Inst::MemZero { .. }
+                )),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unguarded_payload_read_cannot_take_a_dummy_value() {
+    let mut m = option_match(false, false);
+    m.functions[0].blocks[0].term = jump(1, &[]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(run(&opt, &[0]), scalar(0));
+    assert_eq!((loads(&opt), stores(&opt)), (1, 1));
+}
+
+#[test]
+fn an_overlapping_byte_write_invalidates_the_returned_payload() {
+    let mut m = option_match(true, false);
+    m.functions[0].blocks[1]
+        .insts
+        .insert(2, store_at(1, 9, 0, word_ir::MemWidth::U8));
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(run(&opt, &[1]), scalar(320));
+    assert!(loads(&opt) > 0);
+}
+
+#[test]
+fn an_sret_result_cannot_extend_the_lifetime_of_a_callee_slot() {
+    let caller = func(
+        &[],
+        WORD,
+        &[8],
+        vec![block(
+            0,
+            vec![slot_addr(0), sret_call(1, 0, &[]), load(1, 0), load(2, 1)],
+            ret(2),
+        )],
+        vec![PTR, PTR, WORD],
+    );
+    let mut callee = func(
+        &[],
+        WORD,
+        &[8],
+        vec![block(
+            0,
+            vec![
+                Inst::SRetAddr { dst: ValueId(0) },
+                slot_addr(1),
+                store(0, 1),
+            ],
+            finish(),
+        )],
+        vec![PTR, PTR],
+    );
+    callee.ret_ty = IrRetTy::SRet(8);
+    let m = empty_module(vec![caller, named(callee, 1, "escape")]);
+    let opt = check(&m, &[vec![]]);
+    assert_eq!(calls(&opt), 1);
+    assert!(run(&opt, &[]).is_err());
+}
+
+#[test]
+fn a_nested_private_result_is_consumed_before_reusing_the_frame() {
+    let mut m = option_match(false, false);
+    let mut lookup = m.functions.pop().unwrap();
+    lookup.id = FuncId(2);
+    let mut wrapper = m.functions.pop().unwrap();
+    wrapper.blocks[0].insts[1] = sret_call(2, 1, &[0]);
+    let m = empty_module(vec![unary_caller(), named(wrapper, 1, "unwrap"), lookup]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!((calls(&opt), loads(&opt), stores(&opt)), (0, 0, 0));
+}
+
+#[test]
+fn hot_getter_chain_has_priority_over_cold_siblings() {
+    let mut cold: Vec<_> = (1..=10).map(|v| call(v, 1, &[v - 1])).collect();
+    cold.push(constant(11, 0));
+    let mut types = vec![WORD; 19];
+    types[14] = IrType::Bool;
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, cold, jump(1, &[11, 11])),
+            param_block(
+                1,
+                &[(12, WORD), (13, WORD)],
+                vec![bin(14, Lt, 12, 10)],
+                branch(14, 2, &[], 3, &[]),
+            ),
+            block(
+                2,
+                vec![
+                    call(15, 2, &[12]),
+                    bin(16, WrappingAdd, 13, 15),
+                    constant(17, 1),
+                    bin(18, Add, 12, 17),
+                ],
+                jump(1, &[18, 16]),
+            ),
+            block(3, vec![], ret(13)),
+        ],
+        types,
+    );
+    let cold = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, (1..=20).map(|v| print(0, v)).collect(), ret(0))],
+        vec![WORD; 21],
+    );
+    let wrapper = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, vec![call(1, 3, &[0])], ret(1))],
+        vec![WORD; 2],
+    );
+    let leaf = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(
+            0,
+            vec![constant(1, 5), bin(2, WrappingAdd, 0, 1)],
+            ret(2),
+        )],
+        vec![WORD; 3],
+    );
+    let m = empty_module(vec![
+        caller,
+        named(cold, 1, "cold"),
+        named(wrapper, 2, "get"),
+        named(leaf, 3, "read"),
+    ]);
+    let mut opt = m.clone();
+    optimize_and_verify(&mut opt);
+    for n in [0, 1, 4] {
+        assert_eq!(run(&m, &[n]), run(&opt, &[n]));
+    }
+    assert!(calls(&opt) > 0);
+    assert_eq!(
+        count(&opt, |i| matches!(
+            i,
+            Inst::Call {
+                callee: FuncId(1),
+                ..
+            }
+        )),
+        calls(&opt)
+    );
+}
+
+#[test]
+fn an_aggregate_argument_aliasing_the_output_observes_the_first_write() {
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[24],
+        vec![block(
+            0,
+            vec![
+                slot_addr(1),
+                store(1, 0),
+                sret_call(1, 1, &[1]),
+                load_at(2, 1, 8, word_ir::MemWidth::I64),
+            ],
+            ret(2),
+        )],
+        vec![WORD, PTR, WORD],
+    );
+    let mut callee = func(
+        &[PTR],
+        WORD,
+        &[],
+        vec![block(
+            0,
+            vec![
+                Inst::SRetAddr { dst: ValueId(1) },
+                constant(2, 27),
+                store(1, 2),
+                load(3, 0),
+                store_at(1, 8, 3, word_ir::MemWidth::I64),
+            ],
+            finish(),
+        )],
+        vec![PTR, PTR, WORD, WORD],
+    );
+    aggregate(&mut callee);
+    callee.ret_ty = IrRetTy::SRet(24);
+    let m = empty_module(vec![caller, named(callee, 1, "alias")]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(calls(&opt), 0);
+    assert_eq!(run(&opt, &[-1]), scalar(27));
+}
+
+#[test]
+fn undersized_result_storage_keeps_the_faulting_call() {
+    let mut m = option_match(true, false);
+    m.functions[0].slots[0].size = 8;
+    m.functions[0].blocks.truncate(1);
+    m.functions[0].blocks[0].term = ret(2);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(calls(&opt), 1);
+    assert!(run(&opt, &[1]).is_err());
+}
+
+#[test]
+fn merged_result_addresses_keep_the_call_until_capacity_is_known() {
+    let mut m = option_match(true, false);
+    m.functions[0] = func(
+        &[WORD],
+        WORD,
+        &[16, 8],
+        vec![
+            block(0, vec![addr_of(1, 0), addr_of(2, 1)], branch(0, 1, &[1], 1, &[2])),
+            param_block(1, &[(3, PTR)], vec![sret_call(1, 3, &[0]), load(4, 3)], ret(4)),
+        ],
+        vec![WORD, PTR, PTR, PTR, WORD],
+    );
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(calls(&opt), 1);
+    assert_eq!(run(&opt, &[1]), scalar(0));
+    assert!(run(&opt, &[0]).is_err());
 }

@@ -50,6 +50,7 @@ pub(crate) fn single_var(value: &LinExpr) -> Option<&str> {
 #[derive(Debug, Clone)]
 pub(crate) struct ExprInfo {
     pub(crate) lin: Option<LinExpr>,
+    pub(crate) alloc_bytes: Option<LinExpr>,
     pub(crate) ty: Option<Type>,
     pub(crate) slice_len: Option<LinExpr>,
     pub(crate) is_view: bool,
@@ -73,6 +74,7 @@ impl ExprInfo {
     pub(crate) fn none() -> Self {
         Self {
             lin: None,
+            alloc_bytes: None,
             ty: None,
             slice_len: None,
             is_view: false,
@@ -90,6 +92,7 @@ impl ExprInfo {
     pub(crate) fn with_lin(lin: LinExpr, ty: Type) -> Self {
         Self {
             lin: Some(lin),
+            alloc_bytes: None,
             ty: Some(ty),
             slice_len: None,
             is_view: false,
@@ -107,6 +110,7 @@ impl ExprInfo {
     pub(crate) fn with_ty(ty: Type) -> Self {
         Self {
             lin: None,
+            alloc_bytes: None,
             ty: Some(ty),
             slice_len: None,
             is_view: false,
@@ -315,6 +319,15 @@ impl VerifyState {
         view.var_types = self.var_types.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         view.ssa_map = self.ssa_map.iter().filter(|(k, _)| allowed(k)).map(|(k, v)| (k.clone(), v.clone())).collect();
         view
+    }
+
+    pub(crate) fn release_buffer(&mut self, buf: &str) {
+        if let Some(aliases) = self.slice_buf_origin.get(buf).cloned() {
+            for alias in aliases {
+                self.mark_buf_freed(&alias);
+            }
+        }
+        self.mark_buf_freed(buf);
     }
 
     pub(crate) fn mark_buf_freed(&mut self, buf: &str) {

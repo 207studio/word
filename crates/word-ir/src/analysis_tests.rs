@@ -88,6 +88,27 @@ fn distinct(alloc: &Allocation, values: &[u32]) {
 }
 
 #[test]
+fn temporaries_do_not_cross_call_boundaries_or_clobber_arguments() {
+    let mut f = function(&[I64; 6], vec![ret()]);
+    f.params.push(IrParam::Scalar { name: "x".into(), val: V(0), ty: I64 });
+    f.blocks[0].insts = vec![
+        constant(1, I64),
+        add(2, 0, 1),
+        constant(3, I64),
+        Inst::Call { dst: Some(V(4)), dst_len: None, callee: FuncId(1), args: vec![V(3)], sret: None },
+        add(5, 2, 4),
+    ];
+    let a = crate::regalloc::allocate_with_temporaries(&f, &[19, 20, 21], &[], &[0, 1], |_| false);
+    assert_eq!(a.spills, 0);
+    for i in [0, 2, 3, 4] {
+        assert!(matches!(a.location(V(i)), Some(Reg(19..=21))));
+    }
+    distinct(&a, &[2, 3, 4]);
+    assert!(matches!(a.location(V(1)), Some(Reg(0..=1))));
+    assert_eq!(a.used_gprs, [19, 20, 21]);
+}
+
+#[test]
 fn diamond_uses_block_indices_and_excludes_dead_incoming_edges() {
     let func = function(
         &[Bool],

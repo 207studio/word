@@ -19,7 +19,7 @@ fn int_bounds_f64(ty: IrType) -> Option<(f64, f64)> {
 
 impl CodegenX64 {
     pub(super) fn emit_rbp_operand(&mut self, reg: u8, disp: i32) {
-        self.emit_address(reg, super::RBP, disp);
+        self.emit_address(reg, super::RBP, None, disp);
     }
 
     pub(super) fn emit_movq_xmm_rbp(&mut self, xmm: u8, disp: i32) {
@@ -209,7 +209,7 @@ impl CodegenX64 {
         }
     }
 
-    fn emit_address(&mut self, reg: u8, base: Reg, disp: i32) {
+    fn emit_address(&mut self, reg: u8, base: Reg, index: Option<(Reg, u8)>, disp: i32) {
         let mode = if disp == 0 && base.code != 5 {
             0
         } else if i8::try_from(disp).is_ok() {
@@ -217,9 +217,16 @@ impl CodegenX64 {
         } else {
             0x80
         };
-        self.emit(&[mode | (reg << 3) | base.code]);
-        if base.code == 4 {
-            self.emit(&[0x24]);
+        if let Some((index, shift)) = index {
+            self.emit(&[
+                mode | (reg << 3) | 4,
+                (shift << 6) | (index.code << 3) | base.code,
+            ]);
+        } else {
+            self.emit(&[mode | (reg << 3) | base.code]);
+            if base.code == 4 {
+                self.emit(&[0x24]);
+            }
         }
         if mode == 0x40 {
             self.emit(&[disp as u8]);
@@ -236,15 +243,38 @@ impl CodegenX64 {
         base: Reg,
         disp: i32,
     ) {
-        let rex_byte = super::rex(wide, reg.ext, false, base.ext);
+        self.emit_memory(wide, opcode, reg, base, None, disp);
+    }
+
+    fn emit_memory(
+        &mut self,
+        wide: bool,
+        opcode: &[u8],
+        reg: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        disp: i32,
+    ) {
+        let rex_byte = super::rex(wide, reg.ext, index.is_some_and(|(r, _)| r.ext), base.ext);
         if rex_byte != 0x40 || (opcode == [0x88] && reg.code >= 4) {
             self.emit(&[rex_byte]);
         }
         self.emit(opcode);
-        self.emit_address(reg.code, base, disp);
+        self.emit_address(reg.code, base, index, disp);
     }
 
     pub(super) fn emit_load_reg_disp(&mut self, dst: Reg, base: Reg, disp: i32, width: MemWidth) {
+        self.emit_load(dst, base, None, disp, width);
+    }
+
+    pub(super) fn emit_load(
+        &mut self,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        disp: i32,
+        width: MemWidth,
+    ) {
         let (wide, opcode): (bool, &[u8]) = match width {
             MemWidth::I8 => (true, &[0x0f, 0xbe]),
             MemWidth::U8 => (true, &[0x0f, 0xb6]),
@@ -254,7 +284,7 @@ impl CodegenX64 {
             MemWidth::U32 | MemWidth::F32 => (false, &[0x8b]),
             MemWidth::I64 | MemWidth::U64 | MemWidth::F64 => (true, &[0x8b]),
         };
-        self.emit_mem_operand(wide, opcode, dst, base, disp);
+        self.emit_memory(wide, opcode, dst, base, index, disp);
     }
 
     pub(super) fn emit_store_reg_disp(&mut self, base: Reg, disp: i32, src: Reg, width: MemWidth) {

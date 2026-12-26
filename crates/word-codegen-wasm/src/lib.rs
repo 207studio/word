@@ -306,6 +306,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     };
 
     let heap = if used_helpers.contains_key(&IntrinsicKind::MemAlloc)
+        || used_helpers.contains_key(&IntrinsicKind::MemRealloc)
         || used_helpers.contains_key(&IntrinsicKind::MemFree)
     {
         let data_end = i32::try_from(data_buf.len())

@@ -1251,6 +1251,7 @@ impl Mono<'_> {
         let mut first_template = None;
         for (j, a) in args.iter().enumerate() {
             let want = match (callee, j) {
+                ("mem.realloc", _) => Some(Type::I64),
                 ("slice.store_u8" | "mem.store_u8", 2) => Some(Type::U8),
                 ("slice.set", 2) => element(first.as_ref()),
                 ("mem.put", 2) => type_arg.cloned(),

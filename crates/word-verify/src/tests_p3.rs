@@ -30,6 +30,73 @@ fn rejects(src: &str, code: &str) {
 
 const ALLOC: &str = "let p = mem.alloc(64); let s = slice.from_buf(p, 0, 64);";
 
+#[test]
+fn realloc_checks_capabilities_sizes_and_targets() {
+    let body = "let p = mem.alloc(32); let q = mem.realloc(p, 32, 16); mem.store_i64(q, 8, 4); mem.free(q, 16)";
+    let program = format!("fn f() eff {{ mem, raw_mem }} {{ {body} }}");
+    ok(&program);
+    rejects(&format!("fn f() eff {{ mem }} {{ {body} }}"), "E_EFFECT_DENIED");
+    rejects(&program.replace("32, 16", "31, 16"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&program.replace("32, 16", "32, 0"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&program.replace("q, 8,", "q, 9,"), "E_MEM_BOUNDS_UNPROVEN");
+    rejects(&program.replace("32, 16", "32"), "E_ARITY_MISMATCH");
+    for args in ["n, 32, 16", "p, n, 16", "p, 32, n"] {
+        let src = format!("fn f(n: u8) eff {{ mem, raw_mem }} {{ let p = mem.alloc(32); let q = mem.realloc({args}); }}");
+        rejects(&src, "E_TYPE_MISMATCH");
+    }
+    assert!(diags_for(&program, "baremetal-x64").iter().any(|d| d.code == "E_TARGET_UNSUPPORTED"));
+}
+
+#[test]
+fn realloc_consumes_the_old_allocation_and_its_borrows() {
+    for tail in [
+        "mem.free(p, 64)",
+        "mem.free(alias, 64)",
+        "let bad = mem.realloc(p, 64, 24)",
+        "let bad = mem.load_i64(p, 0)",
+        "let bad = slice.load_u8(s, 0)",
+    ] {
+        rejects(&format!("fn f() eff {{ mem, raw_mem }} {{ {ALLOC} let alias = p; let q = mem.realloc(p, 64, 16); {tail} }}"), "E_USE_AFTER_FREE");
+    }
+    ok(&format!("fn f() eff {{ mem, raw_mem }} {{ {ALLOC} p = mem.realloc(p, 64, 8); mem.free(p, 8) }}"));
+    rejects(&format!("fn f() eff {{ mem, raw_mem }} {{ {ALLOC} p = mem.realloc(p, 64, 8); let bad = slice.load_u8(s, 0) }}"), "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn realloc_loop_retains_the_new_owner_and_kills_previous_aliases() {
+    let source = "fn f() eff { mem, raw_mem } {
+        let p = mem.alloc(8); let q = mem.alloc(8);
+        let s = slice.from_buf(p, 0, 8); let before = p;
+        mem.store_i64(p, 0, q);
+        let i = 0;
+        while i < 3 inv i >= 0 && i <= 3 dec 3 - i {
+            p = mem.realloc(p, 8, 8);
+            i = i + 1;
+        }
+        let r = mem.load_i64(p, 0);
+        mem.free(r, 8);
+        mem.free(p, 8);
+    }";
+    ok(source);
+    for extra in ["mem.free(before, 8)", "mem.free(q, 8)", "let x = slice.load_u8(s, 0)"] {
+        rejects(&source.replace("mem.free(p, 8)", extra), "E_USE_AFTER_FREE");
+    }
+    rejects(&source.replace("p = mem.realloc", "let other = mem.realloc"), "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn realloc_preserves_pointer_provenance_and_consumption_across_calls() {
+    let grow = "fn grow(p: i64) -> i64 eff { mem, raw_mem } { ret mem.realloc(p, 8, 32) }";
+    rejects(&format!("{grow} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); let q = grow(p); mem.free(p, 8) }}"), "E_USE_AFTER_FREE");
+    rejects("fn f() eff { mem, raw_mem } {
+        let p = mem.alloc(8); let q = mem.alloc(8);
+        mem.store_i64(p, 0, q);
+        let r = mem.realloc(p, 8, 16);
+        let s = mem.load_i64(r, 0);
+        mem.free(q, 8); mem.free(s, 8);
+    }", "E_USE_AFTER_FREE");
+}
+
 fn h1(decls: &str, ret: &str, body: &str) {
     let src = format!("{decls} fn f(c: bool) {ret} eff {{ mem }} {{ {ALLOC} {body} }}");
     rejects(&src, "E_USE_AFTER_FREE");

@@ -422,7 +422,7 @@ fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
     Some(match callee {
         "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
         | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64" | "hw.rdtsc"
-        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc"
+        | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len" | "mem.alloc" | "mem.realloc"
         | "mem.load_i64" | "mem.load_u64" | "mem.size_of" | "atomic.load" | "atomic.cas"
         | "atomic.fetch_add" | "thread.join" | "os.argc" | "os.env_len" | "os.exec_sh"
         | "os.syscall6" | "fs.read" | "fs.write" | "fs.close" | "net.send" | "net.recv"

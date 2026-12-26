@@ -1,0 +1,366 @@
+mod harness;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::Instant;
+
+use word_ir_lower::OptLevel;
+use word_pkg::{ManifestFile, ResolvedWorkspace};
+use word_verify::Diagnostic;
+
+use crate::json::{
+    diag_to_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
+    wants_agent_format,
+};
+use crate::link::{host_target, take_std_flag};
+use crate::pipeline::Lowerable;
+use crate::{load, load_program_with_imports, single, ws, LoadError};
+use harness::{Suite, DISPATCH};
+
+pub const USAGE: &str =
+    "<file.word|dir> [--filter=<substr>] [--release] [--std=DIR] [--format=agent|human]";
+
+struct Options<'a> {
+    target: &'static str,
+    std: Option<&'a Path>,
+    filter: &'a str,
+    opt: OptLevel,
+}
+
+pub fn command(args: &[String]) {
+    let agent = wants_agent_format(args, false);
+    let usage = |message: &str| -> ! {
+        emit_error(
+            agent,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            message,
+            Some(&format!("wordc test {USAGE}")),
+        );
+        process::exit(2)
+    };
+    let (args, std) = take_std_flag(args);
+    let mut path = None;
+    let mut filter = "";
+    let mut opt = OptLevel::Fast;
+    for arg in &args {
+        match arg.as_str() {
+            "--release" => opt = OptLevel::Release,
+            "--format=agent" | "--json" | "--format=human" => (),
+            value if value.starts_with("--filter=") => filter = &value["--filter=".len()..],
+            value if !value.starts_with('-') && path.is_none() => path = Some(Path::new(value)),
+            _ => usage(&format!("unexpected argument '{arg}'")),
+        }
+    }
+    let Some(path) = path else {
+        usage("missing test file or directory")
+    };
+    let Some(target) = host_target() else {
+        usage("native tests are unsupported on this host")
+    };
+    let options = Options {
+        target,
+        filter,
+        opt,
+        std: std.as_deref(),
+    };
+    let mut report = Report::default();
+    if let Err(e) = options.run(path, &mut report) {
+        report.errors.push(format!("{}: {e}", path.display()));
+    }
+    process::exit(report.print(agent));
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+fn project_root(path: &Path) -> Result<Option<PathBuf>> {
+    let mut package = None;
+    for dir in path.ancestors().skip(usize::from(path.is_file())) {
+        let manifest = dir.join("Word.toml");
+        match fs::symlink_metadata(&manifest) {
+            Ok(_) => {
+                let parsed = ManifestFile::load(&manifest).map_err(|e| e.to_string())?;
+                if parsed.workspace.is_some() {
+                    return Ok(Some(dir.to_owned()));
+                }
+                package.get_or_insert_with(|| dir.to_owned());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(package)
+}
+
+impl Options<'_> {
+    fn run(&self, path: &Path, report: &mut Report) -> Result<()> {
+        if path.is_symlink() {
+            return Err("test input must not be a symlink".into());
+        }
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        if !path.is_dir() && !(path.is_file() && path.extension().is_some_and(|x| x == "word")) {
+            return Err("expected a regular .word file or directory".into());
+        }
+        match project_root(&path)? {
+            Some(root) => self.project(&root, &path, report),
+            None if path.is_dir() => self.directory(&path, report),
+            None => self.file(&path, report),
+        }
+    }
+
+    fn directory(&self, dir: &Path, report: &mut Report) -> Result<()> {
+        let mut entries = BTreeSet::new();
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir()
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("target" | ".git" | ".wordcache")
+                )
+                || kind.is_file() && entry.path().extension().is_some_and(|x| x == "word")
+            {
+                entries.insert(entry.path());
+            }
+        }
+        for path in entries {
+            let result = if path.is_file() {
+                self.file(&path, report)
+            } else {
+                match fs::symlink_metadata(path.join("Word.toml")) {
+                    Ok(_) => self.project(&path, &path, report),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.directory(&path, report)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            if let Err(e) = result {
+                report.errors.push(format!("{}: {e}", path.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn project(&self, root: &Path, path: &Path, report: &mut Report) -> Result<()> {
+        let loaded = load::workspace(root, self.target, self.std).map_err(|e| e.to_string())?;
+        self.workspace(loaded.ws, path, report)
+    }
+
+    fn file(&self, path: &Path, report: &mut Report) -> Result<()> {
+        let file = path.to_str().ok_or("non-UTF-8 source path")?;
+        let start = Instant::now();
+        if let Some(loaded) =
+            load::single_file(file, self.target, self.std).map_err(|e| e.to_string())?
+        {
+            return self.workspace(loaded.ws, path, report);
+        }
+        let (mut program, map) = load_program_with_imports(file).map_err(load_error)?;
+        let suite = Suite::discover(&program, "", self.filter, |id| id == 0)?;
+        if let Some(suite) = &suite {
+            program.functions.push(suite.dispatch.clone());
+        }
+        let req = single::Request {
+            file,
+            target: self.target,
+            std_dir: self.std,
+            use_cache: false,
+            link: true,
+            export_pub: false,
+        };
+        let checked = match single::check_plain(&req, program, map, start) {
+            Ok(checked) => checked,
+            Err(single::Failure::Load(e)) => return Err(load_error(e)),
+            Err(single::Failure::Rejected { diagnostics, .. }) => {
+                report.diagnostics.extend(diagnostics);
+                return Ok(());
+            }
+        };
+        if let Some(suite) = suite {
+            let unit = Lowerable::verified(&checked.program, checked.hir.as_ref());
+            suite.run(unit, self.target, self.opt, file, report)?;
+        }
+        Ok(())
+    }
+
+    fn workspace(
+        &self,
+        mut workspace: ResolvedWorkspace,
+        path: &Path,
+        report: &mut Report,
+    ) -> Result<()> {
+        let mut suites = Vec::new();
+        let mut selected = BTreeSet::new();
+        for (name, krate) in &mut workspace.crates {
+            let mut files = BTreeSet::new();
+            for (id, file) in &krate.source_files {
+                let file = file.canonicalize().map_err(|e| e.to_string())?;
+                if file.starts_with(path) {
+                    files.insert(*id);
+                }
+            }
+            if files.is_empty() || !workspace.graph.crate_supports_target(name, self.target) {
+                continue;
+            }
+            let deps = workspace
+                .graph
+                .transitive_closure(name)
+                .map_err(|e| e.to_string())?;
+            if let Some(dep) = deps
+                .iter()
+                .find(|d| !workspace.graph.crate_supports_target(d, self.target))
+            {
+                return Err(format!("crate '{dep}' does not support {}", self.target));
+            }
+            selected.extend(deps.iter().cloned());
+            let prefix = format!("{}__", krate.ident);
+            if let Some(suite) = Suite::discover(&krate.own_program, &prefix, self.filter, |id| {
+                files.contains(&id)
+            })? {
+                krate.verify_program.functions.push(suite.dispatch.clone());
+                suites.push((name.clone(), deps, suite));
+            }
+        }
+        if selected.is_empty() {
+            return Err(format!("no project sources selected for {}", self.target));
+        }
+        let order: Vec<_> = workspace
+            .graph
+            .topo_order
+            .iter()
+            .filter(|k| selected.contains(*k))
+            .cloned()
+            .collect();
+        let summary =
+            ws::verify_workspace_crates(&workspace, &order, self.target, ws::default_jobs(), false);
+        let mut rejected = BTreeSet::new();
+        for result in summary.results {
+            if !result.diagnostics.is_empty() {
+                rejected.insert(result.crate_name);
+                report.diagnostics.extend(result.diagnostics);
+            }
+        }
+        for (name, deps, suite) in suites {
+            if deps.iter().any(|dep| rejected.contains(dep)) {
+                continue;
+            }
+            let mut linked = workspace
+                .linked_program(&name, self.target)
+                .map_err(|e| e.to_string())?;
+            linked.functions.push(suite.dispatch.clone());
+            word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
+            let source = if path.is_file() {
+                path.display().to_string()
+            } else {
+                format!("{}::{name}", path.display())
+            };
+            if let Err(e) = suite.run(
+                Lowerable::unshared(&linked),
+                self.target,
+                self.opt,
+                &source,
+                report,
+            ) {
+                report.errors.push(format!("{source}: {e}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn load_error(error: LoadError) -> String {
+    match error {
+        LoadError::Io { message, .. } => message,
+        LoadError::Parse { file, message } => format!("[E_PARSE] {file}: {message}"),
+        LoadError::Pkg(e) => e.to_string(),
+    }
+}
+
+struct Outcome {
+    source: String,
+    name: String,
+    duration_us: u128,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Report {
+    tests: Vec<Outcome>,
+    diagnostics: Vec<Diagnostic>,
+    errors: Vec<String>,
+}
+
+impl Report {
+    fn print(&self, agent: bool) -> i32 {
+        let failed = self
+            .tests
+            .iter()
+            .filter(|test| test.error.is_some())
+            .count();
+        let passed = self.tests.len() - failed;
+        let rejected = !self.diagnostics.is_empty() || !self.errors.is_empty();
+        let ok = failed == 0 && !rejected;
+        if agent {
+            let tests: Vec<_> = self.tests.iter().map(|test| {
+                let status = if test.error.is_none() { "passed" } else { "failed" };
+                format!(r#"{{"source": {}, "name": {}, "status": "{status}", "duration_us": {}, "stdout": {}, "stderr": {}, "error": {}}}"#,
+                    json_str(&test.source), json_str(&test.name), test.duration_us, json_str(&test.stdout), json_str(&test.stderr), json_opt_str(test.error.as_deref()))
+            }).collect();
+            let diagnostics: Vec<_> = self.diagnostics.iter().map(diag_to_json).collect();
+            let status = if rejected {
+                "rejected"
+            } else if ok {
+                "passed"
+            } else {
+                "failed"
+            };
+            println!(
+                r#"{{"ok": {ok}, "status": "{status}", "passed": {passed}, "failed": {failed}, "tests": [{}], "diagnostics": [{}], "errors": {}}}"#,
+                tests.join(", "),
+                diagnostics.join(", "),
+                json_str_array(self.errors.iter().map(String::as_str))
+            );
+        } else {
+            for test in &self.tests {
+                let status = if test.error.is_none() { "PASS" } else { "FAIL" };
+                println!(
+                    "{status} {}::{} ({}µs)",
+                    test.source, test.name, test.duration_us
+                );
+                if !test.stdout.is_empty() {
+                    println!("{}", test.stdout.trim_end_matches('\n'));
+                }
+                if !test.stderr.is_empty() {
+                    eprintln!("{}", test.stderr.trim_end_matches('\n'));
+                }
+                if let Some(error) = &test.error {
+                    eprintln!("{}: {error}", test.name);
+                }
+            }
+            for d in &self.diagnostics {
+                emit_human_diag(d);
+            }
+            for error in &self.errors {
+                eprintln!("error: {error}");
+            }
+            println!("{passed} passed, {failed} failed");
+        }
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+        {
+            3
+        } else {
+            i32::from(!ok)
+        }
+    }
+}

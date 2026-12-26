@@ -246,3 +246,57 @@ fn bsearch_guard_proves_only_the_taken_distance_nonnegative() {
     assert_eq!(binops(&opt), vec![Lt, Sub, Shr, Sub, Div]);
     assert!(run(&opt, &[i64::MIN, i64::MAX]).is_err());
 }
+
+#[test]
+fn dominated_signed_distance_and_remainder_keep_the_overflow_guard() {
+    let m = empty_module(vec![func(
+        &[WORD, WORD],
+        WORD,
+        &[],
+        vec![
+            block(
+                0,
+                vec![constant(2, 8), bin(3, Gt, 0, 1)],
+                branch(3, 3, &[], 1, &[]),
+            ),
+            block(1, vec![], branch(0, 2, &[], 3, &[])),
+            block(
+                2,
+                vec![
+                    bin(4, Sub, 1, 0),
+                    bin(5, Div, 4, 2),
+                    bin(6, Mod, 4, 2),
+                    bin(7, BitXor, 5, 6),
+                ],
+                ret(7),
+            ),
+            block(3, vec![bin(8, Mod, 0, 2)], ret(8)),
+        ],
+        vec![WORD, WORD, WORD, IrType::Bool, WORD, WORD, WORD, WORD, WORD],
+    )]);
+    let opt = check(&m, &binary_args(&EDGES, &EDGES));
+    assert_eq!(binops(&opt), vec![Gt, Sub, Shr, BitAnd, BitXor, Mod]);
+    assert!(run(&opt, &[i64::MIN, i64::MAX]).is_err());
+}
+
+#[test]
+fn a_signed_lower_bound_applies_only_inside_the_guard() {
+    let m = empty_module(vec![func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(
+                0,
+                vec![constant(1, 0), constant(2, 4), bin(3, Ge, 0, 1)],
+                branch(3, 1, &[], 2, &[]),
+            ),
+            block(1, vec![bin(4, Mod, 0, 2)], ret(4)),
+            block(2, vec![bin(5, Mod, 0, 2)], ret(5)),
+        ],
+        vec![WORD, WORD, WORD, IrType::Bool, WORD, WORD],
+    )]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(binops(&opt), vec![Ge, BitAnd, Mod]);
+    assert_eq!(run(&opt, &[-1]), scalar(-1));
+}

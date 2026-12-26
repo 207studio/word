@@ -500,6 +500,18 @@ const GROUPS: &[Group] = &[
                 mem.free(p, 16);
                 ret n;
             }
+            pub fn resize() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(16);
+                mem.store_i64(p, 0, 42);
+                mem.store_i64(p, 8, 99);
+                let q = mem.realloc(p, 16, 131081);
+                let before = mem.load_i64(q, 8) + mem.load_i64(q, 131073);
+                let r = mem.realloc(q, 131081, 8);
+                let s = mem.realloc(r, 8, 16);
+                let after = mem.load_i64(s, 0) + mem.load_i64(s, 8);
+                mem.free(s, 16);
+                ret before + after;
+            }
             pub fn grow() -> i64 eff { mem, raw_mem } {
                 let i: i64 = 0;
                 let sum: i64 = 0;
@@ -518,6 +530,7 @@ const GROUPS: &[Group] = &[
             ("sizes", 40108),
             ("aggregate", 737),
             ("overlap", 11234),
+            ("resize", 141),
             ("grow", 190),
         ],
     },
@@ -1089,6 +1102,7 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
         ("io.print_i64", "io.print_i64(1);", HOSTED),
         ("clock.now_ns", "let t = clock.now_ns();", HOSTED),
         ("mem.alloc/free", "let p = mem.alloc(8); mem.free(p, 8);", &[Baremetal]),
+        ("mem.realloc", "let q = mem.realloc(4096, 8, 24);", &[Baremetal]),
         ("mem.put/copy/take", "mem.put::<i64>(4096, 0, 1); let a = mem.copy::<i64>(4096, 0); let b = mem.take::<i64>(4096, 8);", NONE),
         ("mem.place", "let a = mem.place::<Pair>(4096, 0).a;", NONE),
         ("mem.slice", "let s = mem.slice::<u8>(4096, 0, 4); let a = s[0];", NONE),

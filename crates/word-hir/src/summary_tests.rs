@@ -29,6 +29,21 @@ fn kill_frees(body: &str) -> Vec<usize> {
 }
 
 #[test]
+fn putting_an_owner_transfers_it_and_preserves_its_provenance() {
+    let src = format!("{D}
+        fn put(dst: i64, own value: D) eff {{ mem, raw_mem }} {{ mem.put::<D>(dst, 0, value); }}
+        fn add(dst: i64, p: i64) eff {{ mem, raw_mem }} {{ mem.put::<D>(dst, 0, mk(p)); }}
+        fn pop(dst: i64) eff {{ mem, raw_mem }} {{ let d = mem.take::<D>(dst, 0); }}
+        fn both(dst: i64, p: i64) eff {{ mem, raw_mem }} {{ add(dst, p); pop(dst); }}");
+    for name in ["put", "add"] {
+        let s = summary(&src, name);
+        assert!(s.frees_params.is_empty(), "{s:?}");
+        assert!(s.memory.stores[&0].contains(&MemorySource::Param(1)));
+    }
+    assert!(summary(&src, "both").frees_params.contains(&1));
+}
+
+#[test]
 fn inferred_call_result_local_is_dropped() {
     assert_eq!(kill_frees("let d = mk(p); ret 0;"), [0]);
 }
@@ -549,10 +564,25 @@ fn self_embedding_values_terminate() {
 }
 
 #[test]
+fn realloc_transfers_contents_and_revokes_the_previous_owner() {
+    assert!(regrow("b.ptr = mem.realloc(b.ptr, 16, 32); ret 0;"));
+    let s = summary("fn resize(p: i64, stored: i64) -> i64 eff { mem, raw_mem } {
+        mem.store_i64(p, 0, stored);
+        let q = mem.realloc(p, 8, 32);
+        mem.free(mem.load_i64(q, 0), 8);
+        ret q;
+    }", "resize");
+    assert_eq!(s.frees_params, BTreeSet::from([0, 1]));
+    assert!(s.returns_params.is_empty());
+    let inferred = summary("fn resize(p: i64) -> i64 { ret mem.realloc(p, 8, 32); }", "resize");
+    assert_eq!(inferred.direct_effects, BTreeSet::from(["mem".into(), "raw_mem".into()]));
+}
+
+#[test]
 fn every_memory_intrinsic_has_an_explicit_rule() {
     use crate::memory::{mem_rule, MemRule};
     for name in [
-        "mem.size_of", "mem.alloc", "mem.free", "mem.slice", "mem.place", "mem.take", "mem.copy", "mem.put",
+        "mem.size_of", "mem.alloc", "mem.realloc", "mem.free", "mem.slice", "mem.place", "mem.take", "mem.copy", "mem.put",
         "mem.load_u8", "mem.load_i64", "mem.load_u64", "mem.store_u8", "mem.store_i64", "mem.store_u64",
         "mem.move_bytes", "atomic.load", "atomic.store", "atomic.cas", "atomic.fetch_add",
     ] {

@@ -1,0 +1,175 @@
+use std_core::*;
+use std_collections::*;
+
+fn test_vector() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    xs.push(4);
+    vec_push(xs, 8);
+    if xs.len() != 2 || xs.get(0) != 4 { ret 1; }
+    xs.set(1, 9);
+    if slice.len(xs.as_slice()) != 2 || vec_get(xs, 1) != 9 { ret 2; }
+    if option_is_some(xs.try_get(2)) { ret 3; }
+    if option_unwrap_or(xs.pop(), 0) != 9 { ret 4; }
+    xs.clear();
+    if xs.is_empty() == false { ret 5; }
+    ret 0;
+}
+
+fn test_strings() -> i64 eff { mem } {
+    let name: String = string_new();
+    name.push_str(slice.from_str("id"));
+    name.push_byte(61);
+    name.push_i64(42);
+    if name.len() != 5 || slice.len(name.as_slice()) != 5 { ret 1; }
+    let copy = name.clone();
+    let names: Vec<String> = vec_new();
+    names.push(name);
+    if string_eq_bytes(names.at(0), slice.from_str("id=42")) == false { ret 2; }
+    match names.pop() {
+        Option::Some(s) => {
+            s.clear();
+            if copy.eq_bytes(slice.from_str("id=42")) == false { ret 4; }
+            ret s.len();
+        }
+        Option::None => { ret 3; }
+    }
+}
+
+fn test_integer_keys() -> i64 eff { mem } {
+    let signed: HashMap<i64, i64> = map_new::<i64, i64>();
+    if option_is_some(signed.insert_i64(-1, 7)) { ret 1; }
+    if signed.contains_i64(-1) == false { ret 2; }
+    if option_unwrap_or(signed.get_i64(-1), 0) != 7 { ret 3; }
+    let removed = signed.remove_i64(-1);
+    if option_unwrap_or(removed, 0) != 7 || signed.len() != 0 { ret 4; }
+
+    let unsigned: HashMap<u64, i64> = map_new::<u64, i64>();
+    let key: u64 = 9223372036854775807;
+    key = key + 1;
+    if option_is_some(unsigned.insert_u64(key, 8)) { ret 5; }
+    if option_unwrap_or(unsigned.get_u64(key), 0) != 8 { ret 6; }
+    if option_unwrap_or(unsigned.remove_u64(key), 0) != 8 { ret 7; }
+    if unsigned.contains_u64(key) { ret 8; }
+    ret 0;
+}
+
+fn test_string_keys() -> i64 eff { mem } {
+    let counts: HashMap<String, i64> = map_new::<String, i64>();
+    let key = slice.from_str("red");
+    if option_is_some(counts.insert_str(string_from_str(key), 1)) { ret 1; }
+    if option_unwrap_or(map_insert_str(counts, string_from_str(key), 2), 0) != 1 { ret 2; }
+    if counts.len() != 1 || counts.contains_str(key) == false { ret 3; }
+    if option_unwrap_or(counts.get_str(key), 0) != 2 { ret 4; }
+    if option_unwrap_or(counts.remove_str(key), 0) != 2 { ret 5; }
+    if counts.contains_str(key) { ret 6; }
+    if option_is_some(counts.insert_str(string_from_str(key), 3)) { ret 7; }
+    counts.clear();
+    ret map_len(counts);
+}
+
+fn test_owned_values() -> i64 eff { mem } {
+    let labels: HashMap<i64, String> = map_new::<i64, String>();
+    match labels.insert_i64(1, string_from_str(slice.from_str("old"))) {
+        Option::Some(unexpected) => { ret 1; }
+        Option::None => {}
+    }
+    match labels.insert_i64(1, string_from_str(slice.from_str("new"))) {
+        Option::Some(before) => {
+            if before.eq_bytes(slice.from_str("old")) == false { ret 2; }
+        }
+        Option::None => { ret 3; }
+    }
+    match labels.remove_i64(1) {
+        Option::Some(after) => {
+            if after.eq_bytes(slice.from_str("new")) == false { ret 4; }
+        }
+        Option::None => { ret 5; }
+    }
+    ret labels.len();
+}
+
+fn read_integer(view x: i64) -> i64 {
+    ret x;
+}
+
+fn test_growth_and_order() -> i64 eff { mem } {
+    let m: HashMap<i64, i64> = map_new::<i64, i64>();
+    let i = 0;
+    while i < 257
+        inv i >= 0 && i <= 257
+        dec 257 - i
+    {
+        if option_is_some(m.insert_i64(i * 1024, i)) { ret 1; }
+        i = i + 1;
+    }
+    if m.len() != 257 { ret 2; }
+    if option_unwrap_or(m.insert_i64(1024, -5), -1) != 1 { ret 3; }
+    if option_unwrap_or(m.remove_i64(0), -1) != 0 { ret 4; }
+    if option_unwrap_or(m.remove_i64(131072), -1) != 128 { ret 5; }
+    if m.contains_i64(0) { ret 6; }
+    if option_is_some(m.remove_i64(131072)) { ret 6; }
+    if option_is_some(m.insert_i64(0, 42)) { ret 7; }
+    if m.len() != 256 { ret 8; }
+    let j = 0;
+    while j < 256
+        inv j >= 0 && j <= 256 && m.len == 256
+        dec 256 - j
+    {
+        let index = j + 1;
+        if j >= 127 { index = j + 2; }
+        if j == 255 { index = 0; }
+        if index < 0 || index > 256 { ret 9; }
+        let expected = index;
+        if index == 1 { expected = -5; }
+        if index == 0 { expected = 42; }
+        let key = index * 1024;
+        if map_find_i64(m, key) != j { ret 9; }
+        if read_integer(map_key_at(m, j)) != key { ret 10; }
+        if read_integer(map_val_at(m, j)) != expected { ret 11; }
+        if option_unwrap_or(m.get_i64(key), -1) != expected { ret 12; }
+        j = j + 1;
+    }
+    m.clear();
+    if m.contains_i64(1024) || m.len() != 0 { ret 13; }
+    if option_is_some(m.insert_i64(-99, 7)) { ret 14; }
+    if option_unwrap_or(m.get_i64(-99), 0) != 7 { ret 15; }
+    ret 0;
+}
+
+fn test_owned_growth() -> i64 eff { mem } {
+    let rows: HashMap<i64, Vec<String>> = map_new::<i64, Vec<String>>();
+    let i = 0;
+    while i < 32
+        inv i >= 0 && i <= 32
+        dec 32 - i
+    {
+        let values: Vec<String> = vec_new();
+        values.push(string_from_str(slice.from_str("first")));
+        values.push(string_from_str(slice.from_str("second")));
+        let old = rows.insert_i64(i, values);
+        if option_is_some(old) { ret 1; }
+        i = i + 1;
+    }
+    let removed = rows.remove_i64(13);
+    if option_is_none(removed) { ret 2; }
+    match removed {
+        Option::Some(pair) => {
+            if pair.len() != 2 { ret 3; }
+            if string_eq_bytes(pair.at(1), slice.from_str("second")) == false { ret 4; }
+        }
+        Option::None => { ret 5; }
+    }
+    if rows.len() != 31 || map_find_i64(rows, 14) != 13 { ret 6; }
+    rows.clear();
+    ret rows.len();
+}
+
+fn main() -> i64 eff { mem } {
+    if test_vector() != 0 { ret 1; }
+    if test_strings() != 0 { ret 2; }
+    if test_integer_keys() != 0 { ret 3; }
+    if test_string_keys() != 0 { ret 4; }
+    if test_owned_values() != 0 { ret 5; }
+    if test_growth_and_order() != 0 { ret 6; }
+    ret test_owned_growth();
+}

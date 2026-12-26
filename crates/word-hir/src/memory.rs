@@ -56,6 +56,7 @@ impl MemoryFlow {
 pub(crate) enum MemRule {
     Pure,
     Alloc,
+    Realloc,
     Free,
     Address,
     Place,
@@ -69,6 +70,7 @@ pub(crate) enum MemRule {
 const MEM_RULES: &[(&str, MemRule)] = &[
     ("mem.size_of", MemRule::Pure),
     ("mem.alloc", MemRule::Alloc),
+    ("mem.realloc", MemRule::Realloc),
     ("mem.free", MemRule::Free),
     ("mem.slice", MemRule::Address),
     ("mem.place", MemRule::Place),

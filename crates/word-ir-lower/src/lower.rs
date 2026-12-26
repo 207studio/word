@@ -1885,6 +1885,18 @@ impl<'a> FnLowerCtx<'a> {
                 );
                 return Ok(dst.unwrap());
             }
+            "mem.realloc" if args.len() == 3 => {
+                let ptr = self.lower_i64(&args[0])?;
+                let old = self.lower_i64(&args[1])?;
+                let new = self.lower_i64(&args[2])?;
+                let (dst, _) = self.emit_intrinsic(
+                    IntrinsicKind::MemRealloc,
+                    vec![ptr, old, new],
+                    Some(IrType::Ptr),
+                    None,
+                );
+                return Ok(dst.unwrap());
+            }
             "mem.free" if args.len() == 2 => {
                 let ptr = self.lower_i64(&args[0])?;
                 let size = self.lower_i64(&args[1])?;

@@ -10,6 +10,7 @@ mod scan;
 mod single;
 mod source;
 mod stack;
+mod test;
 mod trust;
 mod units;
 mod ws;
@@ -61,6 +62,7 @@ fn usage() {
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]");
+    eprintln!("  wordc test           {}", test::USAGE);
     eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
     eprintln!("  wordc fmt            [--check] <file.word|dir>...");
     eprintln!("  wordc inspect        <file.word|dir> [--format=agent|human]");
@@ -366,6 +368,7 @@ fn compiler_main() {
         "fmt" => {
             fmt::cmd_fmt(&args[2..]);
         }
+        "test" => test::command(&args[2..]),
         "verify" | "build" | "run" => {
             cmd_single_file(cmd, &args[2..]);
         }
@@ -379,7 +382,7 @@ fn compiler_main() {
                 None,
                 None,
                 &format!("unknown command '{}'", other),
-                Some("supported commands: verify, build, run, ir, fmt, inspect, parallel-check, parallel-merge, ws"),
+                Some("supported commands: verify, build, run, test, ir, fmt, inspect, parallel-check, parallel-merge, ws"),
             );
             process::exit(2);
         }

@@ -110,6 +110,18 @@ fn alloc_reuses_freed_blocks_and_aligns() {
 }
 
 #[test]
+fn realloc_validates_sizes_and_lifetime_before_copying() {
+    for body in [
+        "let q = mem.realloc(p, 8, 0)",
+        "let q = mem.realloc(p, 7, 16)",
+        "let q = mem.realloc(p, 8, 16); mem.free(p, 8)",
+        "mem.free(p, 8); let q = mem.realloc(p, 8, 16)",
+    ] {
+        traps(&format!("fn main() -> i64 {{ let p = mem.alloc(8); {body}; ret 0 }}"));
+    }
+}
+
+#[test]
 fn growth_past_initial_memory_keeps_data() {
     let (v, bytes) = matches_interp(
         "fn main() -> i64 {

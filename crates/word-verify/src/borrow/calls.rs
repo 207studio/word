@@ -184,7 +184,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
         }
-        if matches!(callee, "mem.free" | "slice.from_buf") || callee.starts_with("mem.load_") || callee.starts_with("mem.store_") {
+        if matches!(callee, "mem.free" | "mem.realloc" | "slice.from_buf") || callee.starts_with("mem.load_") || callee.starts_with("mem.store_") {
             self.require_owner(e, args);
         }
         let stored = match callee {
@@ -197,12 +197,13 @@ impl<'t, 'a> Flow<'t, 'a> {
             let v = if stored == Some(i) { self.consume(a) } else { self.eval(a) };
             self.st.push("", v);
         }
+        let allocation = matches!(callee, "mem.alloc" | "mem.realloc").then(|| self.fresh(e.span, 0));
         let vals: Vec<Rc<Val>> = self.st.vars.split_off(base).into_iter().map(|(_, v)| v).collect();
         let none = Rc::new(Val::default());
         let val = |i: usize| vals.get(i).unwrap_or(&none).clone();
         let first = val(0);
         let pointers: &[usize] = match callee {
-            "mem.free" | "mem.alloc" | "mem.size_of" => &[],
+            "mem.free" | "mem.alloc" | "mem.realloc" | "mem.size_of" => &[],
             "mem.move_bytes" => &[0, 2],
             "slice.from_buf" => &[0],
             _ if callee.starts_with("mem.") || callee.starts_with("atomic.") => &[0],
@@ -213,11 +214,17 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.access(&val(*i), a, e.span);
             }
         }
-        match callee {
-            "mem.alloc" => {
-                let site = self.fresh(e.span, 0);
-                Val { prov: single(site), owner: true, ty: Some(Type::I64), ..Val::default() }
+        if let Some(site) = allocation {
+            let new = Val { prov: single(site), owner: true, ty: Some(Type::I64), ..Val::default() };
+            if callee == "mem.realloc" {
+                if let Some(a) = args.first() {
+                    self.free(&first, a, e.span);
+                }
+                self.copy_cells(&new, &first);
             }
+            return new;
+        }
+        match callee {
             "mem.free" => {
                 if first.ptr().iter().any(|o| self.st.released.contains(o)) {
                     self.report.untracked.insert(e.span);

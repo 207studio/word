@@ -2,6 +2,15 @@ use super::tests_analyze::{expect, parse, run};
 use super::*;
 
 #[test]
+fn nullary_tag_patterns_do_not_create_owners() {
+    expect(&run("fn f(view x: Msg) -> bool { ret x != Msg::Empty && Msg::Empty == x }"), &[], &[]);
+    let report = run("fn f(view x: Msg) -> bool { ret x != Msg::Data(make()) }");
+    assert!(report.diags.iter().any(|d| d.code == "E_DROP_TEMP"));
+    let report = run("fn inspect(view x: Msg) {} fn f() { inspect(Msg::Empty) }");
+    assert!(report.diags.iter().any(|d| d.code == "E_DROP_TEMP"));
+}
+
+#[test]
 fn a_move_in_one_branch_poisons_the_join() {
     expect(
         &run("fn f(c: bool) {\n let a = make()\n if c { peek(a) }\n peek(a)\n}"),

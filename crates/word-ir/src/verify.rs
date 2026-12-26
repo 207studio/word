@@ -680,6 +680,7 @@ type IntrinsicShape = (usize, Option<IrType>, Option<IrType>);
 fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
     let word = Some(IrType::I64);
     Some(match kind {
+        IntrinsicKind::MemRealloc => (3, Some(IrType::Ptr), None),
         IntrinsicKind::MemMove => (3, None, None),
         IntrinsicKind::Trap => (0, None, None),
         IntrinsicKind::AtomicLoad => (1, word, None),

@@ -446,6 +446,7 @@ fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
         IntrinsicKind::IoPrintln => "io_println",
         IntrinsicKind::ClockNowNs => "clock_now_ns",
         IntrinsicKind::MemAlloc => "mem_alloc",
+        IntrinsicKind::MemRealloc => "mem_realloc",
         IntrinsicKind::MemFree => "mem_free",
         IntrinsicKind::OsArgc => "os_argc",
         IntrinsicKind::OsArgv => "os_argv",

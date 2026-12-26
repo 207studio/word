@@ -822,7 +822,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    pub(crate) fn collect_freed_bufs_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    pub(crate) fn collect_freed_bufs_deep(&self, f: &FnDecl, stmts: &[Stmt], out: &mut BTreeSet<String>, resized: &mut BTreeSet<String>) {
         for s in stmts {
             match &s.kind {
                 StmtKind::Let { value, .. } => {
@@ -831,7 +831,15 @@ impl<'a> Verifier<'a> {
                 StmtKind::LetMatch { scrutinee, arms, .. } => {
                     self.collect_expr_freed_bufs(f, scrutinee, out);
                     for a in arms {
-                        self.collect_freed_bufs_deep(f, &a.body, out);
+                        self.collect_freed_bufs_deep(f, &a.body, out, resized);
+                    }
+                }
+                StmtKind::Assign { name, value: Expr { kind: ExprKind::Call { callee, args, .. }, .. } }
+                    if callee == "mem.realloc" && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(ptr)) if ptr == name) =>
+                {
+                    resized.insert(name.clone());
+                    for arg in args {
+                        self.collect_expr_freed_bufs(f, arg, out);
                     }
                 }
                 StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
@@ -843,18 +851,18 @@ impl<'a> Verifier<'a> {
                 }
                 StmtKind::If { cond, then_body, else_body } => {
                     self.collect_expr_freed_bufs(f, cond, out);
-                    self.collect_freed_bufs_deep(f, then_body, out);
-                    self.collect_freed_bufs_deep(f, else_body, out);
+                    self.collect_freed_bufs_deep(f, then_body, out, resized);
+                    self.collect_freed_bufs_deep(f, else_body, out, resized);
                 }
                 StmtKind::Match { scrutinee, arms } => {
                     self.collect_expr_freed_bufs(f, scrutinee, out);
                     for a in arms {
-                        self.collect_freed_bufs_deep(f, &a.body, out);
+                        self.collect_freed_bufs_deep(f, &a.body, out, resized);
                     }
                 }
                 StmtKind::While { cond, body, .. } => {
                     self.collect_expr_freed_bufs(f, cond, out);
-                    self.collect_freed_bufs_deep(f, body, out);
+                    self.collect_freed_bufs_deep(f, body, out, resized);
                 }
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
                     self.collect_expr_freed_bufs(f, e, out);
@@ -895,7 +903,7 @@ impl<'a> Verifier<'a> {
                 for a in args {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
-                if callee == "mem.free" {
+                if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
                     if let Some(Expr { kind: ExprKind::Var(bname), .. }) = args.first() {
                         out.insert(bname.clone());
                     }

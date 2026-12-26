@@ -204,7 +204,7 @@ pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
         | "slice.store_i64"
         | "slice.set" => &["mem"],
         "mem.size_of" | "rt.trap" => &[],
-        "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice" | "mem.move_bytes" => &["mem", "raw_mem"],
+        "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice" | "mem.move_bytes" => &["mem", "raw_mem"],
         "thread.spawn" => &["thread", "mem"],
         "thread.join" => &["thread"],
         c if c.starts_with("atomic.") => &["sync", "raw_mem"],
@@ -388,7 +388,7 @@ impl<'a> CapCollectCtx<'a> {
     }
 
     fn is_mem_alloc_expr(expr: &Expr) -> bool {
-        matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == "mem.alloc")
+        matches!(&expr.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"))
     }
 }
 
@@ -444,7 +444,7 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut
 fn collect_expr_freed_allocs(expr: &Expr, out: &mut BTreeSet<String>) {
     match &expr.kind {
         ExprKind::Call { callee, args, .. } => {
-            if callee == "mem.free" {
+            if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
                 if let Some(Expr {
                     kind: ExprKind::Var(b),
                     ..
@@ -743,13 +743,13 @@ fn collect_expr_direct_calls_and_effects(
             for a in args {
                 collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
             }
-            if callee == "mem.free" {
+            if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
                 intrinsic_effs.insert("mem".to_string());
                 let owned = match args.first().map(|a| &a.kind) {
                     Some(ExprKind::Var(b)) => ctx.alloc_vars.remove(b),
                     _ => false,
                 };
-                if !owned {
+                if !owned || callee == "mem.realloc" {
                     intrinsic_effs.insert("raw_mem".to_string());
                 }
             } else if matches!(

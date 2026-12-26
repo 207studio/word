@@ -19,6 +19,11 @@ fn mem_opcodes(width: MemWidth) -> (u32, u32) {
     }
 }
 
+pub(crate) fn enc_indexed_load(width: MemWidth, rt: u32, rn: u32, rm: u32, scaled: bool) -> u32 {
+    let op = mem_opcodes(width).0 & !0x0100_0000;
+    op | 0x0020_6800 | (u32::from(scaled) << 12) | (rm << 16) | (rn << 5) | rt
+}
+
 pub(crate) fn enc_mem(load: bool, width: MemWidth, rt: u32, rn: u32, disp: i32) -> Option<u32> {
     let (ldr, str_) = mem_opcodes(width);
     let base = if load { ldr } else { str_ };
@@ -226,6 +231,10 @@ impl CodegenAArch64 {
             }
             IrBinOp::BitAnd if n != 0 && n.wrapping_add(1).is_power_of_two() => {
                 0xD340_0000 | ((n.count_ones() - 1) << 10) | (lhs << 5) | dst
+            }
+            IrBinOp::BitOr | IrBinOp::BitXor if n.is_power_of_two() => {
+                let op = if op == IrBinOp::BitOr { 0xB240_0000 } else { 0xD240_0000 };
+                op | (((64 - n.trailing_zeros()) % 64) << 16) | (lhs << 5) | dst
             }
             _ => {
                 let Some(cond) = comparison(op, ty).filter(|_| !op.is_float()) else {

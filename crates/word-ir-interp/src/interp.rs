@@ -231,62 +231,86 @@ impl LinearMem {
             .ok_or_else(|| "interpreter: stack address overflow".to_string())
     }
 
-    fn alloc_heap(&mut self, size: i64) -> Result<i64, String> {
+    fn alloc_heap(&mut self, size: i64, previous: Option<(i64, i64)>) -> Result<i64, String> {
+        let op = if previous.is_some() { "MemRealloc" } else { "MemAlloc" };
         if size <= 0 {
             return Err(format!(
-                "interpreter: MemAlloc size must be positive, got {}",
+                "interpreter: {op} size must be positive, got {}",
                 size
             ));
         }
         let size_usize = usize::try_from(size)
-            .map_err(|_| "interpreter: MemAlloc size overflow".to_string())?;
-        let live_bytes = self
-            .live_bytes
+            .map_err(|_| format!("interpreter: {op} size overflow"))?;
+        let old = if let Some((ptr, bytes)) = previous {
+            Some(self.live_allocation(ptr, bytes, op)?)
+        } else {
+            None
+        };
+        let remaining = self.live_bytes - old.map_or(0, |a| a.size);
+        let live_bytes = remaining
             .checked_add(size_usize)
             .filter(|&n| n <= MAX_HEAP_BYTES)
             .ok_or_else(|| "interpreter: heap limit exceeded".to_string())?;
         let ptr = self.heap_next;
         let span = i64::try_from(align_up_usize(size_usize, 16)?)
             .map_err(|_| "interpreter: heap address overflow".to_string())?;
-        self.heap_next = ptr
+        let next = ptr
             .checked_add(span)
             .and_then(|end| end.checked_add(HEAP_GAP))
             .filter(|&next| next < FUNC_TAG)
             .ok_or_else(|| "interpreter: heap address overflow".to_string())?;
+        let mut data = if let Some((addr, _)) = previous {
+            let block = self.heap_allocs.get_mut(&addr).unwrap();
+            let bytes = block.data.as_mut().unwrap();
+            bytes.try_reserve(size_usize.saturating_sub(bytes.len()))
+                .map_err(|_| "interpreter: heap allocation failed".to_string())?;
+            block.data.take().unwrap()
+        } else {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(size_usize)
+                .map_err(|_| "interpreter: heap allocation failed".to_string())?;
+            self.live_blocks += 1;
+            bytes
+        };
+        data.resize(size_usize, 0);
+        self.heap_next = next;
         self.live_bytes = live_bytes;
-        self.live_blocks += 1;
         self.heap_allocs.insert(
             ptr,
             HeapAlloc {
                 size: size_usize,
-                data: Some(vec![0; size_usize]),
+                data: Some(data),
             },
         );
         Ok(ptr)
     }
 
-    fn free_heap(&mut self, ptr: i64, size: i64) -> Result<(), String> {
+    fn live_allocation(&self, ptr: i64, size: i64, op: &str) -> Result<&HeapAlloc, String> {
         if size <= 0 {
             return Err(format!(
-                "interpreter: MemFree size must be positive, got {}",
+                "interpreter: {op} size must be positive, got {}",
                 size
             ));
         }
         let alloc = self
             .heap_allocs
-            .get_mut(&ptr)
-            .ok_or_else(|| format!("interpreter: MemFree on unallocated pointer {}", ptr))?;
+            .get(&ptr)
+            .ok_or_else(|| format!("interpreter: {op} on unallocated pointer {}", ptr))?;
         if alloc.data.is_none() {
-            return Err(format!("interpreter: double MemFree on pointer {}", ptr));
+            return Err(format!("interpreter: double {op} on pointer {}", ptr));
         }
-        if size as usize != alloc.size {
+        if usize::try_from(size) != Ok(alloc.size) {
             return Err(format!(
-                "interpreter: MemFree size mismatch for pointer {}: expected {}, got {}",
+                "interpreter: {op} size mismatch for pointer {}: expected {}, got {}",
                 ptr, alloc.size, size
             ));
         }
-        alloc.data = None;
-        self.live_bytes -= alloc.size;
+        Ok(alloc)
+    }
+
+    fn free_heap(&mut self, ptr: i64, size: i64) -> Result<(), String> {
+        self.live_bytes -= self.live_allocation(ptr, size, "MemFree")?.size;
+        self.heap_allocs.get_mut(&ptr).unwrap().data = None;
         self.live_blocks -= 1;
         Ok(())
     }
@@ -1222,7 +1246,17 @@ impl<'a> Interpreter<'a> {
                         args.len()
                     ));
                 }
-                let ptr = self.mem.alloc_heap(args[0])?;
+                let ptr = self.mem.alloc_heap(args[0], None)?;
+                if let Some(d) = dst {
+                    set_val(vals, d, ptr);
+                }
+                Ok(())
+            }
+            IntrinsicKind::MemRealloc => {
+                let [ptr, old, new] = args else {
+                    return Err(format!("interpreter: MemRealloc expects 3 args, got {}", args.len()));
+                };
+                let ptr = self.mem.alloc_heap(*new, Some((*ptr, *old)))?;
                 if let Some(d) = dst {
                     set_val(vals, d, ptr);
                 }
@@ -2571,6 +2605,22 @@ mod tests {
             "size mismatch",
         );
         fails(with(alloc16(), vec![load(2, 1, 16)]), "out of bounds");
+    }
+
+    #[test]
+    fn realloc_tracks_size_lifetime_and_preserves_only_the_prefix() {
+        let resize = intr(Some(3), IntrinsicKind::MemRealloc, &[1, 0, 2]);
+        let grown = with(alloc16(), vec![store(1, 0), konst(2, 32), resize.clone()]);
+        assert_eq!(run(with(grown.clone(), vec![load(4, 3, 0)]), 4).unwrap().ret, InterpVal::Scalar(16));
+        assert_eq!(run(with(grown.clone(), vec![load(4, 3, 16)]), 4).unwrap().ret, InterpVal::Scalar(0));
+        let freed = run(with(grown.clone(), vec![intr(None, IntrinsicKind::MemFree, &[3, 2])]), 0).unwrap();
+        assert_eq!(freed.live_heap_blocks, 0);
+        fails(with(grown.clone(), vec![load(4, 1, 0)]), "use-after-free");
+        fails(with(grown.clone(), vec![load(4, 3, 25)]), "out of bounds");
+        fails(with(grown, vec![resize.clone()]), "double MemRealloc");
+        fails(with(alloc16(), vec![konst(2, 0), resize.clone()]), "must be positive");
+        fails(with(alloc16(), vec![konst(2, 8), resize, load(4, 3, 1)]), "out of bounds");
+        fails(with(alloc16(), vec![konst(2, 8), intr(Some(3), IntrinsicKind::MemRealloc, &[1, 2, 0])]), "size mismatch");
     }
 
     #[test]

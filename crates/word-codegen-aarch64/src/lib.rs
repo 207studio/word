@@ -21,7 +21,7 @@ use regs::{FnLayout, Fusion};
 use word_ast::ast::Program;
 use word_ir::regalloc::Location;
 use word_ir::{
-    BasicBlock, BlockId, Inst, IntrinsicKind, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
+    BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp,
     MemWidth, Terminator, ValueId,
 };
 use word_ir_lower::{compile_to_ir, LowerOptions};
@@ -48,6 +48,7 @@ const SYS_SENDTO: u64 = 206;
 const SYS_RECVFROM: u64 = 207;
 const SYS_SETSOCKOPT: u64 = 208;
 const SYS_MUNMAP: u64 = 215;
+const SYS_MREMAP: u64 = 216;
 const SYS_CLONE: u64 = 220;
 const SYS_EXECVE: u64 = 221;
 const SYS_MMAP: u64 = 222;
@@ -1331,15 +1332,16 @@ impl CodegenAArch64 {
         let mut bb_offsets = vec![0usize; func.blocks.len()];
         let mut fixups: Vec<BranchFixup> = Vec::new();
 
-        for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        let order = select::order(func, &layout.exits);
+        for (position, &bb_idx) in order.iter().enumerate() {
+            let bb = &func.blocks[bb_idx];
+            let next = order.get(position + 1).copied().unwrap_or(func.blocks.len());
             bb_offsets[bb_idx] = self.code.len();
-            if matches!(layout.exits[bb_idx], select::Exit::Omit) {
-                continue;
-            }
             let mut insts = bb.insts.iter();
             while let Some(inst) = insts.next() {
                 if let Inst::BinOp { dst, lhs, rhs, .. } = *inst {
                     match layout.fused[dst.0 as usize] {
+                        Some(Fusion::ZeroBranch { .. }) => continue,
                         Some(Fusion::Branch(_)) => {
                             let ty = value_ty(func, lhs)?;
                             let left = self.left_operand(lhs, ty, &layout)?;
@@ -1361,21 +1363,37 @@ impl CodegenAArch64 {
                             insts.next();
                             continue;
                         }
-                        Some(Fusion::ShiftedAdd { dst, base, right, shift, load }) => {
+                        Some(Fusion::IndexedLoad { dst, width }) => {
+                            let base = self.gpr(lhs, X9, &layout)?;
+                            let reg = layout.output(dst, X10)?;
+                            if let Location::Immediate(n) = layout.loc(rhs)? {
+                                self.emit_load_reg_disp(reg, base, n as i32, width);
+                            } else {
+                                let index = self.gpr(rhs, X10, &layout)?;
+                                self.emit_u32(num::enc_indexed_load(width, reg, base, index, false));
+                            }
+                            insts.next();
+                            self.emit_store_val(dst, reg, &layout)?;
+                            continue;
+                        }
+                        Some(Fusion::Shifted { dst, base, op, right, shift, load }) => {
                             let offset = self.gpr(lhs, X9, &layout)?;
                             let address = self.gpr(base, X10, &layout)?;
-                            let result = load.unwrap_or(dst);
+                            let result = load.map_or(dst, |(value, _)| value);
                             let reg = layout.output(result, X9)?;
                             insts.next();
-                            if load.is_some() {
+                            if let Some((_, width)) = load {
                                 insts.next();
-                                self.emit_u32(0xF860_7800 | (offset << 16) | (address << 5) | reg);
+                                self.emit_u32(num::enc_indexed_load(width, reg, address, offset, true));
                             } else {
-                                self.emit_u32(
-                                    enc_add_reg(reg, address, offset)
-                                        | (u32::from(right) << 22)
-                                        | (shift << 10),
-                                );
+                                let encode = match op {
+                                    IrBinOp::BitAnd => enc_and,
+                                    IrBinOp::BitOr => enc_orr,
+                                    IrBinOp::BitXor => enc_eor,
+                                    IrBinOp::Add | IrBinOp::WrappingAdd => enc_add_reg,
+                                    _ => unreachable!(),
+                                };
+                                self.emit_u32(encode(reg, address, offset) | (u32::from(right) << 22) | (shift << 10));
                             }
                             self.emit_store_val(result, reg, &layout)?;
                             continue;
@@ -1389,14 +1407,12 @@ impl CodegenAArch64 {
                 for &word in words {
                     self.emit_u32(word);
                 }
-                let next = (bb_idx + 1..func.blocks.len())
-                    .find(|&idx| !matches!(layout.exits[idx], select::Exit::Omit));
-                if Some(target.0 as usize) != next {
+                if target.0 as usize != next {
                     let pos = self.emit_b_placeholder();
                     fixups.push(BranchFixup(pos, Branch::Always, *target));
                 }
             } else {
-                self.compile_terminator(bb, bb_idx, func, &layout, &mut fixups)?;
+                self.compile_terminator(bb, next, func, &layout, &mut fixups)?;
             }
         }
 
@@ -1424,7 +1440,7 @@ impl CodegenAArch64 {
     fn compile_terminator(
         &mut self,
         bb: &BasicBlock,
-        bb_idx: usize,
+        next: usize,
         func: &IrFunc,
         layout: &FnLayout,
         fixups: &mut Vec<BranchFixup>,
@@ -1435,7 +1451,7 @@ impl CodegenAArch64 {
         match &bb.term {
             Terminator::Jump { target, args } => {
                 self.emit_edge_copies(copies(*target, args)?, layout);
-                if target.0 as usize != bb_idx + 1 {
+                if target.0 as usize != next {
                     let pos = self.emit_b_placeholder();
                     fixups.push(BranchFixup(pos, Branch::Always, *target));
                 }
@@ -1449,6 +1465,8 @@ impl CodegenAArch64 {
             } => {
                 let (yes, no) = match layout.fused[cond.0 as usize] {
                     Some(Fusion::Branch(cc)) => (Branch::Flags(cc), Branch::Flags(cc ^ 1)),
+                    Some(Fusion::ZeroBranch { reg, equal: true }) => (Branch::Zero(reg), Branch::Nonzero(reg)),
+                    Some(Fusion::ZeroBranch { reg, equal: false }) => (Branch::Nonzero(reg), Branch::Zero(reg)),
                     _ => {
                         let r = self.gpr(*cond, X9, layout)?;
                         (Branch::Nonzero(r), Branch::Zero(r))
@@ -1456,7 +1474,6 @@ impl CodegenAArch64 {
                 };
                 let then_moves = copies(*then_bb, then_args)?;
                 let else_moves = copies(*else_bb, else_args)?;
-                let next = bb_idx + 1;
                 let pos = self.emit_b_placeholder();
                 let (fallthrough, moves) = if else_moves.is_empty()
                     && (!then_moves.is_empty() || then_bb.0 as usize == next)
@@ -1965,6 +1982,28 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_adds_imm(XZR, X0, 4095, false));
                 self.emit_u32(enc_b_cond(COND_CC, 2));
                 self.emit_u32(enc_brk(1));
+            }
+            IntrinsicKind::MemRealloc => {
+                for (reg, &arg) in [X0, X1, X2].into_iter().zip(args) {
+                    self.emit_load_val(reg, arg, layout)?;
+                    self.require_positive(reg);
+                }
+                self.emit_u32(enc_movz(X3, 1, 0));
+                self.emit_u32(enc_movz(X8, SYS_MREMAP as u16, 0));
+                self.emit_u32(enc_svc0());
+                self.require_positive(X0);
+                self.emit_u32(enc_subs_reg(X9, X2, X1));
+                let no_growth = self.emit_b_cond_placeholder(COND_LE);
+                self.emit_u32(enc_add_reg(X10, X0, X1));
+                self.emit_u32(enc_movz(X11, 1, 1));
+                self.emit_u32(enc_cmp_reg(X9, X11));
+                self.emit_u32(enc_csel(X9, X9, X11, COND_LS));
+                let start = self.code.len();
+                self.emit_u32(enc_sub_imm(X9, X9, 1, false));
+                self.emit_u32(enc_strb_reg(XZR, X10, X9));
+                let back = self.here_branch_back(start);
+                self.emit_u32(enc_cbnz(X9, back));
+                self.patch_b_cond(no_growth, COND_LE, self.code.len())?;
             }
             IntrinsicKind::MemFree => {
                 self.emit_load_val(X0, args[0], layout)?;
@@ -3334,7 +3373,8 @@ mod tests {
                 (call("io.println", vec![int(1)]), "_write\0"),
                 (call("io.write_str", vec![str_lit("hi")]), "_write\0"),
                 (call("clock.now_ns", vec![]), "_clock_gettime_nsec_np\0"),
-                (call("mem.alloc", vec![int(64)]), "_malloc\0"),
+                (call("mem.alloc", vec![int(64)]), "_calloc\0"),
+                (call("mem.realloc", vec![int(8), int(8), int(32)]), "_realloc\0"),
                 (call("os.argc", vec![]), "__NSGetArgc\0"),
             ] {
                 let obj = compile_to_macho_arm64_bytes(&returning(lowered), platform)

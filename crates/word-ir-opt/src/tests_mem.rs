@@ -250,7 +250,7 @@ fn a_slot_address_round_tripped_through_a_private_slot_resolves_correctly() {
 }
 
 #[test]
-fn pointer_arithmetic_on_a_slot_address_disables_forwarding() {
+fn constant_slot_offset_forwards_the_latest_derived_write() {
     let m = single(
         &[WORD],
         WORD,
@@ -268,7 +268,7 @@ fn pointer_arithmetic_on_a_slot_address_disables_forwarding() {
         vec![WORD, PTR, WORD, PTR, WORD, WORD],
     );
     let opt = check(&m, &unary_args(&EDGES));
-    assert_eq!((loads(&opt), stores(&opt)), (1, 2));
+    assert_eq!((loads(&opt), stores(&opt)), (0, 0));
     assert_eq!(run(&opt, &[1]), scalar(99));
 }
 

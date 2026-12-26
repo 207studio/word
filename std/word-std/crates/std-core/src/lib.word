@@ -17,27 +17,13 @@ pub enum Ordering {
 pub fn option_is_some<T>(view o: Option<T>) -> bool
     ens (ret == true && o != Option::None) || (ret == false && o == Option::None)
 {
-    match o {
-        Option::Some(v) => {
-            ret true;
-        }
-        Option::None => {
-            ret false;
-        }
-    }
+    ret o != Option::None;
 }
 
 pub fn option_is_none<T>(view o: Option<T>) -> bool
     ens (ret == false && o != Option::None) || (ret == true && o == Option::None)
 {
-    match o {
-        Option::Some(v) => {
-            ret false;
-        }
-        Option::None => {
-            ret true;
-        }
-    }
+    ret o == Option::None;
 }
 
 pub fn option_unwrap_or<T>(own o: Option<T>, own d: T) -> T
@@ -1401,16 +1387,8 @@ pub fn hash_bytes(view s: Slice<u8>) -> i64
 
 pub fn hash_i64(x: i64) -> i64
 {
-    let h: i64 = -3750763034362895579;
-    let i: i64 = 0;
-    while i < 8
-        inv i >= 0 && i <= 8
-        dec 8 - i
-    {
-        h = wrapping_mul(h ^ ((x >> (i * 8)) & 255), 1099511628211);
-        i = i + 1;
-    }
-    ret h;
+    let h = wrapping_mul(x, -7046029254386353131);
+    ret wrapping_add(h, h >> 32);
 }
 
 pub fn parse_i64(view s: Slice<u8>) -> Option<i64>

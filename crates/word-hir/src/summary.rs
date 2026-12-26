@@ -613,6 +613,9 @@ fn collect_expr_calls_and_effects(
             if let Some(eff) = intrinsic_effect(callee) {
                 effects.insert(eff.to_string());
             }
+            if callee == "mem.realloc" {
+                effects.insert("raw_mem".to_string());
+            }
             if callee == "thread.spawn" {
                 if let Some(Expr { kind: ExprKind::Var(target), .. }) = args.first() {
                     if let Some(k) = resolve_callee_key(crate_name, target, name_to_key) {
@@ -702,7 +705,7 @@ fn intrinsic_effect(callee: &str) -> Option<&'static str> {
         Some("hw")
     } else if callee.starts_with("thread.") || callee.starts_with("atomic.") {
         Some("sync")
-    } else if matches!(callee, "mem.alloc" | "mem.free" | "slice.store_u8" | "slice.set") {
+    } else if matches!(callee, "mem.alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set") {
         Some("mem")
     } else if matches!(callee, "mem.put" | "mem.take" | "mem.copy" | "mem.slice" | "mem.place") {
         Some("raw_mem")

@@ -12,6 +12,7 @@ enum Expression {
     String(StrId),
     Function(FuncId),
     Local(SlotId),
+    Load(ValueId, i32, u8, usize),
     Sret,
     Binary(IrBinOp, ValueId, ValueId),
     Unary(IrUnOp, ValueId),
@@ -19,7 +20,7 @@ enum Expression {
     Cast(ValueId, IrType, IrType),
 }
 
-fn expression(inst: &Inst) -> Option<(ValueId, Expression)> {
+fn expression(inst: &Inst, memory: Option<usize>) -> Option<(ValueId, Expression)> {
     use Expression::*;
     Some(match *inst {
         Inst::ConstInt { dst, val, ty } => (dst, Integer(val, ty)),
@@ -28,6 +29,12 @@ fn expression(inst: &Inst) -> Option<(ValueId, Expression)> {
         Inst::FuncAddr { dst, func } => (dst, Function(func)),
         Inst::SlotAddr { dst, slot } => (dst, Local(slot)),
         Inst::SRetAddr { dst } => (dst, Sret),
+        Inst::Load {
+            dst,
+            addr,
+            offset,
+            width,
+        } => (dst, Load(addr, offset, width as u8, memory?)),
         Inst::BinOp { dst, op, lhs, rhs } => (dst, Binary(op, lhs, rhs)),
         Inst::UnOp { dst, op, val } => (dst, Unary(op, val)),
         Inst::MaskU8 { dst, val } => (dst, Mask(val)),
@@ -36,7 +43,13 @@ fn expression(inst: &Inst) -> Option<(ValueId, Expression)> {
     })
 }
 
-pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
+fn read_only(inst: &Inst) -> bool {
+    inst.is_pure() || matches!(inst, Inst::Load { .. })
+}
+
+pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
+    let immutable = stable && func.blocks.iter().flat_map(|b| &b.insts).all(read_only);
+    let mut memory = 0;
     let mut available = BTreeMap::new();
     let mut inserted = Vec::new();
     let mut alias = BTreeMap::new();
@@ -49,9 +62,11 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
             continue;
         }
         stack.push((b, Some(inserted.len())));
+        memory += usize::from(!immutable);
         func.blocks[b].insts.retain_mut(|inst| {
             rewrite_inst_uses(inst, &alias);
-            let Some((dst, expr)) = expression(inst) else {
+            memory += usize::from(!read_only(inst));
+            let Some((dst, expr)) = expression(inst, stable.then_some(memory)) else {
                 return true;
             };
             let key = (func.value_types[dst.0 as usize], expr);

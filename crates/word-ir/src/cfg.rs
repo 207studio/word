@@ -1,5 +1,9 @@
 use crate::{Inst, IrFunc, IrModule};
 
+pub fn loop_depths(func: &IrFunc) -> Vec<usize> {
+    Traversal::blocks(func).loop_depths()
+}
+
 pub fn recursive_functions(module: &IrModule) -> Vec<bool> {
     let calls: Vec<Vec<_>> = module
         .functions

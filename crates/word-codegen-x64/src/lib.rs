@@ -1,8 +1,10 @@
 mod abi;
+mod indexed;
 mod integer;
 mod object;
 mod runtime;
 mod scalar;
+mod select;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -96,6 +98,7 @@ fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
             | IntrinsicKind::IoPrintI64
             | IntrinsicKind::IoPrintln
             | IntrinsicKind::MemAlloc
+            | IntrinsicKind::MemRealloc
             | IntrinsicKind::MemFree
             | IntrinsicKind::OsArgc
             | IntrinsicKind::OsArgv
@@ -647,12 +650,36 @@ impl CodegenX64 {
         let mut block_offsets: Vec<Option<usize>> = vec![None; func.blocks.len()];
         let mut block_fixups: Vec<(usize, usize)> = Vec::new();
 
+        let uses = func.use_counts();
+        let exits = select::plan(func, &frame, &uses);
         for (bb_idx, bb) in func.blocks.iter().enumerate() {
+            let mut insts = match &exits[bb_idx] {
+                select::Exit::Omit => continue,
+                select::Exit::Normal => bb.insts.as_slice(),
+                select::Exit::Select(_) => &bb.insts[..bb.insts.len() - 1],
+            };
             block_offsets[bb_idx] = Some(self.code.len());
-            for inst in &bb.insts {
-                self.emit_inst(module, func, &frame, inst)?;
+            while let Some((inst, rest)) = insts.split_first() {
+                if let Some((load, count)) = indexed::match_load(insts, func, &frame, &uses) {
+                    self.emit_indexed_load(load);
+                    insts = &insts[count..];
+                } else {
+                    self.emit_inst(module, func, &frame, inst)?;
+                    insts = rest;
+                }
             }
-            self.emit_terminator(func, &frame, bb, bb_idx, &mut block_fixups)?;
+            if let select::Exit::Select(select) = &exits[bb_idx] {
+                self.emit_select(select);
+                if select.target <= bb_idx
+                    || exits[bb_idx + 1..select.target]
+                        .iter()
+                        .any(|exit| !matches!(exit, select::Exit::Omit))
+                {
+                    block_fixups.push((self.emit_jmp_placeholder(), select.target));
+                }
+            } else {
+                self.emit_terminator(func, &frame, bb, bb_idx, &mut block_fixups)?;
+            }
         }
 
         for (patch_pos, target_idx) in block_fixups {
@@ -1024,6 +1051,15 @@ impl CodegenX64 {
                     0x4d, 0x31, 0xc9, 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05,
                 ]);
                 self.emit_trap_on_errno();
+            }
+            IntrinsicKind::MemRealloc => {
+                let [ptr, old, new] = args else {
+                    return Err(format!("codegen (x64): MemRealloc expects 3 args, got {}", args.len()));
+                };
+                self.emit_read(RDI, frame.value(*ptr)?);
+                self.emit_read(RSI, frame.value(*old)?);
+                self.emit_read(RDX, frame.value(*new)?);
+                self.emit_mremap();
             }
             IntrinsicKind::MemFree => {
                 if args.len() != 2 {

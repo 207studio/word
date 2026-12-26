@@ -251,6 +251,7 @@ pub enum IntrinsicKind {
     IoPrintln,    // (ptr, len) -> i64
     ClockNowNs,   // () -> i64
     MemAlloc,     // (size_i64) -> ptr
+    MemRealloc,
     MemFree,      // (ptr, size_i64) -> unit
     OsArgc,       // () -> i64
     OsArgv,       // (idx_i64) -> (ptr, len)

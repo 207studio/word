@@ -1119,3 +1119,43 @@ fn float_spills_keep_nan_payloads_and_signed_zero() {
         [0xffc12345, 0, 0x7ff8123456789abc, 1 << 63]
     );
 }
+
+#[test]
+fn conditional_swap_and_indexed_loads_preserve_live_inputs() {
+    let module = module_of(
+        r#"
+        pub extern "C" fn exchange(a: i64, b: i64, flag: u64) -> i64 {
+            let x = a; let y = b;
+            if flag > 1 { x = b; y = a; }
+            ret x - y;
+        }
+        pub extern "C" fn pick(view s: Slice<i64>, base: i64, delta: i64) -> i64 {
+            let i = base + (delta >> 1);
+            ret (s[i] ^ (i * 8)) + s[base];
+        }
+        pub extern "C" fn guarded(a: i64, b: i64, inout out: i64) -> i64 {
+            let x = a;
+            if a < b { out = b; x = a / b; }
+            ret x;
+        }
+    "#,
+    );
+    let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+    let Some(tools) = toolchain() else { return };
+    let driver = c_program(
+        r#"
+        extern long exchange(long, long, u64);
+        extern long pick(const long *, long, long, long);
+        extern long guarded(long, long, long *);
+        "#,
+        r#"
+        long data[] = {23, -17, 5, 19, 31};
+        if (exchange(9, 4, 1) != 5 || exchange(9, 4, ~0UL) != -5) sys_exit(1);
+        if (pick(data, 5, 1, 4) != ((19 ^ 24) - 17)) sys_exit(2);
+        long value = 13;
+        if (guarded(7, 0, &value) != 7 || value != 13) sys_exit(3);
+        if (guarded(-6, 3, &value) != -2 || value != 3) sys_exit(4);
+        "#,
+    );
+    assert_eq!(link_and_run(tools, &object, &driver), (0, Vec::new()));
+}

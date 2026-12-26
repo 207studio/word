@@ -74,6 +74,7 @@ enum CallTarget {
     WinWriteln,
     PrintI64,
     WinAlloc,
+    WinRealloc,
     WinFree,
     WinQpc,
     FdHandle,
@@ -351,8 +352,9 @@ impl CodegenPe64 {
                 }
             }
         }
-        let uses_mem_alloc = module.uses_intrinsic(IntrinsicKind::MemAlloc);
-        let uses_mem_free = module.uses_intrinsic(IntrinsicKind::MemFree);
+        let uses_realloc = module.uses_intrinsic(IntrinsicKind::MemRealloc);
+        let uses_mem_alloc = uses_realloc || module.uses_intrinsic(IntrinsicKind::MemAlloc);
+        let uses_mem_free = uses_realloc || module.uses_intrinsic(IntrinsicKind::MemFree);
         let uses_clock = module.uses_intrinsic(IntrinsicKind::ClockNowNs);
 
         let mut kernel32 = vec!["ExitProcess"];
@@ -434,6 +436,9 @@ impl CodegenPe64 {
         }
         if uses_mem_alloc {
             cg.emit_runtime_win_alloc();
+        }
+        if uses_realloc {
+            cg.emit_runtime_win_realloc();
         }
         if uses_mem_free {
             cg.emit_runtime_win_free();
@@ -895,6 +900,15 @@ impl CodegenPe64 {
                 self.emit_load_val(RCX, args[0], layout)?;
                 self.emit_call_target(CallTarget::WinAlloc);
             }
+            IntrinsicKind::MemRealloc => {
+                let [ptr, old, new] = args else {
+                    return Err(format!("codegen (pe64): MemRealloc expects 3 args, got {}", args.len()));
+                };
+                self.emit_load_val(RCX, *ptr, layout)?;
+                self.emit_load_val(RDX, *old, layout)?;
+                self.emit_load_val(R8, *new, layout)?;
+                self.emit_call_target(CallTarget::WinRealloc);
+            }
             IntrinsicKind::MemFree => {
                 if args.len() != 2 {
                     return Err(format!(
@@ -1252,6 +1266,30 @@ impl CodegenPe64 {
 
         let ok_off = self.code.len();
         self.patch_rel32_unchecked(jnz_ok, ok_off);
+        self.emit_epilogue(&frame);
+    }
+
+    fn emit_runtime_win_realloc(&mut self) {
+        let frame = self.emit_enter(CallTarget::WinRealloc, 32, &[RBX, R12, RSI, RDI]);
+        for reg in [RCX, RDX, R8] {
+            self.emit_reg_op(true, &[0x85], reg, reg);
+            self.emit(&[0x7f, 0x02, 0x0f, 0x0b]);
+        }
+        self.emit_mov_reg_reg(RBX, RCX);
+        self.emit_mov_reg_reg(R12, RDX);
+        self.emit_reg_op(true, &[0x39], R8, R12);
+        self.emit_reg_op(true, &[0x0f, 0x47], R12, R8);
+        self.emit_mov_reg_reg(RCX, R8);
+        self.emit_call_target(CallTarget::WinAlloc);
+        self.emit_mov_reg_reg(RSI, RBX);
+        self.emit_mov_reg_reg(RDI, RAX);
+        self.emit_mov_reg_reg(RCX, R12);
+        self.emit(&[0xf3, 0xa4]);
+        self.emit_mov_reg_reg(RCX, RBX);
+        self.emit_mov_reg_reg(RBX, RAX);
+        self.emit_call_target(CallTarget::WinFree);
+        self.emit(&[0x85, 0xc0, 0x74, 0x02, 0x0f, 0x0b]);
+        self.emit_mov_reg_reg(RAX, RBX);
         self.emit_epilogue(&frame);
     }
 

@@ -69,7 +69,7 @@ pub(crate) fn param_count(kind: IntrinsicKind) -> Option<usize> {
         IntrinsicKind::MemFree
         | IntrinsicKind::AtomicStore
         | IntrinsicKind::AtomicFetchAdd => Some(2),
-        IntrinsicKind::MemMove | IntrinsicKind::AtomicCas => Some(3),
+        IntrinsicKind::MemMove | IntrinsicKind::MemRealloc | IntrinsicKind::AtomicCas => Some(3),
         _ => None,
     }
 }
@@ -166,8 +166,7 @@ fn tag(o: &mut Vec<u8>, base: i32, class: u32) {
     o.push(I32_OR);
 }
 
-fn alloc(o: &mut Vec<u8>, heap: &Heap) {
-    let (size, class, block, end) = (0, 1, 2, 3);
+fn alloc(o: &mut Vec<u8>, heap: &Heap, size: u32, class: u32, block: u32, end: u32) {
     trap_unless_alloc_size(o, size);
     size_class(o, size, class);
     class_slot(o, heap, class);
@@ -227,8 +226,8 @@ fn alloc(o: &mut Vec<u8>, heap: &Heap) {
     o.extend_from_slice(&[I32_ADD, EXTEND_U]);
 }
 
-fn free(o: &mut Vec<u8>, heap: &Heap) {
-    let (ptr, size, class, block) = (0, 1, 2, 3);
+fn check_block(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
+    let (ptr, size) = (0, 1);
     trap_unless_addr32(o, ptr);
     trap_unless_alloc_size(o, size);
     get(o, ptr);
@@ -263,6 +262,9 @@ fn free(o: &mut Vec<u8>, heap: &Heap) {
     o.push(WRAP);
     o.push(I32_NE);
     trap_if(o);
+}
+
+fn release(o: &mut Vec<u8>, heap: &Heap, class: u32, block: u32) {
     get(o, block);
     tag(o, TAG_FREE, class);
     store32(o, 0);
@@ -273,7 +275,22 @@ fn free(o: &mut Vec<u8>, heap: &Heap) {
     class_slot(o, heap, class);
     get(o, block);
     store32(o, 0);
-    c64(o, 0);
+}
+
+fn realloc(o: &mut Vec<u8>, heap: &Heap) {
+    let (ptr, old, new, class, block, new_class, new_block, end, fresh) = (0, 1, 2, 3, 4, 5, 6, 7, 8);
+    check_block(o, heap, class, block);
+    alloc(o, heap, new, new_class, new_block, end);
+    emit_local_tee(o, fresh);
+    o.push(WRAP);
+    get(o, ptr);
+    o.push(WRAP);
+    for value in [old, new, old, new] {
+        get(o, value);
+    }
+    o.extend_from_slice(&[I64_LT_U, 0x1b, WRAP, 0xfc, 0x0a, 0, 0]);
+    release(o, heap, class, block);
+    get(o, fresh);
 }
 
 fn trap_unless_range(o: &mut Vec<u8>, ptr: u32, len: u32) {
@@ -352,11 +369,17 @@ pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Ve
     match kind {
         IntrinsicKind::MemAlloc => {
             o.extend_from_slice(&[2, 2, 0x7f, 1, 0x7e]);
-            alloc(&mut o, need_heap()?);
+            alloc(&mut o, need_heap()?, 0, 1, 2, 3);
+        }
+        IntrinsicKind::MemRealloc => {
+            o.extend_from_slice(&[2, 4, 0x7f, 2, 0x7e]);
+            realloc(&mut o, need_heap()?);
         }
         IntrinsicKind::MemFree => {
             o.extend_from_slice(&[1, 2, 0x7f]);
-            free(&mut o, need_heap()?);
+            check_block(&mut o, need_heap()?, 2, 3);
+            release(&mut o, need_heap()?, 2, 3);
+            c64(&mut o, 0);
         }
         IntrinsicKind::MemMove => {
             o.extend_from_slice(&[1, 4, 0x7f]);

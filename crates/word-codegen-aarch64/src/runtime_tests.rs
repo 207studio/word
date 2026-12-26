@@ -1160,7 +1160,7 @@ fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
     assert!(body
         .windows(2)
         .any(|p| p[0] & 0xFFE0_FC1F == 0xEB00_001F && p[1] >> 24 == 0x54));
-    assert!(body.iter().any(|w| w & 0xFFFF_FC00 == 0xD351_FC00));
+    assert!(body.iter().any(|w| w & 0xFFE0_FC00 == 0xCA40_4400));
     assert!(body.iter().any(|w| w & 0xFFFF_FC00 == 0x9100_0400));
     let madd = *body
         .iter()
@@ -1172,7 +1172,7 @@ fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
         .expect("fadd");
     assert!([0, 5, 10, 16]
         .iter()
-        .all(|shift| (19..=28).contains(&((madd >> shift) & 31))));
+        .all(|shift| matches!((madd >> shift) & 31, 0..=8 | 16..=17 | 19..=28)));
     assert!([0, 5, 16]
         .iter()
         .all(|shift| (8..=15).contains(&((fadd >> shift) & 31))));
@@ -1214,7 +1214,7 @@ fn narrow_and_float_memory_operands_use_allocated_registers() {
     f.ret(1);
     let layout = crate::FnLayout::build(&f.func, true).unwrap();
     assert_eq!(layout.allocation.spills, 0);
-    assert_eq!(layout.frame_size, 32);
+    assert_eq!(layout.frame_size, 16);
     let reg = |v| match layout.loc(v).unwrap() {
         Location::Reg(r) | Location::FReg(r) => u32::from(r),
         other => panic!("unexpected location {other:?}"),

@@ -59,6 +59,7 @@ const TABLE: &[(&str, Intrinsic)] = &[
     row("str.ptr", K::StrPtr, R::Word),
     row("str.len", K::SliceLen, R::Word),
     row("mem.alloc", K::MemAlloc, R::Word),
+    row("mem.realloc", K::MemRealloc, R::Word),
     row("mem.free", K::MemFree, R::Unit),
     row("mem.load_i64", K::MemLoad, R::Word),
     row("mem.load_u64", K::MemLoad, R::Word),

@@ -45,11 +45,34 @@ fn ordered_edge(func: &IrFunc, cfg: &ControlFlow, block: usize) -> Option<(Value
     })
 }
 
-fn upper_bounds(func: &IrFunc, cfg: &ControlFlow) -> Vec<u64> {
+struct Guards<'a> {
+    cfg: &'a ControlFlow,
+    edges: Vec<Option<(ValueId, ValueId)>>,
+}
+
+impl<'a> Guards<'a> {
+    fn new(func: &IrFunc, cfg: &'a ControlFlow) -> Self {
+        Self {
+            cfg,
+            edges: (0..func.blocks.len()).map(|b| ordered_edge(func, cfg, b)).collect(),
+        }
+    }
+
+    fn dominating(&self, block: usize) -> impl Iterator<Item = (ValueId, ValueId)> + '_ {
+        std::iter::successors(Some(block), |&b| self.cfg.idom[b])
+            .take(32)
+            .filter_map(|b| self.edges[b])
+    }
+}
+
+pub(super) fn maxima(func: &IrFunc, cfg: &ControlFlow) -> Vec<u64> {
+    upper_bounds(func, &Guards::new(func, cfg))
+}
+
+fn upper_bounds(func: &IrFunc, guards: &Guards<'_>) -> Vec<u64> {
     use IrBinOp::*;
     let mut max = vec![u64::MAX; func.value_types.len()];
-    for &b in &cfg.rpo {
-        let ordered = ordered_edge(func, cfg, b);
+    for &b in &guards.cfg.rpo {
         for inst in &func.blocks[b].insts {
             let (dst, bound) = match *inst {
                 Inst::ConstInt { dst, val, .. } => (dst, val as u64),
@@ -88,7 +111,7 @@ fn upper_bounds(func: &IrFunc, cfg: &ControlFlow) -> Vec<u64> {
                         SatSub if !unsigned => SIGNED_MAX,
                         Max if !unsigned && x.min(y) <= SIGNED_MAX => x.max(y).min(SIGNED_MAX),
                         Min if unsigned || x.max(y) <= SIGNED_MAX => x.min(y),
-                        Sub if ordered == Some((lhs, rhs)) => SIGNED_MAX,
+                        Sub if guards.dominating(b).any(|pair| pair == (lhs, rhs)) => SIGNED_MAX,
                         Add => x.saturating_add(y),
                         Mul => x.saturating_mul(y),
                         _ => continue,
@@ -117,9 +140,10 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
         return false;
     }
     let constants = collect_consts(func);
-    let max = upper_bounds(func, cfg);
+    let guards = Guards::new(func, cfg);
+    let max = upper_bounds(func, &guards);
     let mut changed = false;
-    for block in &mut func.blocks {
+    for (b, block) in func.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut block.insts);
         block.insts.reserve(old.len());
         for inst in old {
@@ -141,10 +165,15 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
             let unsigned = ty.is_unsigned64();
             let bound = max[lhs.0 as usize];
             let limit = if unsigned { u64::MAX } else { SIGNED_MAX };
+            let nonnegative = bound <= limit
+                || (matches!(op, Div | Mod)
+                    && guards.dominating(b).any(|(greater, lesser)| {
+                        greater == lhs && max[lesser.0 as usize] <= SIGNED_MAX
+                    }));
             if !factor.is_power_of_two()
                 || factor == 1
                 || constants.contains_key(&lhs)
-                || (op != WrappingMul && (factor > limit || bound > limit))
+                || (op != WrappingMul && (factor > limit || !nonnegative))
                 || (op == Mul && bound > limit / factor)
             {
                 block.insts.push(inst);

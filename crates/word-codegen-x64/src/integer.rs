@@ -12,7 +12,33 @@ enum Alu {
     Cmp = 7,
 }
 
+pub(super) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
+    use IrBinOp::*;
+    Some(match (op, unsigned) {
+        (Eq, _) => 0x04,
+        (Ne, _) => 0x05,
+        (Lt, false) => 0x0c,
+        (Le, false) => 0x0e,
+        (Gt, false) => 0x0f,
+        (Ge, false) => 0x0d,
+        (Lt, true) => 0x02,
+        (Le, true) => 0x06,
+        (Gt, true) => 0x07,
+        (Ge, true) => 0x03,
+        _ => return None,
+    })
+}
+
 impl CodegenX64 {
+    pub(super) fn emit_cmp(&mut self, lhs: Operand, rhs: Operand) {
+        let left = self.input_reg(lhs, R10);
+        self.emit_alu(Alu::Cmp, left, rhs);
+    }
+
+    pub(super) fn emit_cmov(&mut self, dst: Reg, src: Operand, cc: u8) {
+        self.emit_rm(true, &[0x0f, 0x40 | cc], dst, src);
+    }
+
     fn emit_rm(&mut self, wide: bool, opcode: &[u8], dst: Reg, src: Operand) {
         match src {
             Operand::Reg(reg) => {
@@ -143,22 +169,9 @@ impl CodegenX64 {
         }
         match op {
             Eq | Ne | Lt | Le | Gt | Ge => {
-                let cc = match (op, unsigned) {
-                    (Eq, _) => 0x94,
-                    (Ne, _) => 0x95,
-                    (Lt, false) => 0x9c,
-                    (Le, false) => 0x9e,
-                    (Gt, false) => 0x9f,
-                    (Ge, false) => 0x9d,
-                    (Lt, true) => 0x92,
-                    (Le, true) => 0x96,
-                    (Gt, true) => 0x97,
-                    (Ge, true) => 0x93,
-                    _ => unreachable!(),
-                };
-                let left = self.input_reg(lhs, R10);
-                self.emit_alu(Alu::Cmp, left, rhs);
-                self.emit_setcc(out, cc);
+                let cc = condition(op, unsigned).unwrap();
+                self.emit_cmp(lhs, rhs);
+                self.emit_setcc(out, 0x90 | cc);
             }
             Div | Mod => {
                 self.emit_read(RAX, lhs);

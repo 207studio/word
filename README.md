@@ -83,6 +83,28 @@ python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
 
 `wordc run` supports `linux-x64`, or `macos-arm64` on an Apple Silicon Mac. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
 
+### Native tests
+
+```text
+wordc test <file.word|dir> [--filter=<substr>] [--release] [--std=DIR] [--format=agent|human]
+```
+
+Save these functions in `checks.word`. A test is a top-level, non-generic `test_*` function with no parameters. It passes when it returns normally with unit or an `i64` of zero. Any nonzero value, including 256, or a trap fails the case.
+
+```word
+fn test_zero() -> i64 { ret 0; }
+fn test_output() eff { io } { io.println("ready"); }
+```
+
+```bash
+./target/release/wordc test checks.word
+./target/release/wordc test checks.word --filter=output --release --format=agent
+```
+
+The filter matches a case-sensitive substring of the function name. Directories are searched recursively. In a `Word.toml` project the manifest selects source files and dependencies for the host. A file argument selects only tests declared in that file. The verifier checks each source unit and the selected calls, including their preconditions. Tests need no `main` and can call an existing one.
+
+The runner builds one temporary native executable per matching file or crate on Linux x64, Linux ARM64 or macOS ARM64. Each case runs in a separate process. A failure leaves later cases runnable and makes the command exit nonzero. With no matches, successful verification reports zero tests. Agent mode emits one JSON object with counts, diagnostics and per-test source, name, status, duration in microseconds, stdout and stderr.
+
 ### Verified 1.0 showcase
 
 The [verified showcase](examples/verified_v1_showcase.word) bounds the inputs to keep the square and grid offset within `i64`. It also proves a McCarthy array read after an `inout` write via a postcondition, XOR cancellation, low-byte bounds and the IEEE-754 implication `y < 0.5` ⇒ `y < 1.0`.

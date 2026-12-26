@@ -66,12 +66,19 @@ pub fn check(req: &Request) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
     match load::single_file(req.file, req.target, req.std_dir)? {
         Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
-        None => check_plain(req, t_parse),
+        None => {
+            let (program, source_map) = load_program_with_imports(req.file).map_err(Failure::Load)?;
+            check_plain(req, program, source_map, t_parse)
+        }
     }
 }
 
-fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
-    let (program, source_map) = load_program_with_imports(req.file).map_err(Failure::Load)?;
+pub fn check_plain(
+    req: &Request,
+    program: ast::Program,
+    source_map: word_ast::SourceMap,
+    t_parse: Instant,
+) -> Result<Checked, Failure> {
     let parse_us = t_parse.elapsed().as_micros();
 
     let t_ver = Instant::now();

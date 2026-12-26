@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::Traversal;
-use crate::{BasicBlock, Inst, IrFunc, IrParam, ValueId};
+use crate::{BasicBlock, Inst, IrFunc, IrParam, Terminator, ValueId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Location {
@@ -79,6 +79,7 @@ fn intervals(
     func: &IrFunc,
     locations: &mut [Option<Location>],
     encodable: impl Fn(i64) -> bool,
+    barriers: &mut Vec<usize>,
 ) -> Vec<Interval> {
     let cfg = Traversal::blocks(func);
     let loop_depth = cfg.loop_depths();
@@ -106,6 +107,9 @@ fn intervals(
         }
         for inst in &bb.insts {
             pos += 1;
+            if matches!(inst, Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Intrinsic { .. }) {
+                barriers.push(pos);
+            }
             if let Inst::ConstInt { dst, val, .. } = *inst {
                 if encodable(val) {
                     locations[dst.0 as usize] = Some(Location::Immediate(val));
@@ -120,6 +124,9 @@ fn intervals(
             }
         }
         pos += 1;
+        if matches!(bb.term, Terminator::Return { .. }) {
+            barriers.push(pos);
+        }
         let exit = Point { block, pos };
         exits[block] = Some(exit);
         for value in bb.term.uses() {
@@ -172,7 +179,12 @@ impl Bank {
         }
     }
 
-    fn assign(&mut self, range: Interval, locations: &mut [Option<Location>]) -> Option<u8> {
+    fn assign(
+        &mut self,
+        range: Interval,
+        locations: &mut [Option<Location>],
+        eligible: impl Fn(u8) -> bool,
+    ) -> Option<u8> {
         self.active.retain(|&(other, reg)| {
             if other.end < range.start {
                 self.free.insert(reg);
@@ -181,13 +193,15 @@ impl Bank {
                 true
             }
         });
-        let reg = if let Some(reg) = self.free.pop_first() {
+        let reg = if let Some(reg) = self.free.iter().copied().find(|&r| eligible(r)) {
+            self.free.remove(&reg);
             reg
         } else {
             let (idx, &(victim, reg)) = self
                 .active
                 .iter()
                 .enumerate()
+                .filter(|(_, (_, reg))| eligible(*reg))
                 .min_by_key(|(_, (other, _))| other.priority())?;
             if victim.priority() >= range.priority() {
                 return None;
@@ -211,15 +225,31 @@ pub fn allocate_with_immediates(
     callee_saved_fprs: &[u8],
     encodable: impl Fn(i64) -> bool,
 ) -> Allocation {
+    allocate_with_temporaries(func, callee_saved_gprs, callee_saved_fprs, &[], encodable)
+}
+
+pub fn allocate_with_temporaries(
+    func: &IrFunc,
+    callee_saved_gprs: &[u8],
+    callee_saved_fprs: &[u8],
+    caller_saved_gprs: &[u8],
+    encodable: impl Fn(i64) -> bool,
+) -> Allocation {
     let mut locations = vec![None; func.value_types.len()];
-    let ranges = intervals(func, &mut locations, encodable);
+    let mut barriers = vec![0];
+    let ranges = intervals(func, &mut locations, encodable, &mut barriers);
     let mut gprs = Bank::new(callee_saved_gprs);
+    gprs.free.extend(caller_saved_gprs);
     let mut fprs = Bank::new(callee_saved_fprs);
     for &range in &ranges {
         locations[range.value] = if func.value_types[range.value].is_float() {
-            fprs.assign(range, &mut locations).map(Location::FReg)
+            fprs.assign(range, &mut locations, |_| true).map(Location::FReg)
         } else {
-            gprs.assign(range, &mut locations).map(Location::Reg)
+            let barrier = barriers.partition_point(|&p| p < range.start);
+            let must_save = !caller_saved_gprs.is_empty()
+                && barriers.get(barrier).is_some_and(|&p| p <= range.end);
+            gprs.assign(range, &mut locations, |r| !must_save || callee_saved_gprs.contains(&r))
+                .map(Location::Reg)
         };
     }
 
@@ -231,7 +261,9 @@ pub fn allocate_with_immediates(
     for range in ranges {
         match locations[range.value] {
             Some(Location::Reg(reg)) => {
-                used_gprs.insert(reg);
+                if callee_saved_gprs.contains(&reg) {
+                    used_gprs.insert(reg);
+                }
             }
             Some(Location::FReg(reg)) => {
                 used_fprs.insert(reg);

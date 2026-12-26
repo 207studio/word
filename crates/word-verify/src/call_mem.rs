@@ -8,7 +8,7 @@ use crate::{Verifier, MAX_SLICE_LEN};
 
 impl<'a> Verifier<'a> {
     pub(crate) fn judge_mem_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
-        let CallCx { f, expr, callee, args, .. } = *cx;
+        let CallCx { f, expr, callee, args, arg_lins, .. } = *cx;
         if callee == "mem.alloc" && args.len() == 1 {
             self.mem_alloc(cx, st);
         } else if callee == "mem.free" {
@@ -20,9 +20,12 @@ impl<'a> Verifier<'a> {
         }
         let r = st.fresh("mem");
         st.assume_i64_range(&r);
-        if callee == "mem.alloc" {
+        if callee == "mem.alloc" && args.len() == 1 {
             st.define(&r, Term::Input);
             st.path_conds.push(Formula::ge(LinExpr::var(&r), LinExpr::constant(1)));
+            let mut info = ExprInfo::with_lin(LinExpr::var(r), Type::I64);
+            info.alloc_bytes = arg_lins[0].clone();
+            return info;
         }
         if callee == "mem.load_u8" {
             st.assume_u8_range(&r);
@@ -117,16 +120,7 @@ impl<'a> Verifier<'a> {
                         format!("free `{}` at most once and outside repeating loops", ptr_var),
                     );
                 }
-                // Invalidate tracked buffer capacity AND every derived slice!
-                let aliases: Vec<String> = st
-                    .slice_buf_origin
-                    .get(ptr_var)
-                    .map(|s| s.iter().cloned().collect())
-                    .unwrap_or_default();
-                for orig in aliases {
-                    st.mark_buf_freed(&orig);
-                }
-                st.mark_buf_freed(ptr_var);
+                st.release_buffer(ptr_var);
             }
         }
     }

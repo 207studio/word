@@ -5,7 +5,7 @@ use word_ir::{Inst, IrBinOp, IrFunc, Terminator, ValueId};
 
 use super::{analyze_slots, collect_consts, is_removable, SlotAnalysis};
 
-fn natural_loop(cfg: &ControlFlow, header: usize) -> Option<(usize, BTreeSet<usize>)> {
+pub(super) fn natural_loop(cfg: &ControlFlow, header: usize) -> Option<(usize, BTreeSet<usize>)> {
     let mut pending = Vec::new();
     let mut entry = None;
     for &pred in &cfg.preds[header] {
@@ -34,7 +34,7 @@ fn safe_pure(inst: &Inst, constants: &BTreeMap<ValueId, i64>) -> bool {
     } if constants.get(rhs).is_some_and(|k| (0..64).contains(k)))
 }
 
-fn private_load(func: &IrFunc, slots: &SlotAnalysis, preheader: usize, inst: &Inst) -> bool {
+fn stack_load(func: &IrFunc, slots: &SlotAnalysis, stable: bool, inst: &Inst) -> bool {
     let Inst::Load {
         addr,
         offset,
@@ -47,17 +47,12 @@ fn private_load(func: &IrFunc, slots: &SlotAnalysis, preheader: usize, inst: &In
     let Some(&slot) = slots.val_to_slot.get(&addr) else {
         return false;
     };
-    !slots.escaped.contains(&slot)
+    (stable || !slots.escaped.contains(&slot))
         && offset >= 0
         && i64::from(offset) + width.bytes() as i64 <= i64::from(func.slots[slot.0 as usize].size)
-        && func.blocks[preheader].insts.iter().any(|i| {
-            matches!(i,
-            Inst::Store { addr, offset: off, width: w, .. }
-                if slots.val_to_slot.get(addr) == Some(&slot) && *off == offset && *w == width)
-        })
 }
 
-pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
+pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
     let mut changed = false;
     let mut analysis = None;
     for &header in cfg.rpo.iter().rev() {
@@ -93,7 +88,7 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
                 let invariant = inst.uses().iter().all(|v| !variant.contains(v));
                 let load = read_only
                     && matches!(inst, Inst::Load { .. })
-                    && (guaranteed || private_load(func, slots, preheader, &inst));
+                    && ((guaranteed && stable) || stack_load(func, slots, stable, &inst));
                 if invariant && (safe || load) {
                     for dst in inst.defs() {
                         variant.remove(&dst);

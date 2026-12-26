@@ -586,7 +586,7 @@ impl Builder<'_, '_> {
                 (IntrinsicKind::SliceSet, 2) => {
                     values.first().and_then(|c| typeck::element(&c.ty)).cloned()
                 }
-                (IntrinsicKind::MemPut, 1) => types.first().cloned(),
+                (IntrinsicKind::MemPut, 2) => types.first().cloned(),
                 (IntrinsicKind::Thread, 1) => self.spawn_param(values.first()),
                 _ => None,
             };

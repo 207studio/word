@@ -10,6 +10,8 @@ const MSG_NOSIGNAL_HI: u16 = 0x8;
 const ENAMETOOLONG: i64 = 63;
 const PATH_LIMIT: u32 = 4095;
 const COND_HS: u32 = COND_CS;
+const MAPPED_ALLOCATION_MIN: u64 = 64 * 1024;
+const MAP_PRIVATE_ANON: u16 = 0x1002;
 
 type RuntimeEmitter = fn(&mut CodegenAArch64);
 
@@ -19,6 +21,8 @@ const RUNTIME: &[(&str, RuntimeEmitter)] = &[
     ("$rt_write_all", CodegenAArch64::emit_darwin_write_all),
     ("$rt_errno", CodegenAArch64::emit_darwin_errno),
     ("$rt_alloc", CodegenAArch64::emit_darwin_alloc),
+    ("$rt_realloc", CodegenAArch64::emit_darwin_realloc),
+    ("$rt_free", CodegenAArch64::emit_darwin_free),
     ("$rt_fs_open", CodegenAArch64::emit_darwin_fs_open),
     ("$rt_tcp_listen", CodegenAArch64::emit_darwin_tcp_listen),
     ("$rt_tcp_connect", CodegenAArch64::emit_darwin_tcp_connect),
@@ -81,7 +85,8 @@ impl CodegenAArch64 {
                 self.emit_extern_call("clock_gettime_nsec_np");
             }
             K::MemAlloc => self.emit_runtime_call("$rt_alloc"),
-            K::MemFree => self.emit_extern_call("free"),
+            K::MemRealloc => self.emit_runtime_call("$rt_realloc"),
+            K::MemFree => self.emit_runtime_call("$rt_free"),
             K::MemMove => self.emit_extern_call("memmove"),
             K::FsOpen => self.emit_runtime_call("$rt_fs_open"),
             K::FsRead => self.emit_darwin_posix("read", false),
@@ -277,18 +282,87 @@ impl CodegenAArch64 {
         self.emit_epilogue();
     }
 
+    fn branch_if_mapped(&mut self, size: u32) -> usize {
+        self.emit_mov_imm64(X10, MAPPED_ALLOCATION_MIN);
+        self.emit_u32(enc_cmp_reg(size, X10));
+        self.emit_b_cond_placeholder(COND_HS)
+    }
+
     fn emit_darwin_alloc(&mut self) {
-        self.enter(16);
-        self.emit_u32(enc_cmp_imm(X0, 0));
-        self.emit_u32(enc_b_cond(COND_GT, 2));
-        self.emit_u32(enc_brk(1));
-        self.emit_u32(enc_str_uimm(X0, SP, 0));
-        self.emit_extern_call("malloc");
+        self.enter(0);
+        self.require_positive(X0);
+        self.emit_u32(enc_mov_reg(X1, X0));
+        let mapped = self.branch_if_mapped(X1);
+        self.emit_u32(enc_movz(X0, 1, 0));
+        self.emit_extern_call("calloc");
+        self.require_positive(X0);
+        self.emit_epilogue();
+        let _ = self.patch_b_cond(mapped, COND_HS, self.code.len());
+        self.emit_u32(enc_movz(X0, 0, 0));
+        self.emit_u32(enc_movz(X2, 3, 0));
+        self.emit_u32(enc_movz(X3, MAP_PRIVATE_ANON, 0));
+        self.emit_u32(enc_movn(X4, 0, 0));
+        self.emit_u32(enc_movz(X5, 0, 0));
+        self.emit_extern_call("mmap");
+        self.require_positive(X0);
+        self.emit_epilogue();
+    }
+
+    fn emit_darwin_free(&mut self) {
+        self.enter(0);
+        let mapped = self.branch_if_mapped(X1);
+        self.emit_extern_call("free");
+        self.emit_epilogue();
+        let _ = self.patch_b_cond(mapped, COND_HS, self.code.len());
+        self.emit_extern_call("munmap");
+        self.emit_trap_unless_zero_w0();
+        self.emit_epilogue();
+    }
+
+    fn emit_darwin_realloc(&mut self) {
+        self.enter(32);
+        self.require_positive(X0);
+        self.require_positive(X1);
+        self.require_positive(X2);
+        self.emit_u32(enc_cmp_reg(X1, X2));
+        let unchanged = self.emit_b_cond_placeholder(COND_EQ);
+        self.emit_u32(enc_csel(X9, X1, X2, COND_HI));
+        let mapped = self.branch_if_mapped(X9);
+        self.emit_u32(enc_sub_reg(X9, X2, X1));
+        self.emit_u32(enc_str_uimm(X9, SP, 0));
+        self.emit_u32(enc_str_uimm(X1, SP, 1));
+        self.emit_u32(enc_mov_reg(X1, X2));
+        self.emit_extern_call("realloc");
         self.emit_u32(enc_cbnz(X0, 2));
         self.emit_u32(enc_brk(1));
-        self.emit_u32(enc_movz(X1, 0, 0));
-        self.emit_u32(enc_ldr_uimm(X2, SP, 0));
-        self.emit_extern_call("memset");
+        self.emit_u32(enc_ldr_uimm(X1, SP, 0));
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        let no_growth = self.emit_b_cond_placeholder(COND_LE);
+        self.emit_u32(enc_ldr_uimm(X9, SP, 1));
+        self.emit_u32(enc_str_uimm(X0, SP, 0));
+        self.emit_u32(enc_add_reg(X0, X0, X9));
+        self.emit_extern_call("bzero");
+        self.emit_u32(enc_ldr_uimm(X0, SP, 0));
+        let _ = self.patch_b_cond(no_growth, COND_LE, self.code.len());
+        let _ = self.patch_b_cond(unchanged, COND_EQ, self.code.len());
+        self.emit_epilogue();
+
+        let _ = self.patch_b_cond(mapped, COND_HS, self.code.len());
+        self.emit_u32(enc_str_uimm(X0, SP, 0));
+        self.emit_u32(enc_str_uimm(X1, SP, 1));
+        self.emit_u32(enc_cmp_reg(X1, X2));
+        self.emit_u32(enc_csel(X9, X1, X2, COND_LS));
+        self.emit_u32(enc_str_uimm(X9, SP, 2));
+        self.emit_u32(enc_mov_reg(X0, X2));
+        self.emit_runtime_call("$rt_alloc");
+        self.emit_u32(enc_str_uimm(X0, SP, 3));
+        self.emit_u32(enc_ldr_uimm(X1, SP, 0));
+        self.emit_u32(enc_ldr_uimm(X2, SP, 2));
+        self.emit_extern_call("memcpy");
+        self.emit_u32(enc_ldr_uimm(X0, SP, 0));
+        self.emit_u32(enc_ldr_uimm(X1, SP, 1));
+        self.emit_runtime_call("$rt_free");
+        self.emit_u32(enc_ldr_uimm(X0, SP, 3));
         self.emit_epilogue();
     }
 

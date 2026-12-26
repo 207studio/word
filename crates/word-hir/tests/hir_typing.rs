@@ -274,6 +274,17 @@ fn arrays_index_store_and_repeat_by_constant() {
     assert_eq!(args[2].ty, HirTy::U32);
 }
 
+#[test]
+fn mem_put_types_the_element_without_narrowing_the_byte_offset() {
+    let hir = typed("fn f(p: i64) eff { mem, raw_mem } { mem.put::<u8>(p, 300, 7); }");
+    let put = value(&body(&hir, "f")[0]);
+    let HirExprKind::Call { args, .. } = &put.kind else {
+        panic!()
+    };
+    assert_eq!(args[1].ty, HirTy::I64);
+    assert_eq!(args[2].ty, HirTy::U8);
+}
+
 const BOXES: &str = r#"
     struct Pair<T> { first: T, count: u16 }
     fn make<T>(v: T) -> Pair<T> { ret Pair { first: v, count: 1 }; }
