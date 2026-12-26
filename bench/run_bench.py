@@ -88,7 +88,11 @@ def input_graph(ir, kernel, expected):
     if not clock or inputs != expected or len(calls) != len(inputs):
         sys.exit(f"FAIL: {kernel} expected opaque inputs {expected}, found {inputs}")
     for value, arg in calls:
-        if not re.search(rf"(?:\blt |\bjmp bb|\bcall @)[^\n]*\b{value}\b", main):
+        aliases = {value}
+        for dst, src in re.findall(r"(v\d+): \w+ = cast\.\w+\.\w+ (v\d+)", main):
+            if src in aliases:
+                aliases.add(dst)
+        if not any(re.search(rf"(?:\blt |\bjmp bb|\bcall @)[^\n]*\b{v}\b", main) for v in aliases):
             sys.exit(f"FAIL: {kernel} bypasses the opaque input for {constants[arg]}")
     names = {}
 
