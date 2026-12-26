@@ -1,4 +1,5 @@
 use word_ast::ast::*;
+use word_own::ExitKind;
 
 use crate::lower::{is_array_literal, Binding, FnLowerCtx, Place};
 use crate::lower_ext::is_diverging_call;
@@ -828,18 +829,18 @@ impl<'a> FnLowerCtx<'a> {
     pub(crate) fn lower_block(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         self.push_scope();
         self.lower_stmts(stmts)?;
-        self.pop_scope()
+        self.end_block(stmts)
     }
 
     fn lower_let(
         &mut self,
+        stmt: &Stmt,
         name: &str,
         ownership: Ownership,
         ty: &Type,
         value: &Expr,
-        local: Option<Type>,
     ) -> Result<(), String> {
-        let inferred = match local {
+        let inferred = match self.types.local_ty(stmt) {
             Some(local) => Some(local),
             None if *ty != Type::Infer => Some(ty.clone()),
             None if is_array_literal(value) => {
@@ -884,7 +885,12 @@ impl<'a> FnLowerCtx<'a> {
         self.lower_init_at_addr(addr, &eff_ty, value)?;
         let mut binding = Binding::new(Place::Slot(slot), eff_ty.clone(), false);
         if droppable {
-            binding.drop = Some(self.register_droppable(Place::Slot(slot), eff_ty));
+            binding.drop = Some(self.register_owned(
+                Place::Slot(slot),
+                eff_ty,
+                self.exits.index.stmt(stmt),
+                name,
+            )?);
         }
         self.bind_named(name.to_string(), binding, false)?;
         Ok(())
@@ -1052,7 +1058,13 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    fn lower_while(&mut self, cond: &Expr, body: &[Stmt]) -> Result<(), String> {
+    fn lower_while(
+        &mut self,
+        stmt: &Stmt,
+        test_prefix: &[Stmt],
+        cond: &Expr,
+        body: &[Stmt],
+    ) -> Result<(), String> {
         let header_bb = self.new_block();
         let body_bb = self.new_block();
         let exit_bb = self.new_block();
@@ -1062,8 +1074,29 @@ impl<'a> FnLowerCtx<'a> {
         });
 
         self.switch_to(header_bb);
+        let saved_vars = self.vars.clone();
+        let depth = self.scopes.len();
+        self.break_stack.push((exit_bb, depth, false));
+        self.push_scope();
+        self.lower_stmts(test_prefix)?;
+        if self.cur_terminated {
+            self.scopes.pop();
+            self.vars = saved_vars;
+            if let Some((_, _, true)) = self.break_stack.pop() {
+                self.switch_to(exit_bb);
+            }
+            return Ok(());
+        }
         let cond_raw = self.lower_scalar_expr(cond)?;
         let cond_bool = self.ensure_bool(cond_raw)?;
+        self.emit_exit(
+            depth,
+            self.exits.index.stmt(stmt),
+            ExitKind::Test,
+            stmt.span,
+        )?;
+        self.scopes.pop();
+        self.vars = saved_vars.clone();
         self.terminate(Terminator::Branch {
             cond: cond_bool,
             then_bb: body_bb,
@@ -1072,8 +1105,6 @@ impl<'a> FnLowerCtx<'a> {
             else_args: Vec::new(),
         });
 
-        let saved_vars = self.vars.clone();
-        self.break_stack.push((exit_bb, self.scopes.len()));
         self.switch_to(body_bb);
         self.lower_block(body)?;
         self.terminate(Terminator::Jump {
@@ -1086,12 +1117,14 @@ impl<'a> FnLowerCtx<'a> {
         Ok(())
     }
 
-    fn lower_return(&mut self, expr: &Expr) -> Result<(), String> {
+    fn lower_return(&mut self, stmt: &Stmt, expr: &Expr) -> Result<(), String> {
+        let key = self.exits.index.stmt(stmt);
+        self.exits.begin_transfer();
         if let Some(epilogue) = self.epilogue {
             if !matches!(expr.kind, ExprKind::Unit) {
                 self.lower_expr_discard(expr)?;
             }
-            self.emit_scope_drops(0)?;
+            self.emit_exit(0, key, ExitKind::Return, stmt.span)?;
             self.terminate(Terminator::Jump {
                 target: epilogue,
                 args: Vec::new(),
@@ -1103,7 +1136,7 @@ impl<'a> FnLowerCtx<'a> {
         }
         if self.ret_ownership != Ownership::Copy {
             let ptr = self.lower_projection_return(expr)?;
-            self.emit_scope_drops(0)?;
+            self.emit_exit(0, key, ExitKind::Return, stmt.span)?;
             self.emit_return(Some(ptr), None);
             return Ok(());
         }
@@ -1132,7 +1165,7 @@ impl<'a> FnLowerCtx<'a> {
                 (None, None)
             }
         };
-        self.emit_scope_drops(0)?;
+        self.emit_exit(0, key, ExitKind::Return, stmt.span)?;
         self.emit_return(val, len);
         Ok(())
     }
@@ -1224,7 +1257,7 @@ impl<'a> FnLowerCtx<'a> {
                 ty,
                 value,
                 ..
-            } => self.lower_let(name, *ownership, ty, value, self.types.local_ty(stmt)),
+            } => self.lower_let(stmt, name, *ownership, ty, value),
             StmtKind::LetMatch {
                 name,
                 ty,
@@ -1257,7 +1290,12 @@ impl<'a> FnLowerCtx<'a> {
                 self.lower_match(scrutinee, (arms, hir_arms), Some((target_slot, &eff_ty)))?;
                 let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);
                 if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
-                    binding.drop = Some(self.register_droppable(Place::Slot(target_slot), eff_ty));
+                    binding.drop = Some(self.register_owned(
+                        Place::Slot(target_slot),
+                        eff_ty,
+                        self.exits.index.stmt(stmt),
+                        name,
+                    )?);
                 }
                 self.bind_named(name.clone(), binding, false)?;
                 Ok(())
@@ -1282,20 +1320,32 @@ impl<'a> FnLowerCtx<'a> {
                 let hir_arms = self.types.arms(stmt)?;
                 self.lower_match(scrutinee, (arms, hir_arms), None)
             }
-            StmtKind::While { cond, body, .. } => self.lower_while(cond, body),
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => self.lower_while(stmt, test_prefix, cond, body),
             StmtKind::Break => {
-                let (exit_bb, depth) = *self
+                let target = self
                     .break_stack
-                    .last()
+                    .last_mut()
                     .ok_or_else(|| "lower: break outside while loop".to_string())?;
-                self.emit_scope_drops(depth)?;
+                target.2 = true;
+                let (exit_bb, depth, _) = *target;
+                self.emit_exit(
+                    depth,
+                    self.exits.index.stmt(stmt),
+                    ExitKind::Break,
+                    stmt.span,
+                )?;
                 self.terminate(Terminator::Jump {
                     target: exit_bb,
                     args: Vec::new(),
                 });
                 Ok(())
             }
-            StmtKind::Return(expr) => self.lower_return(expr),
+            StmtKind::Return(expr) => self.lower_return(stmt, expr),
             StmtKind::Expr(expr) => self.lower_expr_discard(expr),
             StmtKind::Transition { .. } | StmtKind::Consume { .. } => Ok(()),
         }

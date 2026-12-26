@@ -20,6 +20,7 @@ pub(crate) struct Method {
 }
 
 pub(crate) struct Env<'p> {
+    pub(super) tries: std::cell::OnceCell<super::try_plan::TryContext>,
     pub program: &'p Program,
     pub refinements: std::cell::RefCell<crate::RefinementIndex>,
     pub defs: DefTable,
@@ -101,14 +102,7 @@ impl Env<'_> {
         let HirTy::Enum(id, args) = scrutinee else {
             return None;
         };
-        let decl = self.enum_of(*id)?;
-        let payload = decl
-            .variants
-            .iter()
-            .find(|v| v.name == variant)?
-            .payload
-            .as_ref()?;
-        Some(substitute(payload, &zip_subst(&decl.type_params, args)))
+        self.enum_of(*id)?.payload_ty(args, variant)
     }
 
     pub(crate) fn enum_named(&self, context: &str, name: &str) -> HirTy {

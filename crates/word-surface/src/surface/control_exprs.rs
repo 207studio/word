@@ -1,7 +1,5 @@
 use word_ast::ast::*;
 
-use super::{strip_qualifier, TryKind};
-
 pub(super) fn bool_if_arms(
     then_body: Vec<Stmt>,
     else_body: Vec<Stmt>,
@@ -22,21 +20,6 @@ pub(super) fn bool_if_arms(
             body: else_body,
         },
     ]
-}
-
-pub(super) fn classify_try_ret(ty: &Type) -> Option<(TryKind, String)> {
-    let name = match ty {
-        Type::Enum(n) | Type::Generic { name: n, .. } => n.as_str(),
-        _ => return None,
-    };
-    let short = strip_qualifier(name);
-    if short == "Option" {
-        Some((TryKind::Option, name.to_string()))
-    } else if short == "Result" {
-        Some((TryKind::Result, name.to_string()))
-    } else {
-        None
-    }
 }
 
 pub(super) fn is_place_expr(e: &Expr) -> bool {

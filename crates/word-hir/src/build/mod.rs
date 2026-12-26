@@ -5,6 +5,9 @@ mod expr;
 mod range;
 mod scope;
 mod stmt;
+mod try_plan;
+
+pub use try_plan::{plan_tries, TryPlans};
 
 use word_ast::ast::{DropDecl, FnDecl, Program, Span, Type, TypeBound};
 
@@ -45,6 +48,7 @@ pub(crate) struct Builder<'e, 'p> {
     subject: Option<PredicateSubject>,
     locals: Locals,
     errors: Vec<HirError>,
+    try_plans: Vec<crate::TryPlan>,
 }
 
 impl<'e, 'p> Builder<'e, 'p> {
@@ -61,6 +65,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             subject: None,
             locals: Locals::default(),
             errors: Vec::new(),
+            try_plans: Vec::new(),
         }
     }
 
@@ -140,15 +145,20 @@ struct LoweredContracts {
     ret_refinement: Option<HirExpr>,
 }
 
+impl<'e> Owner<'e> {
+    fn function(f: &'e FnDecl, def: DefId) -> Self {
+        Self {
+            def,
+            crate_name: &f.crate_name,
+            function: &f.name,
+            type_params: &f.type_params,
+            bounds: &f.type_bounds,
+        }
+    }
+}
+
 fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>) -> HirFn {
-    let owner = Owner {
-        def: def_id,
-        crate_name: &f.crate_name,
-        function: &f.name,
-        type_params: &f.type_params,
-        bounds: &f.type_bounds,
-    };
-    let mut b = Builder::new(env, owner);
+    let mut b = Builder::new(env, Owner::function(f, def_id));
     let params = b.params(&f.params);
     b.ret_ty = b.ty(&f.ret_ty, f.span);
     let contracts = b.contracts(Contracts {

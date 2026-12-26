@@ -7,6 +7,7 @@ impl Parser {
     pub(super) fn range_separator(&self) -> Result<Option<usize>, String> {
         let mut depth = 0;
         let mut separator = None;
+        let mut question = None;
         for (pos, token) in self.tokens.iter().enumerate().skip(self.pos + 1) {
             match token.kind {
                 TokenKind::LBrace | TokenKind::LParen | TokenKind::LBracket => depth += 1,
@@ -16,6 +17,7 @@ impl Parser {
                     }
                     depth -= 1;
                 }
+                TokenKind::Question if question.is_none() => question = Some(token.span),
                 TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => {
                     if separator.replace(pos).is_some() {
                         return Err(format!(
@@ -26,6 +28,12 @@ impl Parser {
                 }
                 _ => {}
             }
+        }
+        if let (Some(_), Some(span)) = (separator, question) {
+            return Err(format!(
+                "line {}:{}: E_TYPE_MISMATCH: `?` is not allowed in a range bound [file_id={}]",
+                span.line, span.col, span.file_id
+            ));
         }
         Ok(separator)
     }

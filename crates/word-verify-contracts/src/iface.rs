@@ -135,6 +135,13 @@ pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
 }
 
 fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<Stmt> {
+    rename_block(stmts, map).0
+}
+
+fn rename_block(
+    stmts: &[Stmt],
+    map: &HashMap<String, String>,
+) -> (Vec<Stmt>, HashMap<String, String>) {
     let mut cur = map.clone();
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
@@ -246,26 +253,31 @@ fn rename_vars_in_stmts(stmts: &[Stmt], map: &HashMap<String, String>) -> Vec<St
                     .collect(),
             },
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
-            } => StmtKind::While {
-                cond: rename_vars_in_expr(cond, &cur),
-                invariants: invariants
-                    .iter()
-                    .map(|i| rename_vars_in_expr(i, &cur))
-                    .collect(),
-                decreases: decreases.as_ref().map(|d| rename_vars_in_expr(d, &cur)),
-                body: rename_vars_in_stmts(body, &cur),
-            },
+            } => {
+                let (test_prefix, test_names) = rename_block(test_prefix, &cur);
+                StmtKind::While {
+                    test_prefix,
+                    cond: rename_vars_in_expr(cond, &test_names),
+                    invariants: invariants
+                        .iter()
+                        .map(|i| rename_vars_in_expr(i, &cur))
+                        .collect(),
+                    decreases: decreases.as_ref().map(|d| rename_vars_in_expr(d, &cur)),
+                    body: rename_vars_in_stmts(body, &cur),
+                }
+            }
             StmtKind::Return(e) => StmtKind::Return(rename_vars_in_expr(e, &cur)),
             StmtKind::Expr(e) => StmtKind::Expr(rename_vars_in_expr(e, &cur)),
             other => other.clone(),
         };
         out.push(Stmt { kind, span: s.span });
     }
-    out
+    (out, cur)
 }
 
 fn mangle_ty_suffix(

@@ -999,7 +999,12 @@ impl<'a> Scan<'a> {
                 let val = self.matching(scrutinee, arms);
                 self.discard_temp(&val);
             }
-            StmtKind::While { cond, body, .. } => self.looping(s, cond, body),
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => self.looping(s, test_prefix, cond, body),
             StmtKind::Break => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
                     while self.state.scopes.len() > depth {
@@ -1137,7 +1142,13 @@ impl<'a> Scan<'a> {
         self.merge(base, outs)
     }
 
-    fn looping(&mut self, key: &'a Stmt, cond: &'a Expr, body: &'a [Stmt]) {
+    fn looping(
+        &mut self,
+        key: &'a Stmt,
+        test_prefix: &'a [Stmt],
+        cond: &'a Expr,
+        body: &'a [Stmt],
+    ) {
         let key = key as *const Stmt;
         let mut entry = self.state.clone();
         if let Some((links, cached, exit, breaks)) = self.loop_cache.get(&key) {
@@ -1155,8 +1166,15 @@ impl<'a> Scan<'a> {
             let links = self.aliases.len();
             self.state = entry.clone();
             self.live = true;
+            self.state.scopes.push(Scope::default());
+            self.stmts(test_prefix);
             let c = self.eval(cond);
             self.discard_temp(&c);
+            self.pop_scope();
+            if !self.live {
+                self.looping -= 1;
+                return;
+            }
             let exit = self.state.clone();
             self.loops.push(Loop {
                 depth: self.state.scopes.len(),

@@ -206,7 +206,7 @@ fn instantiated(declared: &ast::Program, calls: &[ast::Program]) -> Vec<ast::Pro
     calls
         .iter()
         .for_each(|call| append(&mut program, call.clone()));
-    match word_mono::monomorphize_program(&program) {
+    match word_mono::elaborate_program(&program) {
         Ok(mono) => vec![mono],
         Err(_) if calls.len() < 2 => Vec::new(),
         Err(_) => {
@@ -232,7 +232,7 @@ fn add_missing<T>(
 }
 
 fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
-    let mut program = word_mono::monomorphize_program(declared)?;
+    let mut program = word_mono::elaborate_program(declared)?;
     let calls: Vec<ast::Program> = declared
         .functions
         .iter()

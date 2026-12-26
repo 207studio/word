@@ -87,6 +87,12 @@ impl Scan {
         self.seen.exprs += 1;
         self.ty(item, &e.ty, e.span, "expression");
         match &e.kind {
+            HirExprKind::Try(_) => self.issue(
+                item,
+                HirIssueKind::BuildError,
+                e.span,
+                "unexpanded `?` in executable HIR".into(),
+            ),
             HirExprKind::Opaque => {
                 let detail = "opaque expression".to_string();
                 self.issue(item, HirIssueKind::OpaqueExpr, e.span, detail);

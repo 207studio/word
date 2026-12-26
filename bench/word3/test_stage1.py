@@ -64,10 +64,11 @@ class StageOneTests(unittest.TestCase):
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 copy.write_bytes(path.read_bytes())
             graph, order = metrics.product_graph(root)
-            self.assertEqual((len(order), sum(map(len, graph.values()))), (26, 79))
+            self.assertEqual((len(order), sum(map(len, graph.values()))), (26, 80))
             self.assertEqual(graph["word-hir"], ["word-ast"])
             for owner, before, after, error in [
-                ("word-ir-lower", "[dependencies]", '[dependencies]\nword-own = { path = "../word-own" }', "product dependencies"),
+                ("word-ir-lower", 'word-own = { path = "../word-own" }', "", "product dependencies"),
+                ("word-ir-lower", "[dependencies]", '[dependencies]\nword-cap = { path = "../word-cap" }', "product dependencies"),
                 ("word-hir", "[dependencies]", '[dependencies]\nword-cli = { path = "../word-cli" }', "product cycle"),
                 ("word-hir", "[dev-dependencies]", '[dev-dependencies]\nexternal = "1"', "external dependency"),
                 ("word-hir", 'word-ast = { path = "../word-ast" }', "", "product dependencies"),

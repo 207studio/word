@@ -1188,7 +1188,7 @@ PRODUCT = {
     "own": "ast", "surface": "ast", "hir": "ast", "ir": "ast",
     "parse": "ast surface", "cap": "ast own", "hash": "ast hir",
     "mono": "ast surface hir", "pkg": "manifest ast parse surface hir hash",
-    "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir",
+    "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir own",
     "c-abi": "ast mono ir",
     "codegen-x64": "ast ir ir-lower", "codegen-aarch64": "ast ir ir-lower",
     "codegen-pe64": "ast ir ir-lower", "codegen-wasm": "ast ir ir-lower",
@@ -1247,6 +1247,20 @@ def dag(run, reference):
 
 
 STAGE_TESTS = {
+    ("word-cli", "try_traces"): (
+        "arguments", "owned", "nested", "boolean", "loop_condition", "writeback", "aggregate",
+        "semantic_rejections",
+    ),
+    ("word-ir-lower", "try_exits"): (
+        "owned_try_transfers_once_on_success_and_failure",
+        "aggregate_uses_source_order_for_transfers_and_layout_order_for_drop",
+        "while_test_drops_before_body_exit_and_return",
+        "loop_reinitialization_survives_until_next_test",
+        "checked_edges_do_not_alias_identical_spans",
+        "checked_lowering_rejects_missing_or_inconsistent_plans",
+        "checked_lowering_rejects_unexpanded_try",
+        "conditional_move_and_break_drop_once",
+    ),
     ("word-parse", "origins"): (
         "ranges_match_legacy_positions_and_raw_bytes",
         "shadowed_for_loop_survives_path_remap",
@@ -1319,6 +1333,7 @@ def stage_tests(run, package, target, *cases):
     require(not re.search(r"\bSKIP(?:PED)?\b", stdout + stderr), "skipped Rust execution", label)
     run.counters[label] = count
     run.record(label, sorted(passed))
+    return stdout
 
 
 def check_lowering_paths(source):
@@ -1841,7 +1856,88 @@ def stage_three(label, run, reference):
 RANGE_SUITES = {"ranges": ranges.ranges, "range-writebacks": ranges.writebacks}
 
 
+TRY_TRACES = {
+    "arguments": [10, 11, 12, 20, 21, 22],
+    "owned": [31, 41, 32, 33, 42, 34, 43],
+    "nested": [0, 56, 50, 54, 51, 54, 52, 52, 55, 1, 56],
+    "boolean": [60, 61, 62],
+    "loop": [0, 70, 1, 70, 2, 71, 2, 0, 70, 1, 70, 2, 72],
+    "writeback": [80, 81, 82, 83],
+    "aggregate": [100, 101, 102, 103, 104, 102, 105, 106, 106, 107, 108, 110],
+}
+TRY_ERRORS = {
+    "borrowed": "E_STACK_ESCAPE", "custom_drop": "E_UNSUPPORTED_DROP", "moved": "E_USE_AFTER_MOVE",
+    "leak": "E_RESOURCE_LEAK", "old": "E_POSTCOND_FAIL", "opaque": "E_TYPE_INV",
+    "post": "E_POSTCOND_FAIL", "residual": "E_TYPE_MISMATCH",
+    "mixed": "E_TYPE_MISMATCH", "shape": "E_TYPE_MISMATCH",
+}
+
+
+def try_evidence(stdout, backends):
+    expected = {f"{name}/{form}/{engine}": events for name, events in TRY_TRACES.items()
+                for form in ("match", "try") for engine in backends}
+    traces, errors, controls = {}, {}, {}
+    for line in stdout.splitlines():
+        if line.startswith("word3-trace "):
+            _, case, form, engine, events = line.split(" ", 4)
+            key = f"{case}/{form}/{engine}"
+            require(key not in traces, "duplicate trace", key)
+            traces[key] = json.loads(events)
+        elif line.startswith(("word3-reject ", "word3-control ")):
+            kind, case, raw = line.split(" ", 2)
+            data = json.loads(raw)
+            if kind == "word3-control":
+                require(case not in controls and data["ok"] is True and data["status"] == "proven"
+                        and data["functions"] > 0 and data["cache_hits"] == 0 and not data.get("diagnostics"),
+                        "try control", case)
+                controls[case] = data["functions"]
+            else:
+                codes = {d["code"] for d in data.get("diagnostics", [])}
+                if "code" in data:
+                    codes.add(data["code"])
+                require(case not in errors and data["ok"] is False and data["status"] == "rejected"
+                        and len(codes) == 1, "try rejection", case)
+                errors[case] = codes.pop()
+    same(expected, traces, "try traces")
+    same(TRY_ERRORS, errors, "try rejection codes")
+    same(sorted(TRY_ERRORS), sorted(controls), "try controls")
+    return {"traces": traces, "rejections": errors, "controls": controls}
+
+
+def try_exits(run, reference):
+    cargo_environment(run)
+    run.inputs["try-exits"] = hashes(CORPUS / "try-exits")
+    same(sorted(f"{case}.word.tpl" for case in TRY_TRACES), sorted(run.inputs["try-exits"]), "try fixtures")
+    backends = ["interp", "wasm32"]
+    if TARGET in ("macos-arm64", "linux-x64", "linux-arm64"):
+        backends.append(TARGET)
+    run.report["flags"].update(try_backends=backends, cache=False)
+    run.report["expected"]["try-exits"] = {"traces": TRY_TRACES, "rejections": TRY_ERRORS}
+    run.env.pop("WORD3_TRY_WORDC", None)
+    if run.wordc:
+        run.env["WORD3_TRY_WORDC"] = str(run.wordc)
+    for package, target in (("word-cli", "try_traces"), ("word-ir-lower", "try_exits")):
+        path = Path("crates") / package / "tests" / f"{target}.rs"
+        run.report["harness"][path.as_posix()] = digest((ROOT / path).read_bytes())
+        output = stage_tests(run, package, target)
+        label = f"{package}-{target}"
+        same(sorted(STAGE_TESTS[package, target]), run.observed[label], label)
+        if target == "try_traces":
+            compilers = re.findall(r"^word3-compiler (.+)$", output, re.M)
+            same(1, len(compilers), "try compiler")
+            compiler = Path(compilers[0]).resolve()
+            if run.wordc:
+                same(str(run.wordc), str(compiler), "try compiler path")
+            else:
+                run.report["compiler_sha256"] = digest(compiler.read_bytes())
+            evidence = try_evidence(output, backends)
+            run.record("try-exits", evidence)
+            run.counters["try-exits"] = {name: len(rows) for name, rows in evidence.items()}
+    print("try-exits", json.dumps(run.counters, sort_keys=True), flush=True)
+
+
 STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
+              "try-exits": try_exits,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()}}
 SUITES = {"baseline": baseline, **STANDALONE}

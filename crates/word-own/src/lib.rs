@@ -1,6 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use word_ast::ast::*;
+use word_ast::NodeKey;
+
+mod exits;
+pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans};
 
 const DEPTH_LIMIT: usize = 24;
 const TYPE_NODE_LIMIT: usize = 4096;
@@ -54,9 +58,35 @@ pub struct OwnDiag {
 
 #[derive(Default)]
 pub struct OwnReport {
+    pub exits: BodyPlan,
     pub diags: Vec<OwnDiag>,
-    pub drops: Vec<(String, Span)>,
+    drop_sites: Vec<DropSite>,
     pub freed_vars: Vec<String>,
+}
+
+enum DropSite {
+    Immediate(String, Span),
+    Exit((word_ast::NodeKey, ExitKind)),
+}
+
+impl OwnReport {
+    pub fn drops(&self) -> Vec<(String, Span)> {
+        let mut drops = Vec::new();
+        for site in &self.drop_sites {
+            match site {
+                DropSite::Immediate(key, span) => drops.push((key.clone(), *span)),
+                DropSite::Exit(edge) => {
+                    let plan = &self.exits[edge];
+                    drops.extend(
+                        plan.cleanup_lifo
+                            .iter()
+                            .map(|d| (d.type_key.clone(), plan.span)),
+                    );
+                }
+            }
+        }
+        drops
+    }
 }
 
 pub struct Sig<'a> {
@@ -327,6 +357,7 @@ impl<'a> TypeTable<'a> {
 
 #[derive(Clone)]
 struct Var {
+    binding: Option<NodeKey>,
     name: String,
     ty: Option<Type>,
     view: bool,
@@ -377,6 +408,8 @@ struct Pass<'t, 'a> {
     loops: Vec<LoopCtx>,
     self_name: Option<String>,
     report: OwnReport,
+    index: ExitIndex,
+    transfer: Option<Vec<NodeKey>>,
     projection: bool,
     returning_borrow: bool,
     seen: BTreeSet<(&'static str, usize, usize, String)>,
@@ -509,31 +542,23 @@ impl<'t, 'a> Pass<'t, 'a> {
         self.find(name).map(|(i, j)| &self.scopes[i][j])
     }
 
-    fn record_drop(&mut self, ty: Option<&Type>, span: &Span) {
-        let Some(ty) = ty else { return };
+    fn drop_key(&self, ty: Option<&Type>) -> Option<String> {
+        let ty = ty?;
         if !self.table.info.needs_drop(ty) {
-            return;
+            return None;
         }
         match ty {
             Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } => {
-                let key = self.table.type_key(&self.crate_name, n);
-                self.report.drops.push((key, *span));
+                Some(self.table.type_key(&self.crate_name, n))
             }
-            Type::Array(e, _) | Type::NamedArray(e, _) => self.record_drop(Some(e), span),
-            _ => {}
+            Type::Array(e, _) | Type::NamedArray(e, _) => self.drop_key(Some(e)),
+            _ => None,
         }
     }
 
-    fn drop_scopes_from(&mut self, depth: usize, span: &Span) {
-        let dead: Vec<Type> = self.scopes[depth..]
-            .iter()
-            .rev()
-            .flat_map(|s| s.iter().rev())
-            .filter(|v| v.live)
-            .filter_map(|v| v.ty.clone())
-            .collect();
-        for ty in dead {
-            self.record_drop(Some(&ty), span);
+    fn record_drop(&mut self, ty: Option<&Type>, span: &Span) {
+        if let Some(key) = self.drop_key(ty) {
+            self.report.drop_sites.push(DropSite::Immediate(key, *span));
         }
     }
 
@@ -559,6 +584,7 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn declare(
         &mut self,
+        key: NodeKey,
         name: &str,
         ty: Option<Type>,
         ownership: Ownership,
@@ -570,6 +596,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let borrow = view || inout;
         let live = !borrow;
         let v = Var {
+            binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
             ty,
             view,
@@ -666,6 +693,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 "take the parameter as `own` to transfer it",
             );
         } else {
+            if let (Some(transfer), Some(binding)) =
+                (&mut self.transfer, &self.scopes[i][j].binding)
+            {
+                transfer.push(binding.clone());
+            }
             self.scopes[i][j].live = false;
             self.scopes[i][j].moved = true;
         }
@@ -808,8 +840,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     | Some(Type::NamedArray(t, _)) => Some(*t),
                     _ => None,
                 };
-                if mode == Use::Move && ty.as_ref().is_some_and(|t| self.has_noncopy_type_param(t))
-                {
+                if mode == Use::Move && self.move_only(ty.as_ref()) {
                     self.diag(
                         "E_PARTIAL_MOVE",
                         &e.span,
@@ -1309,17 +1340,14 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn block(&mut self, stmts: &[Stmt]) -> bool {
         self.scopes.push(Vec::new());
-        let mut diverged = false;
-        for s in stmts {
-            if self.stmt(s) {
-                diverged = true;
-                break;
-            }
-        }
-        if !diverged {
-            let span = stmts.last().map_or(Span::new(0, 0), |s| s.span);
-            let depth = self.scopes.len() - 1;
-            self.drop_scopes_from(depth, &span);
+        let diverged = stmts.iter().any(|s| self.stmt(s));
+        if let Some(last) = stmts.last().filter(|_| !diverged) {
+            self.exit(
+                self.index.stmt(last),
+                ExitKind::Scope,
+                self.scopes.len() - 1,
+                last.span,
+            );
         }
         self.scopes.pop();
         diverged
@@ -1335,6 +1363,58 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
         self.scopes = first;
         false
+    }
+
+    fn yielding_body(&mut self, body: &[Stmt], ty: &mut Option<Type>, derived: &mut bool) -> bool {
+        let Some((last, prefix)) = body.split_last() else {
+            return false;
+        };
+        if prefix.iter().any(|s| self.stmt(s)) {
+            return true;
+        }
+        match &last.kind {
+            StmtKind::Expr(e) if !diverges(e) => {
+                self.check_inout_position(e, false);
+                self.transfer = Some(Vec::new());
+                let v = self.value(e, Use::Move);
+                self.no_escape(&v, &e.span);
+                *derived |= v.derived;
+                if ty.is_none() {
+                    *ty = v.ty;
+                }
+                false
+            }
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } if !else_body.is_empty() => {
+                self.check_inout_position(cond, false);
+                self.value(cond, Use::Read);
+                let before = self.scopes.clone();
+                let mut survivors = Vec::new();
+                for branch in [then_body, else_body] {
+                    self.scopes = before.clone();
+                    self.scopes.push(Vec::new());
+                    let diverged = self.yielding_body(branch, ty, derived);
+                    if let Some(tail) = branch.last().filter(|_| !diverged) {
+                        self.exit(
+                            self.index.stmt(tail),
+                            ExitKind::Scope,
+                            before.len(),
+                            tail.span,
+                        );
+                    }
+                    self.scopes.pop();
+                    if !diverged {
+                        survivors.push(self.scopes.clone());
+                    }
+                }
+                self.scopes = before;
+                self.join(survivors)
+            }
+            _ => self.stmt(last),
+        }
     }
 
     fn match_common(
@@ -1374,11 +1454,27 @@ impl<'t, 'a> Pass<'t, 'a> {
         let borrowed_root = place_path(scrutinee)
             .and_then(|p| p.first().cloned())
             .is_some_and(|r| self.var(&r).is_some_and(|v| v.borrow));
+        let custom_drop = matches!(
+            peek.ty.as_ref(),
+            Some(Type::Enum(n) | Type::Generic { name: n, .. }) if self.table.info.decl(n).is_some()
+        );
+        let partial = matches!(
+            scrutinee.kind,
+            ExprKind::FieldAccess(..) | ExprKind::Index(..)
+        );
+        let borrowed_payload = on_self
+            || (droppable
+                && (custom_drop || borrowed_root || self.is_borrow_call(scrutinee) || partial));
         if droppable && !on_self {
-            if matches!(
-                peek.ty.as_ref(),
-                Some(Type::Enum(n) | Type::Generic { name: n, .. }) if self.table.info.decl(n).is_some()
-            ) {
+            if self.is_borrow_call(scrutinee) {
+                self.diag(
+                    "E_STACK_ESCAPE",
+                    &scrutinee.span,
+                    "cannot move out of a borrowed projection".to_string(),
+                    "take the value as `own`",
+                );
+            }
+            if custom_drop {
                 self.diag(
                     "E_UNSUPPORTED_DROP",
                     &scrutinee.span,
@@ -1463,18 +1559,17 @@ impl<'t, 'a> Pass<'t, 'a> {
                 } else {
                     Ownership::Copy
                 };
-                let derived = peek.from_drop
-                    && !droppable
+                let derived = (peek.derived || borrowed_payload || (peek.from_drop && !droppable))
                     && payload
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
-                let derived = derived
-                    || (on_self
-                        && payload
-                            .as_ref()
-                            .is_some_and(|t| self.contains_slice(Some(t))));
-                self.declare(b, payload.clone(), own, false, derived);
-            } else if droppable && !on_self {
+                self.declare(self.index.arm(arm), b, payload, own, false, derived);
+                if borrowed_payload && !on_self {
+                    let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
+                    v.binding = None;
+                    v.live = partial;
+                }
+            } else if droppable && !borrowed_payload {
                 if arm.pattern.is_none() {
                     let all: Vec<Type> = enum_decl
                         .map(|d| {
@@ -1498,34 +1593,18 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.record_drop(payload.as_ref(), &scrutinee.span);
                 }
             }
-            let mut diverged = false;
-            let split = match (bind_value, arm.body.last()) {
-                (
-                    true,
-                    Some(Stmt {
-                        kind: StmtKind::Expr(e),
-                        ..
-                    }),
-                ) if !diverges(e) => Some((&arm.body[..arm.body.len() - 1], e)),
-                _ => None,
+            let diverged = if bind_value {
+                self.yielding_body(&arm.body, &mut value_ty, &mut value_derived)
+            } else {
+                arm.body.iter().any(|s| self.stmt(s))
             };
-            let body = split.map_or(&arm.body[..], |(prefix, _)| prefix);
-            for s in body {
-                if self.stmt(s) {
-                    diverged = true;
-                    break;
-                }
-            }
             if !diverged {
-                if let Some((_, e)) = split {
-                    self.check_inout_position(e, false);
-                    let v = self.value(e, Use::Move);
-                    self.no_escape(&v, &e.span);
-                    value_derived |= v.derived;
-                    value_ty = value_ty.or(v.ty);
-                }
-                let depth = self.scopes.len() - 1;
-                self.drop_scopes_from(depth, &scrutinee.span);
+                self.exit(
+                    self.index.arm(arm),
+                    ExitKind::Arm,
+                    self.scopes.len() - 1,
+                    scrutinee.span,
+                );
             }
             self.scopes.pop();
             if !diverged {
@@ -1561,6 +1640,58 @@ impl<'t, 'a> Pass<'t, 'a> {
         self.scopes = before;
         let diverged = self.join(survivors);
         (diverged, value_ty, value_derived)
+    }
+
+    fn while_stmt(&mut self, stmt: &Stmt, prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> bool {
+        let depth = self.scopes.len();
+        let mut header = self.scopes.clone();
+        let drops = self.report.drop_sites.len();
+        let freed = self.report.freed_vars.len();
+        loop {
+            self.loops.push(LoopCtx {
+                depth,
+                breaks: Vec::new(),
+            });
+            self.scopes.push(Vec::new());
+            if prefix.iter().any(|s| self.stmt(s)) {
+                self.scopes.pop();
+                let ctx = self.loops.pop().unwrap();
+                return self.join(ctx.breaks);
+            }
+            self.check_inout_position(cond, true);
+            self.value(cond, Use::Read);
+            self.exit(self.index.stmt(stmt), ExitKind::Test, depth, stmt.span);
+            self.scopes.pop();
+            let exit = self.scopes.clone();
+            let diverged = self.block(body);
+            let ctx = self.loops.pop().unwrap();
+            let after = std::mem::replace(&mut self.scopes, exit);
+            if !diverged {
+                self.check_loop_moves(&header, &after, &stmt.span);
+                let mut changed = false;
+                for (before, back) in header.iter_mut().flatten().zip(after.iter().flatten()) {
+                    if before.binding.is_some() && !before.live && back.live {
+                        before.live = true;
+                        changed = true;
+                    }
+                    if back.derived && !before.derived {
+                        before.derived = true;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.report.drop_sites.truncate(drops);
+                    self.report.freed_vars.truncate(freed);
+                    self.scopes = header.clone();
+                    continue;
+                }
+            }
+            for b in ctx.breaks {
+                self.check_loop_moves(&header, &b, &stmt.span);
+                merge_scopes(&mut self.scopes, &b);
+            }
+            return false;
+        }
     }
 
     fn check_loop_moves(&mut self, pre: &Scopes, post: &Scopes, span: &Span) {
@@ -1634,7 +1765,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(t) = &ty {
                     self.check_supported(t, &s.span);
                 }
-                self.declare(name, ty, *ownership, false, v.derived);
+                self.declare(self.index.stmt(s), name, ty, *ownership, false, v.derived);
                 false
             }
             StmtKind::LetMatch {
@@ -1655,7 +1786,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     if let Some(t) = &ty {
                         self.check_supported(t, &s.span);
                     }
-                    self.declare(name, ty, *ownership, false, derived);
+                    self.declare(self.index.stmt(s), name, ty, *ownership, false, derived);
                 }
                 diverged
             }
@@ -1696,6 +1827,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 self.scopes[i][j].live = !target.borrow;
                 self.scopes[i][j].moved = false;
+                self.scopes[i][j].derived = v.derived;
                 false
             }
             StmtKind::FieldAssign {
@@ -1792,32 +1924,15 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.join(survivors)
             }
             StmtKind::Match { scrutinee, arms } => self.match_common(scrutinee, arms, false).0,
-            StmtKind::While { cond, body, .. } => {
-                self.check_inout_position(cond, true);
-                let pre = self.scopes.clone();
-                self.value(cond, Use::Read);
-                let exit = self.scopes.clone();
-                self.loops.push(LoopCtx {
-                    depth: self.scopes.len(),
-                    breaks: Vec::new(),
-                });
-                let diverged = self.block(body);
-                let ctx = self.loops.pop();
-                let after = self.scopes.clone();
-                self.scopes = exit;
-                if !diverged {
-                    self.check_loop_moves(&pre, &after, &s.span);
-                    merge_scopes(&mut self.scopes, &after);
-                }
-                for b in ctx.map(|c| c.breaks).unwrap_or_default() {
-                    self.check_loop_moves(&pre, &b, &s.span);
-                    merge_scopes(&mut self.scopes, &b);
-                }
-                false
-            }
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => self.while_stmt(s, test_prefix, cond, body),
             StmtKind::Break => {
                 if let Some(depth) = self.loops.last().map(|l| l.depth) {
-                    self.drop_scopes_from(depth, &s.span);
+                    self.exit(self.index.stmt(s), ExitKind::Break, depth, s.span);
                     let snapshot = self.scopes[..depth].to_vec();
                     if let Some(l) = self.loops.last_mut() {
                         l.breaks.push(snapshot);
@@ -1830,12 +1945,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if self.projection {
                     self.value(e, Use::Read);
                 } else {
+                    self.transfer = Some(Vec::new());
                     self.returning_borrow = self.borrows_from_params(e);
                     let v = self.value(e, Use::Move);
                     self.no_escape(&v, &s.span);
                     self.returning_borrow = false;
                 }
-                self.drop_scopes_from(0, &s.span);
+                self.exit(self.index.stmt(s), ExitKind::Return, 0, s.span);
                 true
             }
             StmtKind::Expr(e) => {
@@ -1882,23 +1998,33 @@ fn analyze_bindings(
         loops: Vec::new(),
         self_name: self_name.map(str::to_string),
         report: OwnReport::default(),
+        index: ExitIndex::new(f),
+        transfer: None,
         projection: f.ret_ownership != Ownership::Copy,
         returning_borrow: false,
         seen: BTreeSet::new(),
     };
-    for p in &f.params {
+    for (i, p) in f.params.iter().enumerate() {
         let ty = pass.binding_type(&p.ty);
         pass.check_supported(&ty, &p.span);
-        pass.declare(&p.name, Some(ty), p.ownership, true, false);
+        pass.declare(
+            pass.index.param(i),
+            &p.name,
+            Some(ty),
+            p.ownership,
+            true,
+            false,
+        );
         if self_name == Some(p.name.as_str()) {
             if let Some(v) = pass.scopes[0].last_mut() {
                 v.live = false;
+                v.binding = None;
             }
         }
     }
     pass.check_supported(&f.ret_ty, &f.span);
     if !pass.block(&f.body) {
-        pass.drop_scopes_from(0, &f.span);
+        pass.exit(pass.index.root(), ExitKind::Fallthrough, 0, f.span);
     }
     pass.report
 }

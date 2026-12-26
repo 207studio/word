@@ -292,6 +292,7 @@ impl<'a> UnitCx<'_, 'a> {
             let mut ro_struct_fields = BTreeSet::new();
             let mut stack_struct_fields = BTreeSet::new();
             let mut buf_origins = BTreeSet::new();
+            let mut raw_fields = BTreeSet::new();
             let mut is_freed_slice = false;
             let mut field_ssas = BTreeMap::new();
             let mut inferred_map: HashMap<String, Type> = HashMap::new();
@@ -356,7 +357,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }) = source
                     {
                         if st.buf_caps.contains_key(bv) || st.freed_bufs.contains(bv) {
-                            buf_origins.insert(bv.clone());
+                            raw_fields.insert(bv.clone());
                         }
                     }
                     if finfo.is_freed_slice {
@@ -468,6 +469,8 @@ impl<'a> UnitCx<'_, 'a> {
             };
             if self.drop_info.needs_drop(&eff_ty) && self.drop_may_free(&eff_ty, 0) {
                 self.absorb_into_droppable(f, st, fields);
+            } else {
+                buf_origins.extend(raw_fields);
             }
             let what = "this struct literal".to_string();
             let value = |_: &VerifyState, rel: &str| field_ssas.get(rel).map(LinExpr::var);

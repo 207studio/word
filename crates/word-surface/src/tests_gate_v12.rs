@@ -126,6 +126,7 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
     let named_len = || Type::NamedArray(Box::new(Type::I64), TAKEN.into());
     let while_loop = |invariants, decreases| {
         stmt(StmtKind::While {
+            test_prefix: vec![],
             cond: expr(ExprKind::Bool(false)),
             invariants,
             decreases,
@@ -307,6 +308,7 @@ fn drop_body_temporaries_avoid_loop_specs() {
         body: vec![
             controlled(),
             stmt(StmtKind::While {
+                test_prefix: vec![],
                 cond: expr(ExprKind::Bool(false)),
                 invariants: vec![mentions()],
                 decreases: None,
@@ -703,6 +705,7 @@ fn shadowing_binding_of_unknown_type_never_keeps_the_outer_type() {
         (
             "loop body",
             vec![stmt(StmtKind::While {
+                test_prefix: vec![],
                 cond: expr(ExprKind::Bool(true)),
                 invariants: vec![],
                 decreases: None,

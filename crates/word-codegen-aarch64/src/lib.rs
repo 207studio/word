@@ -3191,6 +3191,7 @@ mod tests {
                             value: int(0),
                         }),
                         st(StmtKind::While {
+                            test_prefix: Vec::new(),
                             cond: bin(BinOp::Lt, var("i"), call("slice.len", vec![var("s")])),
                             invariants: vec![],
                             decreases: None,

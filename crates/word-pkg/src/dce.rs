@@ -581,18 +581,21 @@ impl<'a> DceState<'a> {
                     }
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
-                    self.visit_expr(cond, locals);
                     for inv in invariants {
                         self.visit_expr(inv, locals);
                     }
                     if let Some(dec) = decreases {
                         self.visit_expr(dec, locals);
                     }
+                    let mut test_locals = locals.clone();
+                    self.visit_stmts(test_prefix, &mut test_locals);
+                    self.visit_expr(cond, &test_locals);
                     let mut body_locals = locals.clone();
                     self.visit_stmts(body, &mut body_locals);
                 }

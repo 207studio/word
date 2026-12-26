@@ -628,7 +628,13 @@ impl<'a> UnitCx<'_, 'a> {
                         self.collect_assigned_vars_deep(f, &a.body, out);
                     }
                 }
-                StmtKind::While { cond, body, .. } => {
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    self.collect_assigned_vars_deep(f, test_prefix, out);
                     self.collect_expr_mutated_structs(f, cond, out);
                     self.collect_assigned_vars_deep(f, body, out);
                 }
@@ -776,7 +782,7 @@ impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn prescan_while_body_taint(
         &self,
         f: &FnDecl,
-        body: &[Stmt],
+        blocks: [&[Stmt]; 2],
         outer_st: &VerifyState,
         freed_in_loop: &BTreeSet<String>,
         body_st: &mut VerifyState,
@@ -817,15 +823,17 @@ impl<'a> UnitCx<'_, 'a> {
         loop {
             let prev_v = ro_vars.len();
             let prev_sf: usize = ro_struct_fields.values().map(|s| s.len()).sum();
-            ctx.scan_stmts(
-                body,
-                &Type::Unit,
-                &mut ro_vars,
-                &mut ro_struct_fields,
-                &mut dummy_s,
-                &mut dummy_f,
-                &mut dummy_e,
-            );
+            for body in blocks {
+                ctx.scan_stmts(
+                    body,
+                    &Type::Unit,
+                    &mut ro_vars,
+                    &mut ro_struct_fields,
+                    &mut dummy_s,
+                    &mut dummy_f,
+                    &mut dummy_e,
+                );
+            }
             let cur_sf: usize = ro_struct_fields.values().map(|s| s.len()).sum();
             if ro_vars.len() == prev_v && cur_sf == prev_sf {
                 break;
@@ -873,7 +881,9 @@ impl<'a> UnitCx<'_, 'a> {
             loop {
                 let prev_t = tainted.len();
                 let prev_o: usize = origins.values().map(|s| s.len()).sum();
-                scan_stmts_loop_uaf_escape(body, freed_in_loop, &mut origins, &mut tainted);
+                for body in blocks {
+                    scan_stmts_loop_uaf_escape(body, freed_in_loop, &mut origins, &mut tainted);
+                }
                 let cur_o: usize = origins.values().map(|s| s.len()).sum();
                 if tainted.len() == prev_t && cur_o == prev_o {
                     break;
@@ -904,7 +914,9 @@ impl<'a> UnitCx<'_, 'a> {
         loop {
             let prev_v = stack_vars.len();
             let prev_f: usize = stack_fields.values().map(|s| s.len()).sum();
-            scan_stmts_loop_stack_taint(body, &mut stack_vars, &mut stack_fields);
+            for body in blocks {
+                scan_stmts_loop_stack_taint(body, &mut stack_vars, &mut stack_fields);
+            }
             let cur_f: usize = stack_fields.values().map(|s| s.len()).sum();
             if stack_vars.len() == prev_v && cur_f == prev_f {
                 break;
@@ -984,7 +996,13 @@ impl<'a> UnitCx<'_, 'a> {
                         self.collect_freed_bufs_deep(f, &a.body, out, resized);
                     }
                 }
-                StmtKind::While { cond, body, .. } => {
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    self.collect_freed_bufs_deep(f, test_prefix, out, resized);
                     self.collect_expr_freed_bufs(f, cond, out);
                     self.collect_freed_bufs_deep(f, body, out, resized);
                 }

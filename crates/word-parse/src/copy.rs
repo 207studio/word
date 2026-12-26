@@ -252,11 +252,13 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
             arms: copy_arms(arms),
         },
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => StmtKind::While {
+            test_prefix: copy_block(test_prefix),
             cond: copy_expr(cond),
             invariants: copy_all(invariants),
             decreases: decreases.as_ref().map(copy_expr),

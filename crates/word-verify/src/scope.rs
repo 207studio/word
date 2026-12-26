@@ -114,16 +114,20 @@ impl Scopes<'_> {
                 self.block(else_body);
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
-                self.expr(cond);
                 invariants
                     .iter()
                     .chain(decreases.iter())
                     .for_each(|e| self.expr(e));
+                let mark = self.bound.len();
+                test_prefix.iter().for_each(|s| self.stmt(s));
+                self.expr(cond);
+                self.bound.truncate(mark);
                 self.block(body);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),

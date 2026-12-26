@@ -1,6 +1,6 @@
 use word_ast::ast::*;
 
-use super::{bind_ty, bool_if_arms, expr_has_control, needs_value_hoist, ControlDesugar, TryKind};
+use super::{bind_ty, bool_if_arms, expr_has_control, needs_value_hoist, ControlDesugar};
 
 impl<'a> ControlDesugar<'a> {
     pub(super) fn desugar_match(
@@ -138,20 +138,23 @@ impl<'a> ControlDesugar<'a> {
                             span,
                         });
                     }
-                    ExprKind::Try(inner) => {
+                    ExprKind::Try(inner) if ty == Type::Infer && ownership == Ownership::Copy => {
+                        let plan = self.expansion(value.span)?;
                         let scrutinee = self.desugar_expr(*inner, out)?;
-                        let arms = self.build_try_arms(span, true)?;
+                        let arms = self.build_try_arms(plan, true);
                         out.push(Stmt {
                             kind: StmtKind::LetMatch {
                                 name: name.clone(),
-                                ownership,
-                                ty,
+                                ownership: plan.mode,
+                                ty: plan.payload_ty.clone(),
                                 refinement,
                                 scrutinee,
                                 arms,
                             },
-                            span,
+                            span: value.span,
                         });
+                        bind_ty(&mut self.var_tys, &name, Some(plan.payload_ty.clone()));
+                        return Ok(());
                     }
                     _ => {
                         let value = self.desugar_expr(value, out)?;
@@ -270,22 +273,21 @@ impl<'a> ControlDesugar<'a> {
                 });
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
-                if expr_has_control(&cond) {
-                    return Err(format!(
-                        "line {}:{}: `if`, `match`, or `?` expression is not allowed directly inside a `while` condition",
-                        cond.span.line, cond.span.col
-                    ));
-                }
                 let saved = self.var_tys.clone();
+                let mut test_prefix = self.desugar_stmts(test_prefix)?;
+                let cond = self.desugar_expr(cond, &mut test_prefix)?;
+                self.var_tys = saved.clone();
                 let body = self.desugar_stmts(body)?;
                 self.var_tys = saved;
                 out.push(Stmt {
                     kind: StmtKind::While {
+                        test_prefix,
                         cond,
                         invariants,
                         decreases,
@@ -304,7 +306,8 @@ impl<'a> ControlDesugar<'a> {
             StmtKind::Expr(expr) => match expr.kind {
                 ExprKind::Try(inner) => {
                     let scrutinee = self.desugar_expr(*inner, out)?;
-                    let arms = self.build_try_arms(span, false)?;
+                    let span = expr.span;
+                    let arms = self.build_try_arms(self.expansion(span)?, false);
                     out.push(Stmt {
                         kind: StmtKind::Match { scrutinee, arms },
                         span,
@@ -325,114 +328,57 @@ impl<'a> ControlDesugar<'a> {
         Ok(())
     }
 
+    pub(super) fn expansion(&self, span: Span) -> Result<&'a TryExpansion, String> {
+        super::detect::checked_expansion(self.expansions, span)
+    }
+
     pub(super) fn build_try_arms(
         &mut self,
-        span: Span,
+        plan: &TryExpansion,
         yield_value: bool,
-    ) -> Result<Vec<MatchArm>, String> {
-        let Some((kind, enum_name)) = self.ret_try.clone() else {
-            return Err(format!(
-                "line {}:{}: `?` operator requires enclosing function to return `Option` or `Result`",
-                span.line, span.col
-            ));
+    ) -> Vec<MatchArm> {
+        let span = plan.origin;
+        let variant = |name: &String, tag: &String, payload| Expr {
+            kind: ExprKind::EnumVariant {
+                enum_name: name.clone(),
+                variant: tag.clone(),
+                payload,
+                type_args: Vec::new(),
+            },
+            span,
         };
-        let ok_var = self.fresh("try_ok");
-        let ok_body = if yield_value {
-            vec![Stmt {
-                kind: StmtKind::Expr(Expr {
-                    kind: ExprKind::Var(ok_var.clone()),
+        let var = |name| Expr {
+            kind: ExprKind::Var(name),
+            span,
+        };
+        let success = self.fresh("try_ok");
+        let residual = plan.residual_ty.as_ref().map(|_| self.fresh("try_err"));
+        let value = residual.clone().map(|name| Box::new(var(name)));
+        vec![
+            MatchArm {
+                pattern: Some(variant(&plan.source_enum, &plan.success_variant, None)),
+                binding: Some(success.clone()),
+                body: if yield_value {
+                    vec![Stmt {
+                        kind: StmtKind::Expr(var(success)),
+                        span,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            },
+            MatchArm {
+                pattern: Some(variant(&plan.source_enum, &plan.residual_variant, None)),
+                binding: residual,
+                body: vec![Stmt {
+                    kind: StmtKind::Return(variant(
+                        &plan.return_enum,
+                        &plan.residual_variant,
+                        value,
+                    )),
                     span,
-                }),
-                span,
-            }]
-        } else {
-            Vec::new()
-        };
-        match kind {
-            TryKind::Option => Ok(vec![
-                MatchArm {
-                    pattern: Some(Expr {
-                        kind: ExprKind::EnumVariant {
-                            enum_name: enum_name.clone(),
-                            variant: "Some".to_string(),
-                            payload: None,
-                            type_args: Vec::new(),
-                        },
-                        span,
-                    }),
-                    binding: Some(ok_var),
-                    body: ok_body,
-                },
-                MatchArm {
-                    pattern: Some(Expr {
-                        kind: ExprKind::EnumVariant {
-                            enum_name: enum_name.clone(),
-                            variant: "None".to_string(),
-                            payload: None,
-                            type_args: Vec::new(),
-                        },
-                        span,
-                    }),
-                    binding: None,
-                    body: vec![Stmt {
-                        kind: StmtKind::Return(Expr {
-                            kind: ExprKind::EnumVariant {
-                                enum_name,
-                                variant: "None".to_string(),
-                                payload: None,
-                                type_args: Vec::new(),
-                            },
-                            span,
-                        }),
-                        span,
-                    }],
-                },
-            ]),
-            TryKind::Result => {
-                let err_var = self.fresh("try_err");
-                Ok(vec![
-                    MatchArm {
-                        pattern: Some(Expr {
-                            kind: ExprKind::EnumVariant {
-                                enum_name: enum_name.clone(),
-                                variant: "Ok".to_string(),
-                                payload: None,
-                                type_args: Vec::new(),
-                            },
-                            span,
-                        }),
-                        binding: Some(ok_var),
-                        body: ok_body,
-                    },
-                    MatchArm {
-                        pattern: Some(Expr {
-                            kind: ExprKind::EnumVariant {
-                                enum_name: enum_name.clone(),
-                                variant: "Err".to_string(),
-                                payload: None,
-                                type_args: Vec::new(),
-                            },
-                            span,
-                        }),
-                        binding: Some(err_var.clone()),
-                        body: vec![Stmt {
-                            kind: StmtKind::Return(Expr {
-                                kind: ExprKind::EnumVariant {
-                                    enum_name,
-                                    variant: "Err".to_string(),
-                                    payload: Some(Box::new(Expr {
-                                        kind: ExprKind::Var(err_var),
-                                        span,
-                                    })),
-                                    type_args: Vec::new(),
-                                },
-                                span,
-                            }),
-                            span,
-                        }],
-                    },
-                ])
-            }
-        }
+                }],
+            },
+        ]
     }
 }

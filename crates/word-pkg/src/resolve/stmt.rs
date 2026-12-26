@@ -90,18 +90,21 @@ impl<'a> ResolveCtx<'a> {
                     }
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
-                    self.resolve_expr(cond, bound_locals)?;
                     for inv in invariants {
                         self.resolve_expr(inv, bound_locals)?;
                     }
                     if let Some(ref mut dec) = decreases {
                         self.resolve_expr(dec, bound_locals)?;
                     }
+                    let mut test_locals = bound_locals.clone();
+                    self.resolve_stmts(test_prefix, &mut test_locals)?;
+                    self.resolve_expr(cond, &test_locals)?;
                     let mut body_locals = bound_locals.clone();
                     self.resolve_stmts(body, &mut body_locals)?;
                 }

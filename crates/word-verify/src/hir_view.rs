@@ -13,6 +13,7 @@ use crate::{Owner, UnitCx};
 
 #[derive(Default, Clone)]
 pub(crate) struct FnFacts {
+    pub(crate) exits: Option<std::rc::Rc<word_own::ExitIndex>>,
     pub(crate) params: HashMap<String, word_hir::LocalId>,
     locals: HashMap<usize, word_hir::LocalId>,
     calls: HashMap<usize, HirCallTarget>,
@@ -118,11 +119,13 @@ fn stmt_children<'n>(s: &'n Stmt, out: &mut Vec<Node<'n>>) {
             out.extend(arms.iter().map(Node::Arm));
         }
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
+            out.extend(stmt_nodes(test_prefix));
             out.push(Node::Expr(cond));
             out.extend(invariants.iter().chain(decreases.iter()).map(Node::Expr));
             out.extend(stmt_nodes(body));
@@ -352,6 +355,17 @@ impl<'a> crate::Verifier<'a> {
         &self.frozen.view.program
     }
 
+    pub fn into_checked_parts(self) -> (HirProgram, crate::ExitPlans) {
+        let plans = self
+            .frozen
+            .items
+            .own
+            .into_iter()
+            .map(|(key, report)| (key, report.exits))
+            .collect();
+        (self.frozen.view.program.into_owned(), plans)
+    }
+
     pub fn into_hir(self) -> HirProgram {
         self.frozen.view.program.into_owned()
     }
@@ -375,6 +389,9 @@ impl<'a> UnitCx<'_, 'a> {
             self.fallbacks += 1;
         }
         self.facts = facts.unwrap_or_default();
+        self.facts.exits = Some(std::rc::Rc::new(word_own::ExitIndex::for_body(
+            f.span, walked,
+        )));
     }
 
     pub(crate) fn callee_of(&self, f: &FnDecl, call: &Expr, callee: &str) -> Callee {

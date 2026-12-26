@@ -21,9 +21,9 @@ mod resolver;
 mod type_ops;
 mod value_class;
 
-use control_exprs::{bool_if_arms, classify_try_ret, is_place_expr};
+use control_exprs::{bool_if_arms, is_place_expr};
 pub(crate) use control_exprs::{expr_has_control, needs_value_hoist};
-use detect::{program_needs_surface_resolve, stmts_have_control};
+use detect::{scan, stmts_have_control};
 use ident_names::{
     collect_ident_names_drop, collect_ident_names_expr, collect_ident_names_fn,
     collect_ident_names_items,
@@ -36,11 +36,7 @@ use type_ops::{
 };
 use value_class::{collect_non_pod_types, is_copyable_ty, is_pod_hoistable_ty, is_pure_value_pod};
 
-#[derive(Clone, Copy)]
-enum TryKind {
-    Option,
-    Result,
-}
+type Expansions = HashMap<Span, TryExpansion>;
 
 struct ParamPlaceMap {
     fn_copy_scalar: HashMap<String, Vec<bool>>,
@@ -49,6 +45,7 @@ struct ParamPlaceMap {
     fn_not_inout: HashMap<String, Vec<bool>>,
     fn_inout: HashMap<String, Vec<bool>>,
     types: SurfaceResolver,
+    drops: DropInfo,
     method_not_inout: HashMap<String, Vec<bool>>,
     iface_view_tp_idx: HashMap<String, Vec<Option<usize>>>,
     iface_copy_tp_idx: HashMap<String, Vec<Option<usize>>>,
@@ -64,7 +61,7 @@ struct Mutations<'a> {
 
 struct ControlDesugar<'a> {
     next_id: usize,
-    ret_try: Option<(TryKind, String)>,
+    expansions: Option<&'a Expansions>,
     places: &'a ParamPlaceMap,
     item_names: &'a HashSet<String>,
     used_names: HashSet<String>,
@@ -88,6 +85,8 @@ struct SurfaceResolver {
 struct FnSigInfo {
     type_params: Vec<String>,
     param_tys: Vec<Type>,
+    param_modes: Vec<Ownership>,
+    ret_mode: Ownership,
     ret_ty: Type,
     crate_name: String,
     is_pub: bool,
@@ -145,13 +144,29 @@ pub fn program_has_control_exprs(program: &Program) -> bool {
 }
 
 pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
+    let sites = scan(program, None)?;
     crate::defaults::prepare(program)?;
+    if sites.has_try {
+        return Ok(());
+    }
+    desugar(program, &[])
+}
+
+pub fn desugar_with_try(
+    program: &mut Program,
+    expansions: &[HashMap<Span, TryExpansion>],
+) -> Result<(), String> {
+    scan(program, Some(expansions))?;
+    desugar(program, expansions)
+}
+
+fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), String> {
     if !program_has_control_exprs(program) {
         return Ok(());
     }
     let place_map = ParamPlaceMap::from_program(program);
     let items = collect_ident_names_items(program);
-    for f in &mut program.functions {
+    for (ordinal, f) in program.functions.iter_mut().enumerate() {
         if stmts_have_control(&f.body) {
             let mut used = HashSet::new();
             collect_ident_names_fn(f, &mut used);
@@ -165,7 +180,14 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
                 .filter(|(_, bs)| bs.iter().any(|b| b.iface == "Copy"))
                 .map(|(tp, _)| tp.clone())
                 .collect();
-            let mut d = ControlDesugar::new(&f.ret_ty, &place_map, &items, used, copy_tps, var_tys);
+            let mut d = ControlDesugar::new(
+                expansions.get(ordinal).filter(|m| !m.is_empty()),
+                &place_map,
+                &items,
+                used,
+                copy_tps,
+                var_tys,
+            );
             f.body = d.desugar_stmts(std::mem::take(&mut f.body))?;
         }
     }
@@ -175,14 +197,8 @@ pub fn desugar_control_exprs(program: &mut Program) -> Result<(), String> {
             collect_ident_names_drop(dcl, &mut used);
             let mut var_tys = HashMap::new();
             bind_ty(&mut var_tys, &dcl.self_name, Some(drop_self_ty(dcl)));
-            let mut d = ControlDesugar::new(
-                &Type::Unit,
-                &place_map,
-                &items,
-                used,
-                HashSet::new(),
-                var_tys,
-            );
+            let mut d =
+                ControlDesugar::new(None, &place_map, &items, used, HashSet::new(), var_tys);
             dcl.body = d.desugar_stmts(std::mem::take(&mut dcl.body))?;
         }
     }
@@ -208,11 +224,22 @@ fn drop_self_ty(d: &DropDecl) -> Type {
     }
 }
 
-pub fn resolve_surface(program: &mut Program) -> Result<(), String> {
-    if program_needs_surface_resolve(program) {
-        let resolver = SurfaceResolver::new(program);
-        resolver.resolve_program(program)?;
+pub fn resolve_names_and_defaults(program: &mut Program) -> Result<(), String> {
+    resolve(program).map(|_| ())
+}
+
+fn resolve(program: &mut Program) -> Result<bool, String> {
+    let sites = scan(program, None)?;
+    if sites.needs_surface {
+        SurfaceResolver::new(program).resolve_program(program)?;
     }
-    desugar_control_exprs(program)?;
-    Ok(())
+    crate::defaults::prepare(program)?;
+    Ok(sites.has_try)
+}
+
+pub fn resolve_surface(program: &mut Program) -> Result<(), String> {
+    if resolve(program)? {
+        return Ok(());
+    }
+    desugar(program, &[])
 }

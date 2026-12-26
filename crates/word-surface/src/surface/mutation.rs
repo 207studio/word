@@ -146,8 +146,14 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
                     return true;
                 }
             }
-            StmtKind::While { cond, body, .. } => {
-                if expr_mutates_var_with_map(cond, name, mutated_params)
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                if stmts_mutate_var_with_map(test_prefix, name, mutated_params)
+                    || expr_mutates_var_with_map(cond, name, mutated_params)
                     || stmts_mutate_var_with_map(body, name, mutated_params)
                 {
                     return true;

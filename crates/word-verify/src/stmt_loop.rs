@@ -27,6 +27,7 @@ impl<'a> UnitCx<'_, 'a> {
         fn_ret_ty: &Type,
     ) -> bool {
         let StmtKind::While {
+            test_prefix,
             cond,
             body,
             invariants,
@@ -36,6 +37,7 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         let mut assigned = BTreeSet::new();
+        self.collect_assigned_vars_deep(f, test_prefix, &mut assigned);
         self.collect_expr_mutated_structs(f, cond, &mut assigned);
         let guard_writes = !assigned.is_empty();
         self.collect_assigned_vars_deep(f, body, &mut assigned);
@@ -150,6 +152,7 @@ impl<'a> UnitCx<'_, 'a> {
             guard_writes,
         } = *context;
         let StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
@@ -207,9 +210,10 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         let mut freed_in_cond = BTreeSet::new();
+        let mut resized = BTreeSet::new();
+        self.collect_freed_bufs_deep(f, test_prefix, &mut freed_in_cond, &mut resized);
         self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
         let mut freed_in_loop = freed_in_cond.clone();
-        let mut resized = BTreeSet::new();
         self.collect_freed_bufs_deep(f, body, &mut freed_in_loop, &mut resized);
         let body_can_repeat = !stmts_always_exit_loop(body);
 
@@ -255,7 +259,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if body_can_repeat {
             resized.extend(freed_in_loop.iter().cloned());
-            self.prescan_while_body_taint(f, body, st, &resized, &mut body_st);
+            self.prescan_while_body_taint(f, [test_prefix, body], st, &resized, &mut body_st);
         }
 
         plan.assume(&mut body_st);
@@ -275,7 +279,20 @@ impl<'a> UnitCx<'_, 'a> {
         });
         let audit = self.loop_audit(f, stmt, &body_st);
         let header = body_st.clone();
+        if self.verify_block(f, test_prefix, &mut body_st, fn_ret_ty) {
+            self.loop_audit_end(f, audit);
+            body_st.active_loop_invs.pop();
+            body_st.drop_scoped_locals(&pre_loop_roots);
+            let returns = body_st.break_states.is_empty();
+            body_st.break_states = std::mem::take(&mut st.break_states);
+            *st = body_st;
+            return returns;
+        }
         let meaning = self.eval_condition(f, cond, &mut body_st);
+        if !test_prefix.is_empty() {
+            self.check_scoped_leaks(f, &body_st, &pre_linear_keys, &stmt.span);
+            body_st.drop_scoped_locals(&pre_loop_roots);
+        }
         let mut false_exit = body_st.clone();
         if let Some((entered, exited)) = meaning {
             body_st.assume_guard(entered);

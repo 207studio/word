@@ -287,7 +287,7 @@ pub fn check_linked(
     bin_crate: &str,
     target: &str,
 ) -> Result<pipeline::CheckedUnit, LinkError> {
-    let program = pipeline::monomorphize(&linked, "", bin_crate)
+    let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map)
         .map_err(|d| LinkError::Rejected(vec![*d]))?;
     let mut policy = CrateCapPolicy::from_budgets(crate::ws::collect_all_budgets(ws));
     policy.sealed = crate::load::sealed_sets(ws);

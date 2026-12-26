@@ -144,11 +144,13 @@ fn normalize_slice_stmts(stmts: &mut [Stmt]) {
                 }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
+                normalize_slice_stmts(test_prefix);
                 normalize_slice_expr(cond);
                 for inv in invariants {
                     normalize_slice_expr(inv);
@@ -1442,7 +1444,7 @@ fn file_and_crate_selection_preserve_foreign_drop_instances() {
         assert_eq!(report.total_functions, 2);
         assert_eq!(
             report.proof_hashes["dep::drop$dep$Boxed"],
-            "a1f3e703044cca5336d5b06ad7bc9b8e6570076f2d9123561b185bb84f69ceac"
+            "7b4cd9d83f8a2ba44585b0972e0488c83c7ae888c451d2c1395308433764a7e1"
         );
         assert_eq!(
             report.proof_hashes["dep::inst"],

@@ -225,7 +225,7 @@ impl Privacy<'_, '_> {
         ret_ty: &Type,
         v_ty: Option<&Type>,
         stmts: &[Stmt],
-    ) {
+    ) -> Bindings {
         let mut local_st = st.clone();
         for s in stmts {
             match &s.kind {
@@ -349,18 +349,26 @@ impl Privacy<'_, '_> {
                     }
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
-                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, cond);
                     for inv in invariants {
                         self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, inv);
                     }
                     if let Some(dec) = decreases {
                         self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, dec);
                     }
+                    let test_st = self.check_contract_stmts_opaque_privacy(
+                        f,
+                        &local_st,
+                        ret_ty,
+                        v_ty,
+                        test_prefix,
+                    );
+                    self.check_contract_opaque_privacy_with_v(f, &test_st, ret_ty, v_ty, cond);
                     self.check_contract_stmts_opaque_privacy(f, &local_st, ret_ty, v_ty, body);
                 }
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
@@ -369,6 +377,7 @@ impl Privacy<'_, '_> {
                 StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
             }
         }
+        local_st
     }
 }
 
@@ -516,7 +525,7 @@ impl Contracts<'_, '_> {
         locals: &HashMap<String, Type>,
         stmts: &[Stmt],
         errs: &mut Vec<ItemIssue>,
-    ) {
+    ) -> HashMap<String, Type> {
         let mut local = locals.clone();
         for s in stmts {
             match &s.kind {
@@ -635,18 +644,26 @@ impl Contracts<'_, '_> {
                     }
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
-                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, cond, errs);
                     for inv in invariants {
                         self.check_struct_expr_opaque_privacy_with_locals(owner, &local, inv, errs);
                     }
                     if let Some(dec) = decreases {
                         self.check_struct_expr_opaque_privacy_with_locals(owner, &local, dec, errs);
                     }
+                    let test_locals =
+                        self.check_struct_stmts_opaque_privacy(owner, &local, test_prefix, errs);
+                    self.check_struct_expr_opaque_privacy_with_locals(
+                        owner,
+                        &test_locals,
+                        cond,
+                        errs,
+                    );
                     self.check_struct_stmts_opaque_privacy(owner, &local, body, errs);
                 }
                 StmtKind::Return(e) | StmtKind::Expr(e) => {
@@ -655,5 +672,6 @@ impl Contracts<'_, '_> {
                 StmtKind::Break | StmtKind::Transition { .. } | StmtKind::Consume { .. } => {}
             }
         }
+        local
     }
 }

@@ -781,3 +781,45 @@ fn nested_if_expressions_hash_in_linear_time() {
     collect_expr_refs(&e, &HashMap::new(), &mut refs);
     hash_expr(&mut DomainHasher::new("T"), &e, &HashMap::new());
 }
+
+#[test]
+fn loop_test_prefix_binds_only_the_condition_and_contributes_callees() {
+    let digest = |name: &str, call: &str| {
+        let mut p = parse(&format!(
+            "fn run() {{ let {name} = {call}(); while {name} {{ break; }} }}"
+        ));
+        let f = &mut p.functions[0];
+        let prefix = f.body.remove(0);
+        let StmtKind::While { test_prefix, .. } = &mut f.body[0].kind else {
+            panic!()
+        };
+        test_prefix.push(prefix);
+        let mut refs = SymbolRefs::default();
+        let hash = fn_body_hash(f, &mut refs);
+        assert!(refs.callees.contains(call));
+        assert!(!refs.free_vars.contains(name));
+        hash
+    };
+    assert_eq!(digest("a", "next"), digest("b", "next"));
+    assert_ne!(digest("a", "next"), digest("a", "other"));
+}
+
+#[test]
+fn exit_checks_invalidate_old_proofs_without_changing_plain_loop_abi() {
+    let source = "pub fn pass<T>(x: T, cond: bool) -> T { while cond { break; } ret x; }";
+    let program = parse(source);
+    let f = &program.functions[0];
+    let body = fn_body_hash(f, &mut SymbolRefs::default());
+    assert_eq!(
+        body,
+        "601f885d43c7ff7567248805d57af59eb60a9c84bd718155ffd49b73ab66d87f"
+    );
+    assert_eq!(
+        abi(source),
+        "1f00de08b01b3f8a69040206671aab1a8ab9c1c4ca951c0b0de7e7a9873abf32"
+    );
+    assert_ne!(
+        proof_unit_hash(f, &program),
+        "dfacb1cd127e7b66d2e07f01612257c3f55ce8c6afbdd6870b089df0251aa8e5"
+    );
+}

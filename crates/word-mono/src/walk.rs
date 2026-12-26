@@ -357,6 +357,9 @@ impl Mono<'_> {
     }
 
     fn expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Typed, String> {
+        if self.probes.active {
+            return Ok(self.probe(e, expected)?.map(|_| e.clone()));
+        }
         let result = self.emit(e, expected);
         self.probes.cache.clear();
         self.probes.types.clear();
@@ -556,15 +559,121 @@ impl Mono<'_> {
                     state: state.clone(),
                 }),
             ),
-            ExprKind::MethodCall { .. }
-            | ExprKind::Try(_)
-            | ExprKind::IfExpr { .. }
-            | ExprKind::MatchExpr { .. } => {
+            ExprKind::Try(_) | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
+                return self.control_expr(e, expected);
+            }
+            ExprKind::MethodCall { .. } => {
                 return Err(format!(
                     "line {}:{}: unresolved surface expression reached monomorphization",
                     e.span.line, e.span.col
                 ));
             }
+        })
+    }
+
+    fn try_operand_hint(
+        &mut self,
+        inner: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Option<Type>, String> {
+        let (
+            Some(payload),
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload: None,
+                type_args,
+            },
+        ) = (expected.filter(|ty| is_concrete_emittable(ty)), &inner.kind)
+        else {
+            return Ok(None);
+        };
+        if variant != "None" || !type_args.is_empty() {
+            return Ok(None);
+        }
+        let Some((index, args)) = self.resolve_nominal(&self.ret_ty) else {
+            return Ok(None);
+        };
+        let entry = &self.types.items[index];
+        if args.len() != 1
+            || self.find_type(enum_name, &self.crate_name) != Some(index)
+            || !matches!(
+                (entry.crate_name.as_str(), entry.name.as_str()),
+                ("", "Option") | ("std-core", "Option" | "std_core__Option")
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(Type::Enum(
+            self.type_instance(index, vec![payload.clone()])?,
+        )))
+    }
+
+    fn control_expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Walked, String> {
+        Ok(match &e.kind {
+            ExprKind::Try(inner) => {
+                let hint = self.try_operand_hint(inner, expected)?;
+                let operand = self.scan(inner, hint.as_ref())?;
+                let ty = operand
+                    .ty
+                    .as_ref()
+                    .and_then(|t| self.resolve_nominal(t))
+                    .and_then(|(_, args)| args.into_iter().next());
+                let template = match operand.template {
+                    Some(Type::Generic { args, .. }) => {
+                        args.into_iter().next().and_then(parametric)
+                    }
+                    _ => None,
+                };
+                Walked {
+                    expr: operand.expr.map(|x| ExprKind::Try(Box::new(x))),
+                    ty,
+                    template,
+                    weak: false,
+                }
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond = self.scan(cond, Some(&Type::Bool))?;
+                let branches = [then_body, else_body].map(|body| MatchArm {
+                    pattern: None,
+                    binding: None,
+                    body: body.clone(),
+                });
+                let cache = std::mem::take(&mut self.probes.cache);
+                let result = self.rewrite_let_match_arms(&branches, &cond.slot(), expected);
+                self.probes.cache = cache;
+                let (mut arms, slot) = result?;
+                let else_body = arms.remove(1).body;
+                let then_body = arms.remove(0).body;
+                Walked {
+                    expr: cond.expr.map(|cond| ExprKind::IfExpr {
+                        cond: Box::new(cond),
+                        then_body,
+                        else_body,
+                    }),
+                    ty: slot.ty,
+                    template: slot.template,
+                    weak: false,
+                }
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let value = self.scan(scrutinee, None)?;
+                let (arms, slot) = self.rewrite_let_match_arms(arms, &value.slot(), expected)?;
+                Walked {
+                    expr: value.expr.map(|v| ExprKind::MatchExpr {
+                        scrutinee: Box::new(v),
+                        arms,
+                    }),
+                    ty: slot.ty,
+                    template: slot.template,
+                    weak: false,
+                }
+            }
+            _ => unreachable!(),
         })
     }
 
@@ -1540,12 +1649,19 @@ impl Mono<'_> {
                 }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
+                self.scopes.push(HashMap::new());
+                let test_prefix = test_prefix
+                    .iter()
+                    .map(|s| self.stmt(s, None))
+                    .collect::<Result<_, _>>()?;
                 let cond = self.contract(cond)?;
+                self.scopes.pop();
                 let mut invs = Vec::with_capacity(invariants.len());
                 for i in invariants {
                     invs.push(self.contract(i)?);
@@ -1558,6 +1674,7 @@ impl Mono<'_> {
                 let body = self.block(body, None)?;
                 self.scopes = saved;
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants: invs,
                     decreases,
@@ -1843,7 +1960,7 @@ impl Mono<'_> {
                 };
                 let from_scrutinee = match &scrutinee.ty {
                     Some(Type::Enum(n) | Type::Struct(n))
-                        if self.instances.get(n).is_some_and(|x| x.template == i) =>
+                        if self.instance(n).is_some_and(|x| x.template == i) =>
                     {
                         Some(n.clone())
                     }

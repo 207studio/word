@@ -446,6 +446,7 @@ fn with_iface(callee: &str, body: Vec<Stmt>) -> Program {
 fn a_bound_method_call_contributes_the_declared_effects() {
     let bound = || call("__iface::Z::z", vec![var("t")], vec![param()]);
     let looped = stmt(StmtKind::While {
+        test_prefix: Vec::new(),
         cond: expr(ExprKind::BinOp(
             BinOp::Lt,
             Box::new(int(0)),
@@ -684,6 +685,7 @@ fn when(then_body: Vec<Stmt>, else_body: Vec<Stmt>) -> Stmt {
 
 fn repeat(body: Vec<Stmt>) -> Stmt {
     stmt(StmtKind::While {
+        test_prefix: Vec::new(),
         cond: var("c"),
         invariants: Vec::new(),
         decreases: None,
@@ -1012,4 +1014,16 @@ fn shadowing_a_freed_buffer_in_a_branch_still_requires_raw_mem() {
             free("p"),
         ],
     );
+}
+
+#[test]
+fn loop_prefix_contributes_effects_before_the_condition() {
+    let body = vec![stmt(StmtKind::While {
+        test_prefix: vec![bind("p", alloc())],
+        cond: var("c"),
+        invariants: Vec::new(),
+        decreases: None,
+        body: Vec::new(),
+    })];
+    assert_eq!(direct_effects(body), set(&["mem"]));
 }

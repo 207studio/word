@@ -176,16 +176,26 @@ impl Builder<'_, '_> {
                 HirStmtKind::Match { scrutinee, arms }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
-            } => HirStmtKind::While {
-                cond: self.condition(cond),
-                invariants: invariants.iter().map(|i| self.condition(i)).collect(),
-                decreases: decreases.as_ref().map(|d| self.expr(d, None)),
-                body: self.block(body, None),
-            },
+            } => {
+                let invariants = invariants.iter().map(|i| self.condition(i)).collect();
+                let decreases = decreases.as_ref().map(|d| self.expr(d, None));
+                let mark = self.locals.mark();
+                let test_prefix = self.stmts(test_prefix, None);
+                let cond = self.condition(cond);
+                self.locals.release(mark);
+                HirStmtKind::While {
+                    test_prefix,
+                    cond,
+                    invariants,
+                    decreases,
+                    body: self.block(body, None),
+                }
+            }
             StmtKind::Break => HirStmtKind::Break,
             StmtKind::Return(value) => {
                 let want = self.ret_ty.clone();

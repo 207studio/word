@@ -255,18 +255,20 @@ fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
                 }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
-                out.push(cond);
                 for inv in invariants {
                     out.push(inv);
                 }
                 if let Some(dec) = decreases {
                     out.push(dec);
                 }
+                contract_stmt_exprs(test_prefix, out);
+                out.push(cond);
                 contract_stmt_exprs(body, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),

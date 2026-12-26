@@ -1114,7 +1114,12 @@ fn let_types(f: &FnDecl) -> Vec<Type> {
                     out.push(ty.clone());
                     arms.iter().for_each(|a| walk(&a.body, out));
                 }
-                StmtKind::While { body, .. } => walk(body, out),
+                StmtKind::While {
+                    test_prefix, body, ..
+                } => {
+                    walk(test_prefix, out);
+                    walk(body, out);
+                }
                 StmtKind::If {
                     then_body,
                     else_body,

@@ -354,17 +354,17 @@ impl Builder<'_, '_> {
 
     fn try_expr(&mut self, inner: &Expr, e: &Expr) -> Typed {
         let value = self.boxed(inner, None);
-        let ty = self
-            .env
-            .payload_ty(&value.ty, "Ok")
-            .or_else(|| self.env.payload_ty(&value.ty, "Some"))
-            .unwrap_or_else(|| {
-                if !typeck::is_unknown(&value.ty) {
-                    let message = "`?` needs an `Option` or `Result` value".to_string();
-                    self.error("E_HIR_TRY", e.span, message);
-                }
+        let ty = match self.plan_try(&value.ty, e.span) {
+            Ok(plan) => {
+                let ty = plan.payload_ty.clone();
+                self.try_plans.push(plan);
+                ty
+            }
+            Err(message) => {
+                self.error("E_HIR_TRY", e.span, message.into());
                 typeck::unknown("?")
-            });
+            }
+        };
         (HirExprKind::Try(value), ty)
     }
 }

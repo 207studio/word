@@ -9,6 +9,7 @@ word-mono = { path = "../word-mono" }
 word-ir = { path = "../word-ir" }
 word-ir-opt = { path = "../word-ir-opt" }
 word-hir = { path = "../word-hir" }
+word-own = { path = "../word-own" }
 
 [dev-dependencies]
 word-parse = { path = "../word-parse" }

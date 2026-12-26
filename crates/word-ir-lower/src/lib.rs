@@ -1,3 +1,4 @@
+mod exits;
 mod hir_types;
 pub mod lower;
 mod lower_call;
@@ -54,8 +55,29 @@ pub fn compile_linked_hir(
     track_lines: bool,
     contract_only: &std::collections::BTreeSet<String>,
 ) -> Result<IrModule, String> {
+    let plans = exits::analyze(program);
+    compile_checked(
+        hir,
+        program,
+        &plans,
+        opts,
+        opt_level,
+        track_lines,
+        contract_only,
+    )
+}
+
+pub fn compile_checked(
+    hir: &HirProgram,
+    program: &Program,
+    plans: &word_own::ExitPlans,
+    opts: LowerOptions,
+    opt_level: OptLevel,
+    track_lines: bool,
+    contract_only: &std::collections::BTreeSet<String>,
+) -> Result<IrModule, String> {
     verified(
-        lower::lower_typed(hir, program, opts, track_lines, contract_only)?,
+        lower::lower_typed(hir, program, plans, opts, track_lines, contract_only)?,
         opt_level,
     )
 }

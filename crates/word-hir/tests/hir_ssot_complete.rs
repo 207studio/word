@@ -58,7 +58,7 @@ fn corpus() -> Vec<(String, Program)> {
 }
 
 fn mono(label: &str, program: &Program) -> Program {
-    word_mono::monomorphize_program(program).unwrap_or_else(|e| panic!("{label}: {e}"))
+    word_mono::elaborate_program(program).unwrap_or_else(|e| panic!("{label}: {e}"))
 }
 
 fn completeness(label: &str, hir: &HirProgram) -> Option<String> {
@@ -150,11 +150,13 @@ impl<'a> Ast<'a> {
                 self.arms(arms);
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
+                self.block(test_prefix);
                 self.expr(cond);
                 invariants.iter().for_each(|e| self.expr(e));
                 decreases.iter().for_each(|e| self.expr(e));

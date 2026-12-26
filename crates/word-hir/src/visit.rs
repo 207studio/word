@@ -126,11 +126,13 @@ fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
             arms(list, out);
         }
         HirStmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
+            block(test_prefix, out);
             out.push(Node::Expr(cond));
             out.extend(invariants.iter().map(Node::Expr));
             out.extend(decreases.iter().map(Node::Expr));

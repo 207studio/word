@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use word_ast::ast::{
-    builtin_os_result_enums, DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param,
-    Program, Span, StructDecl, Type, TypeBound,
+    DropDecl, EnumDecl, ExternFnDecl, FnDecl, IfaceImplDecl, Param, Program, Span, StructDecl,
+    Type, TypeBound,
 };
 use word_hir::ConstTable;
 
@@ -138,17 +138,11 @@ pub(crate) struct Mono<'a> {
 }
 
 pub fn monomorphize_program(program: &Program) -> Result<Program, String> {
-    let mut resolved = program.clone();
-    word_surface::resolve_surface(&mut resolved)?;
-    if !resolved.has_generics() {
-        return Ok(resolved);
-    }
-    let builtins = builtin_os_result_enums();
-    Mono::new(&resolved, &builtins).run()
+    crate::elaborate_program(program)
 }
 
 impl<'a> Mono<'a> {
-    fn new(program: &'a Program, builtins: &'a [EnumDecl]) -> Self {
+    pub(crate) fn new(program: &'a Program, builtins: &'a [EnumDecl]) -> Self {
         let mut types = Index::new();
         for s in &program.structs {
             types.add(&s.crate_name, &s.name, TypeDecl::Struct(s));
@@ -1113,7 +1107,7 @@ impl<'a> Mono<'a> {
         true
     }
 
-    fn run(mut self) -> Result<Program, String> {
+    pub(crate) fn run(mut self) -> Result<(Program, Vec<usize>), String> {
         let program = self.program;
         let mut out = Program {
             imports: program.imports.clone(),
@@ -1293,6 +1287,7 @@ impl<'a> Mono<'a> {
                 ),
             }
         }
+        let mut origins = Vec::new();
         for i in 0..program.enums.len() {
             match enums.remove(&i) {
                 Some(e) => out.enums.push(e),
@@ -1303,6 +1298,7 @@ impl<'a> Mono<'a> {
                         .into_values(),
                 ),
             }
+            origins.resize(out.enums.len(), i);
         }
         for i in 0..program.functions.len() {
             match fns.remove(&i) {
@@ -1324,6 +1320,6 @@ impl<'a> Mono<'a> {
                 out.drops.push(d);
             }
         }
-        Ok(out)
+        Ok((out, origins))
     }
 }

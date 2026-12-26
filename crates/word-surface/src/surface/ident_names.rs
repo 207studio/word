@@ -229,11 +229,13 @@ fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
                 collect_ident_names_arms(arms, out);
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
+                collect_ident_names_stmts(test_prefix, out);
                 collect_ident_names_expr(cond, out);
                 collect_ident_names_exprs(invariants, out);
                 collect_ident_names_exprs(decreases, out);

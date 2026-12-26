@@ -171,12 +171,14 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
         } => expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body),
         StmtKind::Match { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
-            expr_traps(cond)
+            stmts_trap(test_prefix)
+                || expr_traps(cond)
                 || invariants.iter().any(expr_traps)
                 || decreases.as_ref().is_some_and(expr_traps)
                 || stmts_trap(body)

@@ -52,13 +52,15 @@ impl<'a> ControlDesugar<'a> {
             }
             ExprKind::Try(inner) => {
                 let scrutinee = self.desugar_expr(*inner, out)?;
-                let arms = self.build_try_arms(span, true)?;
+                let plan = self.expansion(span)?;
+                let arms = self.build_try_arms(plan, true);
                 let tmp = self.fresh("try");
+                self.var_tys.insert(tmp.clone(), plan.payload_ty.clone());
                 out.push(Stmt {
                     kind: StmtKind::LetMatch {
                         name: tmp.clone(),
-                        ownership: Ownership::Copy,
-                        ty: Type::Infer,
+                        ownership: plan.mode,
+                        ty: plan.payload_ty.clone(),
                         refinement: None,
                         scrutinee,
                         arms,
@@ -128,7 +130,7 @@ impl<'a> ControlDesugar<'a> {
             ExprKind::Index(a, i) => {
                 let mut a = self.desugar_expr(*a, out)?;
                 if expr_has_control(&i) {
-                    a = self.hoist_index_base(a, &i, out);
+                    a = self.hoist_index_base(a, &i, out)?;
                 }
                 let i = self.desugar_expr(*i, out)?;
                 Ok(Expr {

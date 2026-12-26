@@ -224,7 +224,7 @@ impl<'t, 'a> DropReach<'t, 'a> {
     ) -> bool {
         let count = |drops: &[(String, Span)]| drops.iter().filter(|(k, _)| k == key).count();
         let without = analyze_without_instance(self.table, f, self_name, instance);
-        count(&without.drops) < count(drops)
+        count(&without.drops()) < count(drops)
     }
 }
 

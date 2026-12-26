@@ -360,11 +360,13 @@ impl<'a> Defaults<'a> {
                     total.join(Control::steps(2));
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
+                    total.enclose(self.measure_stmts(test_prefix));
                     for e in std::iter::once(cond).chain(invariants).chain(decreases) {
                         total.join(self.measure(e));
                     }
@@ -588,11 +590,13 @@ impl<'a> Defaults<'a> {
                     self.stmts(else_body, locals)?;
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
+                    self.stmts(test_prefix, locals)?;
                     self.expr(cond, locals)?;
                     for e in invariants.iter_mut().chain(decreases) {
                         self.expr(e, locals)?;

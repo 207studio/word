@@ -32,6 +32,8 @@ impl SurfaceResolver {
             let sig = FnSigInfo {
                 type_params: f.type_params.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
+                param_modes: f.params.iter().map(|p| p.ownership).collect(),
+                ret_mode: f.ret_ownership,
                 ret_ty: f.ret_ty.clone(),
                 crate_name: f.crate_name.clone(),
                 is_pub: f.is_pub,
@@ -62,6 +64,8 @@ impl SurfaceResolver {
                 FnSigInfo {
                     type_params: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
+                    param_modes: e.params.iter().map(|p| p.ownership).collect(),
+                    ret_mode: Ownership::Copy,
                     ret_ty: e.ret_ty.clone(),
                     crate_name: e.crate_name.clone(),
                     is_pub: e.is_pub,

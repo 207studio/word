@@ -719,3 +719,26 @@ fn every_memory_intrinsic_has_an_explicit_rule() {
     assert_eq!(mem_rule("atomic.unlisted"), Some(MemRule::Opaque));
     assert_eq!(mem_rule("slice.get"), None);
 }
+
+#[test]
+fn each_loop_test_preserves_prefix_effects_and_drop_provenance() {
+    let src = format!(
+        "{D}fn run(p: i64) eff {{ mem, raw_mem }} {{
+        let guard = mk(p);
+        while guard.p > 0 {{ break; }}
+    }}"
+    );
+    let mut p = Parser::new(tokenize(&src).unwrap())
+        .parse_program_raw()
+        .unwrap();
+    let f = p.functions.last_mut().unwrap();
+    let prefix = f.body.remove(0);
+    let word_ast::StmtKind::While { test_prefix, .. } = &mut f.body[0].kind else {
+        panic!()
+    };
+    test_prefix.push(prefix);
+    let summaries = compute_summaries(&p);
+    let run = summaries.get_for_callee("", "run").unwrap();
+    assert!(run.frees_params.contains(&0), "{run:?}");
+    assert!(run.transitive_effects.contains("raw_mem"), "{run:?}");
+}

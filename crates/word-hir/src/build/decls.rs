@@ -45,6 +45,7 @@ impl<'p> Env<'p> {
         errors: &mut Vec<HirError>,
     ) -> Self {
         let mut env = Env {
+            tries: Default::default(),
             refinements: Default::default(),
             program,
             defs,

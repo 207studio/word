@@ -210,11 +210,13 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
                 }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
+                rename_callee_in_stmts(test_prefix, old_name, new_name);
                 rename_callee_in_expr(cond, old_name, new_name);
                 for inv in invariants {
                     rename_callee_in_expr(inv, old_name, new_name);

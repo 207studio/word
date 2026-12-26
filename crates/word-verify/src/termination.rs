@@ -235,7 +235,13 @@ fn collect_stmt_calls(
                     collect_stmt_calls(caller_crate, &arm.body, scan, out);
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_stmt_calls(caller_crate, test_prefix, scan, out);
                 collect_expr_calls(caller_crate, cond, scan, out);
                 collect_stmt_calls(caller_crate, body, scan, out);
             }

@@ -51,9 +51,9 @@ python3 bench/word3_metrics.py check origins
 python3 bench/word3_metrics.py check detector-controls
 ```
 
-The DAG check compares all 26 local packages and 79 direct product dependencies with the Stage 1 graph. It checks development dependencies against the lockfile separately and rejects external packages. The shared HIR check exercises verification, proof summaries, cache selection, lowering and rejection of mismatched input. The origins check follows UTF-8 byte ranges through parsing, generated loops, imported sources, remapping and workspace resolution. A missing required test fails its suite.
+The DAG check compares all 26 local packages and 80 direct product dependencies with the product graph. Stage 4 adds the single edge from `word-ir-lower` to `word-own`. The check compares development dependencies with the lockfile separately and rejects external packages. The shared HIR check exercises verification, proof summaries, cache selection, lowering and rejection of mismatched input. The origins check follows UTF-8 byte ranges through parsing, generated loops, imported sources, remapping and workspace resolution. A missing required test fails its suite.
 
-The CLI obtains the checked HIR from the verifier with `into_hir`. The verifier can reuse proofs for the HIR it builds from the program. Callers of `Verifier::new_with_hir` can supply edited bindings or call targets, so those checks neither read nor populate the program's proof cache. Linked verification keeps public declarations visible and records separately which functions are needed only to check interface contracts. These functions do not create export roots.
+The CLI obtains the checked HIR and exit plans from the verifier with `into_checked_parts`. The verifier can reuse proofs for the HIR it builds from the program. Callers of `Verifier::new_with_hir` can supply edited bindings or call targets, so those checks neither read nor populate the program's proof cache. Linked verification keeps public declarations visible and records separately which functions are needed only to check interface contracts. These functions do not create export roots.
 
 Baseline replay keeps the 23-package capture immutable and verifies the three additional verifier libraries against the Stage 1 graph. It still compares non-debug artifact hashes exactly. The four debug fixtures must each describe three frame-relative variables and preserve the ordered source files and line numbers. The fast profiles keep the original instruction addresses. Release profiles retain stack stores for debugging, so replay checks the entry address and increasing instruction addresses while recording the new bytes and hashes.
 
@@ -85,6 +85,16 @@ python3 bench/word3_metrics.py check range-writebacks --wordc "$W" --out "$OUT"
 `ranges` checks both endpoint conventions on eight fixed-width integer types. It verifies signed and unsigned limits, dependent bounds, narrowing, interface contracts and C entry points. The last two observations compare the complete optimized IR for the range and explicit-contract programs. Both must retain every exported example, including the slice access and the `inout` store.
 
 `range-writebacks` checks initialization, reassignment, branch and loop paths, value matches, aliases and calls. An invalid write must report `E_RANGE_WRITE`. The slice shrink case must fail the current bounds check. The suite compares a two-function program using ranges with versions using explicit contracts and plain integers. Both suites use the default release optimization of `wordc ir`, run without proof reuse and report the case counts separately from the IR comparison.
+
+## Stage 4 checks
+
+```bash
+python3 bench/word3_metrics.py check try-exits --wordc "$W" --out "$OUT"
+```
+
+The gate expands each template in `try-exits/` twice, using `?` and explicit control flow. Each version must produce the expected sequence of observable events on the interpreter, WASM32 and the supported native host. WASM uses a Node import to record the same integer events as native output. In the argument test, events 10, 11 and 12 record the first argument, middle argument and error construction. Events 20, 21 and 22 record destruction of the first argument, the local and the returned error in the caller. Events 90 and 91 would indicate an unexpected later argument or call.
+
+The gate also checks diagnostic codes against passing controls and runs the IR tests for transfers, scope cleanup, writeback and plan consistency. The report counts backend traces separately from Rust tests. Omitting `--wordc` uses the CLI built by the integration test.
 
 ## Frozen inputs
 

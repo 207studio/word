@@ -102,14 +102,16 @@ fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
                 arms.iter().for_each(|a| stmt_exprs(&a.body, out));
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
-                out.push(cond);
                 out.extend(invariants);
                 out.extend(decreases);
+                stmt_exprs(test_prefix, out);
+                out.push(cond);
                 stmt_exprs(body, out);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => out.push(e),

@@ -563,12 +563,14 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
         }
         StmtKind::Match { scrutinee, arms } => scrutinee.has_generics() || arms_have(arms),
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
-            cond.has_generics()
+            stmts_have_generics(test_prefix)
+                || cond.has_generics()
                 || invariants.iter().any(Expr::has_generics)
                 || decreases.as_ref().is_some_and(Expr::has_generics)
                 || stmts_have_generics(body)
@@ -795,6 +797,18 @@ pub enum ExprKind {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TryExpansion {
+    pub source_enum: String,
+    pub return_enum: String,
+    pub success_variant: String,
+    pub residual_variant: String,
+    pub payload_ty: Type,
+    pub residual_ty: Option<Type>,
+    pub mode: Ownership,
+    pub origin: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: Option<Expr>,   // None = wildcard `_`
@@ -849,6 +863,7 @@ pub enum StmtKind {
         arms: Vec<MatchArm>,
     },
     While {
+        test_prefix: Vec<Stmt>,
         cond: Expr,
         invariants: Vec<Expr>,
         decreases: Option<Expr>,

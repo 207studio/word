@@ -475,7 +475,10 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                     scan_stmts_loop_uaf_escape(&a.body, freed_in_loop, origins, tainted);
                 }
             }
-            StmtKind::While { body, .. } => {
+            StmtKind::While {
+                test_prefix, body, ..
+            } => {
+                scan_stmts_loop_uaf_escape(test_prefix, freed_in_loop, origins, tainted);
                 scan_stmts_loop_uaf_escape(body, freed_in_loop, origins, tainted);
             }
             _ => {}
@@ -1076,7 +1079,21 @@ impl<'a> RoSummaryCtx<'a> {
                         );
                     }
                 }
-                StmtKind::While { cond, body, .. } => {
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    self.scan_stmts(
+                        test_prefix,
+                        ret_ty,
+                        ro_vars,
+                        ro_struct_fields,
+                        ret_ro_slice,
+                        ret_ro_fields,
+                        ret_ro_enum,
+                    );
                     self.scan_expr_call_ro_writes(cond, ro_vars, ro_struct_fields);
                     self.scan_stmts(
                         body,
@@ -1354,7 +1371,13 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                 scan_stmts_loop_stack_taint(then_body, stack_vars, stack_fields);
                 scan_stmts_loop_stack_taint(else_body, stack_vars, stack_fields);
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                scan_stmts_loop_stack_taint(test_prefix, stack_vars, stack_fields);
                 scan_expr_loop_stack_calls(cond, stack_vars, stack_fields);
                 scan_stmts_loop_stack_taint(body, stack_vars, stack_fields);
             }

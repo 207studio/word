@@ -189,8 +189,14 @@ fn stmts_call_callee(stmts: &[Stmt], target: &str) -> bool {
                     return true;
                 }
             }
-            StmtKind::While { cond, body, .. }
-                if expr_calls_callee(cond, target) || stmts_call_callee(body, target) =>
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } if stmts_call_callee(test_prefix, target)
+                || expr_calls_callee(cond, target)
+                || stmts_call_callee(body, target) =>
             {
                 return true;
             }

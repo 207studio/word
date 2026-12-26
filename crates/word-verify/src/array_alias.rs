@@ -224,7 +224,13 @@ impl<'s> Scan<'s> {
                 stack.push(Item::Expr(scrutinee, Mode::Value));
                 self.arms(arms, stack);
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                stack.extend(test_prefix.iter().map(Item::Stmt));
                 stack.push(Item::Expr(cond, Mode::Read));
                 stack.extend(body.iter().map(Item::Stmt));
             }

@@ -39,8 +39,8 @@ pub(crate) fn diags(report: &OwnReport) -> Vec<(&'static str, usize, String)> {
         .collect()
 }
 
-pub(crate) fn drops(report: &OwnReport) -> Vec<&str> {
-    report.drops.iter().map(|(n, _)| n.as_str()).collect()
+pub(crate) fn drops(report: &OwnReport) -> Vec<String> {
+    report.drops().into_iter().map(|(n, _)| n).collect()
 }
 
 pub(crate) fn expect(report: &OwnReport, want_diags: &[(&str, usize, &str)], want_drops: &[&str]) {
@@ -98,7 +98,11 @@ fn overwriting_a_live_value_drops_the_old_one_at_the_assignment() {
     let report = run("fn f() {\n let a = make()\n a = make()\n peek(a)\n}");
     expect(&report, &[], &["Buf", "Buf"]);
     assert_eq!(
-        report.drops.iter().map(|(_, s)| s.line).collect::<Vec<_>>(),
+        report
+            .drops()
+            .iter()
+            .map(|(_, s)| s.line)
+            .collect::<Vec<_>>(),
         [4, 5]
     );
     expect(&run("fn f() {\n let a = make()\n a = a\n}"), &[], &["Buf"]);

@@ -1142,7 +1142,9 @@ impl Parser {
                 .structs
                 .iter()
                 .any(|s| s.defaults.iter().any(Option::is_some));
-        if word_surface::program_has_control_exprs(&program) || has_const_defaults {
+        if self.tokens.iter().any(|t| t.kind == TokenKind::Question) {
+            word_surface::resolve_names_and_defaults(&mut program)?;
+        } else if word_surface::program_has_control_exprs(&program) || has_const_defaults {
             word_surface::resolve_surface(&mut program)?;
         }
         Ok(program)
@@ -2524,10 +2526,7 @@ impl Parser {
         Ok((Some(expr), None))
     }
 
-    fn parse_match_expr_arms(
-        &mut self,
-        wrap: fn(Expr) -> StmtKind,
-    ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
+    fn parse_match_expr_arms(&mut self) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
         let keyword = self.expect(TokenKind::Match)?;
         let scrutinee = self.parse_value_subject(keyword)?;
         self.expect(TokenKind::LBrace)?;
@@ -2536,7 +2535,7 @@ impl Parser {
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
             let (pattern, binding) = self.parse_match_pattern()?;
             self.expect(TokenKind::FatArrow)?;
-            let body = self.parse_value_arm(wrap, &mut first_ty)?;
+            let body = self.parse_value_arm(&mut first_ty)?;
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
@@ -2550,11 +2549,7 @@ impl Parser {
         Ok((scrutinee, arms, first_ty))
     }
 
-    fn parse_value_arm(
-        &mut self,
-        wrap: fn(Expr) -> StmtKind,
-        first_ty: &mut Option<Type>,
-    ) -> Result<Vec<Stmt>, String> {
+    fn parse_value_arm(&mut self, first_ty: &mut Option<Type>) -> Result<Vec<Stmt>, String> {
         let mut block = if self.peek().kind == TokenKind::LBrace {
             self.parse_block()?
         } else {
@@ -2564,30 +2559,16 @@ impl Parser {
                 kind: StmtKind::Expr(e),
             }]
         };
-        self.wrap_value_tail(&mut block, wrap, first_ty);
-        Ok(block)
-    }
-
-    fn wrap_value_tail(
-        &self,
-        block: &mut Vec<Stmt>,
-        wrap: fn(Expr) -> StmtKind,
-        first_ty: &mut Option<Type>,
-    ) {
-        promote_tail_value_stmt(block);
+        promote_tail_value_stmt(&mut block);
         if let Some(Stmt {
             kind: StmtKind::Expr(e),
-            ..
-        }) = block.pop_if(|s| matches!(s.kind, StmtKind::Expr(_)))
+            span,
+        }) = block.last_mut()
         {
-            if first_ty.is_none() {
-                *first_ty = Some(self.infer_expr_type(&e));
-            }
-            block.push(Stmt {
-                span: e.span,
-                kind: wrap(e),
-            });
+            *span = e.span;
+            first_ty.get_or_insert_with(|| self.infer_expr_type(e));
         }
+        Ok(block)
     }
 
     fn parse_stmts(&mut self) -> Result<Vec<Stmt>, String> {
@@ -2606,7 +2587,28 @@ impl Parser {
             _ => Self::parse_expr_stmt,
         };
         self.start_node();
-        let stmts = parse(self, span)?;
+        let mut stmts = parse(self, span)?;
+        if self.peek().kind == TokenKind::Question
+            && matches!(
+                stmts.as_slice(),
+                [Stmt {
+                    kind: StmtKind::If { .. } | StmtKind::Match { .. },
+                    ..
+                }]
+            )
+        {
+            promote_tail_value_stmt(&mut stmts);
+            if let StmtKind::Expr(value) = &mut stmts[0].kind {
+                let expr = std::mem::replace(
+                    value,
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span,
+                    },
+                );
+                *value = self.parse_control_tail(expr)?;
+            }
+        }
         if let Some(t) = &mut self.tracking {
             t.finish_statement(self.pos, span);
         }
@@ -2637,29 +2639,38 @@ impl Parser {
         };
         self.expect(TokenKind::Eq)?;
 
-        // Emit dedicated `StmtKind::LetMatch` directly (no dummy zero-init).
-        if self.peek().kind == TokenKind::Match {
-            let (scrutinee, arms, first_ty) = self.parse_match_expr_arms(StmtKind::Expr)?;
-            let ty = explicit_ty.unwrap_or_else(|| first_ty.unwrap_or(Type::Infer));
-            let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
-                Ownership::Own
-            } else {
-                ownership
-            };
-            return Ok(vec![Stmt {
-                kind: StmtKind::LetMatch {
-                    name,
-                    ownership: eff_own,
-                    ty,
-                    refinement,
-                    scrutinee,
+        let value = if self.peek().kind == TokenKind::Match {
+            let start = self.peek().span;
+            let (scrutinee, arms, first_ty) = self.parse_match_expr_arms()?;
+            if self.peek().kind != TokenKind::Question {
+                let ty = explicit_ty.unwrap_or_else(|| first_ty.unwrap_or(Type::Infer));
+                let ownership = if ty.is_linear() && ownership == Ownership::Copy {
+                    Ownership::Own
+                } else {
+                    ownership
+                };
+                return Ok(vec![Stmt {
+                    kind: StmtKind::LetMatch {
+                        name,
+                        ownership,
+                        ty,
+                        refinement,
+                        scrutinee,
+                        arms,
+                    },
+                    span,
+                }]);
+            }
+            self.parse_control_tail(Expr {
+                kind: ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
                     arms,
                 },
-                span,
-            }]);
-        }
-
-        let value = self.parse_expr()?;
+                span: start,
+            })?
+        } else {
+            self.parse_expr()?
+        };
         let ty = explicit_ty.unwrap_or_else(|| self.infer_expr_type(&value));
         let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
             Ownership::Own
@@ -2767,6 +2778,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(vec![Stmt {
             kind: StmtKind::While {
+                test_prefix: Vec::new(),
                 cond,
                 invariants,
                 decreases,
@@ -2836,15 +2848,35 @@ impl Parser {
 
     fn parse_return(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
-        // Desugar `ret match s { P => e1, _ => e2 }`
-        if self.peek().kind == TokenKind::Match {
-            let (scrutinee, arms, _) = self.parse_match_expr_arms(StmtKind::Return)?;
-            return Ok(vec![Stmt {
-                kind: StmtKind::Match { scrutinee, arms },
-                span,
-            }]);
-        }
-        let val = if self.peek().kind == TokenKind::RBrace
+        let val = if self.peek().kind == TokenKind::Match {
+            let start = self.peek().span;
+            let (scrutinee, mut arms, _) = self.parse_match_expr_arms()?;
+            if self.peek().kind != TokenKind::Question {
+                for arm in &mut arms {
+                    if let Some(Stmt {
+                        kind: StmtKind::Expr(e),
+                        span,
+                    }) = arm.body.pop_if(|s| matches!(s.kind, StmtKind::Expr(_)))
+                    {
+                        arm.body.push(Stmt {
+                            kind: StmtKind::Return(e),
+                            span,
+                        });
+                    }
+                }
+                return Ok(vec![Stmt {
+                    kind: StmtKind::Match { scrutinee, arms },
+                    span,
+                }]);
+            }
+            self.parse_control_tail(Expr {
+                kind: ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+                span: start,
+            })?
+        } else if self.peek().kind == TokenKind::RBrace
             || self.peek().kind == TokenKind::Comma
             || self.peek().kind == TokenKind::Semi
         {
@@ -3221,6 +3253,13 @@ impl Parser {
         }
     }
 
+    fn parse_control_tail(&mut self, expr: Expr) -> Result<Expr, String> {
+        let value = self.parse_postfix_tail(expr, 0)?;
+        let value = self.parse_cast_tail(value)?;
+        let left = self.parse_binop_tail(value, None)?;
+        self.parse_implies_tail(left)
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let expr = self.parse_primary()?;
         self.parse_postfix_tail(expr, 0)
@@ -3274,7 +3313,9 @@ impl Parser {
                     };
                 }
             } else if self.peek().kind == TokenKind::Question {
+                self.start_node();
                 let span = self.advance().span;
+                self.finish_node();
                 count += 1;
                 self.check_chain(count, "postfix expression", span)?;
                 expr = Expr {
@@ -3669,7 +3710,7 @@ impl Parser {
     #[inline(never)]
     fn parse_match_expr(&mut self, span: Span) -> Result<Expr, String> {
         self.pos -= 1;
-        let (scrutinee, arms, _) = self.parse_match_expr_arms(StmtKind::Expr)?;
+        let (scrutinee, arms, _) = self.parse_match_expr_arms()?;
         Ok(Expr {
             kind: ExprKind::MatchExpr {
                 scrutinee: Box::new(scrutinee),

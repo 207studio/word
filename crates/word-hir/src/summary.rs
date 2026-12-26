@@ -625,7 +625,13 @@ fn collect_calls_and_effects(
                 collect_calls_and_effects(then_body, crate_name, name_to_key, callees, effects);
                 collect_calls_and_effects(else_body, crate_name, name_to_key, callees, effects);
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_calls_and_effects(test_prefix, crate_name, name_to_key, callees, effects);
                 collect_expr_calls_and_effects(cond, crate_name, name_to_key, callees, effects);
                 collect_calls_and_effects(body, crate_name, name_to_key, callees, effects);
             }
@@ -943,7 +949,13 @@ fn collect_stmt_drop_nodes(
                     collect_stmt_drop_nodes(&a.body, crate_name, types, seen, out);
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_stmt_drop_nodes(test_prefix, crate_name, types, seen, out);
                 collect_expr_drop_nodes(cond, crate_name, types, seen, out);
                 collect_stmt_drop_nodes(body, crate_name, types, seen, out);
             }
@@ -1200,7 +1212,20 @@ fn scan_stmts_mut(
                     out,
                 );
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                scan_stmts_mut(
+                    test_prefix,
+                    crate_name,
+                    param_idx,
+                    name_to_key,
+                    summaries,
+                    out,
+                );
                 scan_expr_mut(cond, crate_name, param_idx, name_to_key, summaries, out);
                 scan_stmts_mut(body, crate_name, param_idx, name_to_key, summaries, out);
             }
@@ -2342,7 +2367,29 @@ fn scan_ro_stmts(
                     param_writes,
                 );
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                let mut test_tys = var_tys.clone();
+                scan_ro_stmts(
+                    test_prefix,
+                    crate_name,
+                    ret_ty,
+                    param_idx,
+                    types,
+                    fn_ret_tys,
+                    name_to_key,
+                    summaries,
+                    &mut test_tys,
+                    ro_vars,
+                    ro_fields,
+                    aliases,
+                    ret_ro,
+                    param_writes,
+                );
                 scan_ro_expr_calls(
                     cond,
                     crate_name,
@@ -2352,7 +2399,7 @@ fn scan_ro_stmts(
                     fn_ret_tys,
                     name_to_key,
                     summaries,
-                    var_tys,
+                    &mut test_tys,
                     ro_vars,
                     ro_fields,
                     aliases,
@@ -2961,7 +3008,13 @@ fn collect_stmt_drop_effects(
                     collect_stmt_drop_effects(&a.body, drop_info, out_effects);
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_stmt_drop_effects(test_prefix, drop_info, out_effects);
                 collect_expr_drop_effects(cond, drop_info, out_effects);
                 collect_stmt_drop_effects(body, drop_info, out_effects);
             }

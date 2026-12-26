@@ -462,7 +462,13 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut
                     collect_stmts_invalidated_allocs(&arm.body, exits, out);
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_stmts_invalidated_allocs(test_prefix, exits, out);
                 collect_expr_freed_allocs(cond, out);
                 collect_stmts_invalidated_allocs(body, exits, out);
             }
@@ -732,12 +738,14 @@ fn collect_stmt_direct_calls_and_effects(
             ctx.join(branches, !ctx.exits().is_exhaustive(arms));
         }
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
             let mut invalidated = BTreeSet::new();
+            collect_stmts_invalidated_allocs(test_prefix, &ctx.exits(), &mut invalidated);
             collect_expr_freed_allocs(cond, &mut invalidated);
             collect_stmts_invalidated_allocs(body, &ctx.exits(), &mut invalidated);
             for b in &invalidated {
@@ -746,13 +754,16 @@ fn collect_stmt_direct_calls_and_effects(
             let entry_allocs = ctx.alloc_vars.clone();
             let outer_breaks = std::mem::take(&mut ctx.breaks);
 
-            collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
             for inv in invariants {
                 collect_expr_direct_calls_and_effects(inv, ctx, callees, intrinsic_effs);
             }
             if let Some(dec) = decreases {
                 collect_expr_direct_calls_and_effects(dec, ctx, callees, intrinsic_effs);
             }
+            for s in test_prefix {
+                collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
+            }
+            collect_expr_direct_calls_and_effects(cond, ctx, callees, intrinsic_effs);
             for s in body {
                 collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
             }

@@ -338,7 +338,9 @@ fn assigned_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 StmtKind::Match { arms, .. } => {
                     stack.extend(arms.iter().map(|a| a.body.as_slice()))
                 }
-                StmtKind::While { body, .. } => stack.push(body),
+                StmtKind::While {
+                    test_prefix, body, ..
+                } => stack.extend([body.as_slice(), test_prefix]),
                 _ => {}
             }
         }
@@ -1073,14 +1075,22 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
             Type::Enum(n) => {
-                let variants = table.enum_decl(&self.crate_name, n).map(|e| &e.variants);
-                for pty in variants
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.payload.as_ref())
-                {
-                    self.drop_at(0, "?", pty, span, "the payload");
+                let Some(decl) = table.enum_decl(&self.crate_name, n) else {
+                    return;
+                };
+                let entry = self.st.clone();
+                let mut exits = None::<State>;
+                for variant in &decl.variants {
+                    self.st = entry.clone();
+                    if let Some(ty) = &variant.payload {
+                        self.drop_at(0, "?", ty, span, "the payload");
+                    }
+                    exits = Some(match exits {
+                        Some(prev) => prev.merge(std::mem::take(&mut self.st), &mut self.ids),
+                        None => std::mem::take(&mut self.st),
+                    });
                 }
+                self.st = exits.unwrap_or(entry);
             }
             _ => {}
         }

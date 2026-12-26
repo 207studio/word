@@ -156,13 +156,24 @@ pub(crate) fn hash_stmt(
             }
         }
         StmtKind::While {
+            test_prefix,
             cond,
             invariants,
             decreases,
             body,
         } => {
             h.write_tag("stmt:while");
-            walk_expr(h, cond, env, refs);
+            if test_prefix.is_empty() {
+                walk_expr(h, cond, env, refs);
+            } else {
+                h.write_tag("test_prefix");
+                h.write_u64(test_prefix.len() as u64);
+                let mut test_env = env.clone();
+                for s in test_prefix {
+                    hash_stmt(h, s, &mut test_env, next_local, refs);
+                }
+                walk_expr(h, cond, &test_env, refs);
+            }
             h.write_u64(invariants.len() as u64);
             for inv in invariants {
                 walk_expr(h, inv, env, refs);

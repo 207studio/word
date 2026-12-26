@@ -1,6 +1,9 @@
 use word_ast::ast::*;
+use word_ast::NodeKey;
 use word_hir::HirMatchArm;
+use word_own::{DropAction, ExitKind, ExitPlans};
 
+use crate::exits::BodyExits;
 use crate::hir_types::BodyTypes;
 use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
 use crate::lower_ext::{check_projection_positions, is_diverging_call};
@@ -33,19 +36,46 @@ impl<'a> FnLowerCtx<'a> {
         self.scopes.push(Vec::new());
     }
 
-    pub(crate) fn pop_scope(&mut self) -> Result<(), String> {
-        if !self.cur_terminated {
-            let depth = self.scopes.len().saturating_sub(1);
-            self.emit_scope_drops(depth)?;
+    pub(crate) fn end_block(&mut self, body: &[Stmt]) -> Result<(), String> {
+        if let Some(last) = body.last() {
+            self.emit_exit(
+                self.scopes.len() - 1,
+                self.exits.index.stmt(last),
+                ExitKind::Scope,
+                last.span,
+            )?;
         }
         self.scopes.pop();
         Ok(())
     }
 
-    pub(crate) fn register_droppable(&mut self, place: Place, ty: Type) -> usize {
+    pub(crate) fn register_owned(
+        &mut self,
+        place: Place,
+        ty: Type,
+        binding: NodeKey,
+        name: &str,
+    ) -> Result<usize, String> {
+        let (_, type_key) = nominal_name(&ty)
+            .and_then(|n| self.mod_ctx.drop_fns.get(n))
+            .ok_or_else(|| format!("lower: E_UNSUPPORTED_DROP: cannot drop '{}'", ty.display()))?;
+        let action = DropAction {
+            binding,
+            name: name.to_owned(),
+            type_key: type_key.clone(),
+        };
+        Ok(self.register_droppable(place, ty, Some(action)))
+    }
+
+    fn register_droppable(&mut self, place: Place, ty: Type, action: Option<DropAction>) -> usize {
         let flag = self.alloc_slot(8, 8);
         let idx = self.droppables.len();
-        self.droppables.push(Droppable { place, ty, flag });
+        self.droppables.push(Droppable {
+            place,
+            ty,
+            flag,
+            action,
+        });
         self.store_flag(flag, true);
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
@@ -54,6 +84,7 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn store_flag(&mut self, flag: SlotId, live: bool) {
+        self.exits.store_flag(self.cur_bb, flag, live);
         let addr = self.emit_slot_addr(flag);
         let v = self.emit_const_int(live as i64, IrType::I64);
         self.emit_store(addr, 0, v, MemWidth::I64);
@@ -61,15 +92,25 @@ impl<'a> FnLowerCtx<'a> {
 
     pub(crate) fn set_drop_flag(&mut self, binding: &Binding, live: bool) {
         if let Some(i) = binding.drop {
+            if let (false, Some(a)) = (live, &self.droppables[i].action) {
+                self.exits.moved(&a.binding);
+            }
             let flag = self.droppables[i].flag;
             self.store_flag(flag, live);
         }
     }
 
-    pub(crate) fn emit_scope_drops(&mut self, from_depth: usize) -> Result<(), String> {
+    pub(crate) fn emit_exit(
+        &mut self,
+        from_depth: usize,
+        key: NodeKey,
+        kind: ExitKind,
+        span: Span,
+    ) -> Result<(), String> {
         if self.cur_terminated {
             return Ok(());
         }
+        let plan = self.exits.edge(key, kind, span)?;
         let pending: Vec<usize> = self
             .scopes
             .iter()
@@ -78,9 +119,27 @@ impl<'a> FnLowerCtx<'a> {
             .flat_map(|s| s.iter().rev())
             .copied()
             .collect();
+        let mut flags = plan.live_flags.iter();
+        let mut cleanup = plan.cleanup_lifo.iter().peekable();
+        let start = self.cur_bb;
+        let mismatch =
+            || format!("lower: E_EXIT_PLAN: inconsistent cleanup on {kind:?} at {span:?}");
         for i in pending {
-            let entry = self.droppables[i].clone();
-            self.emit_flagged_drop(entry.flag, entry.place, &entry.ty)?;
+            let entry = &self.droppables[i];
+            if let Some(action) = &entry.action {
+                if flags.next() != Some(&action.binding) {
+                    return Err(mismatch());
+                }
+                let guarded = cleanup.next_if_eq(&action).is_some();
+                self.exits.expect_flag(start, entry.flag, guarded, span);
+                if !guarded {
+                    continue;
+                }
+            }
+            self.emit_flagged_drop(entry.flag, entry.place, &entry.ty.clone())?;
+        }
+        if flags.next().is_some() || cleanup.next().is_some() {
+            return Err(mismatch());
         }
         Ok(())
     }
@@ -128,7 +187,7 @@ impl<'a> FnLowerCtx<'a> {
         }
         let callee = nominal_name(ty)
             .and_then(|n| self.mod_ctx.drop_fns.get(n))
-            .copied()
+            .map(|(id, _)| *id)
             .ok_or_else(|| {
                 format!(
                     "lower: E_UNSUPPORTED_DROP: cannot drop a value of type '{}'",
@@ -269,15 +328,21 @@ impl<'a> FnLowerCtx<'a> {
 
             self.push_scope();
             if let (true, Some(ty), Some(addr)) = (owned && has_own_decl, &droppable, scrut_addr) {
-                self.register_droppable(Place::Ptr(addr), ty.clone());
+                self.register_droppable(Place::Ptr(addr), ty.clone(), None);
             }
             if let (Some(_), Some(addr)) = (&arm.pattern, scrut_addr) {
                 self.bind_arm_payload(arm, hir_arm, addr, splits)?;
             } else if let (true, Some(ty), Some(addr)) = (splits, &droppable, scrut_addr) {
-                self.register_droppable(Place::Ptr(addr), ty.clone());
+                self.register_droppable(Place::Ptr(addr), ty.clone(), None);
             }
             self.lower_match_arm_body(&arm.body, let_target)?;
-            self.pop_scope()?;
+            self.emit_exit(
+                self.scopes.len() - 1,
+                self.exits.index.arm(arm),
+                ExitKind::Arm,
+                scrutinee.span,
+            )?;
+            self.scopes.pop();
 
             if !self.cur_terminated {
                 end_jumps.push(self.cur_bb);
@@ -402,6 +467,7 @@ impl<'a> FnLowerCtx<'a> {
             }
             match &last.kind {
                 StmtKind::Expr(val) if !is_diverging_stmt(last) => {
+                    self.exits.begin_transfer();
                     let target_addr = self.emit_slot_addr(target_slot);
                     return self.lower_init_at_addr(target_addr, target_ty, val);
                 }
@@ -452,7 +518,7 @@ impl<'a> FnLowerCtx<'a> {
             self.switch_to(bb);
             self.push_scope();
             self.lower_match_arm_body(body, Some((target_slot, target_ty)))?;
-            self.pop_scope()?;
+            self.end_block(body)?;
             if !self.cur_terminated {
                 ends.push(self.cur_bb);
             }
@@ -495,7 +561,7 @@ impl<'a> FnLowerCtx<'a> {
                 if let Some((layout, pty)) = self.arm_payload(arm) {
                     if self.mod_ctx.drops.needs_drop(&pty) {
                         let addr = self.enum_payload_addr(scrut_addr, &layout);
-                        self.register_droppable(Place::Ptr(addr), pty);
+                        self.register_droppable(Place::Ptr(addr), pty, None);
                     }
                 }
             }
@@ -535,7 +601,12 @@ impl<'a> FnLowerCtx<'a> {
         let droppable = self.mod_ctx.drops.needs_drop(&bty);
         let mut binding = Binding::new(Place::Slot(slot), bty.clone(), droppable && !splits);
         if droppable && splits {
-            binding.drop = Some(self.register_droppable(Place::Slot(slot), bty));
+            binding.drop = Some(self.register_owned(
+                Place::Slot(slot),
+                bty,
+                self.exits.index.arm(arm),
+                &bname,
+            )?);
         }
         self.bind_named(bname, binding, false)?;
         Ok(())
@@ -669,6 +740,7 @@ pub(crate) fn lower_drop_fn<'a>(
     ty: &Type,
     crate_name: &str,
     body: Option<(&'a DropDecl, &'a BodyTypes<'a>)>,
+    plans: &'a ExitPlans,
     glue: &'a BodyTypes<'a>,
     mod_ctx: &'a mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
@@ -688,6 +760,7 @@ pub(crate) fn lower_drop_fn<'a>(
         size,
     });
     if let Some(decl) = decl {
+        ctx.exits = BodyExits::destructor(plans, crate_name, decl)?;
         let epilogue = ctx.new_block();
         ctx.epilogue = Some(epilogue);
         ctx.bind_named(
@@ -697,6 +770,7 @@ pub(crate) fn lower_drop_fn<'a>(
         )?;
         ctx.set_exit_source(decl.span, &decl.body)?;
         ctx.lower_block(&decl.body)?;
+        ctx.emit_exit(0, ctx.exits.index.root(), ExitKind::Fallthrough, decl.span)?;
         ctx.terminate(Terminator::Jump {
             target: epilogue,
             args: Vec::new(),
@@ -708,11 +782,11 @@ pub(crate) fn lower_drop_fn<'a>(
     ctx.emit_member_drops(ptr, ty)?;
     ctx.emit_return(None, None);
     types.check_mirrored()?;
-    Ok(ctx.finish(
+    ctx.finish(
         id,
         drop_fn_name(&type_name),
         false,
         crate_name.to_string(),
         false,
-    ))
+    )
 }

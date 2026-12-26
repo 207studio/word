@@ -171,11 +171,13 @@ impl Refs {
                     self.arms(arms);
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
+                    self.stmts(test_prefix);
                     self.expr(cond);
                     invariants.iter().for_each(|i| self.expr(i));
                     decreases.iter().for_each(|d| self.expr(d));

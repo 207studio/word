@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use word_ast::ast::*;
 use word_hir::{DefId, HirProgram};
+use word_own::{DropAction, ExitKind, ExitPlans};
 
+use crate::exits::{self, BodyExits};
 use crate::hir_types::{BodyTypes, Callees, HirBodies};
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
 use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
@@ -23,7 +25,7 @@ pub struct LowerOptions {
 
 /// Lowers a program to IR, monomorphizing it first if it still has generics.
 pub fn lower_program(program: &Program, opts: LowerOptions) -> Result<IrModule, String> {
-    let mono = word_mono::monomorphize_program(program)?;
+    let mono = word_mono::elaborate_program(program)?;
     let hir = word_hir::build_hir(&mono);
     lower_hir_program(&hir, &mono, opts)
 }
@@ -33,12 +35,14 @@ pub fn lower_hir_program(
     program: &Program,
     opts: LowerOptions,
 ) -> Result<IrModule, String> {
-    lower_typed(hir, program, opts, false, &BTreeSet::new())
+    let plans = exits::analyze(program);
+    lower_typed(hir, program, &plans, opts, false, &BTreeSet::new())
 }
 
 pub(crate) fn lower_typed(
     hir: &HirProgram,
     program: &Program,
+    plans: &ExitPlans,
     opts: LowerOptions,
     track_lines: bool,
     contract_only: &BTreeSet<String>,
@@ -75,11 +79,11 @@ pub(crate) fn lower_typed(
         drop_types.push((Type::Enum(e.name.clone()), e.crate_name.clone()));
     }
     drop_types.retain(|(t, _)| drops.needs_drop(t));
-    let mut drop_fns: BTreeMap<String, FuncId> = BTreeMap::new();
-    for (i, (ty, _)) in drop_types.iter().enumerate() {
+    let mut drop_fns = BTreeMap::new();
+    for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
         let id = FuncId((reachable.len() + i) as u32);
         if let Type::Struct(n) | Type::Enum(n) = ty {
-            drop_fns.insert(n.clone(), id);
+            drop_fns.insert(n.clone(), (id, word_hir::canonical_key(crate_name, n)));
             fn_index.insert(drop_fn_name(n), id);
         }
     }
@@ -121,7 +125,8 @@ pub(crate) fn lower_typed(
         .collect();
     for (idx, f) in reachable.iter().enumerate() {
         let types = body_of[&std::ptr::from_ref(*f)];
-        let ir_fn = lower_function(FuncId(idx as u32), f, types, &mut mod_ctx)?;
+        let exits = BodyExits::function(plans, f)?;
+        let ir_fn = lower_function(FuncId(idx as u32), f, types, exits, &mut mod_ctx)?;
         functions.push(ir_fn);
     }
     for (i, (ty, crate_name)) in drop_types.iter().enumerate() {
@@ -136,6 +141,7 @@ pub(crate) fn lower_typed(
             ty,
             crate_name,
             body,
+            plans,
             &bodies.glue,
             &mut mod_ctx,
         )?);
@@ -358,7 +364,13 @@ fn collect_stmt_callees(stmts: &[Stmt], out: &mut BTreeSet<String>, layouts: &Ty
                     collect_stmt_callees(&arm.body, out, layouts);
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                collect_stmt_callees(test_prefix, out, layouts);
                 collect_expr_callees(cond, out, layouts);
                 collect_stmt_callees(body, out, layouts);
             }
@@ -445,7 +457,7 @@ pub(crate) struct ModuleLowerCtx {
     string_map: BTreeMap<String, StrId>,
     used_intrinsics: BTreeSet<IntrinsicKind>,
     pub(crate) drops: DropInfo,
-    pub(crate) drop_fns: BTreeMap<String, FuncId>,
+    pub(crate) drop_fns: BTreeMap<String, (FuncId, String)>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
     trampolines: Vec<DefId>,
     trampoline_base: u32,
@@ -505,12 +517,14 @@ impl Binding {
 /// A scope-owned value and the slot holding its runtime liveness flag.
 #[derive(Debug, Clone)]
 pub(crate) struct Droppable {
+    pub(crate) action: Option<DropAction>,
     pub(crate) place: Place,
     pub(crate) ty: Type,
     pub(crate) flag: SlotId,
 }
 
 pub(crate) struct FnLowerCtx<'a> {
+    pub(crate) exits: BodyExits<'a>,
     pub(crate) source: Option<word_ir::debug::SourceLocation>,
     pub(crate) mod_ctx: &'a mut ModuleLowerCtx,
     pub(crate) types: &'a BodyTypes<'a>,
@@ -523,7 +537,7 @@ pub(crate) struct FnLowerCtx<'a> {
     pub(crate) cur_bb: BlockId,
     pub(crate) cur_terminated: bool,
     pub(crate) vars: BTreeMap<String, Binding>,
-    pub(crate) break_stack: Vec<(BlockId, usize)>,
+    pub(crate) break_stack: Vec<(BlockId, usize, bool)>,
     pub(crate) droppables: Vec<Droppable>,
     pub(crate) scopes: Vec<Vec<usize>>,
     /// Target of `ret` inside a drop body.
@@ -605,6 +619,7 @@ fn lower_function(
     id: FuncId,
     f: &FnDecl,
     types: &BodyTypes,
+    exits: BodyExits<'_>,
     mod_ctx: &mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
     let ret_ty = fn_ret_ty(&mod_ctx.layouts, f)?;
@@ -627,10 +642,11 @@ fn lower_function(
         ));
     }
     let mut ctx = FnLowerCtx::new(mod_ctx, types, f.ret_ty.clone(), ret_ty);
+    ctx.exits = exits;
     ctx.ret_ownership = f.ret_ownership;
     ctx.push_scope();
-    for p in &f.params {
-        ctx.lower_param(f, p)?;
+    for (i, p) in f.params.iter().enumerate() {
+        ctx.lower_param(f, i, p)?;
     }
     ctx.set_exit_source(f.span, &f.body)?;
     ctx.lower_block(&f.body)?;
@@ -643,18 +659,18 @@ fn lower_function(
                 f.ret_ty.display()
             ));
         }
-        ctx.emit_scope_drops(0)?;
+        ctx.emit_exit(0, ctx.exits.index.root(), ExitKind::Fallthrough, f.span)?;
         ctx.emit_return(None, None);
     }
     types.check_mirrored()?;
 
-    Ok(ctx.finish(
+    ctx.finish(
         id,
         f.name.clone(),
         f.is_pub,
         f.crate_name.clone(),
         f.is_extern_c,
-    ))
+    )
 }
 
 impl<'a> FnLowerCtx<'a> {
@@ -671,6 +687,7 @@ impl<'a> FnLowerCtx<'a> {
             term: Terminator::Unreachable,
         };
         Self {
+            exits: BodyExits::glue(),
             source: None,
             mod_ctx,
             types,
@@ -700,7 +717,7 @@ impl<'a> FnLowerCtx<'a> {
         is_pub: bool,
         crate_name: String,
         is_extern_c: bool,
-    ) -> IrFunc {
+    ) -> Result<IrFunc, String> {
         if self.mod_ctx.track_lines {
             for block in &mut self.blocks {
                 block.insts.insert(
@@ -709,7 +726,7 @@ impl<'a> FnLowerCtx<'a> {
                 );
             }
         }
-        IrFunc {
+        let func = IrFunc {
             id,
             export_name: is_extern_c.then(|| c_symbol(&name).to_string()),
             name,
@@ -722,10 +739,12 @@ impl<'a> FnLowerCtx<'a> {
             value_types: self.value_types,
             leaf_const_ret: None,
             is_extern_c,
-        }
+        };
+        self.exits.verify(&func)?;
+        Ok(func)
     }
 
-    fn lower_param(&mut self, f: &FnDecl, p: &Param) -> Result<(), String> {
+    fn lower_param(&mut self, f: &FnDecl, i: usize, p: &Param) -> Result<(), String> {
         self.check_supported(&p.ty)?;
         let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);
         let droppable = !borrowed && self.mod_ctx.drops.needs_drop(&p.ty);
@@ -808,7 +827,12 @@ impl<'a> FnLowerCtx<'a> {
         }
         let mut binding = binding;
         if droppable {
-            binding.drop = Some(self.register_droppable(binding.place, p.ty.clone()));
+            binding.drop = Some(self.register_owned(
+                binding.place,
+                p.ty.clone(),
+                self.exits.index.param(i),
+                &p.name,
+            )?);
         }
         self.bind_named(p.name.clone(), binding, true)?;
         Ok(())
@@ -1308,17 +1332,20 @@ impl<'a> FnLowerCtx<'a> {
                             });
                             return Ok(());
                         }
-                        let mut provided: BTreeMap<&str, &Expr> = BTreeMap::new();
+                        let mut remaining = layout.field_map;
                         for (fname, fval) in fields {
-                            provided.insert(fname.as_str(), fval);
+                            let (offset, field_ty) = remaining.remove(fname).ok_or_else(|| {
+                                format!("lower: E_TYPE_MISMATCH: unknown or repeated field '{sname}.{fname}'")
+                            })?;
+                            let addr = self.add_const_offset(dest_addr, offset);
+                            self.lower_init_at_addr(addr, &field_ty, fval)?;
                         }
                         for (idx, (fname, foff, fty)) in layout.fields.iter().enumerate() {
-                            let val_opt = provided
-                                .get(fname.as_str())
-                                .copied()
-                                .or_else(|| decl.defaults.get(idx).and_then(|d| d.as_ref()));
+                            if !remaining.contains_key(fname) {
+                                continue;
+                            }
                             let faddr = self.add_const_offset(dest_addr, *foff);
-                            if let Some(fval) = val_opt {
+                            if let Some(fval) = decl.defaults.get(idx).and_then(|d| d.as_ref()) {
                                 self.lower_init_at_addr(faddr, fty, fval)?;
                             } else {
                                 let fsize = self.mod_ctx.layouts.type_size(fty)?;

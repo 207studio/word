@@ -27,7 +27,7 @@ fn typed(src: &str) -> HirProgram {
 }
 
 fn mono(src: &str) -> HirProgram {
-    complete(&word_mono::monomorphize_program(&parse(src)).unwrap())
+    complete(&word_mono::elaborate_program(&parse(src)).unwrap())
 }
 
 fn body<'a>(hir: &'a HirProgram, name: &str) -> &'a [HirStmt] {
@@ -426,8 +426,27 @@ fn enum_payloads_bind_per_arm_and_let_match_takes_the_typed_tail() {
 }
 
 #[test]
+fn explicit_match_can_share_synthetic_spans() {
+    let mut program = parse(
+        "enum Maybe { Yes(i64), No }
+         fn f(x: Maybe) -> i64 {
+             let y = match x { Maybe::Yes(v) => v, Maybe::No => 0 };
+             ret y;
+         }",
+    );
+    let stmt = &mut program.functions[0].body[0];
+    let StmtKind::LetMatch { arms, .. } = &mut stmt.kind else {
+        panic!()
+    };
+    for arm in arms {
+        arm.pattern.as_mut().unwrap().span = stmt.span;
+    }
+    complete(&program).validate_structure(&program).unwrap();
+}
+
+#[test]
 fn surface_control_expressions_keep_their_shape() {
-    let hir = typed(
+    let program = parse(
         r#"
         enum Option<T> { None, Some(T) }
         fn pick(c: bool, o: Option<u32>) -> Option<u32> {
@@ -440,6 +459,14 @@ fn surface_control_expressions_keep_their_shape() {
         }
         "#,
     );
+    let hir = build_hir(&program);
+    assert!(hir.errors.is_empty());
+    HirNodeIndex::for_fn(&program.functions[0], &hir.fns[0]).unwrap();
+    let issues = hir.validate_complete().unwrap_err();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].span, value(&hir.fns[0].body[2]).span);
+    assert!(issues[0].detail.contains("unexpanded `?`"));
+    hir.validate_structure(&program).unwrap();
     let option = def(&hir, DefKind::Enum, "Option");
     let of = |t| HirTy::Enum(option, vec![t]);
     assert_eq!(local_ty(&hir, "pick", "a"), HirTy::U16);
@@ -624,6 +651,7 @@ fn every_statement_kind_has_its_own_variant() {
         HirExprKind::NewResource { .. }
     ));
     let HirStmtKind::While {
+        test_prefix,
         cond,
         invariants,
         decreases,
@@ -632,6 +660,7 @@ fn every_statement_kind_has_its_own_variant() {
     else {
         panic!()
     };
+    assert!(test_prefix.is_empty());
     assert_eq!(cond.ty, HirTy::Bool);
     assert_eq!(invariants[0].ty, HirTy::Bool);
     assert_eq!(decreases.as_ref().unwrap().ty, HirTy::I64);

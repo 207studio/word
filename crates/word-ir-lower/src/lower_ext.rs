@@ -161,10 +161,19 @@ pub(crate) fn check_projection_positions(
             } => {
                 none(scrutinee)?;
                 for arm in arms {
+                    if let Some(pattern) = &arm.pattern {
+                        none(pattern)?;
+                    }
                     check_projection_positions(ctx, types, &arm.body, in_projection)?;
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                check_projection_positions(ctx, types, test_prefix, in_projection)?;
                 none(cond)?;
                 check_projection_positions(ctx, types, body, in_projection)?;
             }
@@ -217,6 +226,10 @@ fn check_expr(
 ) -> Result<(), String> {
     let none = |e: &Expr| check_expr(ctx, types, e, Allow::No);
     match &expr.kind {
+        ExprKind::Try(_) => Err(format!(
+            "lower: E_UNEXPANDED_TRY: unexpanded '?' at {}:{}",
+            expr.span.line, expr.span.col
+        )),
         ExprKind::Call { callee, args, .. } => {
             if ctx.is_projection(types, expr) {
                 let ok = match allow {
@@ -718,11 +731,11 @@ pub(crate) fn lower_trampoline<'a>(
         sret: None,
     });
     ctx.emit_return(Some(ret), None);
-    Ok(ctx.finish(
+    ctx.finish(
         id,
         thread_fn_name(target),
         false,
         decl.crate_name.clone(),
         false,
-    ))
+    )
 }

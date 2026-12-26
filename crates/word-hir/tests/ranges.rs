@@ -371,7 +371,7 @@ fn monomorphized_returns_have_distinct_keys_and_shared_written_bounds() {
         "fn pick<T>(a: T, n: i64, x: i64{0..n}) -> i64{0..n} { ret x; }
         fn use_both() { let a = pick::<i64>(1, 5, 1); let b = pick::<bool>(true, 3, 2); }",
     );
-    let program = word_mono::monomorphize_program(&input).unwrap();
+    let program = word_mono::elaborate_program(&input).unwrap();
     let hir = complete(&program);
     let keys: Vec<_> = hir
         .fns

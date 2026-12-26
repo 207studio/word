@@ -864,8 +864,15 @@ impl<'a> Env<'a> {
                 StmtKind::Match { scrutinee, arms } => {
                     self.arms(scrutinee, arms, ret_mode, locals)?
                 }
-                StmtKind::While { cond, body, .. } => {
-                    self.expr(cond, Mode::Read, locals)?;
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    let mut test_locals = locals.clone();
+                    self.stmts(test_prefix, ret_mode, &mut test_locals)?;
+                    self.expr(cond, Mode::Read, &test_locals)?;
                     self.stmts(body, ret_mode, &mut locals.clone())?;
                 }
                 StmtKind::Return(e) => self.expr(e, ret_mode, locals)?,

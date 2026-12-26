@@ -201,7 +201,13 @@ fn rewrite_stmts(
                 rewrite_stmts(then_body, self_name, linear, shadowed);
                 rewrite_stmts(else_body, self_name, linear, shadowed);
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                rewrite_stmts(test_prefix, self_name, linear, shadowed);
                 fix(cond);
                 rewrite_stmts(body, self_name, linear, shadowed);
             }
@@ -263,7 +269,9 @@ pub fn child_blocks(s: &Stmt) -> Vec<&[Stmt]> {
             else_body,
             ..
         } => vec![then_body, else_body],
-        StmtKind::While { body, .. } => vec![body],
+        StmtKind::While {
+            test_prefix, body, ..
+        } => vec![test_prefix, body],
         _ => Vec::new(),
     }
 }
@@ -866,11 +874,11 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
     for (f, self_param) in all {
         let report = analyze(&table, f, self_param.map(|p| p.name.as_str()));
         let mut calls = Vec::new();
-        for (ty, span) in &report.drops {
+        let drops = report.drops();
+        for (ty, span) in &drops {
             calls.push(call_stmt(drop_node_name(ty), Vec::new(), *span));
         }
-        let mut implied =
-            reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &report.drops);
+        let mut implied = reach.argument_targets(f, self_param.map(|p| p.name.as_str()), &drops);
         if let Some(p) = self_param {
             for m in table.members(&f.crate_name, &p.ty) {
                 reach.targets(&f.crate_name, &m, &mut implied);

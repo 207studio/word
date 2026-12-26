@@ -347,7 +347,13 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), String> {
                     validate_stmts(&a.body)?;
                 }
             }
-            StmtKind::While { cond, body, .. } => {
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                validate_stmts(test_prefix)?;
                 validate_expr(cond)?;
                 validate_stmts(body)?;
             }
@@ -364,6 +370,16 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             "codegen: refinement expression used as a runtime value at {}:{}",
             expr.span.line, expr.span.col
         )),
+        ExprKind::Try(_) => Err(format!(
+            "codegen: unexpanded Try (`?`) at line {}:{}",
+            expr.span.line, expr.span.col
+        )),
+        ExprKind::MethodCall { .. } | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
+            Err(format!(
+                "codegen: unresolved surface expression at line {}:{}",
+                expr.span.line, expr.span.col
+            ))
+        }
         ExprKind::ArrayRepeatConst(_, name) => Err(format!(
             "codegen: unresolved ArrayRepeatConst length constant '{}'",
             name
@@ -411,7 +427,13 @@ fn validate_expr(expr: &Expr) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Ok(()),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Unit
+        | ExprKind::Var(_)
+        | ExprKind::NewResource { .. } => Ok(()),
     }
 }
 
@@ -1434,6 +1456,41 @@ mod tests {
             mono_origin: None,
             span: Span::new(1, 1),
         }
+    }
+
+    #[test]
+    fn unexpanded_try_is_rejected_in_defaults_and_loop_tests() {
+        let span = Span::new(3, 17);
+        let cond = Expr {
+            kind: ExprKind::Bool(false),
+            span,
+        };
+        let residual = Expr {
+            kind: ExprKind::Try(Box::new(cond.clone())),
+            span,
+        };
+        let mut item = strukt("Config", vec![("run".into(), Type::Bool)], false);
+        item.defaults[0] = Some(residual.clone());
+        let program = Program {
+            structs: vec![item],
+            ..Program::default()
+        };
+        let error = validate_program_ast(&program).unwrap_err();
+        assert!(error.contains("unexpanded Try") && error.contains("3:17"));
+        let test = Stmt {
+            kind: StmtKind::While {
+                test_prefix: vec![Stmt {
+                    kind: StmtKind::Expr(residual),
+                    span,
+                }],
+                cond,
+                invariants: vec![],
+                decreases: None,
+                body: vec![],
+            },
+            span,
+        };
+        assert_eq!(validate_stmts(&[test]).unwrap_err(), error);
     }
 
     #[test]

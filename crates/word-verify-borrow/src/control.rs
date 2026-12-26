@@ -29,8 +29,8 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     pub(super) fn leave(&mut self, ret: Val, span: Span) {
-        self.exit_check(span);
         if !self.cx.track {
+            self.exit_check(span);
             return;
         }
         self.st.push("", Val { owns: false, ..ret });
@@ -38,12 +38,15 @@ impl<'t, 'a> Flow<'t, 'a> {
         if let Some(ty) = self.unit.clone() {
             self.drop_parts(&ty, span);
         }
-        let ret = self
-            .st
-            .vars
-            .pop()
-            .map(|(_, v)| v.prov.clone())
-            .unwrap_or_default();
+        self.exit_check(span);
+        let (_, value) = self.st.vars.pop().expect("return slot");
+        if !value.borrow.is_disjoint(&self.st.released) {
+            self.diag(
+                span,
+                "use-after-free: returned value borrows a buffer released before return".into(),
+            );
+        }
+        let ret = value.prov.clone();
         let mut st = self.st.clone();
         st.vars.truncate(self.params);
         self.exit = Some(match self.exit.take() {
@@ -94,7 +97,12 @@ impl<'t, 'a> Flow<'t, 'a> {
         counted: bool,
         body: &[Stmt],
         span: Span,
+        depth: usize,
     ) -> Option<State> {
+        let (feasible, pushed) = self.refine(cond, truth);
+        if feasible {
+            self.end_test(depth, cond.span);
+        }
         let kills = counted.then(|| {
             (
                 self.out.kills.clone(),
@@ -102,7 +110,6 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.st.freed.clone(),
             )
         });
-        let (feasible, pushed) = self.refine(cond, truth);
         let ended = feasible && !self.block(body, span);
         self.guards.truncate(self.guards.len() - pushed);
         if let Some((kills, mark, freed)) = kills {
@@ -140,9 +147,17 @@ impl<'t, 'a> Flow<'t, 'a> {
             .located(scrutinee)
             .filter(|(_, rel)| rel.is_empty())
             .map(|(i, _)| i);
-        scr.owns = scr.temp && self.needs_drop(scr.ty.as_ref());
+        let droppable = self.needs_drop(scr.ty.as_ref());
+        let take = droppable
+            && (scr.temp || source.is_some_and(|i| self.st.vars[i].1.owns))
+            && decl.is_some_and(|d| self.cx.table.info.decl(&d.name).is_none());
+        if take {
+            self.vacate(scrutinee);
+            source = None;
+        }
+        scr.owns = (scr.temp && droppable) || take;
         scr.temp = false;
-        if scr.owns {
+        if scr.owns && !take {
             source = Some(outer);
         }
         self.st.push("", scr.clone());
@@ -162,25 +177,31 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 _ => None,
             };
-            if let Some(b) = &arm.binding {
+            if arm.binding.is_some() || (take && variant.is_some()) {
                 let payload = decl.and_then(|d| {
                     d.variants
                         .iter()
                         .find(|x| Some(&x.name) == variant.as_ref())
                         .and_then(|x| x.payload.clone())
                 });
-                self.renamed(b, None);
+                if take {
+                    self.st.var(outer).owns = false;
+                }
+                if let Some(b) = &arm.binding {
+                    self.renamed(b, None);
+                }
                 let prov = self.project(&scr.prov, "?", scr.sweep);
                 let v = Val {
                     prov,
                     borrow: scr.borrow.clone(),
+                    owns: take && self.needs_drop(payload.as_ref()),
                     ty: payload,
                     sweep: scr.sweep,
                     source,
                     ..Val::default()
                 };
                 let v = self.filtered(v);
-                self.st.push(b, v);
+                self.st.push(arm.binding.as_deref().unwrap_or_default(), v);
             }
             variants.extend(variant);
             let tail = match arm.body.last() {
@@ -306,11 +327,17 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    pub(super) fn looping(&mut self, s: &Stmt, cond: &Expr, body: &[Stmt]) {
+    fn end_test(&mut self, depth: usize, span: Span) {
+        self.drop_from(depth, span);
+        self.st.vars.truncate(depth);
+    }
+
+    fn looping(&mut self, s: &Stmt, test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> bool {
         let next = 1 << (1 + self.bits.len().min(62));
         let bit = *self.bits.entry(s).or_insert(next);
         self.retire(bit);
         let mut assigned = BTreeSet::new();
+        assigned_names(test_prefix, &mut assigned);
         assigned_names(body, &mut assigned);
         let mut head = self.st.clone();
         if let Some(prev) = self.heads.remove(&(s as *const Stmt)) {
@@ -321,12 +348,25 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.loops.push(Loop { bit, assigned });
         loop {
             self.st = head.clone();
+            let depth = head.vars.len();
+            self.breaks.push((depth, Vec::new()));
+            if test_prefix.iter().any(|stmt| self.stmt(stmt)) {
+                let breaks = self.breaks.pop().map(|b| b.1).unwrap_or_default();
+                self.loops.pop();
+                self.heads.insert(s, head);
+                if let Some(exit) = self.join(breaks) {
+                    self.st = exit;
+                    return false;
+                }
+                self.st.vars.truncate(depth);
+                return true;
+            }
             let counted = self.eval(cond).counted;
             let entered = self.st.clone();
             self.refine_exit(cond);
+            self.end_test(depth, cond.span);
             let exit = std::mem::replace(&mut self.st, entered);
-            self.breaks.push((exit.vars.len(), Vec::new()));
-            let end = self.branch(cond, true, counted, body, cond.span);
+            let end = self.branch(cond, true, counted, body, cond.span, depth);
             let next = match end {
                 Some(end) => head.clone().merge(end, &mut self.ids),
                 None => head.clone(),
@@ -337,7 +377,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.heads.insert(s, head);
                 let ids = &mut self.ids;
                 self.st = breaks.into_iter().fold(exit, |a, b| a.merge(b, ids));
-                return;
+                return false;
             }
             head = next;
         }
@@ -513,7 +553,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let mut ends = Vec::new();
                 for (truth, body) in [(true, then_body), (false, else_body)] {
                     self.st = pre.clone();
-                    ends.extend(self.branch(cond, truth, counted, body, s.span));
+                    ends.extend(self.branch(cond, truth, counted, body, s.span, pre.vars.len()));
                 }
                 match self.join(ends) {
                     Some(st) => {
@@ -524,10 +564,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
             StmtKind::Match { scrutinee, arms } => self.arms(scrutinee, arms, false).0,
-            StmtKind::While { cond, body, .. } => {
-                self.looping(s, cond, body);
-                false
-            }
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => self.looping(s, test_prefix, cond, body),
             StmtKind::Break => {
                 if let Some(depth) = self.breaks.last().map(|b| b.0) {
                     self.drop_from(depth, s.span);

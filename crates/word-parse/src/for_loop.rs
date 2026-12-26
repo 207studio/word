@@ -208,7 +208,12 @@ fn height(body: &[Stmt]) -> usize {
                         (else_body.as_slice(), level + 1),
                     ]);
                 }
-                StmtKind::While { body, .. } => stack.push((body, level + 1)),
+                StmtKind::While {
+                    test_prefix, body, ..
+                } => stack.extend([
+                    (test_prefix.as_slice(), level + 1),
+                    (body.as_slice(), level + 1),
+                ]),
                 StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                     stack.extend(arms.iter().map(|a| (a.body.as_slice(), level + 1)));
                 }
@@ -356,6 +361,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                     ]);
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
@@ -367,7 +373,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                             .chain(decreases)
                             .map(NodeMut::Expr),
                     );
-                    stack.push(NodeMut::Block(body));
+                    stack.extend([NodeMut::Block(test_prefix), NodeMut::Block(body)]);
                 }
                 StmtKind::Assign { name: place, value }
                 | StmtKind::FieldAssign {
@@ -470,9 +476,16 @@ fn assigns(body: &[Stmt], name: &str) -> bool {
                         Node::Block(else_body),
                     ]);
                 }
-                StmtKind::While { cond, body, .. } => {
-                    stack.extend([Node::Expr(cond), Node::Block(body)])
-                }
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => stack.extend([
+                    Node::Block(test_prefix),
+                    Node::Expr(cond),
+                    Node::Block(body),
+                ]),
                 StmtKind::Match { scrutinee, arms }
                 | StmtKind::LetMatch {
                     scrutinee, arms, ..
@@ -648,6 +661,7 @@ fn one_shot(
         bind(&peel, Type::I64, int(1, span), span),
         Stmt {
             kind: StmtKind::While {
+                test_prefix: Vec::new(),
                 cond: peel_is(BinOp::Gt, 0),
                 invariants,
                 decreases: Some(var(&peel, span)),
@@ -762,6 +776,7 @@ pub(crate) fn lower(
     generated(ExpansionRole::ForLoop);
     prelude.push(Stmt {
         kind: StmtKind::While {
+            test_prefix: Vec::new(),
             cond,
             invariants,
             decreases: Some(bin(BinOp::Sub, hi_ref, at_ref, span)),

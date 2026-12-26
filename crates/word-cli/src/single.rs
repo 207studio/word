@@ -106,8 +106,7 @@ pub fn check_plain(
         || !program.iface_impls.is_empty()
         || !program.ifaces.is_empty()
     {
-        let mut raw_resolved = program.clone();
-        if word_surface::resolve_surface(&mut raw_resolved).is_ok() {
+        if let Ok(raw_resolved) = word_mono::elaborate_templates(&program) {
             let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, req.target)
                 .with_sourcemap(&source_map)
                 .verify_modular_generics(&mut cache, req.use_cache);
@@ -121,8 +120,13 @@ pub fn check_plain(
         }
     }
     let declared = program;
-    let program = pipeline::monomorphize(&declared, pipeline::diag_file(&declared, req.file), "")
-        .map_err(|d| rejected(vec![*d]))?;
+    let program = pipeline::monomorphize(
+        &declared,
+        pipeline::diag_file(&declared, req.file),
+        "",
+        &source_map,
+    )
+    .map_err(|d| rejected(vec![*d]))?;
     let mut covered = pipeline::instantiated_templates(&program);
     covered.extend(modular_verified);
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();

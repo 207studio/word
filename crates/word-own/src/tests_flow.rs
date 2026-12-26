@@ -43,14 +43,14 @@ fn a_value_moved_on_every_path_is_not_dropped_again() {
 fn a_move_before_an_early_return_does_not_poison_the_fallthrough() {
     let report = run("fn f(c: bool) {\n let a = make()\n if c {\n take(a)\n ret\n }\n peek(a)\n}");
     expect(&report, &[], &["Buf"]);
-    assert_eq!(report.drops[0].1.line, 8);
+    assert_eq!(report.drops()[0].1.line, 8);
 }
 
 #[test]
 fn every_return_path_drops_what_it_still_owns() {
     let report = run("fn f(c: bool) {\n let a = make()\n if c {\n ret\n }\n take(a)\n}");
     expect(&report, &[], &["Buf"]);
-    assert_eq!(report.drops[0].1.line, 5);
+    assert_eq!(report.drops()[0].1.line, 5);
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn break_drops_the_loop_locals_it_leaves() {
     let report =
         run("fn f(c: bool) {\n while c {\n let t = make()\n if c {\n break\n }\n take(t)\n }\n}");
     expect(&report, &[], &["Buf"]);
-    assert_eq!(report.drops[0].1.line, 6);
+    assert_eq!(report.drops()[0].1.line, 6);
 }
 
 #[test]
@@ -188,7 +188,11 @@ fn scope_end_drops_run_in_reverse_declaration_order() {
     let report = run("fn f(p: Pair, w: Wrap) {\n let a = make()\n let m = Msg::Empty\n}");
     expect(&report, &[], &["Msg", "Buf", "Wrap", "Pair"]);
     assert_eq!(
-        report.drops.iter().map(|(_, s)| s.line).collect::<Vec<_>>(),
+        report
+            .drops()
+            .iter()
+            .map(|(_, s)| s.line)
+            .collect::<Vec<_>>(),
         [4, 4, 2, 2]
     );
 }
@@ -206,7 +210,7 @@ fn inner_scopes_drop_first_and_returned_values_not_at_all() {
 fn borrowed_temporaries_are_rejected_and_discarded_ones_dropped() {
     let report = run("fn f() {\n make()\n}");
     expect(&report, &[], &["Buf"]);
-    assert_eq!(report.drops[0].1.line, 3);
+    assert_eq!(report.drops()[0].1.line, 3);
     expect(&run("fn f() {\n take(make())\n}"), &[], &[]);
     expect(
         &run("fn f() {\n peek(make())\n}"),
@@ -317,4 +321,145 @@ fn type_table_members_substitute_generic_arguments() {
         args: vec![Type::I64],
     };
     assert!(!table.drop_may_free("", &plain, 0));
+}
+
+#[test]
+fn residual_moves_payload_and_unwinds_only_living_owners() {
+    let program = parse(
+        "fn f(inout out: i64, a: Buf, m: Msg, inout n: i64) -> Msg {
+        let local = make()
+        let arg = make()
+        let k = match m { Msg::Data(err) => { ret Msg::Data(err) } Msg::Empty => 1 }
+        take(arg)
+        ret Msg::Data(local)
+    }",
+    );
+    let f = program.functions.last().unwrap();
+    let report = analyze(&TypeTable::new(&program), f, None);
+    expect(&report, &[], &["Buf", "Buf", "Buf", "Buf"]);
+    let index = ExitIndex::new(f);
+    let StmtKind::LetMatch { arms, .. } = &f.body[2].kind else {
+        panic!()
+    };
+    let err = &arms[0];
+    let early = &report.exits[&(index.stmt(&err.body[0]), ExitKind::Return)];
+    assert_eq!(early.transfer, [index.arm(err)]);
+    assert_eq!(
+        early.live_flags,
+        [
+            index.arm(err),
+            index.stmt(&f.body[1]),
+            index.stmt(&f.body[0]),
+            index.param(2),
+            index.param(1)
+        ]
+    );
+    assert_eq!(
+        early
+            .cleanup_lifo
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["arg", "local", "a"]
+    );
+    assert_eq!(early.writebacks, ["out", "n"]);
+    let success = &report.exits[&(index.stmt(&f.body[4]), ExitKind::Return)];
+    assert_eq!(success.transfer, [index.stmt(&f.body[0])]);
+    assert_eq!(success.cleanup_lifo.len(), 1);
+    assert_eq!(success.cleanup_lifo[0].binding, index.param(1));
+    assert_eq!(success.writebacks, early.writebacks);
+}
+
+#[test]
+fn prefix_temporaries_end_before_body_and_break() {
+    let mut program = parse(
+        "fn f(a: Buf, c: bool) {
+        let arg = make()
+        if c { ret }
+        while c { let b = make(); break }
+    }",
+    );
+    let f = program.functions.last_mut().unwrap();
+    let prefix = f.body.drain(0..2).collect();
+    let StmtKind::While { test_prefix, .. } = &mut f.body[0].kind else {
+        panic!()
+    };
+    *test_prefix = prefix;
+    let f = program.functions.last().unwrap();
+    let StmtKind::While {
+        test_prefix, body, ..
+    } = &f.body[0].kind
+    else {
+        panic!()
+    };
+    let StmtKind::If { then_body, .. } = &test_prefix[1].kind else {
+        panic!()
+    };
+    let report = analyze(&TypeTable::new(&program), f, None);
+    expect(&report, &[], &["Buf", "Buf", "Buf", "Buf", "Buf"]);
+    let index = ExitIndex::new(f);
+    let early = &report.exits[&(index.stmt(&then_body[0]), ExitKind::Return)];
+    let test = &report.exits[&(index.stmt(&f.body[0]), ExitKind::Test)];
+    let leave = &report.exits[&(index.stmt(&body[1]), ExitKind::Break)];
+    assert_eq!(
+        early.live_flags,
+        [index.stmt(&test_prefix[0]), index.param(0)]
+    );
+    assert_eq!(test.live_flags, [index.stmt(&test_prefix[0])]);
+    assert_eq!(leave.live_flags, [index.stmt(&body[0])]);
+    assert_eq!(
+        report.exits[&(index.root(), ExitKind::Fallthrough)].live_flags,
+        [index.param(0)]
+    );
+}
+
+#[test]
+fn conditional_moves_retain_guarded_cleanup_and_shadow_keys() {
+    let program = parse("fn f(a: Buf, c: bool) { if c { take(a) } if c { let a = make(); ret } }");
+    let f = program.functions.last().unwrap();
+    let StmtKind::If { then_body, .. } = &f.body[1].kind else {
+        panic!()
+    };
+    let report = analyze(&TypeTable::new(&program), f, None);
+    expect(&report, &[], &["Buf", "Buf", "Buf"]);
+    let index = ExitIndex::new(f);
+    let plan = &report.exits[&(index.stmt(&then_body[1]), ExitKind::Return)];
+    assert_eq!(plan.live_flags, [index.stmt(&then_body[0]), index.param(0)]);
+    assert_eq!(
+        plan.cleanup_lifo
+            .iter()
+            .map(|d| d.binding.clone())
+            .collect::<Vec<_>>(),
+        plan.live_flags
+    );
+}
+
+#[test]
+fn revived_owner_is_guarded_on_repeated_prefix_returns() {
+    let mut program = parse(
+        "fn f(a: Buf, c: bool) {
+        take(a)
+        if c { ret }
+        while c { a = make() }
+    }",
+    );
+    let f = program.functions.last_mut().unwrap();
+    let prefix = f.body.remove(1);
+    let StmtKind::While { test_prefix, .. } = &mut f.body[1].kind else {
+        panic!()
+    };
+    test_prefix.push(prefix);
+    let f = program.functions.last().unwrap();
+    let StmtKind::While { test_prefix, .. } = &f.body[1].kind else {
+        panic!()
+    };
+    let StmtKind::If { then_body, .. } = &test_prefix[0].kind else {
+        panic!()
+    };
+    let report = analyze(&TypeTable::new(&program), f, None);
+    expect(&report, &[], &["Buf", "Buf", "Buf"]);
+    let index = ExitIndex::new(f);
+    let plan = &report.exits[&(index.stmt(&then_body[0]), ExitKind::Return)];
+    assert_eq!(plan.cleanup_lifo.len(), 1);
+    assert_eq!(plan.cleanup_lifo[0].binding, index.param(0));
 }

@@ -42,6 +42,7 @@ mod numeric;
 mod old;
 mod prove;
 pub(crate) use word_own as own;
+pub use word_own::ExitPlans;
 mod fn_checks;
 mod hir_view;
 mod session;

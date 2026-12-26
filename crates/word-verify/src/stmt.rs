@@ -226,6 +226,7 @@ impl<'a> UnitCx<'_, 'a> {
                 );
             } else {
                 self.check_no_leaks(f, &st, None, &f.span);
+                self.check_function_exit(f, &mut st, None);
                 if !f.ensures.is_empty() || f.ret_refinement.is_some() || !st.persistent.is_empty()
                 {
                     let unit = Expr {
@@ -561,6 +562,7 @@ impl<'a> UnitCx<'_, 'a> {
         };
 
         self.check_no_leaks(f, st, returned_var, &stmt.span);
+        self.check_function_exit(f, st, Some((stmt, &ret_info)));
 
         self.check_postconditions(f, st, fn_ret_ty, &ret_info, expr, &stmt.span);
         true

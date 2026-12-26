@@ -158,12 +158,22 @@ impl SurfaceResolver {
                 }
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
                 body,
             } => {
-                self.resolve_expr(cond, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
+                let mut test_env = env.clone();
+                self.resolve_stmts(test_prefix, &mut test_env, bounds, ret_ty, crate_name)?;
+                self.resolve_expr(
+                    cond,
+                    Some(&Type::Bool),
+                    ret_ty,
+                    &test_env,
+                    bounds,
+                    crate_name,
+                )?;
                 for inv in invariants {
                     self.resolve_expr(inv, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
                 }

@@ -17,13 +17,13 @@ mod typeck;
 mod types;
 mod visit;
 
-pub use build::build_hir;
+pub use build::{build_hir, plan_tries, TryPlans};
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{
     HirCallTarget, HirDrop, HirEnum, HirError, HirExpr, HirExprKind, HirExternFn, HirFn, HirIface,
     HirIfaceMethod, HirLocal, HirMatchArm, HirModel, HirParam, HirProgram, HirResource, HirStmt,
-    HirStmtKind, HirStruct, HirVarRef, HirVariant, IntrinsicKind,
+    HirStmtKind, HirStruct, HirVarRef, HirVariant, IntrinsicKind, TryPlan,
 };
 pub use ids::{canonical_key, CrateId, DefEntry, DefId, DefKind, DefTable, LocalId, Visibility};
 pub use index::HirNodeIndex;

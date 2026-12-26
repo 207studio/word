@@ -8,7 +8,7 @@ fn verify_src(src: &str) -> Vec<crate::Diagnostic> {
     let prog = Parser::new(tokens)
         .parse_program()
         .unwrap_or_else(|e| panic!("parse failed: {e}\n{src}"));
-    let mono = word_mono::monomorphize_program(&prog)
+    let mono = word_mono::elaborate_program(&prog)
         .unwrap_or_else(|e| panic!("mono/surface failed: {e}\n{src}"));
     let dir = std::env::temp_dir().join(format!("word_m2_verify_{}", std::process::id()));
     let mut cache = ProofCache::load(&dir.to_string_lossy());
@@ -2455,4 +2455,169 @@ fn test_gate_v8_verify_alias_uaf_ens_and_binop_regressions() {
         "80-term left-associative sum must verify without stack overflow: {:#?}",
         big_ok
     );
+}
+
+#[test]
+fn m2a_try_prefix_checks_the_return_before_body_updates() {
+    assert_rejects(
+        "enum Option<T> { Some(T), None }
+        fn check(a: Option<bool>) -> Option<i64> eff { diverge }
+            ens ret != Option::None
+        {
+            while a? { ret .Some(1) }
+            ret .Some(0)
+        }",
+        "E_POSTCOND_FAIL",
+    );
+    assert_ok(
+        "enum Option<T> { Some(T), None }
+        fn check(a: Option<bool>) -> Option<i64> {
+            let i: i64{0..=3} = 0
+            while a? && i < 3 inv i >= 0 && i <= 3 dec 3 - i { i = i + 1 }
+            ret .Some(i)
+        }",
+    );
+}
+
+#[test]
+fn m2a_try_checks_inout_old_and_live_handles_on_failure() {
+    assert_rejects(
+        "enum Option<T> { Some(T), None }
+        struct M { len: i64 }
+        fn f(inout m: M, a: Option<i64>) -> Option<bool>
+            req m.len == 0
+            ens m.len == old(m.len)
+        {
+            m.len = 1
+            let n = a?
+            m.len = 0
+            ret .Some(n > 0)
+        }",
+        "E_POSTCOND_FAIL",
+    );
+    assert_rejects(
+        "enum Option<T> { Some(T), None }
+        resource Handle [Open]
+        fn f(own h: Handle@Open, a: Option<i64>) -> Option<bool> {
+            let n = a?
+            consume h
+            ret .Some(n > 0)
+        }",
+        "E_RESOURCE_LEAK",
+    );
+}
+
+#[test]
+fn m2a_try_payload_preserves_slice_provenance() {
+    assert_rejects(
+        "enum Option<T> { Some(T), None }
+        fn f(view a: Option<Slice<u8>>) -> Option<i64> eff { mem } {
+            let s = a?
+            if s.len > 0 { s[0] = 1 }
+            ret .Some(1)
+        }",
+        "E_VIEW_MUTATE",
+    );
+    assert_rejects(
+        "enum Result<T,E> { Ok(T), Err(E) }
+        fn f() -> Result<bool,Slice<i64>> {
+            let a = [1,2]
+            let r: Result<i64,Slice<i64>> = .Err(slice.from_array(a, 0, 2))
+            let v = r?
+            ret .Ok(v > 0)
+        }",
+        "E_STACK_ESCAPE",
+    );
+}
+
+#[test]
+fn m2a_try_transfers_owned_buffer_but_invalidates_outside_aliases() {
+    let common = "struct Buf { ptr: i64 }
+        drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, 8) }
+        enum Option<T> { Some(T), None }
+        fn discard(own item: Option<Buf>) -> Option<i64> eff { mem, raw_mem } {
+            item?
+            ret .Some(1)
+        }
+        fn main() -> i64 eff { mem, raw_mem } {
+            let p = mem.alloc(8)
+            let alias = slice.from_buf(p, 0, 8)
+            let item: Option<Buf> = .Some(Buf { ptr: p })
+            let returned = discard(item)";
+    assert_ok(&format!("{common}\nret 0 }}"));
+    assert_rejects(&format!("{common}\nret alias[0] }}"), "E_USE_AFTER_FREE");
+}
+
+#[test]
+fn m2a_cleanup_checks_borrows_after_the_last_drop() {
+    let decls = "struct Raw { ptr: i64 }
+        struct Buf { ptr: i64 }
+        drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, 8) }
+        enum Result<T,E> { Ok(T), Err(E) }";
+    let setup = "let p = mem.alloc(8)
+        let alias = slice.from_buf(p, 0, 8)
+        let raw = Raw { ptr: p }
+        let guard = Buf { ptr: raw.ptr }";
+    assert_rejects(
+        &format!(
+            "{decls}
+        fn f() -> Slice<u8> eff {{ mem, raw_mem }} ens ret.len == 8 {{
+            {setup}
+            ret alias
+        }}"
+        ),
+        "E_USE_AFTER_FREE",
+    );
+    assert_rejects(
+        &format!(
+            "{decls}
+        fn f() -> Result<bool,Slice<u8>> eff {{ mem, raw_mem }} {{
+            {setup}
+            let item: Result<i64,Slice<u8>> = .Err(alias)
+            let v = item?
+            ret .Ok(v > 0)
+        }}"
+        ),
+        "E_USE_AFTER_FREE",
+    );
+    assert_rejects(
+        &format!(
+            "{decls}
+        fn f(inout out: Slice<u8>) eff {{ mem, raw_mem }} ens out.len == 8 {{
+            {setup}
+            out = alias
+            ret
+        }}"
+        ),
+        "E_USE_AFTER_FREE",
+    );
+    assert_ok(&format!(
+        "{decls}
+        fn f() -> Slice<u8> eff {{ mem, raw_mem }} ens ret.len == 8 {{
+            {setup}
+            let q = mem.alloc(8)
+            ret slice.from_buf(q, 0, 8)
+        }}"
+    ));
+    let conditional = format!(
+        "{decls}
+        fn f(c: bool) -> Result<i64,Slice<u8>> eff {{ mem, raw_mem }} {{
+            {setup}
+            let pick: Result<Slice<u8>,i64> = .Ok(alias)
+            let t: Slice<u8> = match pick {{
+                .Ok(s) => {{ if c {{ s }} else {{ ret .Ok(1) }} }},
+                .Err(e) => {{ ret .Ok(e) }},
+            }}
+            let v: Result<bool,Slice<u8>> = .Err(t)
+            v?
+            ret .Ok(0)
+        }}"
+    );
+    let errors = verify_src(&conditional);
+    assert!(
+        errors.iter().any(|d| d.code == "E_USE_AFTER_FREE"
+            && d.line == conditional.lines().position(|s| s.trim() == "v?").unwrap() + 1),
+        "{errors:?}"
+    );
+    assert_ok(&conditional.replace("ptr: raw.ptr", "ptr: mem.alloc(8)"));
 }

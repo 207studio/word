@@ -787,11 +787,13 @@ mod tests {
                 assert!(matches!(&then_body[0].kind, StmtKind::Let { name, .. } if name == "i"));
                 match &then_body[1].kind {
                     StmtKind::While {
+                        test_prefix,
                         cond,
                         invariants,
                         decreases,
                         body,
                     } => {
+                        assert!(test_prefix.is_empty());
                         assert_eq!(cond.to_source(), "(i < __for_hi_0)");
                         assert_eq!(invariants.len(), 3);
                         assert_eq!(invariants[0].to_source(), "(i >= __for_lo_0)");
@@ -2793,10 +2795,24 @@ mod forward_decl_tests {
              fn g(x: i64) -> Option<i64> { ret Option::Some(x); }\n\
              fn f(c: bool) -> Option<i64> { let x = if c { g(42)? } else { 7 }; ret Option::Some(x); }",
         )
-        .expect("tail ? in if-expr must desugar yielding value");
+        .expect("tail ? in if-expr must retain its conditional origin");
+        let StmtKind::Let {
+            value:
+                Expr {
+                    kind: ExprKind::IfExpr { then_body, .. },
+                    ..
+                },
+            ..
+        } = &tail_try.functions[1].body[0].kind
+        else {
+            panic!()
+        };
         assert!(matches!(
-            tail_try.functions[1].body[0].kind,
-            StmtKind::LetMatch { .. }
+            then_body[0].kind,
+            StmtKind::Expr(Expr {
+                kind: ExprKind::Try(_),
+                ..
+            })
         ));
 
         let mut param_ref_ctx =

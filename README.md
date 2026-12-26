@@ -36,6 +36,22 @@ To cross-check the solver, build `smt_oracle` and `wordc` in the same directory 
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
 
+### Propagating an early return
+
+Use `?` to unpack `Some` or `Ok`. A `None` or `Err` returns from the enclosing function immediately. The success type can change across the function boundary. For `Result`, the error type must match exactly.
+
+```word
+use std_core::*;
+
+fn is_seven(input: Result<i64, i64>) -> Result<bool, i64> {
+    ret .Ok(input? == 7)
+}
+```
+
+The verifier checks the early return against the same postconditions, resource obligations and `inout` updates as an explicit `ret`. Arguments run once from left to right. If the second argument fails, the third argument never runs and the first argument's owned temporary is cleaned up before earlier locals. A `while` condition evaluates its `?` on every test, including the final test that exits the loop.
+
+Use the declarations from `std_core` or matching single-file declarations of `Option<T>` and `Result<T, E>`. Keep `?` out of contracts, refinements, constants, defaults, destructors and borrowed-return projections.
+
 ### Integer ranges
 
 `T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result or a closed type alias.

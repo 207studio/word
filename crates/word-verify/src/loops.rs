@@ -30,7 +30,9 @@ fn expr_breaks(e: &Expr) -> bool {
 fn stmts_break(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
         StmtKind::Break => true,
-        StmtKind::While { cond, .. } => expr_breaks(cond),
+        StmtKind::While {
+            test_prefix, cond, ..
+        } => stmts_break(test_prefix) || expr_breaks(cond),
         StmtKind::If {
             cond,
             then_body,

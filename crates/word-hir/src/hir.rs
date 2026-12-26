@@ -9,6 +9,20 @@ use crate::ty::HirTy;
 pub type Subject = word_ast::Subject<LocalId, DefId>;
 pub type RefinementOrigin = word_ast::RefinementOrigin<Subject>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TryPlan {
+    pub source_enum: DefId,
+    pub return_enum: DefId,
+    pub family_def: DefId,
+    pub success_variant: String,
+    pub residual_variant: String,
+    pub payload_ty: HirTy,
+    pub residual_ty: Option<HirTy>,
+    pub mode: Ownership,
+    pub return_owner: DefId,
+    pub origin: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct HirError {
     pub code: &'static str,
@@ -215,6 +229,7 @@ pub enum HirStmtKind {
         arms: Vec<HirMatchArm>,
     },
     While {
+        test_prefix: Vec<HirStmt>,
         cond: HirExpr,
         invariants: Vec<HirExpr>,
         decreases: Option<HirExpr>,
@@ -287,6 +302,21 @@ pub struct HirEnum {
     pub type_params: Vec<String>,
     pub variants: Vec<HirVariant>,
     pub drop: Option<DefId>,
+}
+
+impl HirEnum {
+    pub(crate) fn payload_ty(&self, args: &[HirTy], variant: &str) -> Option<HirTy> {
+        let payload = self
+            .variants
+            .iter()
+            .find(|v| v.name == variant)?
+            .payload
+            .as_ref()?;
+        Some(crate::typeck::substitute(
+            payload,
+            &crate::typeck::zip_subst(&self.type_params, args),
+        ))
+    }
 }
 
 #[derive(Debug, Clone)]

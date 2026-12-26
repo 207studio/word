@@ -460,8 +460,7 @@ fn verify_single_crate(
         || !rc.own_program.iface_impls.is_empty()
         || !rc.own_program.ifaces.is_empty()
     {
-        let mut raw_resolved = rc.verify_program.clone();
-        if word_surface::resolve_surface(&mut raw_resolved).is_ok() {
+        if let Ok(raw_resolved) = word_mono::elaborate_templates(&rc.verify_program) {
             let (verified_fns, mod_report) = Verifier::new_for_target(&raw_resolved, target)
                 .with_sourcemap(&ws.source_map)
                 .with_cap_policy(policy.clone())
@@ -490,7 +489,7 @@ fn verify_single_crate(
         }
     }
 
-    let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name) {
+    let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name, &ws.source_map) {
         Ok(p) => p,
         Err(d) => {
             return Ok(CrateVerifyResult {

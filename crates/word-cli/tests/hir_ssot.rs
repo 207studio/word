@@ -62,7 +62,7 @@ fn outcome(report: &VerifyReport) -> (Vec<String>, usize, usize, usize, usize) {
 }
 
 fn mono(label: &str, program: &Program) -> Program {
-    word_mono::monomorphize_program(program).unwrap_or_else(|e| panic!("{label}: {e}"))
+    word_mono::elaborate_program(program).unwrap_or_else(|e| panic!("{label}: {e}"))
 }
 
 fn production_corpus() -> Vec<(String, Program)> {
@@ -79,8 +79,8 @@ fn production_corpus() -> Vec<(String, Program)> {
             .unwrap_or_else(|e| panic!("{workspace}: {e:?}"));
         for (name, rc) in &ws.crates {
             let label = format!("{workspace}:{name}");
-            let mut surfaced = rc.verify_program.clone();
-            word_surface::resolve_surface(&mut surfaced).unwrap_or_else(|e| panic!("{label}: {e}"));
+            let surfaced = word_mono::elaborate_templates(&rc.verify_program)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
             out.push((
                 format!("{label} [verify mono]"),
                 mono(&label, &rc.verify_program),
@@ -193,6 +193,53 @@ fn verifier_and_backend_run_on_one_shared_hir() {
             assert_eq!(through_shared, through_default, "{path}");
         }
     }
+}
+
+#[test]
+fn std_aliases_propagate_the_original_option_and_result() {
+    let dir = std::env::temp_dir().join(format!("word-std-try-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("main.word"),
+        r#"
+        use std_core::*;
+        type MaybeNumber = Option<i64>;
+        type NumberResult = Result<i64, i64>;
+
+        fn is_seven(x: MaybeNumber) -> Option<bool> { ret .Some(x? == 7) }
+        fn check(x: NumberResult) -> Result<bool, i64> { ret .Ok(x? == 7) }
+
+        fn main() -> i64 {
+            let a: MaybeNumber = .Some(7)
+            let b: NumberResult = .Err(3)
+            let ok = match is_seven(a) { .Some(t) => t, .None => false }
+            match check(b) {
+                .Err(e) => { if ok && e == 3 { ret 0 } ret 2 },
+                .Ok(x) => { ret 1 },
+            }
+        }
+    "#,
+    )
+    .unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_wordc"))
+        .current_dir(&dir)
+        .args([
+            "run",
+            "main.word",
+            "--interp",
+            "--leak-check",
+            "--no-cache",
+            "--std",
+        ])
+        .arg(repo().join("std/word-std"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8_lossy(&run.stderr).contains("live_heap_blocks=0"),
+        "{run:?}"
+    );
 }
 
 #[test]

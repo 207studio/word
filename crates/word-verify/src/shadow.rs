@@ -186,6 +186,7 @@ impl Renamer<'_> {
                 self.block(else_body);
             }
             StmtKind::While {
+                test_prefix,
                 cond,
                 invariants,
                 decreases,
@@ -200,11 +201,14 @@ impl Renamer<'_> {
                         properties.iter_mut().for_each(|e| self.expr(e));
                     }
                 }
-                self.expr(cond);
                 invariants
                     .iter_mut()
                     .chain(decreases.iter_mut())
                     .for_each(|e| self.expr(e));
+                self.scopes.push(HashMap::new());
+                test_prefix.iter_mut().for_each(|s| self.stmt(s));
+                self.expr(cond);
+                self.scopes.pop();
                 self.block(body);
             }
             StmtKind::Return(e) | StmtKind::Expr(e) => self.expr(e),

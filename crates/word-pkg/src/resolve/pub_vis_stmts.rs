@@ -92,18 +92,21 @@ impl PubItem<'_> {
                     }
                 }
                 StmtKind::While {
+                    test_prefix,
                     cond,
                     invariants,
                     decreases,
                     body,
                 } => {
-                    self.check_expr(cond, bound_locals, err_span)?;
                     for inv in invariants {
                         self.check_expr(inv, bound_locals, err_span)?;
                     }
                     if let Some(dec) = decreases {
                         self.check_expr(dec, bound_locals, err_span)?;
                     }
+                    let mut test_locals = bound_locals.clone();
+                    self.check_stmts(test_prefix, &mut test_locals, err_span)?;
+                    self.check_expr(cond, &test_locals, err_span)?;
                     let mut bl = bound_locals.clone();
                     self.check_stmts(body, &mut bl, err_span)?;
                 }

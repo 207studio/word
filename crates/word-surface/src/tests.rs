@@ -324,15 +324,26 @@ fn omitted_nested_control_stays_in_short_circuit_arm() {
 }
 
 #[test]
-fn while_reports_hidden_control_at_condition() {
+fn while_evaluates_hidden_control_in_test_prefix() {
     let mut p = with_nested_default(stmt(StmtKind::While {
+        test_prefix: vec![],
         cond: condition(),
         invariants: vec![],
         decreases: None,
         body: vec![],
     }));
-    let error = resolve_surface(&mut p).unwrap_err();
-    assert!(error.contains("`while` condition") && error.contains("3:4"));
+    resolve_surface(&mut p).unwrap();
+    let [Stmt {
+        kind: StmtKind::While {
+            test_prefix, cond, ..
+        },
+        ..
+    }] = p.functions[0].body.as_slice()
+    else {
+        panic!()
+    };
+    assert!(matches!(test_prefix[0].kind, StmtKind::LetMatch { .. }));
+    assert!(!crate::surface::expr_has_control(cond));
 }
 
 #[test]

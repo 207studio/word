@@ -116,7 +116,7 @@ impl<'a> UnitCx<'_, 'a> {
             .iter()
             .map(|d| (d.code, d.span, d.message.clone(), d.hint))
             .collect();
-        let drops = report.drops.clone();
+        let drops = report.drops();
         for (code, span, message, hint) in diags {
             self.emit_fn_diag(f, code, &span, message, None, hint.to_string());
         }
@@ -310,6 +310,59 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn check_function_exit(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        returned: Option<(&Stmt, &ExprInfo)>,
+    ) {
+        let Some(index) = self.facts.exits.as_ref() else {
+            return;
+        };
+        let (edge, kind, span) = match returned {
+            Some((stmt, _)) => (index.stmt(stmt), word_own::ExitKind::Return, stmt.span),
+            None => (index.root(), word_own::ExitKind::Fallthrough, f.span),
+        };
+        let Some(plan) = self
+            .frozen
+            .items
+            .own
+            .get(&fn_canonical_key(f))
+            .and_then(|report| report.exits.get(&(edge, kind)))
+        else {
+            self.emit_fn_diag(
+                f,
+                "E_EXIT_PLAN",
+                &span,
+                "missing ownership plan for function exit".into(),
+                None,
+                "verify the elaborated function body".into(),
+            );
+            return;
+        };
+        if returned.is_some_and(|(_, info)| info.is_freed_slice) {
+            self.emit_fn_diag(
+                f,
+                "E_USE_AFTER_FREE",
+                &span,
+                "returned value references a released buffer".into(),
+                None,
+                "keep the backing buffer live through the return".into(),
+            );
+        }
+        for name in &plan.writebacks {
+            self.check_stored_range(f, st, name, &span);
+            if let Some(Type::Struct(sname) | Type::Generic { name: sname, .. }) =
+                st.var_types.get(name).cloned()
+            {
+                let value = |st: &VerifyState, rel: &str| {
+                    Some(LinExpr::var(st.current_ssa(&format!("{name}.{rel}"))))
+                };
+                self.prove_invariants(f, st, &sname, &value, "inout writeback", &span);
+            }
+        }
+    }
+
     pub(crate) fn check_postconditions(
         &mut self,
         f: &FnDecl,
@@ -319,9 +372,6 @@ impl<'a> UnitCx<'_, 'a> {
         expr: &Expr,
         span: &Span,
     ) {
-        for param in f.params.iter().filter(|p| p.ownership == Ownership::Inout) {
-            self.check_stored_range(f, st, &param.name, span);
-        }
         if let Some(range) = st.result_range.clone() {
             self.check_range_value(
                 f,

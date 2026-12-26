@@ -16,6 +16,10 @@ const UNVERIFIED_GENERIC_MESSAGE: &str =
 fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
     const CODES: &[(&str, &str)] = &[
         (
+            "E_TYPE_MISMATCH",
+            "check the operand and return types, including the exact Result error type for `?`",
+        ),
+        (
             "E_MONO_ARITY",
             "pass exactly as many type arguments as the generic declares",
         ),
@@ -54,6 +58,7 @@ fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
 pub struct CheckedUnit {
     program: ast::Program,
     hir: HirProgram,
+    exits: word_verify::ExitPlans,
     contract_only: BTreeSet<String>,
     target: String,
     hir_fallbacks: usize,
@@ -76,14 +81,15 @@ impl CheckedUnit {
             return Err(report.diagnostics);
         }
         let hir_fallbacks = verifier.hir_fallbacks();
-        let hir = verifier.into_hir();
+        let (hir, exits) = verifier.into_checked_parts();
         validate_hir(&program, &hir, hir_fallbacks)
-            .and_then(|()| check_coverage(&program, &report))
+            .and_then(|()| check_coverage(&program, &report, &exits))
             .map_err(|error| vec![hir_diagnostic(error, sources)])?;
         Ok((
             Self {
                 program,
                 hir,
+                exits,
                 contract_only: BTreeSet::new(),
                 target: target.into(),
                 hir_fallbacks,
@@ -110,23 +116,26 @@ impl CheckedUnit {
     }
 
     pub fn to_ir(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
-        word_ir_lower::compile_linked_hir(
-            &self.hir,
-            &self.program,
-            opts,
-            opt,
-            false,
-            &self.contract_only,
-        )
+        self.emit(opts, opt, false)
     }
 
     pub fn to_ir_with_lines(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
-        word_ir_lower::compile_linked_hir(
+        self.emit(opts, opt, true)
+    }
+
+    fn emit(
+        &self,
+        opts: LowerOptions,
+        opt: OptLevel,
+        track_lines: bool,
+    ) -> Result<IrModule, String> {
+        word_ir_lower::compile_checked(
             &self.hir,
             &self.program,
+            &self.exits,
             opts,
             opt,
-            true,
+            track_lines,
             &self.contract_only,
         )
     }
@@ -142,17 +151,19 @@ fn mismatch(message: impl Into<String>) -> HirError {
     }
 }
 
-fn check_coverage(program: &ast::Program, report: &VerifyReport) -> Result<(), HirError> {
+fn check_coverage(
+    program: &ast::Program,
+    report: &VerifyReport,
+    exits: &word_verify::ExitPlans,
+) -> Result<(), HirError> {
     for f in &program.functions {
-        if !report
-            .proof_hashes
-            .contains_key(&word_cap::fn_canonical_key(f))
-        {
+        let key = word_cap::fn_canonical_key(f);
+        if !report.proof_hashes.contains_key(&key) || !exits.contains_key(&key) {
             return Err(HirError {
                 owner_crate: f.crate_name.clone(),
                 function: f.name.clone(),
                 span: f.span,
-                ..mismatch("missing proof for concrete function")
+                ..mismatch("missing proof or exit plan for concrete function")
             });
         }
     }
@@ -171,6 +182,15 @@ fn check_coverage(program: &ast::Program, report: &VerifyReport) -> Result<(), H
         .filter(|ty| info.needs_drop(ty))
         .count();
     let expected = program.functions.len() + drops;
+    if exits.len() != expected
+        || exits
+            .keys()
+            .any(|key| !report.proof_hashes.contains_key(key))
+    {
+        return Err(mismatch(
+            "exit plans do not cover the verified functions and drops",
+        ));
+    }
     if verified != expected {
         return Err(mismatch(format!(
             "verified {verified} units, expected {expected} functions and drops"
@@ -261,22 +281,31 @@ pub fn monomorphize(
     program: &ast::Program,
     file: &str,
     crate_name: &str,
+    sources: &word_ast::SourceMap,
 ) -> Result<ast::Program, Box<Diagnostic>> {
-    word_mono::monomorphize_program(program).map_err(|message| {
-        let (line, col) = extract_line_col(&message);
+    word_mono::elaborate_program(program).map_err(|message| {
+        let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
+            let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
+            Some((text, id))
+        });
+        let (message, file_id) = location.unwrap_or((&message, 0));
+        let (owner, file) = location
+            .and_then(|(_, id)| sources.get(id))
+            .unwrap_or((crate_name, file));
+        let (line, col) = extract_line_col(message);
         let (line, col) = (line.unwrap_or(0), col.unwrap_or(0));
-        let (code, hint) = mono_code_and_hint(&message);
+        let (code, hint) = mono_code_and_hint(message);
         Box::new(Diagnostic {
             code,
             cause: word_verify::DiagCause::Semantic,
             crate_name: crate_name.to_string(),
-            owner_crate: crate_name.to_string(),
+            owner_crate: owner.to_string(),
             file: file.to_string(),
             function: String::new(),
             line,
             col,
-            span: Span::new(line, col),
-            message,
+            span: Span::with_file(file_id, line, col),
+            message: message.to_string(),
             violated_contract: None,
             counterexample: None,
             known: Vec::new(),
@@ -364,11 +393,36 @@ mod tests {
     }
 
     #[test]
+    fn try_diagnostic_retains_imported_source_and_operator() {
+        let mut sources = word_ast::SourceMap::new();
+        sources.add_file("main", "main.word");
+        let id = sources.add_file("dep", "dep.word");
+        for body in [
+            "fn f(x: Result<i64,u8>) -> Result<bool,i64> { x?; }",
+            "fn f(x: Result<i64,u8>) -> Result<bool,u8> req x? > 0 { ret .Ok(true); }",
+        ] {
+            let source = format!("enum Result<T,E> {{ Ok(T), Err(E) }}\n{body}");
+            let tokens = word_parse::lexer::tokenize_with_file(&source, id).unwrap();
+            let program = word_parse::parser::Parser::new_with_file(tokens, id)
+                .parse_program_raw()
+                .unwrap();
+            let diag = monomorphize(&program, "", "main", &sources).unwrap_err();
+            assert_eq!(diag.code, "E_TYPE_MISMATCH");
+            assert_eq!(diag.owner_crate, "dep");
+            assert_eq!(diag.file, "dep.word");
+            assert_eq!(
+                diag.span,
+                Span::with_file(id, 2, body.find('?').unwrap() + 1)
+            );
+        }
+    }
+
+    #[test]
     fn open_iface_does_not_mask_incomplete_concrete_method_namesake() {
         let source = "struct Wrap<T> { val: T }
                       iface Maker<T> { fn make(view self) -> Wrap<T>; }
                       fn make() -> i64 { ret 7; }";
-        let program = monomorphize(&parse(source), "", "").unwrap();
+        let program = monomorphize(&parse(source), "", "", &word_ast::SourceMap::new()).unwrap();
         let mut hir = word_hir::build_hir(&program);
         validate_hir(&program, &hir, 0).unwrap();
         hir.fns[0].ret_ty = word_hir::HirTy::Unknown("Wrap".into());
@@ -394,12 +448,69 @@ mod tests {
         let opts = LowerOptions::default();
         unit.to_ir(opts, OptLevel::Fast).unwrap();
         unit.to_ir_with_lines(opts, OptLevel::Release).unwrap();
+        let exits = std::mem::take(&mut unit.exits);
+        assert!(unit.to_ir(opts, OptLevel::Fast).is_err());
+        assert!(unit.to_ir_with_lines(opts, OptLevel::Release).is_err());
+        unit.exits = exits;
         unit.hir.fns.clear();
         for result in [
             unit.to_ir(opts, OptLevel::Fast),
             unit.to_ir_with_lines(opts, OptLevel::Release),
         ] {
             assert!(result.unwrap_err().contains("E_HIR_MIRROR"));
+        }
+    }
+
+    #[test]
+    fn try_moves_one_buffer_and_invalidates_its_old_alias() {
+        let source = r#"
+            struct Buf { ptr: i64 }
+            drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, 8) }
+            enum Result<T, E> { Err(E) = 13, Ok(T) = 57 }
+            fn propagate(own r: Result<Buf, Buf>) -> Result<Buf, Buf> eff { mem, raw_mem } {
+                let payload = r?
+                ret .Ok(payload)
+            }
+            fn main() -> i64 eff { mem, raw_mem } {
+                let p = mem.alloc(8)
+                let item: Result<Buf, Buf> = Result::Ok(Buf { ptr: p })
+                let returned = propagate(item)
+                ret 0
+            }
+        "#;
+        let scratch = crate::link::TempDir::create().unwrap();
+        let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
+        let mut check = |text: &str| {
+            let program = word_mono::elaborate_program(&parse(text)).unwrap();
+            CheckedUnit::verify(
+                program,
+                "macos-arm64",
+                &word_ast::SourceMap::new(),
+                CrateCapPolicy::unrestricted(),
+                &mut cache,
+                true,
+            )
+        };
+        for case in [
+            source.to_owned(),
+            source.replace("Result::Ok", "Result::Err"),
+        ] {
+            let (unit, report) = check(&case).unwrap();
+            let (cached, hit) = check(&case).unwrap();
+            assert_eq!(hit.cached_hits, report.total_functions);
+            for checked in [&unit, &cached] {
+                let ir = checked
+                    .to_ir(LowerOptions::default(), OptLevel::Release)
+                    .unwrap();
+                let result = word_ir_interp::interpret_entry(&ir).unwrap();
+                assert_eq!(result.ret, word_ir_interp::InterpVal::Scalar(0));
+            }
+            let invalid = case.replace("ret 0", "ret mem.load_i64(p, 0)");
+            let errors = check(&invalid).err().unwrap();
+            assert!(
+                errors.iter().any(|d| d.code == "E_USE_AFTER_FREE"),
+                "{errors:?}"
+            );
         }
     }
 
@@ -411,16 +522,20 @@ mod tests {
         validate_hir(&program, &hir, 0).unwrap();
         let scratch = crate::link::TempDir::create().unwrap();
         let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
-        let mut report =
-            Verifier::new_with_hir(&program, &hir, "linux-x64").verify_program(&mut cache, false);
+        let mut verifier = Verifier::new_with_hir(&program, &hir, "linux-x64");
+        let mut report = verifier.verify_program(&mut cache, false);
+        let (_, mut exits) = verifier.into_checked_parts();
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
-        check_coverage(&program, &report).unwrap();
+        check_coverage(&program, &report, &exits).unwrap();
         assert_eq!(report.total_functions, 3);
         report.total_functions -= 1;
-        assert!(check_coverage(&program, &report).is_err());
+        assert!(check_coverage(&program, &report, &exits).is_err());
         report.total_functions += 1;
+        let (key, plan) = exits.pop_last().unwrap();
+        assert!(check_coverage(&program, &report, &exits).is_err());
+        exits.insert(key, plan);
         report.proof_hashes.remove("main");
-        assert!(check_coverage(&program, &report).is_err());
+        assert!(check_coverage(&program, &report, &exits).is_err());
         let wrong = parse(&source.replace("ret 7", "ret 8"));
         assert_eq!(
             validate_hir(&wrong, &hir, 0).unwrap_err().code,

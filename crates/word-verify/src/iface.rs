@@ -320,8 +320,14 @@ fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> 
                     .iter()
                     .any(|a| stmts_call_other_generic_or_container(&a.body, v))
         }
-        StmtKind::While { cond, body, .. } => {
-            expr_calls_generic_or_container(cond, v)
+        StmtKind::While {
+            test_prefix,
+            cond,
+            body,
+            ..
+        } => {
+            stmts_call_other_generic_or_container(test_prefix, v)
+                || expr_calls_generic_or_container(cond, v)
                 || stmts_call_other_generic_or_container(body, v)
         }
         StmtKind::Return(e) | StmtKind::Expr(e) => expr_calls_generic_or_container(e, v),
@@ -331,6 +337,22 @@ fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> 
 
 fn expr_calls_generic_or_container(e: &Expr, v: &UnitCx<'_, '_>) -> bool {
     match &e.kind {
+        ExprKind::Try(_) => true,
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_calls_generic_or_container(cond, v)
+                || stmts_call_other_generic_or_container(then_body, v)
+                || stmts_call_other_generic_or_container(else_body, v)
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            expr_calls_generic_or_container(scrutinee, v)
+                || arms
+                    .iter()
+                    .any(|a| stmts_call_other_generic_or_container(&a.body, v))
+        }
         ExprKind::Call {
             callee,
             args,
