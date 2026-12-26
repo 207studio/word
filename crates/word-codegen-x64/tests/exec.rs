@@ -53,7 +53,21 @@ fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
         let path = dir.join("t");
         std::fs::write(&path, exe).expect("write ELF");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
-        let out = Command::new(&path).output().expect("run ELF");
+        let mut attempts = 0u8;
+        let out = loop {
+            match Command::new(&path).output() {
+                Ok(out) => break out,
+                Err(err)
+                    if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        || err.raw_os_error() == Some(26))
+                        && attempts < 20 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("run ELF: {err:?}"),
+            }
+        };
         std::fs::remove_dir_all(dir).expect("cleanup");
         return Some((out.status.code()?, out.stdout));
     }
