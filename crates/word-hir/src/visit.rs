@@ -1,4 +1,4 @@
-use crate::hir::{HirExpr, HirExprKind, HirMatchArm, HirStmt, HirStmtKind};
+use crate::hir::{HirClosureBody, HirExpr, HirExprKind, HirMatchArm, HirStmt, HirStmtKind};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Node<'a> {
@@ -55,6 +55,10 @@ fn expr_children<'a>(e: &'a HirExpr, out: &mut Vec<Node<'a>>) {
         | HirExprKind::Var { .. }
         | HirExprKind::NewResource { .. }
         | HirExprKind::Opaque => {}
+        HirExprKind::Closure { body, .. } => match body {
+            HirClosureBody::Expr(e) => out.push(Node::Expr(e)),
+            HirClosureBody::Block(stmts) => block(stmts, out),
+        },
         HirExprKind::UnOp(_, x)
         | HirExprKind::Cast(x, _)
         | HirExprKind::FieldAccess(x, _)

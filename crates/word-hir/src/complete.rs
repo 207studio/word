@@ -108,6 +108,7 @@ impl Scan {
     fn call(&mut self, item: Item<'_>, target: &HirCallTarget, span: Span) {
         self.seen.calls += 1;
         let types = match target {
+            HirCallTarget::Static(_) => return,
             HirCallTarget::Unresolved(name, types) => {
                 let detail = format!("unresolved call `{}`", name);
                 self.issue(item, HirIssueKind::UnresolvedCall, span, detail);

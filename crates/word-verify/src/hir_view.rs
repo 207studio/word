@@ -239,6 +239,7 @@ impl FnFacts {
 
 pub(crate) enum Callee {
     Direct(DefId),
+    Static,
     Iface,
     Builtin,
     Unresolved,
@@ -398,6 +399,7 @@ impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn callee_of(&self, f: &FnDecl, call: &Expr, callee: &str) -> Callee {
         match self.facts.call_target(call) {
             Some(HirCallTarget::Direct(def, _)) => Callee::Direct(*def),
+            Some(HirCallTarget::Static(_)) => Callee::Static,
             Some(HirCallTarget::Iface { .. }) => Callee::Iface,
             Some(HirCallTarget::Intrinsic(..)) => Callee::Builtin,
             Some(HirCallTarget::Unresolved(..)) => Callee::Unresolved,
@@ -424,6 +426,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         match target {
             Callee::Direct(def) => self.view.contracts.as_ref().ok()?.signature(*def),
+            Callee::Static => None,
             Callee::Iface | Callee::Builtin | Callee::Unresolved => self
                 .contracts()
                 .iface_method_sig_for_fn(f, callee, type_args)

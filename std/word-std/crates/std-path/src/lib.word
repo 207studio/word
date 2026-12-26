@@ -1,0 +1,200 @@
+use std_core::*;
+use std_collections::*;
+
+const BUFFER_BYTES: i64 = 268435456;
+const PATH_CAPACITY: i64 = 5;
+
+pub enum Flavor {
+    Posix,
+    Windows
+}
+
+pub opaque struct Path {
+    flavor: Flavor,
+    prefix: String,
+    rooted: bool,
+    segments: Vec<String>
+}
+
+fn separator(b: u8, windows: bool) -> bool {
+    ret b == 47 || (windows && b == 92);
+}
+
+fn letter(b: u8) -> bool {
+    ret (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+fn append_segment(inout parts: Vec<String>, rooted: bool, own part: String) -> i64 eff { mem } {
+    if part.len() == 0 || part.eq_bytes(slice.from_str(".")) {
+        ret 0;
+    }
+    if part.eq_bytes(slice.from_str("..")) {
+        let count = parts.len();
+        if count > 0 {
+            if string_eq_bytes(parts.at(count - 1), slice.from_str("..")) == false {
+                let removed = parts.pop();
+                ret 0;
+            }
+        }
+        if rooted { ret 3; }
+    }
+    if parts.len() >= BUFFER_BYTES / mem.size_of::<String>() { ret PATH_CAPACITY; }
+    parts.push(part);
+    ret 0;
+}
+
+fn read_part(view text: Slice<u8>, start: i64, windows: bool, inout part: String) -> i64
+    req start >= 0 && start < slice.len(text)
+    ens ret > start && ret <= slice.len(text)
+    eff { mem }
+{
+    let n = slice.len(text);
+    let i = start;
+    while i < n
+        inv i >= start && start >= 0 && start < n && i <= n && n == slice.len(text)
+        dec n - i
+    {
+        let b = slice.load_u8(text, i);
+        i = i + 1;
+        if separator(b, windows) { ret i; }
+        part.push_byte(b);
+    }
+    ret i;
+}
+
+pub fn normalize(view text: Slice<u8>, flavor: Flavor) -> Result<Path, i64> eff { mem } {
+    if slice.len(text) > BUFFER_BYTES { ret Result::Err(PATH_CAPACITY); }
+    if bytes_find(text, 0) >= 0 { ret Result::Err(1); }
+    let windows = flavor == Flavor::Windows;
+    let n = slice.len(text);
+    let prefix = string_new();
+    let parts: Vec<String> = vec_new();
+    let rooted = false;
+    let unc: i64 = 0;
+    let i: i64 = 0;
+    if windows && n >= 2 {
+        let first = slice.load_u8(text, 0);
+        let second = slice.load_u8(text, 1);
+        if second == 58 {
+            if letter(first) == false { ret Result::Err(2); }
+            prefix.push_byte(first);
+            prefix.push_byte(58);
+            i = 2;
+        } else {
+            if separator(first, windows) && separator(second, windows) {
+                rooted = true;
+                unc = 2;
+                i = 2;
+            }
+        }
+    }
+    if i < n && unc == 0 {
+        rooted = separator(slice.load_u8(text, i), windows);
+    }
+    while i < n
+        inv i >= 0 && i <= n && n == slice.len(text) && unc >= 0 && unc <= 2
+        dec n - i
+    {
+        let part = string_new();
+        i = read_part(text, i, windows, part);
+        if windows && bytes_find(part.as_slice(), 58) >= 0 { ret Result::Err(2); }
+        if part.is_utf8() == false { ret Result::Err(4); }
+        if unc > 0 {
+            if part.len() == 0 || part.eq_bytes(slice.from_str(".")) || part.eq_bytes(slice.from_str("..")) || part.eq_bytes(slice.from_str("?")) {
+                ret Result::Err(2);
+            }
+            if unc == 2 { prefix.push_byte(92); }
+            prefix.push_byte(92);
+            prefix.push_str(part.as_slice());
+            unc = unc - 1;
+        } else {
+            let error = append_segment(parts, rooted, part);
+            if error != 0 { ret Result::Err(error); }
+        }
+    }
+    if unc != 0 { ret Result::Err(2); }
+    ret Result::Ok(Path { flavor: flavor, prefix: prefix, rooted: rooted, segments: parts });
+}
+
+pub fn to_string(view path: Path) -> String eff { mem } {
+    let out = string_clone(path.prefix);
+    let sep: u8 = 47;
+    if path.flavor == Flavor::Windows { sep = 92; }
+    if path.rooted { out.push_byte(sep); }
+    let n = vec_len(path.segments);
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == path.segments.len
+        dec n - i
+    {
+        if i > 0 { out.push_byte(sep); }
+        string_push_str(out, string_as_slice(vec_at(path.segments, i)));
+        i = i + 1;
+    }
+    ret out;
+}
+
+fn copy_parts(view parts: Vec<String>, count: i64) -> Vec<String>
+    req count >= 0 && count <= parts.len
+    eff { mem }
+{
+    let copy: Vec<String> = vec_new();
+    let i: i64 = 0;
+    while i < count
+        inv i >= 0 && i <= count && count <= parts.len
+        dec count - i
+    {
+        copy.push(string_clone(parts.at(i)));
+        i = i + 1;
+    }
+    ret copy;
+}
+
+pub fn parent(view path: Path) -> Option<Path> eff { mem } {
+    let count = vec_len(path.segments);
+    if count == 0 { ret Option::None; }
+    let parts = copy_parts(path.segments, count - 1);
+    ret Option::Some(Path { flavor: path.flavor, prefix: string_clone(path.prefix), rooted: path.rooted, segments: parts });
+}
+
+pub fn file_name(view path: Path) -> Option<String> eff { mem } {
+    let count = vec_len(path.segments);
+    if count == 0 { ret Option::None; }
+    if string_eq_bytes(vec_at(path.segments, count - 1), slice.from_str("..")) {
+        ret Option::None;
+    }
+    ret Option::Some(string_clone(vec_at(path.segments, count - 1)));
+}
+
+fn same_drive(view a: Slice<u8>, view b: Slice<u8>) -> bool eff { mem } {
+    if slice.len(a) != 2 || slice.len(b) != 2 { ret false; }
+    ret (slice.load_u8(a, 0) & 223) == (slice.load_u8(b, 0) & 223);
+}
+
+pub fn join(view base: Path, view child: Slice<u8>) -> Result<Path, i64> eff { mem } {
+    let flavor = Flavor::Posix;
+    if base.flavor == Flavor::Windows { flavor = Flavor::Windows; }
+    let tail = normalize(child, flavor)?;
+    if tail.rooted {
+        if string_len(tail.prefix) == 0 {
+            tail.prefix = string_clone(base.prefix);
+        }
+        ret Result::Ok(tail);
+    }
+    if string_len(tail.prefix) > 0 && same_drive(string_as_slice(tail.prefix), string_as_slice(base.prefix)) == false {
+        ret Result::Ok(tail);
+    }
+    let parts = copy_parts(base.segments, vec_len(base.segments));
+    let n = vec_len(tail.segments);
+    let i: i64 = 0;
+    while i < n
+        inv i >= 0 && i <= n && n == tail.segments.len
+        dec n - i
+    {
+        let part = string_clone(vec_at(tail.segments, i));
+        let error = append_segment(parts, base.rooted, part);
+        if error != 0 { ret Result::Err(error); }
+        i = i + 1;
+    }
+    ret Result::Ok(Path { flavor: base.flavor, prefix: string_clone(base.prefix), rooted: base.rooted, segments: parts });
+}

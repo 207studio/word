@@ -145,6 +145,7 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
 }
 
 pub(super) struct FnLayout {
+    pub(super) frameless: bool,
     pub(super) fused: Vec<Option<Fusion>>,
     pub(super) exits: Vec<select::Exit>,
     pub(super) allocation: Allocation,
@@ -156,9 +157,43 @@ pub(super) struct FnLayout {
     spill_base: i32,
 }
 
+fn integer_leaf(func: &IrFunc, incoming: &[AbiArg]) -> Option<Allocation> {
+    if !matches!(func.ret_ty, IrRetTy::Unit | IrRetTy::Scalar(_))
+        || incoming.iter().any(|a| !matches!(a.loc, ArgLoc::Gpr(_)))
+        || func.value_types.iter().any(|t| t.is_float())
+        || func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|inst| match inst {
+                Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Debug(_) => true,
+                Inst::Intrinsic { kind, .. } => *kind != IntrinsicKind::Trap,
+                _ => false,
+            })
+    {
+        return None;
+    }
+    let pool = [TEMP_GPRS, GPRS].concat();
+    let mut allocation = allocate_with_temporaries(func, &pool, &[], &[], is_immediate);
+    if allocation.spills != 0 || incoming.iter().any(|a| {
+        !matches!((a.loc, allocation.location(a.val)), (ArgLoc::Gpr(src), Some(Reg(dst))) if src == u32::from(dst))
+    }) {
+        return None;
+    }
+    allocation.used_gprs.retain(|r| GPRS.contains(r));
+    Some(allocation)
+}
+
 impl FnLayout {
     pub(super) fn build(func: &IrFunc, apple: bool) -> Result<Self, String> {
-        let mut allocation = allocate_with_temporaries(func, GPRS, FPRS, TEMP_GPRS, is_immediate);
+        let has_sret = matches!(func.ret_ty, IrRetTy::SRet(_));
+        let incoming = AbiAssigner::new(apple, has_sret).params(&func.params, func.is_extern_c);
+        let leaf = integer_leaf(func, &incoming);
+        let frameless =
+            leaf.as_ref().is_some_and(|a| a.used_gprs.is_empty()) && func.slots.is_empty();
+        let mut allocation = leaf.unwrap_or_else(|| {
+            allocate_with_temporaries(func, GPRS, FPRS, TEMP_GPRS, is_immediate)
+        });
         let mut fused = fusions(func, &allocation);
         let exits = select::plan(func, &allocation, &fused);
         for (bb, exit) in func.blocks.iter().zip(&exits) {
@@ -210,7 +245,6 @@ impl FnLayout {
         allocation.used_gprs.retain(|&r| used[r as usize]);
         let saved = allocation.used_gprs.len() + allocation.used_fprs.len();
         let mut offset = -(saved as i32 * 8);
-        let has_sret = matches!(func.ret_ty, IrRetTy::SRet(_));
         let sret_disp = has_sret.then(|| {
             offset -= 8;
             offset
@@ -241,8 +275,8 @@ impl FnLayout {
                 }
             }
         }
-        let incoming = AbiAssigner::new(apple, has_sret).params(&func.params, func.is_extern_c);
         Ok(Self {
+            frameless,
             fused,
             exits,
             allocation,

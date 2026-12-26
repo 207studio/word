@@ -330,6 +330,223 @@ fn test_probe_chains_after_repeated_removals() -> i64 eff { mem } {
     ret 0;
 }
 
+fn test_dense_index_after_erase() -> i64 eff { mem } {
+    let m = map_new::<i64, String>();
+    let i = 0;
+    while i < 40
+        inv i >= 0 && i <= 40 && m.len == i
+        dec 40 - i
+    {
+        let label = string_new();
+        label.push_i64(i);
+        let index = m.get_or_insert_i64(i, label);
+        if index != i || m.len() != i + 1 { ret 1; }
+        if map_find_i64(m, i) != index { ret 2; }
+        i = i + 1;
+    }
+    let before = m.get_or_insert_i64(39, string_from_str(slice.from_str("fallback")));
+    if before != 39 { ret 3; }
+    match m.remove_i64(7) {
+        Option::Some(value) => {
+            if value.eq_bytes(slice.from_str("7")) == false { ret 4; }
+        }
+        Option::None => { ret 5; }
+    }
+    let moved = m.get_or_insert_i64(39, string_from_str(slice.from_str("unused")));
+    if moved != 7 || m.len() != before || map_find_i64(m, 39) != moved { ret 6; }
+    if string_eq_bytes(map_val_at(m, moved), slice.from_str("39")) == false { ret 7; }
+    let fresh = m.get_or_insert_i64(-1, string_from_str(slice.from_str("fresh")));
+    if fresh != before || read_integer(map_key_at(m, fresh)) != -1 { ret 8; }
+    ret 0;
+}
+
+fn test_owned_fallbacks() -> i64 eff { mem } {
+    let unsigned = map_new::<u64, String>();
+    let high: u64 = 9223372036854775807;
+    high = high + 1;
+    if unsigned.get_or_insert_u64(high, string_from_str(slice.from_str("kept"))) != 0 { ret 1; }
+    let u = unsigned.get_or_insert_u64(high, string_from_str(slice.from_str("discard")));
+    if unsigned.len() != 1 || u != 0 { ret 2; }
+    if string_eq_bytes(map_val_at(unsigned, u), slice.from_str("kept")) == false { ret 3; }
+
+    let names = map_new::<String, String>();
+    let key = slice.from_str("same");
+    let first = names.get_or_insert_str(string_from_str(key), string_from_str(slice.from_str("first")));
+    let hit = names.get_or_insert_str(string_from_str(key), string_from_str(slice.from_str("fallback")));
+    if first != hit || names.len() != 1 { ret 4; }
+    if string_eq_bytes(map_val_at(names, hit), slice.from_str("first")) == false { ret 5; }
+    match names.insert_str(string_from_str(key), string_from_str(slice.from_str("replacement"))) {
+        Option::Some(old_value) => {
+            let current = names.get_or_insert_str(string_from_str(key), string_from_str(slice.from_str("unused")));
+            if string_eq_bytes(map_val_at(names, current), slice.from_str("replacement")) == false { ret 6; }
+            names.clear();
+            if old_value.eq_bytes(slice.from_str("first")) == false { ret 7; }
+        }
+        Option::None => { ret 8; }
+    }
+    ret names.len();
+}
+
+fn test_checked_text() -> i64 eff { mem } {
+    let data = slice.from_str(" \tα::🙂::::β::\r\n");
+    if utf8_error(data) != -1 { ret 1; }
+    match try_from_utf8(data) {
+        Result::Ok(s) => {
+            if s.contains(slice.from_str("🙂::")) == false { ret 2; }
+            if s.contains(slice.from_str("")) == false || s.contains(slice.from_str("xy")) { ret 3; }
+            match s.trim() {
+                Result::Ok(clean) => {
+                    s.clear();
+                    if clean.eq_bytes(slice.from_str("α::🙂::::β::")) == false { ret 4; }
+                    match clean.split(slice.from_str("::")) {
+                        Result::Ok(parts) => {
+                            clean.clear();
+                            if parts.len() != 5 { ret 5; }
+                            if string_eq_bytes(parts.at(0), slice.from_str("α")) == false { ret 6; }
+                            if string_eq_bytes(parts.at(1), slice.from_str("🙂")) == false { ret 7; }
+                            if string_len(parts.at(2)) != 0 || string_len(parts.at(4)) != 0 { ret 8; }
+                            if string_eq_bytes(parts.at(3), slice.from_str("β")) == false { ret 9; }
+                        }
+                        Result::Err(e) => { ret 10; }
+                    }
+                }
+                Result::Err(e) => { ret 11; }
+            }
+        }
+        Result::Err(e) => { ret 12; }
+    }
+    let empty = string_new();
+    match empty.split(slice.from_str("🙂")) {
+        Result::Ok(parts) => {
+            if parts.len() != 1 || string_len(parts.at(0)) != 0 { ret 13; }
+        }
+        Result::Err(e) => { ret 14; }
+    }
+    match empty.split(slice.from_str("")) {
+        Result::Ok(parts) => { ret 15; }
+        Result::Err(e) => {}
+    }
+    ret 0;
+}
+
+fn test_utf8_offsets() -> i64 eff { mem } {
+    let bad = string_from_str(slice.from_str("α"));
+    if bad.is_utf8() == false { ret 1; }
+    bad.push_byte(240);
+    bad.push_byte(159);
+    if utf8_error(bad.as_slice()) != 2 { ret 2; }
+    bad.push_byte(65);
+    bad.push_byte(128);
+    if bad.is_utf8() || bad.contains(slice.from_str("α")) { ret 3; }
+    match try_from_utf8(bad.as_slice()) {
+        Result::Ok(s) => { ret 4; }
+        Result::Err(e) => { if e != 2 { ret 5; } }
+    }
+    match bad.trim() {
+        Result::Ok(s) => { ret 6; }
+        Result::Err(e) => { if e != 2 { ret 7; } }
+    }
+    match bad.split(slice.from_str("a")) {
+        Result::Ok(parts) => { ret 8; }
+        Result::Err(e) => { if e != 2 { ret 9; } }
+    }
+    let valid = string_from_str(slice.from_str("abc"));
+    if valid.contains(bad.as_slice()) { ret 10; }
+    match valid.split(bad.as_slice()) {
+        Result::Ok(parts) => { ret 11; }
+        Result::Err(e) => { if e != 2 { ret 12; } }
+    }
+    bad.clear();
+    bad.push_byte(237);
+    bad.push_byte(160);
+    bad.push_byte(128);
+    if utf8_error(bad.as_slice()) != 0 { ret 13; }
+    ret 0;
+}
+
+fn test_vector_callbacks() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    let empty: Vec<i64> = xs.map(|x| x);
+    if empty.len() != 0 || xs.fold(7, |a, x| x) != 7 { ret 1; }
+    xs.push(3);
+    xs.push(0);
+    xs.push(1);
+    xs.push(2);
+    xs.push(3);
+    let delta = 1;
+    let ys: Vec<i64> = xs.map(|x| wrapping_add(x, delta));
+    if ys.len() != xs.len() || ys.get(0) != 4 || ys.get(1) != 1 { ret 2; }
+    let odd: Vec<i64> = xs.filter(|x| x % 2 != 0);
+    if odd.len() != 3 || odd.get(0) != 3 || odd.get(1) != 1 || odd.get(2) != 3 { ret 3; }
+    let digits: i64 = xs.fold(8, |a, x| wrapping_add(wrapping_mul(a, 10), x));
+    if digits != 830123 { ret 4; }
+    xs.retain(|x| x % 2 == 0);
+    if xs.len() != 2 || xs.get(0) != 0 || xs.get(1) != 2 { ret 5; }
+    xs.retain(|x| true);
+    if xs.len() != 2 { ret 6; }
+    xs.retain(|x| false);
+    if xs.is_empty() == false { ret 7; }
+    ret 0;
+}
+
+fn test_owned_callbacks() -> i64 eff { mem } {
+    let words: Vec<String> = vec_new();
+    words.push(string_from_str(slice.from_str("discard")));
+    words.push(string_from_str(slice.from_str("pear")));
+    words.push(string_from_str(slice.from_str("x")));
+    words.push(string_from_str(slice.from_str("fig")));
+    words.push(string_from_str(slice.from_str("plum")));
+    let lengths: Vec<i64> = words.map(|s| string_len(s));
+    if lengths.len() != 5 || lengths.get(1) != 4 || lengths.get(3) != 3 { ret 1; }
+    words.retain(|s| string_len(s) >= 3 && string_len(s) <= 4);
+    if words.len() != 3 { ret 2; }
+    if string_eq_bytes(words.at(0), slice.from_str("pear")) == false { ret 3; }
+    if string_eq_bytes(words.at(1), slice.from_str("fig")) == false { ret 4; }
+    if string_eq_bytes(words.at(2), slice.from_str("plum")) == false { ret 5; }
+    words.sort_by(|a, b| cmp_bytes(string_as_slice(a), string_as_slice(b)));
+    let seed = string_from_str(slice.from_str(">"));
+    let joined: String = words.fold(seed, |acc, word| {
+        string_push_str(acc, string_as_slice(word));
+        ret acc;
+    });
+    if joined.eq_bytes(slice.from_str(">figpearplum")) == false { ret 6; }
+    let last: String = words.fold(joined, |acc, word| string_clone(word));
+    if last.eq_bytes(slice.from_str("plum")) == false { ret 7; }
+    words.clear();
+    let unchanged: String = words.fold(last, |acc, word| string_clone(word));
+    if unchanged.eq_bytes(slice.from_str("plum")) == false { ret 8; }
+    ret 0;
+}
+
+fn test_heapsort() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    xs.sort();
+    xs.push(-7);
+    xs.sort();
+    if xs.get(0) != -7 { ret 1; }
+    xs.push(3);
+    xs.push(-7);
+    xs.push(0);
+    xs.push(2);
+    xs.push(1);
+    xs.sort();
+    if xs.get(0) != -7 || xs.get(1) != -7 || xs.get(2) != 0 { ret 2; }
+    if xs.get(3) != 1 || xs.get(4) != 2 || xs.get(5) != 3 { ret 3; }
+    xs.sort_by(|a, b| cmp_i64(b, a));
+    if xs.get(0) != 3 || xs.get(1) != 2 || xs.get(2) != 1 || xs.get(5) != -7 { ret 4; }
+    xs.sort_by(|a, b| Ordering::Less);
+    if xs.len() != 6 || xs.fold(0, |a, x| wrapping_add(a, x)) != -8 { ret 5; }
+    let ids: Vec<u64> = vec_new();
+    let high: u64 = 9223372036854775807;
+    high = high + 1;
+    ids.push(high);
+    ids.push(1);
+    ids.push(0);
+    ids.sort();
+    if ids.get(0) != 0 || ids.get(1) != 1 || ids.get(2) != high { ret 6; }
+    ret 0;
+}
+
 fn main() -> i64 eff { mem } {
     if test_vector() != 0 { ret 1; }
     if test_strings() != 0 { ret 2; }
@@ -340,5 +557,12 @@ fn main() -> i64 eff { mem } {
     if test_owned_growth() != 0 { ret 7; }
     if test_unsigned_collisions() != 0 { ret 8; }
     if test_owned_collisions() != 0 { ret 9; }
+    if test_dense_index_after_erase() != 0 { ret 10; }
+    if test_owned_fallbacks() != 0 { ret 11; }
+    if test_checked_text() != 0 { ret 12; }
+    if test_utf8_offsets() != 0 { ret 13; }
+    if test_vector_callbacks() != 0 { ret 14; }
+    if test_owned_callbacks() != 0 { ret 15; }
+    if test_heapsort() != 0 { ret 16; }
     ret test_probe_chains_after_repeated_removals();
 }

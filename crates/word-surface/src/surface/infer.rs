@@ -281,6 +281,9 @@ impl SurfaceResolver {
                             unify_type_params(pty, &aty, &mut subst);
                         }
                     }
+                    if !sig.type_bounds.is_empty() {
+                        self.infer_callback_args(sig, args, env, &mut subst);
+                    }
                 }
                 self.sanitize_expected_for_callee(
                     substitute_type(&sig.ret_ty, &subst),

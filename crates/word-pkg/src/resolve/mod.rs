@@ -16,6 +16,7 @@ mod decls;
 mod enum_variant;
 mod errors;
 mod expr;
+mod format;
 mod front_end;
 mod functions;
 mod iface_decls;

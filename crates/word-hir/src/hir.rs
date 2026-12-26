@@ -77,6 +77,7 @@ pub enum IntrinsicKind {
 #[derive(Debug, Clone)]
 pub enum HirCallTarget {
     Direct(DefId, Vec<HirTy>),
+    Static(LocalId),
     Iface {
         iface: DefId,
         method_name: String,
@@ -102,6 +103,12 @@ pub struct HirExpr {
 }
 
 #[derive(Debug, Clone)]
+pub enum HirClosureBody {
+    Expr(Box<HirExpr>),
+    Block(Vec<HirStmt>),
+}
+
+#[derive(Debug, Clone)]
 pub enum HirExprKind {
     Int(i64),
     SpecInt(word_ast::BoundLit),
@@ -110,6 +117,10 @@ pub enum HirExprKind {
     Bool(bool),
     Str(String),
     Unit,
+    Closure {
+        plan: Box<crate::ClosurePlan>,
+        body: HirClosureBody,
+    },
     Var {
         name: String,
         res: HirVarRef,

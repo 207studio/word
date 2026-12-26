@@ -463,8 +463,10 @@ fn corpus_is_complete_anchored_and_typed_consistently() {
     let mut failures = Vec::new();
     let mut checked = [0; 2];
     for (label, program) in corpus() {
-        let generic = check(&label, &program, &mut failures);
-        failures.extend(round_trip(&label, &program, &generic));
+        let templates =
+            word_mono::elaborate_templates(&program).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let generic = check(&label, &templates, &mut failures);
+        failures.extend(round_trip(&label, &templates, &generic));
         let concrete = mono(&label, &program);
         let label = format!("{label} [mono]");
         let hir = check(&label, &concrete, &mut failures);

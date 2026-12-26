@@ -607,6 +607,67 @@ fn interpreter_runs_std_programs_with_step_and_leak_limits() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
+fn linked_executables_keep_their_abi_without_exporting_unused_dependencies() {
+    let t = Temp::new("executable_exports");
+    fake_std(&t);
+    t.write(
+        "std/word-std/crates/std-util/src/lib.word",
+        "pub fn twice(x: i64) -> i64 { ret wrapping_add(x, x); }
+         pub fn unused_dependency() -> i64 { ret 7; }
+         pub extern \"C\" fn explicit_boundary() -> i64 { ret 8; }",
+    );
+    t.write(
+        "app/main.word",
+        "use std_util::twice;
+         pub fn owner_api() -> i64 { ret 11; }
+         fn main() -> i64 { ret twice(21); }",
+    );
+    let app = t.0.join("app");
+    for (name, flags, object) in [
+        ("linked", &[][..], false),
+        ("system", &["--linker=system"][..], false),
+        ("plain.o", &[][..], true),
+        ("object", &["--emit=obj"][..], true),
+        ("unlinked", &["--linker=none"][..], true),
+    ] {
+        let mut args = vec![
+            "build",
+            "main.word",
+            "--target=macos-arm64",
+            "--release",
+            "-o",
+            name,
+        ];
+        args.extend_from_slice(flags);
+        wordc(&app, &args).assert(0);
+        let artifact = app.join(name);
+        let nm = Command::new("nm")
+            .arg("-gU")
+            .arg(&artifact)
+            .output()
+            .unwrap();
+        assert!(nm.status.success());
+        let symbols = String::from_utf8(nm.stdout).unwrap();
+        let header = fs::read_to_string(artifact.with_extension("h")).unwrap();
+        for listing in [&symbols, &header] {
+            assert!(
+                listing.contains("explicit_boundary") && listing.contains("owner_api"),
+                "{name}: {listing}"
+            );
+            assert_eq!(
+                listing.contains("unused_dependency"),
+                object,
+                "{name}: {listing}"
+            );
+        }
+        if !object {
+            assert_eq!(Command::new(artifact).status().unwrap().code(), Some(42));
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
 fn host_builds_link_executables_and_ws_run_propagates_the_exit_code() {
     let t = Temp::new("link");
     fake_std(&t);
@@ -756,6 +817,35 @@ fn linker_requests_that_cannot_be_honoured_fail_closed() {
     .assert(2)
     .has("E_LINKER")
     .has("--emit=obj");
+}
+
+#[test]
+fn callback_effects_respect_the_seal_at_the_call_boundary() {
+    let t = Temp::new("sealed_callback");
+    fake_std(&t);
+    let prelude = "use std_raw::roundtrip;
+        fn invoke<F: Fn(i64) -> i64 eff { mem }>(f: F) -> i64 eff { mem } { ret f(42); }";
+    for (body, status, message) in [
+        ("roundtrip(x)", 0, "PROVEN"),
+        ("unsealed(x)", 1, "E_CLOSURE_EFFECT"),
+    ] {
+        let local = ROUNDTRIP.replace("roundtrip", "unsealed");
+        t.write(
+            "callback.word",
+            &format!("{prelude}\n{local}\nfn main() -> i64 eff {{ mem, raw_mem }} {{ ret invoke(|x| {body}); }}"),
+        );
+        wordc(
+            &t.0,
+            &[
+                "verify",
+                "callback.word",
+                "--std=std/word-std",
+                "--no-cache",
+            ],
+        )
+        .assert(status)
+        .has(message);
+    }
 }
 
 #[test]

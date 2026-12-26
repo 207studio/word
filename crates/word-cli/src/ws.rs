@@ -489,24 +489,25 @@ fn verify_single_crate(
         }
     }
 
-    let program = match pipeline::monomorphize(&rc.verify_program, "", &rc.name, &ws.source_map) {
-        Ok(p) => p,
-        Err(d) => {
-            return Ok(CrateVerifyResult {
-                crate_name: rc.name.clone(),
-                abi_hash: rc.crate_abi_hash.clone(),
-                functions_verified: 0,
-                cache_hits: 0,
-                proven_obligations: 0,
-                eliminated_bounds_checks: 0,
-                eliminated_div_checks: 0,
-                verify_us: t0.elapsed().as_micros(),
-                diagnostics: vec![*d],
-                templates: BTreeSet::new(),
-                instantiated: BTreeSet::new(),
-            });
-        }
-    };
+    let program =
+        match pipeline::monomorphize(&rc.verify_program, "", &rc.name, &ws.source_map, &policy) {
+            Ok(p) => p,
+            Err(d) => {
+                return Ok(CrateVerifyResult {
+                    crate_name: rc.name.clone(),
+                    abi_hash: rc.crate_abi_hash.clone(),
+                    functions_verified: 0,
+                    cache_hits: 0,
+                    proven_obligations: 0,
+                    eliminated_bounds_checks: 0,
+                    eliminated_div_checks: 0,
+                    verify_us: t0.elapsed().as_micros(),
+                    diagnostics: vec![*d],
+                    templates: BTreeSet::new(),
+                    instantiated: BTreeSet::new(),
+                });
+            }
+        };
 
     let mut verifier = Verifier::new_for_target(&program, target)
         .with_sourcemap(&ws.source_map)
@@ -1412,7 +1413,7 @@ fn cmd_ws_build(args: &[String]) {
     for (bin_crate, target) in &plan {
         let t_cg = Instant::now();
         let ws = &loads[target].ws;
-        let (linked, link_stats) =
+        let (mut linked, link_stats) =
             match linked_target_program(ws, bin_crate, target, is_apple_object_target(target)) {
                 Ok(v) => v,
                 Err(LinkError::Pkg(e)) => {
@@ -1443,6 +1444,12 @@ fn cmd_ws_build(args: &[String]) {
         } else {
             word_ir_lower::OptLevel::Fast
         };
+        let link_exe = linker == Some(Linker::System)
+            && is_apple_object_target(target)
+            && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+        if link_exe {
+            linked.select_executable_exports();
+        }
         let module = lower_unit(&linked, opt);
         if linker == Some(Linker::System) {
             if let Err(msg) =
@@ -1462,10 +1469,6 @@ fn cmd_ws_build(args: &[String]) {
                 process::exit(2);
             }
         }
-        let link_exe = linker == Some(Linker::System)
-            && is_apple_object_target(target)
-            && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
-
         let bytes = module.and_then(|m| compile_module_bytes(&linked, &m));
         let bytes = match bytes {
             Ok(b) => b,
@@ -1547,7 +1550,9 @@ fn cmd_ws_build(args: &[String]) {
             }
         };
         if is_apple_object_target(target) {
-            if let Err(e) = write_sibling_c_header(&header_base, linked.program(), bin_crate) {
+            if let Err(e) =
+                write_sibling_c_header(&header_base, &linked.header_program(), bin_crate)
+            {
                 emit_error(
                     agent_fmt,
                     "E_IO",

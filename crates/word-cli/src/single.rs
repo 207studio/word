@@ -120,11 +120,13 @@ pub fn check_plain(
         }
     }
     let declared = program;
+    let policy = word_verify::CrateCapPolicy::unrestricted();
     let program = pipeline::monomorphize(
         &declared,
         pipeline::diag_file(&declared, req.file),
         "",
         &source_map,
+        &policy,
     )
     .map_err(|d| rejected(vec![*d]))?;
     let mut covered = pipeline::instantiated_templates(&program);
@@ -134,7 +136,7 @@ pub fn check_plain(
         program,
         req.target,
         &source_map,
-        word_verify::CrateCapPolicy::unrestricted(),
+        policy,
         &mut cache,
         req.use_cache,
     )

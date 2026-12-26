@@ -1,0 +1,57 @@
+use std_core::*;
+use std_collections::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value;
+}
+
+fn kernel(count: i64, seed: i64) -> i64
+    req count >= 0 && count <= 1000000
+    eff { mem }
+{
+    let ascending: Vec<i64> = vec_new();
+    let descending: Vec<i64> = vec_new();
+    let x = seed;
+    let i = 0;
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        x = wrapping_add(wrapping_mul(x, 6364136223846793005), 1442695040888963407);
+        let value = ((x >> 32) & 65535) - 32768;
+        ascending.push(value);
+        descending.push(value);
+        i = i + 1;
+    }
+    ascending.sort();
+    descending.sort_by(|a, b| cmp_i64(b, a));
+    if ascending.len() != count || descending.len() != count {
+        ret -1;
+    }
+    let j = 0;
+    let acc = 0;
+    while j < count
+        inv j >= 0 && j <= count && ascending.len() == count && descending.len() == count
+        dec count - j
+    {
+        let a = ascending.get(j);
+        let b = descending.get(j);
+        acc = wrapping_add(wrapping_mul(acc, 31), a);
+        acc = wrapping_add(wrapping_mul(acc, 31), b);
+        j = j + 1;
+    }
+    ret acc;
+}
+
+fn main() -> i64 eff { io, clock, mem } {
+    let count = bench_input(131072);
+    let seed = bench_input(12345);
+    let start = clock.now_ns();
+    let value = kernel(count, seed);
+    let elapsed = wrapping_sub(clock.now_ns(), start);
+    io.println(value);
+    io.println(elapsed);
+    ret 0;
+}

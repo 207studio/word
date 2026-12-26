@@ -7,14 +7,17 @@ use super::{bind_ty, elem_ty, known_ty, SurfaceResolver};
 impl SurfaceResolver {
     pub(super) fn resolve_stmts(
         &self,
-        stmts: &mut [Stmt],
+        stmts: &mut Vec<Stmt>,
         env: &mut super::LocalTypes,
         bounds: &HashMap<String, Vec<Bound>>,
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
-        for stmt in stmts {
+        for stmt in stmts.iter_mut() {
             self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
+        }
+        if let Some(calls) = &self.static_calls {
+            calls.bind_values(stmts);
         }
         Ok(())
     }
@@ -196,7 +199,7 @@ impl SurfaceResolver {
 
     pub(super) fn resolve_match_arm_body(
         &self,
-        body: &mut [Stmt],
+        body: &mut Vec<Stmt>,
         env: &mut super::LocalTypes,
         bounds: &HashMap<String, Vec<Bound>>,
         expected_val: Option<&Type>,
@@ -212,6 +215,9 @@ impl SurfaceResolver {
                 }
             }
             self.resolve_stmt(stmt, env, bounds, ret_ty, crate_name)?;
+        }
+        if let Some(calls) = &self.static_calls {
+            calls.bind_values(body);
         }
         Ok(())
     }

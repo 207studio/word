@@ -1,0 +1,74 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+use std_path::*;
+use std_fmt::*;
+
+fn render_path(own dst: String, view base: Path, view child: String) -> Result<String, JsonError> eff { mem } {
+    match join(base, child.as_slice()) {
+        Result::Ok(path) => {
+            let name = to_string(path);
+            let xs: Vec<i64> = vec_new();
+            xs.push(name.len());
+            xs.push(1);
+            xs.push(4);
+            let doubled: Vec<i64> = xs.map(|x| wrapping_mul(x, 2));
+            let kept: Vec<i64> = doubled.filter(|x| x > 2);
+            let total: i64 = kept.fold(0, |a, x| wrapping_add(a, x));
+            format_into(dst, "{}: {}", name.as_slice(), total);
+            ret Result::Ok(dst);
+        }
+        Result::Err(code) => { ret Result::Err(JsonError { offset: code, kind: -3 }); }
+    }
+}
+
+fn pipeline(view config: Slice<u8>) -> Result<String, JsonError> eff { mem } {
+    let dst = string_from_str(slice.from_str("output "));
+    let doc = parse(config, default_limits())?;
+    let index = option_unwrap_or(get(doc, root(doc), slice.from_str("path")), -1);
+    match string_value(doc, index) {
+        Option::Some(child) => {
+            match normalize(slice.from_str("/data"), Flavor::Posix) {
+                Result::Ok(base) => { ret render_path(dst, base, child); }
+                Result::Err(code) => { ret Result::Err(JsonError { offset: code, kind: -2 }); }
+            }
+        }
+        Option::None => { ret Result::Err(JsonError { offset: 0, kind: -1 }); }
+    }
+}
+
+fn test_pipeline_success() -> i64 eff { mem } {
+    match pipeline(slice.from_str("{\"path\":\"tmp/../report\"}")) {
+        Result::Ok(text) => {
+            if text.eq_bytes(slice.from_str("output /data/report: 32")) == false { ret 1; }
+            ret 0;
+        }
+        Result::Err(e) => { ret 2; }
+    }
+}
+
+fn test_pipeline_eof() -> i64 eff { mem } {
+    match pipeline(slice.from_str("{\"path\":\"é\",\"data\":[1,")) {
+        Result::Ok(text) => { ret 1; }
+        Result::Err(e) => {
+            if e.offset != 23 || e.kind != JSON_SYNTAX { ret 2; }
+            ret 0;
+        }
+    }
+}
+
+fn test_pipeline_invalid_path() -> i64 eff { mem } {
+    match pipeline(slice.from_str("{\"path\":\"../../escape\"}")) {
+        Result::Ok(text) => { ret 1; }
+        Result::Err(e) => {
+            if e.kind != -3 { ret 2; }
+            ret 0;
+        }
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    if test_pipeline_eof() != 0 { ret 1; }
+    if test_pipeline_invalid_path() != 0 { ret 2; }
+    ret test_pipeline_success();
+}

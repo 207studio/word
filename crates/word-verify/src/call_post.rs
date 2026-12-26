@@ -598,7 +598,10 @@ impl<'a> UnitCx<'_, 'a> {
                     ..
                 }) = args.get(pidx)
                 {
-                    if st.buf_caps.contains_key(bname) || st.freed_bufs.contains(bname) {
+                    if st.buf_caps.contains_key(bname)
+                        || (st.freed_bufs.contains(bname)
+                            && !self.returns_owned_param_type(sig, pidx))
+                    {
                         out.insert(bname.clone());
                     }
                     if let Some(s) = st.slice_buf_origin.get(bname) {

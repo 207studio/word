@@ -132,13 +132,11 @@ pub(super) fn build_verify_program(
         .map(|f| f.name.clone())
         .collect();
     unify_foreign_symbols(&mut prog, &own_imports)?;
-    word_surface::resolve_surface(&mut prog).map_err(|msg| {
-        PkgError::new(PkgErrorCode::UnresolvedSymbol, msg).with_crate(target_crate)
-    })?;
+    let upstream_functions = prog.functions.len() - own_program.functions.len();
+    super::format::resolve(&mut prog, target_crate, source_map)?;
     opaque::check_resolved_program(&prog, &own_program.extern_fns, target_crate, source_map)?;
     check_resolved_pub_contract_calls(&prog, target_crate, source_map)?;
 
-    let own_functions = prog.functions.len() - own_program.functions.len();
     let resolved = Program {
         imports: Vec::new(),
         uses: Vec::new(),
@@ -149,7 +147,7 @@ pub(super) fn build_verify_program(
         type_aliases: prog.type_aliases[upstream_aliases..].to_vec(),
         ifaces: prog.ifaces[upstream_ifaces..].to_vec(),
         iface_impls: prog.iface_impls[upstream_impls..].to_vec(),
-        functions: prog.functions[own_functions..].to_vec(),
+        functions: prog.functions[upstream_functions..].to_vec(),
         drops: prog.drops[upstream_drops..].to_vec(),
         extern_fns: own_program.extern_fns.clone(),
     };

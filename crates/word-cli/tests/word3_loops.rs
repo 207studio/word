@@ -116,13 +116,17 @@ fn collect(file: &str, text: &str, out: &mut String) -> (usize, usize, usize) {
 fn written_loop_clauses_before_desugaring() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = env::var_os("WORD3_SOURCES").map_or_else(|| repo.clone(), PathBuf::from);
+    let live = root == repo;
     let mut positive = String::from(HEADER);
     let mut negative = String::from(HEADER);
     let mut failures = (0, 0, 0);
     for (dir, expected) in [
-        ("examples", (14, 16, 14)),
+        ("examples", if live { (16, 18, 16) } else { (14, 16, 14) }),
         ("bench/kernels", (13, 13, 13)),
-        ("std/word-std", (29, 34, 28)),
+        (
+            "std/word-std",
+            if live { (59, 65, 58) } else { (29, 34, 28) },
+        ),
     ] {
         let mut files = vec![];
         sources(&root.join(dir), &mut files);
@@ -154,22 +158,36 @@ fn written_loop_clauses_before_desugaring() {
             fs::write(Path::new(&out).join(file), &collected).unwrap();
         } else {
             let frozen = fs::read_to_string(repo.join("bench/word3/loops").join(file)).unwrap();
-            if file == "positive.tsv" && root == repo {
-                let mut live = include_str!("fixtures/live_loop_changes.tsv").lines();
-                assert_eq!(collected.lines().count(), frozen.lines().count());
-                for (current, original) in collected.lines().zip(frozen.lines()) {
-                    if current != original {
-                        assert_eq!(
-                            current.split('\t').take(4).collect::<Vec<_>>(),
-                            original.split('\t').take(4).collect::<Vec<_>>()
-                        );
-                        assert_eq!(live.next(), Some(current), "{original}");
-                    }
-                }
-                assert_eq!(live.next(), None);
+            if file == "positive.tsv" && live {
+                check_live_clauses(&collected, &frozen);
             } else {
                 assert_eq!(collected, frozen, "{file}");
             }
         }
     }
+}
+
+fn clause_id(row: &str) -> [&str; 5] {
+    let fields: Vec<_> = row.split('\t').collect();
+    let owner = match fields[1] {
+        "utf8_error" => "string_is_utf8",
+        "map_append_i64" => "map_insert_i64",
+        "map_append_u64" => "map_insert_u64",
+        "map_append_str" => "map_insert_str",
+        name => name,
+    };
+    [fields[0], owner, fields[2], fields[3], fields[9]]
+}
+
+fn check_live_clauses(collected: &str, frozen: &str) {
+    let mut required: BTreeMap<_, _> = frozen.lines().map(|row| (clause_id(row), row)).collect();
+    assert_eq!(required.len(), frozen.lines().count());
+    let mut changes = include_str!("fixtures/live_loop_changes.tsv").lines();
+    for row in collected.lines() {
+        if required.remove(&clause_id(row)) != Some(row) {
+            assert_eq!(changes.next(), Some(row));
+        }
+    }
+    assert!(required.is_empty(), "missing clauses: {required:?}");
+    assert_eq!(changes.next(), None);
 }

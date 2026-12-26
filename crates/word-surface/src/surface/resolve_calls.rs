@@ -19,7 +19,7 @@ impl FnSigInfo {
 }
 
 impl SurfaceResolver {
-    fn infer_callback_args(
+    pub(super) fn infer_callback_args(
         &self,
         sig: &FnSigInfo,
         args: &[Expr],
@@ -205,11 +205,8 @@ impl SurfaceResolver {
                     span.line, span.col, method, ty_disp
                 )
             })?;
-        let subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
+        let mut subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
         let sig = self.fn_sigs.get(&callee);
-        for (i, a) in args.iter_mut().enumerate() {
-            self.resolve_argument(a, sig, i + 1, &subst, site)?;
-        }
         let r = std::mem::replace(
             receiver.as_mut(),
             Expr {
@@ -220,6 +217,17 @@ impl SurfaceResolver {
         let mut call_args = Vec::with_capacity(args.len() + 1);
         call_args.push(r);
         call_args.append(args);
+        if let Some(s) = sig.filter(|s| !s.type_bounds.is_empty()) {
+            for (ty, arg) in s.param_tys.iter().zip(&call_args).skip(1) {
+                if let Some(actual) = self.infer_expr_ty(arg, env) {
+                    unify_type_params(ty, &actual, &mut subst);
+                }
+            }
+            self.infer_callback_args(s, &call_args, env, &mut subst);
+        }
+        for (i, a) in call_args.iter_mut().enumerate().skip(1) {
+            self.resolve_argument(a, sig, i, &subst, site)?;
+        }
         let mut call_targs = Vec::new();
         if !type_args.is_empty() {
             if let Some(sig) = self.fn_sigs.get(&callee) {

@@ -1,0 +1,94 @@
+use std_core::*;
+use std_collections::*;
+use std_net::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value;
+}
+
+fn read_exact(view stream: TcpStream, inout data: Vec<u8>, count: i64) -> Result<i64, i64>
+    req count >= 0
+    eff { net, mem }
+{
+    let left = count;
+    while left > 0
+        inv left >= 0 && left <= count
+        dec left
+    {
+        let got = stream_read(stream, data, left)?;
+        if got <= 0 || got > left {
+            ret Result::Err(5);
+        }
+        left = left - got;
+    }
+    ret Result::Ok(count);
+}
+
+fn read_frame(view stream: TcpStream) -> Result<Vec<u8>, i64> eff { net, mem } {
+    let data: Vec<u8> = vec_new();
+    let header = read_exact(stream, data, 1)?;
+    if data.len() != 1 {
+        ret Result::Err(5);
+    }
+    let size = data.get(0) as i64;
+    let payload = read_exact(stream, data, size)?;
+    ret Result::Ok(data);
+}
+
+fn exchange(view client: TcpStream, view server: TcpStream, view frame: Slice<u8>) -> Result<i64, i64> eff { net, mem } {
+    let sent = stream_write_all(client, frame)?;
+    let request = read_frame(server)?;
+    if bytes_eq(request.as_slice(), frame) == false {
+        ret Result::Err(5);
+    }
+    let echoed = stream_write_all(server, request.as_slice())?;
+    let reply = read_frame(client)?;
+    if bytes_eq(reply.as_slice(), frame) == false {
+        ret Result::Err(5);
+    }
+    ret Result::Ok(hash_bytes(reply.as_slice()));
+}
+
+fn kernel(count: i64) -> Result<i64, i64>
+    req count >= 0
+    eff { net, mem }
+{
+    let listener = listener_bind(41978)?;
+    let client = stream_connect(2130706433, 41978)?;
+    let server = listener_accept(listener)?;
+    let i = 0;
+    let acc = 0;
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let h = 0;
+        if (i & 1) == 0 {
+            h = exchange(client, server, slice.from_str(" 0123456789abcdef0123456789abcdef"))?;
+        } else {
+            h = exchange(client, server, slice.from_str("0abcdefghijklmnop0123456789abcdefabcdefghijklmnop"))?;
+        }
+        acc = wrapping_add(wrapping_mul(acc, 31), h);
+        i = i + 1;
+    }
+    ret Result::Ok(acc);
+}
+
+fn main() -> i64 eff { io, clock, net, mem } {
+    let count = bench_input(1024);
+    let start = clock.now_ns();
+    match kernel(count) {
+        Result::Ok(value) => {
+            let elapsed = wrapping_sub(clock.now_ns(), start);
+            io.println(value);
+            io.println(elapsed);
+            ret 0;
+        }
+        Result::Err(code) => {
+            io.println(code);
+            ret 1;
+        }
+    }
+}

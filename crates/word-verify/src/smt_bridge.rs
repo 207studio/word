@@ -959,22 +959,10 @@ impl<'a> UnitCx<'_, 'a> {
                         self.collect_freed_bufs_deep(f, &a.body, out, resized);
                     }
                 }
-                StmtKind::Assign {
-                    name,
-                    value:
-                        Expr {
-                            kind: ExprKind::Call { callee, args, .. },
-                            ..
-                        },
-                } if callee == "mem.realloc"
-                    && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(ptr)) if ptr == name) =>
-                {
-                    resized.insert(name.clone());
-                    for arg in args {
-                        self.collect_expr_freed_bufs(f, arg, out);
-                    }
+                StmtKind::Assign { name, value } => {
+                    self.collect_result_frees(f, value, out, Some((name, resized)));
                 }
-                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                StmtKind::FieldAssign { value, .. } => {
                     self.collect_expr_freed_bufs(f, value, out);
                 }
                 StmtKind::IndexAssign { index, value, .. } => {
@@ -1015,6 +1003,16 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn collect_expr_freed_bufs(&self, f: &FnDecl, e: &Expr, out: &mut BTreeSet<String>) {
+        self.collect_result_frees(f, e, out, None);
+    }
+
+    fn collect_result_frees(
+        &self,
+        f: &FnDecl,
+        e: &Expr,
+        out: &mut BTreeSet<String>,
+        mut assignment: Option<(&str, &mut BTreeSet<String>)>,
+    ) {
         match &e.kind {
             ExprKind::Try(x) => self.collect_expr_freed_bufs(f, x, out),
             ExprKind::IfExpr {
@@ -1069,13 +1067,22 @@ impl<'a> UnitCx<'_, 'a> {
                 for a in args {
                     self.collect_expr_freed_bufs(f, a, out);
                 }
+                let mut release = |name: &String, replaced: bool| {
+                    if let Some((target, resized)) = &mut assignment {
+                        if replaced && *target == name {
+                            resized.insert(name.clone());
+                            return;
+                        }
+                    }
+                    out.insert(name.clone());
+                };
                 if matches!(callee.as_str(), "mem.free" | "mem.realloc") {
                     if let Some(Expr {
                         kind: ExprKind::Var(bname),
                         ..
                     }) = args.first()
                     {
-                        out.insert(bname.clone());
+                        release(bname, callee == "mem.realloc");
                     }
                 } else if let Some(sig) = self.resolve_call_sig(f, e) {
                     let ckey = fn_canonical_key(&sig);
@@ -1090,7 +1097,7 @@ impl<'a> UnitCx<'_, 'a> {
                                 ..
                             }) = args.get(idx)
                             {
-                                out.insert(bname.clone());
+                                release(bname, self.returns_owned_param_type(&sig, idx));
                             }
                         }
                     }

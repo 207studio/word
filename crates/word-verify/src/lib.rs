@@ -13,7 +13,7 @@ mod call_post;
 mod call_user;
 mod carry;
 mod closures;
-pub use closures::{check_closures, checked_closure_plan};
+pub use closures::{check_closures, checked_closure_plan, checked_closure_plan_with_policy};
 mod construct;
 mod consts;
 mod defaults;

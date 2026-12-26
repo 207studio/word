@@ -1,0 +1,162 @@
+use std_core::*;
+use std_collections::*;
+use std_path::*;
+
+fn renders(own result: Result<Path, i64>, view expected: Slice<u8>) -> bool eff { mem } {
+    match result {
+        Result::Ok(path) => {
+            let rendered = to_string(path);
+            ret rendered.eq_bytes(expected);
+        }
+        Result::Err(e) => { ret false; }
+    }
+}
+
+fn canonical(view input: Slice<u8>, flavor: Flavor, view expected: Slice<u8>) -> bool eff { mem } {
+    match normalize(input, flavor) {
+        Result::Ok(path) => {
+            let rendered = to_string(path);
+            if rendered.eq_bytes(expected) == false { ret false; }
+            ret renders(normalize(rendered.as_slice(), flavor), expected);
+        }
+        Result::Err(e) => { ret false; }
+    }
+}
+
+fn split_join(view input: Slice<u8>, flavor: Flavor, view directory: Slice<u8>, view name: Slice<u8>) -> bool eff { mem } {
+    match normalize(input, flavor) {
+        Result::Ok(path) => {
+            match parent(path) {
+                Option::Some(base) => {
+                    let dir = to_string(base);
+                    if dir.eq_bytes(directory) == false { ret false; }
+                    match file_name(path) {
+                        Option::Some(leaf) => {
+                            if leaf.eq_bytes(name) == false { ret false; }
+                            let expected = to_string(path);
+                            ret renders(join(base, leaf.as_slice()), expected.as_slice());
+                        }
+                        Option::None => { ret false; }
+                    }
+                }
+                Option::None => { ret false; }
+            }
+        }
+        Result::Err(e) => { ret false; }
+    }
+}
+
+fn no_parts(view input: Slice<u8>, flavor: Flavor) -> bool eff { mem } {
+    match normalize(input, flavor) {
+        Result::Ok(path) => {
+            let dir = parent(path);
+            let leaf = file_name(path);
+            ret option_is_none(dir) && option_is_none(leaf);
+        }
+        Result::Err(e) => { ret false; }
+    }
+}
+
+fn test_posix() -> i64 eff { mem } {
+    if canonical(slice.from_str("/a/../b//./"), Flavor::Posix, slice.from_str("/b")) == false { ret 1; }
+    if canonical(slice.from_str("//a/../"), Flavor::Posix, slice.from_str("/")) == false { ret 2; }
+    if canonical(slice.from_str("../a/../../b"), Flavor::Posix, slice.from_str("../../b")) == false { ret 3; }
+    if canonical(slice.from_str("a/.."), Flavor::Posix, slice.from_str("")) == false { ret 4; }
+    if canonical(slice.from_str("C:\\a"), Flavor::Posix, slice.from_str("C:\\a")) == false { ret 5; }
+    if no_parts(slice.from_str(""), Flavor::Posix) == false { ret 6; }
+    if no_parts(slice.from_str("/"), Flavor::Posix) == false { ret 7; }
+    if no_parts(slice.from_str("."), Flavor::Posix) == false { ret 8; }
+    ret 0;
+}
+
+fn test_windows() -> i64 eff { mem } {
+    if canonical(slice.from_str("C:foo/../bar"), Flavor::Windows, slice.from_str("C:bar")) == false { ret 1; }
+    if canonical(slice.from_str("D:/foo\\.\\bar//"), Flavor::Windows, slice.from_str("D:\\foo\\bar")) == false { ret 2; }
+    if canonical(slice.from_str("//host/share/a/.."), Flavor::Windows, slice.from_str("\\\\host\\share\\")) == false { ret 3; }
+    if canonical(slice.from_str("c:../a/../../b"), Flavor::Windows, slice.from_str("c:..\\..\\b")) == false { ret 4; }
+    if no_parts(slice.from_str("\\\\host\\share"), Flavor::Windows) == false { ret 5; }
+    if no_parts(slice.from_str("C:"), Flavor::Windows) == false { ret 6; }
+    if canonical(slice.from_str("/dir"), Flavor::Windows, slice.from_str("\\dir")) == false { ret 7; }
+    ret 0;
+}
+
+fn accepted(own result: Result<Path, i64>) -> bool eff { mem } {
+    ret result_is_ok(result);
+}
+
+fn test_invalid_paths() -> i64 eff { mem } {
+    let data = string_from_str(slice.from_str("x"));
+    data.push_byte(0);
+    data.push_byte(121);
+    if accepted(normalize(data.as_slice(), Flavor::Posix)) { ret 1; }
+    if accepted(normalize(data.as_slice(), Flavor::Windows)) { ret 2; }
+    if accepted(normalize(slice.from_str("9:/a"), Flavor::Windows)) { ret 3; }
+    if accepted(normalize(slice.from_str("//host"), Flavor::Windows)) { ret 4; }
+    if accepted(normalize(slice.from_str("//host//dir"), Flavor::Windows)) { ret 5; }
+    if accepted(normalize(slice.from_str("///share"), Flavor::Windows)) { ret 6; }
+    if accepted(normalize(slice.from_str("//host/../dir"), Flavor::Windows)) { ret 7; }
+    if accepted(normalize(slice.from_str("foo:/dir"), Flavor::Windows)) { ret 8; }
+    if accepted(normalize(slice.from_str("//?/C:/dir"), Flavor::Windows)) { ret 9; }
+    let invalid = string_new();
+    invalid.push_byte(255);
+    if accepted(normalize(invalid.as_slice(), Flavor::Windows)) { ret 10; }
+    ret 0;
+}
+
+fn test_root_boundary() -> i64 eff { mem } {
+    if accepted(normalize(slice.from_str("/a/../../b"), Flavor::Posix)) { ret 1; }
+    if accepted(normalize(slice.from_str("C:\\..\\dir"), Flavor::Windows)) { ret 2; }
+    if accepted(normalize(slice.from_str("//host/share/../dir"), Flavor::Windows)) { ret 3; }
+    if accepted(normalize(slice.from_str("\\.."), Flavor::Windows)) { ret 4; }
+    match normalize(slice.from_str("//host/share/dir"), Flavor::Windows) {
+        Result::Ok(base) => {
+            if accepted(join(base, slice.from_str("../../dir"))) { ret 5; }
+            if renders(join(base, slice.from_str("../x")), slice.from_str("\\\\host\\share\\x")) == false { ret 6; }
+            ret 0;
+        }
+        Result::Err(e) => { ret 7; }
+    }
+}
+
+fn test_split_join() -> i64 eff { mem } {
+    if split_join(slice.from_str("file"), Flavor::Posix, slice.from_str(""), slice.from_str("file")) == false { ret 1; }
+    if split_join(slice.from_str("/dir/../file"), Flavor::Posix, slice.from_str("/"), slice.from_str("file")) == false { ret 2; }
+    if split_join(slice.from_str("../dir/file/"), Flavor::Posix, slice.from_str("../dir"), slice.from_str("file")) == false { ret 3; }
+    if split_join(slice.from_str("C:file"), Flavor::Windows, slice.from_str("C:"), slice.from_str("file")) == false { ret 4; }
+    if split_join(slice.from_str("C:/dir/file"), Flavor::Windows, slice.from_str("C:\\dir"), slice.from_str("file")) == false { ret 5; }
+    if split_join(slice.from_str("//host/share/file"), Flavor::Windows, slice.from_str("\\\\host\\share\\"), slice.from_str("file")) == false { ret 6; }
+    ret 0;
+}
+
+fn test_join() -> i64 eff { mem } {
+    match normalize(slice.from_str("C:/a/b"), Flavor::Windows) {
+        Result::Ok(base) => {
+            if renders(join(base, slice.from_str("")), slice.from_str("C:\\a\\b")) == false { ret 1; }
+            if renders(join(base, slice.from_str("/x")), slice.from_str("C:\\x")) == false { ret 2; }
+            if renders(join(base, slice.from_str("D:x")), slice.from_str("D:x")) == false { ret 3; }
+            if renders(join(base, slice.from_str("D:/x")), slice.from_str("D:\\x")) == false { ret 4; }
+            if renders(join(base, slice.from_str("//host/share/x")), slice.from_str("\\\\host\\share\\x")) == false { ret 5; }
+            if accepted(join(base, slice.from_str("//host"))) { ret 6; }
+            if renders(join(base, slice.from_str("c:../x")), slice.from_str("C:\\a\\x")) == false { ret 7; }
+            if accepted(join(base, slice.from_str("c:../../../x"))) { ret 8; }
+        }
+        Result::Err(e) => { ret 9; }
+    }
+    match normalize(slice.from_str("../dir"), Flavor::Posix) {
+        Result::Ok(base) => {
+            if renders(join(base, slice.from_str("../../x")), slice.from_str("../../x")) == false { ret 10; }
+            if renders(join(base, slice.from_str("/x")), slice.from_str("/x")) == false { ret 11; }
+            ret 0;
+        }
+        Result::Err(e) => { ret 12; }
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    if test_posix() != 0 { ret 1; }
+    if test_windows() != 0 { ret 2; }
+    if test_invalid_paths() != 0 { ret 3; }
+    if test_root_boundary() != 0 { ret 4; }
+    if test_split_join() != 0 { ret 5; }
+    ret test_join();
+}

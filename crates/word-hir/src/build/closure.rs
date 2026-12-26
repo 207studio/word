@@ -10,6 +10,7 @@ use word_ast::{
 };
 
 use super::{Builder, Env, Owner};
+use crate::hir::HirClosureBody;
 use crate::visit::{self, Node};
 use crate::{
     canonical_key, eval_program_consts, typeck, Capture, ClosureKey, ClosurePlan, DefKind,
@@ -17,11 +18,14 @@ use crate::{
     StaticApply,
 };
 
+type CalleeEffects<'a> = dyn Fn(&str, &word_ast::FnDecl) -> Option<BTreeSet<String>> + 'a;
+
 pub(super) struct Planning<'a> {
     owner: String,
     out: &'a mut Elaboration,
     drops: &'a DropInfo,
     summaries: &'a std::cell::OnceCell<crate::SummaryStore>,
+    callee_effects: &'a CalleeEffects<'a>,
     frames: Vec<Frame>,
     paths: sites::Paths,
 }
@@ -35,7 +39,34 @@ struct Frame {
     moved: bool,
 }
 
-impl Planning<'_> {
+impl<'a> Planning<'a> {
+    pub(super) fn source(
+        f: &word_ast::FnDecl,
+        out: &'a mut Elaboration,
+        drops: &'a std::cell::OnceCell<DropInfo>,
+        summaries: &'a std::cell::OnceCell<crate::SummaryStore>,
+        program: &Program,
+    ) -> Option<Box<Self>> {
+        let paths = sites::paths(&f.body);
+        if paths.is_empty()
+            && !f
+                .type_bounds
+                .iter()
+                .any(|(_, bs)| bs.iter().any(|b| b.callable().is_some()))
+        {
+            return None;
+        }
+        Some(Box::new(Self {
+            owner: canonical_key(&f.crate_name, &f.name),
+            out,
+            drops: drops.get_or_init(|| DropInfo::new(program)),
+            summaries,
+            callee_effects: &|_, _| None,
+            frames: Vec::new(),
+            paths,
+        }))
+    }
+
     fn enter(&mut self, first_local: LocalId, c: &ClosureExpr, params: &[String]) {
         let path = self.paths[&std::ptr::from_ref(c)].clone();
         self.frames.push(Frame {
@@ -59,6 +90,13 @@ impl Planning<'_> {
 }
 
 pub fn plan_closures(program: &Program) -> Result<Elaboration, String> {
+    plan_closures_with_effects(program, &|_, _| None)
+}
+
+pub fn plan_closures_with_effects(
+    program: &Program,
+    callee_effects: &CalleeEffects<'_>,
+) -> Result<Elaboration, String> {
     let mut out = Elaboration::default();
     let sites = program
         .functions
@@ -94,6 +132,7 @@ pub fn plan_closures(program: &Program) -> Result<Elaboration, String> {
             out: &mut out,
             drops: &drops,
             summaries: &summaries,
+            callee_effects,
             frames: Vec::new(),
             paths,
         }));
@@ -151,12 +190,12 @@ impl Builder<'_, '_> {
         args: &[&Expr],
         span: Span,
     ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
-        let target = HirCallTarget::Unresolved(name.to_owned(), Vec::new());
         let Some((sig, plan)) = self.local_callable(name) else {
             if self.planning.is_some() {
                 self.infer_error(span, format!("local `{name}` is not callable"));
             }
             let values = args.iter().map(|a| self.expr(a, None)).collect();
+            let target = HirCallTarget::Unresolved(name.to_owned(), Vec::new());
             return (target, values, typeck::unknown(name));
         };
         let sig = sig.clone();
@@ -199,7 +238,11 @@ impl Builder<'_, '_> {
                 }
             }
         }
-        (target, values, self.ty(&sig.result.ty, span))
+        (
+            HirCallTarget::Static(callee),
+            values,
+            self.ty(&sig.result.ty, span),
+        )
     }
 
     fn closure_type(
@@ -274,7 +317,7 @@ impl Builder<'_, '_> {
             want.clone()
                 .unwrap_or_else(|| typeck::unknown("closure result")),
         );
-        let ty = self.closure_body(c, want.as_ref());
+        let (ty, body) = self.closure_body(c, want.as_ref());
         self.ret_ty = outer;
         self.locals.release(mark);
         let result = CallableResult {
@@ -325,29 +368,33 @@ impl Builder<'_, '_> {
                 .locals
                 .insert((state.owner.clone(), id), key.clone());
         }
-        state.out.closures.insert(key, plan);
+        let ty = HirTy::TypeParam(format!("${}", plan.body_definition));
+        state.out.closures.insert(key, plan.clone());
         (
             HirExpr {
-                kind: HirExprKind::Opaque,
-                ty: typeck::unknown("static closure"),
+                kind: HirExprKind::Closure {
+                    plan: Box::new(plan),
+                    body,
+                },
+                ty,
                 span: c.origin,
             },
             signature,
         )
     }
 
-    fn closure_body(&mut self, c: &ClosureExpr, want: Option<&HirTy>) -> HirTy {
+    fn closure_body(&mut self, c: &ClosureExpr, want: Option<&HirTy>) -> (HirTy, HirClosureBody) {
         let mut exits = Vec::new();
-        let body;
-        let expr;
-        let roots = match &c.body {
-            ClosureBody::Expr(e) => {
-                expr = self.expr(e, want);
-                exits.push(&expr);
-                vec![Node::Expr(&expr)]
+        let body = match &c.body {
+            ClosureBody::Expr(e) => HirClosureBody::Expr(Box::new(self.expr(e, want))),
+            ClosureBody::Block(stmts) => HirClosureBody::Block(self.block(stmts, want)),
+        };
+        let roots = match &body {
+            HirClosureBody::Expr(expr) => {
+                exits.push(expr.as_ref());
+                vec![Node::Expr(expr)]
             }
-            ClosureBody::Block(stmts) => {
-                body = self.block(stmts, want);
+            HirClosureBody::Block(body) => {
                 if let Some(HirStmtKind::Expr(tail)) = body.last().map(|s| &s.kind) {
                     exits.push(tail);
                 }
@@ -386,6 +433,6 @@ impl Builder<'_, '_> {
                 self.infer_error(e.span, "cannot infer a consistent closure result");
             }
         }
-        ty
+        (ty, body)
     }
 }

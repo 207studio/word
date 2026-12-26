@@ -32,6 +32,15 @@ fn generated_callback_edge(caller: &FnDecl, callee: &FnDecl) -> bool {
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn returns_owned_param_type(&self, sig: &FnDecl, idx: usize) -> bool {
+        sig.params.get(idx).is_some_and(|p| {
+            p.ownership == Ownership::Own
+                && p.ty == sig.ret_ty
+                && self.drop_info.needs_drop(&p.ty)
+                && !matches!(sig.ret_ownership, Ownership::View | Ownership::Inout)
+        })
+    }
+
     pub(crate) fn judge_user_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,

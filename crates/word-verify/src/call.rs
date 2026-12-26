@@ -100,7 +100,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         match target {
-            Callee::Direct(_) | Callee::Iface => return self.judge_user_call(cx, st),
+            Callee::Direct(_) | Callee::Iface | Callee::Static => {
+                return self.judge_user_call(cx, st)
+            }
             Callee::Builtin | Callee::Unresolved => {}
         }
 

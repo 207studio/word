@@ -1448,7 +1448,20 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
-    let unit = unit.expect("linked build or run input");
+    let mut unit = unit.expect("linked build or run input");
+    let has_main = unit.program().functions.iter().any(|f| f.name == "main");
+    let link_build = cmd == "build"
+        && !emit_obj
+        && can_link_apple(&target)
+        && has_main
+        && match linker {
+            Some(Linker::System) => true,
+            Some(Linker::None) => false,
+            None => !out_path.ends_with(".o"),
+        };
+    if link_build {
+        unit.select_executable_exports();
+    }
     let program = unit.program();
     if interp {
         run::interpret(
@@ -1473,7 +1486,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         unit.to_ir(opts, opt)
     };
-    let has_main = program.functions.iter().any(|f| f.name == "main");
     if linker == Some(Linker::System) {
         let has_externs = module.as_ref().is_ok_and(|m| !m.externs.is_empty());
         let checked = check_system_linker(&target, has_externs).and_then(|()| {
@@ -1501,16 +1513,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             process::exit(2);
         }
     }
-    let link_build = cmd == "build"
-        && !emit_obj
-        && can_link_apple(&target)
-        && has_main
-        && match linker {
-            Some(Linker::System) => true,
-            Some(Linker::None) => false,
-            None => !out_path.ends_with(".o"),
-        };
-
     let compiled = module.and_then(|module| {
         if debug {
             let info = word_ir::debug::DebugInfo::new(program, &source_map);
@@ -1644,7 +1646,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("word_module");
-            if let Err(e) = ws::write_sibling_c_header(Path::new(&out_path), program, stem) {
+            if let Err(e) =
+                ws::write_sibling_c_header(Path::new(&out_path), &unit.header_program(), stem)
+            {
                 emit_error(
                     format_agent,
                     "E_IO",

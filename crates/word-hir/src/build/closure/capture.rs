@@ -150,19 +150,26 @@ impl Builder<'_, '_> {
                 let Some(decl) = self.env.sigs.get(def) else {
                     return;
                 };
-                frame.effects.extend(decl.effects.iter().cloned());
-                if let Some(f) = decl.decl {
-                    let summaries = state.summaries.get_or_init(|| {
-                        crate::SummaryStore::compute(
-                            self.env.program,
-                            &self.env.defs,
-                            &self.env.consts,
-                        )
-                    });
-                    if let Some(summary) = summaries.get_for_callee(&f.crate_name, &f.name) {
-                        frame
-                            .effects
-                            .extend(summary.transitive_effects.iter().cloned());
+                if let Some(visible) = decl
+                    .decl
+                    .and_then(|f| (state.callee_effects)(self.crate_name, f))
+                {
+                    frame.effects.extend(visible);
+                } else {
+                    frame.effects.extend(decl.effects.iter().cloned());
+                    if let Some(f) = decl.decl {
+                        let summaries = state.summaries.get_or_init(|| {
+                            crate::SummaryStore::compute(
+                                self.env.program,
+                                &self.env.defs,
+                                &self.env.consts,
+                            )
+                        });
+                        if let Some(summary) = summaries.get_for_callee(&f.crate_name, &f.name) {
+                            frame
+                                .effects
+                                .extend(summary.transitive_effects.iter().cloned());
+                        }
                     }
                 }
                 for (arg, p) in args.zip(decl.source_params) {
@@ -214,6 +221,7 @@ impl Builder<'_, '_> {
                 _ => {}
             },
             Node::Expr(e) => match &e.kind {
+                HirExprKind::Closure { .. } => return false,
                 HirExprKind::FieldAccess(..) | HirExprKind::Var { .. } => {
                     return !self.capture_expr(e, Ownership::View)
                 }

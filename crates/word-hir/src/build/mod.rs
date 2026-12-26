@@ -8,7 +8,7 @@ mod scope;
 mod stmt;
 mod try_plan;
 
-pub use closure::plan_closures;
+pub use closure::{plan_closures, plan_closures_with_effects};
 pub use try_plan::{plan_tries, TryPlans};
 
 use word_ast::ast::{Bound, DropDecl, FnDecl, Program, Span, Type};
@@ -161,7 +161,15 @@ impl<'e> Owner<'e> {
     }
 }
 
-fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>) -> HirFn {
+fn lower_fn(
+    env: &Env<'_>,
+    f: &FnDecl,
+    def_id: DefId,
+    errors: &mut Vec<HirError>,
+    drops: &std::cell::OnceCell<word_ast::DropInfo>,
+    summaries: &std::cell::OnceCell<SummaryStore>,
+) -> HirFn {
+    let mut plans = crate::Elaboration::default();
     let mut b = Builder::new(env, Owner::function(f, def_id));
     let params = b.params(&f.params);
     b.ret_ty = b.ty(&f.ret_ty, f.span);
@@ -171,6 +179,7 @@ fn lower_fn(env: &Env<'_>, f: &FnDecl, def_id: DefId, errors: &mut Vec<HirError>
         decreases: f.decreases.as_ref(),
         ret_refinement: f.ret_refinement.as_ref(),
     });
+    b.planning = closure::Planning::source(f, &mut plans, drops, summaries, env.program);
     let body = b.block(&f.body, None);
     errors.append(&mut b.errors);
     HirFn {
@@ -239,7 +248,8 @@ pub fn build_hir(program: &Program) -> HirProgram {
     let defs = DefTable::from_program(program);
     let mut errors = Vec::new();
     let consts = eval_checked(program, &mut errors);
-    let summaries = SummaryStore::compute(program, &defs, &consts);
+    let summaries = std::cell::OnceCell::from(SummaryStore::compute(program, &defs, &consts));
+    let drop_info = std::cell::OnceCell::new();
     let mut env = Env::declare(program, defs, consts, &mut errors);
     env.lower_alias_ranges(&mut errors);
     let externs = env.declare_functions(&mut errors);
@@ -249,7 +259,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
         .functions
         .iter()
         .zip(env.defs.ids_of_kind(DefKind::Fn))
-        .map(|(f, id)| lower_fn(&env, f, id, &mut errors))
+        .map(|(f, id)| lower_fn(&env, f, id, &mut errors, &drop_info, &summaries))
         .collect();
     let drops = program
         .drops
@@ -268,7 +278,7 @@ pub fn build_hir(program: &Program) -> HirProgram {
         fns,
         drops,
         ifaces,
-        summaries: summaries.into(),
+        summaries: summaries.into_inner().unwrap().into(),
         errors,
         program_enum_count: program.enums.len(),
         program_resource_count: program.resources.len(),

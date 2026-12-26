@@ -1,0 +1,64 @@
+use std_core::*;
+use std_collections::*;
+use std_fmt::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value;
+}
+
+fn render(view line: Slice<u8>, sequence: i64) -> Result<i64, i64> eff { mem } {
+    let text = try_from_utf8(line)?;
+    let clean = text.trim()?;
+    let fields = clean.split(slice.from_str("|"))?;
+    if fields.len() != 4 {
+        ret Result::Err(1);
+    }
+    let out = string_new();
+    write_i64(out, sequence);
+    let i = 0;
+    while i < 4
+        inv i >= 0 && i <= 4 && fields.len() == 4
+        dec 4 - i
+    {
+        write_text(out, slice.from_str(":"));
+        write_escaped(out, fields.at(i).as_slice());
+        i = i + 1;
+    }
+    ret Result::Ok(hash_bytes(out.as_slice()));
+}
+
+fn kernel(count: i64) -> Result<i64, i64>
+    req count >= 0
+    eff { mem }
+{
+    let i = 0;
+    let acc = 0;
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let h = render(slice.from_str("  info|서울|café \"α\"|/api/metrics\t"), i)?;
+        acc = wrapping_add(wrapping_mul(acc, 31), h);
+        i = i + 1;
+    }
+    ret Result::Ok(acc);
+}
+
+fn main() -> i64 eff { io, clock, mem } {
+    let count = bench_input(20000);
+    let start = clock.now_ns();
+    match kernel(count) {
+        Result::Ok(value) => {
+            let elapsed = wrapping_sub(clock.now_ns(), start);
+            io.println(value);
+            io.println(elapsed);
+            ret 0;
+        }
+        Result::Err(code) => {
+            io.println(code);
+            ret 1;
+        }
+    }
+}

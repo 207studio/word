@@ -1,7 +1,7 @@
 use word_ir::cfg::ControlFlow;
 use word_ir::{BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator};
 
-use super::{collect_consts, fold_binop, prune_unreachable_blocks, strength};
+use super::{collect_consts, fold_binop, for_edges, prune_unreachable_blocks, strength};
 
 struct Split {
     arms: [BlockId; 2],
@@ -94,10 +94,55 @@ fn plan(func: &IrFunc, cfg: &ControlFlow, join: usize) -> Option<Split> {
     })
 }
 
+fn short_circuit(func: &mut IrFunc, cfg: &ControlFlow, join: usize) -> bool {
+    let block = &func.blocks[join];
+    let (
+        [(param, IrType::Bool)],
+        [],
+        Terminator::Branch {
+            cond,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        },
+    ) = (block.params.as_slice(), block.insts.as_slice(), &block.term)
+    else {
+        return false;
+    };
+    if param != cond
+        || [*then_bb, *else_bb].contains(&block.id)
+        || func.use_counts()[cond.0 as usize] != 1
+    {
+        return false;
+    }
+    let arms = [(*else_bb, else_args.clone()), (*then_bb, then_args.clone())];
+    let constants = collect_consts(func);
+    let mut changed = false;
+    for &pred in &cfg.preds[join] {
+        for_edges(&mut func.blocks[pred].term, |target, args| {
+            if target.0 as usize == join {
+                if let [value] = args.as_slice() {
+                    if let Some(&known) = constants.get(value) {
+                        let (dest, values) = &arms[usize::from(known != 0)];
+                        *target = *dest;
+                        args.clone_from(values);
+                        changed = true;
+                    }
+                }
+            }
+        });
+    }
+    changed
+}
+
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
     for &join in cfg.rpo.iter().skip(1) {
         if cfg.preds[join].len() < 2 || func.blocks[join].params.is_empty() {
             continue;
+        }
+        if short_circuit(func, cfg, join) {
+            return true;
         }
         let Some(Split {
             arms,
@@ -167,6 +212,33 @@ mod tests {
             .iter()
             .filter(|b| matches!(b.term, Terminator::Branch { .. }))
             .count()
+    }
+
+    #[test]
+    fn short_circuit_edges_skip_only_a_single_use_boolean_join() {
+        let mut m = empty_module(vec![func(
+            &[WORD],
+            WORD,
+            &[],
+            vec![
+                block(
+                    0,
+                    vec![constant(1, 0), typed_const(2, 1, Bool), bin(3, Lt, 0, 1)],
+                    branch(3, 2, &[2], 1, &[]),
+                ),
+                block(1, vec![bin(4, Eq, 0, 1)], jump(2, &[4])),
+                param_block(2, &[(5, Bool)], vec![], branch(5, 3, &[], 4, &[])),
+                block(3, vec![], ret(0)),
+                block(4, vec![], ret(1)),
+            ],
+            vec![WORD, WORD, Bool, Bool, Bool, Bool],
+        )]);
+        let opt = check(&m, &unary_args(&EDGES));
+        assert_eq!(opt.functions[0].blocks.len(), 4);
+        assert_eq!(run(&opt, &[-9]), scalar(-9));
+        m.functions[0].blocks[3].term = branch(5, 4, &[], 5, &[]);
+        m.functions[0].blocks.push(block(5, vec![], ret(0)));
+        assert_eq!(run(&check(&m, &unary_args(&EDGES)), &[-9]), scalar(0));
     }
 
     #[test]

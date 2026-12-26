@@ -1287,10 +1287,12 @@ impl CodegenAArch64 {
             ));
         }
 
-        self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
-        self.emit_u32(enc_mov_sp(FP, SP));
-        self.emit_sp_sub(layout.frame_size);
-        self.emit_saved_regs(&layout, false);
+        if !layout.frameless {
+            self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
+            self.emit_u32(enc_mov_sp(FP, SP));
+            self.emit_sp_sub(layout.frame_size);
+            self.emit_saved_regs(&layout, false);
+        }
 
         if let Some(sret_disp) = layout.sret_disp {
             self.emit_store_fp(sret_disp, X0, MemWidth::I64);
@@ -1556,8 +1558,12 @@ impl CodegenAArch64 {
                         self.emit_load_fp(X0, sret_disp, MemWidth::I64);
                     }
                 }
-                self.emit_saved_regs(layout, true);
-                self.emit_epilogue();
+                if layout.frameless {
+                    self.emit_u32(enc_ret());
+                } else {
+                    self.emit_saved_regs(layout, true);
+                    self.emit_epilogue();
+                }
             }
             Terminator::Unreachable => {
                 self.emit_u32(enc_brk(0));

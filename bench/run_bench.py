@@ -22,11 +22,21 @@ INPUTS = {
     "collections": (200000, 16),
     "hash_churn": (200000, 4),
 }
+WORKLOADS = {
+    "string": (20000,),
+    "json": (5000,),
+    "sort": (131072, 12345),
+    "network": (1024,),
+}
 EXPECTED = {
     "sum": "379213923212553708",
     "bsearch": "311071555929346233",
     "collections": "-3404350292748359104",
     "hash_churn": "-4012820092227209216",
+    "string": "4923160853789835784",
+    "json": "8134553253588636928",
+    "sort": "-9079003691396700448",
+    "network": "6877379733507418112",
 }
 KERNELS = tuple(INPUTS)
 DEFAULT_VARIANTS = ("word-fast", "word", "cc-O0", "cc-O2")
@@ -91,13 +101,17 @@ def input_graph(ir, kernel, expected):
     return re.sub(r"\bv\d+\b", operand, body)
 
 
+def word_source(kernel):
+    return BENCH / ("workloads" if kernel in WORKLOADS else "kernels") / f"{kernel}.word"
+
+
 def check_inputs(wordc, kernel):
     def graph(path, values):
         ir = capture([wordc, "ir", path, "--target=macos-arm64", f"--std={ROOT / 'std' / 'word-std'}"])
         return input_graph(ir, kernel, values)
 
-    source = BENCH / "kernels" / f"{kernel}.word"
-    expected = INPUTS[kernel]
+    source = word_source(kernel)
+    expected = WORKLOADS[kernel] if kernel in WORKLOADS else INPUTS[kernel]
     original = graph(source, expected)
     changed = re.sub(r"\bbench_input\((\d+)\)", lambda m: f"bench_input({int(m[1]) + 1})", source.read_text())
     with tempfile.TemporaryDirectory() as tmp:
@@ -108,13 +122,13 @@ def check_inputs(wordc, kernel):
     return expected
 
 
-def build(wordc, blood, variants, out, baseline=None):
+def build(wordc, blood, variants, out, baseline=None, kernels=KERNELS):
     binaries = {}
     build_times = {}
     blood_dir = BENCH / "kernels" / "blood"
     if baseline:
         (out / "old").mkdir()
-    for kernel in KERNELS:
+    for kernel in kernels:
         for variant in variants:
             previous = variant.startswith("old-")
             folder = out / "old" if previous else out
@@ -124,7 +138,7 @@ def build(wordc, blood, variants, out, baseline=None):
             if name in ("word", "word-fast"):
                 compiler = baseline if previous else wordc
                 profile = [] if name == "word-fast" else ["--release"]
-                cmd = [compiler, "build", BENCH / "kernels" / f"{kernel}.word", "--target=macos-arm64", *profile,
+                cmd = [compiler, "build", word_source(kernel), "--target=macos-arm64", *profile,
                        "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
             elif variant in ("blood-release", "blood-dev"):
                 cmd = [*blood, "build", "--" + variant[6:], f"bench_kernels.{kernel}.main", "-o", binary]
@@ -156,7 +170,9 @@ def run_once(binary):
     if not output or int(output[2]) == 0:
         sys.exit(f"FAIL: {binary} printed {done.stdout!r}, expected result and positive nanoseconds")
     m = re.search(r"(\d+)\s+maximum resident set size", done.stderr)
-    rss = int(m.group(1)) if m else 0
+    if not m or not int(m.group(1)):
+        sys.exit(f"FAIL: missing maximum resident set size for {binary}")
+    rss = int(m.group(1))
     return output[1], int(output[2]) / 1e9, wall, rss
 
 
@@ -191,6 +207,7 @@ def measure(binaries, kernels, variants, runs):
                 "kernel_s": stats(samples[kernel, v][0]),
                 "process_s": stats(samples[kernel, v][1]),
                 "rss_bytes": int(statistics.median(samples[kernel, v][2])),
+                "rss_samples_bytes": samples[kernel, v][2],
             }
             for v in variants}}
     return out
@@ -219,11 +236,13 @@ def main():
     parser.add_argument("--blood", help="prebuilt blood compiler path")
     parser.add_argument("--include-blood", action="store_true", help="include blood-release variant")
     parser.add_argument("--check-inputs", action="store_true", help="check optimized WORD input dependencies without timing")
+    parser.add_argument("--workloads", action="store_true", help="run WORD string, JSON, sort and TCP loopback workloads")
     parser.add_argument("--variants", help="comma-separated builds, including cc-compact-O2 for the compact collections map")
     args = parser.parse_args()
+    selected = tuple(WORKLOADS) if args.workloads else KERNELS
     if args.check_inputs:
         wordc = find_wordc(args.wordc)
-        for kernel in KERNELS:
+        for kernel in selected:
             print(f"{kernel} runtime inputs {check_inputs(wordc, kernel)}")
         return
     if args.runs < 3 or args.attempts < 1:
@@ -235,7 +254,9 @@ def main():
     if args.variants:
         variants = tuple(v.strip() for v in args.variants.split(",") if v.strip())
     else:
-        variants = DEFAULT_VARIANTS
+        variants = ("word",) if args.workloads else DEFAULT_VARIANTS
+    if args.workloads and (args.include_blood or any(v not in ("word", "word-fast") for v in variants)):
+        parser.error("workloads support only word and word-fast")
     if args.include_blood and blood and "blood-release" not in variants:
         variants += ("blood-release",)
     if any(v.startswith("blood") for v in variants) and not blood:
@@ -256,7 +277,9 @@ def main():
               "machine": machine(), "runs": args.runs, "variants": list(variants)}
     wordc = find_wordc(args.wordc)
     if "word" in variants:
-        report["opaque_inputs"] = {name: check_inputs(wordc, name) for name in KERNELS}
+        report["opaque_inputs"] = {name: check_inputs(wordc, name) for name in selected}
+    report["word_source_sha256"] = {name: hashlib.sha256(word_source(name).read_bytes()).hexdigest()
+                                    for name in selected}
     report["wordc"] = {"path": str(wordc), "bytes": wordc.stat().st_size,
                        "sha256": hashlib.sha256(wordc.read_bytes()).hexdigest(),
                        "git_head": capture(["git", "rev-parse", "HEAD"], cwd=ROOT).strip(),
@@ -268,16 +291,20 @@ def main():
         report["blood"] = {"command": list(map(str, blood)), "version": capture([*blood, "--version"]).strip()}
 
     with tempfile.TemporaryDirectory() as tmp:
-        binaries, build_times = build(wordc, blood, variants, Path(tmp), baseline)
-        sizes = {f"{k}-{v}": {"file": b.stat().st_size, "text": text_bytes(b)} for (k, v), b in binaries.items()}
+        binaries, build_times = build(wordc, blood, variants, Path(tmp), baseline, selected)
+        sizes = {f"{k}-{v}": {"file": b.stat().st_size, "text": text_bytes(b),
+                              "sha256": hashlib.sha256(b.read_bytes()).hexdigest()}
+                 for (k, v), b in binaries.items()}
+        if any(s["file"] <= 0 or s["text"] <= 0 for s in sizes.values()):
+            sys.exit("FAIL: empty binary or code section")
         for (kernel, variant), binary in binaries.items():
             checksum = run_once(binary)[0]
             if checksum != EXPECTED[kernel]:
                 sys.exit(f"FAIL: {kernel} {variant} warmup checksum {checksum}, expected {EXPECTED[kernel]}")
         load_before = os.getloadavg()[0]
-        first = measure(binaries, KERNELS, variants, args.runs)
+        first = measure(binaries, selected, variants, args.runs)
         kernels = {}
-        for name in KERNELS:
+        for name in selected:
             tries = [first[name]]
             while worst_spread(tries[-1]) > SPREAD_LIMIT and len(tries) < args.attempts:
                 print(f"{name}: spread {worst_spread(tries[-1]):.0%} > {SPREAD_LIMIT:.0%}, rerunning", file=sys.stderr)

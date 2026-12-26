@@ -360,42 +360,131 @@ fn utf8_second_ok(lead: u8, b: u8) -> bool {
     ret true;
 }
 
-pub fn string_is_utf8(view s: String) -> bool
-    ens s.len != 0 || ret == true
-    eff { mem }
+pub fn utf8_error(view bytes: Slice<u8>) -> i64
+    ens ret >= -1 && ret < slice.len(bytes)
 {
-    let n: i64 = s.bytes.buf.init;
+    let n: i64 = slice.len(bytes);
     let i: i64 = 0;
     while i < n
-        inv i >= 0 && i <= n && n == s.len
+        inv i >= 0 && i <= n && n == slice.len(bytes)
         dec n - i
     {
-        let lead: u8 = vec_get(s.bytes, i);
+        let lead: u8 = slice.load_u8(bytes, i);
         let width = utf8_width(lead);
         if width < 1 || width > n - i {
-            ret false;
+            ret i;
         }
         let k: i64 = 1;
         while k < width
-            inv k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == s.len
+            inv k >= 1 && k <= width && width <= n - i && i >= 0 && i < n && n == slice.len(bytes)
             dec width - k
         {
-            let b: u8 = vec_get(s.bytes, i + k);
+            let b: u8 = slice.load_u8(bytes, i + k);
             if k == 1 {
                 let ok = utf8_second_ok(lead, b);
                 if ok == false {
-                    ret false;
+                    ret i;
                 }
             } else {
                 if b < 128 || b > 191 {
-                    ret false;
+                    ret i;
                 }
             }
             k = k + 1;
         }
         i = i + width;
     }
-    ret true;
+    ret -1;
+}
+
+pub fn string_is_utf8(view s: String) -> bool
+    ens s.len != 0 || ret == true
+    eff { mem }
+{
+    ret utf8_error(string_as_slice(s)) == -1;
+}
+
+pub fn try_from_utf8(view bytes: Slice<u8>) -> Result<String, i64>
+    eff { mem }
+{
+    let offset = utf8_error(bytes);
+    if offset >= 0 { ret Result::Err(offset); }
+    ret Result::Ok(string_from_str(bytes));
+}
+
+fn text_find(view bytes: Slice<u8>, view needle: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start <= slice.len(bytes) && slice.len(needle) > 0
+    ens ret == -1 || (ret >= start && ret <= slice.len(bytes) - slice.len(needle))
+{
+    let n = slice.len(bytes);
+    let width = slice.len(needle);
+    let i = start;
+    while i <= n - width
+        inv i >= start && i <= n && n == slice.len(bytes) && width == slice.len(needle) && width > 0
+        dec n - i
+    {
+        if bytes_eq(slice.sub(bytes, i, i + width), needle) { ret i; }
+        i = i + 1;
+    }
+    ret -1;
+}
+
+fn text_contains(view bytes: Slice<u8>, view needle: Slice<u8>) -> bool
+    eff { mem }
+{
+    if utf8_error(bytes) >= 0 || utf8_error(needle) >= 0 { ret false; }
+    if slice.len(needle) == 0 { ret true; }
+    ret text_find(bytes, needle, 0) >= 0;
+}
+
+fn text_trim(view bytes: Slice<u8>) -> Result<String, i64>
+    eff { mem }
+{
+    let offset = utf8_error(bytes);
+    if offset >= 0 { ret Result::Err(offset); }
+    let start = 0;
+    let end = slice.len(bytes);
+    while start < end
+        inv start >= 0 && start <= end && end == slice.len(bytes)
+        dec end - start
+    {
+        if is_ascii_space(slice.load_u8(bytes, start)) == false { break; }
+        start = start + 1;
+    }
+    while end > start
+        inv start >= 0 && start <= end && end <= slice.len(bytes)
+        dec end - start
+    {
+        if is_ascii_space(slice.load_u8(bytes, end - 1)) == false { break; }
+        end = end - 1;
+    }
+    ret Result::Ok(string_from_str(slice.sub(bytes, start, end)));
+}
+
+fn text_split(view bytes: Slice<u8>, view delimiter: Slice<u8>) -> Result<Vec<String>, i64>
+    eff { mem }
+{
+    let offset = utf8_error(bytes);
+    if offset >= 0 { ret Result::Err(offset); }
+    let width = slice.len(delimiter);
+    if width == 0 { ret Result::Err(0); }
+    let invalid = utf8_error(delimiter);
+    if invalid >= 0 { ret Result::Err(invalid); }
+    let parts: Vec<String> = vec_new();
+    let start = 0;
+    let n = slice.len(bytes);
+    while start < n
+        inv start >= 0 && start <= n && n == slice.len(bytes) && width == slice.len(delimiter) && width > 0
+        inv parts.len >= 0 && parts.len <= start
+        dec n - start
+    {
+        let next = text_find(bytes, delimiter, start);
+        if next < 0 { break; }
+        vec_push(parts, string_from_str(slice.sub(bytes, start, next)));
+        start = next + width;
+    }
+    vec_push(parts, string_from_str(slice.sub(bytes, start, n)));
+    ret Result::Ok(parts);
 }
 
 pub opaque struct HashMap<K, V> {
@@ -619,6 +708,14 @@ pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option
         let previous: V = tablebuf_replace(m.table, i, val);
         ret Option::Some(previous);
     }
+    map_append_i64(m, h, k, val);
+    ret Option::None;
+}
+
+fn map_append_i64<V>(inout m: HashMap<i64, V>, h: i64, k: i64, own val: V)
+    ens m.len == old(m.len) + 1
+    eff { mem }
+{
     let start = m.table.init;
     let count = map_prepare(m);
     let j: i64 = 0;
@@ -632,7 +729,6 @@ pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option
         j = j + 1;
     }
     map_append(m, h, k, val);
-    ret Option::None;
 }
 
 pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
@@ -778,6 +874,14 @@ pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option
         let previous: V = tablebuf_replace(m.table, i, val);
         ret Option::Some(previous);
     }
+    map_append_u64(m, h, k, val);
+    ret Option::None;
+}
+
+fn map_append_u64<V>(inout m: HashMap<u64, V>, h: i64, k: u64, own val: V)
+    ens m.len == old(m.len) + 1
+    eff { mem }
+{
     let start = m.table.init;
     let count = map_prepare(m);
     let j: i64 = 0;
@@ -791,7 +895,6 @@ pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option
         j = j + 1;
     }
     map_append(m, h, k, val);
-    ret Option::None;
 }
 
 pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
@@ -898,6 +1001,14 @@ pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V)
         let previous: V = tablebuf_replace(m.table, i, val);
         ret Option::Some(previous);
     }
+    map_append_str(m, h, k, val);
+    ret Option::None;
+}
+
+fn map_append_str<V>(inout m: HashMap<String, V>, h: i64, own k: String, own val: V)
+    ens m.len == old(m.len) + 1
+    eff { mem }
+{
     let start = m.table.init;
     let count = map_prepare(m);
     let j: i64 = 0;
@@ -911,7 +1022,6 @@ pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V)
         j = j + 1;
     }
     map_append(m, h, k, val);
-    ret Option::None;
 }
 
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
@@ -957,7 +1067,168 @@ pub fn map_remove_str<V>(inout m: HashMap<String, V>, view k: Slice<u8>) -> Opti
     ret Option::Some(map_erase(m, i, slot, last_slot));
 }
 
+fn vec_swap<T>(inout xs: Vec<T>, a: i64, b: i64)
+    req a >= 0 && a < b && b < xs.len
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    eff { mem }
+{
+    let tail: T = rawbuf_pop(xs.buf);
+    let left: T = rawbuf_replace(xs.buf, a, tail);
+    if b == xs.buf.init {
+        rawbuf_push(xs.buf, left);
+        ret;
+    }
+    let right: T = rawbuf_replace(xs.buf, b, left);
+    let last: T = rawbuf_replace(xs.buf, a, right);
+    rawbuf_push(xs.buf, last);
+}
+
+fn vec_sift_down<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, start: i64, end: i64, view compare: F)
+    req start >= 0 && start < end && end <= xs.len
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    eff { mem }
+{
+    let n = vec_len(xs);
+    let capacity = xs.buf.cap;
+    let root = start;
+    while root < end / 2
+        inv root >= 0 && root < end && end <= n && n == xs.len && n <= 268435456 && capacity <= xs.cap
+        dec end - root
+    {
+        let child = root * 2 + 1;
+        if child + 1 < end {
+            if compare(vec_at(xs, child), vec_at(xs, child + 1)) == Ordering::Less {
+                child = child + 1;
+            }
+        }
+        if compare(vec_at(xs, root), vec_at(xs, child)) != Ordering::Less { ret; }
+        vec_swap(xs, root, child);
+        root = child;
+    }
+}
+
+impl<T: Copy> Vec<T> {
+    pub fn filter<F: Fn(view T) -> bool eff { mem }>(view self, f: F) -> Vec<T>
+        ens ret.len >= 0 && ret.len <= self.len
+        eff { mem }
+    {
+        let n = vec_len(self);
+        let out: Vec<T> = vec_new();
+        let i = 0;
+        while i < n
+            inv i >= 0 && i <= n && n == self.len && out.len >= 0 && out.len <= i
+            dec n - i
+        {
+            if f(vec_at(self, i)) { vec_push(out, vec_get(self, i)); }
+            i = i + 1;
+        }
+        ret out;
+    }
+}
+
+impl Vec<i64> {
+    pub fn sort(inout self)
+        ens self.len == old(self.len) && self.cap >= old(self.cap)
+        eff { mem }
+    {
+        self.sort_by(|a, b| cmp_i64(a, b));
+    }
+}
+
+impl Vec<u64> {
+    pub fn sort(inout self)
+        ens self.len == old(self.len) && self.cap >= old(self.cap)
+        eff { mem }
+    {
+        self.sort_by(|a, b| cmp_u64(a, b));
+    }
+}
+
 impl<T> Vec<T> {
+    pub fn map<U, F: Fn(view T) -> U eff { mem }>(view self, f: F) -> Vec<U>
+        ens ret.len == self.len
+        eff { mem }
+    {
+        let n = vec_len(self);
+        let out: Vec<U> = vec_new();
+        let i = 0;
+        while i < n
+            inv i >= 0 && i <= n && n == self.len && out.len == i
+            dec n - i
+        {
+            let item: U = f(vec_at(self, i));
+            vec_push(out, item);
+            i = i + 1;
+        }
+        ret out;
+    }
+
+    pub fn fold<A, F: Fn(own A, view T) -> A eff { mem }>(view self, own seed: A, f: F) -> A
+        eff { mem }
+    {
+        let n = vec_len(self);
+        let i = 0;
+        while i < n
+            inv i >= 0 && i <= n && n == self.len
+            dec n - i
+        {
+            seed = f(seed, vec_at(self, i));
+            i = i + 1;
+        }
+        ret seed;
+    }
+
+    pub fn retain<F: Fn(view T) -> bool eff { mem }>(inout self, f: F)
+        ens self.len >= 0 && self.len <= old(self.len) && self.cap >= old(self.cap)
+        eff { mem }
+    {
+        let n = vec_len(self);
+        let capacity = self.buf.cap;
+        let kept = 0;
+        let i = 0;
+        while i < n
+            inv kept >= 0 && kept <= i && i <= n && n == self.len && capacity <= self.cap
+            dec n - i
+        {
+            if f(vec_at(self, i)) {
+                if kept < i { vec_swap(self, kept, i); }
+                kept = kept + 1;
+            }
+            i = i + 1;
+        }
+        while self.buf.init > kept
+            inv self.len >= kept && self.len <= n && kept >= 0 && capacity <= self.cap
+            dec self.len - kept
+        {
+            let removed: T = rawbuf_pop(self.buf);
+        }
+    }
+
+    pub fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)
+        ens self.len == old(self.len) && self.cap >= old(self.cap)
+        eff { mem }
+    {
+        let n = vec_len(self);
+        let capacity = self.buf.cap;
+        let start = n / 2;
+        while start > 0
+            inv start >= 0 && start <= n && n == self.len && capacity <= self.cap
+            dec start
+        {
+            start = start - 1;
+            vec_sift_down(self, start, n, compare);
+        }
+        let end = n;
+        while end > 1
+            inv end >= 0 && end <= n && n == self.len && capacity <= self.cap
+            dec end
+        {
+            end = end - 1;
+            vec_swap(self, 0, end);
+            vec_sift_down(self, 0, end, compare);
+        }
+    }
+
     pub fn len(view self) -> i64
         ens ret == self.len && ret >= 0 && ret <= 268435456
     {
@@ -1067,6 +1338,24 @@ impl<T> Vec<T> {
 }
 
 impl String {
+    pub fn contains(view self, view needle: Slice<u8>) -> bool
+        eff { mem }
+    {
+        ret text_contains(string_as_slice(self), needle);
+    }
+
+    pub fn trim(view self) -> Result<String, i64>
+        eff { mem }
+    {
+        ret text_trim(string_as_slice(self));
+    }
+
+    pub fn split(view self, view delimiter: Slice<u8>) -> Result<Vec<String>, i64>
+        eff { mem }
+    {
+        ret text_split(string_as_slice(self), delimiter);
+    }
+
     pub fn len(view self) -> i64
         ens ret == self.len && ret >= 0 && ret <= 268435456
     {
@@ -1162,6 +1451,19 @@ impl<V> HashMap<i64, V> {
         ret map_insert_i64(self, k, val);
     }
 
+    pub fn get_or_insert_i64(inout self, k: i64, own fallback: V) -> i64
+        ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens ret >= 0 && ret < self.len
+        ens self.len == old(self.len) || ret == self.len - 1
+        eff { mem }
+    {
+        let h = hash_i64(k);
+        let i = map_probe_i64(self, k, h, false);
+        if i >= 0 { ret i; }
+        map_append_i64(self, h, k, fallback);
+        ret self.table.init - 1;
+    }
+
     pub fn get_i64(view self, k: i64) -> Option<V>
         eff { mem }
     {
@@ -1191,6 +1493,19 @@ impl<V> HashMap<u64, V> {
         ret map_insert_u64(self, k, val);
     }
 
+    pub fn get_or_insert_u64(inout self, k: u64, own fallback: V) -> i64
+        ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens ret >= 0 && ret < self.len
+        ens self.len == old(self.len) || ret == self.len - 1
+        eff { mem }
+    {
+        let h = map_hash_u64(k);
+        let i = map_probe_u64(self, k, h, false);
+        if i >= 0 { ret i; }
+        map_append_u64(self, h, k, fallback);
+        ret self.table.init - 1;
+    }
+
     pub fn get_u64(view self, k: u64) -> Option<V>
         eff { mem }
     {
@@ -1218,6 +1533,19 @@ impl<V> HashMap<String, V> {
         eff { mem }
     {
         ret map_insert_str(self, k, val);
+    }
+
+    pub fn get_or_insert_str(inout self, own k: String, own fallback: V) -> i64
+        ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens ret >= 0 && ret < self.len
+        ens self.len == old(self.len) || ret == self.len - 1
+        eff { mem }
+    {
+        let h = hash_bytes(string_as_slice(k));
+        let i = map_probe_str(self, string_as_slice(k), h, false);
+        if i >= 0 { ret i; }
+        map_append_str(self, h, k, fallback);
+        ret self.table.init - 1;
     }
 
     pub fn get_str(view self, view k: Slice<u8>) -> Option<V>
@@ -1263,6 +1591,10 @@ fn verify_instances() eff { mem } {
 
     numbers.reserve(4);
     numbers.push(1);
+    let mapped: Vec<i64> = numbers.map(|x| wrapping_add(x, 1));
+    let filtered: Vec<i64> = mapped.filter(|x| x > 0);
+    filtered.retain(|x| x != 0);
+    let sum: i64 = filtered.fold(0, |a, x| wrapping_add(a, x));
     numbers.insert(0, 2);
     let length: i64 = numbers.len();
     let maybe_first: Option<i64> = numbers.try_get(0);
@@ -1313,6 +1645,7 @@ fn verify_instances() eff { mem } {
     vec_clear(rows);
 
     let by_int: HashMap<i64, String> = map_new::<i64, String>();
+    let first_int = by_int.get_or_insert_i64(1, string_new());
     let a: Option<String> = map_insert_i64(by_int, 1, string_new());
     let b: i64 = map_find_i64(by_int, 1);
     let c: bool = map_contains_i64(by_int, 1);
@@ -1337,6 +1670,7 @@ fn verify_instances() eff { mem } {
     ints.clear();
 
     let by_u: HashMap<u64, i64> = map_new::<u64, i64>();
+    let first_unsigned = by_u.get_or_insert_u64(1, 2);
     let h: Option<i64> = map_insert_u64(by_u, 1, 2);
     let i: Option<i64> = map_get_u64(by_u, 1);
     let j: bool = map_contains_u64(by_u, 1);
@@ -1347,6 +1681,7 @@ fn verify_instances() eff { mem } {
     let removed_unsigned: Option<i64> = by_u.remove_u64(2);
 
     let by_str: HashMap<String, Vec<i64>> = map_new::<String, Vec<i64>>();
+    let first_string = by_str.get_or_insert_str(string_new(), old_row_new());
     let l: Option<Vec<i64>> = map_insert_str(by_str, string_new(), old_row_new());
     let n: i64 = map_find_str(by_str, slice.from_str("a"));
     let o: bool = map_contains_str(by_str, slice.from_str("a"));

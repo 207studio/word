@@ -1,0 +1,67 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+pub extern "C" fn bench_input(value: i64) -> i64
+    ens ret == value
+{
+    ret value;
+}
+
+fn query(view doc: Document) -> i64 eff { mem } {
+    let events = option_unwrap_or(get(doc, root(doc), slice.from_str("events")), -1);
+    let event = option_unwrap_or(at(doc, events, 1), -1);
+    let label = option_unwrap_or(get(doc, event, slice.from_str("label")), -1);
+    match string_value(doc, label) {
+        Option::Some(value) => { ret hash_bytes(value.as_slice()); }
+        Option::None => { ret 0; }
+    }
+}
+
+fn roundtrip(view source: Slice<u8>) -> Result<i64, JsonError> eff { mem } {
+    let doc = parse(source, default_limits())?;
+    let before = query(doc);
+    let out = string_new();
+    write_into(out, doc);
+    let copy = parse(out.as_slice(), default_limits())?;
+    let after = query(copy);
+    if before != after || after == 0 {
+        ret Result::Err(JsonError { offset: 0, kind: -1 });
+    }
+    ret Result::Ok(wrapping_add(hash_bytes(out.as_slice()), after));
+}
+
+fn kernel(count: i64) -> Result<i64, JsonError>
+    req count >= 0
+    eff { mem }
+{
+    let i = 0;
+    let acc = 0;
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let h = roundtrip(slice.from_str("{\"events\":[{\"label\":\"init\",\"ms\":0},{\"label\":\"café\\nready\",\"ms\":12.5}],\"ok\":true,\"error\":null}"))?;
+        acc = wrapping_add(wrapping_mul(acc, 31), h);
+        i = i + 1;
+    }
+    ret Result::Ok(acc);
+}
+
+fn main() -> i64 eff { io, clock, mem } {
+    let count = bench_input(5000);
+    let start = clock.now_ns();
+    match kernel(count) {
+        Result::Ok(value) => {
+            let elapsed = wrapping_sub(clock.now_ns(), start);
+            io.println(value);
+            io.println(elapsed);
+            ret 0;
+        }
+        Result::Err(error) => {
+            io.println(error.kind);
+            io.println(error.offset);
+            ret 1;
+        }
+    }
+}

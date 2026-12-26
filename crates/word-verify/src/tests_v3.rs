@@ -380,6 +380,50 @@ fn buffers_owned_by_a_droppable_are_released_with_it() {
 }
 
 #[test]
+fn replacing_an_owned_loop_value_invalidates_only_the_previous_storage() {
+    let owner = buf("fn next(own b: Buf) -> Buf eff { mem } {
+            b.ptr = mem.realloc(b.ptr, 8, 8);
+            ret b;
+        }
+        fn run(own b: Buf) -> Buf eff { mem } {
+            let alias = b.ptr;
+            let i = 0;
+            while i < 3 inv i >= 0 && i <= 3 dec 3 - i {
+                b = next(b);
+                i = i + 1;
+            }
+            ret b;
+        }
+        fn main() eff { mem } {
+            let seed = Buf { ptr: mem.alloc(8) };
+            let b = run(seed);
+            let value = peek(b);
+        }");
+    ok(&owner);
+    rejects(
+        &owner
+            .replace(
+                "let b = run(seed);",
+                "let ptr = seed.ptr; let b = run(seed);",
+            )
+            .replace("peek(b)", "mem.load_i64(ptr, 0)"),
+        "E_USE_AFTER_FREE",
+    );
+    rejects(
+        &owner.replace("i = i + 1;", "let bad = mem.load_i64(alias, 0); i = i + 1;"),
+        "E_USE_AFTER_FREE",
+    );
+    rejects(
+        &owner.replace("b = next(b);", "let other = next(b);"),
+        "E_USE_AFTER_MOVE",
+    );
+    rejects(
+        &owner.replace("b.ptr = mem.realloc(b.ptr, 8, 8);", "mem.free(b.ptr, 8);"),
+        "E_USE_AFTER_FREE",
+    );
+}
+
+#[test]
 fn inout_arguments_must_not_alias() {
     let two = "fn g(inout a: i64, inout b: i64) {} ";
     rejects(

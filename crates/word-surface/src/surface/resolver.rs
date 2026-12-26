@@ -83,6 +83,7 @@ impl SurfaceResolver {
             bind_ty(&mut consts, &c.name, Some(c.ty.clone()));
         }
         Self {
+            static_calls: None,
             structs,
             enums,
             ifaces,

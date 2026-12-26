@@ -14,6 +14,18 @@ use flow::{Flow, Local};
 type Effects = BTreeSet<String>;
 type Parameter = (String, usize);
 
+fn visible_effects(
+    policy: &word_cap::CrateCapPolicy,
+    caller: &str,
+    effects: &word_cap::FnEffects,
+) -> Effects {
+    effects
+        .keys()
+        .filter(|source| !policy.hides(caller, &source.origin, &source.effect))
+        .map(|source| source.effect.clone())
+        .collect()
+}
+
 fn error(span: Span, message: &str) -> String {
     format!(
         "line {}:{}: {message} [file_id={}]",
@@ -63,6 +75,7 @@ impl Obligations {
 }
 
 struct Context<'a> {
+    policy: &'a word_cap::CrateCapPolicy,
     defs: word_hir::DefTable,
     functions: HashMap<String, &'a FnDecl>,
     table: TypeTable<'a>,
@@ -87,6 +100,13 @@ pub fn check_closures(program: &Program) -> Result<(), String> {
 }
 
 pub fn checked_closure_plan(program: &Program) -> Result<word_hir::Elaboration, String> {
+    checked_closure_plan_with_policy(program, &word_cap::CrateCapPolicy::unrestricted())
+}
+
+pub fn checked_closure_plan_with_policy(
+    program: &Program,
+    policy: &word_cap::CrateCapPolicy,
+) -> Result<word_hir::Elaboration, String> {
     for c in &program.consts {
         if let Some(span) = flow::closure_site(&[], Some(&c.value)) {
             return Err(escape(span));
@@ -105,7 +125,13 @@ pub fn checked_closure_plan(program: &Program) -> Result<word_hir::Elaboration, 
     if targets.is_empty() {
         return Ok(word_hir::Elaboration::default());
     }
-    let elaboration = word_hir::plan_closures(program)?;
+    let (items, _) = word_cap::items::build(program);
+    let (_, effects) = items.effects(&policy.sealed, &policy.crate_name);
+    let elaboration = word_hir::plan_closures_with_effects(program, &|caller, decl| {
+        effects
+            .get(&fn_canonical_key(decl))
+            .map(|sources| visible_effects(policy, caller, sources))
+    })?;
     let mut plans = HashMap::<&str, HashMap<Span, &ClosurePlan>>::new();
     for plan in elaboration.closures.values() {
         plans
@@ -113,9 +139,8 @@ pub fn checked_closure_plan(program: &Program) -> Result<word_hir::Elaboration, 
             .or_default()
             .insert(plan.origin, plan);
     }
-    let (items, _) = word_cap::items::build(program);
-    let (_, effects) = items.effects(&BTreeMap::new(), "");
     let mut cx = Context {
+        policy,
         defs: word_hir::DefTable::from_program(program),
         functions: program
             .functions
@@ -143,7 +168,7 @@ pub fn checked_closure_plan(program: &Program) -> Result<word_hir::Elaboration, 
         check.function()?;
     }
     cx.obligations.check()?;
-    cx.proofs.verify(program)?;
+    cx.proofs.verify(program, policy)?;
     Ok(elaboration)
 }
 
@@ -215,7 +240,7 @@ impl Check<'_, '_> {
             .get(&key)
             .or_else(|| self.cx.effects.get(name))
         {
-            return effects.keys().map(|s| s.effect.clone()).collect();
+            return visible_effects(self.cx.policy, &self.owner.crate_name, effects);
         }
         intrinsic_required_effects(name)
             .iter()

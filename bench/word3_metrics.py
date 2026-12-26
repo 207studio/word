@@ -2102,10 +2102,227 @@ def closures(run, reference):
         print("closures", case, json.dumps(pair["closure"], sort_keys=True), flush=True)
 
 
+LIBRARY_TARGETS = ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64", "android-arm64", "ios-arm64", "wasm32")
+BAREMETAL = "baremetal-x64"
+NEW_LIBRARIES = ("std-fmt", "std-json", "std-path")
+LIBRARY_BASE = "988c18707b6d073001c308bc934530b18a90ad07"
+LIBRARY_EXAMPLES = ("collections", "fmt", "json", "path", "pipeline")
+
+
+def library_packages(target):
+    packages = ["std-core"]
+    if target != BAREMETAL:
+        packages.extend(("std-alloc", "std-collections", *NEW_LIBRARIES))
+        if target != "wasm32":
+            packages.extend(("std-fs", "std-net", "std-sync"))
+            if target != "windows-x64":
+                packages.append("std-os")
+    return sorted(packages)
+
+
+def library_inputs(run, suite):
+    folder = run.root / suite
+    std = folder / "std/word-std"
+    shutil.copytree(ROOT / "std/word-std", std, ignore=shutil.ignore_patterns("target", ".wordcache"))
+    (folder / "examples").mkdir()
+    for example in LIBRARY_EXAMPLES if suite == "libraries" else ["pipeline"]:
+        file = f"examples/{example}_test.word"
+        shutil.copyfile(ROOT / file, folder / file)
+    run.inputs[suite] = hashes(folder)
+    workspace = tomllib.loads((std / "Word.toml").read_text())["workspace"]
+    same(["crates/*"], workspace["members"], "std members")
+    same(["std-alloc"], workspace["trusted_seals"], "trusted seals")
+    crates = std / "crates"
+    names = library_packages("macos-arm64")
+    same(names, sorted(p.parent.name for p in crates.glob("*/Word.toml")), "std libraries")
+    for name in names:
+        manifest = tomllib.loads((crates / name / "Word.toml").read_text())
+        package = manifest["package"]
+        same([name, "lib", "src/lib.word"], [package[k] for k in ("name", "kind", "entry")], name)
+        targets = [t for t in (*LIBRARY_TARGETS, BAREMETAL) if name in library_packages(t)]
+        same(sorted(targets), sorted(package["targets"]), name + " targets")
+        same(["raw_mem"] if name == "std-alloc" else [], package.get("sealed_effects", []), name + " seals")
+        if name in NEW_LIBRARIES:
+            same(["std-collections", "std-core"], sorted(package["deps"]), name + " dependencies")
+            same(["mem"], package["allowed_effects"], name + " effects")
+            same({}, manifest.get("target", {}), name + " target overrides")
+    for part in ("Word.toml", "src/lib.word"):
+        allocator = f"std/word-std/crates/std-alloc/{part}"
+        same(digest(git("show", f"{LIBRARY_BASE}:{allocator}")), run.inputs[suite][allocator], "sealed allocator")
+    run.record(suite + "-manifest", {"packages": names, "trusted_seals": workspace["trusted_seals"],
+                                     "allocator_revision": LIBRARY_BASE})
+    return folder
+
+
+def library_audit(data, target):
+    same(["audit_ok", target, [], ["std-alloc"]],
+         [data[k] for k in ("status", "target", "violations", "raw_mem_crates")], "std audit")
+    same(library_packages("macos-arm64"), sorted(c["crate"] for c in data["crates"]), "audited packages")
+    seals = []
+    raw = []
+    ffi = []
+    for crate in data["crates"]:
+        name = crate["crate"]
+        same([], crate["violations"], name + " violations")
+        seals.extend((name, effect) for effect in crate["sealed"])
+        if "raw_mem" in crate["direct_effects"]:
+            raw.append(name)
+        if "ffi" in crate["direct_effects"]:
+            ffi.append(name)
+        for field in ("allowed_effects", "direct_effects", "transitive_effects"):
+            effects = set(crate[field])
+            require("ffi" not in effects and ("raw_mem" not in effects or name == "std-alloc"),
+                    "raw memory or FFI", (name, field, sorted(effects)))
+            if name in NEW_LIBRARIES or name == "std-collections":
+                same(["mem"], sorted(effects), name + " " + field)
+    same([("std-alloc", "raw_mem")], seals, "effect seals")
+    same(data["raw_mem_crates"], raw, "raw memory owners")
+    same([], ffi, "direct FFI")
+    return {"seals": seals, "raw_mem_crates": raw, "ffi_crates": ffi}
+
+
+def library_proof(data, target):
+    expected = library_packages(target)
+    require(data["warnings"] == [], target + " verification warnings", data["warnings"])
+    same(["proven", target, 1, 0, [], len(expected)],
+         [data[k] for k in ("status", "target", "jobs", "cache_hits", "diagnostics", "crates_verified")],
+         target + " verification")
+    same(expected, sorted(c["crate"] for c in data["crates"]), target + " verified packages")
+    same(data["functions_verified"], sum(c["functions_verified"] for c in data["crates"]), target + " functions")
+    for crate in data["crates"]:
+        require(crate["functions_verified"] > 0 and crate["proven_obligations"] > 0
+                and crate["cache_hits"] == 0 and crate["diagnostics"] == [], "library proof", crate["crate"])
+
+
+def library_workspace(run, folder, target):
+    flag = "--target=" + target
+    label = folder.name + "-" + target
+    audit = run.agent(label + "-audit", "ws", "audit", "std/word-std", flag, cwd=folder)
+    capabilities = library_audit(audit, target)
+    proof = run.agent(label, "ws", "verify", "std/word-std", flag, "--no-cache", "--jobs=1", cwd=folder)
+    library_proof(proof, target)
+    if target != BAREMETAL:
+        app = run.agent(label + "-pipeline", "verify", "examples/pipeline_test.word", STD, flag, "--no-cache", cwd=folder)
+        same(["proven", target, []], [app["status"], app["target"], app["warnings"]], label + " pipeline")
+        require(app["functions"] > 0 and app["proven_obligations"] > 0, "pipeline proof", target)
+    run.counters[label] = {"packages": proof["crates_verified"], "functions": proof["functions_verified"],
+                           "workspace_audit": capabilities}
+    print(label, json.dumps(run.counters[label], sort_keys=True), flush=True)
+
+
+def library_targets(run, reference):
+    folder = library_inputs(run, "library-targets")
+    for target in (*LIBRARY_TARGETS, BAREMETAL):
+        library_workspace(run, folder, target)
+
+
+def parser_graph(ir):
+    graph = {}
+    for name, body in re.findall(r"^(?:pub )?fn @([^ (]+)\([^\n]*\{\n(.*?)^\}", ir, re.M | re.S):
+        graph[name] = set(re.findall(r"\bcall @([^ (]+)\(", body))
+    pending = ["std_json__parse"]
+    reachable = {}
+    while pending:
+        name = pending.pop()
+        if name not in reachable:
+            require(name in graph, "missing parser IR", name)
+            reachable[name] = graph[name]
+            pending.extend(sorted(graph[name]))
+    try:
+        return sorted(graphlib.TopologicalSorter(reachable).static_order())
+    except graphlib.CycleError as error:
+        raise Gate("recursive JSON parser", error.args[1]) from error
+
+
+def library_interp(run, folder, label, file, budget):
+    code, out, err = run.command(label, run.wordc, "run", "--interp", "--leak-check", "--format=agent",
+                                 f"--steps={budget}", f"--target={TARGET}", STD, file, exits=(0, 4), cwd=folder)
+    if code == 4:
+        error = json.loads(out)
+        same(["E_INTERP", f"interpreter: step budget ({budget}) exceeded"],
+             [error["code"], error["message"]], label)
+        return False
+    same(["live_heap_blocks=0"], err.splitlines(), label + " heap")
+    return True
+
+
+def parser_sample(run, folder, count):
+    keys = {f"prefix{i:04x}": [1, 2, 3] for i in range(count)}
+    data = json.dumps(keys, separators=(",", ":"))
+    file = f"parser-{count}.word"
+    source = f"""use std_core::*;
+use std_collections::*;
+use std_json::*;
+fn main() -> i64 eff {{ mem }} {{
+    match parse(slice.from_str({json.dumps(data)}), default_limits()) {{
+        Result::Err(error) => {{ ret 1; }}
+        Result::Ok(doc) => {{
+            let node = option_unwrap_or(get(doc, root(doc), slice.from_str("prefix{count - 1:04x}")), -1);
+            if option_is_none(at(doc, node, 2)) {{ ret 2; }}
+            ret 0;
+        }}
+    }}
+}}
+"""
+    (folder / file).write_text(source)
+    run.inputs[file] = digest(source.encode())
+    return file, len(data)
+
+
+def parser_scaling(run, folder):
+    file, size = parser_sample(run, folder, 32)
+    _, ir, _ = run.command("json-ir", run.wordc, "ir", file, "--no-opt", f"--target={TARGET}", STD, cwd=folder)
+    run.record("json-acyclic", parser_graph(ir))
+    low, high = 0, size * 1024
+    while not library_interp(run, folder, "json-calibrate", file, high):
+        low, high = high, high * 2
+        require(high <= 65536 * size, "parser calibration", low)
+    while 8 * (high - low) > high:
+        mid = (low + high) // 2
+        if library_interp(run, folder, "json-calibrate", file, mid):
+            high = mid
+        else:
+            low = mid
+    samples = [{"keys": 32, "bytes": size, "steps_above": low, "steps_at_most": high}]
+    for count in (128, 512):
+        file, length = parser_sample(run, folder, count)
+        budget = 5 * low * length // (4 * size)
+        require(library_interp(run, folder, f"json-{count}", file, budget), "parser scaling", (length, budget))
+        samples.append({"keys": count, "bytes": length, "steps_at_most": budget})
+    run.record("json-scaling", samples)
+    run.counters["json-scaling"] = samples
+    print("json-scaling", json.dumps(samples), flush=True)
+
+
+def libraries(run, reference):
+    folder = library_inputs(run, "libraries")
+    library_workspace(run, folder, TARGET)
+    for name in LIBRARY_EXAMPLES:
+        file = f"examples/{name}_test.word"
+        result = run.agent(f"library-{name}", "test", file, STD, "--release", cwd=folder)
+        selected(result)
+        require(library_interp(run, folder, f"{name}-cleanup", file, 100_000_000), "library cleanup", file)
+        run.record(f"{name}-live-heap-blocks", 0)
+        run.counters[f"{name}-tests"] = result["passed"]
+        if name == "pipeline":
+            same(["test_pipeline_eof", "test_pipeline_invalid_path", "test_pipeline_success"],
+                 sorted(t["name"] for t in result["tests"]), "pipeline cases")
+    parser_scaling(run, folder)
+    if "loop-replay" not in run.counters:
+        stage_two(loop_replay, run, reference)
+    counts = run.counters["loop-replay"]
+    same(118, counts["clauses"], "Stage 0 clauses")
+    require(counts["removed"] >= 112, "frozen loop replay", counts)
+
+
+LIBRARY_SUITES = {"libraries": libraries, "library-targets": library_targets}
+
+
 STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": shared_hir, "origins": origins,
               "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
-              **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()}}
+              **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()},
+              **LIBRARY_SUITES}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
@@ -2128,7 +2345,7 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if (args.suite in LOOP_SUITES or args.suite in RANGE_SUITES or args.suite == "closures") and not args.wordc:
+    if args.suite in (*LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE:

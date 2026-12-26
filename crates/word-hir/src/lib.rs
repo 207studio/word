@@ -19,7 +19,7 @@ mod typeck;
 mod types;
 mod visit;
 
-pub use build::{build_hir, plan_closures, plan_tries, TryPlans};
+pub use build::{build_hir, plan_closures, plan_closures_with_effects, plan_tries, TryPlans};
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{

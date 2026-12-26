@@ -1,0 +1,574 @@
+use std_core::*;
+use std_collections::*;
+
+pub struct Limits {
+    max_bytes: i64,
+    max_depth: i64,
+    max_tokens: i64
+}
+
+pub fn default_limits() -> Limits {
+    ret Limits { max_bytes: 8388608, max_depth: 256, max_tokens: 1048576 };
+}
+
+pub struct JsonError {
+    offset: i64,
+    kind: i64
+}
+
+pub const JSON_SYNTAX: i64 = 1;
+pub const JSON_UTF8: i64 = 2;
+pub const JSON_ESCAPE: i64 = 3;
+pub const JSON_DUPLICATE: i64 = 4;
+pub const JSON_TRAILING: i64 = 5;
+pub const JSON_BYTES: i64 = 6;
+pub const JSON_DEPTH: i64 = 7;
+pub const JSON_TOKENS: i64 = 8;
+pub const JSON_CAPACITY: i64 = 9;
+
+const BUFFER_BYTES: i64 = 268435456;
+
+const OBJECT: i64 = 1;
+const ARRAY: i64 = 2;
+const TEXT: i64 = 3;
+const NUMBER: i64 = 4;
+const BOOLEAN: i64 = 5;
+const NULL_VALUE: i64 = 6;
+
+pub struct Node {
+    kind: i64,
+    start: i64,
+    end: i64,
+    first_edge: i64,
+    child_count: i64
+}
+
+pub struct Edge {
+    key_start: i64,
+    key_end: i64,
+    value: i64
+}
+
+pub opaque struct Document {
+    bytes: String,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    root: i64
+}
+
+pub fn root(view doc: Document) -> i64 {
+    ret doc.root;
+}
+
+pub fn write_into(inout dst: String, view doc: Document) eff { mem } {
+    dst.push_str(doc.bytes.as_slice());
+}
+
+fn peek(view bytes: Slice<u8>, pos: i64) -> i64
+    ens ret >= -1 && ret <= 255
+    ens ret == -1 || (pos >= 0 && pos < slice.len(bytes))
+{
+    if pos < 0 || pos >= slice.len(bytes) { ret -1; }
+    ret slice.load_u8(bytes, pos) as i64;
+}
+
+fn skip_space(view bytes: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start <= slice.len(bytes)
+    ens ret >= start && ret <= slice.len(bytes)
+{
+    let pos = start;
+    while pos < slice.len(bytes)
+        inv pos >= start && pos <= slice.len(bytes)
+        dec slice.len(bytes) - pos
+    {
+        let b = peek(bytes, pos);
+        if b != 32 && b != 9 && b != 10 && b != 13 { ret pos; }
+        pos = pos + 1;
+    }
+    ret pos;
+}
+
+fn digit(b: i64) -> bool {
+    ret b >= 48 && b <= 57;
+}
+
+fn digits(view bytes: Slice<u8>, start: i64) -> i64
+    req start >= 0 && start <= slice.len(bytes)
+    ens ret >= start && ret <= slice.len(bytes)
+{
+    let pos = start;
+    while pos < slice.len(bytes)
+        inv pos >= start && pos <= slice.len(bytes)
+        dec slice.len(bytes) - pos
+    {
+        if digit(peek(bytes, pos)) == false { ret pos; }
+        pos = pos + 1;
+    }
+    ret pos;
+}
+
+fn scan_number(view bytes: Slice<u8>, inout pos: i64) -> bool
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+{
+    if peek(bytes, pos) == 45 { pos = pos + 1; }
+    if peek(bytes, pos) == 48 {
+        pos = pos + 1;
+        if digit(peek(bytes, pos)) { ret false; }
+    } else {
+        let first = pos;
+        pos = digits(bytes, first);
+        if pos == first { ret false; }
+    }
+    if peek(bytes, pos) == 46 {
+        let fraction = pos + 1;
+        pos = digits(bytes, fraction);
+        if pos == fraction { ret false; }
+    }
+    ret scan_exponent(bytes, pos);
+}
+
+fn scan_exponent(view bytes: Slice<u8>, inout pos: i64) -> bool
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+{
+    let exp = peek(bytes, pos);
+    if exp == 101 || exp == 69 {
+        pos = pos + 1;
+        let sign = peek(bytes, pos);
+        if sign == 43 || sign == 45 { pos = pos + 1; }
+        let exponent = pos;
+        pos = digits(bytes, exponent);
+        if pos == exponent { ret false; }
+    }
+    ret true;
+}
+
+fn literal(view bytes: Slice<u8>, inout pos: i64, view expected: Slice<u8>) -> bool
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+{
+    let start = pos;
+    let i = 0;
+    while i < slice.len(expected)
+        inv i >= 0 && i <= slice.len(expected) && pos >= start && pos <= slice.len(bytes)
+        dec slice.len(expected) - i
+    {
+        if pos >= slice.len(bytes) || peek(bytes, pos) != peek(expected, i) { ret false; }
+        pos = pos + 1;
+        i = i + 1;
+    }
+    ret true;
+}
+
+fn hex_digit(b: i64) -> i64
+    ens ret >= -1 && ret <= 15
+{
+    if b >= 48 && b <= 57 { ret b - 48; }
+    if b >= 65 && b <= 70 { ret b - 55; }
+    if b >= 97 && b <= 102 { ret b - 87; }
+    ret -1;
+}
+
+fn code_unit(view bytes: Slice<u8>, inout pos: i64) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    ens ret >= -1 && ret <= 65535
+{
+    let start = pos;
+    let value = 0;
+    let i = 0;
+    while i < 4
+        inv i >= 0 && i <= 4 && pos >= start && pos <= slice.len(bytes) && value >= 0 && value <= 65535
+        dec 4 - i
+    {
+        if pos >= slice.len(bytes) || value > 4095 { ret -1; }
+        let d = hex_digit(peek(bytes, pos));
+        if d < 0 { ret -1; }
+        value = value * 16 + d;
+        pos = pos + 1;
+        i = i + 1;
+    }
+    ret value;
+}
+
+fn escape(view bytes: Slice<u8>, inout pos: i64) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    ens ret >= -1 && ret <= 1114111
+{
+    let b = peek(bytes, pos);
+    if b == 34 || b == 92 || b == 47 {
+        pos = pos + 1;
+        ret b;
+    }
+    if b == 98 { pos = pos + 1; ret 8; }
+    if b == 102 { pos = pos + 1; ret 12; }
+    if b == 110 { pos = pos + 1; ret 10; }
+    if b == 114 { pos = pos + 1; ret 13; }
+    if b == 116 { pos = pos + 1; ret 9; }
+    if b != 117 { ret -1; }
+    pos = pos + 1;
+    let high = code_unit(bytes, pos);
+    if high < 55296 || high > 57343 { ret high; }
+    if high > 56319 || peek(bytes, pos) != 92 { ret -1; }
+    pos = pos + 1;
+    if peek(bytes, pos) != 117 { ret -1; }
+    pos = pos + 1;
+    let low = code_unit(bytes, pos);
+    if low < 56320 || low > 57343 { ret -1; }
+    ret 65536 + (high - 55296) * 1024 + (low - 56320);
+}
+
+fn push_scalar(inout dst: String, cp: i64)
+    req cp >= 0 && cp <= 1114111
+    eff { mem }
+{
+    if cp < 128 {
+        dst.push_byte(cp as u8);
+        ret;
+    }
+    if cp < 2048 {
+        dst.push_byte((192 + cp / 64) as u8);
+    } else {
+        if cp < 65536 {
+            dst.push_byte((224 + cp / 4096) as u8);
+        } else {
+            dst.push_byte((240 + cp / 262144) as u8);
+            dst.push_byte((128 + cp / 4096 % 64) as u8);
+        }
+        dst.push_byte((128 + cp / 64 % 64) as u8);
+    }
+    dst.push_byte((128 + cp % 64) as u8);
+}
+
+fn scan_string(view bytes: Slice<u8>, inout pos: i64, inout dst: String, decode: bool) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    let start = pos;
+    if peek(bytes, pos) != 34 { ret JSON_SYNTAX; }
+    pos = pos + 1;
+    while pos < slice.len(bytes)
+        inv pos >= start && pos <= slice.len(bytes)
+        dec slice.len(bytes) - pos
+    {
+        let b = peek(bytes, pos);
+        if b < 32 { ret JSON_SYNTAX; }
+        pos = pos + 1;
+        if b == 34 { ret 0; }
+        if b == 92 {
+            let cp = escape(bytes, pos);
+            if cp < 0 { ret JSON_ESCAPE; }
+            if decode { push_scalar(dst, cp); }
+        } else {
+            if decode { dst.push_byte(b as u8); }
+        }
+    }
+    ret JSON_SYNTAX;
+}
+
+fn decode_range(view bytes: Slice<u8>, start: i64, end: i64, inout dst: String) -> bool eff { mem } {
+    if start < 0 || start >= end || end > slice.len(bytes) { ret false; }
+    let pos = start;
+    let err = scan_string(slice.sub(bytes, 0, end), pos, dst, true);
+    ret err == 0 && pos == end;
+}
+
+pub fn string_value(view doc: Document, index: i64) -> Option<String> eff { mem } {
+    if index < 0 || index >= doc.nodes.len() { ret Option::None; }
+    let node = doc.nodes.get(index);
+    if node.kind != TEXT { ret Option::None; }
+    let value = string_new();
+    if decode_range(doc.bytes.as_slice(), node.start, node.end, value) {
+        ret Option::Some(value);
+    }
+    ret Option::None;
+}
+
+pub fn at(view doc: Document, parent: i64, index: i64) -> Option<i64> eff { mem } {
+    if parent < 0 || parent >= doc.nodes.len() { ret Option::None; }
+    let node = doc.nodes.get(parent);
+    if node.kind != ARRAY || index < 0 || index >= node.child_count { ret Option::None; }
+    let total = doc.edges.len();
+    if node.first_edge < 0 || node.first_edge > total || index >= total - node.first_edge { ret Option::None; }
+    let edge = doc.edges.get(node.first_edge + index);
+    ret Option::Some(edge.value);
+}
+
+pub fn get(view doc: Document, parent: i64, view key: Slice<u8>) -> Option<i64> eff { mem } {
+    if parent < 0 || parent >= doc.nodes.len() { ret Option::None; }
+    let node = doc.nodes.get(parent);
+    if node.kind != OBJECT { ret Option::None; }
+    let total = doc.edges.len();
+    let i = node.first_edge;
+    if i < 0 || i > total || node.child_count < 0 || node.child_count > total - i { ret Option::None; }
+    let end = i + node.child_count;
+    let name = string_new();
+    while i < end
+        inv i >= 0 && i <= end && end <= doc.edges.len
+        dec end - i
+    {
+        let edge = doc.edges.get(i);
+        name.clear();
+        if decode_range(doc.bytes.as_slice(), edge.key_start, edge.key_end, name) {
+            if name.eq_bytes(key) { ret Option::Some(edge.value); }
+        }
+        i = i + 1;
+    }
+    ret Option::None;
+}
+
+struct KeyBranch {
+    child: i32,
+    sibling: i32,
+    label: u8,
+    terminal: bool
+}
+
+fn key_child(inout trie: Vec<KeyBranch>, parent: i64, label: u8) -> i64 eff { mem } {
+    let count = trie.len();
+    if parent < 0 || parent >= count { ret -1; }
+    let branch = trie.get(parent);
+    let next = branch.child as i64;
+    let remaining = 256;
+    while remaining > 0
+        inv remaining >= 0 && remaining <= 256 && parent >= 0 && parent < trie.len
+        dec remaining
+    {
+        if next < 0 || next >= trie.len() { break; }
+        let entry = trie.get(next);
+        if entry.label == label { ret next; }
+        next = entry.sibling as i64;
+        remaining = remaining - 1;
+    }
+    if count >= BUFFER_BYTES / mem.size_of::<KeyBranch>() { ret -1; }
+    trie.push(KeyBranch { label: label, child: -1, sibling: branch.child, terminal: false });
+    branch.child = count as i32;
+    trie.set(parent, branch);
+    ret count;
+}
+
+fn insert_key(inout trie: Vec<KeyBranch>, first: i64, view name: Slice<u8>) -> i64 eff { mem } {
+    let cursor = first;
+    let i = 0;
+    while i < slice.len(name)
+        inv i >= 0 && i <= slice.len(name)
+        dec slice.len(name) - i
+    {
+        cursor = key_child(trie, cursor, slice.load_u8(name, i));
+        if cursor < 0 { ret JSON_CAPACITY; }
+        i = i + 1;
+    }
+    if cursor < 0 || cursor >= trie.len() { ret JSON_CAPACITY; }
+    let end = trie.get(cursor);
+    if end.terminal { ret JSON_DUPLICATE; }
+    end.terminal = true;
+    trie.set(cursor, end);
+    ret 0;
+}
+
+struct Frame {
+    parent: i64,
+    first_pending: i64,
+    key_root: i64
+}
+
+struct Parser {
+    stack: Vec<Frame>,
+    pending: Vec<Edge>,
+    keys: Vec<KeyBranch>,
+    tokens: i64
+}
+
+fn close_container(inout doc: Document, inout parser: Parser, frame: Frame, end: i64) -> i64 eff { mem } {
+    if frame.parent < 0 || frame.parent >= doc.nodes.len() { ret JSON_SYNTAX; }
+    let node = doc.nodes.get(frame.parent);
+    let count = parser.pending.len();
+    let i = frame.first_pending;
+    if i < 0 || i > count { ret JSON_SYNTAX; }
+    node.end = end;
+    node.first_edge = doc.edges.len();
+    node.child_count = count - i;
+    doc.nodes.set(frame.parent, node);
+    while i < count
+        inv i >= 0 && i <= count && count == parser.pending.len
+        dec count - i
+    {
+        let edge = parser.pending.get(i);
+        doc.edges.push(edge);
+        i = i + 1;
+    }
+    while parser.pending.len() > frame.first_pending
+        inv parser.pending.len >= 0 && frame.first_pending >= 0
+        dec parser.pending.len
+    {
+        let previous = parser.pending.pop();
+    }
+    if frame.key_root >= 0 {
+        while parser.keys.len() > frame.key_root
+            inv parser.keys.len >= 0 && frame.key_root >= 0
+            dec parser.keys.len
+        {
+            let key = parser.keys.pop();
+        }
+    }
+    let closed = parser.stack.pop();
+    ret 0;
+}
+
+fn scan_value(view bytes: Slice<u8>, inout pos: i64) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    let b = peek(bytes, pos);
+    if b == 123 { pos = pos + 1; ret OBJECT; }
+    if b == 91 { pos = pos + 1; ret ARRAY; }
+    if b == 34 {
+        let unused = string_new();
+        let err = scan_string(bytes, pos, unused, false);
+        if err == JSON_ESCAPE { ret -JSON_ESCAPE; }
+        if err != 0 { ret -JSON_SYNTAX; }
+        ret TEXT;
+    }
+    if b == 116 {
+        if literal(bytes, pos, slice.from_str("true")) { ret BOOLEAN; }
+        ret -JSON_SYNTAX;
+    }
+    if b == 102 {
+        if literal(bytes, pos, slice.from_str("false")) { ret BOOLEAN; }
+        ret -JSON_SYNTAX;
+    }
+    if b == 110 {
+        if literal(bytes, pos, slice.from_str("null")) { ret NULL_VALUE; }
+        ret -JSON_SYNTAX;
+    }
+    if scan_number(bytes, pos) { ret NUMBER; }
+    ret -JSON_SYNTAX;
+}
+
+fn take_token(inout parser: Parser, limit: i64) -> bool {
+    if parser.tokens >= limit { ret false; }
+    parser.tokens = parser.tokens + 1;
+    ret true;
+}
+
+fn read_member(view bytes: Slice<u8>, inout pos: i64, inout parser: Parser, key_root: i64, max_tokens: i64, inout edge: Edge) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    if key_root < 0 { ret 0; }
+    if take_token(parser, max_tokens) == false { ret JSON_TOKENS; }
+    edge.key_start = pos;
+    let key = string_new();
+    let err = scan_string(bytes, pos, key, true);
+    if err != 0 { ret err; }
+    edge.key_end = pos;
+    let inserted = insert_key(parser.keys, key_root, key.as_slice());
+    if inserted != 0 {
+        pos = edge.key_start;
+        ret inserted;
+    }
+    pos = skip_space(bytes, pos);
+    if peek(bytes, pos) != 58 { ret JSON_SYNTAX; }
+    pos = skip_space(bytes, pos + 1);
+    ret 0;
+}
+
+fn step(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: Document, inout parser: Parser) -> i64
+    req pos >= 0 && pos < slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    let depth = parser.stack.len();
+    let index = doc.nodes.len();
+    let edge = Edge { key_start: 0, key_end: 0, value: index };
+    if depth == 0 {
+        if index > 0 { ret JSON_TRAILING; }
+        ret read_value(bytes, pos, limits, doc, parser, edge);
+    }
+    let frame = parser.stack.get(depth - 1);
+    let b = peek(bytes, pos);
+    if (frame.key_root >= 0 && b == 125) || (frame.key_root < 0 && b == 93) {
+        pos = pos + 1;
+        ret close_container(doc, parser, frame, pos);
+    }
+    if parser.pending.len() > frame.first_pending {
+        if b != 44 { ret JSON_SYNTAX; }
+        pos = skip_space(bytes, pos + 1);
+    }
+    let err = read_member(bytes, pos, parser, frame.key_root, limits.max_tokens, edge);
+    if err != 0 { ret err; }
+    ret read_value(bytes, pos, limits, doc, parser, edge);
+}
+
+fn read_value(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: Document, inout parser: Parser, edge: Edge) -> i64
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    let depth = parser.stack.len();
+    let index = edge.value;
+    if pos >= slice.len(bytes) { ret JSON_SYNTAX; }
+    if take_token(parser, limits.max_tokens) == false { ret JSON_TOKENS; }
+    if index >= BUFFER_BYTES / mem.size_of::<Node>() { ret JSON_CAPACITY; }
+    let start = pos;
+    let kind = scan_value(bytes, pos);
+    if kind == -JSON_ESCAPE { ret JSON_ESCAPE; }
+    if kind < 0 { ret JSON_SYNTAX; }
+    if kind == ARRAY || kind == OBJECT {
+        if depth >= limits.max_depth {
+            pos = start;
+            ret JSON_DEPTH;
+        }
+    }
+    doc.nodes.push(Node { kind: kind, start: start, end: pos, first_edge: 0, child_count: 0 });
+    if depth > 0 {
+        parser.pending.push(edge);
+    }
+    if kind == ARRAY || kind == OBJECT {
+        let first = parser.pending.len();
+        let key_root = -1;
+        if kind == OBJECT {
+            key_root = parser.keys.len();
+            if key_root >= BUFFER_BYTES / mem.size_of::<KeyBranch>() { ret JSON_CAPACITY; }
+            parser.keys.push(KeyBranch { label: 0, child: -1, sibling: -1, terminal: false });
+        }
+        parser.stack.push(Frame { parent: index, first_pending: first, key_root: key_root });
+    }
+    ret 0;
+}
+
+pub fn parse(view bytes: Slice<u8>, view limits: Limits) -> Result<Document, JsonError> eff { mem } {
+    let n = slice.len(bytes);
+    if limits.max_bytes < 0 || limits.max_depth < 0 || limits.max_tokens < 0 {
+        ret Result::Err(JsonError { offset: 0, kind: JSON_CAPACITY });
+    }
+    if n > limits.max_bytes {
+        ret Result::Err(JsonError { offset: limits.max_bytes, kind: JSON_BYTES });
+    }
+    if n > BUFFER_BYTES { ret Result::Err(JsonError { offset: 0, kind: JSON_CAPACITY }); }
+    let invalid = utf8_error(bytes);
+    if invalid >= 0 { ret Result::Err(JsonError { offset: invalid, kind: JSON_UTF8 }); }
+    let doc = Document { bytes: string_new(), nodes: vec_new::<Node>(), edges: vec_new::<Edge>(), root: 0 };
+    let parser = Parser { stack: vec_new::<Frame>(), pending: vec_new::<Edge>(), keys: vec_new::<KeyBranch>(), tokens: 0 };
+    let pos = skip_space(bytes, 0);
+    while pos < n
+        inv pos >= 0 && pos <= n && n == slice.len(bytes)
+        dec n - pos
+    {
+        let before = pos;
+        let err = step(bytes, pos, limits, doc, parser);
+        if err != 0 { ret Result::Err(JsonError { offset: pos, kind: err }); }
+        if pos <= before || pos > n { ret Result::Err(JsonError { offset: before, kind: JSON_SYNTAX }); }
+        pos = skip_space(bytes, pos);
+    }
+    if doc.nodes.len() == 0 || parser.stack.len() != 0 {
+        ret Result::Err(JsonError { offset: n, kind: JSON_SYNTAX });
+    }
+    doc.bytes.push_str(bytes);
+    ret Result::Ok(doc);
+}

@@ -113,7 +113,7 @@ pub struct CheckedUnit {
     program: ast::Program,
     hir: HirProgram,
     exits: word_verify::ExitPlans,
-    contract_only: BTreeSet<String>,
+    excluded_exports: BTreeSet<String>,
     target: String,
     hir_fallbacks: usize,
 }
@@ -144,7 +144,7 @@ impl CheckedUnit {
                 program,
                 hir,
                 exits,
-                contract_only: BTreeSet::new(),
+                excluded_exports: BTreeSet::new(),
                 target: target.into(),
                 hir_fallbacks,
             },
@@ -165,8 +165,32 @@ impl CheckedUnit {
     }
 
     pub fn with_contract_only(mut self, names: BTreeSet<String>) -> Self {
-        self.contract_only = names;
+        self.excluded_exports.extend(names);
         self
+    }
+
+    pub fn select_executable_exports(&mut self) {
+        let Some(entry) = self.program.functions.iter().find(|f| f.name == "main") else {
+            return;
+        };
+        self.excluded_exports.extend(
+            self.program
+                .functions
+                .iter()
+                .filter(|f| f.is_pub && !f.is_extern_c && f.crate_name != entry.crate_name)
+                .map(|f| f.name.clone()),
+        );
+    }
+
+    pub fn header_program(&self) -> std::borrow::Cow<'_, ast::Program> {
+        if self.excluded_exports.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.program);
+        }
+        let mut header = self.program.clone();
+        header
+            .functions
+            .retain(|f| f.is_extern_c || !self.excluded_exports.contains(&f.name));
+        std::borrow::Cow::Owned(header)
     }
 
     pub fn to_ir(&self, opts: LowerOptions, opt: OptLevel) -> Result<IrModule, String> {
@@ -190,7 +214,7 @@ impl CheckedUnit {
             opts,
             opt,
             track_lines,
-            &self.contract_only,
+            &self.excluded_exports,
         )
     }
 }
@@ -336,8 +360,9 @@ pub fn monomorphize(
     file: &str,
     crate_name: &str,
     sources: &word_ast::SourceMap,
+    policy: &CrateCapPolicy,
 ) -> Result<ast::Program, Box<Diagnostic>> {
-    elaborate_checked(program).map_err(|message| {
+    elaborate_checked(program, policy).map_err(|message| {
         let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
             let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
             Some((text, id))
@@ -370,8 +395,13 @@ pub fn monomorphize(
     })
 }
 
-pub fn elaborate_checked(program: &ast::Program) -> Result<ast::Program, String> {
-    word_mono::elaborate_program_with(program, word_verify::checked_closure_plan)
+pub fn elaborate_checked(
+    program: &ast::Program,
+    policy: &CrateCapPolicy,
+) -> Result<ast::Program, String> {
+    word_mono::elaborate_program_with(program, |resolved| {
+        word_verify::checked_closure_plan_with_policy(resolved, policy)
+    })
 }
 
 fn bare(name: &str) -> &str {
@@ -464,7 +494,14 @@ mod tests {
             let program = word_parse::parser::Parser::new_with_file(tokens, id)
                 .parse_program_raw()
                 .unwrap();
-            let diag = monomorphize(&program, "", "main", &sources).unwrap_err();
+            let diag = monomorphize(
+                &program,
+                "",
+                "main",
+                &sources,
+                &CrateCapPolicy::unrestricted(),
+            )
+            .unwrap_err();
             assert_eq!(diag.code, "E_TYPE_MISMATCH");
             assert_eq!(diag.owner_crate, "dep");
             assert_eq!(diag.file, "dep.word");
@@ -480,7 +517,14 @@ mod tests {
         let source = "struct Wrap<T> { val: T }
                       iface Maker<T> { fn make(view self) -> Wrap<T>; }
                       fn make() -> i64 { ret 7; }";
-        let program = monomorphize(&parse(source), "", "", &word_ast::SourceMap::new()).unwrap();
+        let program = monomorphize(
+            &parse(source),
+            "",
+            "",
+            &word_ast::SourceMap::new(),
+            &CrateCapPolicy::unrestricted(),
+        )
+        .unwrap();
         let mut hir = word_hir::build_hir(&program);
         validate_hir(&program, &hir, 0).unwrap();
         hir.fns[0].ret_ty = word_hir::HirTy::Unknown("Wrap".into());

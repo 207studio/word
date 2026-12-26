@@ -1,0 +1,7 @@
+[package]
+name = "std-path"
+kind = "lib"
+entry = "src/lib.word"
+deps = ["std-core", "std-collections"]
+allowed_effects = ["mem"]
+targets = ["linux-x64", "wasm32", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]

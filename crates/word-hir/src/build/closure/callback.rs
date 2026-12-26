@@ -6,6 +6,7 @@ use crate::{HirExpr, HirTy};
 
 pub(in crate::build) struct Callback<'a> {
     pub(in crate::build) index: usize,
+    parameter: &'a HirTy,
     arg: &'a Expr,
     bound: &'a CallableBound,
     inputs: Vec<HirTy>,
@@ -16,7 +17,7 @@ impl Builder<'_, '_> {
     pub(in crate::build) fn callback_arguments<'a>(
         &mut self,
         declaration: Option<&'a FnDecl>,
-        patterns: &[HirTy],
+        patterns: &'a [HirTy],
         args: &[&'a Expr],
         solver: &mut Solver<'_>,
     ) -> Vec<Callback<'a>> {
@@ -58,6 +59,7 @@ impl Builder<'_, '_> {
                     }
                     pending.push(Callback {
                         index,
+                        parameter: pattern,
                         arg,
                         bound,
                         inputs,
@@ -104,6 +106,7 @@ impl Builder<'_, '_> {
             }
             sig.result.ty = expected(&callback.result);
             let (value, actual) = self.closure_value(c, Some(&sig), None);
+            solver.unify(callback.parameter, &value.ty);
             let result = self.ty(&actual.result.ty, c.origin);
             solver.unify(&callback.result, &result);
             values[callback.index] = Some(value);

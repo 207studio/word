@@ -272,6 +272,9 @@ impl SurfaceResolver {
                 }
             }
         }
+        if let Some(calls) = &self.static_calls {
+            calls.expand(self, expr, &site)?;
+        }
         Ok(())
     }
 }

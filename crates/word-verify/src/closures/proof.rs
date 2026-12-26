@@ -125,14 +125,18 @@ impl Proofs {
         }
     }
 
-    pub(super) fn verify(self, program: &Program) -> Result<(), String> {
+    pub(super) fn verify(
+        self,
+        program: &Program,
+        policy: &word_cap::CrateCapPolicy,
+    ) -> Result<(), String> {
         if self.bodies.is_empty() && self.templates.is_empty() {
             return Ok(());
         }
         let mut checks = program.clone();
         let start = checks.functions.len();
         checks.functions.extend(self.bodies);
-        let mut verifier = Verifier::new(&checks);
+        let mut verifier = Verifier::new(&checks).with_cap_policy(policy.clone());
         if let Err(issue) = &verifier.frozen.view.contracts {
             return Err(error(issue.span, &issue.message));
         }

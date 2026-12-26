@@ -1,0 +1,70 @@
+use std_core::*;
+use std_collections::*;
+use std_fmt::*;
+
+fn test_format() -> i64 eff { mem } {
+    let dst: String = string_new();
+    format_into(dst, "{{{}: {}}}", slice.from_str("n"), 42);
+    if dst.eq_bytes(slice.from_str("{n: 42}")) == false { ret 1; }
+    ret 0;
+}
+
+fn test_writers() -> i64 eff { mem } {
+    let dst: String = string_new();
+    write_text(dst, slice.from_str(""));
+    write_escaped(dst, slice.from_str(""));
+    write_i64(dst, -9223372036854775808);
+    write_text(dst, slice.from_str("/"));
+    write_i64(dst, 0);
+    write_text(dst, slice.from_str("/"));
+    write_i64(dst, 9223372036854775807);
+    if dst.eq_bytes(slice.from_str("-9223372036854775808/0/9223372036854775807")) == false { ret 1; }
+    dst.clear();
+    write_escaped(dst, slice.from_str("a\"\\\n\r\t\0π"));
+    if dst.eq_bytes(slice.from_str("a\\\"\\\\\\n\\r\\t\\u0000π")) == false { ret 2; }
+    ret 0;
+}
+
+fn advance(inout n: i64) -> i64 {
+    n = wrapping_add(n, 1);
+    ret n;
+}
+
+fn test_evaluation() -> i64 eff { mem } {
+    let dst: String = string_from_str(slice.from_str("a"));
+    let n: i64 = 0;
+    format_into(dst, "");
+    format_into(dst, "{{}}");
+    std_fmt::format_into(dst, " [{}] {}{}{}{}", dst.len(), advance(n), n, advance(n), n);
+    if n != 2 { ret 1; }
+    if dst.eq_bytes(slice.from_str("a{} [3] 1122")) == false { ret 2; }
+    let label = string_from_str(slice.from_str("items"));
+    dst.clear();
+    format_into(dst, "{} {}{} {}{} {}", label.as_slice(), advance(n), n, advance(n), n, dst.len());
+    if dst.eq_bytes(slice.from_str("items 33 44 0")) == false { ret 3; }
+    ret 0;
+}
+
+fn test_growth() -> i64 eff { mem } {
+    let dst: String = string_new();
+    let expected: String = string_new();
+    let empty = slice.from_str("");
+    let i: i64 = 0;
+    while i < 1024
+        inv i >= 0 && i <= 1024
+        dec 1024 - i
+    {
+        format_into(dst, "{{{}{}}} ", empty, -9223372036854775808);
+        expected.push_str(slice.from_str("{-9223372036854775808} "));
+        i = i + 1;
+    }
+    if dst.len() != 23552 || dst.eq(expected) == false { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_format() != 0 { ret 1; }
+    if test_writers() != 0 { ret 2; }
+    if test_evaluation() != 0 { ret 3; }
+    ret test_growth();
+}

@@ -18,6 +18,8 @@ mod resolve_calls;
 mod resolve_expr;
 mod resolve_stmt;
 mod resolver;
+mod static_call;
+pub use static_call::{resolve_with_static_calls, StaticCall, StaticCallLowering};
 mod type_ops;
 mod value_class;
 
@@ -72,6 +74,7 @@ struct ControlDesugar<'a> {
 type BoundMethod<'a> = (&'a IfaceDecl, Vec<Type>, &'a IfaceMethodDecl);
 
 struct SurfaceResolver {
+    static_calls: Option<static_call::StaticCalls>,
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
     ifaces: BTreeMap<String, IfaceDecl>,

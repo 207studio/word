@@ -2435,7 +2435,12 @@ mod v3_tests {
                     structs.clone(),
                     enums.clone(),
                 );
-                match p.parse_program() {
+                let parsed = if tokens[i].iter().any(|t| t.kind == TokenKind::Use) {
+                    p.parse_program_raw()
+                } else {
+                    p.parse_program()
+                };
+                match parsed {
                     Ok(prog) => {
                         structs.extend(prog.structs.iter().map(|s| s.name.clone()));
                         enums.extend(prog.enums.iter().map(|e| e.name.clone()));

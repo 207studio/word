@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use word_ast::ast::{self, ExprKind, Ownership, StmtKind, Type};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects_sealed, EffectAuditReport};
+use word_verify::{audit_program_effects_sealed, CrateCapPolicy, EffectAuditReport};
 
 use crate::load::sealed_sets;
 
@@ -202,18 +202,22 @@ fn instantiation(
     Some(out)
 }
 
-fn instantiated(declared: &ast::Program, calls: &[ast::Program]) -> Vec<ast::Program> {
+fn instantiated(
+    declared: &ast::Program,
+    calls: &[ast::Program],
+    policy: &CrateCapPolicy,
+) -> Vec<ast::Program> {
     let mut program = declared.clone();
     calls
         .iter()
         .for_each(|call| append(&mut program, call.clone()));
-    match word_mono::elaborate_program(&program) {
+    match crate::pipeline::elaborate_checked(&program, policy) {
         Ok(mono) => vec![mono],
         Err(_) if calls.len() < 2 => Vec::new(),
         Err(_) => {
             let (left, right) = calls.split_at(calls.len() / 2);
-            let mut found = instantiated(declared, left);
-            found.extend(instantiated(declared, right));
+            let mut found = instantiated(declared, left, policy);
+            found.extend(instantiated(declared, right, policy));
             found
         }
     }
@@ -232,8 +236,8 @@ fn add_missing<T>(
     );
 }
 
-fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
-    let mut program = crate::pipeline::elaborate_checked(declared)?;
+fn audited(declared: &ast::Program, policy: &CrateCapPolicy) -> Result<ast::Program, String> {
+    let mut program = crate::pipeline::elaborate_checked(declared, policy)?;
     let calls: Vec<ast::Program> = declared
         .functions
         .iter()
@@ -242,7 +246,7 @@ fn audited(declared: &ast::Program) -> Result<ast::Program, String> {
         .filter_map(|(index, f)| instantiation(declared, f, index))
         .collect();
     if !calls.is_empty() {
-        for expanded in instantiated(declared, &calls) {
+        for expanded in instantiated(declared, &calls, policy) {
             let named = |crate_name: &str, name: &str| (crate_name.to_string(), name.to_string());
             let written = |name: &str| !name.starts_with(PLACEHOLDER);
             add_missing(
@@ -280,8 +284,10 @@ pub fn report(
     budgets: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<EffectAuditReport, String> {
     let declared = declarations(ws, &ws.graph.topo_order);
-    let program = audited(&declared)?;
-    let mut report = audit_program_effects_sealed(&program, budgets, &sealed_sets(ws));
+    let mut policy = CrateCapPolicy::from_budgets(budgets.clone());
+    policy.sealed = sealed_sets(ws);
+    let program = audited(&declared, &policy)?;
+    let mut report = audit_program_effects_sealed(&program, budgets, &policy.sealed);
     let shown = |name: &str| match name.find(PLACEHOLDER) {
         Some(at) => name[..at].trim_end_matches('_').to_string(),
         None => name.to_string(),

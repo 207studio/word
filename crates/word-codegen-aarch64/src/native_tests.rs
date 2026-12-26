@@ -403,6 +403,25 @@ fn binop_case(op: IrBinOp, ty: IrType, ret: IrType, leaf: bool) -> Case {
 }
 
 #[test]
+fn integer_leaf_keeps_incoming_registers_and_returns_without_a_frame() {
+    let mut case = binop_case(IrBinOp::WrappingMul, IrType::I64, IrType::I64, true);
+    case.func.value_types.push(IrType::I64);
+    case.func.blocks[0].insts.push(Inst::BinOp {
+        dst: ValueId(3),
+        op: IrBinOp::WrappingAdd,
+        lhs: ValueId(2),
+        rhs: ValueId(1),
+    });
+    case.func.blocks[0].term = Terminator::Return {
+        val: Some(ValueId(3)),
+        len: None,
+    };
+    let layout = crate::FnLayout::build(&case.func, true).unwrap();
+    assert_eq!(layout.frame_size, 0);
+    run_cases(vec![case]);
+}
+
+#[test]
 fn shifted_bit_masks_match_interpreter() {
     let mut cases = Vec::new();
     for op in [IrBinOp::BitAnd, IrBinOp::BitOr, IrBinOp::BitXor] {

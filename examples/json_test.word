@@ -1,0 +1,176 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn rejected(view input: Slice<u8>, limits: Limits, offset: i64, kind: i64) -> bool eff { mem } {
+    match parse(input, limits) {
+        Result::Ok(doc) => { ret false; }
+        Result::Err(e) => { ret e.offset == offset && e.kind == kind; }
+    }
+}
+
+fn invalid(view input: Slice<u8>, offset: i64, kind: i64) -> bool eff { mem } {
+    ret rejected(input, default_limits(), offset, kind);
+}
+
+fn accepts(view input: Slice<u8>, limits: Limits) -> bool eff { mem } {
+    match parse(input, limits) {
+        Result::Ok(doc) => { ret root(doc) == 0; }
+        Result::Err(e) => { ret false; }
+    }
+}
+
+fn test_duplicate() -> i64 eff { mem } {
+    if invalid(slice.from_str("{\"x\":0,\"\\u0078\":1}"), 7, JSON_DUPLICATE) == false { ret 1; }
+    if invalid(slice.from_str("{\"\":0,\"\":1}"), 6, JSON_DUPLICATE) == false { ret 2; }
+    if invalid(slice.from_str("{\"😀\":0,\"\\uD83D\\uDE00\":1}"), 10, JSON_DUPLICATE) == false { ret 3; }
+    if invalid(slice.from_str("{\"a\":{\"a\":1},\"a\":2}"), 13, JSON_DUPLICATE) == false { ret 4; }
+    if accepts(slice.from_str("{\"ab\":1,\"a\":2,\"\":3,\"A\":4,\"a\\u0000\":5}"), default_limits()) == false { ret 5; }
+    ret 0;
+}
+
+fn test_escapes() -> i64 eff { mem } {
+    if invalid(slice.from_str("\"abc\\"), 5, JSON_ESCAPE) == false { ret 1; }
+    if invalid(slice.from_str("\"\\u123"), 6, JSON_ESCAPE) == false { ret 2; }
+    if invalid(slice.from_str("\"\\uD800\\uDC"), 11, JSON_ESCAPE) == false { ret 3; }
+    if invalid(slice.from_str("\"\\uD800\""), 7, JSON_ESCAPE) == false { ret 4; }
+    if invalid(slice.from_str("\"\\uDC00\""), 7, JSON_ESCAPE) == false { ret 5; }
+    if invalid(slice.from_str("\"\\uD800\\u0041\""), 13, JSON_ESCAPE) == false { ret 6; }
+    if invalid(slice.from_str("\"\\q\""), 2, JSON_ESCAPE) == false { ret 7; }
+    if invalid(slice.from_str("\"\\uA0X0\""), 5, JSON_ESCAPE) == false { ret 8; }
+    if invalid(slice.from_str("\"a\nb\""), 2, JSON_SYNTAX) == false { ret 9; }
+    match parse(slice.from_str("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0000\\u00e9\\uD55C\\uD83D\\uDE00\""), default_limits()) {
+        Result::Err(e) => { ret 10; }
+        Result::Ok(doc) => {
+            let expected = string_from_str(slice.from_str("\"\\/"));
+            expected.push_byte(8);
+            expected.push_byte(12);
+            expected.push_str(slice.from_str("\n\r\t\0é한😀"));
+            match string_value(doc, root(doc)) {
+                Option::Some(value) => {
+                    if value.eq(expected) == false { ret 11; }
+                    ret 0;
+                }
+                Option::None => { ret 12; }
+            }
+        }
+    }
+}
+
+fn test_numbers() -> i64 eff { mem } {
+    if invalid(slice.from_str("01"), 1, JSON_SYNTAX) == false { ret 1; }
+    if invalid(slice.from_str("-"), 1, JSON_SYNTAX) == false { ret 2; }
+    if invalid(slice.from_str("1."), 2, JSON_SYNTAX) == false { ret 3; }
+    if invalid(slice.from_str("0e+"), 3, JSON_SYNTAX) == false { ret 4; }
+    if invalid(slice.from_str("-0.e2"), 3, JSON_SYNTAX) == false { ret 5; }
+    if invalid(slice.from_str("+1"), 0, JSON_SYNTAX) == false { ret 6; }
+    if invalid(slice.from_str(".5"), 0, JSON_SYNTAX) == false { ret 7; }
+    if invalid(slice.from_str("NaN"), 0, JSON_SYNTAX) == false { ret 8; }
+    if accepts(slice.from_str("[0,-0,10,0.01,-2E-99,1e3,1.2e+4,999999999999999999999999]"), default_limits()) == false { ret 9; }
+    ret 0;
+}
+
+fn test_structure() -> i64 eff { mem } {
+    if invalid(slice.from_str(""), 0, JSON_SYNTAX) == false { ret 1; }
+    if invalid(slice.from_str(" \t\r\n"), 4, JSON_SYNTAX) == false { ret 2; }
+    if invalid(slice.from_str("[1,]"), 3, JSON_SYNTAX) == false { ret 3; }
+    if invalid(slice.from_str("{\"a\":0,}"), 7, JSON_SYNTAX) == false { ret 4; }
+    if invalid(slice.from_str("{\"a\" 0}"), 5, JSON_SYNTAX) == false { ret 5; }
+    if invalid(slice.from_str("[0 1]"), 3, JSON_SYNTAX) == false { ret 6; }
+    if invalid(slice.from_str("false null"), 6, JSON_TRAILING) == false { ret 7; }
+    if invalid(slice.from_str("[]{}"), 2, JSON_TRAILING) == false { ret 8; }
+    if invalid(slice.from_str("{\"é\":[1,"), 9, JSON_SYNTAX) == false { ret 9; }
+    if invalid(slice.from_str("tru"), 3, JSON_SYNTAX) == false { ret 10; }
+    if invalid(slice.from_str("[}"), 1, JSON_SYNTAX) == false { ret 11; }
+    if invalid(slice.from_str("{x:1}"), 1, JSON_SYNTAX) == false { ret 12; }
+    ret 0;
+}
+
+fn test_utf8() -> i64 eff { mem } {
+    let input: [u8; 5] = [34, 237, 160, 128, 34];
+    if invalid(slice.from_array(input, 0, 5), 1, JSON_UTF8) == false { ret 1; }
+    input[1] = 192;
+    if invalid(slice.from_array(input, 0, 5), 1, JSON_UTF8) == false { ret 2; }
+    input[1] = 240;
+    if invalid(slice.from_array(input, 0, 4), 1, JSON_UTF8) == false { ret 3; }
+    ret 0;
+}
+
+fn test_limits() -> i64 eff { mem } {
+    let input = slice.from_str("{\"x\":[0]}");
+    let exact = Limits { max_bytes: 9, max_depth: 2, max_tokens: 4 };
+    if accepts(input, exact) == false { ret 1; }
+    if rejected(input, Limits { max_bytes: 8, max_depth: 2, max_tokens: 4 }, 8, JSON_BYTES) == false { ret 2; }
+    if rejected(input, Limits { max_bytes: 9, max_depth: 1, max_tokens: 4 }, 5, JSON_DEPTH) == false { ret 3; }
+    if rejected(input, Limits { max_bytes: 9, max_depth: 2, max_tokens: 3 }, 6, JSON_TOKENS) == false { ret 4; }
+    if accepts(slice.from_str("0"), Limits { max_bytes: 1, max_depth: 0, max_tokens: 1 }) == false { ret 5; }
+    if rejected(slice.from_str("0"), Limits { max_bytes: 1, max_depth: 0, max_tokens: 0 }, 0, JSON_TOKENS) == false { ret 6; }
+    if rejected(input, Limits { max_bytes: -1, max_depth: 2, max_tokens: 4 }, 0, JSON_CAPACITY) == false { ret 7; }
+    if accepts(input, Limits { max_bytes: 9223372036854775807, max_depth: 9223372036854775807, max_tokens: 9223372036854775807 }) == false { ret 8; }
+    ret 0;
+}
+
+fn check_tree(view doc: Document) -> i64 eff { mem } {
+    let top = root(doc);
+    let array = option_unwrap_or(get(doc, top, slice.from_str("items")), -1);
+    let nested = option_unwrap_or(at(doc, array, 0), -1);
+    let path = option_unwrap_or(get(doc, nested, slice.from_str("path")), -1);
+    match string_value(doc, path) {
+        Option::Some(value) => {
+            if value.eq_bytes(slice.from_str("한/😀")) == false { ret 1; }
+        }
+        Option::None => { ret 2; }
+    }
+    if option_is_none(at(doc, array, 5)) { ret 3; }
+    if option_is_some(at(doc, array, 6)) { ret 4; }
+    if option_is_some(at(doc, array, -1)) { ret 5; }
+    if option_is_some(at(doc, top, 0)) { ret 6; }
+    if option_is_some(get(doc, array, slice.from_str("path"))) { ret 7; }
+    if option_is_some(get(doc, top, slice.from_str("path"))) { ret 8; }
+    let object_text = string_value(doc, nested);
+    if option_is_some(object_text) { ret 9; }
+    if option_is_some(at(doc, 9223372036854775807, 0)) { ret 10; }
+    let missing_text = string_value(doc, -1);
+    if option_is_some(missing_text) { ret 11; }
+    let last = option_unwrap_or(get(doc, top, slice.from_str("")), -1);
+    if last <= path { ret 12; }
+    ret 0;
+}
+
+fn test_round_trip() -> i64 eff { mem } {
+    let input = slice.from_str(" \t{ \"it\\u0065ms\" : [ {\"path\":\"한\\/\\ud83d\\ude00\"}, [], true, false, null, -1.00E+09 ], \"\":{} }\r\n");
+    let source = string_from_str(input);
+    let output = string_new();
+    match parse(source.as_slice(), default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            source.clear();
+            if check_tree(doc) != 0 { ret 2; }
+            write_into(output, doc);
+            if output.eq_bytes(input) == false { ret 3; }
+        }
+    }
+    match parse(output.as_slice(), default_limits()) {
+        Result::Err(e) => { ret 4; }
+        Result::Ok(copy) => {
+            if check_tree(copy) != 0 { ret 5; }
+            let dst = string_from_str(slice.from_str("prefix"));
+            write_into(dst, copy);
+            let expected = string_from_str(slice.from_str("prefix"));
+            expected.push_str(input);
+            if dst.eq(expected) == false { ret 6; }
+            ret 0;
+        }
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    if test_duplicate() != 0 { ret 1; }
+    if test_escapes() != 0 { ret 2; }
+    if test_numbers() != 0 { ret 3; }
+    if test_structure() != 0 { ret 4; }
+    if test_utf8() != 0 { ret 5; }
+    if test_limits() != 0 { ret 6; }
+    if test_round_trip() != 0 { ret 7; }
+    ret 0;
+}

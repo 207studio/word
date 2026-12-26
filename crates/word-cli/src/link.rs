@@ -287,10 +287,10 @@ pub fn check_linked(
     bin_crate: &str,
     target: &str,
 ) -> Result<pipeline::CheckedUnit, LinkError> {
-    let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map)
-        .map_err(|d| LinkError::Rejected(vec![*d]))?;
     let mut policy = CrateCapPolicy::from_budgets(crate::ws::collect_all_budgets(ws));
     policy.sealed = crate::load::sealed_sets(ws);
+    let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map, &policy)
+        .map_err(|d| LinkError::Rejected(vec![*d]))?;
     let scratch = TempDir::create().map_err(LinkError::Io)?;
     let mut cache = ProofCache::load(&scratch.path.to_string_lossy());
     pipeline::CheckedUnit::verify(program, target, &ws.source_map, policy, &mut cache, false)
