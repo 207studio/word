@@ -9,8 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
 
-use crate::{apple_artifact, Arm64Artifact};
+use crate::{apple_artifact, apple_codegen, finish_apple_artifact, Arm64Artifact};
+use word_ir::debug::{DebugFunction, DebugInfo, DwarfSection};
+use word_ir::IrModule;
 use word_ir_lower::{compile_to_ir, LowerOptions};
+
+#[cfg(test)]
+mod tests;
 
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const CPU_TYPE_ARM64: u32 = 0x0100_000C;
@@ -27,11 +32,13 @@ const PLATFORM_IOS: u32 = 2;
 const VM_PROT_ALL: u32 = 7; // READ | WRITE | EXECUTE
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+const S_ATTR_DEBUG: u32 = 0x0200_0000;
 
 const N_EXT: u8 = 0x01;
 const N_SECT: u8 = 0x0E;
 const N_UNDF: u8 = 0x00;
 
+const ARM64_RELOC_UNSIGNED: u32 = 0;
 const ARM64_RELOC_BRANCH26: u32 = 2;
 const ARM64_RELOC_PAGE21: u32 = 3;
 const ARM64_RELOC_PAGEOFF12: u32 = 4;
@@ -88,11 +95,34 @@ pub fn compile_to_macho_arm64_bytes(
 }
 
 pub fn compile_ir_to_macho_arm64_bytes(
-    module: &word_ir::IrModule,
+    module: &IrModule,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
     let artifact = apple_artifact(module, platform)?;
     wrap_macho64_arm64_object(&artifact, platform)
+}
+
+pub struct MachODebugObject {
+    pub bytes: Vec<u8>,
+    pub sections: [DwarfSection; 3],
+    pub entry_offset: usize,
+}
+
+pub fn compile_ir_to_macho_arm64_debug(
+    module: &IrModule,
+    platform: ApplePlatform,
+    debug: &DebugInfo<'_>,
+) -> Result<MachODebugObject, String> {
+    let cg = apple_codegen(module, platform)?;
+    let functions = debug.functions(&cg.fn_offsets, "main", 0, cg.code.len())?;
+    let artifact = finish_apple_artifact(module, cg)?;
+    let sections = word_ir::debug::dwarf_sections(&functions)?;
+    let bytes = encode_object(&artifact, platform, &functions, &sections)?;
+    Ok(MachODebugObject {
+        bytes,
+        sections,
+        entry_offset: artifact.entry_offset,
+    })
 }
 
 /// Compiles a WORD v2.0 `Program` into a Mach-O 64-bit ARM64 relocatable object file at `path`.
@@ -126,6 +156,15 @@ fn fixed_name16(name: &str) -> [u8; 16] {
     buf
 }
 
+const MAX_MACHO_RELOC_SYM_INDEX: usize = 0x00FF_FFFF;
+
+fn macho_sym_index(len: usize) -> Result<u32, String> {
+    if len > MAX_MACHO_RELOC_SYM_INDEX {
+        return Err("macho64: symbol table index exceeds 24-bit relocation limit".to_string());
+    }
+    Ok(len as u32)
+}
+
 fn pack_arm64_reloc_word(
     symbolnum: u32,
     pcrel: bool,
@@ -133,6 +172,7 @@ fn pack_arm64_reloc_word(
     is_extern: bool,
     reloc_type: u32,
 ) -> u32 {
+    debug_assert!(symbolnum <= MAX_MACHO_RELOC_SYM_INDEX as u32);
     (symbolnum & 0x00FF_FFFF)
         | ((pcrel as u32) << 24)
         | ((length & 0x3) << 25)
@@ -144,8 +184,17 @@ pub(crate) fn wrap_macho64_arm64_object(
     artifact: &Arm64Artifact,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
+    encode_object(artifact, platform, &[], &[])
+}
+
+fn encode_object(
+    artifact: &Arm64Artifact,
+    platform: ApplePlatform,
+    functions: &[DebugFunction<'_>],
+    dwarf: &[DwarfSection],
+) -> Result<Vec<u8>, String> {
     let has_rodata = !artifact.rodata.is_empty();
-    let nsects: usize = if has_rodata { 2 } else { 1 };
+    let nsects = 1 + usize::from(has_rodata) + dwarf.len();
     let seg_cmd_size = SEGMENT_COMMAND_64_SIZE + SECTION_64_SIZE * nsects;
     let sizeofcmds = seg_cmd_size + BUILD_VERSION_COMMAND_SIZE + SYMTAB_COMMAND_SIZE;
 
@@ -155,7 +204,7 @@ pub(crate) fn wrap_macho64_arm64_object(
     let code_len = artifact.code.len();
     let const_vmaddr = align_up(code_len, 8);
     let const_fileoff = text_fileoff + const_vmaddr;
-    let seg_size = if has_rodata {
+    let dwarf_start = if has_rodata {
         const_vmaddr
             .checked_add(artifact.rodata.len())
             .ok_or_else(|| "macho64: segment size overflow".to_string())?
@@ -163,9 +212,10 @@ pub(crate) fn wrap_macho64_arm64_object(
         code_len
     };
 
-    // Build deterministic symbol table and string table:
-    // 1. Local __const symbols referenced by ADRP/ADD relocations (if any)
-    // 2. External exported function symbols (`_<name>`) in BTreeMap order
+    let seg_size = dwarf.iter().try_fold(dwarf_start, |addr, section| {
+        addr.checked_add(section.bytes.len())
+            .ok_or("macho64: segment size overflow")
+    })?;
     let mut strtab: Vec<u8> = vec![0]; // index 0 is empty string ""
     let mut syms: Vec<MachSym> = Vec::new();
     let mut rodata_sym_indices: BTreeMap<usize, u32> = BTreeMap::new();
@@ -176,8 +226,7 @@ pub(crate) fn wrap_macho64_arm64_object(
             unique_rodata_offs.insert(r.rodata_offset);
         }
         for roff in unique_rodata_offs {
-            let sym_idx = u32::try_from(syms.len())
-                .map_err(|_| "macho64: symbol table index overflow".to_string())?;
+            let sym_idx = macho_sym_index(syms.len())?;
             let strx = u32::try_from(strtab.len())
                 .map_err(|_| "macho64: string table offset overflow".to_string())?;
             let label = format!("L_.const.{}", roff);
@@ -194,7 +243,15 @@ pub(crate) fn wrap_macho64_arm64_object(
         }
     }
 
-    for (name, &offset) in &artifact.exports {
+    let locals = functions
+        .iter()
+        .filter(|f| !f.global)
+        .map(|f| (f.name, f.address, N_SECT));
+    let exports = artifact
+        .exports
+        .iter()
+        .map(|(name, &offset)| (name.as_str(), offset as u64, N_EXT | N_SECT));
+    for (name, address, n_type) in locals.chain(exports) {
         let strx = u32::try_from(strtab.len())
             .map_err(|_| "macho64: string table offset overflow".to_string())?;
         // Apple Mach-O prefixes all C-ABI symbols with `_`.
@@ -203,10 +260,10 @@ pub(crate) fn wrap_macho64_arm64_object(
         strtab.push(0);
         syms.push(MachSym {
             strx,
-            n_type: N_EXT | N_SECT,
+            n_type,
             n_sect: 1, // __TEXT,__text
             n_desc: 0,
-            n_value: offset as u64,
+            n_value: address,
         });
     }
 
@@ -277,21 +334,23 @@ pub(crate) fn wrap_macho64_arm64_object(
         ));
     }
 
-    let after_seg = text_fileoff + seg_size;
-    let reloff = if relocs.is_empty() {
-        0
-    } else {
-        align_up(after_seg, 4)
-    };
-    let after_relocs = if relocs.is_empty() {
-        after_seg
-    } else {
-        reloff + relocs.len() * RELOC_INFO_SIZE
-    };
+    let text_relocs = relocs.len();
+    let unsigned = pack_arm64_reloc_word(1, false, 3, false, ARM64_RELOC_UNSIGNED);
+    for section in dwarf {
+        for &offset in section.address_offsets.iter().rev() {
+            let addr = i32::try_from(offset)
+                .map_err(|_| "macho64: DWARF relocation offset exceeds i32::MAX")?;
+            relocs.push((addr, unsigned));
+        }
+    }
+
+    let reloff = align_up(text_fileoff + seg_size, 4);
+    let after_relocs = reloff + relocs.len() * RELOC_INFO_SIZE;
     let symoff = align_up(after_relocs, 8);
     let stroff = symoff + syms.len() * NLIST_64_SIZE;
     let total_size = stroff + strtab.len();
 
+    u32::try_from(total_size).map_err(|_| "macho64: object exceeds 32-bit file offsets")?;
     let mut out = Vec::with_capacity(total_size);
 
     // 1. mach_header_64 (32 bytes)
@@ -319,35 +378,61 @@ pub(crate) fn wrap_macho64_arm64_object(
     out.extend_from_slice(&(nsects as u32).to_le_bytes()); // nsects
     out.extend_from_slice(&0u32.to_le_bytes()); // flags
 
-    // Section 1: __TEXT,__text (80 bytes)
-    out.extend_from_slice(&fixed_name16("__text"));
-    out.extend_from_slice(&fixed_name16("__TEXT"));
-    out.extend_from_slice(&0u64.to_le_bytes()); // addr
-    out.extend_from_slice(&(code_len as u64).to_le_bytes()); // size
-    out.extend_from_slice(&(text_fileoff as u32).to_le_bytes()); // offset
-    out.extend_from_slice(&2u32.to_le_bytes()); // align = 2^2 = 4 bytes
-    out.extend_from_slice(&(reloff as u32).to_le_bytes()); // reloff
-    out.extend_from_slice(&(relocs.len() as u32).to_le_bytes()); // nreloc
-    out.extend_from_slice(&(S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
-
-    // Optional Section 2: __TEXT,__const (80 bytes)
+    let mut next_reloc = reloff;
+    let mut section = |segment: &str,
+                       name: &str,
+                       addr: usize,
+                       size: usize,
+                       align: u32,
+                       count: usize,
+                       flags: u32| {
+        let offset = if count == 0 { 0 } else { next_reloc as u32 };
+        out.extend_from_slice(&fixed_name16(name));
+        out.extend_from_slice(&fixed_name16(segment));
+        out.extend_from_slice(&(addr as u64).to_le_bytes());
+        out.extend_from_slice(&(size as u64).to_le_bytes());
+        out.extend_from_slice(&((text_fileoff + addr) as u32).to_le_bytes());
+        out.extend_from_slice(&align.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&[0; 12]);
+        next_reloc += count * RELOC_INFO_SIZE;
+    };
+    section(
+        "__TEXT",
+        "__text",
+        0,
+        code_len,
+        2,
+        text_relocs,
+        S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+    );
     if has_rodata {
-        out.extend_from_slice(&fixed_name16("__const"));
-        out.extend_from_slice(&fixed_name16("__TEXT"));
-        out.extend_from_slice(&(const_vmaddr as u64).to_le_bytes()); // addr
-        out.extend_from_slice(&(artifact.rodata.len() as u64).to_le_bytes()); // size
-        out.extend_from_slice(&(const_fileoff as u32).to_le_bytes()); // offset
-        out.extend_from_slice(&3u32.to_le_bytes()); // align = 2^3 = 8 bytes
-        out.extend_from_slice(&0u32.to_le_bytes()); // reloff
-        out.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-        out.extend_from_slice(&0u32.to_le_bytes()); // flags (S_REGULAR)
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
-        out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+        section(
+            "__TEXT",
+            "__const",
+            const_vmaddr,
+            artifact.rodata.len(),
+            3,
+            0,
+            0,
+        );
     }
+    let mut addr = dwarf_start;
+    for data in dwarf {
+        section(
+            "__DWARF",
+            &format!("__{}", data.name),
+            addr,
+            data.bytes.len(),
+            0,
+            data.address_offsets.len(),
+            S_ATTR_DEBUG,
+        );
+        addr += data.bytes.len();
+    }
+    debug_assert_eq!(next_reloc, after_relocs);
 
     // 3. LC_BUILD_VERSION (24 bytes)
     let minos = platform.minos_version();
@@ -368,24 +453,19 @@ pub(crate) fn wrap_macho64_arm64_object(
 
     debug_assert_eq!(out.len(), text_fileoff);
 
-    // 5. Section payloads: __TEXT,__text + optional __TEXT,__const
     out.extend_from_slice(&artifact.code);
     if has_rodata {
-        while out.len() < const_fileoff {
-            out.push(0);
-        }
+        out.resize(const_fileoff, 0);
         out.extend_from_slice(&artifact.rodata);
     }
+    for section in dwarf {
+        out.extend_from_slice(&section.bytes);
+    }
 
-    // 6. Relocation table
-    if !relocs.is_empty() {
-        while out.len() < reloff {
-            out.push(0);
-        }
-        for (addr, info) in &relocs {
-            out.extend_from_slice(&addr.to_le_bytes());
-            out.extend_from_slice(&info.to_le_bytes());
-        }
+    out.resize(reloff, 0);
+    for (addr, info) in &relocs {
+        out.extend_from_slice(&addr.to_le_bytes());
+        out.extend_from_slice(&info.to_le_bytes());
     }
 
     // 7. Symbol table (nlist_64 entries, 16 bytes each)

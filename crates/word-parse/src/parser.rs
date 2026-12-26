@@ -229,6 +229,7 @@ pub struct Parser {
     desugar_counter: usize,
     allow_struct_lit: bool,
     allow_implies: bool,
+    in_postcondition: bool,
     self_ty: Option<Type>,
     depth: usize,
     stmt_depth: usize,
@@ -263,6 +264,7 @@ impl Parser {
             desugar_counter: 0,
             allow_struct_lit: true,
             allow_implies: true,
+            in_postcondition: false,
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
@@ -307,6 +309,7 @@ impl Parser {
             desugar_counter: 0,
             allow_struct_lit: true,
             allow_implies: true,
+            in_postcondition: false,
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
@@ -338,7 +341,7 @@ impl Parser {
             Ok(self.advance())
         } else {
             Err(format!(
-                "line {}:{}: expected {:?}, found {:?}",
+                "line {}:{}: expected {}, found {}",
                 t.span.line, t.span.col, expected, t.kind
             ))
         }
@@ -350,7 +353,7 @@ impl Parser {
             TokenKind::Ident(s) => Ok((s, t.span)),
             TokenKind::New => Ok(("new".to_string(), t.span)),
             _ => Err(format!(
-                "line {}:{}: expected identifier, found {:?}",
+                "line {}:{}: expected identifier, found {}",
                 t.span.line, t.span.col, t.kind
             )),
         }
@@ -361,7 +364,7 @@ impl Parser {
         match t.kind {
             TokenKind::Ident(s) => Ok((s, t.span)),
             _ => Err(format!(
-                "line {}:{}: expected identifier, found {:?}",
+                "line {}:{}: expected identifier, found {}",
                 t.span.line, t.span.col, t.kind
             )),
         }
@@ -694,7 +697,7 @@ impl Parser {
             _ => {
                 let t = self.peek();
                 Err(format!(
-                    "line {}:{}: expected '>', found {:?}",
+                    "line {}:{}: expected '>', found {}",
                     t.span.line, t.span.col, t.kind
                 ))
             }
@@ -705,6 +708,18 @@ impl Parser {
         if self.peek().kind == TokenKind::Semi {
             self.advance();
         }
+    }
+
+    fn parse_postcondition(&mut self) -> Result<Expr, String> {
+        let braced = self.advance().kind == TokenKind::LBrace;
+        let prev = std::mem::replace(&mut self.in_postcondition, true);
+        let result = if braced { self.parse_expr() } else { self.parse_expr_no_struct() };
+        self.in_postcondition = prev;
+        let expr = result?;
+        if braced {
+            self.expect(TokenKind::RBrace)?;
+        }
+        Ok(expr)
     }
 
     fn parse_expr_no_struct(&mut self) -> Result<Expr, String> {
@@ -1163,12 +1178,12 @@ impl Parser {
                     let t = self.peek();
                     if is_pub {
                         return Err(format!(
-                            "line {}:{}: expected 'fn', 'struct', 'enum', 'resource', 'type', or 'const' after 'pub', found {:?}",
+                            "line {}:{}: expected 'fn', 'struct', 'enum', 'resource', 'type', or 'const' after 'pub', found {}",
                             t.span.line, t.span.col, t.kind
                         ));
                     }
                     return Err(format!(
-                        "line {}:{}: expected 'import', 'use', 'pub', 'const', 'struct', 'enum', 'fn', 'type', or 'resource', found {:?}",
+                        "line {}:{}: expected 'import', 'use', 'pub', 'const', 'struct', 'enum', 'fn', 'type', or 'resource', found {}",
                         t.span.line, t.span.col, t.kind
                     ));
                 }
@@ -1380,7 +1395,7 @@ impl Parser {
                         TokenKind::IntMinMag => i64::MIN,
                         other => {
                             return Err(format!(
-                                "line {}:{}: expected integer literal after '-' in enum discriminant, found {:?}",
+                                "line {}:{}: expected integer literal after '-' in enum discriminant, found {}",
                                 vtok.span.line, vtok.span.col, other
                             ));
                         }
@@ -1397,7 +1412,7 @@ impl Parser {
                         }
                         other => {
                             return Err(format!(
-                                "line {}:{}: expected integer literal for enum discriminant, found {:?}",
+                                "line {}:{}: expected integer literal for enum discriminant, found {}",
                                 vtok.span.line, vtok.span.col, other
                             ));
                         }
@@ -1559,7 +1574,7 @@ impl Parser {
             _ => {
                 let t = self.peek();
                 return Err(format!(
-                    "line {}:{}: expected type, found {:?}",
+                    "line {}:{}: expected type, found {}",
                     t.span.line, t.span.col, t.kind
                 ));
             }
@@ -1765,9 +1780,7 @@ impl Parser {
             }
             let (t, mut r) = self.parse_type_with_refinement()?;
             if self.peek().kind == TokenKind::LBrace && self.looks_like_refinement_brace() {
-                self.advance();
-                let pred = self.parse_expr()?;
-                self.expect(TokenKind::RBrace)?;
+                let pred = self.parse_postcondition()?;
                 r = Some(combine_refinement(r, pred)?);
             }
             (t, r)
@@ -1799,10 +1812,7 @@ impl Parser {
                     self.advance();
                     requires.push(self.parse_expr_no_struct()?);
                 }
-                TokenKind::Ens => {
-                    self.advance();
-                    ensures.push(self.parse_expr_no_struct()?);
-                }
+                TokenKind::Ens => ensures.push(self.parse_postcondition()?),
                 TokenKind::Dec => {
                     self.advance();
                     if decreases.is_some() {
@@ -1872,10 +1882,7 @@ impl Parser {
                         self.advance();
                         requires.push(self.parse_expr_no_struct()?);
                     }
-                    TokenKind::Ens => {
-                        self.advance();
-                        ensures.push(self.parse_expr_no_struct()?);
-                    }
+                    TokenKind::Ens => ensures.push(self.parse_postcondition()?),
                     TokenKind::Dec => {
                         self.advance();
                         decreases = Some(self.parse_expr_no_struct()?);
@@ -2062,7 +2069,7 @@ impl Parser {
         let abi = self.advance();
         if !matches!(&abi.kind, TokenKind::Str(s) if s == "C") {
             return Err(format!(
-                "line {}:{}: expected ABI string \"C\" after 'extern', found {:?}",
+                "line {}:{}: expected ABI string \"C\" after 'extern', found {}",
                 abi.span.line, abi.span.col, abi.kind
             ));
         }
@@ -2111,7 +2118,7 @@ impl Parser {
             if !allow_body {
                 let t = self.peek();
                 return Err(format!(
-                    "line {}:{}: expected ';' after declaration in extern block, found {:?}",
+                    "line {}:{}: expected ';' after declaration in extern block, found {}",
                     t.span.line, t.span.col, t.kind
                 ));
             }
@@ -2368,8 +2375,8 @@ impl Parser {
         &mut self,
         wrap: fn(Expr) -> StmtKind,
     ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
-        self.expect(TokenKind::Match)?;
-        let scrutinee = self.parse_expr_no_struct()?;
+        let keyword = self.expect(TokenKind::Match)?;
+        let scrutinee = self.parse_value_subject(keyword)?;
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
         let mut first_ty = None;
@@ -2424,7 +2431,7 @@ impl Parser {
             TokenKind::While => Self::parse_while,
             TokenKind::For => Self::parse_for,
             TokenKind::Break => Self::parse_break,
-            TokenKind::Ret => Self::parse_return,
+            TokenKind::Ret if !self.in_postcondition => Self::parse_return,
             TokenKind::Transition => Self::parse_transition,
             TokenKind::Consume => Self::parse_consume,
             TokenKind::Ident(_) => Self::parse_place_stmt,
@@ -2610,7 +2617,7 @@ impl Parser {
             _ => {
                 let t = self.peek();
                 return Err(format!(
-                    "line {}:{}: expected '..' or '..=' in for loop range, found {:?}",
+                    "line {}:{}: expected '..' or '..=' in for loop range, found {}",
                     t.span.line, t.span.col, t.kind
                 ));
             }
@@ -2765,6 +2772,9 @@ impl Parser {
             let value = self.parse_expr()?;
             StmtKind::IndexAssign { array: name, index, value }
         } else {
+            if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
+                return Err(expected_expression(span, TokenKind::Ident(name)));
+            }
             self.expr_height.has_child = true;
             self.expr_height.extend(1, 1, bracket)?;
             let base = Expr { kind: ExprKind::Var(name), span };
@@ -3062,10 +3072,14 @@ impl Parser {
             TokenKind::LParen => self.parse_paren(tok.span),
             TokenKind::LBracket => self.parse_array_lit(tok.span),
             TokenKind::Dot => self.parse_contextual_variant(tok.span),
-            TokenKind::If => self.parse_if_expr(tok.span),
+            TokenKind::If => self.parse_if_expr(tok),
             TokenKind::Match => self.parse_match_expr(tok.span),
             TokenKind::New => self.parse_new_resource(tok.span),
             TokenKind::Ident(name) => self.parse_path(name, tok.span),
+            TokenKind::Ret if self.in_postcondition => Ok(Expr {
+                kind: ExprKind::Var("ret".to_string()),
+                span: tok.span,
+            }),
             _ => literal(tok),
         }
     }
@@ -3225,6 +3239,9 @@ impl Parser {
                 span,
             });
         }
+        if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
+            return Err(expected_expression(span, TokenKind::Ident(name)));
+        }
         Ok(Expr {
             kind: ExprKind::Var(name),
             span,
@@ -3350,9 +3367,22 @@ impl Parser {
         })
     }
 
+    fn parse_value_subject(&mut self, keyword: Token) -> Result<Expr, String> {
+        let binary_only = self.peek().kind != TokenKind::Minus && self.peek_binop().is_some();
+        if binary_only || matches!(
+            self.peek().kind,
+            TokenKind::Semi | TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket
+                | TokenKind::RBrace | TokenKind::FatArrow | TokenKind::Iff | TokenKind::Eof
+        ) {
+            return Err(expected_expression(keyword.span, keyword.kind));
+        }
+        self.parse_expr_no_struct()
+    }
+
     #[inline(never)]
-    fn parse_if_expr(&mut self, span: Span) -> Result<Expr, String> {
-        let cond = self.parse_expr_no_struct()?;
+    fn parse_if_expr(&mut self, keyword: Token) -> Result<Expr, String> {
+        let span = keyword.span;
+        let cond = self.parse_value_subject(keyword)?;
         let mut then_body = self.parse_block()?;
         promote_tail_value_stmt(&mut then_body);
         self.expect(TokenKind::Else)?;
@@ -3499,6 +3529,10 @@ fn apply_unary(ops: Vec<(UnOp, Span)>, expr: Expr) -> Expr {
     })
 }
 
+fn expected_expression(span: Span, found: TokenKind) -> String {
+    format!("line {}:{}: expected expression, found {found}", span.line, span.col)
+}
+
 fn literal(tok: Token) -> Result<Expr, String> {
     match tok.kind {
         TokenKind::Int(n) => Ok(Expr {
@@ -3525,14 +3559,7 @@ fn literal(tok: Token) -> Result<Expr, String> {
             kind: ExprKind::Str(s),
             span: tok.span,
         }),
-        TokenKind::Ret => Ok(Expr {
-            kind: ExprKind::Var("ret".to_string()),
-            span: tok.span,
-        }),
-        other => Err(format!(
-            "line {}:{}: unexpected token {:?} in expression",
-            tok.span.line, tok.span.col, other
-        )),
+        other => Err(expected_expression(tok.span, other)),
     }
 }
 

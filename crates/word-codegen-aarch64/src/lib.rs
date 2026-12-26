@@ -563,6 +563,13 @@ fn apple_artifact(
     module: &IrModule,
     platform: macho64::ApplePlatform,
 ) -> Result<Arm64Artifact, String> {
+    finish_apple_artifact(module, apple_codegen(module, platform)?)
+}
+
+fn apple_codegen(
+    module: &IrModule,
+    platform: macho64::ApplePlatform,
+) -> Result<CodegenAArch64, String> {
     let has_export = module
         .functions
         .iter()
@@ -597,7 +604,10 @@ fn apple_artifact(
     cg.emit_darwin_runtime()?;
     cg.patch_calls()?;
     cg.patch_func_addrs()?;
+    Ok(cg)
+}
 
+fn finish_apple_artifact(module: &IrModule, cg: CodegenAArch64) -> Result<Arm64Artifact, String> {
     let mut exports = BTreeMap::new();
     for func in &module.functions {
         if func.is_pub || func.is_extern_c || func.name == "main" {

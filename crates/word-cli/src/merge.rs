@@ -35,33 +35,33 @@ fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<S
     (ch_b, ph)
 }
 
-pub fn handle_load_error(err: LoadError, file: &str, agent_fmt: bool) -> ! {
+pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
     match err {
-        LoadError::Io(msg) => {
+        LoadError::Io { file, message } => {
             emit_error(
                 agent_fmt,
                 "E_IO",
                 None,
-                Some(file),
+                Some(&file),
                 None,
                 None,
                 None,
-                &msg,
+                &message,
                 Some("verify the file path exists and is readable"),
             );
             process::exit(4);
         }
-        LoadError::Parse(msg) => {
-            let (line, col) = extract_line_col(&msg);
+        LoadError::Parse { file, message } => {
+            let (line, col) = extract_line_col(&message);
             emit_error(
                 agent_fmt,
                 "E_PARSE",
                 None,
-                Some(file),
+                Some(&file),
                 line,
                 col,
                 None,
-                &msg,
+                &message,
                 Some("fix the syntax error in the WORD source file at the reported line and column"),
             );
             process::exit(2);
@@ -78,7 +78,7 @@ fn load_single_for_parallel(file: &str, target: &str, agent_fmt: bool) -> ast::P
         Ok(Some(loaded)) => loaded.ws.crates["root"].resolved_program.clone(),
         Ok(None) => match load_program_with_imports(file) {
             Ok((p, _)) => p,
-            Err(e) => handle_load_error(e, file, agent_fmt),
+            Err(e) => handle_load_error(e, agent_fmt),
         },
         Err(e) => {
             emit_pkg_error(&e, agent_fmt);
@@ -138,8 +138,7 @@ pub fn run_parallel_op(
     let read = |path: &str| {
         source::read(Path::new(path)).unwrap_or_else(|e| {
             handle_load_error(
-                LoadError::Io(format!("cannot read '{}': {}", path, e)),
-                path,
+                LoadError::Io { file: path.into(), message: format!("cannot read '{}': {}", path, e) },
                 agent_fmt,
             )
         })
@@ -233,16 +232,7 @@ pub fn run_parallel_op(
             Ok(checked) => {
                 merged_trust = Some(checked.trust);
             }
-            Err(single::Failure::Parse(msg)) => {
-                handle_load_error(LoadError::Parse(msg), out_file, agent_fmt);
-            }
-            Err(single::Failure::Io(msg)) => {
-                handle_load_error(LoadError::Io(msg), out_file, agent_fmt);
-            }
-            Err(single::Failure::Pkg(e)) => {
-                emit_pkg_error(&e, agent_fmt);
-                process::exit(2);
-            }
+            Err(single::Failure::Load(e)) => handle_load_error(e, agent_fmt),
             Err(single::Failure::Rejected { diagnostics, .. }) => {
                 let has_cap = diagnostics
                     .iter()

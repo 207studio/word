@@ -654,7 +654,7 @@ fn index_statements_and_expressions_agree() {
     let StmtKind::IndexAssign { array, index, value } = &program.functions[0].body[0].kind else { panic!() };
     assert_eq!((array.as_str(), index.to_source(), value.to_source()), ("x", "(i + 1)".into(), "(x[i] - 1)".into()));
     assert!(raw("fn f() { x[; }").unwrap_err().starts_with("line 1:12"));
-    assert!(raw("fn f() { x[1 = 2; }").unwrap_err().contains("expected RBracket"));
+    assert_eq!(raw("fn f() { x[1 = 2; }").unwrap_err(), "line 1:14: expected ']', found '='");
     let deep = format!("fn f() {{ x[{}1{}]; }}", "(".repeat(100), ")".repeat(100));
     assert!(raw(&deep).unwrap_err().contains("nesting depth exceeds"));
 }

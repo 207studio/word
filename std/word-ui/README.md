@@ -30,25 +30,32 @@ Each command in the caller-owned `Slice<i64>` buffer occupies 8 signed 64-bit wo
 
 ## Hosts
 
-Two demo hosts exist. Both compile `web-shell/word_ui_web.word`, a standalone module separate from the two crates above, and query it for layout rectangles, safe-area insets, hit tests and shortcuts. Neither consumes the `DrawCmd` buffer.
+Both demos build the workspace binary from `crates/word-ui-draw/src/main.word` and its `word-ui-core` dependency. Each frame calls `render_dashboard_scene` once with a writable 128-element i64 slice. Its contract requires a width of 320–16384 and height of 240–16384. It returns seven commands in order, covering the safe-area background, sidebar, header and four vertically stacked cards. Short viewports can clip cards. The sidebar stays visible.
 
-| Host | Rendering |
+The hosts validate the count and records before drawing. They use the root geometry for inset telemetry and pass card rectangles from the displayed frame to the core's half-open `hit_test`. Hover and selection add outlines. The core tests Cmd (8) on macOS and iOS and Ctrl (1) elsewhere.
+
+| Host | Submission |
 | :--- | :--- |
-| `web-shell/index.html` | WASM module in a browser, drawn with Canvas 2D. A platform selector switches `PlatformId`; it does not run on those platforms |
-| `macos-host/` | Swift package linking the `macos-arm64` object, drawn with Metal (see [macos-host/README.md](macos-host/README.md)) |
+| [macos-host](macos-host/README.md) | Swift imports the generated ARM64 C header and links the Mach-O object. Metal draws one batch of instanced quads. |
+| [web-shell/index.html](web-shell/index.html) | Canvas 2D draws the records from embedded WASM. The host grows linear memory by one page once and passes the new page's byte offset and a length in words. The platform buttons simulate presets. |
 
-## Platform GPU Submission (design sketch, not implemented)
+The workspace replaces both standalone layout implementations. Integrations using the old coordinate API should rebuild and call `word_ui_draw__render_dashboard_scene` instead. There are no native Windows, Linux, Android or iOS hosts and no WebGPU renderer.
 
-The `DrawCmd` layout is intended to be uploaded to a GPU buffer and drawn with one instanced call per frame. No host in this repository does that. There is no D3D12, Vulkan or WebGPU host, and no Windows, Linux, Android or iOS host of any kind.
+## Verification and reproducible assets
 
-## Verification and Build Commands
+From the repository root with `wordc` on PATH, run the two workspace CI gates.
 
 ```bash
-wordc ws verify std/word-ui --format=agent
-
-wordc ws audit std/word-ui --format=agent
-
-wordc ws build std/word-ui --target=linux-x64,wasm32 --format=agent
+wordc ws verify std/word-ui --no-cache
+wordc ws audit std/word-ui
 ```
 
-The first two are CI gates. CI does not verify or rebuild `web-shell/word_ui_web.word` or either host.
+CI also runs the two Node checks below. Run the Metal check on an Apple Silicon Mac. Both build scripts honor `WORDC`. With `--check` they compare freshly compiled bytes against tracked assets. Omit that flag to update the assets with the same compiler.
+
+```bash
+node std/word-ui/web-shell/build_web.mjs --check
+node std/word-ui/web-shell/smoke.mjs
+std/word-ui/macos-host/build_macos.sh --check
+```
+
+The web build updates both `word_ui_web.wasm` and the embedded payload in `index.html`. Open the HTML directly in a modern browser. The Node smoke test runs the embedded module and page script with a small Canvas stub. It checks calls and interactions without browser pixel readback. The macOS check requires Apple Silicon and runs the compiled host headlessly.

@@ -306,12 +306,24 @@ fn conflicts(base: &str, a: &str, b: &str) {
 
 #[test]
 fn merge_keeps_edits_next_to_contextual_keyword_identifiers() {
-    let base = "const drop: i64 = 2;\nconst OK: bool = drop < 3;\n\nopaque struct Q { impl: i64 }\n    inv impl < 100\n\nfn h(x: i64) -> i64 {\n    ret 1;\n}\n";
+    let base = "struct Bounds { impl: i64, drop: i64 }\n\nopaque struct Q { b: Bounds }\n    inv b.impl < 100\n    inv b.drop < 3\n\nfn h(x: i64) -> i64 {\n    ret 1;\n}\n";
     let a = base.replace("impl < 100", "impl < 50").replace("drop < 3", "drop < 4");
     let b = base.replace("ret 1;", "ret 5;");
     let out = merged(base, &a, &b);
-    for needle in ["inv impl < 50", "drop < 4", "ret 5;"] {
+    for needle in ["inv b.impl < 50", "inv b.drop < 4", "ret 5;"] {
         assert!(out.contains(needle), "{}", out);
+    }
+}
+
+#[test]
+fn merge_rejects_bare_keywords_before_writing_output() {
+    for src in [
+        "const drop: i64 = 2;\nconst OK: bool = drop < 3;\n",
+        "opaque struct Q { impl: i64 }\n    inv impl < 100\n",
+    ] {
+        let (out, result) = merge(src, src, src);
+        expect(&out, 2, "E_PARSE");
+        assert!(result.is_empty());
     }
 }
 

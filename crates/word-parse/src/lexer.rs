@@ -88,6 +88,90 @@ pub enum TokenKind {
     Eof,
 }
 
+impl std::fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let spelling = match self {
+            Self::Import => "import",
+            Self::Pub => "pub",
+            Self::Use => "use",
+            Self::Const => "const",
+            Self::Struct => "struct",
+            Self::Enum => "enum",
+            Self::Match => "match",
+            Self::Break => "break",
+            Self::Fn => "fn",
+            Self::Type => "type",
+            Self::Resource => "resource",
+            Self::Req => "req",
+            Self::Ens => "ens",
+            Self::Inv => "inv",
+            Self::Dec => "dec",
+            Self::Eff => "eff",
+            Self::Own => "own",
+            Self::View => "view",
+            Self::Let => "let",
+            Self::If => "if",
+            Self::Else => "else",
+            Self::While => "while",
+            Self::For => "for",
+            Self::In => "in",
+            Self::Ret => "ret",
+            Self::New => "new",
+            Self::Transition => "transition",
+            Self::Consume => "consume",
+            Self::True => "true",
+            Self::False => "false",
+            Self::I64 => "i64",
+            Self::Bool => "bool",
+            Self::LParen => "(",
+            Self::RParen => ")",
+            Self::LBrace => "{",
+            Self::RBrace => "}",
+            Self::LBracket => "[",
+            Self::RBracket => "]",
+            Self::Comma => ",",
+            Self::Colon => ":",
+            Self::ColonColon => "::",
+            Self::Semi => ";",
+            Self::Dot => ".",
+            Self::DotDot => "..",
+            Self::DotDotEq => "..=",
+            Self::At => "@",
+            Self::Arrow => "->",
+            Self::FatArrow => "=>",
+            Self::Iff => "<=>",
+            Self::Question => "?",
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Star => "*",
+            Self::Slash => "/",
+            Self::Percent => "%",
+            Self::Amp => "&",
+            Self::Pipe => "|",
+            Self::Caret => "^",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Eq => "=",
+            Self::EqEq => "==",
+            Self::Bang => "!",
+            Self::Ne => "!=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::AndAnd => "&&",
+            Self::OrOr => "||",
+            Self::Ident(name) => name,
+            Self::Int(n) => return write!(f, "'{n}'"),
+            Self::IntMinMag => "9223372036854775808",
+            Self::Float(bits) => return write!(f, "'{}'", f64::from_bits(*bits)),
+            Self::Str(_) => return f.write_str("string literal"),
+            Self::Eof => return f.write_str("end of file"),
+        };
+        write!(f, "'{spelling}'")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Token {
     pub kind: TokenKind,
@@ -126,8 +210,12 @@ pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String>
             continue;
         }
         if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] as char == '/' {
+            let start = i;
             while i < bytes.len() && bytes[i] as char != '\n' {
                 i += 1;
+            }
+            if i == bytes.len() {
+                col += src[start..i].chars().count();
             }
             continue;
         }

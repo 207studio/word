@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use word_ir::debug::{dwarf_sections, DebugFunction};
 
 pub(super) const R_X86_64_PC32: u32 = 2;
 pub(super) const R_X86_64_PLT32: u32 = 4;
@@ -27,6 +29,8 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
+const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const SHF_INFO_LINK: u64 = 0x40;
@@ -40,7 +44,9 @@ const RELA_SIZE: u64 = 24;
 const SHDR_SIZE: u16 = 64;
 
 struct Section {
-    name: &'static str,
+    name: Cow<'static, str>,
+    address: u64,
+    nobits_size: u64,
     kind: u32,
     flags: u64,
     data: Vec<u8>,
@@ -50,9 +56,17 @@ struct Section {
     entsize: u64,
 }
 
-fn section(name: &'static str, kind: u32, flags: u64, data: Vec<u8>, align: u64) -> Section {
+fn section(
+    name: impl Into<Cow<'static, str>>,
+    kind: u32,
+    flags: u64,
+    data: Vec<u8>,
+    align: u64,
+) -> Section {
     Section {
-        name,
+        name: name.into(),
+        address: 0,
+        nobits_size: 0,
         kind,
         flags,
         data,
@@ -70,6 +84,25 @@ struct SymTab {
 }
 
 impl SymTab {
+    fn new() -> Self {
+        let mut table = Self {
+            syms: Vec::new(),
+            strs: vec![0],
+            count: 0,
+        };
+        table.push("", STB_LOCAL, STT_NOTYPE, 0, 0, 0);
+        table
+    }
+
+    fn append_to(self, sections: &mut Vec<Section>, first_global: u32) {
+        let mut symbols = section(".symtab", SHT_SYMTAB, 0, self.syms, 8);
+        symbols.link = sections.len() as u32 + 1;
+        symbols.info = first_global;
+        symbols.entsize = SYM_SIZE;
+        sections.push(symbols);
+        sections.push(section(".strtab", SHT_STRTAB, 0, self.strs, 1));
+    }
+
     fn push(&mut self, name: &str, bind: u8, kind: u8, shndx: u16, value: u64, size: u64) -> u32 {
         let name_off = if name.is_empty() {
             0
@@ -100,15 +133,10 @@ pub(super) fn write_elf_object(
     let text_index: u16 = 1;
     let rodata_index: u16 = 2;
 
-    let mut symtab = SymTab {
-        syms: Vec::new(),
-        strs: vec![0],
-        count: 0,
-    };
-    symtab.push("", STB_LOCAL, STT_NOTYPE, 0, 0, 0);
+    let mut symtab = SymTab::new();
     symtab.push("", STB_LOCAL, STT_SECTION, text_index, 0, 0);
-    let rodata_sym = has_rodata
-        .then(|| symtab.push("", STB_LOCAL, STT_SECTION, rodata_index, 0, 0));
+    let rodata_sym =
+        has_rodata.then(|| symtab.push("", STB_LOCAL, STT_SECTION, rodata_index, 0, 0));
     for f in funcs.iter().filter(|f| !f.global) {
         symtab.push(f.name, STB_LOCAL, STT_FUNC, text_index, f.offset, f.size);
     }
@@ -163,13 +191,72 @@ pub(super) fn write_elf_object(
     rela_sec.info = u32::from(text_index);
     rela_sec.entsize = RELA_SIZE;
     sections.push(rela_sec);
-    let mut sym_sec = section(".symtab", SHT_SYMTAB, 0, symtab.syms, 8);
-    sym_sec.link = symtab_index + 1;
-    sym_sec.info = first_global;
-    sym_sec.entsize = SYM_SIZE;
-    sections.push(sym_sec);
-    sections.push(section(".strtab", SHT_STRTAB, 0, symtab.strs, 1));
+    symtab.append_to(&mut sections, first_global);
     sections.push(section(".note.GNU-stack", SHT_PROGBITS, 0, Vec::new(), 1));
+    let mut header = Vec::with_capacity(64);
+    header.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    header.extend_from_slice(&1u16.to_le_bytes());
+    header.extend_from_slice(&62u16.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.resize(64, 0);
+    header[52..54].copy_from_slice(&64u16.to_le_bytes());
+    append_sections(&mut header, sections);
+    Ok(header)
+}
+
+pub(super) fn append_debug_sections(
+    out: &mut Vec<u8>,
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    bss: Option<u64>,
+    functions: &[DebugFunction<'_>],
+) -> Result<(), String> {
+    let mut sections = vec![section("", 0, 0, Vec::new(), 0)];
+    let text_index = sections.len() as u16;
+    let mut text = section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, code, 8);
+    text.address = out.len() as u64;
+    let rodata_address = text.address + text.data.len() as u64;
+    sections.push(text);
+    if !rodata.is_empty() {
+        let mut strings = section(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, 1);
+        strings.address = rodata_address;
+        sections.push(strings);
+    }
+    if let Some(address) = bss {
+        let page = u64::from(super::PAGE_SIZE);
+        let mut memory = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, Vec::new(), page);
+        memory.address = address;
+        memory.nobits_size = page;
+        sections.push(memory);
+    }
+
+    let mut symtab = SymTab::new();
+    let mut add_functions = |bind| {
+        for f in functions
+            .iter()
+            .filter(|f| f.global == (bind == STB_GLOBAL))
+        {
+            symtab.push(f.name, bind, STT_FUNC, text_index, f.address, f.size);
+        }
+        symtab.count
+    };
+    let first_global = add_functions(STB_LOCAL);
+    add_functions(STB_GLOBAL);
+    symtab.append_to(&mut sections, first_global);
+    for dwarf in dwarf_sections(functions)? {
+        sections.push(section(
+            format!(".{}", dwarf.name),
+            SHT_PROGBITS,
+            0,
+            dwarf.bytes,
+            1,
+        ));
+    }
+    append_sections(out, sections);
+    Ok(())
+}
+
+fn append_sections(out: &mut Vec<u8>, mut sections: Vec<Section>) {
     sections.push(section(".shstrtab", SHT_STRTAB, 0, Vec::new(), 1));
 
     let mut shstr = vec![0u8];
@@ -186,10 +273,9 @@ pub(super) fn write_elf_object(
     let shstr_index = sections.len() - 1;
     sections[shstr_index].data = shstr;
 
-    let mut out = vec![0u8; 64];
     let mut offsets = Vec::with_capacity(sections.len());
     for s in &sections {
-        if s.kind == 0 {
+        if s.kind == 0 || s.kind == SHT_NOBITS {
             offsets.push(0u64);
             continue;
         }
@@ -207,32 +293,19 @@ pub(super) fn write_elf_object(
         out.extend_from_slice(&name_offs[i].to_le_bytes());
         out.extend_from_slice(&s.kind.to_le_bytes());
         out.extend_from_slice(&s.flags.to_le_bytes());
-        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&s.address.to_le_bytes());
         out.extend_from_slice(&offsets[i].to_le_bytes());
-        out.extend_from_slice(&(s.data.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(s.data.len() as u64 + s.nobits_size).to_le_bytes());
         out.extend_from_slice(&s.link.to_le_bytes());
         out.extend_from_slice(&s.info.to_le_bytes());
         out.extend_from_slice(&s.align.to_le_bytes());
         out.extend_from_slice(&s.entsize.to_le_bytes());
     }
 
-    let mut header = Vec::with_capacity(64);
-    header.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    header.extend_from_slice(&1u16.to_le_bytes());
-    header.extend_from_slice(&62u16.to_le_bytes());
-    header.extend_from_slice(&1u32.to_le_bytes());
-    header.extend_from_slice(&0u64.to_le_bytes());
-    header.extend_from_slice(&0u64.to_le_bytes());
-    header.extend_from_slice(&shoff.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes());
-    header.extend_from_slice(&64u16.to_le_bytes());
-    header.extend_from_slice(&0u16.to_le_bytes());
-    header.extend_from_slice(&0u16.to_le_bytes());
-    header.extend_from_slice(&SHDR_SIZE.to_le_bytes());
-    header.extend_from_slice(&(sections.len() as u16).to_le_bytes());
-    header.extend_from_slice(&(shstr_index as u16).to_le_bytes());
-    out[..64].copy_from_slice(&header);
-    Ok(out)
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[58..60].copy_from_slice(&SHDR_SIZE.to_le_bytes());
+    out[60..62].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+    out[62..64].copy_from_slice(&(shstr_index as u16).to_le_bytes());
 }
 
 #[cfg(test)]

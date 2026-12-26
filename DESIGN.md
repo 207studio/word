@@ -64,11 +64,25 @@
   - 배열 인덱스 경계(`0 <= idx < N`), 0 나눗셈(`d != 0`), 부호 있는 64비트 오버플로, 시프트 범위의 정적 증명
   - 선형 타입상태(`own Resource@State`, `view`, `transition`, `consume`): 누수·Use-After-Close·Double-Free·프로토콜 오류를 컴파일 단계에서 거부
   - 순수 기본 Capability 이펙트(`eff { ... }`): 선언·예산을 벗어난 부수효과를 거부
-- **증명하지 않는 신뢰 경계**: `raw_mem`·`ffi` 코드, `diverge`, `rt.trap`, 인스턴스화되지 않은 제네릭, 호스트 OS, 컴파일러 구현 자체, 비선형·부동소수점 추론(증명 불가 의무는 거부 또는 미확인 처리).
+- **증명하지 않는 신뢰 경계**: `raw_mem`·`ffi` 코드, `diverge`, `rt.trap`, 인스턴스화되지 않은 제네릭, 호스트 OS, 컴파일러 구현 자체. `wordc verify --format=agent`의 `trust_assumptions`는 프로그램에서 사용한 신뢰 항목을 나열한다. 빈 목록이어도 컴파일러와 OS의 정확성은 별도로 전제한다.
+
+### 현재 검증 범위와 코드 생성
+
+검증기와 IR 변환기는 Typed HIR(`word_hir::build_hir`)을 정의, 호출 대상, 타입, 함수 요약의 단일 기준으로 사용한다. 일반 단일 파일 경로에서는 `word-cli`가 검증에 사용한 HIR을 `word-ir-lower`에 전달한다. [CI](.github/workflows/ci.yml)는 시드 2026으로 생성한 쿼리 1,000개를 Z3와 교차 검증한다. 이 검사는 솔버의 건전성을 증명하지 않는다.
+
+[검증 예제](examples/verified_v1_showcase.word)는 입력 범위를 제한해 `i64` 오버플로를 막고 `x * x >= 0`과 좌표 범위에서 `0 <= y * w + x < w * h`를 증명한다. McCarthy 배열의 쓰기 후 읽기와 `inout` 사후 조건, XOR 상쇄, 비트 마스크 범위, IEEE-754 비교(`y < 0.5`이면 `y < 1.0`)도 다룬다. 비선형 산술과 부동소수점 추론은 일부 형태만 지원하며 증명할 수 없는 의무는 거부하거나 미확인으로 처리한다. 클로저, `async`, `dyn` 동적 디스패치는 지원하지 않는다.
+
+릴리스 최적화에는 mem2reg와 인라이닝이 포함되며 네이티브 코드 생성에는 선형 스캔 레지스터 할당기(linear scan register allocator)를 사용한다. [Phase 4 벤치마크](bench/BENCHMARK_PHASE4.md)에서 Apple M4의 WORD 릴리스 실행 시간 중앙값을 Apple clang `-O2`의 중앙값으로 나눈 비율은 `sum` 1.03x, `bsearch` 1.10x, `collections` 1.89x였다. 각 변형을 5회 측정했으며 1보다 크면 WORD의 실행 시간이 더 길다.
+
+`wordc build --debug` 또는 `-g`를 지정하면 `linux-x64` ELF 실행 파일과 `macos-arm64` Mach-O 오브젝트에 함수 심볼과 DWARF v4 행 표를 넣는다. 각 함수의 시작 주소를 원본 파일과 선언 위치(`FnDecl.span.line`)에 연결한다. Apple Silicon Mac에서 실행 파일을 만들 때는 시스템 링커가 배치한 주소로 행 표를 재배치한다. 기본 빌드에는 이 정보가 추가되지 않는다. 문장 단위 위치, 인라인된 호출 지점과 지역 변수는 지원하지 않는다.
+
+파서는 `ens`와 반환형의 정제 조건 안에서 `ret`를 결과 값으로 해석한다. 본문에서 `x +` 다음 줄에 `ret 0`이 오면 `ret`의 행과 열에 `E_PARSE`를 보고한다. `if`와 `match`는 값을 만드는 식으로 사용할 수 있다.
+
+[WORD UI](std/word-ui/README.md)의 macOS Metal 호스트와 웹 Canvas 호스트는 `word-ui-draw`에서 생성한 같은 8워드 `DrawCmd` 형식을 읽는다. 현재 인코더가 생성하는 명령은 사각형과 둥근 사각형 두 종류다. 웹의 플랫폼 선택은 화면 크기와 입력 규칙을 바꾸는 시뮬레이션이다.
 
 ### 목표 2: 컴파일이 가볍고 빠른 언어 (Sub-ms, Zero-LLVM)
-- **컴파일러 자체 경량화**: 외부 크레이트 0개, LLVM 0, GCC 0, 외부 링커 0. 전체 컴파일러+SMT솔버+코드젠 바이너리(`wordc`)가 v0.1 당시 **711 KB** (이후 크게 증가, `bench/BASELINE_M0.md` 참조).
-- **직접 네이티브 x86-64 ELF64 코드 생성 (`crates/word-codegen-x64/src/lib.rs`)**: 검증된 AST에서 중간 파일·어셈블러·링커 없이 곧바로 실행 가능한 최소 120바이트 ELF64 헤더 + x86-64 기계어를 메모리에서 직접 방출.
+- **컴파일러 자체 경량화** — 외부 Rust 크레이트 없이 기계어를 직접 생성한다. macOS 실행 파일을 링크할 때는 시스템 `cc`가 필요하다. `wordc` 바이너리는 v0.1 당시 **711 KB**였으며 이후 크기가 증가했다([기준 측정](bench/BASELINE_M0.md)).
+- **직접 네이티브 x86-64 ELF64 코드 생성** — `crates/word-codegen-x64`는 검증을 거친 IR에서 어셈블러와 외부 링커 없이 ELF64 실행 파일을 생성한다.
 - **알파-정규화 머클 증명 캐시 (`crates/word-hash/src/proof.rs`, `cache.rs`)**: 지역 변수명을 바꾸거나 주석을 고쳐도 시맨틱 해시가 유지되며, 호출부는 피호출부의 **계약 해시(`contract_hash`)**에만 의존하므로 본문 수정 시 호출부를 재검증하지 않음.
 
 ### 목표 3: Rust vs Blood vs WORD 기술 비교
@@ -238,4 +252,4 @@ Not reproducible from this repository and not an external certification.
   - Fixed 4 observed frictions: (1) exact QF_LIA Euclidean constant division/modulo axioms (`binary_search` half-open `[lo, hi)` 1-shot proven), (2) untyped `let`/`LetMatch` struct/enum inference parity across all 4 codegen backends, (3) line-agnostic `Consumed(_)` linear merge across `match` arms, (4) nonlinear `a * b` interval propagation into SMT.
 - **Payload Tagged Unions**: `enum Event { Delta(Slice<u8>) = 1, Err(i64) = 500, Done = 2 }` + `match`/`LetMatch` pattern bindings across `word-ast`, `word-hash`, `word-pkg`, `word-verify` (with `.rodata`/`view` anti-laundering), all 4 codegen backends (`x64`/`wasm`/`pe64`/`aarch64`), and C11 `.h` header (`_Static_assert` verified).
 - **Verified POSIX `fs.*` / `net.*` / `os.exec_sh` (ZERO `raw_mem`)**: 11 syscalls (`fs.open/read/write/close`, `net.tcp_listen/accept/connect/send/recv/close`, `os.exec_sh`) on Linux x64 & ARM64/Android at v2.1 (for current target support see `std/word-std/crates/*/Word.toml`), exercised by `examples/v2_1_showcase.word` (at the time: `3,772 B` Linux x64, `WORD_V21_ALL_PASS`, `exit=42`).
-- **Live WORD-WASM UI Shell**: `std/word-ui/web-shell/word_ui_web.word` compiled to `1,716 B` WASM32 and embedded in `std/word-ui/web-shell/index.html`, a browser demo drawn with Canvas 2D with a platform selector (`macOS`/`iOS`/`Windows`/`Linux`/`Android`/`Web`).
+- **Live WORD-WASM UI Shell** — The v2.1 demo embedded a 1,716-byte standalone layout module. The current [Canvas and Metal hosts](std/word-ui/README.md) build the workspace draw encoder instead.

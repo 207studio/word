@@ -11,13 +11,6 @@ private struct UIUniforms {
     var _pad: SIMD2<Float> = .zero
 }
 
-private struct UIQuadInstance {
-    var rect: SIMD4<Float>        // (x, y, w, h) in logical top-left pixels from WORD
-    var fillColor: SIMD4<Float>   // RGBA
-    var borderColor: SIMD4<Float> // RGBA
-    var params: SIMD4<Float>      // (cornerRadius, borderWidth, 0, 0)
-}
-
 // MARK: - Inline Metal Shading Language (MSL) Pipeline
 
 private let wordUIMetalShaderSource = """
@@ -110,49 +103,25 @@ fragment float4 word_ui_fragment(VertexOut in [[stage_in]]) {
 // MARK: - WORD C11 ABI Bridge (ZERO layout math in Swift)
 
 private enum WordUIBridge {
-    static func clampedViewport(_ size: CGSize) -> (w: Int64, h: Int64) {
-        let w = min(max(Int64(size.width.rounded()), 240), 4096)
-        let h = min(max(Int64(size.height.rounded()), 240), 4096)
-        return (w, h)
-    }
-
-    static func layoutRect(vpW: Int64, vpH: Int64, platform: Int64, itemId: Int64) -> SIMD4<Float> {
-        let x = CWordUI.layout_rect_field(vpW, vpH, platform, itemId, 0)
-        let y = CWordUI.layout_rect_field(vpW, vpH, platform, itemId, 1)
-        let w = CWordUI.layout_rect_field(vpW, vpH, platform, itemId, 2)
-        let h = CWordUI.layout_rect_field(vpW, vpH, platform, itemId, 3)
-        return SIMD4<Float>(Float(x), Float(y), Float(w), Float(h))
-    }
-
-    static func hitCard(vpW: Int64, vpH: Int64, platform: Int64, px: Int64, py: Int64) -> Int64 {
-        CWordUI.hit_card(vpW, vpH, platform, px, py)
-    }
-
-    static func safeAreaInsets(platform: Int64) -> (top: Int64, bottom: Int64) {
-        let top = CWordUI.safe_area_inset(platform, 0)
-        let bottom = CWordUI.safe_area_inset(platform, 2)
-        return (top, bottom)
-    }
-
     static func isPrimaryMod(platform: Int64, flags: NSEvent.ModifierFlags) -> Bool {
         var mask: Int64 = 0
-        if flags.contains(.control) { mask |= 1 }
-        if flags.contains(.command) { mask |= 2 }
-        return CWordUI.is_primary_mod(platform, mask) == 1
+        if flags.contains(.control) { mask |= word_ui_core__MOD_CTRL }
+        if flags.contains(.command) { mask |= word_ui_core__MOD_CMD }
+        return word_ui_core__is_primary_shortcut(platform, mask)
     }
 
     static func runSelfCheck() -> Int64 {
-        CWordUI.word_ui_self_check()
+        word_ui_draw__word_ui_self_check()
     }
 
     static func platformName(_ id: Int64) -> String {
         switch id {
-        case PlatformId_MacOS:   return "macOS"
-        case PlatformId_Windows: return "Windows"
-        case PlatformId_Linux:   return "Linux"
-        case PlatformId_Web:     return "Web"
-        case PlatformId_Android: return "Android"
-        case PlatformId_IOS:     return "iOS"
+        case word_ui_core__PlatformId_MacOS:   return "macOS"
+        case word_ui_core__PlatformId_Windows: return "Windows"
+        case word_ui_core__PlatformId_Linux:   return "Linux"
+        case word_ui_core__PlatformId_Web:     return "Web"
+        case word_ui_core__PlatformId_Android: return "Android"
+        case word_ui_core__PlatformId_IOS:     return "iOS"
         default:                 return "Platform(\(id))"
         }
     }
@@ -164,7 +133,8 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private let pipelineState: MTLRenderPipelineState
 
-    var platformId: Int64 = PlatformId_MacOS { didSet { updateTelemetry() } }
+    private var dashboard: Dashboard?
+    var platformId: Int64 = word_ui_core__PlatformId_MacOS { didSet { hoveredCard = -1 } }
     var hoveredCard: Int64 = -1 { didSet { if oldValue != hoveredCard { updateTelemetry() } } }
     var selectedCard: Int64 = 0 { didSet { if oldValue != selectedCard { updateTelemetry() } } }
     var lastShortcutMessage: String = "Cmd+K ready" { didSet { updateTelemetry() } }
@@ -180,29 +150,7 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
         }
         self.commandQueue = queue
 
-        do {
-            let library = try device.makeLibrary(source: wordUIMetalShaderSource, options: nil)
-            guard let vertexFn = library.makeFunction(name: "word_ui_vertex"),
-                  let fragmentFn = library.makeFunction(name: "word_ui_fragment") else {
-                fatalError("Failed to resolve Metal shader entry points")
-            }
-
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vertexFn
-            desc.fragmentFunction = fragmentFn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].rgbBlendOperation = .add
-            desc.colorAttachments[0].alphaBlendOperation = .add
-            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].sourceAlphaBlendFactor = .sourceAlpha
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            fatalError("Failed to compile WORD UI Metal pipeline: \(error)")
-        }
+        self.pipelineState = Self.makePipeline(device)
 
         super.init(frame: frame, device: device)
         self.colorPixelFormat = .bgra8Unorm
@@ -228,16 +176,17 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
 
     override var acceptsFirstResponder: Bool { true }
 
-    private func logicalPoint(from event: NSEvent) -> (px: Int64, py: Int64) {
+    private func hitCard(_ event: NSEvent) -> Int64 {
+        guard let dashboard, bounds.width > 0, bounds.height > 0 else { return -1 }
         let pt = convert(event.locationInWindow, from: nil)
-        let topLeftY = bounds.height - pt.y
-        return (Int64(pt.x.rounded()), Int64(topLeftY.rounded()))
+        let x = (pt.x - bounds.minX) / bounds.width
+        let y = (isFlipped ? pt.y - bounds.minY : bounds.maxY - pt.y) / bounds.height
+        return dashboard.hitCard(x: Int64(floor(x * CGFloat(dashboard.width))),
+                                 y: Int64(floor(y * CGFloat(dashboard.height))))
     }
 
     override func mouseMoved(with event: NSEvent) {
-        let (vpW, vpH) = WordUIBridge.clampedViewport(bounds.size)
-        let (px, py) = logicalPoint(from: event)
-        hoveredCard = WordUIBridge.hitCard(vpW: vpW, vpH: vpH, platform: platformId, px: px, py: py)
+        hoveredCard = hitCard(event)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -246,9 +195,7 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        let (vpW, vpH) = WordUIBridge.clampedViewport(bounds.size)
-        let (px, py) = logicalPoint(from: event)
-        let hit = WordUIBridge.hitCard(vpW: vpW, vpH: vpH, platform: platformId, px: px, py: py)
+        let hit = hitCard(event)
         if hit >= 0 {
             selectedCard = hit
         }
@@ -265,25 +212,27 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
         }
 
         switch chars {
-        case "1": platformId = PlatformId_MacOS
-        case "2": platformId = PlatformId_Windows
-        case "3": platformId = PlatformId_Linux
-        case "4": platformId = PlatformId_Web
-        case "5": platformId = PlatformId_Android
-        case "6": platformId = PlatformId_IOS
+        case "1": platformId = word_ui_core__PlatformId_MacOS
+        case "2": platformId = word_ui_core__PlatformId_Windows
+        case "3": platformId = word_ui_core__PlatformId_Linux
+        case "4": platformId = word_ui_core__PlatformId_Web
+        case "5": platformId = word_ui_core__PlatformId_Android
+        case "6": platformId = word_ui_core__PlatformId_IOS
         default: super.keyDown(with: event)
         }
     }
 
     func updateTelemetry() {
-        let (vpW, vpH) = WordUIBridge.clampedViewport(bounds.size)
-        let insets = WordUIBridge.safeAreaInsets(platform: platformId)
-        let summary = "WORD v2.1 Metal · \(WordUIBridge.platformName(platformId)) \(vpW)x\(vpH) · SafeArea(top=\(insets.top), bot=\(insets.bottom)) · hit=\(hoveredCard) sel=\(selectedCard) · word_ui_self_check()=\(selfCheckResult) · \(lastShortcutMessage)"
+        guard let dashboard else { return }
+        let vpW = dashboard.width, vpH = dashboard.height
+        let root = dashboard.quads[0].rect
+        let top = Int64(root.y), bottom = vpH - top - Int64(root.w)
+        let summary = "WORD v2.2 Metal · \(WordUIBridge.platformName(dashboard.platform)) \(vpW)x\(vpH) · SafeArea(top=\(top), bot=\(bottom)) · hit=\(hoveredCard) sel=\(selectedCard) · self-check=\(selfCheckResult) · \(lastShortcutMessage)"
         onTelemetryChanged?(summary)
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        updateTelemetry()
+        hoveredCard = -1
     }
 
     func draw(in view: MTKView) {
@@ -294,109 +243,108 @@ private final class WordUIMetalView: MTKView, MTKViewDelegate {
             return
         }
 
-        let (vpW, vpH) = WordUIBridge.clampedViewport(bounds.size)
-        var uniforms = UIUniforms(viewportSize: SIMD2<Float>(Float(vpW), Float(vpH)))
-
-        // Query all 8 layout items directly from WORD's compiled Mach-O ARM64 object.
-        var quads: [UIQuadInstance] = []
-        quads.reserveCapacity(8)
-
-        for itemId: Int64 in 0...7 {
-            let rect = WordUIBridge.layoutRect(vpW: vpW, vpH: vpH, platform: platformId, itemId: itemId)
-            if rect.z <= 0 || rect.w <= 0 { continue }
-
-            let (fill, border, radius, stroke) = style(for: itemId)
-            quads.append(UIQuadInstance(
-                rect: rect,
-                fillColor: fill,
-                borderColor: border,
-                params: SIMD4<Float>(radius, stroke, 0, 0)
-            ))
-        }
-
-        encoder.setRenderPipelineState(pipelineState)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<UIUniforms>.stride, index: 0)
-        if !quads.isEmpty {
-            encoder.setVertexBytes(
-                quads,
-                length: MemoryLayout<UIQuadInstance>.stride * quads.count,
-                index: 1
-            )
-            encoder.drawPrimitives(
-                type: .triangle,
-                vertexStart: 0,
-                vertexCount: 6,
-                instanceCount: quads.count
-            )
-        }
-
-        encoder.endEncoding()
+        let scene = Dashboard(size: bounds.size, platform: platformId)
+        let changed = dashboard?.width != scene.width || dashboard?.height != scene.height
+            || dashboard?.platform != scene.platform
+        dashboard = scene
+        if changed { updateTelemetry() }
+        Self.encode(scene, hovered: hoveredCard, selected: selectedCard, pipelineState: pipelineState, encoder: encoder)
         commandBuffer.present(drawable)
         commandBuffer.commit()
     }
 
-    private func style(for itemId: Int64) -> (SIMD4<Float>, SIMD4<Float>, Float, Float) {
-        switch itemId {
-        case 0: // Safe Area Content Container
-            return (
-                SIMD4<Float>(0.09, 0.11, 0.15, 1.0),
-                SIMD4<Float>(0.18, 0.22, 0.30, 1.0),
-                0.0,
-                1.0
-            )
-        case 1: // Sidebar
-            return (
-                SIMD4<Float>(0.12, 0.15, 0.21, 1.0),
-                SIMD4<Float>(0.24, 0.29, 0.39, 1.0),
-                10.0,
-                1.25
-            )
-        case 2: // Top Header Bar
-            return (
-                SIMD4<Float>(0.14, 0.18, 0.26, 1.0),
-                SIMD4<Float>(0.29, 0.38, 0.56, 1.0),
-                10.0,
-                1.25
-            )
-        case 3...6: // 4 Responsive Metric Cards (2x2 grid)
-            let cardIdx = itemId - 3
-            if cardIdx == selectedCard {
-                return (
-                    SIMD4<Float>(0.18, 0.30, 0.52, 1.0),
-                    SIMD4<Float>(0.42, 0.68, 1.00, 1.0),
-                    12.0,
-                    2.0
-                )
-            } else if cardIdx == hoveredCard {
-                return (
-                    SIMD4<Float>(0.16, 0.22, 0.33, 1.0),
-                    SIMD4<Float>(0.36, 0.52, 0.80, 1.0),
-                    12.0,
-                    1.5
-                )
-            } else {
-                return (
-                    SIMD4<Float>(0.13, 0.16, 0.23, 1.0),
-                    SIMD4<Float>(0.24, 0.30, 0.41, 1.0),
-                    12.0,
-                    1.25
-                )
+    private static func makePipeline(_ device: MTLDevice) -> MTLRenderPipelineState {
+        do {
+            let library = try device.makeLibrary(source: wordUIMetalShaderSource, options: nil)
+            guard let vertexFn = library.makeFunction(name: "word_ui_vertex"),
+                  let fragmentFn = library.makeFunction(name: "word_ui_fragment") else {
+                fatalError("Failed to resolve Metal shader entry points")
             }
-        case 7: // Bottom Status Bar
-            return (
-                SIMD4<Float>(0.11, 0.14, 0.19, 1.0),
-                SIMD4<Float>(0.22, 0.27, 0.36, 1.0),
-                8.0,
-                1.0
-            )
-        default:
-            return (
-                SIMD4<Float>(0.15, 0.15, 0.15, 1.0),
-                SIMD4<Float>(0.30, 0.30, 0.30, 1.0),
-                4.0,
-                1.0
-            )
+
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFn
+            desc.fragmentFunction = fragmentFn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.colorAttachments[0].isBlendingEnabled = true
+            desc.colorAttachments[0].rgbBlendOperation = .add
+            desc.colorAttachments[0].alphaBlendOperation = .add
+            desc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+
+            return try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            fatalError("Failed to compile WORD UI Metal pipeline: \(error)")
         }
+    }
+
+    private static func encode(_ scene: Dashboard, hovered: Int64, selected: Int64,
+                               pipelineState: MTLRenderPipelineState, encoder: MTLRenderCommandEncoder) {
+        var uniforms = UIUniforms(viewportSize: SIMD2(Float(scene.width), Float(scene.height)))
+        let quads = scene.instances(hovered: hovered, selected: selected)
+        encoder.setRenderPipelineState(pipelineState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<UIUniforms>.stride, index: 0)
+        quads.withUnsafeBytes { bytes in
+            encoder.setVertexBytes(bytes.baseAddress!, length: bytes.count, index: 1)
+        }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: quads.count)
+        encoder.endEncoding()
+    }
+
+    static func smokeTest() {
+        precondition(WordUIBridge.runSelfCheck() == 42)
+        let scene = Dashboard(size: CGSize(width: 1280, height: 720), platform: word_ui_core__PlatformId_MacOS)
+        precondition(scene.quads.count == 7 && scene.quads[0].rect == SIMD4(0, 28, 1280, 692))
+        precondition(scene.quads.map { $0.params.x } == [0, 12, 10, 8, 8, 8, 8])
+        precondition(scene.hitCard(x: 272, y: 428) == 3 && scene.hitCard(x: 1264, y: 428) == -1)
+        let ios = Dashboard(size: CGSize(width: 390, height: 540), platform: word_ui_core__PlatformId_IOS)
+        precondition(ios.quads[0].rect == SIMD4(0, 59, 390, 447) && ios.hitCard(x: 272, y: 159) == 0)
+        let small = Dashboard(size: .zero, platform: word_ui_core__PlatformId_Web)
+        precondition(small.width == 320 && small.height == 240 && small.quads[6].rect == SIMD4(272, 400, 32, 88))
+        precondition(small.hitCard(x: 272, y: 400) == -1)
+        precondition(WordUIBridge.isPrimaryMod(platform: word_ui_core__PlatformId_Web, flags: .control))
+        precondition(WordUIBridge.isPrimaryMod(platform: word_ui_core__PlatformId_MacOS, flags: .command))
+        precondition(!WordUIBridge.isPrimaryMod(platform: word_ui_core__PlatformId_Web, flags: .command))
+        var record: [Int64] = [2, 11, 12, 13, 14, 0x12345678, 3, 0]
+        let quad = Dashboard.decode(record, count: 1)?.first
+        precondition(quad?.rect == SIMD4(11, 12, 13, 14) && quad?.params.x == 3)
+        precondition(quad?.fillColor == SIMD4<Float>(18, 52, 86, 120) / 255)
+        precondition(Dashboard.decode(record, count: -1) == nil)
+        precondition(Dashboard.decode(record, count: Int64.max) == nil)
+        record[0] = word_ui_core__DrawOp_ClipPush
+        precondition(Dashboard.decode(record, count: 1) == nil)
+        precondition(MemoryLayout<word_slice_t>.stride == 16)
+        precondition(MemoryLayout<UIQuadInstance>.stride == 64 && MemoryLayout<UIUniforms>.stride == 16)
+        print("WORD self-check=42, 7 DrawCmd instances, hit and shortcut checks passed")
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            print("No Metal device, skipping offscreen render")
+            return
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: Int(scene.width),
+                                                           height: Int(scene.height), mipmapped: false)
+        desc.storageMode = .shared
+        desc.usage = .renderTarget
+        let texture = device.makeTexture(descriptor: desc)!
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        let buffer = device.makeCommandQueue()!.makeCommandBuffer()!
+        let encoder = buffer.makeRenderCommandEncoder(descriptor: pass)!
+        encode(scene, hovered: -1, selected: 0, pipelineState: makePipeline(device), encoder: encoder)
+        buffer.commit()
+        buffer.waitUntilCompleted()
+        precondition(buffer.status == .completed)
+        func pixel(_ x: Int, _ y: Int) -> UInt32 {
+            var bgra: UInt32 = 0
+            texture.getBytes(&bgra, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            return bgra
+        }
+        precondition(pixel(250, 100) == 0xff0f172a && pixel(10, 100) == 0xff1e1e1e)
+        precondition(pixel(300, 60) == 0xff3333ff && pixel(272, 44) == 0xff0f172a)
+        for y in [150, 250, 350, 450] { precondition(pixel(300, y) == 0xff444444) }
+        print("Metal offscreen pixel checks passed")
     }
 }
 
@@ -426,7 +374,6 @@ private final class WordUIMacosDelegate: NSObject, NSApplicationDelegate {
         metalView.onTelemetryChanged = { [weak window] title in
             window?.title = title
         }
-        metalView.updateTelemetry()
 
         window.contentView = metalView
         window.makeKeyAndOrderFront(nil)
@@ -443,12 +390,17 @@ private final class WordUIMacosDelegate: NSObject, NSApplicationDelegate {
 
 @main
 private struct WordUIMetalApp {
-    static func word_ui_self_check() {
+    @MainActor
+    static func main() {
+        if CommandLine.arguments.contains("--smoke-test") {
+            WordUIMetalView.smokeTest()
+            return
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
 
         let delegate = WordUIMacosDelegate()
         app.delegate = delegate
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 }

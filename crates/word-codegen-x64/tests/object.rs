@@ -1,7 +1,9 @@
-use word_ast::ast::Program;
+use std::process::Command;
+use word_ast::{Program, SourceMap};
+use word_codegen_x64::CodegenX64;
+use word_ir::debug::DebugInfo;
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
-use word_codegen_x64::CodegenX64;
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -30,6 +32,11 @@ fn name_at(table: &[u8], at: u32) -> String {
 struct Sec {
     name: String,
     kind: u32,
+    flags: u64,
+    address: u64,
+    offset: u64,
+    size: u64,
+    entsize: u64,
     link: u32,
     info: u32,
     data: Vec<u8>,
@@ -41,25 +48,47 @@ struct Sym {
     bind: u8,
     kind: u8,
     shndx: u16,
+    value: u64,
+    size: u64,
 }
 
-fn sections(obj: &[u8]) -> Vec<Sec> {
+fn sections(obj: &[u8], kind: u16) -> Vec<Sec> {
     assert_eq!(&obj[..6], b"\x7fELF\x02\x01");
-    assert_eq!((u16_at(obj, 16), u16_at(obj, 18)), (1, 62));
+    assert_eq!((u16_at(obj, 16), u16_at(obj, 18)), (kind, 62));
     let shoff = u64_at(obj, 40) as usize;
     let count = u16_at(obj, 60) as usize;
+    assert_eq!(u16_at(obj, 58), 64);
+    assert_eq!(shoff % 8, 0);
+    assert_eq!(shoff + count * 64, obj.len());
     let header = |i: usize| &obj[shoff + i * 64..shoff + (i + 1) * 64];
     let data = |h: &[u8]| {
+        if u32_at(h, 4) == 8 {
+            return Vec::new();
+        }
         let off = u64_at(h, 24) as usize;
         obj[off..off + u64_at(h, 32) as usize].to_vec()
     };
-    let names = data(header(u16_at(obj, 62) as usize));
+    assert_eq!(header(0), &[0; 64]);
+    let names_header = header(u16_at(obj, 62) as usize);
+    let names = data(names_header);
+    assert_eq!(name_at(&names, u32_at(names_header, 0)), ".shstrtab");
     (0..count)
         .map(|i| {
             let h = header(i);
+            if i > 0 {
+                let align = u64_at(h, 48);
+                assert!(align.is_power_of_two());
+                assert_eq!(u64_at(h, 16) % align, 0);
+                assert_eq!(u64_at(h, 24) % align, 0);
+            }
             Sec {
                 name: name_at(&names, u32_at(h, 0)),
                 kind: u32_at(h, 4),
+                flags: u64_at(h, 8),
+                address: u64_at(h, 16),
+                offset: u64_at(h, 24),
+                size: u64_at(h, 32),
+                entsize: u64_at(h, 56),
                 link: u32_at(h, 40),
                 info: u32_at(h, 44),
                 data: data(h),
@@ -76,6 +105,8 @@ fn find<'a>(secs: &'a [Sec], name: &str) -> &'a Sec {
 
 fn symbols(secs: &[Sec]) -> Vec<Sym> {
     let symtab = find(secs, ".symtab");
+    assert_eq!((symtab.kind, symtab.entsize, symtab.size % 24), (2, 24, 0));
+    assert_eq!(secs[symtab.link as usize].name, ".strtab");
     let strs = &secs[symtab.link as usize].data;
     symtab
         .data
@@ -85,6 +116,8 @@ fn symbols(secs: &[Sec]) -> Vec<Sym> {
             bind: s[4] >> 4,
             kind: s[4] & 0xf,
             shndx: u16_at(s, 6),
+            value: u64_at(s, 8),
+            size: u64_at(s, 16),
         })
         .collect()
 }
@@ -104,7 +137,7 @@ const FFI: &str = r#"
 #[test]
 fn object_has_the_required_sections_symbols_and_relocations() {
     let obj = CodegenX64::compile_to_elf_object_bytes(&parse(FFI)).expect("object");
-    let secs = sections(&obj);
+    let secs = sections(&obj, 1);
     for name in [
         ".text",
         ".rodata",
@@ -197,4 +230,170 @@ fn baremetal_enables_sse_only_for_programs_using_floats() {
     assert!(!contains(
         &CodegenX64::compile_to_baremetal_bytes(&ints, 0x100000).expect("ints")
     ));
+}
+
+fn program_with_helper() -> String {
+    format!(
+        "fn main() -> i64 eff {{ io, os }} {{ io.println(\"hello\"); ret helper(os.argc()); }}{}fn helper(x: i64) -> i64 {{ ret x + 7; }}",
+        "\n".repeat(70000)
+    )
+}
+
+fn debug_elf(src: &str) -> Vec<u8> {
+    let program = parse(src);
+    let module = word_ir_lower::compile_to_ir(&program, Default::default()).unwrap();
+    let mut sources = SourceMap::new();
+    sources.add_file("test", "fixture.word");
+    let debug = DebugInfo::new(&program, &sources);
+    let plain = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    let emit = || CodegenX64::compile_ir_to_elf_bytes_with_debug(&module, &debug).unwrap();
+    let elf = emit();
+    assert_eq!(elf, emit());
+    assert_eq!(plain, CodegenX64::compile_ir_to_elf_bytes(&module).unwrap());
+    assert_eq!(u64_at(&plain, 40), 0);
+    assert_eq!(&plain[58..64], &[0; 6]);
+    assert_eq!(u64_at(&plain, 96), plain.len() as u64);
+    assert_eq!(&elf[..40], &plain[..40]);
+    assert_eq!(&elf[48..58], &plain[48..58]);
+    assert_eq!(&elf[64..plain.len()], &plain[64..]);
+    elf
+}
+
+fn read_leb(input: &mut &[u8]) -> u64 {
+    let mut n = 0;
+    for shift in (0..64).step_by(7) {
+        let byte = input[0];
+        *input = &input[1..];
+        n |= u64::from(byte & 0x7f) << shift;
+        if byte < 128 {
+            return n;
+        }
+    }
+    panic!("invalid LEB128");
+}
+
+fn check_rows(secs: &[Sec], expected: &[(&Sym, u64)]) {
+    for name in [".debug_line", ".debug_info", ".debug_abbrev"] {
+        let section = find(secs, name);
+        assert_eq!((section.kind, section.flags), (1, 0));
+        assert!(!section.data.is_empty());
+    }
+    let lines = &find(secs, ".debug_line").data;
+    assert_eq!(u32_at(lines, 0) as usize + 4, lines.len());
+    let mut input = &lines[10 + u32_at(lines, 6) as usize..];
+    for &(sym, line) in expected {
+        assert_eq!((sym.kind, sym.shndx), (2, 1));
+        assert_eq!(&input[..3], &[0, 9, 2]);
+        assert_eq!(u64_at(input, 3), sym.value);
+        input = &input[11..];
+        if line > 1 {
+            assert_eq!(input[0], 3);
+            input = &input[1..];
+            assert_eq!(1 + read_leb(&mut input), line);
+        }
+        assert_eq!(&input[..2], &[1, 2]);
+        input = &input[2..];
+        assert_eq!(read_leb(&mut input), sym.size);
+        assert_eq!(&input[..3], &[0, 1, 1]);
+        input = &input[3..];
+    }
+    assert!(input.is_empty());
+}
+
+#[test]
+fn debug_leaf_covers_the_minimal_exit_sequence() {
+    let elf = debug_elf("fn main() -> i64 { ret 42; }");
+    let secs = sections(&elf, 3);
+    let text = &secs[1];
+    assert_eq!(text.name, ".text");
+    assert_eq!((text.address, text.offset, text.size), (176, 176, 12));
+    assert_eq!(u64_at(&elf, 24), text.address);
+    assert_eq!(u64_at(&elf, 96), text.address + text.size);
+    let syms = symbols(&secs);
+    assert_eq!(syms.len(), 2);
+    let main = &syms[1];
+    assert_eq!((main.name.as_str(), main.bind), ("main", 1));
+    assert_eq!((main.value, main.size), (text.address, text.size));
+    assert_eq!(find(&secs, ".symtab").info, 1);
+    check_rows(&secs, &[(main, 1)]);
+}
+
+#[test]
+fn debug_pie_maps_private_code_and_preserves_load_segments() {
+    let elf = debug_elf(&program_with_helper());
+    let secs = sections(&elf, 3);
+    let text = &secs[1];
+    assert_eq!(text.name, ".text");
+    assert_eq!((text.address, text.offset, text.flags), (232, 232, 6));
+    let strings = find(&secs, ".rodata");
+    assert_eq!(strings.data, b"hello\0");
+    assert_eq!(strings.address, text.address + text.size);
+    assert_eq!(strings.offset + strings.size, u64_at(&elf, 96));
+    let bss = find(&secs, ".bss");
+    assert_eq!((bss.kind, bss.flags), (8, 3));
+    assert_eq!(
+        (bss.address, bss.size),
+        (u64_at(&elf, 136), u64_at(&elf, 160))
+    );
+    assert_eq!(u64_at(&elf, 152), 0);
+    let syms = symbols(&secs);
+    assert_eq!(syms.len(), 3);
+    let helper = &syms[1];
+    let main = &syms[2];
+    assert_eq!(find(&secs, ".symtab").info, 2);
+    assert_eq!((helper.name.as_str(), helper.bind), ("helper", 0));
+    assert_eq!((main.name.as_str(), main.bind), ("main", 1));
+    assert_eq!(text.data[14], 0xe8);
+    assert_eq!(
+        main.value,
+        text.address + 19 + u64::from(u32_at(&text.data, 15))
+    );
+    assert_eq!(main.value + main.size, helper.value);
+    assert_eq!(helper.value + helper.size, strings.address);
+    for sym in [main, helper] {
+        let start = sym.value as usize;
+        assert_eq!(&elf[start..start + 4], &[0x55, 0x48, 0x89, 0xe5]);
+        assert_eq!(elf[start + sym.size as usize - 1], 0xc3);
+    }
+    check_rows(&secs, &[(main, 1), (helper, 70001)]);
+    check_tools(&elf);
+}
+
+fn check_tools(elf: &[u8]) {
+    let temp = Command::new("mktemp").arg("-d").output().unwrap();
+    assert!(temp.status.success());
+    let dir = std::path::PathBuf::from(String::from_utf8(temp.stdout).unwrap().trim());
+    let path = dir.join("fixture");
+    std::fs::write(&path, elf).unwrap();
+    let run = |tool: &str, flags: &str| {
+        let llvm = format!("llvm-{tool}");
+        let mut names = vec![llvm.as_str()];
+        if cfg!(target_os = "linux") {
+            names.insert(0, tool);
+        }
+        names.into_iter().find_map(
+            |name| match Command::new(name).arg(flags).arg(&path).output() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                result => Some(result.unwrap()),
+            },
+        )
+    };
+    let nm = run("nm", "-S");
+    let readelf = run("readelf", "-WSs");
+    let disasm = run("objdump", "-dl");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    for (output, expected) in [
+        (nm, [" t helper", " T main"]),
+        (readelf, [".debug_line", ".symtab"]),
+        (disasm, ["<helper>:", "fixture.word:70001"]),
+    ] {
+        if let Some(output) = output {
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            for needle in expected {
+                assert!(text.contains(needle), "{text}");
+            }
+        }
+    }
 }

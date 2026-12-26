@@ -36,6 +36,7 @@ pub struct Stats {
 
 pub struct Checked {
     pub program: ast::Program,
+    pub source_map: word_ast::SourceMap,
     pub hir: Option<HirProgram>,
     pub report: Stats,
     pub unverified: Vec<String>,
@@ -46,9 +47,7 @@ pub struct Checked {
 }
 
 pub enum Failure {
-    Parse(String),
-    Io(String),
-    Pkg(PkgError),
+    Load(LoadError),
     Rejected {
         diagnostics: Vec<Diagnostic>,
         parse_us: u128,
@@ -57,20 +56,22 @@ pub enum Failure {
     },
 }
 
+impl From<PkgError> for Failure {
+    fn from(error: PkgError) -> Self {
+        Self::Load(LoadError::pkg(error))
+    }
+}
+
 pub fn check(req: &Request) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
-    match load::single_file(req.file, req.target, req.std_dir).map_err(Failure::Pkg)? {
+    match load::single_file(req.file, req.target, req.std_dir)? {
         Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
         None => check_plain(req, t_parse),
     }
 }
 
 fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
-    let (program, source_map) = load_program_with_imports(req.file).map_err(|e| match e {
-        LoadError::Parse(m) => Failure::Parse(m),
-        LoadError::Io(m) => Failure::Io(m),
-        LoadError::Pkg(e) => Failure::Pkg(*e),
-    })?;
+    let (program, source_map) = load_program_with_imports(req.file).map_err(Failure::Load)?;
     let parse_us = t_parse.elapsed().as_micros();
 
     let t_ver = Instant::now();
@@ -81,7 +82,8 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
-    let cache_dir = CacheDir::new(req.use_cache, Path::new(".wordcache")).map_err(Failure::Io)?;
+    let cache_dir = CacheDir::new(req.use_cache, Path::new(".wordcache"))
+        .map_err(|message| Failure::Load(LoadError::Io { file: req.file.into(), message }))?;
     let mut cache = ProofCache::load(&cache_dir.path().to_string_lossy());
     let mut modular_verified = std::collections::BTreeSet::new();
     if program.functions.iter().any(|f| !f.type_params.is_empty())
@@ -136,6 +138,7 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
             eliminated_div_checks: report.eliminated_div_checks,
         },
         program,
+        source_map,
         hir: Some(hir),
         unverified,
         std_used: None,
@@ -146,18 +149,17 @@ fn check_plain(req: &Request, t_parse: Instant) -> Result<Checked, Failure> {
 fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<Checked, Failure> {
     let LoadedWorkspace { ws, std_used } = loaded;
     let t_ver = Instant::now();
-    let closure = ws.graph.transitive_closure("root").map_err(Failure::Pkg)?;
+    let closure = ws.graph.transitive_closure("root")?;
     if let Some(dep) = closure
         .iter()
         .find(|c| !ws.graph.crate_supports_target(c, req.target))
     {
-        return Err(Failure::Pkg(
-            PkgError::new(
-                word_pkg::PkgErrorCode::TargetUnsupported,
-                format!("std crate '{}' does not support target '{}'", dep, req.target),
-            )
-            .with_crate(dep),
-        ));
+        return Err(PkgError::new(
+            word_pkg::PkgErrorCode::TargetUnsupported,
+            format!("std crate '{}' does not support target '{}'", dep, req.target),
+        )
+        .with_crate(dep)
+        .into());
     }
     let summary = verify_workspace_crates(&ws, &closure, req.target, default_jobs(), req.use_cache);
     let verify_us = t_ver.elapsed().as_micros();
@@ -192,7 +194,7 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
     let program = if req.link {
         match linked_target_program(&ws, "root", req.target, req.export_pub) {
             Ok((p, _)) => p,
-            Err(LinkError::Pkg(e)) => return Err(Failure::Pkg(e)),
+            Err(LinkError::Pkg(e)) => return Err(e.into()),
             Err(LinkError::Mono(d)) => {
                 return Err(Failure::Rejected {
                     diagnostics: vec![*d],
@@ -209,6 +211,7 @@ fn check_std(req: &Request, loaded: LoadedWorkspace, parse_us: u128) -> Result<C
     Ok(Checked {
         trust,
         program,
+        source_map: ws.source_map,
         hir: None,
         report,
         unverified,

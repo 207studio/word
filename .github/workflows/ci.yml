@@ -47,6 +47,7 @@ jobs:
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
+          ./target/release/wordc verify examples/verified_v1_showcase.word --no-cache
           ./target/release/wordc verify examples/http_loopback_demo.word --no-cache
           ./target/release/wordc ws verify std/word-std --no-cache
           ./target/release/wordc ws audit std/word-std
@@ -54,6 +55,11 @@ jobs:
           ./target/release/wordc ws audit std/word-ui
           ./target/release/wordc verify selfhost/wordc_bootstrap.word --no-cache
           ! ./target/release/wordc verify examples/v1_soundness_regressions.word --no-cache
+
+      - name: Check WORD UI WASM and Canvas host
+        run: |
+          WORDC=./target/release/wordc node std/word-ui/web-shell/build_web.mjs --check
+          node std/word-ui/web-shell/smoke.mjs
 
       - name: 3-Stage Self-Hosting Bootstrap Fixed-Point
         run: |

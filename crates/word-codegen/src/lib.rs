@@ -6,6 +6,40 @@ pub use word_codegen_x64 as x64;
 pub use word_ir as ir;
 pub use word_c_abi::c_header;
 
+pub enum Artifact {
+    Bytes(Vec<u8>),
+    MachODebug(Box<macho64::MachODebugObject>),
+}
+
+impl Artifact {
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::MachODebug(object) => object.bytes,
+        }
+    }
+}
+
+pub fn compile_ir_with_debug(
+    module: &word_ir::ir::IrModule,
+    target: &str,
+    debug: &word_ir::debug::DebugInfo<'_>,
+) -> Result<Artifact, String> {
+    match target {
+        "linux-x64" => x64::CodegenX64::compile_ir_to_elf_bytes_with_debug(module, debug)
+            .map(Artifact::Bytes),
+        "macos-arm64" => {
+            let object = macho64::compile_ir_to_macho_arm64_debug(
+                module,
+                macho64::ApplePlatform::MacOS,
+                debug,
+            )?;
+            Ok(Artifact::MachODebug(Box::new(object)))
+        }
+        _ => Err(format!("debug information is unavailable for target '{target}'")),
+    }
+}
+
 #[allow(unused_imports)]
 pub(crate) use word_ir::layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,

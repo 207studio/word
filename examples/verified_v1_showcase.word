@@ -1,0 +1,60 @@
+fn square(x: i64) -> i64
+    req x >= -3037000499 && x <= 3037000499
+    ens ret >= 0
+{
+    ret x * x;
+}
+
+fn grid_index(x: i64, y: i64, w: i64, h: i64) -> i64
+    req w > 0 && w <= 10000 && h > 0 && h <= 10000
+    req x >= 0 && x < w && y >= 0 && y < h
+    ens ret >= 0 && ret < w * h
+{
+    ret y * w + x;
+}
+
+fn set_cell(inout cells: [i64; 4])
+    ens cells[2] == 7
+{
+    cells[2] = 7;
+}
+
+fn read_back() -> i64
+    ens ret == 7
+{
+    let cells: [i64; 4] = [0; 4];
+    set_cell(cells);
+    ret cells[2];
+}
+
+fn cancel(a: i64, b: i64) -> i64
+    ens ret == b
+{
+    ret (a ^ b) ^ a;
+}
+
+fn low_byte(x: i64) -> i64
+    ens ret >= 0 && ret <= 255
+{
+    ret x & 255;
+}
+
+fn below_one(y: f64) -> i64
+    req y < 0.5
+    ens y < 1.0
+{
+    if y < 1.0 {
+        ret 1;
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff {io} {
+    io.println(square(-12));
+    io.println(grid_index(7, 5, 8, 6));
+    io.println(read_back());
+    io.println(cancel(85, 42));
+    io.println(low_byte(-2));
+    io.println(below_one(0.25));
+    ret 0;
+}

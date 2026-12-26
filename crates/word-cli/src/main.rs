@@ -23,12 +23,13 @@ use std::process::{self, Command};
 use std::time::Instant;
 
 use word_ast::{ast, SourceMap, Span};
+use word_codegen::Artifact;
 use word_parse::{lexer, parser};
 use word_hash::sha256_hex;
 use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
-    contract_projection_json, diag_to_json, emit_error, emit_human_diag, emit_pkg_error,
+    contract_projection_json, diag_to_json, emit_error, emit_human_diag,
     extract_line_col, generic_suffix, json_opt_usize, json_str, ownership_prefix,
     wants_agent_format,
 };
@@ -40,8 +41,8 @@ use crate::ws::is_valid_target;
 
 #[derive(Debug)]
 pub enum LoadError {
-    Io(String),
-    Parse(String),
+    Io { file: String, message: String },
+    Parse { file: String, message: String },
     Pkg(Box<PkgError>),
 }
 
@@ -56,8 +57,9 @@ fn usage() {
     eprintln!("WORD v2.2 — Universal 6-Platform & Bare-Metal Proof-Carrying Language");
     eprintln!("Usage:");
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--std=DIR] [--format=agent|human] [--no-cache]");
-    eprintln!("  wordc run            <file.word> [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--std=DIR] [--format=agent|human] [--no-cache]");
+    eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
+    eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]");
     eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
     eprintln!("  wordc fmt            [--check] <file.word|dir>...");
@@ -95,11 +97,14 @@ impl Loader {
         if !self.visited.insert(canon) {
             return Ok(());
         }
-        let src = source::read(path)
-            .map_err(|e| LoadError::Io(format!("cannot read '{}': {}", path.display(), e)))?;
+        let parse_error = |message| LoadError::Parse { file: path.display().to_string(), message };
+        let src = source::read(path).map_err(|e| LoadError::Io {
+            file: path.display().to_string(),
+            message: format!("cannot read '{}': {}", path.display(), e),
+        })?;
         let file_id = self.source_map.add_file("", path.display().to_string());
 
-        let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
+        let tokens = lexer::tokenize_with_file(&src, file_id).map_err(parse_error)?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         for pair in tokens.windows(2) {
             if let (lexer::TokenKind::Import, lexer::TokenKind::Str(rel)) = (&pair[0].kind, &pair[1].kind) {
@@ -118,11 +123,11 @@ impl Loader {
         let prog = match parser.parse_program_raw() {
             Ok(prog) => prog,
             Err(e) => {
-                let tokens = lexer::tokenize_with_file(&src, file_id).map_err(LoadError::Parse)?;
+                let tokens = lexer::tokenize_with_file(&src, file_id).map_err(parse_error)?;
                 if let Ok(prog) = parser::Parser::new_with_file(tokens, file_id).parse_program_syntax() {
                     self.declare(&prog)?;
                 }
-                return Err(LoadError::Parse(e));
+                return Err(parse_error(e));
             }
         };
         self.declare(&prog)?;
@@ -131,7 +136,7 @@ impl Loader {
         self.enum_names.extend(prog.enums.iter().map(|e| e.name.clone()));
         for a in &prog.type_aliases {
             let bound = parser.bound_alias(&a.name).ok_or_else(|| {
-                LoadError::Parse(format!(
+                parse_error(format!(
                     "line {}:{}: type alias '{}' could not be bound in its defining file",
                     a.span.line, a.span.col, a.name
                 ))
@@ -419,7 +424,7 @@ fn cmd_ir(args: &[String]) {
         None => {
             let (program, _source_map) = match load_program_with_imports(&file) {
                 Ok(p) => p,
-                Err(e) => merge::handle_load_error(e, &file, false),
+                Err(e) => merge::handle_load_error(e, false),
             };
             match pipeline::monomorphize(&program, pipeline::diag_file(&program, &file), "") {
                 Ok(p) => p,
@@ -827,16 +832,16 @@ fn cmd_inspect(args: &[String]) {
             match load_program_with_imports(&f_str) {
                 Ok((prog, _)) => ok_modules.push((f_str, prog)),
                 Err(e) => {
-                    let (code, msg) = match e {
-                        LoadError::Parse(m) => ("E_PARSE", m),
-                        LoadError::Io(m) => ("E_IO", m),
+                    let (code, source, msg) = match e {
+                        LoadError::Parse { file, message } => ("E_PARSE", file, message),
+                        LoadError::Io { file, message } => ("E_IO", file, message),
                         LoadError::Pkg(e) => {
                             err_modules.push((e.code.as_str(), f_str, e.line, e.col, e.message.clone()));
                             continue;
                         }
                     };
                     let (line, col) = extract_line_col(&msg);
-                    err_modules.push((code, f_str, line, col, msg));
+                    err_modules.push((code, source, line, col, msg));
                 }
             }
         }
@@ -936,7 +941,7 @@ fn cmd_inspect(args: &[String]) {
                 );
             }
         }
-        Err(e) => merge::handle_load_error(e, &file, !human_fmt),
+        Err(e) => merge::handle_load_error(e, !human_fmt),
     }
 }
 
@@ -951,6 +956,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut target_explicit = false;
     let mut emit_obj = false;
     let mut release = false;
+    let mut debug = false;
     let mut interp = false;
     let mut leak_check = false;
     let mut steps: Option<u64> = None;
@@ -1017,8 +1023,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                     process::exit(2);
                 }
             }
-        } else if cmd == "build" && arg == "--release" {
+        } else if matches!(cmd, "build" | "run") && arg == "--release" {
             release = true;
+        } else if cmd == "build" && matches!(arg, "--debug" | "-g") {
+            debug = true;
         } else if cmd == "build" && arg == "--emit=obj" {
             emit_obj = true;
         } else if cmd == "build" && arg == "--emit" {
@@ -1205,6 +1213,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         }
     }
     let elf_object = emit_obj && target == "linux-x64";
+    if debug && (elf_object || !matches!(target.as_str(), "linux-x64" | "macos-arm64")) {
+        let output = if emit_obj { " with `--emit=obj`" } else { "" };
+        emit_error(
+            format_agent, "E_CLI_USAGE", None, Some(&file), None, None, None,
+            &format!("`--debug` is not available for target '{target}'{output}"),
+            Some("use a linux-x64 executable or a macos-arm64 object or native executable"),
+        );
+        process::exit(2);
+    }
     if linker == Some(Linker::System) && emit_obj {
         emit_error(format_agent, "E_CLI_USAGE", None, Some(&file), None, None, None, "`--linker=system` cannot be combined with `--emit=obj`", Some("drop one of the two flags"));
         process::exit(2);
@@ -1221,39 +1238,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
     let checked = match single::check(&request) {
         Ok(c) => c,
-        Err(single::Failure::Parse(e)) => {
-            let (line, col) = extract_line_col(&e);
-            emit_error(
-                format_agent,
-                "E_PARSE",
-                None,
-                Some(&file),
-                line,
-                col,
-                None,
-                &e,
-                Some("fix the syntax error in the WORD source file at the reported line and column"),
-            );
-            process::exit(2);
-        }
-        Err(single::Failure::Io(e)) => {
-            emit_error(
-                format_agent,
-                "E_IO",
-                None,
-                Some(&file),
-                None,
-                None,
-                None,
-                &e,
-                Some("verify the file path exists and is readable"),
-            );
-            process::exit(4);
-        }
-        Err(single::Failure::Pkg(e)) => {
-            emit_pkg_error(&e, format_agent);
-            process::exit(2);
-        }
+        Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
         Err(single::Failure::Rejected {
             diagnostics,
             parse_us,
@@ -1267,6 +1252,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
     let single::Checked {
         program,
+        source_map,
         hir,
         report,
         unverified,
@@ -1353,13 +1339,19 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         word_ir_lower::OptLevel::Fast
     };
-    let compiled_bytes = if elf_object {
+    let compiled = if debug {
+        let info = word_ir::debug::DebugInfo::new(&program, &source_map);
+        let opts = word_ir_lower::LowerOptions { keep_pub_exports: target == "macos-arm64" };
+        unit.to_ir(opts, opt)
+            .and_then(|module| word_codegen::compile_ir_with_debug(&module, &target, &info))
+    } else if elf_object {
         unit.to_ir(word_ir_lower::LowerOptions { keep_pub_exports: true }, opt)
             .and_then(|m| word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&m))
+            .map(Artifact::Bytes)
     } else {
-        ws::compile_unit_bytes(unit, &target, opt)
+        ws::compile_unit_bytes(unit, &target, opt).map(Artifact::Bytes)
     };
-    let mut compiled_bytes = match compiled_bytes {
+    let artifact = match compiled {
         Ok(b) => b,
         Err(e) => {
             emit_error(
@@ -1377,7 +1369,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         }
     };
 
-    let (run_dir_guard, target_bin) = if cmd == "run" {
+    let (run_dir_guard, target_bin, compiled_bytes) = if cmd == "run" {
+        let compiled_bytes = artifact.into_bytes();
         let dir = match TempDir::create() {
             Ok(d) => d,
             Err(e) => {
@@ -1404,7 +1397,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             bin = exe;
         }
         let bin = bin.to_string_lossy().to_string();
-        (Some(dir), bin)
+        (Some(dir), bin, compiled_bytes)
     } else {
         if let Some(parent) = Path::new(&out_path).parent() {
             if !parent.as_os_str().is_empty() {
@@ -1424,28 +1417,30 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 }
             }
         }
-        if link_build {
-            compiled_bytes = match link_executable(&compiled_bytes, Path::new(&out_path)) {
+        let compiled_bytes = if link_build {
+            let exe = Path::new(&out_path);
+            let linked = match artifact {
+                Artifact::Bytes(bytes) => link_executable(&bytes, exe),
+                Artifact::MachODebug(object) => link::link_debug_executable(&object, exe),
+            };
+            match linked {
                 Ok(b) => b,
                 Err(e) => {
                     emit_error(format_agent, "E_LINK", None, Some(&file), None, None, None, &e, Some(LINK_HINT));
                     process::exit(4);
                 }
-            };
-        } else if let Err(e) = fs::write(&out_path, &compiled_bytes) {
-            emit_error(
-                format_agent,
-                "E_IO",
-                None,
-                Some(&out_path),
-                None,
-                None,
-                None,
-                &format!("failed to write '{}': {}", out_path, e),
-                None,
-            );
-            process::exit(4);
-        }
+            }
+        } else {
+            let bytes = artifact.into_bytes();
+            if let Err(e) = fs::write(&out_path, &bytes) {
+                emit_error(
+                    format_agent, "E_IO", None, Some(&out_path), None, None, None,
+                    &format!("failed to write '{}': {}", out_path, e), None,
+                );
+                process::exit(4);
+            }
+            bytes
+        };
         if ws::is_apple_object_target(&target) || elf_object {
             let stem = Path::new(&out_path)
                 .file_stem()
@@ -1476,7 +1471,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 }
             }
         }
-        (None, out_path)
+        (None, out_path, compiled_bytes)
     };
 
     let out_bytes = compiled_bytes.len();

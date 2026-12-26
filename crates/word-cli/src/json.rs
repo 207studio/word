@@ -201,6 +201,7 @@ pub fn emit_error(
         );
     } else {
         let mut prefix = format!("[{}]", code);
+        let mut message = message;
         if let Some(c) = crate_name {
             prefix.push_str(&format!(" ({})", c));
         }
@@ -208,6 +209,9 @@ pub fn emit_error(
             prefix.push_str(&format!(" {}", f));
             if let (Some(l), Some(c)) = (line, col) {
                 prefix.push_str(&format!(":{}:{}", l, c));
+                if code == "E_PARSE" {
+                    message = message.strip_prefix(&format!("line {l}:{c}: ")).unwrap_or(message);
+                }
             } else if let Some(l) = line {
                 prefix.push_str(&format!(":{}", l));
             }

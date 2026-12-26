@@ -106,9 +106,16 @@ pub fn single_file(
     if !uses.iter().any(|u| std_names.contains(u)) {
         return Ok(None);
     }
-    let (entry, _spool) = source::reopenable(entry)
+    let (entry, spool) = source::reopenable(entry)
         .map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e).with_file(file))?;
     let mut ws = ResolvedWorkspace::from_single_file(&entry, target, &root)?;
+    if spool.is_some() {
+        let spooled = entry.display().to_string();
+        ws.source_map.remap_path(&spooled, file);
+        if let Ok(canon) = std::fs::canonicalize(&entry) {
+            ws.source_map.remap_path(&canon.display().to_string(), file);
+        }
+    }
     let std_used = std_used(&ws, Some(&root));
     ws.graph.root_dir = PathBuf::from(".");
     Ok(Some(LoadedWorkspace { ws, std_used }))

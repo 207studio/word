@@ -17,4 +17,12 @@ impl SourceMap {
     pub fn get(&self, file_id: u32) -> Option<(&str, &str)> {
         self.files.get(file_id as usize).map(|(c, p)| (c.as_str(), p.as_str()))
     }
+
+    pub fn remap_path(&mut self, from: &str, to: &str) {
+        for (_, path) in &mut self.files {
+            if path == from {
+                *path = to.to_string();
+            }
+        }
+    }
 }

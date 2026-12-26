@@ -373,7 +373,7 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
     assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
     assert!(cc.stderr.is_empty(), "{}", String::from_utf8_lossy(&cc.stderr));
     let mut cmd = Command::new(&bin);
-    cmd.args(args);
+    cmd.current_dir(&dir).args(args);
     for e in env {
         let (k, v) = e.split_once('=').expect("env");
         cmd.env(k, v);
@@ -422,8 +422,11 @@ fn fs_module(os: Os) -> IrModule {
     };
     let mut m = M::default();
     let (mut f, _) = F::new(0, "main", None);
-    let path = format!("/tmp/word-a64-fs-{}", std::process::id());
-    let (p, pl) = m.str(&mut f, &path);
+    let path = match os {
+        Os::Mac => "roundtrip.dat",
+        Os::Linux => "/tmp/roundtrip.dat",
+    };
+    let (p, pl) = m.str(&mut f, path);
     let (data, dl) = m.str(&mut f, "roundtrip-payload");
     let flags = f.int(creat_trunc);
     let mode = f.int(0o640);

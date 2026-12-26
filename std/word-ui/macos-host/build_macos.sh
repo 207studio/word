@@ -1,31 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-WORD_SRC="${REPO_ROOT}/std/word-ui/web-shell/word_ui_web.word"
-OUT_OBJ="${SCRIPT_DIR}/Sources/CWordUI/libword_ui.macos.arm64.o"
-OUT_HDR="${SCRIPT_DIR}/Sources/CWordUI/libword_ui.macos.arm64.h"
-
-if [[ -x "${REPO_ROOT}/target/release/wordc" ]]; then
-    WORDC="${REPO_ROOT}/target/release/wordc"
-elif command -v wordc >/dev/null 2>&1; then
-    WORDC="$(command -v wordc)"
-else
-    echo "error: wordc binary not found (expected ${REPO_ROOT}/target/release/wordc or wordc in PATH)" >&2
-    exit 1
+host="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(dirname "$host")"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+if [[ -z "${WORDC:-}" ]]; then
+    WORDC="$(command -v wordc || echo "$root/../../target/release/wordc")"
 fi
 
-echo "[1/3] Compiling WORD -> Mach-O 64 ARM64 object + C11 ABI header..."
-"${WORDC}" build "${WORD_SRC}" --release --target=macos-arm64 -o "${OUT_OBJ}"
+cp -R "$root/Word.toml" "$root/crates" "$tmp/"
+draw="$tmp/crates/word-ui-draw/src/main.word"
+sed 's/^fn main() -> i64$/pub fn word_ui_self_check() -> i64/' "$root/crates/word-ui-draw/src/main.word" > "$draw"
+grep -qx 'pub fn word_ui_self_check() -> i64' "$draw"
+base=libword_ui.macos.arm64
+"$WORDC" ws build "$tmp" --crate=word-ui-draw --target=macos-arm64 --release --no-cache -o "$tmp/$base.o"
+cc -x c-header -std=c11 -Wall -Wextra -Werror -fsyntax-only "$tmp/$base.h"
+for file in "$base.h" "$base.o"; do
+    dest="$host/Sources/CWordUI/$file"
+    if [[ "${1:-}" == --check ]]; then
+        cmp "$tmp/$file" "$dest"
+    elif ! cmp -s "$tmp/$file" "$dest"; then
+        mv "$tmp/$file" "$dest"
+    fi
+done
 
-echo "[2/3] Verifying generated C11 ABI header..."
-cc -std=c11 -Wall -Wextra -Werror -fsyntax-only "${OUT_HDR}"
-file "${OUT_OBJ}"
-
-echo "[3/3] Building native macOS Metal host via SwiftPM..."
-cd "${SCRIPT_DIR}"
-swift build -c release
-
-echo "Done! Launch with:"
-echo "  ${SCRIPT_DIR}/.build/release/WordUIMacos"
+args=(--package-path "$host" --scratch-path "${SWIFT_SCRATCH_PATH:-$host/.build}" -c release)
+swift build "${args[@]}"
+bin="$(swift build "${args[@]}" --show-bin-path)/WordUIMacos"
+"$bin" --smoke-test
+echo "Launch with $bin"

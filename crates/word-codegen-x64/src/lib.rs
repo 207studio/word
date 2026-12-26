@@ -9,6 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
+use word_ir::debug::DebugInfo;
 use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location};
 use word_ir::{
     align_up_i32, BasicBlock, Inst, IntrinsicKind, IrFunc, IrModule, IrRetTy, IrType,
@@ -372,6 +373,17 @@ impl CodegenX64 {
     }
 
     pub fn compile_ir_to_elf_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
+        Self::emit_elf(module, None)
+    }
+
+    pub fn compile_ir_to_elf_bytes_with_debug(
+        module: &IrModule,
+        debug: &DebugInfo<'_>,
+    ) -> Result<Vec<u8>, String> {
+        Self::emit_elf(module, Some(debug))
+    }
+
+    fn emit_elf(module: &IrModule, debug: Option<&DebugInfo<'_>>) -> Result<Vec<u8>, String> {
         Self::validate_target_intrinsics(module, false)?;
         reject_externs(module, "linux-x64")?;
 
@@ -388,7 +400,10 @@ impl CodegenX64 {
                 let mut cg = Self::new(module, false);
                 cg.emit_mov_reg_imm64(RDI, c);
                 cg.emit(&[0xb8, 231, 0, 0, 0, 0x0f, 0x05]);
-                return Ok(wrap_elf64_pie_wx(&cg.code, false, 0));
+                if debug.is_some() {
+                    cg.fn_offsets.insert(entry_fn.name.clone(), 0);
+                }
+                return wrap_elf64_pie_wx(cg, false, &entry_fn.name, debug);
             }
         }
 
@@ -412,20 +427,8 @@ impl CodegenX64 {
         }
 
         cg.patch_calls()?;
-        let code_len = cg.code.len();
-        cg.patch_strings_rip(code_len);
-
-        let phdr_count: u64 = if uses_os_rsp { 3 } else { 2 };
-        let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
-        let payload_len = cg.code.len() + cg.rodata.len();
-        let bss_vaddr = (header_size + payload_len as u64 + 0xfff) & !0xfff;
-        cg.patch_bss_rip(header_size, bss_vaddr);
-
-        let mut payload = Vec::with_capacity(payload_len);
-        payload.extend_from_slice(&cg.code);
-        payload.extend_from_slice(&cg.rodata);
-
-        Ok(wrap_elf64_pie_wx(&payload, uses_os_rsp, bss_vaddr))
+        cg.patch_strings_rip(cg.code.len());
+        wrap_elf64_pie_wx(cg, uses_os_rsp, &entry_fn.name, debug)
     }
 
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
@@ -1818,10 +1821,17 @@ impl CodegenX64 {
     }
 }
 
-fn wrap_elf64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> {
+fn wrap_elf64_pie_wx(
+    mut cg: CodegenX64,
+    with_bss: bool,
+    entry: &str,
+    debug: Option<&DebugInfo<'_>>,
+) -> Result<Vec<u8>, String> {
     let phdr_count: u64 = if with_bss { 3 } else { 2 };
     let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
-    let total_size = header_size + payload.len() as u64;
+    let total_size = header_size + cg.code.len() as u64 + cg.rodata.len() as u64;
+    let page = u64::from(PAGE_SIZE);
+    let bss_vaddr = total_size.next_multiple_of(page);
     let mut out = Vec::with_capacity(total_size as usize);
 
     out.extend_from_slice(&[
@@ -1848,17 +1858,18 @@ fn wrap_elf64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> 
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&total_size.to_le_bytes());
     out.extend_from_slice(&total_size.to_le_bytes());
-    out.extend_from_slice(&0x1000u64.to_le_bytes());
+    out.extend_from_slice(&page.to_le_bytes());
 
     if with_bss {
+        cg.patch_bss_rip(header_size, bss_vaddr);
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&6u32.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&0x1000u64.to_le_bytes());
-        out.extend_from_slice(&0x1000u64.to_le_bytes());
+        out.extend_from_slice(&page.to_le_bytes());
+        out.extend_from_slice(&page.to_le_bytes());
     }
 
     out.extend_from_slice(&0x6474e551u32.to_le_bytes());
@@ -1870,8 +1881,20 @@ fn wrap_elf64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> 
     out.extend_from_slice(&0u64.to_le_bytes());
     out.extend_from_slice(&16u64.to_le_bytes());
 
-    out.extend_from_slice(payload);
-    out
+    if let Some(debug) = debug {
+        let functions = debug.functions(&cg.fn_offsets, entry, header_size, cg.code.len())?;
+        object::append_debug_sections(
+            &mut out,
+            cg.code,
+            cg.rodata,
+            with_bss.then_some(bss_vaddr),
+            &functions,
+        )?;
+    } else {
+        out.extend_from_slice(&cg.code);
+        out.extend_from_slice(&cg.rodata);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

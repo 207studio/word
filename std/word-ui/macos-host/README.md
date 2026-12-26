@@ -1,55 +1,26 @@
-# WORD `word-ui` Native macOS Metal Host (`macos-host`)
+# WORD macOS Metal host
 
-Production SwiftPM + Metal host package that links WORD's compiled **Mach-O 64-bit ARM64** object (`libword_ui.macos.arm64.o`, **4,176 B**) and auto-generated **C11 ABI header** (`libword_ui.macos.arm64.h`, **1,237 B**) directly — **zero C transpilation** and **zero layout math in Swift**.
-
-## Architecture
-
-```text
-std/word-ui/web-shell/word_ui_web.word
-        │
-        ▼  wordc build --release --target=macos-arm64
-Sources/CWordUI/libword_ui.macos.arm64.o   (4,176 B Mach-O 64-bit arm64 object)
-Sources/CWordUI/libword_ui.macos.arm64.h   (1,237 B C11 ABI header)
-        │
-        ▼  Sources/CWordUI/include/module.modulemap (module CWordUI)
-Sources/WordUIMacos/WordUIMetalApp.swift   (AppKit NSWindow + MTKView + inline MSL SDF shader)
-```
-
-### Direct C11 ABI Calls (`CWordUI`)
-
-Every frame and input event in `WordUIMetalApp.swift` calls directly into the compiled WORD ARM64 machine code:
-
-| Symbol | Purpose |
-| --- | --- |
-| `layout_rect_field(vp_w, vp_h, platform, item_id, field_id)` | Queries `(x, y, w, h)` for layout items `0..7` (SafeArea container, sidebar, header, 4 responsive cards, status bar) |
-| `hit_card(vp_w, vp_h, platform, px, py)` | Pointer hover & click hit-testing against cards `0..3` (`-1` on miss) |
-| `safe_area_inset(platform, edge)` | Platform safe-area top/bottom insets |
-| `is_primary_mod(platform, mods)` | `Cmd` ↔ `Ctrl` shortcut normalization |
-| `main()` | Runs WORD's built-in self-check (`42` on pass) |
-
-## Requirements
-
-- macOS 14+ (Apple Silicon / `arm64`)
-- Xcode 15+ / Swift 5.9+ toolchain
-- `wordc` compiler binary (prebuilt at `../../../target/release/wordc` or on `PATH`)
-
-## Build & Run (1 Command)
+On Apple Silicon with macOS 14+, Swift 5.9+ and the macOS SDK, run from this directory with `wordc` on PATH or `WORDC` set to its absolute path.
 
 ```bash
-./build_macos.sh
-./.build/release/WordUIMacos
+./build_macos.sh --check
 ```
 
-Or build only the SwiftPM host (using the prebuilt Mach-O `.o` already in `Sources/CWordUI/`):
+The script recompiles WORD without the cache, checks the C11 header and compares the generated header and object with the tracked pair in `Sources/CWordUI`. Omit `--check` to refresh both. It then builds the release executable, runs `--smoke-test` without opening a window and prints the launch path. Set `SWIFT_SCRATCH_PATH` to move SwiftPM output outside the default `.build` directory.
+
+To use the tracked artifacts directly, run the following commands. Omit `--smoke-test` to open the demo.
 
 ```bash
 swift build -c release
-./.build/release/WordUIMacos
+"$(swift build -c release --show-bin-path)/WordUIMacos" --smoke-test
 ```
 
-## Interactive Controls
+## Build and frame contract
 
-- **Resize window**: Live Metal instanced rendering driven by WORD's responsive layout (`< 560 px` collapses sidebar automatically).
-- **Hover / Click cards**: Live `hit_card` highlight and selection.
-- **Keys `1`–`6`**: Switch `PlatformId` (`1` macOS, `2` Windows, `3` Linux, `4` Web, `5` Android, `6` iOS) to inspect SafeArea insets and primary modifier behavior live.
-- **`Cmd+K` / `Ctrl+K`**: Live `is_primary_mod` shortcut normalization test.
+The build stages the workspace manifest and crates in a temporary directory. It renames only the draw binary's `fn main` declaration to `pub fn word_ui_self_check` so Swift owns the process entry point. The compiled workspace exports `word_ui_draw__word_ui_self_check` and `word_ui_draw__render_dashboard_scene`. The generated header is imported through the CWordUI module map.
+
+Swift lends WORD a mutable array of 128 Int64 elements for the duration of one call. The generated `word_slice_t` carries a pointer and element count. The [DrawCmd contract](../README.md) supplies geometry, RGBA and corner radius for every instance. The decoder rejects out-of-range counts, invalid fields and unsupported opcodes. Metal receives one 64-byte instance per command and issues a six-vertex instanced draw. The smoke test checks the linked self-check result (42), decoded records, hit boundaries and shortcut mapping. With a Metal device it also renders to an offscreen texture using the view's pipeline and checks pixels. Without a device it reports the skipped GPU check.
+
+## Controls
+
+Resize to change the logical viewport. The dashboard stacks four cards vertically beside the sidebar. Hover or click to outline a card. Hit tests use the displayed card boxes and exclude the right and bottom edges. Keys 1–6 select macOS, Windows, Linux, Web, Android and iOS presets respectively. Cmd+K and Ctrl+K exercise the core's primary shortcut mapping.

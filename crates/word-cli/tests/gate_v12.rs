@@ -460,3 +460,128 @@ fn ir_uses_the_shared_exit_codes() {
     expect(&sandbox.run(&["ir", "bad.word"]), 2, "E_PARSE");
     expect(&sandbox.run(&["ir", "missing.word"]), 4, "E_IO");
 }
+
+#[test]
+fn debug_and_release_flags_are_command_specific() {
+    let sandbox = Sandbox::new();
+    sandbox.write("main.word", MAIN);
+    let help = text(&sandbox.run(&["--help"]));
+    let build = help.lines().find(|l| l.contains("wordc build ")).unwrap();
+    assert!(build.contains("--debug") && build.contains("-g"));
+    for args in [
+        &["run", "-g"][..],
+        &["verify", "--debug"],
+        &["verify", "--release"],
+        &["build", "--debug=true"],
+        &["build", "--debug", "--target=wasm32"],
+        &["build", "-g", "--target=ios-arm64"],
+        &["build", "-g", "--target=linux-x64", "--emit=obj"],
+        &["build", "-g", "--target=macos-arm64", "--emit=obj", "--linker=system"],
+    ] {
+        let mut args = args.to_vec();
+        args.push("main.word");
+        expect(&sandbox.run(&args), 2, "E_CLI_USAGE");
+    }
+    assert!(!sandbox.0.join("a.word.out").exists());
+    assert!(!sandbox.0.join("a.word.o").exists());
+}
+
+#[test]
+fn debug_build_reports_the_malformed_expression_at_its_source() {
+    let sandbox = Sandbox::new();
+    sandbox.write("main.word", "import \"bad.word\";\n");
+    sandbox.write("bad.word", "fn main() -> i64 {\n    ret 1 + ;\n}\n");
+    for entry in ["bad.word", "main.word"] {
+        let out = sandbox.run(&["build", "-g", entry, "--format=agent", "--no-cache"]);
+        expect(&out, 2, "\"code\": \"E_PARSE\"");
+        assert!(text(&out).contains("\"file\": \"bad.word\", \"line\": 2, \"col\": 13"), "{}", text(&out));
+        assert!(text(&out).contains("expected expression, found ';'"));
+    }
+    sandbox.write("bad.word", "fn main() -> i64 {\n let x = 1;\n let y = x +\n ret 0;\n}\n");
+    for args in [
+        &["run", "--release", "main.word", "--no-cache"][..],
+        &["ir", "main.word"],
+        &["inspect", "main.word", "--format=human"],
+    ] {
+        let out = sandbox.run(args);
+        expect(&out, 2, "[E_PARSE] bad.word:4:2: expected expression, found 'ret'");
+    }
+}
+
+#[test]
+fn debug_outputs_are_opt_in_and_reproducible() {
+    let sandbox = Sandbox::new();
+    let source = repo().join("examples/verified_v1_showcase.word");
+    let source = source.to_str().unwrap();
+    let build = |flags: &[&str], name: &str| {
+        let mut args = vec!["build", source, "--no-cache", "-o", name];
+        args.extend_from_slice(flags);
+        expect(&sandbox.run(&args), 0, "BUILT");
+        fs::read(sandbox.0.join(name)).unwrap()
+    };
+    let plain = build(&[], "plain");
+    let elf = build(&["--debug"], "debug");
+    assert!(elf.starts_with(b"\x7fELF"));
+    assert!(!plain.windows(11).any(|w| w == b".debug_line"));
+    assert!(elf.windows(11).any(|w| w == b".debug_line"));
+    assert!(elf.windows(11).any(|w| w == b"grid_index\0"));
+    assert!(elf == build(&["--target=linux-x64", "-g"], "other"));
+    let mac = "--target=macos-arm64";
+    let obj = build(&[mac, "-g", "--emit=obj"], "explicit");
+    assert!(obj.windows(12).any(|w| w == b"__debug_line"));
+    assert!(obj == build(&[mac, "--debug", "--linker=none"], "unlinked"));
+    assert!(obj == build(&[mac, "-g"], "implicit.o"));
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        let run = sandbox.run(&["run", "--release", source, "--no-cache"]);
+        expect(&run, 0, "144\n47\n7\n42\n254\n1\n");
+        let target = if cfg!(target_os = "macos") { mac } else { "--target=linux-x64" };
+        let exe = build(&[target, "--release", "-g"], "first");
+        assert!(exe == build(&[target, "--release", "--debug", "--linker=system"], "second"));
+        let executed = Command::new(sandbox.0.join("second")).output().unwrap();
+        assert!(executed.status.success());
+        assert_eq!(executed.stdout, run.stdout);
+    }
+    assert!(!sandbox.0.join(".wordcache").exists());
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn linked_debug_rows_match_symbols_and_defining_files() {
+    let sandbox = Sandbox::new();
+    let lib = "\n\n\n\npub fn helper(x: i64) -> i64 { ret x ^ 42; }\n";
+    sandbox.write("lib.word", lib);
+    sandbox.workspace("std", &[("std-util", LIB, lib)]);
+    for (import, helper, file) in [
+        ("import \"lib.word\";", "_helper", "lib.word"),
+        ("use std_util::helper", "_std_util__helper", "std-util/src/lib.word"),
+    ] {
+        sandbox.write("main.word", &format!("{import}\n\nfn main() -> i64 {{ ret helper(42); }}\n"));
+        let build = sandbox.run(&["build", "-g", "main.word", "--target=macos-arm64", "--std=std", "--no-cache", "-o", "app"]);
+        expect(&build, 0, "BUILT");
+        let inspect = |tool: &str, flag: &str| {
+            let out = Command::new(tool).arg(flag).arg(sandbox.0.join("app")).output().unwrap();
+            assert!(out.status.success(), "{}", text(&out));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let symbols = inspect("nm", "-n");
+        let lines = inspect("dwarfdump", "--debug-line");
+        let files: Vec<_> = lines.lines().filter_map(|line| line.trim().strip_prefix("name: ")).collect();
+        for (symbol, line, source) in [(helper, "5", file), ("_main", "3", "main.word")] {
+            let address = symbols.lines()
+                .find(|row| row.split_whitespace().last() == Some(symbol))
+                .unwrap().split_whitespace().next().unwrap();
+            let pc = format!("0x{address}");
+            let row = lines.lines()
+                .find(|row| row.starts_with(&pc) && !row.contains("end_sequence"))
+                .unwrap_or_else(|| panic!("{symbol} at {pc} missing from {lines}"));
+            let fields: Vec<_> = row.split_whitespace().collect();
+            assert_eq!(fields[1], line);
+            let index: usize = fields[3].parse().unwrap();
+            assert!(files[index - 1].trim_matches('"').ends_with(source), "{lines}");
+        }
+    }
+}

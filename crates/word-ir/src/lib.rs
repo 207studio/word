@@ -1,4 +1,5 @@
 pub mod cfg;
+pub mod debug;
 pub mod fmt;
 pub mod ir;
 pub mod layout;

@@ -1041,6 +1041,106 @@ mod tests {
     }
 
     #[test]
+    fn bare_keywords_fail_at_the_operand() {
+        assert_eq!(
+            parse("fn main() -> i64 {\n let x = 1;\n let y = x +\n ret 0;\n}").unwrap_err(),
+            "line 4:2: expected expression, found 'ret'"
+        );
+        for keyword in [
+            "ret", "if", "while", "let", "match", "fn", "struct", "enum", "const", "pub",
+            "break", "consume", "iface", "impl", "drop", "type", "use", "extern", "resource",
+        ] {
+            for (prefix, suffix) in [
+                ("let y =", ";"), ("let y = x +", ";"), ("ret !", ";"), ("g(1,", ")"),
+                ("ret", " + 1;"),
+            ] {
+                let src = format!("fn f() {{ {prefix}\n  {keyword}{suffix} }}");
+                assert_eq!(
+                    parse(&src).unwrap_err(),
+                    format!("line 2:3: expected expression, found '{keyword}'"),
+                    "{src}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_operands_and_delimiters_report_source_tokens() {
+        assert_eq!(
+            parse("fn main() -> i64 {\n let a = ;\n ret 0;\n}").unwrap_err(),
+            "line 2:10: expected expression, found ';'"
+        );
+        for prefix in ["x +", "x -", "x *", "x /", "x ==", "x &&", "x <<", "!", "-", "f(", "f(x,"] {
+            for token in ["ret", "let", "while", "fn", "break", "}", ";"] {
+                let src = format!("fn f() {{ let a = {prefix}\n    {token} 0; }}");
+                assert_eq!(
+                    parse(&src).unwrap_err(),
+                    format!("line 2:5: expected expression, found '{token}'"),
+                    "{src}"
+                );
+            }
+        }
+        for (tail, error) in [
+            ("x + ; }", "2:9: expected expression, found ';'"),
+            ("-}", "2:6: expected expression, found '}'"),
+            ("g(,x) }", "2:7: expected expression, found ','"),
+            ("g(1 + ) }", "2:11: expected expression, found ')'"),
+            ("x + && y }", "2:9: expected expression, found '&&'"),
+            ("(x; }", "2:7: expected ')', found ';'"),
+            ("g(x }", "2:9: expected ')', found '}'"),
+            ("g(x", "2:8: expected ')', found end of file"),
+            ("x +\n", "3:1: expected expression, found end of file"),
+            ("x + // λ", "2:13: expected expression, found end of file"),
+            ("x;", "2:7: expected '}', found end of file"),
+        ] {
+            let src = format!("fn f() {{\nret {tail}");
+            assert_eq!(parse(&src).unwrap_err(), format!("line {error}"), "{src}");
+        }
+    }
+
+    #[test]
+    fn result_variable_is_scoped_to_postconditions() {
+        let p = parse(
+            "iface I { fn f() -> i64 ens ok((ret)); }
+             fn f() -> i64 ens ok((ret + 1)) ens ret >= 0 { ret 1 }",
+        ).unwrap();
+        assert_eq!(p.ifaces[0].methods[0].ensures[0].to_source(), "ok(ret)");
+        assert_eq!(p.functions[0].ensures[0].to_source(), "ok((ret + 1))");
+        let src = "fn f() -> i64 ens if ret > 0 { ret == 1 } else { ret == 0 } { ret 1 }";
+        let p = Parser::new(tokenize(src).unwrap()).parse_program_raw().unwrap();
+        let ExprKind::IfExpr { then_body, .. } = &p.functions[0].ensures[0].kind else { panic!() };
+        let StmtKind::Expr(value) = &then_body[0].kind else { panic!() };
+        assert_eq!(value.to_source(), "(ret == 1)");
+        for src in [
+            "fn f() -> i64 req \nret > 0 { ret 1 }",
+            "fn f() -> i64 ens ret > 0 { ret \nret }",
+            "fn f() -> i64 ens ret > 0 dec \nret { ret 1 }",
+        ] {
+            assert_eq!(parse(src).unwrap_err(), "line 2:1: expected expression, found 'ret'");
+        }
+    }
+
+    #[test]
+    fn value_expressions_and_contextual_names_still_parse() {
+        let src = "f(if -x < 0 { 1 } else { 2 }, match x { 1 => 3, _ => 4 })";
+        let expr = Parser::new(tokenize(src).unwrap()).parse_expr().unwrap();
+        let ExprKind::Call { args, .. } = &expr.kind else { panic!() };
+        assert!(matches!(&args[0].kind, ExprKind::IfExpr { then_body, else_body, .. }
+            if then_body.len() == 1 && else_body.len() == 1));
+        assert!(matches!(&args[1].kind, ExprKind::MatchExpr { scrutinee, arms }
+            if scrutinee.to_source() == "x" && arms.len() == 2));
+        parse(
+            "struct S { n: i64 }
+             impl S { fn drop(view self) -> i64 { ret self.n } }
+             fn f(x: i64, s: S) -> i64 {
+                let y = x + if true { 1 } else { 2 };
+                let z = g(match x { 1 => y, _ => 0 });
+                ret drop(z) + impl::f() + iface::extern() + s.drop()
+            }",
+        ).unwrap();
+    }
+
+    #[test]
     fn test_error_messages_include_line_col() {
         let lex_errs = [
             tokenize("\"unterminated").unwrap_err(),
@@ -1906,7 +2006,7 @@ mod v3_tests {
         assert_err("extern \"Rust\" fn a();", "ABI");
         assert_err("extern \"C\" fn a<T>();", "generic");
         assert_err("extern \"C\" { fn a() {} }", "expected ';'");
-        assert_err("extern \"C\" fn a() req true;", "expected LBrace");
+        assert_err("extern \"C\" fn a() req true;", "expected '{'");
         assert_err("type P = i64 { v > 0 } extern \"C\" fn a() -> P;", "return refinement");
     }
 

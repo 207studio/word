@@ -40,9 +40,13 @@ fn merging_identical_sides_reproduces_every_byte() {
 
 #[test]
 fn contextual_keywords_in_clauses_do_not_split_declarations() {
-    let src = "opaque struct S { impl: i64, drop: i64 }\ninv impl < 100\ninv drop < 3\nfn f(impl: i64, drop: i64) -> i64 req impl < 100 req drop < 2 { ret 1; }\n";
+    let src = "struct Bounds { impl: i64, drop: i64 }
+               opaque struct S { b: Bounds }
+               inv b.impl < 100
+               inv b.drop < 3
+               fn f(b: Bounds) -> i64 req b.impl < 100 req b.drop < 2 { ret 1; }";
     let keys: Vec<String> = declarations(src).into_keys().collect();
-    assert_eq!(keys, ["fn:f", "struct:S"]);
+    assert_eq!(keys, ["fn:f", "struct:Bounds", "struct:S"]);
 }
 
 struct Random(u64);

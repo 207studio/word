@@ -7,6 +7,7 @@ use std::process::{self, Command};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use word_ast::ast;
+use word_codegen::macho64::MachODebugObject;
 use word_pkg::dce::{eliminate_dead_code, DceStats};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
@@ -65,7 +66,10 @@ pub struct TempDir {
 
 impl TempDir {
     pub fn create() -> Result<Self, String> {
-        let base = env::temp_dir();
+        Self::create_in(&env::temp_dir())
+    }
+
+    fn create_in(base: &Path) -> Result<Self, String> {
         let pid = process::id();
         for attempt in 0..64u32 {
             let nanos = SystemTime::now()
@@ -130,10 +134,11 @@ impl CacheDir {
 }
 
 pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
-    let out = Command::new("cc")
-        .arg(object)
-        .arg("-o")
-        .arg(exe)
+    run_linker(Command::new("cc").arg(object).arg("-o").arg(exe))
+}
+
+fn run_linker(cc: &mut Command) -> Result<(), String> {
+    let out = cc
         .output()
         .map_err(|e| format!("failed to invoke the system linker `cc`: {}", e))?;
     if out.status.success() {
@@ -144,6 +149,68 @@ pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+fn main_address(exe: &Path) -> Result<u64, String> {
+    let out = Command::new("/usr/bin/nm")
+        .arg("-n")
+        .arg(exe)
+        .output()
+        .map_err(|e| format!("failed to invoke nm: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("nm failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = fields.next()?;
+            if fields.next()? == "T" && fields.next()? == "_main" && fields.next().is_none() {
+                u64::from_str_radix(address, 16).ok()
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| "nm did not report the linked _main address".into())
+}
+
+pub fn link_debug_executable(object: &MachODebugObject, exe: &Path) -> Result<Vec<u8>, String> {
+    let parent = exe.parent().unwrap_or(Path::new("."));
+    let dir = TempDir::create_in(parent)?;
+    let obj = dir.write_executable("prog.o", &object.bytes)?;
+    let prog = dir.path.join("prog");
+    let mut cc = Command::new("cc");
+    cc.arg(obj)
+        .arg("-o")
+        .arg(&prog)
+        .args(["-Wl,-S", "-Wl,-segprot,__DWARF,r--,r--"]);
+    let write_section = |name: &str, bytes: &[u8]| {
+        let path = dir.path.join(name);
+        fs::write(&path, bytes).map_err(|e| format!("failed to stage {name}: {e}"))?;
+        Ok::<_, String>(path)
+    };
+    for section in &object.sections {
+        let path = write_section(section.name, &section.bytes)?;
+        cc.args(["-Xlinker", "-sectcreate", "-Xlinker", "__DWARF", "-Xlinker"])
+            .arg(format!("__{}", section.name))
+            .arg("-Xlinker")
+            .arg(path);
+    }
+    run_linker(&mut cc)?;
+    let entry = main_address(&prog)?;
+    let base = entry
+        .checked_sub(object.entry_offset as u64)
+        .ok_or("linked _main address precedes the object entry offset")?;
+    for section in &object.sections {
+        write_section(section.name, &section.relocated_bytes(base)?)?;
+    }
+    run_linker(&mut cc)?;
+    if main_address(&prog)? != entry {
+        return Err("linked _main address changed after DWARF relocation".into());
+    }
+    let bytes = fs::read(&prog).map_err(|e| format!("failed to read linked executable: {e}"))?;
+    fs::rename(&prog, exe).map_err(|e| format!("failed to publish '{}': {e}", exe.display()))?;
+    Ok(bytes)
 }
 
 pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {

@@ -3,116 +3,116 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WORD v2.1 — Live WASM32 6-Platform UI Shell</title>
-  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <title>WORD UI · Draw command viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --background: #0b0f18;
+      --content: #111827;
+      --border: #2c374c;
+      --foreground: #f1f5fc;
+      --muted-foreground: #a2b0c9;
+      --primary: #83adff;
+      --accent: #53dfc0;
+      font: 14px/1.45 system-ui, sans-serif;
+      color: var(--foreground);
+      background: var(--background);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1000px; margin: auto; padding: 24px; }
+    header, .bar, #platformBtns, label span { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    header, .bar, label span { justify-content: space-between; }
+    h1 { margin: 6px 0 2px; font-size: 24px; letter-spacing: -.6px; }
+    p { margin: 0; color: var(--muted-foreground); }
+    code, small, output, .bar, .stats { font: 12px/1.55 ui-monospace, monospace; }
+    small { color: var(--primary); letter-spacing: 2px; font-weight: bold; }
+    .stats { text-align: right; color: var(--muted-foreground); }
+    #wasmStatus { color: var(--accent); }
+    section { margin-top: 18px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: #151d2d; }
+    #platformBtns { gap: 6px; }
+    button { border: 1px solid var(--border); border-radius: 6px; background: var(--content); color: inherit; padding: 6px 14px; font: 500 13px system-ui; cursor: pointer; }
+    button:hover { border-color: var(--primary); }
+    button[aria-pressed="true"] { color: #091328; background: var(--primary); border-color: transparent; }
+    .options { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; margin-top: 16px; }
+    label, .shortcut { font-size: 13px; color: var(--muted-foreground); }
+    output { color: var(--foreground); }
+    .shortcut output { display: block; margin-top: 3px; }
+    input { width: 100%; margin: 7px 0 0; accent-color: var(--primary); }
+    .bar { color: var(--muted-foreground); }
+    .stage { margin-top: 12px; background: var(--background); border: 1px solid var(--border); border-radius: 6px; overflow: auto; }
+    canvas { display: block; width: 100%; height: auto; margin: auto; cursor: pointer; }
+    @media (max-width: 760px) {
+      main { padding: 12px; }
+      .stats { text-align: left; }
+      .options { grid-template-columns: 1fr; gap: 10px; }
+      section { padding: 12px; }
+    }
+  </style>
 </head>
-<body class="bg-[var(--background)] text-[var(--foreground)] antialiased p-4 sm:p-6 m-0">
-  <div class="max-w-5xl mx-auto space-y-4">
-    <!-- Top Header -->
-    <div class="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[var(--border)]">
+<body>
+  <main>
+    <header>
       <div>
-        <div class="flex items-center gap-2">
-          <span class="px-2 py-0.5 text-xs font-mono rounded bg-[var(--primary)] text-[var(--primary-foreground)]">WORD v2.1 WASM32</span>
-          <span id="wasmStatus" class="text-xs font-mono text-[var(--success)]">Loading 1,716 B WASM…</span>
-        </div>
-        <h1 class="text-lg font-semibold mt-1">Single-Source 6-Platform UI Shell (Live WORD-Compiled WASM)</h1>
-        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
-          All layout rectangles, SafeArea insets, pointer hit-tests, and Cmd↔Ctrl shortcut checks below are computed live inside the 1,716-byte WebAssembly binary compiled from <code class="font-mono">word_ui_web.word</code> (111 SMT obligations, 0 JS layout math).
-        </p>
+        <small>WORD UI / WASM32</small>
+        <h1>Draw command viewer</h1>
+        <p>Canvas and Metal share the same eight-word <code>DrawCmd</code> format.</p>
       </div>
-      <div class="text-right font-mono text-xs text-[var(--muted-foreground)]">
-        <div>main() → <span id="mainVal" class="text-[var(--foreground)] font-semibold">—</span></div>
-        <div>WASM calls: <span id="callCount" class="text-[var(--foreground)] font-semibold tabular-nums">0</span></div>
+      <div class="stats">
+        <div id="wasmStatus" role="status">Loading WASM…</div>
+        <div>main() → <span id="mainVal">—</span> · <span id="callCount">0</span> WASM calls</div>
       </div>
-    </div>
-
-    <!-- Controls -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-3">
-      <div class="flex flex-wrap items-center gap-2">
-        <span class="text-xs text-[var(--muted-foreground)] font-medium mr-1">Platform:</span>
-        <div id="platformBtns" class="flex flex-wrap gap-1.5"></div>
+    </header>
+    <section aria-label="Simulation settings">
+      <div class="bar">
+        <div id="platformBtns" role="group" aria-label="Platform preset"></div>
+        <span>Simulated platform</span>
       </div>
-
-      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs pt-2 border-t border-[var(--card-border)]">
-        <label class="flex flex-col gap-1 text-[var(--muted-foreground)]">
-          <span class="flex justify-between">
-            <span>Viewport Width</span>
-            <span id="wVal" class="font-mono tabular-nums text-[var(--foreground)]">820 px</span>
-          </span>
-          <input id="wSlider" type="range" min="320" max="920" value="820" class="accent-[var(--primary)]" />
+      <div class="options">
+        <label>
+          <span>Viewport width <output id="wVal" for="wSlider">820 px</output></span>
+          <input id="wSlider" type="range" min="320" max="920" value="820" />
         </label>
-        <label class="flex flex-col gap-1 text-[var(--muted-foreground)]">
-          <span class="flex justify-between">
-            <span>Viewport Height</span>
-            <span id="hVal" class="font-mono tabular-nums text-[var(--foreground)]">440 px</span>
-          </span>
-          <input id="hSlider" type="range" min="300" max="620" value="440" class="accent-[var(--primary)]" />
+        <label>
+          <span>Viewport height <output id="hVal" for="hSlider">540 px</output></span>
+          <input id="hSlider" type="range" min="240" max="720" value="540" />
         </label>
-        <div class="flex flex-col justify-between bg-[var(--content)] border border-[var(--border)] rounded px-2.5 py-1.5">
-          <span class="text-[var(--muted-foreground)]">Live Shortcut Normalization</span>
-          <div class="flex items-center justify-between gap-2 mt-1">
-            <span id="shortcutLabel" class="font-mono text-[var(--foreground)]">Cmd+K (macOS)</span>
-            <span id="shortcutStatus" class="font-mono px-1.5 py-0.5 rounded text-xs bg-[var(--secondary)] text-[var(--secondary-foreground)]">Press Cmd/Ctrl+K</span>
-          </div>
+        <div class="shortcut">
+          Primary shortcut · <span id="shortcutLabel">Cmd+K (macOS)</span>
+          <output id="shortcutStatus">Press Cmd+K or Ctrl+K</output>
         </div>
       </div>
-    </div>
-
-    <!-- Live Canvas Viewport (rendered exclusively from WORD WASM layout_rect_field & hit_card) -->
-    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-2">
-      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted-foreground)]">
-        <span id="viewportMeta" class="font-mono">SafeArea(top=28, bottom=0) · Mode: Desktop</span>
-        <span id="hoverMeta" class="font-mono">Hover/Click any card on canvas (WASM hit_card → -1)</span>
+    </section>
+    <section aria-label="Dashboard preview">
+      <div class="bar">
+        <span id="viewportMeta"></span>
+        <span id="hoverMeta">Hover or click a card</span>
       </div>
-      <div class="w-full overflow-x-auto flex justify-center py-2 bg-[var(--content)] rounded border border-[var(--border)]">
-        <canvas id="uiCanvas" class="rounded shadow-sm cursor-pointer"></canvas>
+      <div class="stage">
+        <canvas id="uiCanvas" aria-label="WORD dashboard with four selectable cards"></canvas>
       </div>
-    </div>
-
-    <!-- Live WASM Telemetry Strip -->
-    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-mono">
-      <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
-        <div class="text-[var(--muted-foreground)]">WASM32 Binary</div>
-        <div class="text-sm font-semibold mt-0.5">1,716 B</div>
-      </div>
-      <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
-        <div class="text-[var(--muted-foreground)]">Linux x64 PIE</div>
-        <div class="text-sm font-semibold mt-0.5">3,503 B</div>
-      </div>
-      <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
-        <div class="text-[var(--muted-foreground)]">macOS ARM64 .o</div>
-        <div class="text-sm font-semibold mt-0.5">4,160 B</div>
-      </div>
-      <div class="bg-[var(--card)] border border-[var(--border)] rounded p-2.5">
-        <div class="text-[var(--muted-foreground)]">Windows PE32+</div>
-        <div class="text-sm font-semibold mt-0.5">4,096 B</div>
-      </div>
-    </div>
-  </div>
+    </section>
+  </main>
 
   <script>
-    // Authentic 1,716-byte WebAssembly 1.0 binary compiled by `wordc build word_ui_web.word --release --target=wasm32`
-    const WORD_UI_WASM_B64 = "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";
+    const WORD_UI_WASM_B64 = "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";
 
     const PLATFORMS = [
-      { id: 1, name: "macOS", presetW: 820, presetH: 440, key: "Cmd+K", gpu: "Metal" },
-      { id: 6, name: "iOS", presetW: 390, presetH: 540, key: "Cmd+K", gpu: "Metal (planned)" },
-      { id: 2, name: "Windows", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "D3D12 (planned)" },
-      { id: 3, name: "Linux", presetW: 820, presetH: 440, key: "Ctrl+K", gpu: "Vulkan (planned)" },
-      { id: 5, name: "Android", presetW: 412, presetH: 540, key: "Ctrl+K", gpu: "Vulkan (planned)" },
-      { id: 4, name: "Web", presetW: 780, presetH: 420, key: "Ctrl+K", gpu: "Canvas 2D" },
-    ];
-
-    const CARDS = [
-      { title: "SMT Verifier", metric: "111 obls", sub: "this WASM core" },
-      { title: "Binary Footprint", metric: "206 B min", sub: "6 platforms" },
-      { title: "WASM Module", metric: "1,716 B", sub: "WASM32 UI" },
-      { title: "Declared Effects", metric: "0 effects", sub: "pure core" },
+      { id: 1, name: "macOS", presetW: 820, presetH: 540, key: "Cmd+K" },
+      { id: 6, name: "iOS", presetW: 390, presetH: 580, key: "Cmd+K" },
+      { id: 2, name: "Windows", presetW: 820, presetH: 540, key: "Ctrl+K" },
+      { id: 3, name: "Linux", presetW: 820, presetH: 540, key: "Ctrl+K" },
+      { id: 5, name: "Android", presetW: 412, presetH: 560, key: "Ctrl+K" },
+      { id: 4, name: "Web", presetW: 780, presetH: 540, key: "Ctrl+K" },
     ];
 
     let wasm = null;
     let totalWasmCalls = 0;
-    let state = { platform: 1, w: 820, h: 440, hoverCard: -1, selectedCard: 0 };
+    let state = { platform: 1, w: 820, h: 540, hoverCard: -1, selectedCard: 0 };
+    const capacity = 128;
+    const stride = 8;
+    let bufferOffset;
+    let commands = [];
 
     function b64ToBytes(b64) {
       const bin = atob(b64);
@@ -121,28 +121,45 @@
       return out;
     }
 
-    function queryRect(itemId) {
-      const w = BigInt(state.w), h = BigInt(state.h), p = BigInt(state.platform), it = BigInt(itemId);
-      totalWasmCalls += 4;
-      return {
-        x: Number(wasm.layout_rect_field(w, h, p, it, 0n)),
-        y: Number(wasm.layout_rect_field(w, h, p, it, 1n)),
-        w: Number(wasm.layout_rect_field(w, h, p, it, 2n)),
-        h: Number(wasm.layout_rect_field(w, h, p, it, 3n)),
-      };
+    function renderScene(w, h, platform) {
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || h < 240 || w > 16384 || h > 16384) {
+        throw RangeError("Invalid WORD viewport");
+      }
+      const count = wasm.word_ui_draw__render_dashboard_scene(
+        BigInt(bufferOffset), BigInt(capacity), BigInt(w), BigInt(h), BigInt(platform));
+      totalWasmCalls++;
+      const words = new DataView(wasm.memory.buffer, bufferOffset, capacity * 8);
+      if (count < 3n || count * BigInt(stride) > BigInt(capacity)) throw Error("Invalid DrawCmd count");
+      return Array.from({ length: Number(count) }, (_, i) => {
+        const offset = i * stride * 8;
+        const field = n => Number(words.getBigInt64(offset + n * 8, true));
+        const op = field(0), x = field(1), y = field(2), w = field(3), h = field(4);
+        const rgba = field(5), radius = field(6);
+        if (!((op === 1 && radius === 0) || (op === 2 && radius > 0)) || field(7) !== 0 ||
+            rgba < 0 || rgba > 0xffffffff || [x, y, w, h, radius].some(v => v < 0 || v > 1000000)) {
+          throw Error("Invalid DrawCmd");
+        }
+        return { x, y, w, h, color: "#" + rgba.toString(16).padStart(8, "0"), radius, rect: BigInt(bufferOffset + offset + 8) };
+      });
+    }
+
+    function hitCard(px, py) {
+      if (px < 0 || py < 0 || px >= state.w || py >= state.h) return -1;
+      for (let i = 3; i < commands.length; i++) {
+        totalWasmCalls++;
+        if (wasm.word_ui_core__hit_test(commands[i].rect, BigInt(px), BigInt(py)) === 1n) return i - 3;
+      }
+      return -1;
     }
 
     function getThemeColors() {
       const cs = getComputedStyle(document.documentElement);
       const g = (v, fb) => (cs.getPropertyValue(v).trim() || fb);
-      const isLight = document.documentElement.classList.contains("light");
       return {
-        bg: g("--background", isLight ? "#f8fafc" : "#0f172a"),
-        card: g("--card", isLight ? "#ffffff" : "#1e293b"),
-        content: g("--content", isLight ? "#f1f5f9" : "#111827"),
-        border: g("--border", isLight ? "#cbd5e1" : "#334155"),
-        fg: g("--foreground", isLight ? "#0f172a" : "#f8fafc"),
-        muted: g("--muted-foreground", isLight ? "#64748b" : "#94a3b8"),
+        bg: g("--background", "#0b0f18"),
+        content: g("--content", "#111827"),
+        border: g("--border", "#2c374c"),
+        muted: g("--muted-foreground", "#a2b0c9"),
         primary: g("--primary", "#3b82f6"),
         accent: g("--accent", "#10b981"),
       };
@@ -173,36 +190,31 @@
       const C = getThemeColors();
       const plat = PLATFORMS.find(p => p.id === state.platform);
 
-      // Query WORD WASM SafeArea insets
-      const saTop = Number(wasm.safe_area_inset(BigInt(state.platform), 0n));
-      const saBot = Number(wasm.safe_area_inset(BigInt(state.platform), 2n));
-      totalWasmCalls += 2;
+      commands = renderScene(state.w, state.h, state.platform);
+      const [root, sidebar, header] = commands;
+      const saTop = root.y, saBot = state.h - root.y - root.h;
 
-      // Full frame background
       ctx.fillStyle = C.bg;
       ctx.fillRect(0, 0, state.w, state.h);
 
-      // Draw OS chrome / SafeArea zone
       if (saTop > 0) {
         ctx.fillStyle = C.content;
         ctx.fillRect(0, 0, state.w, saTop);
         ctx.strokeStyle = C.border;
         ctx.beginPath(); ctx.moveTo(0, saTop); ctx.lineTo(state.w, saTop); ctx.stroke();
         if (state.platform === 1) {
-          // macOS traffic lights
           ["#ef4444", "#f59e0b", "#22c55e"].forEach((col, i) => {
             ctx.fillStyle = col;
             ctx.beginPath(); ctx.arc(16 + i * 16, saTop / 2, 5, 0, Math.PI * 2); ctx.fill();
           });
         } else if (state.platform === 6) {
-          // iOS Dynamic Island
-          ctx.fillStyle = C.fg;
+          ctx.fillStyle = C.bg;
           roundRectPath(ctx, state.w / 2 - 44, 12, 88, 22, 11);
           ctx.fill();
         }
         ctx.fillStyle = C.muted;
         ctx.font = "11px monospace";
-        ctx.fillText(`SafeArea top=${saTop}px (${plat.name} · ${plat.gpu})`, state.platform === 1 ? 72 : 14, state.platform === 6 ? 26 : 18);
+        ctx.fillText(`${plat.name} · ${saTop} px`, state.platform === 1 ? 72 : 14, state.platform === 6 ? 26 : 18);
       }
 
       if (saBot > 0) {
@@ -213,86 +225,47 @@
         ctx.fill();
       }
 
-      // Query all 7 layout rectangles from WORD WASM
-      const sidebar = queryRect(1);
-      const header = queryRect(2);
-      const status = queryRect(7);
-
-      // Sidebar (item 1)
-      if (sidebar.w > 0 && sidebar.h > 0) {
-        ctx.fillStyle = C.card;
-        ctx.strokeStyle = C.border;
-        roundRectPath(ctx, sidebar.x, sidebar.y, sidebar.w, sidebar.h, 8);
-        ctx.fill(); ctx.stroke();
-        ctx.fillStyle = C.fg;
-        ctx.font = "600 12px sans-serif";
-        ctx.fillText("WORD Crates", sidebar.x + 12, sidebar.y + 24);
-        ["word-ast", "word-smt", "word-verify", "word-codegen", "word-ui"].forEach((name, idx) => {
-          const y = sidebar.y + 46 + idx * 24;
-          if (y + 12 < sidebar.y + sidebar.h) {
-            ctx.fillStyle = idx === 4 ? C.primary : C.muted;
-            ctx.font = "11px monospace";
-            ctx.fillText((idx === 4 ? "▸ " : "  ") + name, sidebar.x + 10, y);
-          }
-        });
-      }
-
-      // Header (item 2)
-      if (header.w > 0 && header.h > 0) {
-        ctx.fillStyle = C.card;
-        ctx.strokeStyle = C.border;
-        roundRectPath(ctx, header.x, header.y, header.w, header.h, 8);
-        ctx.fill(); ctx.stroke();
-        ctx.fillStyle = C.fg;
-        ctx.font = "600 13px sans-serif";
-        ctx.fillText(`WORD v2.2 UI · ${plat.name} (${plat.gpu})`, header.x + 14, header.y + 29);
-      }
-
-      // 4 Metric Cards (items 3..6)
-      for (let i = 0; i < 4; i++) {
-        const r = queryRect(3 + i);
-        if (r.w <= 0 || r.h <= 0) continue;
-        const isHover = state.hoverCard === i;
-        const isSel = state.selectedCard === i;
-        ctx.fillStyle = C.card;
-        ctx.strokeStyle = isSel ? C.primary : (isHover ? C.accent : C.border);
-        ctx.lineWidth = isSel || isHover ? 2 : 1;
-        roundRectPath(ctx, r.x, r.y, r.w, r.h, 8);
-        ctx.fill(); ctx.stroke();
-        ctx.lineWidth = 1;
-
-        ctx.fillStyle = C.muted;
-        ctx.font = "11px sans-serif";
-        ctx.fillText(CARDS[i].title, r.x + 12, r.y + 22);
-        ctx.fillStyle = C.fg;
-        ctx.font = "700 18px monospace";
-        ctx.fillText(CARDS[i].metric, r.x + 12, r.y + Math.min(50, r.h - 24));
-        if (r.h >= 72) {
-          ctx.fillStyle = C.accent;
-          ctx.font = "11px monospace";
-          ctx.fillText(CARDS[i].sub, r.x + 12, r.y + 70);
+      commands.forEach((r, index) => {
+        roundRectPath(ctx, r.x, r.y, r.w, r.h, r.radius);
+        ctx.fillStyle = r.color;
+        ctx.fill();
+        if (index < 3) return;
+        const card = index - 3;
+        if (card === state.selectedCard || card === state.hoverCard) {
+          ctx.strokeStyle = card === state.selectedCard ? C.primary : C.accent;
+          ctx.lineWidth = 2;
+          ctx.stroke();
         }
-        ctx.fillStyle = C.muted;
-        ctx.font = "10px monospace";
-        ctx.fillText(`rect(${r.x},${r.y},${r.w}×${r.h})`, r.x + 12, r.y + r.h - 10);
-      }
+      });
 
-      // Status Bar (item 7)
-      if (status.w > 0 && status.h > 0) {
-        ctx.fillStyle = C.card;
-        ctx.strokeStyle = C.border;
-        roundRectPath(ctx, status.x, status.y, status.w, status.h, 6);
-        ctx.fill(); ctx.stroke();
-        ctx.fillStyle = C.muted;
-        ctx.font = "11px monospace";
-        const mode = sidebar.w === 0 ? "Compact/Mobile" : "Desktop";
-        ctx.fillText(`Selected: ${CARDS[state.selectedCard].title} · ${mode} · Primary: ${plat.key}`, status.x + 12, status.y + 21);
-      }
+      ctx.fillStyle = "#f8fafc";
+      ctx.font = "600 12px sans-serif";
+      ctx.fillText("WORD Crates", sidebar.x + 12, sidebar.y + 24);
+      ["word-ast", "word-smt", "word-verify", "word-codegen", "word-ui"].forEach((name, idx) => {
+        const y = sidebar.y + 46 + idx * 24;
+        if (y + 12 < sidebar.y + sidebar.h) ctx.fillText(name, sidebar.x + 12, y);
+      });
+      if (header.w > 100) ctx.fillText(`WORD UI · ${plat.name}`, header.x + 12, header.y + 30, header.w - 24);
+      commands.slice(3).forEach((r, i) => {
+        ctx.font = "600 12px sans-serif";
+        ctx.fillText(r.w < 78 ? String(i + 1) : `Card ${i + 1}`, r.x + 12, r.y + 24);
+        if (r.w < 78) return;
+        ctx.font = "12px monospace";
+        const compact = r.w < 214;
+        ctx.fillText(compact ? `${r.w}×${r.h}` : `rect(${r.x},${r.y},${r.w}×${r.h})`, r.x + 12, r.y + 48, r.w - 24);
+        ctx.fillText(compact ? `r ${r.radius}` : `RGBA ${r.color} · radius ${r.radius}`, r.x + 12, r.y + 68, r.w - 24);
+      });
 
       document.getElementById("callCount").textContent = totalWasmCalls.toLocaleString();
       document.getElementById("viewportMeta").textContent =
-        `SafeArea(top=${saTop}px, bottom=${saBot}px) · Mode: ${sidebar.w === 0 ? "Compact/Mobile" : "Desktop"} · Renderer: Canvas 2D (simulated ${plat.name} preset, host API: ${plat.gpu})`;
+        `SafeArea(top=${saTop}px, bottom=${saBot}px) · ${commands.length} DrawCmd · Canvas 2D (${plat.name} preset)`;
       document.getElementById("shortcutLabel").textContent = `${plat.key} (${plat.name})`;
+    }
+
+    function resetHover() {
+      state.hoverCard = -1;
+      document.getElementById("hoverMeta").textContent = "Hover or click a card";
+      draw();
     }
 
     function renderPlatformButtons() {
@@ -301,11 +274,7 @@
       PLATFORMS.forEach(p => {
         const btn = document.createElement("button");
         const active = p.id === state.platform;
-        btn.className = "px-2.5 py-1 text-xs rounded border transition " + (
-          active
-            ? "bg-[var(--primary)] text-[var(--primary-foreground)] border-[var(--primary)] font-medium"
-            : "bg-[var(--content)] text-[var(--foreground)] border-[var(--border)] hover:border-[var(--primary)]"
-        );
+        btn.setAttribute("aria-pressed", String(active));
         btn.textContent = p.name;
         btn.onclick = () => {
           state.platform = p.id;
@@ -315,8 +284,11 @@
           document.getElementById("hSlider").value = state.h;
           document.getElementById("wVal").textContent = state.w + " px";
           document.getElementById("hVal").textContent = state.h + " px";
-          renderPlatformButtons();
-          draw();
+          document.getElementById("shortcutStatus").textContent = "Press Cmd+K or Ctrl+K";
+          for (const button of container.children) {
+            button.setAttribute("aria-pressed", String(button === btn));
+          }
+          resetHover();
         };
         container.appendChild(btn);
       });
@@ -326,36 +298,36 @@
       const bytes = b64ToBytes(WORD_UI_WASM_B64);
       const { instance } = await WebAssembly.instantiate(bytes);
       wasm = instance.exports;
+      bufferOffset = wasm.memory.grow(1) * 65536;
       const mainRes = Number(wasm.main());
+      if (mainRes !== 42) throw Error("WORD self-check failed");
       totalWasmCalls += 1;
       document.getElementById("mainVal").textContent = String(mainRes);
-      document.getElementById("wasmStatus").textContent = `WASM Active (${bytes.length.toLocaleString()} B · 9 exports)`;
+      document.getElementById("wasmStatus").textContent = `WASM Active (${bytes.length.toLocaleString()} B)`;
 
       renderPlatformButtons();
       draw();
 
       const canvas = document.getElementById("uiCanvas");
-      canvas.addEventListener("mousemove", e => {
+      function pointerHit(e) {
         const rect = canvas.getBoundingClientRect();
-        const px = Math.round(e.clientX - rect.left);
-        const py = Math.round(e.clientY - rect.top);
-        const hit = Number(wasm.hit_card(BigInt(state.w), BigInt(state.h), BigInt(state.platform), BigInt(px), BigInt(py)));
-        totalWasmCalls += 1;
-        document.getElementById("hoverMeta").textContent = `Pointer(${px},${py}) → WASM hit_card = ${hit}`;
+        const px = Math.floor((e.clientX - rect.left) * state.w / rect.width);
+        const py = Math.floor((e.clientY - rect.top) * state.h / rect.height);
+        const hit = hitCard(px, py);
+        document.getElementById("hoverMeta").textContent = `Pointer(${px},${py}) → ${hit < 0 ? "outside cards" : `card ${hit + 1}`}`;
+        document.getElementById("callCount").textContent = totalWasmCalls.toLocaleString();
+        return hit;
+      }
+      canvas.addEventListener("mousemove", e => {
+        const hit = pointerHit(e);
         if (hit !== state.hoverCard) {
           state.hoverCard = hit;
           draw();
-        } else {
-          document.getElementById("callCount").textContent = totalWasmCalls.toLocaleString();
         }
       });
-
+      canvas.addEventListener("mouseleave", resetHover);
       canvas.addEventListener("click", e => {
-        const rect = canvas.getBoundingClientRect();
-        const px = Math.round(e.clientX - rect.left);
-        const py = Math.round(e.clientY - rect.top);
-        const hit = Number(wasm.hit_card(BigInt(state.w), BigInt(state.h), BigInt(state.platform), BigInt(px), BigInt(py)));
-        totalWasmCalls += 1;
+        const hit = pointerHit(e);
         if (hit >= 0) {
           state.selectedCard = hit;
           draw();
@@ -365,19 +337,19 @@
       document.getElementById("wSlider").addEventListener("input", e => {
         state.w = Number(e.target.value);
         document.getElementById("wVal").textContent = state.w + " px";
-        draw();
+        resetHover();
       });
       document.getElementById("hSlider").addEventListener("input", e => {
         state.h = Number(e.target.value);
         document.getElementById("hVal").textContent = state.h + " px";
-        draw();
+        resetHover();
       });
 
       window.addEventListener("keydown", e => {
         if (e.key.toLowerCase() === "k" && (e.ctrlKey || e.metaKey)) {
           e.preventDefault();
-          const mods = (e.ctrlKey ? 1 : 0) | (e.metaKey ? 2 : 0);
-          const ok = Number(wasm.is_primary_mod(BigInt(state.platform), BigInt(mods)));
+          const mods = (e.ctrlKey ? 1 : 0) | (e.metaKey ? 8 : 0);
+          const ok = Number(wasm.word_ui_core__is_primary_shortcut(BigInt(state.platform), BigInt(mods)));
           totalWasmCalls += 1;
           const badge = document.getElementById("shortcutStatus");
           badge.textContent = ok === 1 ? "MATCHED (WASM=1)" : "Other OS Mod (WASM=0)";
@@ -385,10 +357,12 @@
         }
       });
 
-      window.addEventListener("themechange", draw);
     }
 
-    boot();
+    boot().catch(error => {
+      document.getElementById("wasmStatus").textContent = "WASM failed to start";
+      throw error;
+    });
   </script>
 </body>
 </html>
