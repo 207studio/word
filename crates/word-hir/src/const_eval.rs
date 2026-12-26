@@ -418,20 +418,6 @@ impl<'a> EvalCtx<'a> {
             (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a & b)),
             (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a | b)),
             (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a ^ b)),
-            (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                let res = if owner_ty
-                    .int_bounds()
-                    .is_some_and(|(_, hi)| hi > i64::MAX as i128)
-                {
-                    (a as u64).wrapping_shl(b as u32) as i128
-                } else {
-                    (a as i64).wrapping_shl(b as u32) as i128
-                };
-                Some(ConstVal::Int(res))
-            }
-            (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) if (0..64).contains(&b) => {
-                Some(ConstVal::Int(a >> (b as u32)))
-            }
             (BinOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
             (BinOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
             (BinOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
@@ -528,15 +514,25 @@ impl<'a> EvalCtx<'a> {
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut cur = expr;
-                let mut chain: Vec<(&BinOp, &Expr)> = Vec::new();
+                let mut chain: Vec<(&BinOp, &Expr, &Expr)> = Vec::new();
                 while let ExprKind::BinOp(op, l, r) = &cur.kind {
-                    chain.push((op, r));
+                    chain.push((op, l, r));
                     cur = l;
                 }
                 let mut acc = self.eval_expr(crate_name, cur, owner_ty, depth + 1)?;
-                for (op, r) in chain.into_iter().rev() {
+                for (op, lhs, r) in chain.into_iter().rev() {
                     let rv = self.eval_expr(crate_name, r, owner_ty, depth + 1)?;
-                    acc = Self::eval_binop(op, acc, rv, owner_ty)?;
+                    acc = match (op, acc.val, rv.val) {
+                        (BinOp::Shl | BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+                            let value = word_ast::const_shift(*op, lhs, a, b, owner_ty, |name| {
+                                self.lookup_decl(crate_name, name)
+                                    .map(|(_, decl)| decl.ty.clone())
+                            })
+                            .ok()?;
+                            Folded::exact(ConstVal::Int(value))
+                        }
+                        _ => Self::eval_binop(op, acc, rv, owner_ty)?,
+                    };
                 }
                 Some(acc)
             }

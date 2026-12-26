@@ -255,6 +255,8 @@ pub(crate) fn binop_type(
         }
         return if matches!(l.ty, HirTy::Bool) {
             HirTy::I64
+        } else if op == BinOp::Shr {
+            l.ty.clone()
         } else {
             widen(l.ty.clone())
         };

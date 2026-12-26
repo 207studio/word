@@ -23,6 +23,7 @@ Not proven, and therefore trusted:
 
 - code under the `raw_mem` and `ffi` effects
 - termination of code declared `diverge`
+- available stack space for recursive calls (`stack_bound`)
 - runtime traps (`rt.trap`)
 - generic templates that are never instantiated (`W_UNVERIFIED_GENERIC`)
 - the behavior of the host OS and its system calls
@@ -30,7 +31,7 @@ Not proven, and therefore trusted:
 
 Functional correctness is only as strong as the contracts you write. Properties that no contract states, and everything behind the trusted boundary, still need testing. The compiler itself is covered by over 1,000 unit and integration tests (`cargo test --workspace`) and a differential fuzzer.
 
-A successful `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `rt.trap` and `unverified_generic`. An empty array still assumes a correct compiler and host environment.
+A successful `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `stack_bound`, `rt.trap` and `unverified_generic`. An empty array still assumes a correct compiler and host environment.
 
 The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated.
 
@@ -101,6 +102,8 @@ fn main() -> i64 {
 
 The C header names tuple fields `_0`, `_1` and so on in declaration order. A multi-value variant stores its tuple in the tagged union's payload. See the [owned payload example](crates/word-cli/tests/fixtures/owned_payloads.word).
 
+An untagged parameter of a copyable array, struct or enum type holds a local copy. Writing a field or element changes that copy. Use [`inout`](crates/word-cli/tests/fixtures/aggregate_copy.word) to update the caller's binding. Copying a slice descriptor still refers to the same elements.
+
 ### Propagating an early return
 
 Use `?` to unpack `Some` or `Ok`. A `None` or `Err` returns from the enclosing function immediately. The success type can change across the function boundary. For `Result`, the error type must match exactly.
@@ -120,6 +123,8 @@ Use the declarations from `std_core` or matching single-file declarations of `Op
 For a different error type, convert the error explicitly with `input.map_err(|e| AppErr::Io(e))?`. The static `FnOnce` callback runs only for `Err`. An owned `Ok` payload moves through unchanged. See [the JSON and path pipeline](examples/pipeline_test.word).
 
 ### Integer ranges
+
+The [right shift operator](crates/word-cli/tests/fixtures/typed_shifts.word) preserves the left operand's integer type. Signed shifts extend the sign bit, so `-9 >> 1` gives `-5`. Unsigned shifts fill with zeros. The shift count must be nonnegative and smaller than the operand's bit width.
 
 `T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result, a struct field or a closed type alias.
 
@@ -165,6 +170,8 @@ Each `continue` runs the current iteration's cleanup in reverse binding order an
 If inference cannot prove the loop, supply `inv` clauses and a `dec` expression. Every written clause remains mandatory. A second `dec` on the same loop gives `E_DUPLICATE_DEC`. The `diverge` effect explicitly permits a loop without a termination proof. See the [loop replay checks](bench/word3/README.md#stage-2-checks) for the deletion experiment.
 
 ### Recursive values and threads
+
+The verifier reports `stack_bound` for direct and mutual recursion in the checked call graph, including implicit drops. A decreasing measure proves termination but leaves the maximum stack depth open. Lowering can turn a [single linked chain](crates/word-cli/tests/fixtures/box_chains.word) through `Option<Box<Node>>` or an enum payload such as `Cons(i64, Box<List>)` into an iterative drop. It preserves the order of member cleanup and uses constant stack space along the chain.
 
 The verifier accepts automatic destruction of [binary trees](crates/word-cli/tests/fixtures/binary_tree.word), [n-ary trees](crates/word-cli/tests/fixtures/nary_tree.word) and [recursive enums](crates/word-cli/tests/fixtures/recursive_ast.word). Member cleanup descends into owned fields and variant payloads. The sealed `Box<T>` and `RawBuf<T>` destructors take their own elements and drop each one in scope. Each such step reduces the remaining depth of a finite owned value. User recursion still needs a decreasing measure or the `diverge` effect. Matching a named `view` parameter borrows a droppable enum payload for the arm. It cannot be moved or mutated through that borrow.
 

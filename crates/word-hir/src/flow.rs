@@ -442,6 +442,9 @@ impl<'a> Scan<'a> {
             named |= self.state.buffers.store(atom, slot, set);
             if let Atom::Param { param, .. } | Atom::Memory(param) = atom {
                 self.facts.memory.store(*param, set);
+                if matches!(atom, Atom::Memory(_)) {
+                    self.facts.memory.indirect_writes.insert(*param);
+                }
             }
         }
         if !named {
@@ -1020,7 +1023,7 @@ impl<'a> Scan<'a> {
                             self.facts.memory.returns.insert(*src);
                         }
                     }
-                    if !self.state.buffers.is_empty() {
+                    if !all.is_empty() && !self.state.buffers.is_empty() {
                         let held = self.reach(&all);
                         self.facts.memory.result.extend(MemorySource::of(&held));
                     }
@@ -1910,7 +1913,7 @@ impl<'a> Scan<'a> {
         }
         for (dst, srcs) in &csum.memory.stores {
             let mut cells = value(dst);
-            if !self.state.buffers.is_empty() {
+            if csum.memory.indirect_writes.contains(dst) {
                 let nested = self.reach(&cells);
                 join_atoms(&mut cells, nested);
             }

@@ -12,6 +12,34 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn tuple_arity_uses_only_the_canonical_digits() {
+        for (name, arity) in [
+            ("__word_tuple12", 12),
+            ("__word_tuple3__i64__i64__i64", 3),
+            ("__word_tuple2____word_tuple3__i64__u8__bool__bool", 2),
+            ("__word_tuple3__opaque!", 3),
+        ] {
+            assert_eq!(tuple_arity(name), Some(arity), "{name}");
+        }
+    }
+
+    #[test]
+    fn tuple_arity_rejects_malformed_names() {
+        for name in [
+            "other__word_tuple2",
+            "__word_tuple__i64",
+            "__word_tuple1__i64",
+            "__word_tuple02__i64__i64",
+            "__word_tuple+2",
+            "__word_tuple18446744073709551616",
+            "__word_tuple2x__i64__i64",
+            "__word_tuple2__",
+        ] {
+            assert_eq!(tuple_arity(name), None, "{name}");
+        }
+    }
+
+    #[test]
     fn test_span_and_hash_derives() {
         let s0 = Span::new(2, 5);
         assert_eq!(s0.file_id, 0);

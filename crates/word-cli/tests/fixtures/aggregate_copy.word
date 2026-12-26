@@ -1,0 +1,40 @@
+struct Point { x: i64 }
+
+enum Count { Empty, Full(i64) }
+
+fn write(inout arr: [i64; 4], inout point: Point) {
+    arr[0] = 99;
+    point.x = 66;
+}
+
+fn local(arr: [i64; 4], point: Point) -> i64 {
+    arr[1] = 9;
+    point.x = 10;
+    if arr[1] != 9 || point.x != 10 { ret 1; }
+    write(arr, point);
+    if arr[0] != 99 || point.x != 66 { ret 2; }
+    ret 0;
+}
+
+fn take(inout value: Count, snapshot: Count) -> i64 {
+    value = Count::Empty;
+    match snapshot {
+        Count::Full(n) => { ret n; }
+        Count::Empty => { ret 0; }
+    }
+}
+
+fn main() -> i64 {
+    let arr: [i64; 4] = [11; 4];
+    let point = Point { x: 31 };
+    if local(arr, point) != 0 { ret 1; }
+    if arr[0] != 11 || arr[1] != 11 || point.x != 31 { ret 2; }
+    write(arr, point);
+    if arr[0] != 99 || point.x != 66 { ret 3; }
+    let count = Count::Full(42);
+    let saved = take(count, count);
+    match count {
+        Count::Empty => { ret saved; }
+        Count::Full(_) => { ret 4; }
+    }
+}

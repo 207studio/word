@@ -1,0 +1,30 @@
+use std_core::*;
+use std_collections::*;
+
+fn append<T>(inout m: HashMap<String, Vec<T>>, own k: String, own value: T) eff { mem } {
+    let xs: Vec<T> = match map_remove(m, k) {
+        Option::Some(v) => v,
+        Option::None => vec_new::<T>()
+    };
+    xs.push(value);
+    let old = map_insert(m, k, xs);
+}
+
+fn keys() -> (String, String) eff { mem } {
+    ret (string_from_str(slice.from_str("a")), string_from_str(slice.from_str("a")));
+}
+
+fn main() -> i64 eff { mem } {
+    let m: HashMap<String, Vec<i64>> = map_new::<String, Vec<i64>>();
+    let (first, second) = keys();
+    append(m, first, 11);
+    append(m, second, 31);
+    match map_remove_str(m, slice.from_str("a")) {
+        Option::Some(v) => {
+            if v.len() != 2 { ret 1; }
+            if v.get(0) != 11 || v.get(1) != 31 { ret 2; }
+            ret 42;
+        }
+        Option::None => { ret 3; }
+    }
+}

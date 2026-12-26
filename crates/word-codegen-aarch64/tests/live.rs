@@ -692,6 +692,12 @@ fn shifted_add_and_indexed_load_keep_the_original_operands() {
             let half = b >> 1;
             ret wrapping_add(a, half) ^ half;
         }
+        pub extern "C" fn signed_sum(a: i64, b: i64) -> i64 {
+            ret wrapping_add(a >> 2, b >> 1);
+        }
+        pub extern "C" fn unsigned_sum(a: u64, b: u64) -> u64 {
+            ret wrapping_add(a >> 2, b >> 1);
+        }
         "#,
     );
     let driver = r#"
@@ -705,6 +711,9 @@ int main(void) {
             if (shared(base, delta) != ((base + half) ^ half)) return 2;
         }
     }
+    if (signed_sum(-9, -3) != -5) return 3;
+    uint64_t high = UINT64_C(1) << 63;
+    if (unsigned_sum(high, high) != (high >> 2) + (high >> 1)) return 4;
     return 0;
 }
 "#;
@@ -712,6 +721,9 @@ int main(void) {
     let artifact = word_codegen_aarch64::compile_to_object_artifact(&prog).unwrap();
     let words = artifact.code.as_chunks::<4>().0;
     let opcodes: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
+    assert!(opcodes.iter().any(|w| w & 0xFFFF_FC00 == 0x9342_FC00));
+    assert!(opcodes.iter().any(|w| w & 0xFFFF_FC00 == 0xD342_FC00));
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0x8B80_0400));
     assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0x8B40_0400));
     assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0xF860_7800));
 }

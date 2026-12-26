@@ -165,7 +165,7 @@ pub(crate) fn emit_binop(
         IrBinOp::BitOr => (0x84, false),
         IrBinOp::BitXor => (0x85, false),
         IrBinOp::Shl => (0x86, false),
-        IrBinOp::Shr => (0x88, false),
+        IrBinOp::Shr => (if ty.is_signed() { 0x87 } else { 0x88 }, false),
         IrBinOp::Eq => (0x51, true),
         IrBinOp::Ne => (0x52, true),
         IrBinOp::Lt => (pick(0x53, 0x54), true),

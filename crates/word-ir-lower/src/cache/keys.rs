@@ -587,7 +587,7 @@ impl Session<'_> {
                 name.into(),
                 cache.digest(
                     LOWER,
-                    &[b"ir-v3", name.as_bytes(), layout.as_bytes(), dependencies],
+                    &[b"ir-v4", name.as_bytes(), layout.as_bytes(), dependencies],
                 ),
             );
         }

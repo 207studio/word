@@ -730,7 +730,7 @@ impl ConstEval<'_, '_> {
             ExprKind::BinOp(op, l, r) => {
                 let lv = self.expr(l)?;
                 let rv = self.expr(r)?;
-                self.binop(*op, lv, rv)
+                self.binop(*op, l, lv, rv)
             }
             ExprKind::Call { callee, args, .. } if args.len() == 2 => {
                 let a = self.expr(&args[0])?.as_int()?;
@@ -790,7 +790,7 @@ impl ConstEval<'_, '_> {
         }
     }
 
-    fn binop(&self, op: BinOp, lv: ConstVal, rv: ConstVal) -> Result<ConstVal, String> {
+    fn binop(&self, op: BinOp, lhs: &Expr, lv: ConstVal, rv: ConstVal) -> Result<ConstVal, String> {
         let invalid = || {
             Err(format!(
                 "codegen: operator '{}' is not valid for these const operands",
@@ -821,12 +821,7 @@ impl ConstEval<'_, '_> {
                 _ => return invalid(),
             })),
             (ConstVal::Int(a), ConstVal::Int(b)) => {
-                let shift = || {
-                    u32::try_from(b)
-                        .ok()
-                        .filter(|s| *s < 64)
-                        .ok_or_else(|| format!("codegen: const shift out of range: {}", b))
-                };
+                let lookup = |name: &str| self.decls.get(name).map(|decl| decl.ty.clone());
                 match op {
                     BinOp::Add => self.bounded(a.checked_add(b), "addition"),
                     BinOp::Sub => self.bounded(a.checked_sub(b), "subtraction"),
@@ -839,8 +834,9 @@ impl ConstEval<'_, '_> {
                     BinOp::BitAnd => Ok(ConstVal::Int(a & b)),
                     BinOp::BitOr => Ok(ConstVal::Int(a | b)),
                     BinOp::BitXor => Ok(ConstVal::Int(a ^ b)),
-                    BinOp::Shl => Ok(self.wrapped((a as u64).wrapping_shl(shift()?))),
-                    BinOp::Shr => Ok(ConstVal::Int(a >> shift()?)),
+                    BinOp::Shl | BinOp::Shr => const_shift(op, lhs, a, b, &self.owner.ty, lookup)
+                        .map(ConstVal::Int)
+                        .map_err(|_| format!("codegen: const shift out of range: {b}")),
                     BinOp::Eq => Ok(ConstVal::Bool(a == b)),
                     BinOp::Ne => Ok(ConstVal::Bool(a != b)),
                     BinOp::Lt => Ok(ConstVal::Bool(a < b)),
@@ -1646,6 +1642,29 @@ mod tests {
         let folded = eval_checked_const_i64(&var, &BTreeMap::new(), &env, &|_| None);
         assert_eq!(folded, None);
         assert!(one(Type::I64, half()).is_err());
+    }
+
+    #[test]
+    fn const_shifts_preserve_operand_types() {
+        let shifts = |x| bin(BinOp::Shr, bin(BinOp::Shl, x, int(1)), int(1));
+        let env = consts(vec![
+            ("A", Type::I8, int(64)),
+            ("B", Type::I8, shifts(var("A"))),
+        ])
+        .unwrap();
+        assert_eq!(env.ints["B"], -64);
+        assert_eq!(one(Type::I64, shifts(cast(int(64), Type::I8))), Ok(-64));
+        assert_eq!(one(Type::I8, shifts(int(64))), Ok(64));
+        assert_eq!(one(Type::U8, shifts(cast(int(255), Type::U8))), Ok(255));
+    }
+
+    #[test]
+    fn const_right_shift_rejects_operand_width() {
+        assert!(consts(vec![
+            ("A", Type::U8, int(255)),
+            ("B", Type::U8, bin(BinOp::Shr, var("A"), int(8))),
+        ])
+        .is_err());
     }
 
     #[test]

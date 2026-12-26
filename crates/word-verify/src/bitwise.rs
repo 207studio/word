@@ -295,16 +295,28 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let tv = LinExpr::var(&name);
         if let (BinOp::Shr, Some(x)) = (op, &x) {
-            if self.is_nonneg(st, x) {
-                let width = ty.bit_width().unwrap_or(64);
-                let k = operands
-                    .as_ref()
-                    .and_then(|o| o[1].as_const())
-                    .and_then(|k| u32::try_from(k).ok())
-                    .filter(|k| *k < width);
+            let width = ty.bit_width().unwrap_or(64);
+            let k = operands
+                .as_ref()
+                .and_then(|o| o[1].as_const())
+                .and_then(|k| u32::try_from(k).ok())
+                .filter(|k| *k < width);
+            let range = crate::interval::extract_lin_bounds(&st.path_conds, x);
+            if range.is_some_and(|(_, hi)| hi < 0) {
+                st.path_conds.push(Formula::ge(tv.clone(), x.clone()));
+                st.path_conds
+                    .push(Formula::lt(tv.clone(), LinExpr::constant(0)));
+            } else if self.is_nonneg(st, x) {
                 st.assume_nonneg(&name);
-                st.path_conds.extend(shr_bounds(&tv, x, k));
+                st.path_conds.push(Formula::le(tv.clone(), x.clone()));
             }
+            if let (Some(k), Some((lo, hi))) = (k, range) {
+                st.path_conds
+                    .push(Formula::ge(tv.clone(), LinExpr::constant(lo >> k)));
+                st.path_conds
+                    .push(Formula::le(tv.clone(), LinExpr::constant(hi >> k)));
+            }
+            st.path_conds.extend(shr_bounds(&tv, x, k));
         }
         if let Some(operands) = operands {
             self.record_op(st, op, ty, operands, &tv);
@@ -393,9 +405,15 @@ impl<'a> UnitCx<'_, 'a> {
             );
         }
         let le = le.map(|a| crate::numeric::pinned(st, a));
-        if let (BinOp::Shl, Some(a), Some(k)) = (op, &le, re.as_ref().and_then(LinExpr::as_const)) {
-            if let Some(scaled) = self.scaled_shift(st, ty, a, k) {
-                return scaled;
+        if let (Some(a), Some(k)) = (&le, re.as_ref().and_then(LinExpr::as_const)) {
+            if op == BinOp::Shr && (0..width).contains(&k) {
+                if let Some(value) = a.as_const() {
+                    return LinExpr::constant(value >> k);
+                }
+            } else if op == BinOp::Shl {
+                if let Some(scaled) = self.scaled_shift(st, ty, a, k) {
+                    return scaled;
+                }
             }
         }
         self.shift_value(st, op, ty, le, re)

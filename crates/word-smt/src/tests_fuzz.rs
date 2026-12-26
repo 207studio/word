@@ -48,6 +48,52 @@ fn different_seeds_generate_different_queries() {
 }
 
 #[test]
+fn typed_right_shifts_cover_both_verdicts_with_the_high_bit_set() {
+    let rows: Vec<_> = (0..200)
+        .map(|i| fuzz::theory::json_line(2026, i, i))
+        .collect();
+    for width in [8, 16, 32, 64] {
+        let high = 1i128 << (width - 1);
+        let hex = |n: i128| format!("#x{:0digits$x}", n & (2 * high - 1), digits = width / 4);
+        for (prefix, op) in [("i", "bvashr"), ("u", "bvlshr")] {
+            let ty = format!("{prefix}{width}");
+            let start = format!("fn f(x: {ty}) -> {ty} req x == ");
+            let mut verdicts = BTreeSet::new();
+            for row in &rows {
+                let Some((_, body)) = row.split_once(&start) else {
+                    continue;
+                };
+                let (input, body) = body.split_once(" ens ret == ").unwrap();
+                let (expected, body) = body.split_once(" { ret x >> ").unwrap();
+                let x: i128 = input
+                    .split(" + ")
+                    .map(|v| v.parse::<i64>().unwrap() as i128)
+                    .sum();
+                let expected: i128 = expected.parse().unwrap();
+                let k: i128 = body.split_once(" }").unwrap().0.parse().unwrap();
+                assert!((1..width as i128).contains(&k));
+                if prefix == "i" {
+                    assert!((-high..0).contains(&x));
+                    assert!((-high..high).contains(&expected));
+                } else {
+                    assert!((high..2 * high).contains(&x));
+                    assert!((0..2 * high).contains(&expected));
+                }
+                assert!(row.contains(&format!("(declare-const v.x (_ BitVec {width}))")));
+                assert!(row.contains(&format!(
+                    "(assert (and (= v.x {}) (not (= ({op} v.x {}) {}))))",
+                    hex(x),
+                    hex(k),
+                    hex(expected)
+                )));
+                verdicts.insert(expected == x >> k);
+            }
+            assert_eq!(verdicts, BTreeSet::from([false, true]), "{ty}");
+        }
+    }
+}
+
+#[test]
 fn every_family_appears_in_any_sixteen_consecutive_ids() {
     let queries = fuzz::generate(9, 100);
     let all: BTreeSet<&str> = Family::ALL.iter().map(|f| f.name()).collect();

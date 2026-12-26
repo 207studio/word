@@ -249,6 +249,25 @@ impl<'s> Scan<'s> {
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn copies_aggregate(&self, ownership: Ownership, ty: &Type) -> bool {
+        ownership == Ownership::Copy
+            && matches!(
+                ty,
+                Type::Array(..)
+                    | Type::NamedArray(..)
+                    | Type::Struct(_)
+                    | Type::Enum(_)
+                    | Type::Generic { .. }
+            )
+            && !self.drop_info.is_move_only(ty)
+    }
+
+    pub(crate) fn isolated_copy(&self, sig: &FnDecl, p: &Param) -> bool {
+        sig.ret_ownership == Ownership::Copy
+            && self.copies_aggregate(p.ownership, &p.ty)
+            && !self.types.contains_slice_or_tp(&sig.crate_name, &p.ty, 0)
+    }
+
     fn writes_position(
         &self,
         table: &WriteTable,
@@ -259,7 +278,7 @@ impl<'a> UnitCx<'_, 'a> {
         if sig
             .params
             .get(at)
-            .is_some_and(|p| p.ownership == Ownership::View)
+            .is_some_and(|p| p.ownership == Ownership::View || self.isolated_copy(sig, p))
         {
             return false;
         }
@@ -407,7 +426,11 @@ impl<'a> UnitCx<'_, 'a> {
                     continue;
                 };
                 for (bit, p) in entry.bits.iter_mut().zip(&f.params) {
-                    if *bit || p.ownership == Ownership::View || scalar(&p.ty) {
+                    if *bit
+                        || p.ownership == Ownership::View
+                        || scalar(&p.ty)
+                        || self.isolated_copy(f, p)
+                    {
                         continue;
                     }
                     let t = scan.of(&p.name);
@@ -447,7 +470,7 @@ impl<'a> UnitCx<'_, 'a> {
             .map(|q| q.name.as_str())
             .collect();
         for p in &f.params {
-            if aliasing.iter().any(|q| *q != p.name) {
+            if !self.isolated_copy(f, p) && aliasing.iter().any(|q| *q != p.name) {
                 out.insert(p.name.clone());
             }
         }
@@ -597,7 +620,7 @@ impl<'a> UnitCx<'_, 'a> {
             .iter()
             .zip(args)
             .enumerate()
-            .filter(|(_, (param, _))| !scalar(&param.ty))
+            .filter(|(_, (param, _))| !scalar(&param.ty) && !self.isolated_copy(call.sig, param))
             .filter_map(|(at, (_, arg))| {
                 let place = self.argument_place(f, st, arg)?;
                 let flat = arg_infos

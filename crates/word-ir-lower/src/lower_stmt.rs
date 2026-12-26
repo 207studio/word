@@ -105,7 +105,6 @@ enum Literal {
 
 fn literal_int_op(op: BinOp, a: i64, b: i64) -> Option<i64> {
     match op {
-        BinOp::Shr => (0..64).contains(&b).then(|| ((a as u64) >> b) as i64),
         BinOp::Add
         | BinOp::Sub
         | BinOp::Mul
@@ -114,7 +113,8 @@ fn literal_int_op(op: BinOp, a: i64, b: i64) -> Option<i64> {
         | BinOp::BitAnd
         | BinOp::BitOr
         | BinOp::BitXor
-        | BinOp::Shl => checked_binop(op, a, b).ok(),
+        | BinOp::Shl
+        | BinOp::Shr => checked_binop(op, a, b).ok(),
         _ => None,
     }
 }
@@ -577,10 +577,7 @@ impl<'a> FnLowerCtx<'a> {
             return Ok(self.emit_const_float(bits, ty));
         }
         if let Some(&v) = self.mod_ctx.consts.ints.get(name) {
-            let ty = match declared.as_ref().map(ir_type_of) {
-                Some(t) if !is_legacy_class(t) => t,
-                _ => IrType::I64,
-            };
+            let ty = declared.as_ref().map_or(IrType::I64, ir_type_of);
             return Ok(self.emit_const_int(v, ty));
         }
         if let Some(s) = self.mod_ctx.consts.get_str(name).map(|s| s.to_string()) {
@@ -685,7 +682,7 @@ impl<'a> FnLowerCtx<'a> {
             if a.is_float() || b.is_float() {
                 return Err("lower: shifts are not defined on floats".to_string());
             }
-            if is_legacy_class(a) {
+            if is_legacy_class(a) && !(op == BinOp::Shr && a == IrType::U8) {
                 IrType::I64
             } else {
                 a
@@ -704,8 +701,7 @@ impl<'a> FnLowerCtx<'a> {
         };
         let res_ty = if compare { IrType::Bool } else { operand };
         let out = self.emit_binop(ir_op, lv, rv, res_ty);
-        let renormalise =
-            is_narrow(operand) && (op == BinOp::Shl || op == BinOp::Shr && operand.is_signed());
+        let renormalise = is_narrow(operand) && op == BinOp::Shl;
         Ok(if renormalise {
             self.emit_cast(out, operand)
         } else {

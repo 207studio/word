@@ -1541,7 +1541,7 @@ fn eval_binop(op: IrBinOp, lhs: i64, rhs: i64) -> Result<i64, String> {
                     rhs
                 ));
             }
-            Ok(((lhs as u64) >> (rhs as u32)) as i64)
+            Ok(lhs >> rhs)
         }
         IrBinOp::Eq => Ok(if lhs == rhs { 1 } else { 0 }),
         IrBinOp::Ne => Ok(if lhs != rhs { 1 } else { 0 }),
@@ -1588,6 +1588,7 @@ fn eval_typed_binop(op: IrBinOp, ty: IrType, lhs: i64, rhs: i64) -> Result<i64, 
         IrBinOp::Mul => a.checked_mul(b).ok_or_else(overflow)?,
         IrBinOp::Div => a.checked_div(b).ok_or_else(overflow)?,
         IrBinOp::Mod => a.checked_rem(b).ok_or_else(overflow)?,
+        IrBinOp::Shr if b < 64 => a >> b,
         IrBinOp::Lt => (a < b) as u64,
         IrBinOp::Le => (a <= b) as u64,
         IrBinOp::Gt => (a > b) as u64,
@@ -1731,6 +1732,42 @@ mod tests {
     }
 
     #[test]
+    fn typed_shr_matches_rust_for_all_ir_shift_counts() {
+        macro_rules! check {
+            ($ty:ident, $values:expr) => {{
+                let ty = IrType::$ty;
+                for value in $values {
+                    for count in 0..64 {
+                        assert_eq!(
+                            eval_typed_binop(IrBinOp::Shr, ty, value as i64, i64::from(count)),
+                            Ok(value.unbounded_shr(count) as i64),
+                            "{ty:?}: {value} >> {count}"
+                        );
+                    }
+                }
+                for count in [-1, 64] {
+                    assert!(
+                        eval_typed_binop(IrBinOp::Shr, ty, 1, count).is_err(),
+                        "{ty:?}: 1 >> {count}"
+                    );
+                }
+            }};
+        }
+
+        check!(I8, i8::MIN..=i8::MAX);
+        check!(U8, u8::MIN..=u8::MAX);
+        check!(I16, [i16::MIN, -3, -1, 0, 1, 0x5aa5, i16::MAX]);
+        check!(U16, [u16::MIN, 1, 1 << 15, 0xa55a, u16::MAX]);
+        check!(I32, [i32::MIN, -3, -1, 0, 1, 0x5aa5_3cc3, i32::MAX]);
+        check!(U32, [u32::MIN, 1, 1 << 31, 0xa55a_c33c, u32::MAX]);
+        check!(
+            I64,
+            [i64::MIN, -3, -1, 0, 1, 0x5aa5_3cc3_f00f_9696, i64::MAX]
+        );
+        check!(U64, [u64::MIN, 1, 1 << 63, 0xa55a_c33c_0ff0_6969, u64::MAX]);
+    }
+
+    #[test]
     fn test_binop_unop_mask_and_edge_cases() {
         assert_eq!(eval_binop(IrBinOp::Add, 3, 4).unwrap(), 7);
         assert!(eval_binop(IrBinOp::Add, i64::MAX, 1).is_err());
@@ -1748,7 +1785,7 @@ mod tests {
         assert_eq!(eval_binop(IrBinOp::BitOr, 0b1100, 0b1010).unwrap(), 0b1110);
         assert_eq!(eval_binop(IrBinOp::BitXor, 0b1100, 0b1010).unwrap(), 0b0110);
         assert_eq!(eval_binop(IrBinOp::Shl, 1, 63).unwrap(), i64::MIN);
-        assert_eq!(eval_binop(IrBinOp::Shr, i64::MIN, 63).unwrap(), 1);
+        assert_eq!(eval_binop(IrBinOp::Shr, i64::MIN, 63).unwrap(), -1);
         assert!(eval_binop(IrBinOp::Shl, 1, 64).is_err());
         assert!(eval_binop(IrBinOp::Shr, 1, -1).is_err());
         assert_eq!(eval_binop(IrBinOp::Eq, 5, 5).unwrap(), 1);

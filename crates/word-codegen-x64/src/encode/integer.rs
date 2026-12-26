@@ -189,7 +189,13 @@ pub(crate) trait Integer: Encode {
             Mul | WrappingMul => self.emit_mul(out, lhs, rhs),
             Shl | Shr => {
                 self.emit_read(out, lhs);
-                let digit = if op == Shl { 4 } else { 5 };
+                let digit = if op == Shl {
+                    4
+                } else if unsigned {
+                    5
+                } else {
+                    7
+                };
                 if let Operand::Imm(v) = rhs {
                     self.emit_group(0xc1, digit, out);
                     self.emit(&[v as u8]);

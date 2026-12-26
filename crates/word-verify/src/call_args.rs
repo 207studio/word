@@ -203,12 +203,13 @@ impl<'a> UnitCx<'_, 'a> {
             }
             _ => None,
         } {
-            let is_mut_param = param.ownership != Ownership::View;
+            let writable = param.ownership != Ownership::View;
+            let writes_back = writable && !self.copies_aggregate(param.ownership, p_ty);
             let arg_has_view = arg_infos[i].is_view || !arg_infos[i].ro_struct_fields.is_empty();
             if arg_has_view {
                 fx.any_view_struct_arg = true;
             }
-            if is_mut_param && arg_has_view {
+            if writable && arg_has_view {
                 self.emit_fn_diag(
                     f,
                     "E_VIEW_MUTATE",
@@ -224,25 +225,22 @@ impl<'a> UnitCx<'_, 'a> {
                 );
             }
             if let Some(arg_path) = field_path(arg) {
-                let mut alias_conflict = false;
-                for (prev_path, prev_mut) in &fx.seen_struct_args {
-                    if paths_overlap(prev_path, &arg_path) && (*prev_mut || is_mut_param) {
-                        alias_conflict = true;
-                        break;
+                if !self.isolated_copy(call.sig, param) {
+                    if fx.seen_struct_args.iter().any(|(path, mutable)| {
+                        paths_overlap(path, &arg_path) && (*mutable || writable)
+                    }) {
+                        self.emit_fn_diag(
+                            f,
+                            "E_ALIAS_CONFLICT",
+                            &arg.span,
+                            format!("mutable struct alias conflict: `{}` aliases another argument passed to `{}`", arg_path, callee),
+                            Some(format!("no mutable aliasing of {}", arg_path)),
+                            format!("mark read-only struct parameters of `{}` as `view` or pass disjoint structs", callee),
+                        );
                     }
+                    fx.seen_struct_args.push((arg_path.clone(), writable));
                 }
-                if alias_conflict {
-                    self.emit_fn_diag(
-                        f,
-                        "E_ALIAS_CONFLICT",
-                        &arg.span,
-                        format!("mutable struct alias conflict: `{}` aliases another argument passed to `{}`", arg_path, callee),
-                        Some(format!("no mutable aliasing of {}", arg_path)),
-                        format!("mark read-only struct parameters of `{}` as `view` or pass disjoint structs", callee),
-                    );
-                }
-                fx.seen_struct_args.push((arg_path.clone(), is_mut_param));
-                if is_mut_param {
+                if writes_back {
                     fx.mutated_struct_args.push((
                         arg_path.clone(),
                         param.name.clone(),
@@ -279,11 +277,11 @@ impl<'a> UnitCx<'_, 'a> {
                     &mut fx.subst,
                 );
                 st.bind_float_fields(&param.name, &arg_infos[i].struct_field_ssas, &mut fx.subst);
-                if is_mut_param {
+                if writes_back {
                     fx.mutated_container_args
                         .push((None, i, p_ty.clone(), arg.span, false));
                 }
-            } else if is_mut_param {
+            } else if writes_back {
                 let key = place_root_var(arg).map(str::to_string);
                 fx.mutated_container_args
                     .push((key, i, p_ty.clone(), arg.span, true));
@@ -356,22 +354,24 @@ impl<'a> UnitCx<'_, 'a> {
             arg,
             p_ty,
         } = *site;
-        if matches!(
-            &p_ty,
-            Type::Enum(_) | Type::Array(_, _) | Type::NamedArray(_, _)
-        ) || self.is_generic_enum(p_ty)
-        {
+        let container = matches!(p_ty, Type::Enum(_) | Type::Array(..) | Type::NamedArray(..))
+            || self.is_generic_enum(p_ty);
+        let writes = if self.copies_aggregate(param.ownership, p_ty) {
+            self.ty_contains_slice_of_slice(p_ty)
+        } else {
+            container && param.ownership != Ownership::View
+        };
+        if writes {
+            let fp = field_path(arg);
+            let is_indexed = fp.is_none();
+            let key = fp.or_else(|| place_root_var(arg).map(str::to_string));
+            fx.mutated_container_args
+                .push((key, i, p_ty.clone(), arg.span, is_indexed));
+        }
+        if container && arg_infos[i].is_view {
+            fx.any_view_enum_arg = true;
             if param.ownership != Ownership::View {
-                let fp = field_path(arg);
-                let is_indexed = fp.is_none();
-                let key = fp.or_else(|| place_root_var(arg).map(str::to_string));
-                fx.mutated_container_args
-                    .push((key, i, p_ty.clone(), arg.span, is_indexed));
-            }
-            if arg_infos[i].is_view {
-                fx.any_view_enum_arg = true;
-                if param.ownership != Ownership::View {
-                    self.emit_fn_diag(
+                self.emit_fn_diag(
                         f,
                         "E_VIEW_MUTATE",
                         &arg.span,
@@ -384,7 +384,6 @@ impl<'a> UnitCx<'_, 'a> {
                         Some(format!("view {}", arg.to_source())),
                         format!("mark parameter `{}` in `{}` as `view`", param.name, callee),
                     );
-                }
             }
         }
     }

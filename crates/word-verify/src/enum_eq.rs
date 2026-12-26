@@ -140,6 +140,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ty => ty,
                 };
                 matches!(p.ownership, Ownership::Copy)
+                    && !self.copies_aggregate(p.ownership, ty)
                     && self.is_payload_enum_ty(ty)
                     && summary.is_none_or(|s| s.mutates_params.contains(i))
             })

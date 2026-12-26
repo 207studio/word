@@ -13,6 +13,9 @@ use word_ir::ir::{
 };
 use word_ir::layout::{is_numeric_literal, mem_width_of, EnumLayout};
 
+mod chain;
+pub(crate) use chain::{box_elements, DropBody};
+
 fn is_diverging_stmt(stmt: &Stmt) -> bool {
     matches!(&stmt.kind, StmtKind::Expr(e) if is_diverging_call(e))
 }
@@ -647,7 +650,12 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     /// Drops the fields (in declaration order) or the active payload behind `ptr`.
-    fn emit_member_drops(&mut self, ptr: ValueId, ty: &Type) -> Result<(), String> {
+    fn emit_member_drops(
+        &mut self,
+        ptr: ValueId,
+        ty: &Type,
+        skip: Option<i64>,
+    ) -> Result<(), String> {
         match ty {
             Type::Struct(name) => {
                 let fields = self
@@ -672,7 +680,7 @@ impl<'a> FnLowerCtx<'a> {
                     .variants
                     .values()
                     .filter_map(|(disc, p)| p.clone().map(|p| (*disc, p)))
-                    .filter(|(_, p)| self.mod_ctx.drops.needs_drop(p))
+                    .filter(|(disc, p)| Some(*disc) != skip && self.mod_ctx.drops.needs_drop(p))
                     .collect();
                 payloads.sort_by_key(|(disc, _)| *disc);
                 if payloads.is_empty() {
@@ -744,18 +752,20 @@ pub(crate) fn lower_drop_fn<'a>(
     id: FuncId,
     ty: &Type,
     crate_name: &str,
-    body: Option<(&'a DropDecl, &'a BodyTypes<'a>)>,
+    body: DropBody<'a>,
     plans: &'a ExitPlans,
     glue: &'a BodyTypes<'a>,
     mod_ctx: &'a mut ModuleLowerCtx,
 ) -> Result<IrFunc, String> {
     let type_name = nominal_name(ty).unwrap_or_default().to_string();
     let size = mod_ctx.layouts.type_size(ty)?;
-    let decl = body.map(|(decl, _)| decl);
-    let types = body.map_or(glue, |(_, types)| types);
-    if decl.is_some() {
-        check_projection_positions(mod_ctx, types, &types.body, false)?;
-    }
+    let (decl, types) = match body {
+        DropBody::Declared(decl, types) => {
+            check_projection_positions(mod_ctx, types, &types.body, false)?;
+            (Some(decl), types)
+        }
+        _ => (None, glue),
+    };
     let mut ctx = FnLowerCtx::new(mod_ctx, types, Type::Unit, IrRetTy::Unit);
     let ptr = ctx.alloc_val(IrType::Ptr);
     let self_name = decl.map_or_else(|| "self".to_string(), |d| d.self_name.clone());
@@ -785,7 +795,12 @@ pub(crate) fn lower_drop_fn<'a>(
         ctx.epilogue = None;
         ctx.vars.clear();
     }
-    ctx.emit_member_drops(ptr, ty)?;
+    if let DropBody::Chain(chain) = body {
+        ctx.checked_mem_type("mem.take", std::slice::from_ref(ty))?;
+        chain.emit(&mut ctx, ptr, size)?;
+    } else {
+        ctx.emit_member_drops(ptr, ty, None)?;
+    }
     ctx.emit_return(None, None);
     ctx.finish(
         id,

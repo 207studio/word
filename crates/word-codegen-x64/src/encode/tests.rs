@@ -31,6 +31,37 @@ fn immediate_widths_preserve_zero_and_sign_extension() {
 }
 
 #[test]
+fn right_shifts_follow_operand_signedness_for_both_count_forms() {
+    use IrType::*;
+
+    let value = Operand::Reg(RAX);
+    for (ty, modrm) in [
+        (I8, 0xf8),
+        (I16, 0xf8),
+        (I32, 0xf8),
+        (I64, 0xf8),
+        (U8, 0xe8),
+        (U16, 0xe8),
+        (U32, 0xe8),
+        (U64, 0xe8),
+        (Usize, 0xe8),
+    ] {
+        let mut code = Bytes::<4>::default();
+        code.emit_binop(IrBinOp::Shr, ty, value, value, Operand::Imm(3))
+            .unwrap();
+        assert_eq!(code.0, [0x48, 0xc1, modrm, 3], "{ty:?} immediate");
+        code.0.clear();
+        code.emit_binop(IrBinOp::Shr, ty, value, value, Operand::Reg(RDX))
+            .unwrap();
+        assert_eq!(
+            code.0,
+            [0x48, 0x89, 0xd1, 0x48, 0xd3, modrm],
+            "{ty:?} register"
+        );
+    }
+}
+
+#[test]
 fn stack_operands_follow_the_frame_base() {
     let mut rbp = Bytes::<5>::default();
     let mut rsp = Bytes::<4>::default();

@@ -388,6 +388,77 @@ fn a_nonnegative_mask_bounds_the_result_for_any_other_operand() {
 }
 
 #[test]
+fn constant_shifts_preserve_the_typed_left_operand() {
+    for width in [8, 16, 32, 64] {
+        for (prefix, value, expected) in [("i", -9, -5), ("u", 255, 127)] {
+            let ty = format!("{prefix}{width}");
+            ok(&format!(
+                "const A: {ty} = {value}; const B: {ty} = A >> 1;
+                fn f() -> {ty} ens ret == {expected} {{ ret B }}"
+            ));
+            rejects(
+                &format!("const A: {ty} = {value}; const B: {ty} = A >> {width};"),
+                "E_SHIFT_OVERFLOW",
+            );
+        }
+        let x = 1i128 << (width - 2);
+        ok(&format!(
+            "const A: i{width} = {x}; const B: i{width} = (A << 1) >> 1;
+            fn f() -> i{width} ens ret == -{x} {{ ret B }}"
+        ));
+    }
+}
+
+#[test]
+fn shifted_byte_constants_feed_typed_wrapping_arithmetic() {
+    ok("const C: u8 = 2;
+        fn f() -> i64 ens ret == 0 {
+            ret (wrapping_add(C >> 1, 65535 as u16) >> 1) as i64;
+        }
+        fn g() -> i64 ens ret == -16384 {
+            ret (wrapping_add(C >> 1, 32767 as i16) >> 1) as i64;
+        }");
+    rejects(
+        "const C: u8 = 2;
+        fn g() -> i64 ens ret == 16384 {
+            ret (wrapping_add(C >> 1, 32767 as i16) >> 1) as i64;
+        }",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn right_shift_preserves_sign_and_obeys_the_operand_width() {
+    for width in [8, 16, 32, 64] {
+        let k = width - 1;
+        let min = -(1i128 << (width - 2));
+        let max = (1i128 << (width - 2)) - 1;
+        ok(&format!(
+            "fn f(x: i{width}) -> i{width} ens ret >= {min} && ret <= {max} {{ ret x >> 1 }}"
+        ));
+        ok(&format!(
+            "fn f(x: i{width}) -> i{width} req x < 0 ens ret == -1 {{ ret x >> {k} }}"
+        ));
+        ok(&format!("fn f(x: i{width}, k: i64) -> i{width} req x < 0 && k >= 0 && k < {width} ens ret < 0 && ret >= x {{ ret x >> k }}"));
+        ok(&format!(
+            "fn f(x: u{width}) -> u{width} ens ret <= 1 {{ ret x >> {k} }}"
+        ));
+        for sign in ["i", "u"] {
+            rejects(
+                &format!("fn f(x: {sign}{width}) -> {sign}{width} {{ ret x >> {width} }}"),
+                "E_SHIFT_OVERFLOW",
+            );
+        }
+        for (x, expected) in [(-8, -4), (-1, -1), (-9, -5)] {
+            ok(&format!(
+                "fn f(x: i{width}) -> i{width} req x == {x} ens ret == {expected} {{ ret x >> 1 }}"
+            ));
+            ok(&format!("const A: i{width} = {x} >> 1; fn f() -> i{width} ens ret == {expected} {{ ret A }}"));
+        }
+    }
+}
+
+#[test]
 fn a_right_shift_of_a_nonnegative_value_is_a_quotient() {
     ok("fn f(x: i64) -> i64 req x >= 0 ens ret == x / 8 { ret x >> 3 }");
     ok("fn f(x: i64) -> i64 req x >= 0 ens ret == x { ret x >> 0 }");
@@ -475,12 +546,12 @@ fn a_contract_left_shift_is_exact_only_when_it_fits() {
 }
 
 #[test]
-fn a_contract_right_shift_needs_a_nonnegative_operand_unless_the_body_computed_it() {
+fn signed_contract_right_shift_rounds_down_instead_of_towards_zero() {
     ok("fn f(x: i64) -> i64 ens ret == x >> 3 { ret x >> 3 }");
     ok("fn f(x: i64) -> i64 req x >= 0 ens ret == x >> 3 { ret x / 8 }");
     rejects(
         "fn f(x: i64) -> i64 ens ret == x >> 3 { ret x / 8 }",
-        "E_CONTRACT_UNDECIDABLE",
+        "E_POSTCOND_FAIL",
     );
 }
 
@@ -558,10 +629,10 @@ fn an_invariant_that_stops_translating_inside_the_loop_is_reported_not_assumed()
 }
 
 #[test]
-fn a_termination_measure_that_stops_translating_is_reported_not_skipped() {
+fn a_signed_right_shift_measure_must_strictly_decrease() {
     let src = "fn wild() -> i64 { ret 5 }
                fn f() { let n = wild(); while (n >> 1) > 0 dec n >> 1 { n = wild(); } }";
-    assert_eq!(codes(src), ["E_CONTRACT_UNDECIDABLE"]);
+    assert_eq!(codes(src), ["E_LOOP_NO_PROGRESS"]);
 }
 
 #[test]
@@ -836,17 +907,15 @@ fn every_bit_bound_holds_for_every_eight_bit_pair() {
 }
 
 #[test]
-fn every_shift_bound_holds_for_every_nonnegative_eight_bit_value() {
-    for x in UNSIGNED {
+fn every_shift_bound_holds_for_every_signed_and_unsigned_eight_bit_value() {
+    for x in -128i128..=255 {
         for k in 0..8u32 {
-            let t = i128::from((x as u64) >> k);
+            let t = x.div_euclid(1 << k);
             let bounds = shr_bounds(&lit(t), &lit(x), Some(k));
-            assert_eq!(bounds.len(), 3);
+            assert_eq!(bounds.len(), 2);
             assert!(bounds.iter().all(holds), "{x} >> {k}");
             let off = shr_bounds(&lit(t + 1), &lit(x), Some(k));
             assert!(!off.iter().all(holds), "{x} >> {k} admits {}", t + 1);
-            let symbolic = shr_bounds(&lit(t), &lit(x), None);
-            assert!(symbolic.iter().all(holds));
         }
     }
 }

@@ -863,7 +863,6 @@ mod tests {
                         fields: vec!["inner".to_string(), "tag".to_string()],
                         value: int(9),
                     }),
-                    // Call helper taking Outer by pointer (mutates o.inner.x: 10 -> 15)
                     st(StmtKind::Expr(call("bump", vec![var("o")]))),
                     // Match explicit enum discriminant (Status::NotFound = 104, Status::Err = -5)
                     st(StmtKind::Let {
@@ -878,8 +877,6 @@ mod tests {
                             payload: None,
                         }),
                     }),
-                    // o.inner.x (15) + o.inner.tag (9) + o.label.len (2) + o.buf[3] (2) + (e - 100 = 4) + Status::Err (-5)
-                    // = 15 + 9 + 2 + 2 + 4 - 5 = 27
                     st(StmtKind::Return(bin(
                         BinOp::Add,
                         bin(
@@ -974,6 +971,10 @@ mod tests {
             span: sp(),
         });
 
+        assert_eq!(run_linux_x64(&prog).0, 22);
+        assert_eq!(run_wasm32(&prog), 22);
+
+        prog.functions[0].params[0].ownership = Ownership::Inout;
         assert_eq!(run_linux_x64(&prog).0, 27);
         assert_eq!(run_wasm32(&prog), 27);
     }

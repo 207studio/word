@@ -141,3 +141,26 @@ fn destructuring_transfers_owned_payloads_through_continue_and_return() {
 fn indexed_fields_preserve_adjacent_values_in_a_vector_projection() {
     Fixture::new("projected_fields").check_backends();
 }
+
+#[test]
+fn only_inout_writes_reach_the_callers_array_and_struct() {
+    Fixture::new("aggregate_copy").check_backends();
+}
+
+#[test]
+fn right_shifts_use_the_signedness_of_the_left_operand() {
+    Fixture::new("typed_shifts").check_backends();
+}
+
+#[test]
+fn removing_growing_and_reinserting_a_vector_twice_preserves_both_values() {
+    let fixture = Fixture::new("map_reinsert");
+    fixture.wordc(&["verify"], 0);
+    fixture.check_backends();
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn single_link_box_chains_drop_on_the_native_stack() {
+    Fixture::new("box_chains").native(0, 1);
+}

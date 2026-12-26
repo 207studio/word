@@ -1318,7 +1318,7 @@ fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
     assert!(body
         .windows(2)
         .any(|p| p[0] & 0xFFE0_FC1F == 0xEB00_001F && p[1] >> 24 == 0x54));
-    assert!(body.iter().any(|w| w & 0xFFE0_FC00 == 0xCA40_4400));
+    assert!(body.iter().any(|w| w & 0xFFE0_FC00 == 0xCA80_4400));
     assert!(body.iter().any(|w| w & 0xFFFF_FC00 == 0x9100_0400));
     let madd = *body
         .iter()

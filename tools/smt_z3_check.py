@@ -83,6 +83,7 @@ class Script:
     assertions: list
     sorts: list
     logic: str = ""
+    signed: set = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -248,7 +249,7 @@ def compile_term(node, env):
         require(sorts == ["Array", "Int"])
         array, key = parts
         return "Int", lambda v: array(v)(key(v))
-    if op in ("bvxor", "bvand", "bvshl", "bvlshr", "bvult", "bvule"):
+    if op in ("bvxor", "bvand", "bvshl", "bvlshr", "bvashr", "bvult", "bvule"):
         width = sorts[0]
         require(isinstance(width, int) and sorts == [width, width])
         left, right = parts
@@ -259,6 +260,15 @@ def compile_term(node, env):
                 amount = right(v)
                 return 0 if amount >= width else (left(v) << amount) & ((1 << width) - 1)
             return width, shift
+        if op == "bvashr":
+            sign = 1 << (width - 1)
+            mask = (1 << width) - 1
+
+            def arithmetic_shift(v):
+                signed = (left(v) ^ sign) - sign
+                return (signed >> right(v)) & mask
+
+            return width, arithmetic_shift
         operation = {"bvxor": operator.xor, "bvand": operator.and_, "bvlshr": operator.rshift}[op]
         return width, lambda v: operation(left(v), right(v))
     if op == "not":
@@ -485,6 +495,14 @@ def read_rows(rows, analysis):
                     raise SmtError("declarations do not match row variables")
                 if any((sort != "Int") != (script.logic == "QF_BV") for sort in script.sorts):
                     raise SmtError("declaration sort does not match logic")
+                if script.logic == "QF_BV" and "word" in row:
+                    params = row["word"].partition(")")[0]
+                    for name, width in zip(row["vars"], script.sorts):
+                        decl = re.search(rf"\b{re.escape(name)}\s*:\s*([iu]){width}\b", params)
+                        if not decl:
+                            raise SmtError(f"WORD parameter {name} does not match BitVec {width}")
+                        if decl[1] == "i":
+                            script.signed.add(name)
             except SmtError as error:
                 analysis.fail(row, "EXPORT_ERROR", f"independent reader: {error}")
                 script = None
@@ -492,19 +510,30 @@ def read_rows(rows, analysis):
     return scripts
 
 
-def model_values(row):
-    return tuple(row["model"][name] for name in row["vars"])
+def model_values(row, script):
+    values = []
+    for name, sort in zip(row["vars"], script.sorts):
+        value = row["model"][name]
+        if sort != "Int":
+            lower = -(1 << (sort - 1)) if name in script.signed else 0
+            if not lower <= value < lower + (1 << sort):
+                return None
+            value %= 1 << sort
+        values.append(value)
+    return tuple(values)
 
 
 def check_models(rows, scripts, analysis):
+    models = []
     for row, script in zip(rows, scripts):
         if script is None or row["result"] != "sat":
             continue
         analysis.models += 1
-        values = model_values(row)
-        if any(sort != "Int" and not 0 <= v < 1 << sort for v, sort in zip(values, script.sorts)):
-            analysis.fail(row, "P0 MODEL_INVALID", "unsigned model value outside bit-vector range")
+        values = model_values(row, script)
+        if values is None:
+            analysis.fail(row, "P0 MODEL_INVALID", "model value outside declared integer range")
             continue
+        models.append((row, script, values))
         false = [i for i, holds in enumerate(script.assertions) if holds(values) is not True]
         if false:
             analysis.fail(
@@ -512,6 +541,7 @@ def check_models(rows, scripts, analysis):
                 f"word-smt=sat independent-evaluator: assertion(s) {false} false under "
                 f"model {json.dumps(row['model'], sort_keys=True)}",
             )
+    return models
 
 
 def find_point(script):
@@ -585,12 +615,11 @@ def z3_solver(path, timeout):
     return solve
 
 
-def check_z3(rows, scripts, solve, jobs, analysis):
+def check_z3(rows, models, solve, jobs, analysis):
     asked = [row for row in rows if row["smtlib2"] is not None]
     pinned = [
-        (row, pin_model(row["smtlib2"], script, model_values(row)))
-        for row, script in zip(rows, scripts)
-        if script is not None and row["result"] == "sat"
+        (row, pin_model(row["smtlib2"], script, values))
+        for row, script, values in models
     ]
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         main_answers = list(pool.map(solve, [row["smtlib2"] for row in asked]))
@@ -619,10 +648,10 @@ def check_z3(rows, scripts, solve, jobs, analysis):
 def analyse(rows, solve, jobs):
     analysis = Analysis()
     scripts = read_rows(rows, analysis)
-    check_models(rows, scripts, analysis)
+    models = check_models(rows, scripts, analysis)
     check_exhaustive(rows, scripts, analysis)
     if solve is not None:
-        check_z3(rows, scripts, solve, jobs, analysis)
+        check_z3(rows, models, solve, jobs, analysis)
     for row in rows:
         if row["family"] in THEORIES:
             if row["result"] == "unknown":
@@ -817,6 +846,19 @@ def self_test_evaluator():
     )
     for point in itertools.product(range(-1, 4), repeat=2):
         passed += expect(truth(nest, point) == nested(*point), f"nested boolean at {point}")
+    for width in (8, 16, 32, 64):
+        modulus = 1 << width
+        for op in ("bvashr", "bvlshr"):
+            script = read_script(
+                "".join(f"(declare-const {var} (_ BitVec {width}))" for var in ("x", "k", "y"))
+                + f"(assert (= ({op} x k) y))(check-sat)"
+            )
+            for x in (-8, -9, -1, -modulus // 2, 0, modulus // 2 - 1):
+                value = x if op == "bvashr" else x % modulus
+                for k in range(width + 1):
+                    expected = value // (1 << k) % modulus
+                    passed += expect(script.assertions[0]((x % modulus, k, expected)),
+                                     f"{op} {width}: {x} >> {k}")
     cases = [
         ("(declare-const v.x Int)(assert (= (* v.x v.x) 81))(check-sat)", (-9,), (8,)),
         (
@@ -934,6 +976,21 @@ def self_test_faults():
         passed += expect(codes(rejected, stub("sat")) == ["P0 FALSE_UNSAT"], f"{logic} false unsat")
         passed += expect(codes(rejected, stub("unknown")) == ["Z3_UNDECIDED"], f"{logic} Z3 unknown")
         passed += expect(codes(dict(row, model={"x": 8})) == ["P0 MODEL_INVALID"], f"{logic} witness")
+    for width in (8, 16, 32, 64):
+        bits = (1 << width) - 8
+        for prefix, value, invalid in (("i", -8, bits), ("u", bits, -8)):
+            ty = f"{prefix}{width}"
+            row = fixture("shift_bound", ["x"], "", "sat", {"x": value})
+            row["word"] = f"fn f(x: {ty}) -> {ty} {{ ret x >> 1 }}"
+            row["smtlib2"] = (
+                f"(set-logic QF_BV)(declare-const v.x (_ BitVec {width}))"
+                f"(assert (= v.x #x{bits:0{width // 4}x}))(check-sat)"
+            )
+            passed += expect(codes(row, stub("sat")) == [], f"{ty} model representation")
+            passed += expect(codes(dict(row, model={"x": invalid})) == ["P0 MODEL_INVALID"],
+                             f"{ty} accepted a value outside the declared range")
+            wrong = dict(row, word=row["word"].replace(ty, "i16" if width == 8 else "i8"))
+            passed += expect(codes(wrong) == ["EXPORT_ERROR"], f"{ty} declaration width mismatch")
     diag = {"fn": "f", "code": "E_POSTCOND_FAIL", "cause": "unconfirmed_counterexample"}
     report = {"ok": False, "status": "rejected", "diagnostics": [diag]}
     verdict, model, reason = word_result(honest, 1, report)

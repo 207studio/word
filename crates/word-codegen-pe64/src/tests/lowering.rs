@@ -525,7 +525,7 @@ fn test_all_ir_insts_win64_abi_and_objdump_disassembly() {
     assert!(asm.contains("cmovl"), "missing cmovl in disassembly");
     assert!(asm.contains("cmovg"), "missing cmovg in disassembly");
     assert!(asm.contains("idiv"), "missing idiv in disassembly");
-    assert!(asm.contains("shr"), "missing shr in disassembly");
+    assert!(asm.contains("sar"), "missing sar in disassembly");
     assert!(asm.contains("shl"), "missing shl in disassembly");
 }
 
@@ -588,6 +588,51 @@ fn io_helpers_follow_ir_operand_count() {
     }
 }
 
+fn compile_two_param_func(mut module: IrModule, result: ValueId) -> Vec<u8> {
+    let func = &mut module.functions[0];
+    func.params = (0..2)
+        .map(|id| IrParam::Scalar {
+            name: format!("p{id}"),
+            val: ValueId(id),
+            ty: func.value_types[id as usize],
+        })
+        .collect();
+    func.ret_ty = IrRetTy::Scalar(func.value_types[result.0 as usize]);
+    func.blocks[0].term = Terminator::Return {
+        val: Some(result),
+        len: None,
+    };
+    word_ir::verify_module(&module).unwrap();
+
+    let mut cg = CodegenPe64::new(&module);
+    cg.compile_func(&module.functions[0]).unwrap();
+    cg.code
+}
+
+#[test]
+fn right_shift_uses_lhs_signedness() {
+    use IrType::*;
+    use ValueId as V;
+
+    for (types, modrm) in [([I8, I16, I32, I64], 0xf8), ([U8, U16, U32, U64], 0xe8)] {
+        for ty in types {
+            let shift = Inst::BinOp {
+                dst: V(2),
+                op: IrBinOp::Shr,
+                lhs: V(0),
+                rhs: V(1),
+            };
+            let module = one_block_module(vec![ty, I64, I64], vec![shift]);
+            let code = compile_two_param_func(module, V(2));
+            assert!(
+                code.windows(3)
+                    .any(|w| w[..2] == [0x48, 0xd3] && w[2] & 0xf8 == modrm),
+                "{ty:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn register_alu_shift_and_compare_need_no_local_stack() {
     use ValueId as V;
@@ -619,26 +664,9 @@ fn register_alu_shift_and_compare_need_no_local_stack() {
             },
         ],
     );
-    let func = &mut module.functions[0];
-    func.params = (0..2)
-        .map(|id| IrParam::Scalar {
-            name: format!("p{id}"),
-            val: V(id),
-            ty: IrType::I64,
-        })
-        .collect();
-    func.value_types[5] = IrType::Bool;
-    func.ret_ty = IrRetTy::Scalar(IrType::Bool);
-    func.blocks[0].term = Terminator::Return {
-        val: Some(V(5)),
-        len: None,
-    };
-    word_ir::verify_module(&module).unwrap();
-
-    let mut cg = CodegenPe64::new(&module);
-    cg.compile_func(&module.functions[0]).unwrap();
+    module.functions[0].value_types[5] = IrType::Bool;
     assert_eq!(
-        cg.code,
+        compile_two_param_func(module, V(5)),
         [
             0x53, 0x56, 0x57, 0x48, 0x89, 0xcb, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xdf, 0x48, 0x01,
             0xf7, 0x48, 0x89, 0xfb, 0x48, 0xc1, 0xe3, 0x03, 0x48, 0x39, 0xf3, 0x40, 0x0f, 0x9c,

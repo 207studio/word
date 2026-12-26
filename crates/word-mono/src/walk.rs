@@ -215,16 +215,19 @@ impl Family {
         }
     }
 
-    fn result(self, left: Info, right: Info, literal_left: bool) -> Info {
+    fn result(self, left: Info, right: Info, link: &Link<'_>) -> Info {
         let weak = left.weak && right.weak;
         let (ty, template, weak) = match self {
             Self::Compare | Self::Logic => (Some(Type::Bool), None, false),
-            Self::Shift if literal_left && !weak => (Some(Type::I64), None, false),
-            Self::Shift => (
-                legacy_let(left.ty),
-                bare_param(left.template.as_ref()),
-                weak,
-            ),
+            Self::Shift if link.literal_left && !weak => (Some(Type::I64), None, false),
+            Self::Shift => {
+                let ty = if link.op == BinOp::Shr {
+                    left.ty
+                } else {
+                    legacy_let(left.ty)
+                };
+                (ty, bare_param(left.template.as_ref()), weak)
+            }
             Self::Arithmetic => (
                 arithmetic(&left, &right),
                 joined_template(&left, &right),
@@ -845,7 +848,7 @@ impl Mono<'_> {
                 link.hint = left.ty.clone();
                 right = self.probe(link.rhs, link.hint.as_ref())?;
             }
-            Ok(first.result(left, right, link.literal_left))
+            Ok(first.result(left, right, link))
         } else {
             self.probe(base, hint.as_ref())
         };
@@ -933,7 +936,7 @@ impl Mono<'_> {
                 };
                 left = self.refine_prefix(base, hint, &mut links[..i], start)?;
             }
-            left = family.result(left, right, links[i].literal_left);
+            left = family.result(left, right, &links[i]);
         }
         Ok(left)
     }
@@ -954,7 +957,7 @@ impl Mono<'_> {
                 _ => next_hint(&left, hint),
             };
             let right = self.probe(link.rhs, link.hint.as_ref())?;
-            left = family.result(left, right, link.literal_left);
+            left = family.result(left, right, link);
         }
         Ok(left)
     }

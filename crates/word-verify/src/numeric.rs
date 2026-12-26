@@ -44,7 +44,7 @@ fn fold_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
         BinOp::BitAnd => a & b,
         BinOp::BitOr => a | b,
         BinOp::BitXor => a ^ b,
-        BinOp::Shr => ((a as u64) >> shift?) as i64,
+        BinOp::Shr => a >> shift?,
         BinOp::Shl => {
             let k = shift?;
             let shifted = a.wrapping_shl(k);
@@ -780,7 +780,7 @@ impl<'a> UnitCx<'_, 'a> {
         let ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
             li.ty
                 .clone()
-                .filter(|t| t.is_integer() && *t != Type::U8)
+                .filter(|t| t.is_integer() && (op == BinOp::Shr || *t != Type::U8))
                 .unwrap_or(Type::I64)
         } else {
             self.common_int_type(f, (&li, l), (&ri, r), &expr.span)

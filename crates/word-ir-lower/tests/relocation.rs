@@ -476,9 +476,9 @@ fn cache_and_debug_visibility_follow_each_artifacts_exports() {
 #[test]
 fn float_helpers_are_transitive_and_disappear_with_the_last_use() {
     let store = Store::default();
-    for (cond, expected) in [("true", "1.5\n"), ("false", "")] {
+    for (cond, expected) in [("true", "-1.5\n"), ("false", "")] {
         let src =
-            format!("fn main() -> i64 eff {{io}} {{ if {cond} {{ io.println(1.5); }} ret 0; }}");
+            format!("fn main() -> i64 eff {{io}} {{ if {cond} {{ io.println(-1.5); }} ret 0; }}");
         check(&store, &src, 0, OptLevel::Release);
         let (module, stats) = check(&store, &src, 0, OptLevel::Release);
         warm(stats, 3);
@@ -536,4 +536,28 @@ fn selected_dispatch_only_retains_referenced_bodies() {
             .iter()
             .all(|f| f.is_pub == (f.name == "dispatch")));
     }
+}
+
+#[test]
+fn cached_copy_parameters_and_shifts_keep_value_semantics() {
+    let source = r#"
+        struct P { x: i64 }
+        fn adjust(p: P, b: u8) -> i64 {
+            p.x = p.x >> 1;
+            ret p.x + ((b >> 1) as i64);
+        }
+        fn main() -> i64 {
+            let p = P { x: -8 };
+            let result = adjust(p, 254);
+            ret result + p.x;
+        }
+    "#;
+    let store = Store::default();
+    check(&store, source, 0, OptLevel::Release);
+    let (module, stats) = check(&store, source, 0, OptLevel::Release);
+    warm(stats, 2);
+    assert_eq!(
+        interpret_entry(&module).unwrap().ret,
+        InterpVal::Scalar(115)
+    );
 }

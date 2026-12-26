@@ -954,11 +954,11 @@ fn m2b_reaudit_duplicate_fns_mangling_liskov_copy_eval_order_and_bool_match() {
         r#"
         struct Boxed { x: i64 }
         pub iface Preserve {
-            fn touch(view self, b: Boxed) -> i64
+            fn touch(view self, inout b: Boxed) -> i64
                 ens b.x == old(b.x);
         }
         impl Preserve for i64 {
-            fn touch(view self, b: Boxed) -> i64 {
+            fn touch(view self, inout b: Boxed) -> i64 {
                 b.x = 0;
                 ret 0;
             }
@@ -2170,10 +2170,10 @@ fn test_m2b_gate_v6_regressions() {
         r#"
         struct Boxed { x: i64 }
         iface Keep {
-            fn keep(self) -> i64 ens self == old(self);
+            fn keep(inout self) -> i64 ens self == old(self);
         }
         impl Keep for Boxed {
-            fn keep(self) -> i64 {
+            fn keep(inout self) -> i64 {
                 self.x = self.x + 1;
                 ret 0;
             }
@@ -2326,7 +2326,7 @@ fn test_gate_v7_verify_taint_and_scalar_index_regressions() {
 
     assert_rejected_with(
         r#"
-        fn poison(a: [Slice<u8>; 1]) -> i64 {
+        fn poison(inout a: [Slice<u8>; 1]) -> i64 {
             a[0] = "abc";
             ret 0;
         }

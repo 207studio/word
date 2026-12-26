@@ -34,7 +34,7 @@ pub struct Stats {
 }
 
 pub struct Checked {
-    pub unit: Option<pipeline::CheckedUnit>,
+    pub unit: pipeline::CheckedUnit,
     pub source_map: word_ast::SourceMap,
     pub report: Stats,
     pub unverified: Vec<String>,
@@ -185,7 +185,7 @@ pub fn check_plain(
             eliminated_bounds_checks: report.eliminated_bounds_checks,
             eliminated_div_checks: report.eliminated_div_checks,
         },
-        unit: Some(unit),
+        unit,
         source_map,
         unverified,
         std_used: None,
@@ -254,36 +254,24 @@ pub(crate) fn check_std(
         ));
     }
     crate::ws::release_verification(&mut ws);
-    let mut linked_queries = 0;
-    let unit = if req.artifact != pipeline::ArtifactKind::CheckOnly {
-        match linked_target_program(
-            &ws,
-            "root",
-            req.target,
-            req.artifact,
-            &scheduler,
-            req.use_cache,
-        ) {
-            Ok((mut unit, stats)) => {
-                for r in &results {
-                    unit.roots
-                        .record_crate(&ws.crates[&r.crate_name].resolved_program, r);
-                }
-                linked_queries = stats.fresh_queries;
-                Some(unit)
-            }
-            Err(LinkError::Pkg(e)) => return Err(e.into()),
-            Err(LinkError::Rejected(diagnostics)) => return Err(rejected(diagnostics)),
-        }
-    } else {
-        None
+    let artifact = match req.artifact {
+        pipeline::ArtifactKind::CheckOnly => pipeline::ArtifactKind::build(req.target, false),
+        kind => kind,
     };
+    let (mut unit, stats) =
+        linked_target_program(&ws, "root", req.target, artifact, &scheduler, req.use_cache)
+            .map_err(|error| match error {
+                LinkError::Pkg(e) => e.into(),
+                LinkError::Rejected(diagnostics) => rejected(diagnostics),
+            })?;
+    for r in &results {
+        unit.roots
+            .record_crate(&ws.crates[&r.crate_name].resolved_program, r);
+    }
     let verify_us = t_ver.elapsed().as_micros();
     let mut report = Stats {
-        fresh_queries: linked_queries,
-        hir_fallbacks: unit
-            .as_ref()
-            .map_or(0, pipeline::CheckedUnit::hir_fallbacks),
+        fresh_queries: stats.fresh_queries,
+        hir_fallbacks: unit.hir_fallbacks(),
         ..Stats::default()
     };
     for r in &results {

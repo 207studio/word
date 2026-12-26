@@ -507,12 +507,15 @@ fn merge_scopes(into: &mut Scopes, other: &Scopes) {
     }
 }
 
-fn is_place(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Var(_) => true,
-        ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => is_place(b),
-        _ => false,
+fn place_base(mut e: &Expr) -> &Expr {
+    while let ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) = &e.kind {
+        e = b;
     }
+    e
+}
+
+fn is_place(e: &Expr) -> bool {
+    matches!(place_base(e).kind, ExprKind::Var(_))
 }
 
 pub fn place_path(e: &Expr) -> Option<Vec<String>> {
@@ -1151,6 +1154,17 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
     }
 
+    fn independent_copy(&self, sig: &Sig, p: &Param, ty: &Type) -> bool {
+        p.ownership == Ownership::Copy
+            && sig.projection == Ownership::Copy
+            && (matches!(ty, Type::Array(..) | Type::NamedArray(..))
+                || matches!(ty, Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. }
+                    if self.table.struct_decl(&self.crate_name, n).is_some()
+                        || self.table.enum_decl(&self.crate_name, n).is_some()))
+            && !self.move_only(Some(ty))
+            && !self.table.contains_slice_or_tp(&self.crate_name, ty, 0)
+    }
+
     fn call(&mut self, e: &Expr, callee: &str, type_args: &[Type], args: &[Expr]) -> Val {
         let table = self.table;
         let sig = table.sig(&self.crate_name, callee);
@@ -1170,18 +1184,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             } else {
                 None
             };
-        let mutable_aggregate = sig.params.iter().any(|p| {
-            let eff_ty = match &iface_subst {
-                Some(s) => subst_ty_own(&p.ty, s),
-                None => p.ty.clone(),
-            };
-            !matches!(p.ownership, Ownership::View | Ownership::Inout)
-                && matches!(
-                    eff_ty,
-                    Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
-                )
-                && !table.info.is_move_only(&eff_ty)
-        });
+        let mut mutable_aggregate = false;
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
         let mut any_derived = false;
@@ -1234,10 +1237,6 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Own | Ownership::Copy => Use::Read,
             };
             let v = self.value(arg, mode);
-            if mode == Use::Read {
-                any_from_drop |= v.from_drop;
-            }
-            any_derived |= v.derived;
             if mode == Use::Read
                 && matches!(p.ownership, Ownership::Own | Ownership::Copy)
                 && is_place(arg)
@@ -1246,10 +1245,26 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(arg, Use::Move);
             }
             self.check_lent(&lent);
+            if self.independent_copy(sig, p, &eff_param_ty)
+                && !move_only
+                && !v.derived
+                && !self.move_only(v.ty.as_ref())
+                && !self.is_borrow_call(place_base(arg))
+            {
+                continue;
+            }
+            if mode == Use::Read {
+                any_from_drop |= v.from_drop;
+            }
+            any_derived |= v.derived;
             match p.ownership {
                 Ownership::Inout => self.check_inout_arg(arg),
                 Ownership::View => {}
                 Ownership::Own | Ownership::Copy => {
+                    mutable_aggregate |= matches!(
+                        eff_param_ty,
+                        Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)
+                    ) && !table.info.is_move_only(&eff_param_ty);
                     if matches!(eff_param_ty, Type::Struct(_) | Type::Generic { .. }) && !move_only
                     {
                         if let Some(root) = place_path(arg).and_then(|p| p.first().cloned()) {

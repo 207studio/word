@@ -371,6 +371,28 @@ fn scalar_inout_writes_the_real_place() {
 }
 
 #[test]
+fn aggregate_copy_parameters_isolate_writes_and_inout_forwarding() {
+    let r = ret(r#"
+        struct Point { x: i64 }
+        enum Value { None, Some(i64) }
+        fn set(inout p: Point, inout v: Value) { p.x = 66; v = Value::None; }
+        fn touch(a: [i64; 4], p: Point, v: Value) -> i64 {
+            a[0] = 99;
+            set(p, v);
+            match v { Value::None => { ret a[0] + p.x; } _ => { ret 0; } }
+        }
+        fn main() -> i64 {
+            let a: [i64; 4] = [11; 4];
+            let p = Point { x: 31 };
+            let v = Value::Some(7);
+            if touch(a, p, v) != 165 { ret -1; }
+            match v { Value::Some(n) => { ret a[0] + p.x + n; } _ => { ret -2; } }
+        }
+    "#);
+    assert_eq!(r, 49);
+}
+
+#[test]
 fn inout_of_aggregate_slice_and_forwarded_param() {
     let r = ret(r#"
         struct P { x: i64 }

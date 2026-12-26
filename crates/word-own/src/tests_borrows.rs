@@ -147,6 +147,103 @@ fn a_scalar_passed_by_value_is_copied_before_the_inout_borrow() {
 }
 
 #[test]
+fn aggregate_copies_do_not_alias_neighboring_writes() {
+    expect(
+        &run("struct Point { x: i64 }
+            fn update(a: [i64; 4], inout b: [i64; 4], inout p: Point, q: Point) {
+                b[0] = a[1]; p.x = q.x + 1;
+            }
+            fn f(inout a: [i64; 4], inout p: Point) { update(a, a, p, p) }"),
+        &[],
+        &[],
+    );
+    expect(
+        &run(&format!(
+            "{TEXT} struct Point {{ x: i64 }}
+            fn read(p: Point, view s: Slice<u8>) {{}}
+            fn f(p: Point, t: Text) {{ read(p, t.data) }}"
+        )),
+        &[],
+        &["Text"],
+    );
+}
+
+#[test]
+fn enum_copies_do_not_alias_inout_arguments() {
+    expect(
+        &run("enum Count { Empty, Full(i64) }
+            enum Opt<T> { None, Some(T) }
+            fn update(inout a: Count, b: Count, c: Opt<i64>, inout d: Opt<i64>) {}
+            fn f(inout x: Count, inout y: Opt<i64>) { update(x, x, y, y) }"),
+        &[],
+        &[],
+    );
+}
+
+#[test]
+fn one_enum_place_cannot_be_two_inout_arguments() {
+    expect(
+        &run("enum Count { Empty, Full(i64) }
+            fn update(inout a: Count, inout b: Count) {}
+            fn f(inout x: Count) { update(x, x) }"),
+        &[("E_ALIAS_CONFLICT", 4, "x")],
+        &[],
+    );
+}
+
+#[test]
+fn aggregate_arguments_are_read_in_order() {
+    let write = "fn write(inout a: [i64; 4]) -> i64 { a[0] = 9; ret 0 }
+        fn read(a: [i64; 4], n: i64, b: [i64; 4]) {}
+        fn f(inout a: [i64; 4]) { read(a, write(a), a) }";
+    expect(&run(write), &[("E_ALIAS_CONFLICT", 4, "inout a")], &[]);
+    expect(
+        &run(&write.replace("read(a:", "read(view a:")),
+        &[("E_ALIAS_CONFLICT", 4, "inout a")],
+        &[],
+    );
+    let decl = "struct Point { x: i64 } struct Holder { p: Point, b: Buf }
+        fn finish(h: Holder) -> i64 { ret 0 }";
+    expect(
+        &run(&format!(
+            "{decl} fn pair(p: Point, n: i64) {{}}
+            fn f(h: Holder) {{ pair(h.p, finish(h)) }}"
+        )),
+        &[],
+        &[],
+    );
+    expect(
+        &run(&format!(
+            "{decl} fn pair(n: i64, p: Point) {{}}
+            fn f(h: Holder) {{ pair(finish(h), h.p) }}"
+        )),
+        &[("E_USE_AFTER_MOVE", 4, "h")],
+        &[],
+    );
+}
+
+#[test]
+fn aggregate_borrows_and_slice_storage_still_alias() {
+    let decl = "struct Point { x: i64 } fn project(view p: Point) -> view Point { ret p }";
+    for (mode, arg) in [("view ", "p"), ("inout ", "p"), ("", "project(p)")] {
+        expect(
+            &run(&format!(
+                "{decl} fn edit(inout a: Point, {mode}b: Point) {{ a.x = 9 }}
+                fn f(inout p: Point) {{ edit(p, {arg}) }}"
+            )),
+            &[("E_ALIAS_CONFLICT", 3, "p")],
+            &[],
+        );
+    }
+    expect(
+        &run("struct S { data: Slice<i64> } fn edit(inout a: S, b: S) {}
+            fn f(s: S) { edit(s, s) }"),
+        &[("E_ALIAS_CONFLICT", 3, "s")],
+        &[],
+    );
+}
+
+#[test]
 fn inout_needs_a_mutable_place() {
     expect(&with_mutators("fn f(inout n: i64) {\n inc(n)\n}"), &[], &[]);
     expect(

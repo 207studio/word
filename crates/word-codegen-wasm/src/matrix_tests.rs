@@ -316,9 +316,15 @@ fn binary_and_unary_operators_match_interpreter() {
                     lhs: ValueId(0),
                     rhs: ValueId(1),
                 }];
+                let mut args = pairs(ty);
+                if op == Shr {
+                    let shift = ty.bits() - 1;
+                    let lhs = word_ir::canonical_int((1 << shift) | 1, ty);
+                    args.push(vec![lhs, i64::from(shift)]);
+                }
                 cases.push(Case {
                     func: func(&[ty, ty], &[out], out, insts, false),
-                    args: pairs(ty),
+                    args,
                     float_result: out.is_float().then_some(out),
                 });
             }

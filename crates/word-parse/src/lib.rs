@@ -272,6 +272,34 @@ mod tests {
     }
 
     #[test]
+    fn alias_bound_preserves_signed_shift_width() {
+        let p = parse(
+            "const A: i8 = 64; const B: i8 = (A << 1) >> 1;
+             type T = i8 { v >= B } fn f(x: T) {}",
+        )
+        .unwrap();
+        let pred = p.functions[0].params[0].refinement.as_ref().unwrap();
+        let ExprKind::BinOp(BinOp::Ge, _, bound) = &pred.kind else {
+            panic!()
+        };
+        assert_eq!(int(&bound.kind), -64);
+    }
+
+    #[test]
+    fn folded_shifts_respect_promotion_and_literal_cache_limits() {
+        let out = folded(
+            &["const A: u8 = 255; const B: u8 = A >> 8;
+               const C: i64 = A << 8; const D: u64 = 1 << 63;
+               const E: i8 = (64 << 1) >> 1;"],
+            &BTreeMap::new(),
+        );
+        assert!(!out.contains_key("B"));
+        assert_eq!(int(&out["C"]), 65_280);
+        assert!(!out.contains_key("D"));
+        assert_eq!(int(&out["E"]), 64);
+    }
+
+    #[test]
     fn alias_const_casts_fold_or_fail_closed() {
         let p = parse("const N: i64 = 10.9 as i64 type T = i64 { v < N } fn f(N: i64, x: T) {}")
             .unwrap();

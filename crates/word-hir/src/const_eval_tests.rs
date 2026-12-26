@@ -117,6 +117,25 @@ fn every_nested_operator_pair_folds_in_f32() {
 }
 
 #[test]
+fn shifts_use_the_named_operand_width_at_each_step() {
+    let folded = eval_program_consts(&parse("const A: i8 = 64; const B: i8 = (A << 1) >> 1;"));
+    assert_eq!(folded.get_i64("", "B"), Some(-64));
+    assert_eq!(fold("i8", "(64 << 1) >> 1"), int(64));
+}
+
+#[test]
+fn byte_shifts_use_the_local_declaration_and_promote_left_shifts() {
+    let mut program = parse("const A: u8 = 255; const B: u8 = A >> 8; const C: i64 = A << 8;");
+    for decl in &mut program.consts {
+        decl.crate_name = "bytes".into();
+    }
+    program.consts.extend(parse("const A: i64 = 1;").consts);
+    let folded = eval_program_consts(&program);
+    assert_eq!(folded.get_i64("", "bytes::B"), None);
+    assert_eq!(folded.get_i64("", "bytes::C"), Some(65280));
+}
+
+#[test]
 fn integer_casts_see_the_f32_value() {
     assert_eq!(fold("i64", "(A * B) as i64"), int(7));
     assert_eq!(fold("i64", "-(A * B) as i64"), int(-7));

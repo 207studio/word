@@ -71,6 +71,7 @@ pub use cap::{
     CrateCapPolicy, CrateEffectAudit, EffectAuditReport, EffectBudgetViolation,
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
+pub use termination::has_recursive_calls;
 pub use unit::UnitScheduler;
 
 use crate::names::{in_source_terms, in_source_witness};

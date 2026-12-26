@@ -530,6 +530,73 @@ fn verified_single_file_uses_the_linked_c_definition() {
     wordc(&t.0, &build)
         .assert(2)
         .has("does not match its export");
+    for args in [&["verify"][..], &["run", "--interp"]] {
+        for cached in [false, true, true] {
+            let mut command = args.to_vec();
+            command.extend(["main.word", "--target=linux-x64", "--format=agent"]);
+            if !cached {
+                command.push("--no-cache");
+            }
+            wordc(&t.0, &command)
+                .assert(2)
+                .has("does not match its export");
+        }
+    }
+}
+
+#[test]
+fn a_call_cycle_visible_only_after_linking_rejects_every_single_file_command() {
+    let t = Temp::new("linked_cycle");
+    t.write(
+        "std/word-std/Word.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    let manifest = "kind = \"lib\"\nallowed_effects = [\"ffi\"]\n";
+    t.crate_files(
+        "std/word-std/",
+        "std-util",
+        manifest,
+        r#"extern "C" { fn step(n: i64) -> i64 eff {ffi}; }
+           pub extern "C" fn next(n: i64) -> i64 eff {ffi} { ret step(n); }
+           pub fn start() -> i64 eff {ffi} { ret next(1); }"#,
+    );
+    t.crate_files(
+        "std/word-std/",
+        "std-other",
+        manifest,
+        r#"extern "C" { fn next(n: i64) -> i64 eff {ffi}; }
+           pub extern "C" fn step(n: i64) -> i64 eff {ffi} {
+               if n == 0 { ret 42; }
+               ret next(0);
+           }
+           pub fn finish() -> i64 { ret 0; }"#,
+    );
+    t.write(
+        "main.word",
+        "use std_util::start;
+         use std_other::finish;
+         fn main() -> i64 eff {ffi} { ret start() ^ finish(); }",
+    );
+    let mut expected = None;
+    for args in [
+        &["verify"][..],
+        &["run", "--interp"],
+        &["build", "--release"],
+    ] {
+        let mut cmd = args.to_vec();
+        cmd.extend(["main.word", "--target=macos-arm64", "--format=agent"]);
+        let result = wordc(&t.0, &cmd);
+        result
+            .assert(1)
+            .has("E_RECURSION_NON_TOTAL")
+            .has("\"fn\": \"step\"")
+            .has("\"fn\": \"next\"");
+        let (_, diagnostics) = result.out.split_once("\"diagnostics\": ").unwrap();
+        assert_eq!(
+            expected.get_or_insert_with(|| diagnostics.to_owned()),
+            diagnostics
+        );
+    }
 }
 
 #[test]
@@ -1093,6 +1160,19 @@ fn assert_trust(t: &Temp, source: &str, names: &[&str]) {
 fn proof_banners_name_exactly_what_the_proof_trusts() {
     let t = Temp::new("trust");
     assert_trust(&t, PURE_MAIN, &[]);
+    assert_trust(
+        &t,
+        "fn count(n: i64) -> i64 req n >= 0 dec n { if n == 0 { ret 0; } ret count(n - 1); }
+         fn main() -> i64 { ret count(12); }",
+        &["stack_bound"],
+    );
+    assert_trust(
+        &t,
+        "fn left(n: i64) -> i64 req n >= 0 dec n { if n == 0 { ret 0; } ret right(n - 1); }
+         fn right(n: i64) -> i64 req n >= 0 dec n { if n == 0 { ret 0; } ret left(n - 1); }
+         fn main() -> i64 { ret left(12); }",
+        &["stack_bound"],
+    );
     assert_trust(&t, &format!("{ROUNDTRIP}\n{PURE_MAIN}"), &["raw_mem"]);
     assert_trust(&t, "fn main() -> i64 {\n  rt.trap()\n}\n", &["rt.trap"]);
     assert_trust(
@@ -1115,6 +1195,51 @@ fn proof_banners_name_exactly_what_the_proof_trusts() {
     wordc(&t.0, &["verify", "t.word", "--format=agent", "--no-cache"])
         .assert(0)
         .has("\"code\": \"W_UNVERIFIED_GENERIC\"");
+}
+
+#[test]
+fn verifying_a_std_file_checks_the_same_linked_tuples_as_build_and_run() {
+    let t = Temp::new("linked_tuples");
+    fake_std(&t);
+    t.write(
+        "app/main.word",
+        "use std_util::twice
+         enum Update { Put(i64, i64), Clear }
+         struct Point { x: i64, y: i64 }
+         struct State { point: Point }
+         fn set(inout p: Point, own change: Update) {
+             match change {
+                 Update::Put(x, y) => { p.x = x; p.y = y; }
+                 Update::Clear => { p.x = 0; p.y = 0; }
+             }
+         }
+         fn values() -> (i64, i64, i64) { ret (twice(21), 7, 9); }
+         fn main() -> i64 {
+             let state = State { point: Point { x: 0, y: 0 } };
+             let (n, x, y) = values();
+             set(state.point, Update::Put(x, y));
+             if state.point.x != 7 || state.point.y != 9 { ret 1; }
+             ret n;
+         }",
+    );
+    let app = t.0.join("app");
+    wordc(&app, &["verify", "main.word", "--target=wasm32"]).assert(0);
+    wordc(
+        &app,
+        &[
+            "build",
+            "main.word",
+            "--target=wasm32",
+            "--release",
+            "--format=agent",
+            "-o",
+            "out.wasm",
+        ],
+    )
+    .assert(0)
+    .has("\"fresh_queries\": 0")
+    .has("\"hir_fallbacks\": 0");
+    wordc(&app, &["run", "--interp", "main.word", "--no-cache"]).assert(42);
 }
 
 #[test]

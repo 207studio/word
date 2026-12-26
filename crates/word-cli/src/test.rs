@@ -214,11 +214,7 @@ impl Options<'_> {
         };
         report.trust = report.trust.union(checked.trust);
         if let Some(suite) = suite {
-            suite.run(
-                checked.unit.as_ref().expect("linked test suite"),
-                self,
-                report,
-            )?;
+            suite.run(&checked.unit, self, report)?;
         }
         Ok(())
     }

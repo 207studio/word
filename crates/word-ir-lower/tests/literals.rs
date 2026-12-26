@@ -54,7 +54,7 @@ const LIT1_VECTORS: &[(&str, &str, i64)] = &[
     ("u64", "min(0 - 1, 3) + 1", 0),
     ("u64", "wrapping_sub(0 - 1, 0 - 2)", 1),
     ("i64", "(2 << 7) % 3", 1),
-    ("i64", "(0 - 8) >> 62", 3),
+    ("i64", "(0 - 8) >> 62", -1),
     ("i64", "(0 - 7) % 4", -3),
     ("i64", "max(0 - 4, 0 - 9)", -4),
     ("i64", "sat_sub(3, 5)", 0),
@@ -195,6 +195,20 @@ fn literal_operand_is_finished_before_it_meets_a_typed_operand() {
 fn u8_operands_meet_literals_in_i64() {
     assert_eq!(main_i64("let x: u8 = 200; ret x + (1 << 9) % 300;"), 412);
     assert_eq!(main_i64("let x: u8 = 44; if x == 300 { ret 1; } ret 0;"), 0);
+}
+
+#[test]
+fn shifted_byte_constants_and_parameters_keep_the_same_type() {
+    assert_eq!(
+        run("const C: u8 = 2;
+             fn f(x: u8) -> i64 { ret (wrapping_add(x >> 1, 32767 as i16) >> 1) as i64; }
+             fn main() -> i64 {
+                 let y: u64 = 1;
+                 if (C >> 1) != y || f(C) != -16384 { ret 0; }
+                 ret (wrapping_add(C >> 1, 32767 as i16) >> 1) as i64;
+             }"),
+        -16384
+    );
 }
 
 #[test]

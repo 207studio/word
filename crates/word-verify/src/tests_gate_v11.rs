@@ -125,12 +125,16 @@ fn a_hand_written_bottom_exit_shape_keeps_ordinary_loop_rules() {
 }
 
 #[test]
-fn a_callee_reassigning_a_payload_enum_parameter_invalidates_the_callers_facts() {
+fn a_callee_reassigning_a_payload_enum_parameter_preserves_the_callers_facts() {
+    assert_ok(&m(
+        "fn update(x: M) req x == M::A(1) ens x == M::A(1) { x = M::B; }",
+    ));
     let set = "fn set(x: M) { x = M::B; }\nfn fwd(x: M) { set(x); }\n";
     for call in ["set", "fwd"] {
-        assert_rejects(&m(&format!("{set}fn f() -> i64 ens ret == 0 {{ let x = M::A(1); {call}(x); if x == M::A(1) {{ ret 0; }} ret 1; }}")), "E_POSTCOND_FAIL");
-        assert_rejects(&m(&format!("{set}fn f() -> i64 ens ret == 0 {{ let x = M::A(1); let i: i64 = 0; while i < 2 inv i >= 0 && i <= 2 dec 2 - i {{ {call}(x); i = i + 1; }} if x == M::A(1) {{ ret 0; }} ret 1; }}")), "E_POSTCOND_FAIL");
+        assert_ok(&m(&format!("{set}fn f() -> i64 ens ret == 0 {{ let x = M::A(1); {call}(x); if x == M::A(1) {{ ret 0; }} ret 1; }}")));
+        assert_ok(&m(&format!("{set}fn f() -> i64 ens ret == 0 {{ let x = M::A(1); let i: i64 = 0; while i < 2 inv i >= 0 && i <= 2 dec 2 - i {{ {call}(x); i = i + 1; }} if x == M::A(1) {{ ret 0; }} ret 1; }}")));
     }
+    assert_rejects(&m("fn set(inout x: M) { x = M::B; } fn f() -> i64 ens ret == 0 { let x = M::A(1); set(x); if x == M::A(1) { ret 0; } ret 1; }"), "E_POSTCOND_FAIL");
     assert_ok(&m("fn look(x: M) -> i64 { ret 0; }\nfn f() -> i64 ens ret == 0 { let x = M::A(1); let r = look(x); if x == M::A(1) { ret 0; } ret 1; }"));
 }
 
@@ -141,13 +145,19 @@ fn a_stack_slice_cannot_reach_caller_storage_through_any_store() {
     let s = "slice.from_array(v, 0, 1)";
     for f in [
         format!("fn p(h: H) {{ {v}h = H {{ s: {s} }}; }}"),
-        format!("fn p(inout h: H) {{ {v}h = H {{ s: {s} }}; }}"),
         format!("fn p(h: H) {{ {v}let g = H {{ s: {s} }}; h = g; }}"),
         format!("fn p(e: E, c: bool) {{ {v}if c {{ e = E::Z({s}); }} }}"),
         format!("fn p(o: O) {{ {v}let i: i64 = 0; while i < 1 inv i >= 0 && i <= 1 dec 1 - i {{ o = O {{ h: H {{ s: {s} }} }}; i = i + 1; }} }}"),
         format!("fn p(o: O) {{ {v}o.h.s = {s}; }}"),
-        format!("fn p(inout x: Slice<i64>) {{ {v}x = {s}; }}"),
         format!("fn p<T>(h: T, x: T) {{ h = x; }}\nfn q(h: H) {{ {v}let g = H {{ s: {s} }}; p(h, g); }}"),
+    ] {
+        assert_ok(&format!("{types}{f}"));
+    }
+    for f in [
+        format!("fn p(inout h: H) {{ {v}h = H {{ s: {s} }}; }}"),
+        format!("fn p(inout o: O) {{ {v}o.h.s = {s}; }}"),
+        format!("fn p(inout x: Slice<i64>) {{ {v}x = {s}; }}"),
+        format!("fn p(h: H) -> H {{ {v}h.s = {s}; ret h; }}"),
     ] {
         assert_rejects(&format!("{types}{f}"), "E_STACK_ESCAPE");
     }
@@ -265,13 +275,16 @@ fn unexpanded_fields_never_keep_facts_across_a_write() {
     assert_ok(&format!(
         "{types}fn f(inout s: S0) ens {deep} == 5 {{ {deep} = 5; }}"
     ));
+    assert_ok(&format!("{types}fn f(s: S0) {claim} {{ {deep} = 9; }}"));
+    assert_ok(&format!(
+        "{types}fn g(s: S0) {{ {deep} = 9; }}\nfn f(s: S0) {claim} {{ g(s); }}"
+    ));
     for f in [
         format!("fn f(inout s: S0, t: S0) {claim} {{ s = t; }}"),
         format!("fn f(inout s: S0, t: S0) {claim} {{ s.a.a = t.a.a; }}"),
         format!("fn f(inout s: S0, t: S0, c: bool) {claim} {{ if c {{ s.a = t.a; }} }}"),
         format!("fn f(inout s: S0, t: S0) {claim} {{ let i: i64 = 0; while i < 2 inv i >= 0 && i <= 2 dec 2 - i {{ s.a = t.a; i = i + 1; }} }}"),
         format!("fn g(inout s: S0) {{ {deep} = 9; }}\nfn f(inout s: S0) {claim} {{ g(s); }}"),
-        format!("fn g(s: S0) {{ {deep} = 9; }}\nfn f(s: S0) {claim} {{ g(s); }}"),
         format!("fn g(p: S0) req p{path} == 1 {{ }}\nfn f(p: S0, s: S0) req p{path} == 1 {{ g(s); }}", path = ".a".repeat(13)),
     ] {
         let diags = verify_src(&format!("{types}{f}"));

@@ -118,25 +118,28 @@ fn recursive_members_are_one_scheduled_and_validated_group() {
 }
 
 #[test]
-fn same_signature_memory_mutations_reject_cached_callers() {
-    for (callee, caller, original, mutation) in [
+fn only_caller_visible_memory_mutations_invalidate_cached_callers() {
+    for (callee, caller, original, mutation, visible) in [
         (
             "fn a(x: [i64; 2]) { }",
             "fn b() -> i64 ens ret == 1 { let xs: [i64; 2] = [1, 2]; a(xs); ret xs[0] }",
             "",
             "x[0] = 9",
+            false,
         ),
         (
             "fn a(p: i64) eff { mem, raw_mem } { }",
             "fn b(p: i64) eff { mem, raw_mem } { a(p); mem.free(p, 8) }",
             "",
             "mem.free(p, 8)",
+            true,
         ),
         (
             "fn a(x: Slice<u8>) -> Slice<u8> { }",
             "fn b(x: Slice<u8>) eff { mem } { let y = a(x); if y.len > 0 { y[0] = 1 } }",
             "ret x",
             r#"ret slice.from_str("x")"#,
+            true,
         ),
     ] {
         let dir = unique_tmp_dir("memory_v3");
@@ -154,12 +157,18 @@ fn same_signature_memory_mutations_reject_cached_callers() {
         assert!(cold.diagnostics.is_empty(), "{:?}", cold.diagnostics);
         assert_eq!(run(original).cached_hits, 3);
         let edited = run(mutation);
-        assert_eq!(changed(&cold, &edited), ["a", "b"]);
-        assert_eq!(edited.cached_hits, 1);
-        assert!(
-            edited.diagnostics.iter().any(|d| d.function == "b"),
-            "{mutation}"
-        );
+        if visible {
+            assert_eq!(changed(&cold, &edited), ["a", "b"]);
+            assert_eq!(edited.cached_hits, 1);
+            assert!(
+                edited.diagnostics.iter().any(|d| d.function == "b"),
+                "{mutation}"
+            );
+        } else {
+            assert_eq!(changed(&cold, &edited), ["a"]);
+            assert_eq!(edited.cached_hits, 2);
+            assert!(edited.diagnostics.is_empty(), "{mutation}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

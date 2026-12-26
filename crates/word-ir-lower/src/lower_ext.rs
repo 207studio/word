@@ -331,7 +331,11 @@ impl<'a> FnLowerCtx<'a> {
         Ok(self.emit_binop(IrBinOp::Add, base, off, IrType::Ptr))
     }
 
-    fn checked_mem_type(&self, callee: &str, type_args: &[Type]) -> Result<Type, String> {
+    pub(crate) fn checked_mem_type(
+        &self,
+        callee: &str,
+        type_args: &[Type],
+    ) -> Result<Type, String> {
         let ty = self.mod_ctx.mem_type(callee, type_args)?;
         if callee != "mem.size_of" {
             if self.mod_ctx.contains_slice(&ty) {
@@ -353,7 +357,7 @@ impl<'a> FnLowerCtx<'a> {
         Ok(ty)
     }
 
-    fn load_typed(&mut self, addr: ValueId, ty: &Type) -> Result<ValueId, String> {
+    pub(crate) fn load_typed(&mut self, addr: ValueId, ty: &Type) -> Result<ValueId, String> {
         if self.mod_ctx.layouts.is_aggregate_type(ty) {
             let size = self.mod_ctx.layouts.type_size(ty)?;
             let slot = self.alloc_slot_for_type(ty)?;

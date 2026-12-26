@@ -81,12 +81,29 @@ fn folds_shifts_only_for_counts_between_0_and_63() {
         for b in [0, 1, 63, 64, 65, -1, i64::MIN, i64::MAX] {
             let count = u32::try_from(b).ok().filter(|&c| c < 64);
             let shl = count.map(|c| ((a as u64) << c) as i64);
-            let shr = count.map(|c| ((a as u64) >> c) as i64);
+            let shr = count.map(|c| a >> c);
             assert_folds_or_traps(IrBinOp::Shl, WORD, WORD, a, b, shl);
             assert_folds_or_traps(IrBinOp::Shr, WORD, WORD, a, b, shr);
         }
     }
-    assert_folds_or_traps(IrBinOp::Shr, WORD, WORD, -1, 63, Some(1));
+}
+
+#[test]
+fn right_shift_folds_match_interpretation_at_every_integer_width_and_count() {
+    use IrType::*;
+    for ty in [I8, I16, I32, I64, U8, U16, U32, U64, Usize] {
+        for raw in [-1, -8, -9, 0, 1, 1i64 << (ty.bits() - 1)] {
+            let x = canonical_int(raw, ty);
+            for k in 0..ty.bits() {
+                let expected = if ty.is_signed() {
+                    x >> k
+                } else {
+                    ((x as u64) >> k) as i64
+                };
+                assert_folds_or_traps(IrBinOp::Shr, ty, ty, x, i64::from(k), Some(expected));
+            }
+        }
+    }
 }
 
 #[test]

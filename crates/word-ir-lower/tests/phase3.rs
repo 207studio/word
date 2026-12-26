@@ -690,3 +690,95 @@ fn m2b_iface_generic_dispatch_executes_statically() {
         "#);
     assert_eq!(r, 42);
 }
+
+fn check_box_drops(source: &str, expected: &str) {
+    let alloc = r#"
+        pub opaque struct Box<T> { ptr: i64 }
+        drop Box<T>(self) eff { mem, raw_mem } {
+            if self.ptr != 0 {
+                if true { let value = mem.take::<T>(self.ptr, 0); }
+                mem.free(self.ptr, mem.size_of::<T>());
+            }
+        }
+        fn boxed<T>(own v: T) -> Box<T> eff { mem, raw_mem } {
+            let p = mem.alloc(mem.size_of::<T>());
+            mem.put::<T>(p, 0, v);
+            ret Box { ptr: p };
+        }
+        struct Trace { id: i64 }
+        drop Trace(self) eff { io } { io.println(self.id); }
+    "#;
+    let mut program = parse(&format!("{alloc}{source}"));
+    program.structs[0].crate_name = "std-alloc".into();
+    program.drops[0].crate_name = "std-alloc".into();
+    for compile in [lower_program, compile_to_ir] {
+        let module = compile(&program, LowerOptions::default()).unwrap();
+        verify_module(&module).unwrap();
+        let result = interpret_entry(&module).unwrap();
+        assert_eq!(result.live_heap_blocks, 0);
+        assert_eq!(result.stdout, expected.as_bytes());
+    }
+}
+
+#[test]
+fn single_box_links_drop_in_order_without_recursing_or_leaking() {
+    let expected: String = (0..=600)
+        .rev()
+        .chain((0..=600).map(|i| -i))
+        .map(|i| format!("{i}\n"))
+        .collect();
+    check_box_drops(
+        r#"
+        enum List { Nil, Cons(i64, Box<List>) }
+        enum Option<T> { Some(T), None }
+        struct Node { first: Trace, next: Option<Box<Node>>, last: Trace }
+        fn main() -> i64 eff { mem, raw_mem, io } {
+            let list: List = List::Nil;
+            let node = Node { first: Trace { id: 0 }, next: Option::None, last: Trace { id: 0 } };
+            let i = 1;
+            while i <= 600 {
+                list = List::Cons(i, boxed(list));
+                node = Node { first: Trace { id: i }, next: Option::Some(boxed(node)), last: Trace { id: -i } };
+                i = i + 1;
+            }
+            ret 0;
+        }
+    "#,
+        &expected,
+    );
+}
+
+#[test]
+fn an_empty_box_link_finishes_both_nodes_in_order() {
+    check_box_drops(
+        r#"
+        enum Chain { End, Next(Trace, Box<Chain>, Trace) }
+        fn empty<T>() -> Box<T> { ret Box { ptr: 0 }; }
+        fn main() -> i64 eff { mem, raw_mem, io } {
+            let tail = Chain::Next(Trace { id: 2 }, empty::<Chain>(), Trace { id: 3 });
+            let chain = Chain::Next(Trace { id: 1 }, boxed(tail), Trace { id: 4 });
+            ret 0;
+        }
+    "#,
+        "1\n2\n3\n4\n",
+    );
+}
+
+#[test]
+fn branching_boxes_and_declared_drops_keep_their_cleanup() {
+    check_box_drops(
+        r#"
+        enum Tree { Leaf(Trace), Fork(Box<Tree>, Box<Tree>) }
+        enum Custom { End, Next(Box<Custom>) }
+        drop Custom(self) eff { io } { io.println(7); }
+        enum Chain { Stop(Trace), Next(Trace, Box<Chain>, Trace) }
+        fn main() -> i64 eff { mem, raw_mem, io } {
+            let tree = Tree::Fork(boxed(Tree::Leaf(Trace { id: 1 })), boxed(Tree::Leaf(Trace { id: 2 })));
+            let custom = Custom::Next(boxed(Custom::End));
+            let chain = Chain::Next(Trace { id: 3 }, boxed(Chain::Stop(Trace { id: 4 })), Trace { id: 5 });
+            ret 0;
+        }
+    "#,
+        "3\n4\n5\n7\n7\n1\n2\n",
+    );
+}

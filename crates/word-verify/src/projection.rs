@@ -184,6 +184,21 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn writes_place(&self, sig: &FnDecl, p: &Param) -> bool {
+        p.ownership == Ownership::Inout
+            || p.ownership != Ownership::View
+                && matches!(
+                    p.ty,
+                    Type::Struct(_)
+                        | Type::Enum(_)
+                        | Type::Array(..)
+                        | Type::NamedArray(..)
+                        | Type::Generic { .. }
+                        | Type::TypeParam(_)
+                )
+                && !self.isolated_copy(sig, p)
+    }
+
     fn written_places(&self, f: &FnDecl, e: &Expr, out: &mut Vec<Vec<String>>) {
         if let ExprKind::Call { callee, args, .. } = &e.kind {
             if let Some(sig) = self
@@ -191,18 +206,7 @@ impl<'a> UnitCx<'_, 'a> {
                 .filter(|s| s.ret_ownership == Ownership::Copy)
             {
                 for (p, a) in sig.params.iter().zip(args) {
-                    let aggregate = matches!(
-                        p.ty,
-                        Type::Struct(_)
-                            | Type::Enum(_)
-                            | Type::Array(..)
-                            | Type::NamedArray(..)
-                            | Type::Generic { .. }
-                            | Type::TypeParam(_)
-                    );
-                    let writes = p.ownership == Ownership::Inout
-                        || (p.ownership != Ownership::View && aggregate);
-                    if writes {
+                    if self.writes_place(&sig, p) {
                         out.extend(place_path(a));
                     }
                 }
@@ -246,15 +250,9 @@ impl<'a> UnitCx<'_, 'a> {
                             projected: false,
                             arg: i,
                         });
-                    } else if let Some((
-                        _,
-                        Type::Struct(_)
-                        | Type::Enum(_)
-                        | Type::Array(..)
-                        | Type::NamedArray(..)
-                        | Type::Generic { .. }
-                        | Type::TypeParam(_),
-                    )) = mode
+                    } else if sig
+                        .as_ref()
+                        .is_some_and(|s| s.params.get(i).is_some_and(|p| self.writes_place(s, p)))
                     {
                         writes.push((path, i));
                     }
@@ -457,22 +455,12 @@ impl<'a> UnitCx<'_, 'a> {
                 .filter(|s| s.ret_ownership == Ownership::Copy)
             {
                 for (p, a) in sig.params.iter().zip(args) {
-                    let mutates = p.ownership == Ownership::Inout
-                        || p.ownership != Ownership::View
-                            && matches!(
-                                p.ty,
-                                Type::Struct(_)
-                                    | Type::Array(..)
-                                    | Type::NamedArray(..)
-                                    | Type::Generic { .. }
-                                    | Type::TypeParam(_)
-                            );
                     let rooted = field_root(a).is_some_and(|r| {
                         f.params.iter().any(|q| {
                             q.name == r && matches!(q.ownership, Ownership::View | Ownership::Inout)
                         })
                     });
-                    if mutates && rooted {
+                    if rooted && self.writes_place(&sig, p) {
                         out.push((
                             "E_VIEW_MUTATE",
                             a.span,

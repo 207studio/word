@@ -148,6 +148,42 @@ fn xor(rng: &mut Rng, other: bool) -> Case {
     }
 }
 
+fn right_shift(rng: &mut Rng, slot: usize, broken: bool) -> Case {
+    let width = [8, 16, 32, 64][slot / 4];
+    let high = 1i128 << (width - 1);
+    let low = rng.range_i128(1, high - 3) | 1;
+    let amount = rng.count(1, width - 1);
+    let (prefix, op, input, wrong) = if slot % 4 < 2 {
+        ("i", "bvashr", low - high, low + high)
+    } else {
+        ("u", "bvlshr", low + high, low)
+    };
+    let expected = (if broken { wrong } else { input }) >> amount;
+    let max = i128::from(i64::MAX);
+    let literal = if input > max {
+        format!("{max} + {}", input - max)
+    } else {
+        input.to_string()
+    };
+    let encode = |value: i128| bits(value.rem_euclid(2 * high) as u64, width);
+    Case {
+        family: "shift_bound",
+        logic: "QF_BV",
+        vars: &["x"],
+        width: Some(width),
+        word: format!(
+            "fn f(x: {prefix}{width}) -> {prefix}{width} req x == {literal} ens ret == {expected} \
+            {{ ret x >> {amount} }}"
+        ),
+        assertion: format!(
+            "(and (= v.x {}) (not (= ({op} v.x {}) {})))",
+            encode(input),
+            bits(amount as u64, width),
+            encode(expected)
+        ),
+    }
+}
+
 fn bit_bound(rng: &mut Rng, shift: bool, strict: bool) -> Case {
     let width = *rng.pick(&[16, 32, 64]);
     let (cmp, relation) = if strict || !shift {
@@ -246,6 +282,7 @@ fn quantified_frame(rng: &mut Rng, broken: bool) -> Case {
 pub fn json_line(seed: u64, id: u64, index: u64) -> String {
     let mut rng = super::query_rng(seed, index);
     let alternate = index / 11 % 2 == 1;
+    let shift_slot = (index / 11 % 20) as usize;
     let case = match index % 11 {
         0 => square(&mut rng, alternate),
         1 => array(&mut rng, true, alternate),
@@ -254,6 +291,7 @@ pub fn json_line(seed: u64, id: u64, index: u64) -> String {
         4 => array(&mut rng, false, alternate),
         5 => bit_bound(&mut rng, false, alternate),
         6 => index_2d(&mut rng, alternate),
+        7 if shift_slot < 16 => right_shift(&mut rng, shift_slot, !alternate),
         7 => bit_bound(&mut rng, true, !alternate),
         8 => quantified(&mut rng, true, alternate),
         9 => quantified(&mut rng, false, !alternate),

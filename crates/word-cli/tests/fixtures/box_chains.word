@@ -1,0 +1,21 @@
+use std_core::*;
+use std_alloc::*;
+
+enum List { Nil, Cons(i64, Box<List>) }
+
+struct Node {
+    val: i64,
+    next: Option<Box<Node>>
+}
+
+fn main() -> i64 eff { mem } {
+    let list = List::Nil;
+    let node = Node { val: 0, next: Option::None };
+    let i = 0;
+    while i < 250000 inv i >= 0 inv i <= 250000 dec 250000 - i {
+        list = List::Cons(i, box_new(list));
+        node = Node { val: i, next: Option::Some(box_new(node)) };
+        i = i + 1;
+    }
+    ret 0;
+}

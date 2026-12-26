@@ -559,7 +559,7 @@ fn cmd_ir(args: &[String]) {
         }),
         false,
     );
-    let unit = checked.unit.expect("linked IR input");
+    let unit = checked.unit;
     let opt = if no_opt {
         word_ir_lower::OptLevel::Fast
     } else {
@@ -1424,7 +1424,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
     let checked = check_single(single::check_input(&request, None), format_agent);
     let single::Checked {
-        unit,
+        mut unit,
         source_map,
         report,
         unverified,
@@ -1472,7 +1472,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
-    let mut unit = unit.expect("linked build or run input");
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
     let link_build =
         cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;

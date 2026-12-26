@@ -389,7 +389,8 @@ impl Decimal<'_, '_> {
         let bits = self.param("bits", IrType::I64);
         let single = self.param("single", IrType::I64);
         let sign_shift = self.choose(single, 31, 63);
-        let sign = self.op(Shr, bits, sign_shift);
+        let sign_bit = self.op(Shr, bits, sign_shift);
+        let sign = self.op(BitAnd, sign_bit, 1);
         let zero = self.value(0);
         self.put(out, zero, i64::from(b'-'));
         let mantissa_bits = self.choose(single, 23, 52);

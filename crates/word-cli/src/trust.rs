@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::audit_program_effects;
+use word_verify::{audit_program_effects, has_recursive_calls};
 
 use crate::audit;
 use crate::json::json_str_array;
@@ -12,6 +12,7 @@ pub struct Trust {
     raw_mem: bool,
     ffi: bool,
     diverge: bool,
+    stack_bound: bool,
     rt_trap: bool,
     unverified_generic: bool,
 }
@@ -36,6 +37,7 @@ impl Trust {
             );
         let mut trust = Trust {
             ffi: !program.extern_fns.is_empty(),
+            stack_bound: has_recursive_calls(program),
             rt_trap: calls_trap(program),
             ..Trust::default()
         };
@@ -62,6 +64,7 @@ impl Trust {
             raw_mem: self.raw_mem || other.raw_mem,
             ffi: self.ffi || other.ffi,
             diverge: self.diverge || other.diverge,
+            stack_bound: self.stack_bound || other.stack_bound,
             rt_trap: self.rt_trap || other.rt_trap,
             unverified_generic: self.unverified_generic || other.unverified_generic,
         }
@@ -79,6 +82,7 @@ impl Trust {
             (self.raw_mem, "raw_mem"),
             (self.ffi, "ffi"),
             (self.diverge, "diverge"),
+            (self.stack_bound, "stack_bound"),
             (self.rt_trap, "rt.trap"),
             (self.unverified_generic, "unverified_generic"),
         ]
@@ -257,6 +261,21 @@ mod tests {
         assert_eq!(trust.verdict(), "PROVEN OK");
         assert_eq!(trust.proven(), "PROVEN");
         assert_eq!(trust.json_field(), "\"trust_assumptions\": []");
+    }
+
+    #[test]
+    fn stack_bounds_are_independent_of_termination() {
+        let direct = parse("fn f(n: i64) -> i64 dec n { if n == 0 { ret 0; } ret f(n - 1); }");
+        let mutual = parse(
+            "fn a() eff { diverge } { b(); }
+             fn b() eff { diverge } { a(); }",
+        );
+        let recursive = Trust::of_program(&direct);
+        assert_eq!(recursive.assumptions(), ["stack_bound"]);
+        let diverging = Trust::of_program(&mutual);
+        assert_eq!(diverging.assumptions(), ["diverge", "stack_bound"]);
+        assert_eq!(recursive.union(diverging), diverging);
+        assert!(names("fn f() {} fn g() { f(); f(); }").is_empty());
     }
 
     #[test]

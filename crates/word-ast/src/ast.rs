@@ -49,9 +49,14 @@ pub enum Type {
 }
 
 pub fn tuple_arity(name: &str) -> Option<usize> {
-    let suffix = name.strip_prefix("__word_tuple")?;
-    let n = suffix.parse::<usize>().ok()?;
-    (n >= 2 && suffix == n.to_string()).then_some(n)
+    let tail = name.strip_prefix("__word_tuple")?;
+    let arity = match tail.split_once("__") {
+        Some((_, "")) => return None,
+        Some((digits, _)) => digits,
+        None => tail,
+    };
+    let n = arity.parse::<usize>().ok()?;
+    (n >= 2 && !arity.starts_with(['0', '+'])).then_some(n)
 }
 
 pub fn unpack_arity(name: &str) -> Option<usize> {
@@ -503,7 +508,9 @@ pub struct ClosureExpr {
     pub origin: Span,
 }
 
+mod shift;
 mod source;
+pub use shift::const_shift;
 
 #[derive(Debug, Clone)]
 pub struct IfaceMethodDecl {

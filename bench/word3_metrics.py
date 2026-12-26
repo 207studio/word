@@ -1230,7 +1230,7 @@ PRODUCT = {
     "ast": "", "manifest": "", "smt": "",
     "own": "ast", "surface": "ast", "hir": "ast", "ir": "ast",
     "parse": "ast surface", "cap": "ast own", "hash": "ast hir",
-    "mono": "ast surface hir", "pkg": "manifest ast parse surface hir hash",
+    "mono": "ast surface hir", "pkg": "manifest ast parse surface hash",
     "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir own",
     "c-abi": "ast mono ir",
     "codegen-x64": "ast ir ir-lower", "codegen-aarch64": "ast ir ir-lower",
@@ -1246,6 +1246,7 @@ def product_graph(root):
     expected = {f"word-{name}": sorted(f"word-{dep}" for dep in deps.split())
                 for name, deps in PRODUCT.items()}
     same(26, len(expected), "product nodes")
+    same(80, sum(map(len, expected.values())), "product edges")
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     workspace = manifest["workspace"]
     same(sorted(f"crates/{name}" for name in expected), sorted(workspace["members"]), "members")
@@ -2693,10 +2694,18 @@ def cache_matrix(run, reference):
     bounded = "const N: i64 = 3;\nfn pick(a: [i64; N]) -> i64 { ret a[2] }\n"
     cache_case(run, "bounds", bounded, hits=0)
     cache_case(run, "shortened", bounded.replace("= 3", "= 2"), reject="E_BOUNDS_UNPROVEN")
-    read = ("fn mutate(a: [i64; 2]) { }\n"
-            "fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }\n")
-    cache_case(run, "read", read, hits=0)
-    cache_case(run, "write", read.replace("{ }", "{ a[0] = 9; }"), reject="E_POSTCOND_FAIL")
+
+    def array_case(mode, body, expected=1):
+        return (f"fn mutate({mode}a: [i64; 2]) {body}\n"
+                f"fn g() -> i64 ens ret == {expected} {{ let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }}\n")
+
+    write = "ens a[0] == 9 { a[0] = 9; }"
+    cache_case(run, "read", array_case("", "{ }"), hits=0)
+    cache_case(run, "copy-write", array_case("", "{ a[0] = 9; }"), hits=1)
+    cache_case(run, "inout", array_case("inout ", "ens a[0] == 1 { a[0] = 1; }"), hits=0)
+    cache_case(run, "write", array_case("inout ", write), reject="E_POSTCOND_FAIL")
+    cache_case(run, "unspecified-write", array_case("inout ", "{ a[0] = 9; }"), reject="E_POSTCOND_FAIL")
+    cache_case(run, "writeback", array_case("inout ", write, 9))
     cache_case(run, "unknown", (CORPUS / "proof/unknown.word").read_text(), reject="E_PROOF_UNKNOWN")
     cache_case(run, "target", source, hits=0, target="wasm32")
 
@@ -2742,7 +2751,8 @@ SCALE_COUNTS = {"single": {"single": 1004}, "graph": dict(zip("abcdefghij", [102
 
 def workspace_result(data, folder, fixture, op, label, legacy=False):
     counts = SCALE_COUNTS[fixture]
-    same([True, [], []], [data["ok"], data["warnings"], data["trust_assumptions"]], label)
+    trust = [] if legacy else ["stack_bound"]
+    same([True, [], trust], [data["ok"], data["warnings"], data["trust_assumptions"]], label)
     if op == "verify":
         same(["proven", CACHE_TARGET, len(counts), sum(counts.values()), []],
              [data[k] for k in ("status", "target", "crates_verified", "functions_verified", "diagnostics")], label)
@@ -2885,12 +2895,17 @@ def scale_trial(run, root, fixture, op, trial, side, compiler, pairs):
     original = leaf.read_text()
     same(1, original.count(scale.LEAF), "single leaf")
     legacy = side == "baseline"
+
+    def reference(key):
+        data = run.observed[key]
+        return data if legacy else dict(data, trust_assumptions=["stack_bound"])
+
     invoke = partial(scale_sample, run, compiler=compiler, folder=project, fixture=fixture, op=op, legacy=legacy)
     cold, first = invoke(f"{label}-cold")
     same(0, first["work"]["cache_hits"], label + " cold")
     if not trial and legacy:
         run.record(group + "-cold", cold)
-    same(run.observed[group + "-cold"], cold, label + " cold")
+    same(reference(group + "-cold"), cold, label + " cold")
     leaf.write_text(original.replace(scale.LEAF, scale.LEAF.replace("ret 1", "ret 2")))
     edited, second = invoke(f"{label}-leaf")
     hits = second["work"]["cache_hits"]
@@ -2906,8 +2921,8 @@ def scale_trial(run, root, fixture, op, trial, side, compiler, pairs):
         same(0, control["work"]["cache_hits"], label + " forced cold")
         if legacy:
             run.record(key, oracle)
-        same(run.observed[key], oracle, label + " forced cold")
-    expected = run.observed[key]
+        same(reference(key), oracle, label + " forced cold")
+    expected = reference(key)
     if legacy and op == "verify":
         expected = dict(expected, crates=[dict(crate, proven_obligations=int(i == 0))
                                          for i, crate in enumerate(expected["crates"])])

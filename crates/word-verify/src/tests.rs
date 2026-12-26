@@ -286,10 +286,20 @@ fn test_all_16_v1_soundness_regressions_rejected() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../examples/v1_soundness_regressions.word");
     let src = fs::read_to_string(&path).expect("read v1_soundness_regressions.word");
-    let prog = parse(&src);
-    let mut cache = ProofCache::load("/tmp/word_verify_unused_cache_dir");
-    let mut verifier = Verifier::new(&prog);
-    let report = verifier.verify_program(&mut cache, false);
+    let original = verify_src_raw(&src);
+    assert!(diag_codes_for(&original, "clobber_cell").contains(&"E_POSTCOND_FAIL"));
+    assert!(diag_codes_for(&original, "attack_struct_alias_and_ssa").is_empty());
+    let mutable = src
+        .replace("clobber_cell(c: Cell)", "clobber_cell(inout c: Cell)")
+        .replace(
+            "mut_pair(a: Cell, b: Cell)",
+            "mut_pair(inout a: Cell, inout b: Cell)",
+        )
+        .replace(
+            "clobber_and_stop(c: Cell)",
+            "clobber_and_stop(inout c: Cell)",
+        );
+    let report = verify_src_raw(&mutable);
 
     let expected: &[(&str, &str)] = &[
         ("attack_overflow", "E_INT_OVERFLOW"),
@@ -971,6 +981,13 @@ fn test_checked_shift_bounds() {
     );
     assert!(diag_codes_for(&bad, "shift_64").contains(&"E_SHIFT_OVERFLOW"));
     assert!(diag_codes_for(&bad, "shift_neg").contains(&"E_SHIFT_OVERFLOW"));
+}
+
+#[test]
+fn stack_check_detects_direct_and_mutual_recursion() {
+    assert!(!has_recursive_calls(&parse("fn f() {} fn g() { f() }")));
+    assert!(has_recursive_calls(&parse("fn f() { f() }")));
+    assert!(has_recursive_calls(&parse("fn f() { g() } fn g() { f() }")));
 }
 
 #[test]
@@ -1781,18 +1798,18 @@ fn test_opus3_struct_return_ens_propagation_and_nested_alias_havoc() {
         struct Inner { val: i64 }
         struct Outer { b: Inner }
 
-        fn clobber_inner(x: Inner) -> i64 {
+        fn clobber_inner(inout x: Inner) -> i64 {
             x.val = 0
             ret 0
         }
 
-        fn mut_two_inner(x: Inner, y: Inner) -> i64 {
+        fn mut_two_inner(inout x: Inner, inout y: Inner) -> i64 {
             x.val = 1
             y.val = 2
             ret 0
         }
 
-        fn mut_outer_and_inner(o: Outer, i: Inner) -> i64 {
+        fn mut_outer_and_inner(inout o: Outer, inout i: Inner) -> i64 {
             o.b.val = 1
             i.val = 2
             ret 0
@@ -2612,17 +2629,17 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
         r#"
         struct BoxS { data: Slice<u8>, tag: i64 }
 
-        fn poison(d: BoxS) -> i64 {
+        fn poison(inout d: BoxS) -> i64 {
             d.data = slice.from_str("ro")
             ret 0
         }
 
-        fn poison_wrap(d: BoxS) -> i64 {
+        fn poison_wrap(inout d: BoxS) -> i64 {
             let _ = poison(d)
             ret 0
         }
 
-        fn touch_tag(d: BoxS) -> i64 {
+        fn touch_tag(inout d: BoxS) -> i64 {
             d.tag = 1
             ret 0
         }
@@ -3152,7 +3169,7 @@ fn test_phase1_stack_escape_soundness() {
     let rep_param = verify(
         r#"
         struct Holder { data: Slice<u8> }
-        fn bad_param_escape(h: Holder) -> i64 {
+        fn bad_param_escape(inout h: Holder) -> i64 {
             let a: [u8; 4] = [0; 4];
             let s: Slice<u8> = slice.from_array(a, 0, 4);
             h.data = s;

@@ -142,7 +142,6 @@ pub(super) fn enc_lsrv(rd: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
-#[allow(dead_code)]
 pub(super) fn enc_asrv(rd: u32, rn: u32, rm: u32) -> u32 {
     0x9AC0_2800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
@@ -153,6 +152,12 @@ pub(super) fn enc_lsl_imm(rd: u32, rn: u32, shift: u32) -> u32 {
     let immr = (64 - shift) & 63;
     let imms = (63 - shift) & 63;
     0xD340_0000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+#[inline]
+pub(super) fn enc_asr_imm(rd: u32, rn: u32, shift: u32) -> u32 {
+    debug_assert!((1..64).contains(&shift));
+    0x9340_FC00 | ((shift & 63) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
 #[inline]

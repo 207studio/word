@@ -12,7 +12,9 @@ use word_own::{DropAction, ExitKind, ExitPlans};
 use crate::exits::{self, BodyExits};
 use crate::hir_types::{BodyTypes, Callees, HirBodies};
 use crate::lower_call::{c_symbol, is_c_scalar, scalar_by_ref};
-use crate::lower_drop::{check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn};
+use crate::lower_drop::{
+    box_elements, check_supported_type, drop_decl_matches, drop_fn_name, lower_drop_fn, DropBody,
+};
 use crate::lower_ext::{check_projection_positions, fn_ret_ty, lower_trampoline};
 use crate::lower_float::lower_decimal;
 use word_ir::ir::{
@@ -87,6 +89,7 @@ pub(crate) fn assemble(
     let drops = DropInfo::new(program);
     let callees = Callees::new(hir, program);
     let bodies = HirBodies::new(hir, program, &callees)?;
+    let boxes = box_elements(program, &bodies, &layouts);
 
     let roots = export_roots(program, opts, contract_only, session.expose)?;
     let ordinary: Vec<_> = program
@@ -198,10 +201,14 @@ pub(crate) fn assemble(
                 .drops
                 .iter()
                 .zip(&bodies.drops)
-                .find(|(d, _)| drop_decl_matches(d, ty));
+                .find(|(d, _)| drop_decl_matches(d, ty))
+                .map_or_else(
+                    || DropBody::implicit(&mod_ctx, ty, boxes.get(ty)),
+                    |(decl, types)| DropBody::Declared(decl, types),
+                );
             if session.cache.is_some() {
                 let name = session.names[id.0 as usize].clone();
-                if let Some((decl, types)) = body {
+                if let DropBody::Declared(decl, types) = body {
                     let exits = BodyExits::destructor(plans, crate_name, decl)?;
                     let proof_name = word_hir::canonical_key(
                         crate_name,
@@ -215,6 +222,8 @@ pub(crate) fn assemble(
                         (&exits.index, exits.plan),
                         &mut mod_ctx.origins,
                     );
+                } else if matches!(body, DropBody::Chain(_)) {
+                    session.derive(&name, b"iterative-box-drop-v1");
                 } else {
                     session.helper_key(&name, None);
                 }
@@ -687,7 +696,13 @@ impl<'a> FnLowerCtx<'a> {
                 ptr,
                 size,
             });
-            Binding::new(Place::Ptr(ptr), p.ty.clone(), borrowed)
+            let local = if p.ownership == Ownership::Copy && !self.mod_ctx.drops.is_move_only(&p.ty)
+            {
+                self.load_typed(ptr, &p.ty)?
+            } else {
+                ptr
+            };
+            Binding::new(Place::Ptr(local), p.ty.clone(), borrowed)
         } else if scalar_by_ref(p.ownership, f.is_extern_c) {
             let ptr = self.alloc_val(IrType::Ptr);
             self.params.push(IrParam::Scalar {

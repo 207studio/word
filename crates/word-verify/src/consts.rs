@@ -637,56 +637,33 @@ impl<'a> ConstEval<'_, 'a> {
                     BinOp::BitAnd => Some(ConstVal::Int(a & b)),
                     BinOp::BitOr => Some(ConstVal::Int(a | b)),
                     BinOp::BitXor => Some(ConstVal::Int(a ^ b)),
-                    BinOp::Shl => {
-                        if !(0..64).contains(&b) {
-                            self.cx.emit_diag(
-                                "E_SHIFT_OVERFLOW",
-                                Owner {
-                                    function: &ctx_fn,
-                                    crate_hint: &owner.crate_name,
-                                },
-                                &expr.span,
-                                format!(
-                                    "shift amount {} out of bounds [0, 64) in `const {}`",
-                                    b, owner.name
-                                ),
-                                Some("0 <= shift && shift < 64".to_string()),
-                                "ensure constant shift amount is in 0..64".to_string(),
-                            );
-                            None
-                        } else {
-                            Some(ConstVal::Int(
-                                if owner
-                                    .ty
-                                    .int_bounds()
-                                    .is_some_and(|(_, hi)| hi > i64::MAX as i128)
-                                {
-                                    (a as u64).wrapping_shl(b as u32) as i128
-                                } else {
-                                    (a as i64).wrapping_shl(b as u32) as i128
-                                },
-                            ))
-                        }
-                    }
-                    BinOp::Shr => {
-                        if !(0..64).contains(&b) {
-                            self.cx.emit_diag(
-                                "E_SHIFT_OVERFLOW",
-                                Owner {
-                                    function: &ctx_fn,
-                                    crate_hint: &owner.crate_name,
-                                },
-                                &expr.span,
-                                format!(
-                                    "shift amount {} out of bounds [0, 64) in `const {}`",
-                                    b, owner.name
-                                ),
-                                Some("0 <= shift && shift < 64".to_string()),
-                                "ensure constant shift amount is in 0..64".to_string(),
-                            );
-                            None
-                        } else {
-                            Some(ConstVal::Int(a >> (b as u32)))
+                    BinOp::Shl | BinOp::Shr => {
+                        let ExprKind::BinOp(_, lhs, _) = &expr.kind else {
+                            return None;
+                        };
+                        let shifted = const_shift(*op, lhs, a, b, &owner.ty, |name| {
+                            let slot = self.cx.const_slot(&owner.crate_name, name);
+                            self.const_types.get(&slot).cloned()
+                        });
+                        match shifted {
+                            Ok(value) => Some(ConstVal::Int(value)),
+                            Err(width) => {
+                                self.cx.emit_diag(
+                                    "E_SHIFT_OVERFLOW",
+                                    Owner {
+                                        function: &ctx_fn,
+                                        crate_hint: &owner.crate_name,
+                                    },
+                                    &expr.span,
+                                    format!(
+                                        "shift amount {b} out of bounds [0, {width}) in `const {}`",
+                                        owner.name
+                                    ),
+                                    Some(format!("0 <= shift && shift < {width}")),
+                                    format!("ensure constant shift amount is in 0..{width}"),
+                                );
+                                None
+                            }
                         }
                     }
                     BinOp::Eq => Some(ConstVal::Bool(a == b)),

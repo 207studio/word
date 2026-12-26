@@ -17,6 +17,7 @@ pub struct MemoryFlow {
     pub returns: BTreeSet<usize>,
     pub result: BTreeSet<MemorySource>,
     pub stores: BTreeMap<usize, BTreeSet<MemorySource>>,
+    pub indirect_writes: BTreeSet<usize>,
     pub loads: BTreeMap<(usize, String), BTreeSet<usize>>,
 }
 
@@ -43,6 +44,7 @@ impl MemoryFlow {
         self.explicit_frees.extend(other.explicit_frees);
         self.returns.extend(other.returns);
         self.result.extend(other.result);
+        self.indirect_writes.extend(other.indirect_writes);
         for (k, v) in other.stores {
             self.stores.entry(k).or_default().extend(v);
         }

@@ -55,7 +55,12 @@ const UNCONFIRMED_HINT: &str =
     "unproven, not refuted: the condition may be valid, so check it before changing code; \
 state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
-fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
+fn source_model(
+    f: &FnDecl,
+    st: &VerifyState,
+    model: Model,
+    entry_copy: impl Fn(&Param) -> bool,
+) -> Model {
     let mut clean = Model::new();
     for p in &f.params {
         for name in [p.name.clone(), format!("{}.len", p.name)] {
@@ -65,16 +70,13 @@ fn source_model(f: &FnDecl, st: &VerifyState, model: Model) -> Model {
         }
     }
     for (src_name, ssa_name) in &st.ssa_map {
-        let source = if crate::array_ssa::is_element(src_name)
-            && src_name.split_once('.').is_some_and(|(root, _)| {
-                f.params
-                    .iter()
-                    .any(|p| p.name == root && p.ownership == Ownership::Inout)
-            }) {
-            src_name
-        } else {
-            ssa_name
-        };
+        let root = src_name.split('.').next().unwrap_or(src_name);
+        let entry = f.params.iter().any(|p| {
+            p.name == root
+                && (entry_copy(p)
+                    || p.ownership == Ownership::Inout && crate::array_ssa::is_element(src_name))
+        });
+        let source = if entry { src_name } else { ssa_name };
         if let Some(&v) = model.get(source) {
             clean.insert(source_name(src_name), v);
         }
@@ -184,7 +186,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
             Err(ProveErr::Counterexample(raw_model)) => {
                 let (cause, model) = self.classify_model(f, st, goal, raw_model);
-                let clean_ce = model.map(|m| source_model(f, st, m));
+                let clean_ce = model.map(|m| {
+                    source_model(f, st, m, |p| {
+                        code == "E_POSTCOND_FAIL" && self.copies_aggregate(p.ownership, &p.ty)
+                    })
+                });
                 let (message, hint) = match cause {
                     crate::DiagCause::UnconfirmedCounterexample => (
                         format!("unconfirmed: {} ({})", msg, UNCONFIRMED_REASON),
@@ -794,8 +800,13 @@ impl<'a> UnitCx<'_, 'a> {
                         } else {
                             subst_bridge_ty(&param.ty, &tp_map)
                         };
+                        if param.ownership == Ownership::View
+                            || self.copies_aggregate(param.ownership, &eff_ty)
+                        {
+                            continue;
+                        }
                         match &eff_ty {
-                            Type::Struct(sname) if param.ownership != Ownership::View => {
+                            Type::Struct(sname) => {
                                 if let Some(arg_path) = field_path(arg) {
                                     self.collect_struct_field_keys_generic(
                                         &arg_path,
@@ -809,14 +820,14 @@ impl<'a> UnitCx<'_, 'a> {
                             Type::Generic {
                                 name: sname,
                                 args: targs,
-                            } if param.ownership != Ownership::View => {
+                            } => {
                                 if let Some(arg_path) = field_path(arg) {
                                     self.collect_struct_field_keys_generic(
                                         &arg_path, sname, targs, out, 0,
                                     );
                                 }
                             }
-                            Type::TypeParam(_) if param.ownership != Ownership::View => {
+                            Type::TypeParam(_) => {
                                 if let Some(arg_path) = field_path(arg) {
                                     out.insert(arg_path);
                                 }

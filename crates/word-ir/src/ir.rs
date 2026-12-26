@@ -163,11 +163,6 @@ impl MemWidth {
     }
 }
 
-/// Binary operators. The operand type is `value_types[lhs]`; integer ops are
-/// 64-bit machine operations on canonical values, unsigned only for
-/// `U64`/`Usize` operands (see `IrType::is_unsigned64`). `Shr` is a logical
-/// 64-bit shift otherwise; narrow results that may leave canonical form (wrapping
-/// ops, shifts) are followed by an `Inst::Cast` in the IR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IrBinOp {
     Add,

@@ -100,7 +100,7 @@ pub fn bit_bounds(
 }
 
 pub fn shr_bounds(t: &LinExpr, x: &LinExpr, amount: Option<u32>) -> Vec<Formula> {
-    let mut bounds = vec![Formula::le(t.clone(), x.clone())];
+    let mut bounds = Vec::new();
     let Some(k) = amount.filter(|k| *k < 64) else {
         return bounds;
     };

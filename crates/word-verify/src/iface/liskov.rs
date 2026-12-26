@@ -385,6 +385,7 @@ impl<'a> UnitCx<'_, 'a> {
         st.terms.borrow_mut().set_havocking(true);
         for (pname, own, p_ty) in &param_tys {
             let is_mutable_non_view = *own != Ownership::View
+                && !self.copies_aggregate(*own, p_ty)
                 && matches!(
                     p_ty,
                     Type::Struct(_) | Type::Generic { .. } | Type::TypeParam(_)

@@ -221,7 +221,7 @@ impl Parser {
     }
 
     fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
-        let raw = self.eval_const_raw(expr)?.value;
+        let raw = self.eval_const_raw(expr, target_ty)?.value;
         Some(match (target_ty, raw) {
             (ty, ExprKind::Int(n)) if ty.is_integer() => {
                 if *ty == Type::I64 {
@@ -247,12 +247,12 @@ impl Parser {
         })
     }
 
-    fn eval_const_raw(&self, expr: &Expr) -> Option<Folded> {
+    fn eval_const_raw(&self, expr: &Expr, owner: &Type) -> Option<Folded> {
         enum Task<'a> {
             Visit(&'a Expr),
             Unary(UnOp),
             Cast(&'a Type),
-            Binary(BinOp),
+            Binary(BinOp, &'a Expr),
         }
         let mut tasks = vec![Task::Visit(expr)];
         let mut values: Vec<Folded> = Vec::new();
@@ -289,7 +289,7 @@ impl Parser {
                         continue;
                     }
                     ExprKind::BinOp(op, l, r) => {
-                        tasks.push(Task::Binary(*op));
+                        tasks.push(Task::Binary(*op, l));
                         tasks.push(Task::Visit(r));
                         tasks.push(Task::Visit(l));
                         continue;
@@ -335,7 +335,26 @@ impl Parser {
                         float: ty.is_float().then(|| ty.clone()),
                     }
                 }
-                Task::Binary(op) => {
+                Task::Binary(op @ (BinOp::Shl | BinOp::Shr), lhs) => {
+                    let ExprKind::Int(amount) = values.pop()?.value else {
+                        return None;
+                    };
+                    let ExprKind::Int(value) = values.pop()?.value else {
+                        return None;
+                    };
+                    let lookup = |name: &str| match self.bound_const(name)? {
+                        ExprKind::Cast(_, ty) if ty.is_integer() => Some(ty.clone()),
+                        ExprKind::Int(_) => Some(Type::I64),
+                        _ => None,
+                    };
+                    let shifted =
+                        const_shift(op, lhs, value.into(), amount.into(), owner, lookup).ok()?;
+                    Folded {
+                        value: ExprKind::Int(i64::try_from(shifted).ok()?),
+                        float: None,
+                    }
+                }
+                Task::Binary(op, _) => {
                     let right = values.pop()?;
                     eval_const_binary(op, values.pop()?, right)?
                 }
@@ -511,12 +530,6 @@ fn eval_exact_binary(op: BinOp, l: ExprKind, r: ExprKind) -> Option<ExprKind> {
             BinOp::BitAnd => Some(ExprKind::Int(lv & rv)),
             BinOp::BitOr => Some(ExprKind::Int(lv | rv)),
             BinOp::BitXor => Some(ExprKind::Int(lv ^ rv)),
-            BinOp::Shl => u32::try_from(rv)
-                .ok()
-                .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shl(s)))),
-            BinOp::Shr => u32::try_from(rv)
-                .ok()
-                .and_then(|s| (s < 64).then(|| ExprKind::Int(lv.wrapping_shr(s)))),
             BinOp::Eq => Some(ExprKind::Bool(lv == rv)),
             BinOp::Ne => Some(ExprKind::Bool(lv != rv)),
             BinOp::Lt => Some(ExprKind::Bool(lv < rv)),

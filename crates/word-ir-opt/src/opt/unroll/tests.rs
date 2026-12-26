@@ -211,13 +211,13 @@ fn runtime_sum_composes_pairs_and_runs_at_most_one_tail_step() {
     let opt = check(&m, &unary_args(&ns));
     assert_eq!(binops(&opt).iter().filter(|&&op| op == BitOr).count(), 3);
     for n in ns {
-        let mut state = 29_u64;
-        let mut acc = 0_u64;
+        let mut state = 29_i64;
+        let mut acc = 0_i64;
         for i in 0..n {
-            state = state.wrapping_mul((-17i64) as u64).wrapping_add(29);
-            acc = acc.wrapping_add(((acc >> 1) ^ (state >> 1) ^ i as u64) | 1);
+            state = state.wrapping_mul(-17).wrapping_add(29);
+            acc = acc.wrapping_add(((acc >> 1) ^ (state >> 1) ^ i) | 1);
         }
-        assert_eq!(run(&opt, &[n]), scalar(acc as i64));
+        assert_eq!(run(&opt, &[n]), scalar(acc));
     }
 }
 

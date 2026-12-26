@@ -24,6 +24,9 @@ impl<'a> UnitCx<'_, 'a> {
         let Some(param) = f.params.iter().find(|p| p.name == root) else {
             return;
         };
+        if self.copies_aggregate(param.ownership, &param.ty) {
+            return;
+        }
         let by_value = !matches!(
             param.ty,
             Type::Struct(_)

@@ -34,7 +34,12 @@ pub(crate) trait Scalar: Integer {
         if ty.is_float() {
             self.emit_float_binop(op, ty, dst, lhs.float()?, rhs.float()?)
         } else {
-            self.emit_int_binop(op, ty.is_unsigned64(), dst, lhs, rhs)
+            let unsigned = if op == IrBinOp::Shr {
+                !ty.is_signed()
+            } else {
+                ty.is_unsigned64()
+            };
+            self.emit_int_binop(op, unsigned, dst, lhs, rhs)
         }
     }
 

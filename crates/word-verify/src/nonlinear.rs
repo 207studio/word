@@ -514,6 +514,7 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::BinOp(op @ (BinOp::Shl | BinOp::Shr), l, _) => {
                 let left = self.operand_ty(l, st, subst, depth + 1)?;
                 typed(match (op, left) {
+                    (BinOp::Shr, OperandTy::Typed(ty)) => ty,
                     (_, OperandTy::Typed(ty)) if ty != Type::U8 => ty,
                     _ => Type::I64,
                 })
@@ -581,7 +582,7 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<Type> {
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             return Some(match self.operand_ty(l, st, subst, 0)? {
-                OperandTy::Typed(ty) if ty != Type::U8 => ty,
+                OperandTy::Typed(ty) if op == BinOp::Shr || ty != Type::U8 => ty,
                 _ => Type::I64,
             });
         }
@@ -640,7 +641,6 @@ impl<'a> UnitCx<'_, 'a> {
             BinOp::Shr => {
                 let width = i128::from(ty.bit_width().unwrap_or(64));
                 let amount = Formula::And(vec![
-                    Formula::ge(a.clone(), LinExpr::constant(0)),
                     Formula::ge(b.clone(), LinExpr::constant(0)),
                     Formula::lt(b.clone(), LinExpr::constant(width)),
                 ]);

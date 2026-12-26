@@ -408,6 +408,7 @@ fn fold_unsigned(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
         IrBinOp::Mul => x.checked_mul(y)?,
         IrBinOp::Div => x.checked_div(y)?,
         IrBinOp::Mod => x.checked_rem(y)?,
+        IrBinOp::Shr => x.checked_shr(u32::try_from(y).ok()?)?,
         IrBinOp::Lt => (x < y) as u64,
         IrBinOp::Le => (x <= y) as u64,
         IrBinOp::Gt => (x > y) as u64,
@@ -459,13 +460,7 @@ fn fold_binop(op: IrBinOp, a: i64, b: i64) -> Option<i64> {
                 None
             }
         }
-        IrBinOp::Shr => {
-            if (0..64).contains(&b) {
-                (a as u64).checked_shr(b as u32).map(|u| u as i64)
-            } else {
-                None
-            }
-        }
+        IrBinOp::Shr => a.checked_shr(u32::try_from(b).ok()?),
         IrBinOp::Eq => Some(if a == b { 1 } else { 0 }),
         IrBinOp::Ne => Some(if a != b { 1 } else { 0 }),
         IrBinOp::Lt => Some(if a < b { 1 } else { 0 }),
@@ -1583,7 +1578,7 @@ mod tests {
     }
 
     #[test]
-    fn folds_wrapping_logical_shr_satsub_unop_and_mask() {
+    fn folds_wrapping_typed_shr_satsub_unop_and_mask() {
         assert_eq!(
             fold_binop(IrBinOp::WrappingAdd, i64::MAX, 1),
             Some(i64::MIN)
@@ -1593,7 +1588,8 @@ mod tests {
             Some(i64::MAX)
         );
         assert_eq!(fold_binop(IrBinOp::WrappingMul, i64::MAX, 2), Some(-2));
-        assert_eq!(fold_binop(IrBinOp::Shr, -1, 1), Some(i64::MAX));
+        assert_eq!(fold_binop(IrBinOp::Shr, -1, 1), Some(-1));
+        assert_eq!(fold_unsigned(IrBinOp::Shr, -1, 1), Some(i64::MAX));
         assert_eq!(fold_binop(IrBinOp::Shr, 16, -1), None);
         assert_eq!(fold_binop(IrBinOp::Shr, 16, 64), None);
         assert_eq!(fold_binop(IrBinOp::Div, i64::MIN, -1), None);

@@ -1209,6 +1209,7 @@ fn sinks(program: &Program) -> Vec<String> {
 fn inferred_let_of_a_type_parameter_keeps_the_instance_type() {
     let bodies = [
         "let y = x; sink(y);",
+        "let y = x >> 1; sink(y);",
         "let z = x; let y = z; sink(y);",
         "let y = id(x); sink(y);",
         "let y = id::<T>(x); sink(y);",
@@ -1250,6 +1251,8 @@ fn parameter_and_concrete_lets_are_typed_independently() {
     assert_eq!(sinks(&out), ["i64"]);
     let out = instance_at("u8", "let r = id::<u8>(b); sink(r);");
     assert_eq!(sinks(&out), ["i64"]);
+    let out = instance_at("u8", "let r = b >> 1; sink(r);");
+    assert_eq!(sinks(&out), ["i64"]);
 }
 
 #[test]
@@ -1268,7 +1271,7 @@ fn expected_type_settles_widened_parameter_arithmetic() {
     for value in [
         "x + 1",
         "x & 7",
-        "x >> 1",
+        "x << 1",
         "-x",
         "min(x, x)",
         "wrapping_add(x, 1)",
@@ -1291,7 +1294,15 @@ fn expected_type_settles_widened_parameter_arithmetic() {
 
 #[test]
 fn shifts_are_weak_only_when_both_operands_are() {
-    for op in ["<<", ">>"] {
+    let out = mono(&format!(
+        "{ID}fn f(x: u8) -> i64 {{ ret id(x >> 1) >> 8; }}"
+    ));
+    assert_eq!(fn_names(&out), ["id__u8", "f"]);
+    for (op, byte_result) in [("<<", "i64"), (">>", "u8")] {
+        assert_eq!(
+            instance_of_id("x: u8, n: i64", &format!("x {op} n")),
+            byte_result
+        );
         for ty in ["i8", "i16", "i32", "u16", "u32"] {
             let params = format!("x: {ty}, n: i64");
             for arg in [

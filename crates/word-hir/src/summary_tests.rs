@@ -321,6 +321,7 @@ fn canonical_bytes_cover_every_field() {
         |s, _, _| s.memory.result = BTreeSet::from([MemorySource::Param(1)]),
         |s, _, _| s.memory.result = BTreeSet::from([MemorySource::Memory(1)]),
         |s, _, _| s.memory.stores = BTreeMap::from([(0, BTreeSet::from([MemorySource::Param(1)]))]),
+        |s, v, _| s.memory.indirect_writes = v,
         |s, v, _| s.memory.loads = BTreeMap::from([((0, String::new()), v)]),
         |s, _, n| s.direct_effects = n,
         |s, _, n| s.transitive_effects = n,
@@ -841,4 +842,42 @@ fn tuple_unpack_only_frees_owned_fields_that_are_not_returned() {
             .frees_params
             .is_empty());
     }
+}
+
+#[test]
+fn empty_variants_do_not_return_the_mutated_containers_contents() {
+    let src = format!(
+        "{MEM}
+        enum Maybe {{ None, Some(S) }}
+        fn save(dst: i64, p: i64) -> Maybe eff {{ raw_mem }} {{
+            mem.store_i64(dst, 0, p);
+            ret Maybe::None;
+        }}
+        fn insert(dst: i64, p: i64) eff {{ mem, raw_mem }} {{
+            let previous = save(dst, p);
+        }}"
+    );
+    assert!(frees(&src, "insert").is_empty());
+    let populated = src.replace("ret Maybe::None;", "ret Maybe::Some(S { buf: dst });");
+    assert!(frees(&populated, "insert").contains(&1));
+}
+
+#[test]
+fn direct_and_indirect_stores_have_distinct_destinations() {
+    let src = format!(
+        "{MEM}
+        fn save(dst: i64, p: i64) eff {{ raw_mem }} {{
+            mem.store_i64(dst, 0, p);
+        }}
+        fn check(p: i64) eff {{ mem, raw_mem }} {{
+            let outer = mem.alloc(16);
+            let inner = mem.alloc(16);
+            mem.store_i64(outer, 0, inner);
+            save(outer, p);
+            let owner = S {{ buf: inner }};
+        }}"
+    );
+    assert!(frees(&src, "check").is_empty());
+    let nested = src.replace("mem.store_i64(dst,", "mem.store_i64(mem.load_i64(dst, 0),");
+    assert_eq!(frees(&nested, "check"), [0]);
 }

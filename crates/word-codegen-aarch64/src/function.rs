@@ -309,10 +309,15 @@ impl CodegenAArch64 {
                                     IrBinOp::Add | IrBinOp::WrappingAdd => enc_add_reg,
                                     _ => unreachable!(),
                                 };
+                                let mode = if !right {
+                                    0
+                                } else if value_ty(func, lhs)?.is_signed() {
+                                    2
+                                } else {
+                                    1
+                                };
                                 self.emit_u32(
-                                    encode(reg, address, offset)
-                                        | (u32::from(right) << 22)
-                                        | (shift << 10),
+                                    encode(reg, address, offset) | (mode << 22) | (shift << 10),
                                 );
                             }
                             self.emit_store_val(result, reg, &layout)?;

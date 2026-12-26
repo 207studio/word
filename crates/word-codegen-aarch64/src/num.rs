@@ -237,6 +237,7 @@ impl CodegenAArch64 {
             IrBinOp::Sub | IrBinOp::WrappingSub => enc_sub_imm(dst, lhs, n, false),
             IrBinOp::Shl | IrBinOp::Shr if n == 0 => enc_mov_reg(dst, lhs),
             IrBinOp::Shl if n < 64 => enc_lsl_imm(dst, lhs, n),
+            IrBinOp::Shr if n < 64 && ty.is_signed() => enc_asr_imm(dst, lhs, n),
             IrBinOp::Shr if n < 64 => enc_lsr_imm(dst, lhs, n),
             IrBinOp::Mul | IrBinOp::WrappingMul if n > 1 && n.is_power_of_two() => {
                 enc_lsl_imm(dst, lhs, n.trailing_zeros())
@@ -307,6 +308,7 @@ impl CodegenAArch64 {
             IrBinOp::BitOr => self.emit_u32(enc_orr(dst, lhs, rhs)),
             IrBinOp::BitXor => self.emit_u32(enc_eor(dst, lhs, rhs)),
             IrBinOp::Shl => self.emit_u32(enc_lslv(dst, lhs, rhs)),
+            IrBinOp::Shr if ty.is_signed() => self.emit_u32(enc_asrv(dst, lhs, rhs)),
             IrBinOp::Shr => self.emit_u32(enc_lsrv(dst, lhs, rhs)),
             IrBinOp::Min => {
                 self.emit_u32(enc_cmp_reg(lhs, rhs));

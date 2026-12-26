@@ -210,12 +210,14 @@ fn push_memory(out: &mut Vec<u8>, memory: &MemoryFlow) {
         returns,
         result,
         stores,
+        indirect_writes,
         loads,
     } = memory;
     push_usize_set(out, frees);
     push_usize_set(out, explicit_frees);
     push_usize_set(out, returns);
     push_sources(out, result);
+    push_usize_set(out, indirect_writes);
     push_usize(out, stores.len());
     for (dst, srcs) in stores {
         push_usize(out, *dst);
@@ -548,6 +550,9 @@ fn opaque_memory(f: &FnDecl) -> MemoryFlow {
         explicit_frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
         returns: (0..f.params.len()).collect(),
         result: all().collect(),
+        indirect_writes: (0..f.params.len())
+            .filter(|&i| f.params[i].ownership != Ownership::View)
+            .collect(),
         stores: (0..f.params.len())
             .filter(|&i| f.params[i].ownership != Ownership::View)
             .map(|i| (i, all().collect()))

@@ -477,12 +477,21 @@ fn effects_and_elements_are_legitimate_witnesses() {
 }
 
 #[test]
+fn copied_field_postcondition_witness_reports_the_entry_value() {
+    assert_real(
+        "struct Cell { val: i64 } fn clear(c: Cell) ens c.val == 0 { c.val = 0; }",
+        "E_POSTCOND_FAIL",
+        |w| w["c.val"] != 0,
+    );
+}
+
+#[test]
 fn callee_post_state_is_a_contract_witness() {
     assert_contract(
         r#"
         struct Cell { val: i64 }
 
-        fn clear(c: Cell) -> i64
+        fn clear(inout c: Cell) -> i64
             ens c.val == 0
         {
             c.val = 0;

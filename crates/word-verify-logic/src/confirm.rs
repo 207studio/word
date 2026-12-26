@@ -300,7 +300,7 @@ fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
     let shift = || {
         u32::try_from(b)
             .ok()
-            .filter(|k| ty.bit_width().is_some_and(|w| *k < w) && a >= 0)
+            .filter(|k| ty.bit_width().is_some_and(|w| *k < w))
     };
     let traps = b == 0 || (lo < 0 && a == lo && b == -1);
     let result = match op {
@@ -310,7 +310,7 @@ fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
         BinOp::BitAnd if fits(b) => Some(a & b),
         BinOp::BitOr if fits(b) => Some(a | b),
         BinOp::BitXor if fits(b) => Some(a ^ b),
-        BinOp::Shl => shift().and_then(|k| a.checked_mul(1i128.checked_shl(k)?)),
+        BinOp::Shl if a >= 0 => shift().and_then(|k| a.checked_mul(1i128.checked_shl(k)?)),
         BinOp::Shr => shift().map(|k| a >> k),
         _ => None,
     };
@@ -381,4 +381,33 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
 
 pub fn model_satisfies(candidate: Candidate<'_>) -> bool {
     Exact::new(candidate, Replay::LoopModel).formula(candidate.goal, 0) == Some(true)
+}
+
+#[test]
+fn shr_matches_floor_division_for_every_valid_count() {
+    for (width, signed, unsigned) in [
+        (8, Type::I8, Type::U8),
+        (16, Type::I16, Type::U16),
+        (32, Type::I32, Type::U32),
+        (64, Type::I64, Type::U64),
+    ] {
+        let high = 1i128 << (width - 1);
+        for (ty, values) in [
+            (signed, [-high, -high + 1, -3, -1, 0, high - 1]),
+            (unsigned, [0, 1, high - 1, high, high + 1, 2 * high - 1]),
+        ] {
+            for count in 0..width {
+                for value in values {
+                    assert_eq!(
+                        apply(BinOp::Shr, value, count, &ty),
+                        Some(value.div_euclid(1i128 << count)),
+                        "{ty:?}: {value} >> {count}"
+                    );
+                }
+            }
+            for count in [-1, width, width + 1, 1i128 << 32] {
+                assert_eq!(apply(BinOp::Shr, 1, count, &ty), None, "{ty:?}: {count}");
+            }
+        }
+    }
 }

@@ -859,8 +859,9 @@ fn inferred_break_exit_does_not_assume_the_negated_guard() {
 fn loop_condition_does_not_restore_a_pre_call_invariant_on_exit() {
     let clear = "fn clear(inout x: i64) -> bool ens x == 0 && ret == false { x = 0; ret false }";
     rejects(&format!("{clear} fn f() -> i64 ens ret == 5 {{ let x = 5; while clear(x) inv x == 5 dec 0 {{ break }} ret x }}"),"E_ALIAS_CONFLICT");
-    let set = "struct C { val: i64 } fn clear(x: C) -> bool ens x.val == 0 && ret == false { x.val = 0; ret false }";
-    rejects(&format!("{set} fn f() -> i64 ens ret == 5 {{ let x = C {{ val: 5 }}; while clear(x) inv x.val == 5 dec 0 {{ break }} ret x.val }}"),"E_LOOP_GUARD_EFFECT");
+    let set =
+        "struct C { val: i64 } fn clear(x: C) -> bool ens ret == false { x.val = 0; ret false }";
+    ok(&format!("{set} fn f() -> i64 ens ret == 5 {{ let x = C {{ val: 5 }}; while clear(x) inv x.val == 5 dec 0 {{ break }} ret x.val }}"));
 }
 
 #[test]

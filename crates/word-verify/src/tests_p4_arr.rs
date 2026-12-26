@@ -192,7 +192,7 @@ fn writes_nested_inside_loop_statements_are_havocked() {
         "let x: i64 = two_after(a);",
     ] {
         postfail(&format!(
-            "fn set_two(inout a: [i64; 2]) {{ a[0] = 2; }} fn two_after(a: [i64; 2]) -> i64 {{ a[0] = 2; ret 0 }} \
+            "fn set_two(inout a: [i64; 2]) {{ a[0] = 2; }} fn two_after(inout a: [i64; 2]) -> i64 {{ a[0] = 2; ret 0 }} \
              fn f(n: i64) -> i64 req n >= 0 ens ret == 1 {{ let a: [i64; 2] = [1, 0]; let i: i64 = 0; \
              while i < n inv i >= 0 dec n - i {{ {body} i = i + 1; }} ret a[0] }}"
         ));
@@ -266,15 +266,15 @@ fn callee_ens_gives_exactly_what_it_states() {
 }
 
 #[test]
-fn by_value_array_callee_writes_reach_the_caller_at_runtime() {
+fn by_value_array_writes_preserve_the_caller() {
     let mutate = "fn mutate(a: [i64; 2]) { a[0] = 9; }";
-    postfail(&format!(
+    ok(&format!(
         "{mutate} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }}"
     ));
-    postfail(&format!(
+    ok(&format!(
         "{mutate} fn mid(b: [i64; 2]) {{ mutate(b) }} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; mid(a); ret a[0] }}"
     ));
-    postfail(
+    ok(
         "fn mutate(a: [i64; 2]) { a = [7, 7]; } fn g() -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; mutate(a); ret a[0] }",
     );
     ok(
@@ -288,38 +288,72 @@ fn callee_facts_about_its_written_parameter_do_not_leak() {
     postfail("fn bump(a: [i64; 2]) ens a[0] == 1 { a[0] = 5; }");
     let keep = "fn keep(a: [i64; 2]) req a[0] == 1 ens a[0] == 1 { a[0] = 5; }";
     ok(keep);
-    for want in ["1", "5"] {
-        postfail(&format!("{keep} fn g() -> i64 ens ret == {want} {{ let a: [i64; 2] = [1, 2]; keep(a); ret a[0] }}"));
-    }
+    let caller = format!(
+        "{keep} fn g() -> i64 ens ret == 1 {{ let a: [i64; 2] = [1, 2]; keep(a); ret a[0] }}"
+    );
+    ok(&caller);
+    postfail(&caller.replace("ret == 1", "ret == 5"));
 }
 
 #[test]
-fn aliasing_array_arguments_with_a_writer_are_rejected() {
-    let pair = "fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { x[0] = 9; ret y[0] }";
+fn aggregate_copies_keep_entry_contracts_when_written_and_forwarded() {
+    let src = "struct Point { x: i64 }
+        fn set(inout p: Point) ens p.x == 66 { p.x = 66; }
+        fn touch(a: [i64; 4], p: Point) -> i64
+            req a[0] == 11 && p.x == 31
+            ens a[0] == 11 && p.x == 31 && ret == 165
+        { a[0] = 99; set(p); ret a[0] + p.x }
+        fn g() -> i64 ens ret == 42 {
+            let a: [i64; 4] = [11; 4]; let p = Point { x: 31 };
+            let r = touch(a, p); ret a[0] + p.x
+        }";
+    ok(src);
+    postfail(&src.replace("ens a[0] == 11", "ens a[0] == 99"));
+    postfail(&src.replace("p.x == 31 && ret", "p.x == 66 && ret"));
+    postfail(&src.replace("ret == 42", "ret == 165"));
+    let pair = "struct Point { x: i64 }
+        fn pair(p: Point, q: Point) -> i64 ens ret == q.x { p.x = 9; ret q.x }
+        fn g() -> i64 ens ret == 1 { let p = Point { x: 1 }; ret pair(p, p) }";
+    ok(pair);
+    ok(&pair.replace("pair(p: Point, q:", "pair(inout p: Point, q:"));
     rejects(
-        &format!("{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }}"),
+        &pair.replace("pair(p: Point, q:", "pair(inout p: Point, view q:"),
         "E_ALIAS_CONFLICT",
     );
+}
+
+#[test]
+fn aliased_array_arguments_are_independent_copies() {
+    ok("fn pair(inout x: [i64; 4], y: [i64; 4]) -> i64 ens x[0] == 9 && ret == y[0] { x[0] = 9; ret y[0] }
+        fn g() -> i64 ens ret == 10 { let a: [i64; 4] = [1; 4]; let r = pair(a, a); ret r + a[0] }");
+    let pair = "fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { x[0] = 9; ret y[0] }";
+    ok(&format!(
+        "{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }}"
+    ));
     ok(&format!("{pair} fn g() {{ let a: [i64; 2] = [1, 2]; let b: [i64; 2] = a; let r: i64 = pair(a, b); }}"));
     ok(
         "fn pair(x: [i64; 2], y: [i64; 2]) -> i64 ens ret == y[0] { ret y[0] + 0 * x[0] } \
         fn g() { let a: [i64; 2] = [1, 2]; let r: i64 = pair(a, a); }",
     );
-    rejects(
+    ok(
         "struct S { v: [i64; 2] } fn w(x: [i64; 2], s: S) { x[0] = 9; } \
          fn g() { let s: S = S { v: [1, 2] }; w(s.v, s) }",
-        "E_ALIAS_CONFLICT",
     );
 }
 
 #[test]
-fn a_parameter_next_to_a_written_slice_is_not_tracked() {
-    let through = "fn through(a: [i64; 2], p: Slice<i64>) -> i64 eff { mem } ens ret == 1 \
+fn array_copies_are_independent_of_incoming_slice_storage() {
+    let through =
+        "fn through(a: [i64; 2], p: Slice<i64>) -> i64 eff { mem } req p.len > 0 ens ret == 1 \
                    { let z: [i64; 2] = a; a[0] = 1; slice.store_i64(p, 0, 9); ret a[0] }";
-    postfail(through);
+    ok(through);
     let via_copy = "fn through(a: [i64; 2], p: Slice<i64>) -> i64 eff { mem } req a[0] == 1 && p.len > 0 ens ret == 1 \
                     { let q: Slice<i64> = p; slice.store_i64(q, 0, 9); ret a[0] }";
-    rejects(via_copy, "E_CONTRACT_UNDECIDABLE");
+    ok(via_copy);
+    rejects(
+        &via_copy.replace("through(a:", "through(inout a:"),
+        "E_CONTRACT_UNDECIDABLE",
+    );
     ok("fn read(a: [i64; 2], p: Slice<i64>) -> i64 req a[0] == 1 && p.len > 0 ens ret == 1 { let x: i64 = p[0]; ret a[0] }");
 }
 
@@ -418,29 +452,25 @@ fn surfaced(src: &str) -> Vec<Diagnostic> {
 }
 
 #[test]
-fn interface_dispatch_forgets_array_arguments() {
+fn interface_dispatch_preserves_array_copies() {
     let src = "iface Poke { fn poke(view self, a: [i64; 2]); } \
                impl Poke for i64 { fn poke(view self, a: [i64; 2]) { a[0] = 9; } } \
                fn use_it<T: Poke>(x: T) -> i64 ens ret == 1 { let a: [i64; 2] = [1, 2]; x.poke(a); ret a[0] }";
-    assert!(surfaced(src).iter().any(|d| d.code == "E_POSTCOND_FAIL"));
+    assert!(surfaced(src).is_empty());
 }
 
 #[test]
-fn a_view_parameter_aliasing_a_written_parameter_is_rejected() {
-    rejects(
-        "fn w(view x: [i64; 2], y: [i64; 2]) ens x[0] == x[0] { y[0] = 9; } \
-         fn g() { let a: [i64; 2] = [1, 2]; w(a, a) }",
-        "E_ALIAS_CONFLICT",
-    );
+fn a_view_can_alias_a_copy_but_not_an_inout_array() {
+    let src = "fn w(view x: [i64; 2], y: [i64; 2]) ens x[0] == x[0] { y[0] = 9; }
+         fn g() { let a: [i64; 2] = [1, 2]; w(a, a) }";
+    ok(src);
+    rejects(&src.replace(", y:", ", inout y:"), "E_ALIAS_CONFLICT");
 }
 
 #[test]
-fn nested_array_rows_passed_twice_to_a_writer_are_rejected() {
-    rejects(
-        "fn w(x: [i64; 2], y: [i64; 2]) { x[0] = 9; } \
-         fn g() { let m: [[i64; 2]; 2] = [[1, 2], [3, 4]]; w(m[0], m[0]) }",
-        "E_ALIAS_CONFLICT",
-    );
+fn nested_array_rows_passed_twice_are_copied() {
+    ok("fn w(x: [i64; 2], y: [i64; 2]) { x[0] = 9; }
+         fn g() { let m: [[i64; 2]; 2] = [[1, 2], [3, 4]]; w(m[0], m[0]) }");
 }
 
 #[test]
@@ -491,8 +521,8 @@ fn a_local_named_v_does_not_stand_in_for_the_result() {
 }
 
 #[test]
-fn a_struct_holding_a_slice_can_alias_an_array_parameter() {
-    postfail(
+fn a_struct_holding_a_slice_cannot_alias_an_array_copy() {
+    ok(
         "struct H { s: Slice<i64> } fn g(x: [i64; 2], h: H) -> i64 eff { mem } req h.s.len > 0 ens ret == 1 \
          { let z: [i64; 2] = x; x[0] = 1; let d: Slice<i64> = h.s; d[0] = 9; ret x[0] }",
     );

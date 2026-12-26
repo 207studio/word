@@ -1,0 +1,35 @@
+const MAX_U64: u64 = 9223372036854775807 * 2 + 1;
+const BYTE: u8 = 2;
+const BASE: i8 = 64;
+const NESTED: i8 = (BASE << 1) >> 1;
+
+fn identity<T>(x: T) -> T { ret x; }
+
+fn mixed(x: u8, y: u64) -> bool { ret identity(x >> 1) == y; }
+
+fn signed(a: i8, b: i16, c: i32, d: i64, n: i64, expected: i64) -> bool
+    req 0 <= n && n < 8
+{
+    ret ((a >> n) as i64) == expected && ((b >> n) as i64) == expected
+    && ((c >> n) as i64) == expected && (d >> n) == expected;
+}
+
+fn unsigned(a: u8, b: u16, c: u32, d: u64, n: i64) -> bool
+    req n == 1
+{
+    ret (a >> n) == 127 && (b >> n) == 32767 && (c >> n) == 2147483647
+    && (d >> n) == 9223372036854775807;
+}
+
+fn main() -> i64 {
+    if !signed(-8, -8, -8, -8, 1, -4) { ret 1; }
+    if !signed(-1, -1, -1, -1, 1, -1) { ret 2; }
+    if !signed(-9, -9, -9, -9, 1, -5) { ret 3; }
+    if !signed(-8, -8, -8, -8, 7, -1) { ret 4; }
+    if !unsigned(255, 65535, 4294967295, MAX_U64, 1) { ret 5; }
+    if (-8 >> 1) != -4 || (MAX_U64 >> 63) != 1 { ret 6; }
+    if NESTED != -64 { ret 7; }
+    if (wrapping_add(BYTE >> 1, 32767 as i16) >> 1) != -16384 { ret 8; }
+    if !mixed(128, 64) { ret 9; }
+    ret 42;
+}

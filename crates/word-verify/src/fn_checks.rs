@@ -475,6 +475,19 @@ impl<'a> UnitCx<'_, 'a> {
             post_roots.insert("ret".to_string());
             post_roots.insert("v".to_string());
             let mut post_st = st.scoped_for_contract(&post_roots);
+            let copies: HashSet<_> = f
+                .params
+                .iter()
+                .filter(|p| self.copies_aggregate(p.ownership, &p.ty))
+                .map(|p| p.name.as_str())
+                .collect();
+            if !copies.is_empty() {
+                for (key, ssa) in post_st.ssa_map.iter_mut() {
+                    if copies.contains(key.split('.').next().unwrap_or(key)) {
+                        ssa.clone_from(self.entry_ssa.get(key).unwrap_or(key));
+                    }
+                }
+            }
             post_st
                 .var_types
                 .insert("ret".to_string(), fn_ret_ty.clone());

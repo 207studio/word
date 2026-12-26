@@ -64,7 +64,7 @@
   - 배열 인덱스 경계(`0 <= idx < N`), 0 나눗셈(`d != 0`), 부호 있는 64비트 오버플로, 시프트 범위의 정적 증명
   - 선형 타입상태(`own Resource@State`, `view`, `transition`, `consume`): 누수·Use-After-Close·Double-Free·프로토콜 오류를 컴파일 단계에서 거부
   - 순수 기본 Capability 이펙트(`eff { ... }`): 선언·예산을 벗어난 부수효과를 거부
-- **증명하지 않는 신뢰 경계**: `raw_mem`·`ffi` 코드, `diverge`, `rt.trap`, 인스턴스화되지 않은 제네릭, 호스트 OS, 컴파일러 구현 자체. `wordc verify --format=agent`의 `trust_assumptions`는 프로그램에서 사용한 신뢰 항목을 나열한다. 빈 목록이어도 컴파일러와 OS의 정확성은 별도로 전제한다.
+- **증명하지 않는 신뢰 경계**: `raw_mem`·`ffi` 코드, `diverge`, `stack_bound`, `rt.trap`, 인스턴스화되지 않은 제네릭, 호스트 OS, 컴파일러 구현 자체. `wordc verify --format=agent`의 `trust_assumptions`는 프로그램에서 사용한 신뢰 항목을 나열한다. 빈 목록이어도 컴파일러와 OS의 정확성은 별도로 전제한다.
 
 ### 현재 검증 범위와 코드 생성
 
