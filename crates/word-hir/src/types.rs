@@ -16,6 +16,7 @@ type NodeKey = (String, String, usize);
 
 pub(crate) struct TypeTables {
     pub drop_info: DropInfo,
+    const_types: HashMap<String, Type>,
     pub struct_fields: StructFields,
     pub enum_payloads: EnumPayloads,
     struct_params: HashMap<String, Vec<String>>,
@@ -77,6 +78,7 @@ impl TypeTables {
     pub fn new(program: &Program) -> Self {
         let mut t = TypeTables {
             drop_info: DropInfo::new(program),
+            const_types: HashMap::new(),
             struct_fields: HashMap::new(),
             enum_payloads: HashMap::new(),
             struct_params: HashMap::new(),
@@ -95,6 +97,11 @@ impl TypeTables {
             }
             out
         };
+        for c in &program.consts {
+            for key in names(&c.crate_name, &c.name) {
+                t.const_types.insert(key, c.ty.clone());
+            }
+        }
         for s in &program.structs {
             let fs: Vec<(String, Type, Option<Expr>)> = s
                 .fields
@@ -225,6 +232,10 @@ impl TypeTables {
 
     pub fn may_contain_slice(&self, ty: &Type) -> bool {
         self.slice_in(ty, &self.slice_structs, &self.slice_enums)
+    }
+
+    pub fn const_ty(&self, crate_name: &str, name: &str) -> Option<Type> {
+        qualified(&self.const_types, crate_name, name).cloned()
     }
 
     pub fn may_drop(&self, ty: Option<&Type>, crate_name: &str) -> bool {

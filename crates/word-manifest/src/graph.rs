@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub use crate::manifest::check_target_name;
 use crate::manifest::{
     canonical_in_workspace, expand_workspace_members, manifest_is_file, CrateKind, DepSpec,
-    ManifestFile, PackageManifest,
+    ManifestFile, PackageManifest, PalManifest,
 };
 use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
@@ -26,6 +26,7 @@ pub struct CrateSpec {
     pub dep_specs: BTreeMap<String, DepSpec>,
     pub sealed_effects: BTreeSet<String>,
     pub target_entries: BTreeMap<String, PathBuf>,
+    pub pal: Option<PalManifest>,
 }
 
 impl CrateSpec {
@@ -48,9 +49,118 @@ pub struct WorkspaceGraph {
     pub topo_order: Vec<String>,
     /// Target whose per-target entries were selected.
     pub target: String,
+    kit_names: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct KitRoots {
+    pub ui_core: Option<PathBuf>,
+    pub pal: Option<PathBuf>,
+}
+
+impl KitRoots {
+    fn resolve(
+        self,
+        crates: &mut BTreeMap<String, CrateSpec>,
+        idents: &mut BTreeMap<String, String>,
+        dirs: &mut BTreeMap<PathBuf, String>,
+    ) -> Result<BTreeSet<String>, PkgError> {
+        let pal_graph = idents.contains_key("word_pal")
+            || crates.values().any(|spec| {
+                spec.pal.is_some()
+                    || spec
+                        .dep_specs
+                        .keys()
+                        .any(|name| normalize_crate_ident(name) == "word_pal")
+            });
+        let ui_core = self
+            .ui_core
+            .filter(|_| pal_graph || !crates.contains_key("word-ui-core"));
+        let roots = [("word-pal", self.pal), ("word-ui-core", ui_core)];
+        let mut loaded = BTreeSet::new();
+        loop {
+            let mut changed = false;
+            for (name, root) in &roots {
+                let Some(root) = root else { continue };
+                let ident = normalize_crate_ident(name);
+                if loaded.contains(*name)
+                    || (!idents.contains_key(&ident)
+                        && !crates.values().any(|c| {
+                            c.dep_specs
+                                .keys()
+                                .any(|k| normalize_crate_ident(k) == ident)
+                        }))
+                {
+                    continue;
+                }
+                let manifest = root.join("Word.toml");
+                if root.is_symlink() {
+                    return Err(PkgError::new(
+                        PkgErrorCode::ManifestIo,
+                        format!("kit root {} cannot be a symlink", root.display()),
+                    ));
+                }
+                let canonical = fs::canonicalize(root).map_err(|err| {
+                    PkgError::new(
+                        PkgErrorCode::ManifestIo,
+                        format!("invalid kit root {}: {err}", root.display()),
+                    )
+                })?;
+                if let Some(existing) = idents.get(&ident) {
+                    if existing != name
+                        || fs::canonicalize(&crates[existing].root_dir).as_ref().ok()
+                            != Some(&canonical)
+                    {
+                        return Err(PkgError::new(
+                            PkgErrorCode::DuplicateCrate,
+                            format!("crate '{existing}' shadows canonical kit '{name}'"),
+                        )
+                        .with_crate(existing));
+                    }
+                } else {
+                    let pkg = load_member_manifest(&manifest, &canonical, &BTreeSet::new())?
+                        .package
+                        .filter(|pkg| pkg.name == *name)
+                        .ok_or_else(|| {
+                            PkgError::new(
+                                PkgErrorCode::ManifestParse,
+                                format!("kit must declare package '{name}'"),
+                            )
+                            .with_file(manifest.display().to_string())
+                        })?;
+                    insert_crate_spec(crates, idents, dirs, canonical, manifest.clone(), pkg)?;
+                }
+                let spec = &crates[*name];
+                if !spec.sealed_effects.is_empty() {
+                    return Err(PkgError::new(
+                        PkgErrorCode::SealUntrusted,
+                        format!("kit '{name}' cannot declare sealed effects"),
+                    )
+                    .with_crate(*name)
+                    .with_file(manifest.display().to_string()));
+                }
+                if spec.kind != CrateKind::Lib || spec.pal.is_some() {
+                    return Err(PkgError::new(
+                        PkgErrorCode::ManifestParse,
+                        format!("kit '{name}' must be a library without an app"),
+                    )
+                    .with_file(manifest.display().to_string()));
+                }
+                loaded.insert(name.to_string());
+                changed = true;
+            }
+            if !changed {
+                return Ok(loaded);
+            }
+        }
+    }
 }
 
 impl WorkspaceGraph {
+    pub fn is_kit(&self, name: &str) -> bool {
+        self.kit_names.contains(name)
+    }
+
     /// Loads a workspace (or standalone package) rooted at `root_dir`, validates all
     /// dependencies, rejects cycles, and computes a deterministic Kahn topological order.
     pub fn load(root_dir: &Path) -> Result<Self, PkgError> {
@@ -63,6 +173,15 @@ impl WorkspaceGraph {
         root_dir: &Path,
         target: &str,
         std_root: Option<&Path>,
+    ) -> Result<Self, PkgError> {
+        Self::load_with_kits(root_dir, target, std_root, KitRoots::default())
+    }
+
+    pub fn load_with_kits(
+        root_dir: &Path,
+        target: &str,
+        std_root: Option<&Path>,
+        kits: KitRoots,
     ) -> Result<Self, PkgError> {
         check_target_name(target)?;
         let root_manifest_path = root_dir.join("Word.toml");
@@ -213,6 +332,7 @@ impl WorkspaceGraph {
             canon_dir_to_name,
             trusted_seals,
             std_root: std_root.map(Path::to_path_buf),
+            kits,
             target: target.to_string(),
         })
     }
@@ -227,6 +347,7 @@ impl WorkspaceGraph {
             mut canon_dir_to_name,
             trusted_seals,
             std_root,
+            kits,
             target,
         } = parts;
         let trusted: BTreeSet<String> = trusted_seals
@@ -252,6 +373,7 @@ impl WorkspaceGraph {
             })?),
             None => None,
         };
+        let kit_names = kits.resolve(&mut crates, &mut ident_to_name, &mut canon_dir_to_name)?;
         let external = match &std_root {
             Some(std_root) => {
                 manifest_is_file(&std_root.join("Word.toml"))?;
@@ -302,6 +424,23 @@ impl WorkspaceGraph {
 
             let mut resolved_deps = BTreeSet::new();
             for (dep_key, dep_spec) in &dep_specs {
+                if kit_names.contains(cname) {
+                    let resolved =
+                        ident_to_name
+                            .get(&normalize_crate_ident(dep_key))
+                            .filter(|name| {
+                                dep_spec.path.is_none()
+                                    && (kit_names.contains(*name) || external.contains(*name))
+                            });
+                    let Some(name) = resolved else {
+                        return Err(PkgError::new(
+                            PkgErrorCode::DepMissing,
+                            format!("kit '{cname}' must depend on kit or std package '{dep_key}' by name"),
+                        ).with_crate(cname).with_file(c_mpath.display().to_string()));
+                    };
+                    resolved_deps.insert(name.clone());
+                    continue;
+                }
                 if external.contains(cname) {
                     let resolved = ident_to_name
                         .get(&normalize_crate_ident(dep_key))
@@ -403,6 +542,7 @@ impl WorkspaceGraph {
             ident_to_name,
             topo_order,
             target,
+            kit_names,
         })
     }
 
@@ -513,6 +653,7 @@ pub struct Assembly {
     pub canon_dir_to_name: BTreeMap<PathBuf, String>,
     pub trusted_seals: BTreeSet<String>,
     pub std_root: Option<PathBuf>,
+    pub kits: KitRoots,
     pub target: String,
 }
 
@@ -695,6 +836,7 @@ fn insert_crate_spec(
             dep_specs: pkg.deps,
             sealed_effects: pkg.sealed_effects,
             target_entries: pkg.target_entries,
+            pal: pkg.pal,
         },
     );
     Ok(())
@@ -891,6 +1033,7 @@ mod tests {
             dep_specs: BTreeMap::new(),
             sealed_effects: BTreeSet::new(),
             target_entries: BTreeMap::new(),
+            pal: None,
         };
         (name, spec)
     }

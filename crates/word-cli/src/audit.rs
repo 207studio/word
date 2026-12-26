@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use word_ast::ast::{self, ExprKind, Ownership, StmtKind, Type};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects_sealed, CrateCapPolicy, EffectAuditReport};
+use word_verify::{CrateCapPolicy, EffectAuditReport};
 
-use crate::load::sealed_sets;
+use crate::json::{json_str, json_str_array};
 
 const PLACEHOLDER: &str = "__any";
 
@@ -281,15 +281,83 @@ fn audited(declared: &ast::Program, policy: &CrateCapPolicy) -> Result<ast::Prog
     Ok(program)
 }
 
+pub fn workspace_policy(
+    ws: &ResolvedWorkspace,
+    budgets: BTreeMap<String, BTreeSet<String>>,
+) -> CrateCapPolicy {
+    let mut policy = CrateCapPolicy::from_budgets(budgets);
+    policy.sealed = crate::load::sealed_sets(ws);
+    policy.pal_constructors = crate::load::pal_constructors(ws);
+    policy
+}
+
+pub fn pal_json(
+    manifest: &word_manifest::PalManifest,
+    entry: &word_cap::PalAudit,
+    clean: bool,
+) -> String {
+    let slots = |slots: &BTreeMap<i64, String>| {
+        slots
+            .iter()
+            .map(|(id, asset)| format!(r#""{id}": {}"#, json_str(asset)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let names = |set: &BTreeSet<String>| json_str_array(set.iter().map(String::as_str));
+    let services = manifest
+        .services
+        .intersection(&entry.services)
+        .cloned()
+        .collect();
+    let grants = if clean {
+        manifest.grants(&entry.services)
+    } else {
+        0
+    };
+    format!(
+        concat!(
+            r#""pal": {{"abi": {}, "app": {}, "fonts": {{{}}}, "assets": {{{}}}, "#,
+            r#""effects": {}, "services": {}, "grants": {}, "system_calls": {}, "#,
+            r#""extern_calls": {}, "requires_host_validation": true}}, "#
+        ),
+        manifest.abi,
+        json_str(&manifest.app),
+        slots(&manifest.fonts),
+        slots(&manifest.assets),
+        names(&entry.effects),
+        names(&services),
+        grants,
+        names(&entry.system_calls),
+        names(&entry.extern_calls)
+    )
+}
+
+pub fn checked_pal(
+    ws: &ResolvedWorkspace,
+    name: &str,
+    program: &ast::Program,
+) -> Result<String, String> {
+    let Some(manifest) = &ws.graph.crates[name].pal else {
+        return Ok(String::new());
+    };
+    let policy = workspace_policy(ws, crate::ws::collect_all_budgets(ws));
+    let report = word_cap::audit_program_effects_with_policy(program, &policy);
+    let entry = report
+        .pal
+        .get(name)
+        .filter(|_| report.is_clean())
+        .ok_or_else(|| format!("PAL entry in '{name}' has no verified service budget"))?;
+    Ok(pal_json(manifest, entry, true))
+}
+
 pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<EffectAuditReport, String> {
     let declared = declarations(ws, &ws.graph.topo_order);
-    let mut policy = CrateCapPolicy::from_budgets(budgets.clone());
-    policy.sealed = sealed_sets(ws);
+    let policy = workspace_policy(ws, budgets.clone());
     let program = audited(&declared, &policy)?;
-    let mut report = audit_program_effects_sealed(&program, budgets, &policy.sealed);
+    let mut report = word_cap::audit_program_effects_with_policy(&program, &policy);
     let shown = |name: &str| match name.find(PLACEHOLDER) {
         Some(at) => name[..at].trim_end_matches('_').to_string(),
         None => name.to_string(),

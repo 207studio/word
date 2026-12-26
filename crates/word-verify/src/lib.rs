@@ -130,6 +130,7 @@ pub(crate) struct Frozen<'a> {
     dep_abi_hashes: BTreeMap<String, String>,
     items: items::Items<'a>,
     item_diags: Vec<items::ItemDiag>,
+    pal_violations: Vec<EffectBudgetViolation>,
     drop_info: DropInfo,
     fn_effects: BTreeMap<String, cap::FnEffects>,
     /// Conservative fixed-point summary: true if a `Slice`-returning function may return `.rodata`
@@ -250,7 +251,7 @@ impl<'a> Verifier<'a> {
                 enum_discs.insert(qual, discs);
             }
         }
-        let (_, fn_effects) = items.effects(&BTreeMap::new(), "");
+        let analysis = items.analyze_effects(&CrateCapPolicy::default());
         let mut fn_returns_ro_slice: BTreeMap<String, bool> = BTreeMap::new();
         let mut fn_returns_ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut fn_returns_ro_enum: BTreeMap<String, bool> = BTreeMap::new();
@@ -327,7 +328,8 @@ impl<'a> Verifier<'a> {
                 items,
                 item_diags,
                 drop_info: DropInfo::new(program),
-                fn_effects,
+                fn_effects: analysis.transitive,
+                pal_violations: analysis.pal.violations,
                 fn_returns_ro_slice,
                 fn_returns_ro_struct_fields,
                 fn_returns_ro_enum,
@@ -363,11 +365,9 @@ impl<'a> Verifier<'a> {
     pub fn with_cap_policy(mut self, policy: CrateCapPolicy) -> Self {
         self.prepared = false;
         self.frozen.cap_policy = policy;
-        let (_, effects) = self.frozen.items.effects(
-            &self.frozen.cap_policy.sealed,
-            &self.frozen.cap_policy.crate_name,
-        );
-        self.frozen.fn_effects = effects;
+        let analysis = self.frozen.items.analyze_effects(&self.frozen.cap_policy);
+        self.frozen.fn_effects = analysis.transitive;
+        self.frozen.pal_violations = analysis.pal.violations;
         self
     }
 
@@ -530,6 +530,24 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint: "store repeated data in a slice or array instead of duplicating nested struct fields",
         }));
+        for v in &self.frozen.pal_violations {
+            let via = v
+                .via_callee
+                .as_ref()
+                .map(|name| format!(" via `{name}`"))
+                .unwrap_or_default();
+            diags.push(items::ItemDiag {
+                code: "E_PAL_BOUNDARY",
+                item: v.fn_name.clone(),
+                crate_name: v.crate_name.clone(),
+                span: v.span,
+                message: format!(
+                    "{} violation in `{}`{via}. {}",
+                    v.effect, v.fn_name, v.fix_hint
+                ),
+                hint: "follow the PAL v1 ABI and route services through the request queue",
+            });
+        }
         for d in self.frozen.item_diags.iter().chain(&diags) {
             let is_mono_item = self
                 .program

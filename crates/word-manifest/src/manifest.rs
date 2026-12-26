@@ -81,6 +81,7 @@ pub struct PackageManifest {
     pub deps: BTreeMap<String, DepSpec>,
     pub sealed_effects: BTreeSet<String>,
     pub target_entries: BTreeMap<String, PathBuf>,
+    pub pal: Option<PalManifest>,
 }
 
 /// Parsed contents of a `Word.toml` file (may contain `[workspace]`, `[package]`/`[crate]`, or both).
@@ -214,6 +215,7 @@ fn validate_manifest_keys(doc: &TomlDoc, file: Option<&str>) -> Result<(), PkgEr
     for (section, table) in sections.chain([("package", &doc.root)]) {
         let allowed = match section {
             "workspace" => WORKSPACE_KEYS,
+            "pal" => &["abi", "app", "fonts", "assets", "services"],
             "package" | "crate" => PACKAGE_KEYS,
             "dependencies" => continue,
             name if name.starts_with("target.") => TARGET_KEYS,
@@ -222,7 +224,7 @@ fn validate_manifest_keys(doc: &TomlDoc, file: Option<&str>) -> Result<(), PkgEr
                     file,
                     None,
                     &format!("unknown manifest section `[{section}]`"),
-                    "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`, `[target.*]`",
+                    "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`, `[target.*]`, `[pal]`",
                 ));
             }
         };
@@ -365,7 +367,17 @@ pub fn parse_manifest(
     let package = if let Some(pkg_tbl) = pkg_tbl_opt {
         let mut pkg = build_package_manifest(pkg_tbl, dep_tbl, crate_dir, file_str.as_deref())?;
         pkg.target_entries = target_entries;
+        if let Some(table) = doc.sections.get("pal") {
+            pkg.pal = Some(parse_pal(table, &pkg, file_str.as_deref())?);
+        }
         Some(pkg)
+    } else if doc.sections.contains_key("pal") {
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            None,
+            "`[pal]` requires a package",
+            "put `[pal]` in a library manifest",
+        ));
     } else if dep_tbl.is_some() {
         return Err(make_parse_err(
             file_str.as_deref(),
@@ -387,6 +399,108 @@ pub fn parse_manifest(
     }
 
     Ok(ManifestFile { workspace, package })
+}
+
+const PAL_SERVICES: [&str; 7] = [
+    "timer",
+    "read",
+    "write",
+    "net",
+    "clipboard",
+    "image",
+    "window",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PalManifest {
+    pub abi: i64,
+    pub app: String,
+    pub fonts: BTreeMap<i64, String>,
+    pub assets: BTreeMap<i64, String>,
+    pub services: BTreeSet<String>,
+}
+
+impl PalManifest {
+    pub fn grants(&self, verified: &BTreeSet<String>) -> i64 {
+        PAL_SERVICES
+            .iter()
+            .enumerate()
+            .filter(|(_, service)| {
+                self.services.contains(**service) && verified.contains(**service)
+            })
+            .filter(|(_, service)| **service != "image" || !self.assets.is_empty())
+            .fold(0, |bits, (index, _)| bits | (1 << index))
+    }
+}
+
+fn parse_pal(
+    table: &BTreeMap<String, (TomlValue, usize)>,
+    pkg: &PackageManifest,
+    file: Option<&str>,
+) -> Result<PalManifest, PkgError> {
+    let error = |key: &str, hint: &str| {
+        make_parse_err(
+            file,
+            table.get(key).map(|(_, line)| *line),
+            &format!("missing or invalid `[pal].{key}`"),
+            hint,
+        )
+    };
+    if pkg.kind != CrateKind::Lib || !pkg.sealed_effects.is_empty() {
+        return Err(error("app", "use a library with no sealed effects"));
+    }
+    if !matches!(table.get("abi"), Some((TomlValue::Int(1), _))) {
+        return Err(error("abi", "use integer ABI version 1"));
+    }
+    let Some((TomlValue::Str(app), _)) = table.get("app") else {
+        return Err(error("app", "use the package name"));
+    };
+    if app != &pkg.name {
+        return Err(error("app", "use the package name"));
+    }
+    let list = |key: &str| {
+        let (value, line) = table
+            .get(key)
+            .ok_or_else(|| error(key, "use a string array, or [] if empty"))?;
+        expect_string_list(value, key, file, *line)
+    };
+    let slots = |key: &str, max: i64| {
+        let mut result = BTreeMap::new();
+        for item in list(key)? {
+            let invalid = || {
+                error(
+                    key,
+                    &format!("expected unique slot:name entries with slot in 1..={max}"),
+                )
+            };
+            let (slot, name) = item.split_once(':').ok_or_else(invalid)?;
+            let id = slot.parse::<i64>().map_err(|_| invalid())?;
+            if !(1..=max).contains(&id)
+                || slot != id.to_string()
+                || !is_valid_crate_name(name)
+                || result.insert(id, name.to_owned()).is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(result)
+    };
+    let mut services = BTreeSet::new();
+    for service in list("services")? {
+        if !PAL_SERVICES.contains(&service.as_str()) || !services.insert(service) {
+            return Err(error(
+                "services",
+                &format!("use unique services from {}", PAL_SERVICES.join(", ")),
+            ));
+        }
+    }
+    Ok(PalManifest {
+        abi: 1,
+        app: app.clone(),
+        fonts: slots("fonts", 32767)?,
+        assets: slots("assets", i64::MAX)?,
+        services,
+    })
 }
 
 fn parse_target_section(
@@ -889,6 +1003,7 @@ fn build_package_manifest(
         deps,
         sealed_effects,
         target_entries: BTreeMap::new(),
+        pal: None,
     })
 }
 
@@ -952,7 +1067,7 @@ fn make_parse_err(file: Option<&str>, line: Option<usize>, msg: &str, hint: &str
 enum TomlValue {
     Str(String),
     Bool,
-    Int,
+    Int(i64),
     Array(Vec<TomlValue>),
     InlineTable(BTreeMap<String, TomlValue>),
 }
@@ -1200,8 +1315,19 @@ impl<'a> TomlParser<'a> {
                     .map_err(|_| self.err("invalid UTF-8 in value", "check Word.toml syntax"))?;
                 if raw == "true" || raw == "false" {
                     Ok(TomlValue::Bool)
-                } else if raw.replace('_', "").parse::<i64>().is_ok() {
-                    Ok(TomlValue::Int)
+                } else if let Ok(n) = raw.replace('_', "").parse::<i64>() {
+                    let digits = raw.trim_start_matches(['+', '-']);
+                    if digits.starts_with('_')
+                        || digits.ends_with('_')
+                        || digits.contains("__")
+                        || (digits.len() > 1 && digits.starts_with('0'))
+                    {
+                        return Err(self.err(
+                            "invalid integer",
+                            "use decimal digits without leading zeros",
+                        ));
+                    }
+                    Ok(TomlValue::Int(n))
                 } else {
                     Err(self.err(
                         format!("invalid value '{}'", raw),

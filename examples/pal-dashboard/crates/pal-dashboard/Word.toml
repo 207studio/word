@@ -1,0 +1,13 @@
+[package]
+name = "pal-dashboard"
+kind = "lib"
+deps = ["word-pal", "word-ui-core"]
+allowed_effects = ["clock"]
+targets = ["macos-arm64", "wasm32"]
+
+[pal]
+abi = 1
+app = "pal-dashboard"
+fonts = ["1:dashboard"]
+assets = []
+services = ["timer"]

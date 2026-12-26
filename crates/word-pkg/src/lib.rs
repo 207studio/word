@@ -28,8 +28,8 @@ pub use dce::{eliminate_dead_code, DceStats};
 pub use resolve::{ResolvedCrate, ResolvedWorkspace};
 pub use word_manifest::{
     find_std_root, graph, is_valid_crate_name, manifest, normalize_crate_ident, CrateKind,
-    CrateSpec, DepSpec, ManifestFile, PackageManifest, PkgErrorCode, WorkspaceGraph,
-    WorkspaceManifest,
+    CrateSpec, DepSpec, KitRoots, ManifestFile, PackageManifest, PalManifest, PkgErrorCode,
+    WorkspaceGraph, WorkspaceManifest,
 };
 
 pub type PkgError = word_manifest::PackageError<Vec<word_ast::EditCandidate>>;

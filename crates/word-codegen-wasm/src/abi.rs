@@ -1,4 +1,6 @@
-use word_ir::{IrFunc, IrParam, IrRetTy, IrType};
+use word_ast::ast::{Ownership, Program, Type};
+use word_c_abi::pal::PalSchemaV1 as Pal;
+use word_ir::{align_up_i32, IrFunc, IrParam, IrRetTy, IrType};
 
 use crate::num::{emit_canonicalise, emit_float_from_bits, emit_float_to_bits};
 use crate::{emit_i32_const, emit_i64_const, emit_local_get, emit_local_set, write_uleb, Body};
@@ -7,6 +9,57 @@ pub(crate) const VAL_I32: u8 = 0x7f;
 pub(crate) const VAL_I64: u8 = 0x7e;
 pub(crate) const VAL_F32: u8 = 0x7d;
 pub(crate) const VAL_F64: u8 = 0x7c;
+
+fn invalid_pal() -> String {
+    format!(
+        "wasm: E_FFI_TYPE: expected pub extern \"C\" fn {}(inout page: [i64; {}]) -> i64",
+        Pal::ENTRY,
+        Pal::PAGE_WORDS
+    )
+}
+
+pub(crate) fn validate_pal_source(program: &Program) -> Result<(), String> {
+    for f in &program.functions {
+        if !f.is_extern_c || f.name.rsplit("::").next() != Some(Pal::ENTRY) {
+            continue;
+        }
+        if !f.is_pub
+            || f.is_lemma
+            || !f.type_params.is_empty()
+            || f.ret_ty != Type::I64
+            || !f.requires.is_empty()
+            || !matches!(f.params.as_slice(), [p] if p.ownership == Ownership::Inout
+                && matches!(&p.ty, Type::Array(ty, len) if **ty == Type::I64 && *len == Pal::PAGE_WORDS as usize))
+        {
+            return Err(invalid_pal());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_pal(
+    functions: &[IrFunc],
+    data_end: i32,
+) -> Result<(Option<i32>, i32), String> {
+    let Some(f) = functions
+        .iter()
+        .find(|f| f.export_name.as_deref() == Some(Pal::ENTRY))
+    else {
+        return Ok((None, data_end));
+    };
+    if !f.is_extern_c
+        || !f.is_pub
+        || f.ret_ty != IrRetTy::Scalar(IrType::I64)
+        || !matches!(f.params.as_slice(), [IrParam::AggPtr { size, .. }] if i64::from(*size) == Pal::PAGE_BYTES)
+    {
+        return Err(invalid_pal());
+    }
+    let base = align_up_i32(data_end, Pal::WORD_BYTES as i32)?;
+    let end = base
+        .checked_add(Pal::PAGE_BYTES as i32)
+        .ok_or_else(|| "wasm: PAL page address overflow".to_string())?;
+    Ok((Some(base), end))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Sig {

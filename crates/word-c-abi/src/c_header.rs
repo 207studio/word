@@ -819,12 +819,134 @@ fn format_elem_c_type(ty: &Type) -> String {
     }
 }
 
+pub fn generate_pal_header() -> String {
+    use crate::pal::PalSchemaV1 as Pal;
+    use std::fmt::Write;
+
+    let mut out = String::from(
+        r#"#ifndef WORD_PAL_H
+#define WORD_PAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdatomic.h>
+
+"#,
+    );
+    for (name, value) in Pal::CONSTANTS {
+        writeln!(out, "#define WORD_PAL_{name} INT64_C({value})").unwrap();
+    }
+    for region in Pal::REGIONS {
+        let Some(record) = region.record_name() else {
+            continue;
+        };
+        let ty = format!("word_pal_{record}_t");
+        writeln!(out, "\ntypedef struct {{").unwrap();
+        for (name, _) in region.fields() {
+            writeln!(out, "    int64_t {name};").unwrap();
+        }
+        writeln!(out, "}} {ty};").unwrap();
+        writeln!(
+            out,
+            "_Static_assert(sizeof({ty}) == {}, \"{record} size\");",
+            region.stride
+        )
+        .unwrap();
+        for (name, offset) in region.fields() {
+            writeln!(
+                out,
+                "_Static_assert(offsetof({ty}, {name}) == {offset}, \"{record}.{name}\");"
+            )
+            .unwrap();
+        }
+    }
+    writeln!(out, "\ntypedef struct {{").unwrap();
+    for region in Pal::REGIONS {
+        let ty = region
+            .record_name()
+            .map(|name| format!("word_pal_{name}_t"))
+            .unwrap_or_else(|| "uint8_t".into());
+        if region.capacity == 1 {
+            writeln!(
+                out,
+                "    _Alignas(WORD_PAL_WORD_BYTES) {ty} {};",
+                region.name
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "    {ty} {}[{}];", region.name, region.capacity).unwrap();
+        }
+    }
+    writeln!(out, "}} word_pal_page_t;").unwrap();
+    for region in Pal::REGIONS {
+        writeln!(
+            out,
+            "_Static_assert(offsetof(word_pal_page_t, {0}) == {1}, \"page.{0}\");",
+            region.name,
+            region.byte_offset()
+        )
+        .unwrap();
+    }
+    out.push_str(
+        r#"_Static_assert(sizeof(word_pal_page_t) == WORD_PAL_PAGE_BYTES, "page size");
+_Static_assert(_Alignof(word_pal_page_t) == WORD_PAL_WORD_BYTES, "page alignment");
+
+int64_t @ENTRY@(int64_t *page);
+
+typedef struct {
+    atomic_flag busy;
+    _Alignas(WORD_PAL_WORD_BYTES) int64_t words[WORD_PAL_PAGE_WORDS];
+} word_pal_instance_t;
+
+#define WORD_PAL_INSTANCE_INIT { ATOMIC_FLAG_INIT, { 0 } }
+
+static inline int64_t word_pal_step(word_pal_instance_t *instance, void *page, size_t bytes) {
+    const uintptr_t base = (uintptr_t)page;
+    if (!instance || (uintptr_t)instance % _Alignof(word_pal_instance_t) ||
+        (uintptr_t)instance > UINTPTR_MAX - sizeof(*instance) || !page ||
+        bytes != WORD_PAL_PAGE_BYTES || base % WORD_PAL_WORD_BYTES || base > UINTPTR_MAX - bytes) {
+        return WORD_PAL_STATUS_RANGE;
+    }
+    const uint16_t endian = 1;
+    if (*(const unsigned char *)&endian != 1) {
+        return WORD_PAL_STATUS_ABI;
+    }
+    if (page != instance->words || atomic_flag_test_and_set_explicit(&instance->busy, memory_order_acquire)) {
+        return WORD_PAL_STATUS_PROTOCOL;
+    }
+    const int64_t status = @ENTRY@(instance->words);
+    atomic_flag_clear_explicit(&instance->busy, memory_order_release);
+    return status >= WORD_PAL_STATUS_OK && status <= WORD_PAL_STATUS_STATE
+        ? status : WORD_PAL_STATUS_PROTOCOL;
+}
+
+#endif
+"#,
+    );
+    out.replace("@ENTRY@", Pal::ENTRY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::generate_c_header;
     use std::fs;
     use std::process::Command;
     use word_parse::{lexer, parser};
+
+    #[test]
+    fn pal_header_supports_checked_native_calls() {
+        let header = super::generate_pal_header();
+        let probe = format!(
+            r#"{header}
+int64_t frame(void) {{
+    static word_pal_instance_t instance = WORD_PAL_INSTANCE_INIT;
+    instance.words[WORD_PAL_H_MAGIC] = WORD_PAL_MAGIC;
+    instance.words[WORD_PAL_PAGE_WORDS - 1] = INT64_C(9007199254740993);
+    return word_pal_step(&instance, instance.words, sizeof(instance.words));
+}}"#
+        );
+        assert_eq!(cc_syntax_check("pal", &probe), Some(true), "{probe}");
+    }
 
     #[test]
     fn test_main_prototype_is_c11_compliant_under_cc() {

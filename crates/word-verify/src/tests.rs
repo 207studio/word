@@ -3536,3 +3536,44 @@ fn test_phase1_real_linear_os_handles() {
 }
 
 mod incremental;
+
+#[test]
+fn pal_boundary_rejects_transitive_intrinsics_and_imports_even_with_effects() {
+    for (declaration, call, effect) in [
+        ("", "clock.now_ns()", "clock"),
+        (r#"extern "C" fn read_host() -> i64;"#, "read_host()", "ffi"),
+    ] {
+        let src = format!(
+            r#"{declaration}
+fn helper() -> i64 eff {{ {effect} }} {{ ret {call}; }}
+fn forward() -> i64 eff {{ {effect} }} {{ ret helper(); }}
+pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 eff {{ {effect} }} {{ ret forward(); }}"#
+        );
+        let report = verify_src_raw(&src);
+        assert!(
+            diag_codes_for(&report, "word_pal_v1_step").contains(&"E_PAL_BOUNDARY"),
+            "{:?}",
+            report.diagnostics
+        );
+        let unreachable = verify_src_raw(&src.replace("ret forward();", "ret 0;"));
+        assert!(
+            unreachable.diagnostics.is_empty(),
+            "{:?}",
+            unreachable.diagnostics
+        );
+    }
+}
+
+#[test]
+fn pal_boundary_requires_the_exclusive_page() {
+    for param in [
+        "view page: [i64; 8192]",
+        "inout page: [i64; 8191]",
+        "page: i64",
+    ] {
+        let report = verify_src_raw(&format!(
+            r#"pub extern "C" fn word_pal_v1_step({param}) -> i64 {{ ret 0; }}"#
+        ));
+        assert!(diag_codes_for(&report, "word_pal_v1_step").contains(&"E_PAL_BOUNDARY"));
+    }
+}

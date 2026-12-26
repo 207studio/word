@@ -1,0 +1,95 @@
+use word_ui_core::clamp_i64;
+use word_pal::{
+    PAL_H_PHASE, PAL_PHASE_INIT, PAL_PHASE_SUSPEND, PAL_PHASE_SHUTDOWN, PAL_PHASE_FRAME,
+    PAL_H_INSTANCE, PAL_H_GRANTS, PAL_H_WIDTH, PAL_H_HEIGHT, PAL_H_INSET_LEFT,
+    PAL_H_INSET_RIGHT, PAL_H_INSET_TOP, PAL_H_INSET_BOTTOM, PAL_H_NOW_US,
+    PAL_H_STATE_BYTES, PAL_STATE_BASE, PAL_EVENT_BASE, PAL_EVENT_CAP, PAL_RECORD_WORDS,
+    PAL_E_A, PAL_E_B, PAL_WORD_BYTES, PAL_MAX_DIMENSION, PAL_GRANT_TIMER,
+    PAL_STATUS_OK, PAL_STATUS_PROTOCOL, PAL_STATUS_RANGE,
+    pal_validate, pal_last_pointer, pal_clip_push, pal_clip_pop, pal_rect, pal_rounded_rect,
+    pal_append_text, pal_text_run, pal_arm, pal_finish
+};
+
+const DASHBOARD_SCHEMA: i64 = 1;
+const DASHBOARD_FONT: i64 = 1;
+const TICK_US: i64 = 1000;
+
+fn dashboard_timer(inout page: [i64; 8192]) -> i64 eff { clock } {
+    if page[PAL_H_PHASE] != PAL_PHASE_FRAME || (page[PAL_H_GRANTS] & PAL_GRANT_TIMER) == 0 { ret PAL_STATUS_OK; }
+    let id = page[PAL_H_INSTANCE];
+    let persistent = page[PAL_H_STATE_BYTES] >= 3 * PAL_WORD_BYTES;
+    if persistent {
+        let previous = page[PAL_STATE_BASE + 2];
+        if previous < 0 || previous == 9223372036854775807 { ret PAL_STATUS_PROTOCOL; }
+        id = max(id, previous + 1);
+    }
+    let now = page[PAL_H_NOW_US];
+    if now > 9223372036854775807 - TICK_US { ret PAL_STATUS_RANGE; }
+    let status = pal_arm(page, id, now + TICK_US);
+    if status == PAL_STATUS_OK && persistent { page[PAL_STATE_BASE + 2] = id; }
+    ret status;
+}
+
+fn dashboard_card(inout page: [i64; 8192], x: i64{0..=PAL_MAX_DIMENSION}, y: i64{0..=PAL_MAX_DIMENSION}) -> i64 {
+    let card = pal_rounded_rect(page, x, y, 80, 40, 811634943, 8);
+    if card != PAL_STATUS_OK { ret card; }
+    let label = slice.from_str("A한");
+    let added = pal_append_text(page, label);
+    if added != PAL_STATUS_OK { ret added; }
+    let fonts: [i64; 1] = [DASHBOARD_FONT; 1];
+    ret pal_text_run(page, x + 4, y + 6, 72, 24, 4294967295, 16, DASHBOARD_FONT, 0, label.len, slice.from_array(fonts, 0, 1));
+}
+
+fn dashboard_scene(inout page: [i64; 8192]) -> i64 {
+    let width = clamp_i64(page[PAL_H_WIDTH], 1, PAL_MAX_DIMENSION);
+    let height = clamp_i64(page[PAL_H_HEIGHT], 1, PAL_MAX_DIMENSION);
+    let left = clamp_i64(page[PAL_H_INSET_LEFT], 0, width);
+    let top = clamp_i64(page[PAL_H_INSET_TOP], 0, height);
+    let right = width - clamp_i64(page[PAL_H_INSET_RIGHT], 0, width);
+    let bottom = height - clamp_i64(page[PAL_H_INSET_BOTTOM], 0, height);
+    if right <= left || bottom <= top { ret PAL_STATUS_OK; }
+    let x = left;
+    let y = top;
+    let persistent = page[PAL_H_STATE_BYTES] >= 3 * PAL_WORD_BYTES;
+    if persistent {
+        x = page[PAL_STATE_BASE];
+        y = page[PAL_STATE_BASE + 1];
+    }
+    let pointer = pal_last_pointer(page);
+    if pointer >= 0 && pointer < PAL_EVENT_CAP {
+        let base = pointer * PAL_RECORD_WORDS + PAL_EVENT_BASE;
+        x = page[base + PAL_E_A];
+        y = page[base + PAL_E_B];
+    }
+    let px = clamp_i64(x, left, right);
+    let py = clamp_i64(y, top, bottom);
+    if persistent {
+        page[PAL_STATE_BASE] = px;
+        page[PAL_STATE_BASE + 1] = py;
+    }
+    let clip = pal_clip_push(page, left, top, right - left, bottom - top);
+    if clip != PAL_STATUS_OK { ret clip; }
+    let background = pal_rect(page, left, top, right - left, bottom - top, 270545151);
+    if background != PAL_STATUS_OK { ret background; }
+    let card = dashboard_card(page, px, py);
+    if card != PAL_STATUS_OK { ret card; }
+    ret pal_clip_pop(page);
+}
+
+pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 eff { clock } {
+    let status = pal_validate(page, DASHBOARD_SCHEMA);
+    if status != PAL_STATUS_OK { ret status; }
+    let phase = page[PAL_H_PHASE];
+    if phase == PAL_PHASE_SHUTDOWN || phase == PAL_PHASE_SUSPEND { ret PAL_STATUS_OK; }
+    if phase == PAL_PHASE_INIT {
+        page[PAL_H_STATE_BYTES] = max(page[PAL_H_STATE_BYTES], 3 * PAL_WORD_BYTES);
+        page[PAL_STATE_BASE] = page[PAL_H_INSET_LEFT];
+        page[PAL_STATE_BASE + 1] = page[PAL_H_INSET_TOP];
+        page[PAL_STATE_BASE + 2] = 0;
+    }
+    let timer = dashboard_timer(page);
+    if timer != PAL_STATUS_OK { ret timer; }
+    let scene = dashboard_scene(page);
+    if scene != PAL_STATUS_OK { ret scene; }
+    ret pal_finish(page);
+}

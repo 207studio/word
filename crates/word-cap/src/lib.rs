@@ -1,6 +1,8 @@
 mod drops;
 mod flow;
 pub mod items;
+pub mod pal;
+pub use pal::PalAudit;
 
 use flow::{enum_variants, EnumVariants, Exits};
 use std::cell::RefCell;
@@ -17,6 +19,7 @@ pub struct CrateCapPolicy {
     pub allowed_effects: Option<BTreeSet<String>>,
     pub crate_budgets: BTreeMap<String, BTreeSet<String>>,
     pub sealed: BTreeMap<String, BTreeSet<String>>,
+    pub pal_constructors: pal::Constructors,
 }
 
 impl CrateCapPolicy {
@@ -47,6 +50,7 @@ impl CrateCapPolicy {
             allowed_effects: Some(allowed_effects),
             crate_budgets: BTreeMap::new(),
             sealed: BTreeMap::new(),
+            pal_constructors: Default::default(),
         }
     }
 
@@ -56,6 +60,7 @@ impl CrateCapPolicy {
             allowed_effects: None,
             crate_budgets,
             sealed: BTreeMap::new(),
+            pal_constructors: Default::default(),
         }
     }
 
@@ -124,6 +129,7 @@ pub struct CrateEffectAudit {
 /// Deterministic workspace-wide capability audit report (used by `wordc ws audit`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectAuditReport {
+    pub pal: BTreeMap<String, PalAudit>,
     pub crates: BTreeMap<String, CrateEffectAudit>,
     pub fn_direct_effects: BTreeMap<String, BTreeSet<String>>,
     pub fn_transitive_effects: BTreeMap<String, BTreeSet<String>>,
@@ -820,6 +826,9 @@ fn collect_expr_direct_calls_and_effects(
                 }
             } else {
                 let reqs = intrinsic_required_effects(callee);
+                if pal::system_call(callee) {
+                    callees.insert(callee.clone());
+                }
                 if !reqs.is_empty() {
                     for eff in reqs {
                         intrinsic_effs.insert((*eff).to_string());
@@ -970,7 +979,26 @@ pub fn compute_transitive_effects(
         sealed,
         root_crate,
         generics,
+        &CrateCapPolicy::default(),
     )
+    .maps()
+}
+
+pub struct EffectAnalysis {
+    pub direct: BTreeMap<String, BTreeSet<String>>,
+    pub transitive: BTreeMap<String, FnEffects>,
+    pub pal: pal::Boundaries,
+}
+
+impl EffectAnalysis {
+    fn maps(
+        self,
+    ) -> (
+        BTreeMap<String, BTreeSet<String>>,
+        BTreeMap<String, FnEffects>,
+    ) {
+        (self.direct, self.transitive)
+    }
 }
 
 impl items::Items<'_> {
@@ -988,6 +1016,19 @@ impl items::Items<'_> {
             sealed,
             root_crate,
             &self.generics,
+            &CrateCapPolicy::default(),
+        )
+        .maps()
+    }
+
+    pub fn analyze_effects(&self, policy: &CrateCapPolicy) -> EffectAnalysis {
+        effects_of(
+            self.program,
+            self.functions(),
+            &policy.sealed,
+            &policy.crate_name,
+            &self.generics,
+            policy,
         )
     }
 }
@@ -998,10 +1039,8 @@ fn effects_of<'p>(
     sealed: &BTreeMap<String, BTreeSet<String>>,
     root_crate: &str,
     generics: &Generics,
-) -> (
-    BTreeMap<String, BTreeSet<String>>,
-    BTreeMap<String, FnEffects>,
-) {
+    policy: &CrateCapPolicy,
+) -> EffectAnalysis {
     // Map lookup names (both `crate::name` and unqualified `name`) -> canonical key.
     let mut name_to_key: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_ret_is_slice: BTreeSet<String> = BTreeSet::new();
@@ -1090,6 +1129,9 @@ fn effects_of<'p>(
             continue;
         }
         let mut effs: BTreeSet<String> = f.effects.iter().cloned().collect();
+        if let Some(op) = policy.pal_constructors.get(&key) {
+            effs.insert(op.effect().to_owned());
+        }
         let mut raw_callees = BTreeSet::new();
         let mut slice_vars = BTreeSet::new();
         let mut var_structs = BTreeMap::new();
@@ -1131,6 +1173,10 @@ fn effects_of<'p>(
         }
         let mut resolved: BTreeSet<(String, bool)> = BTreeSet::new();
         for c in raw_callees {
+            if pal::system_call(&c) {
+                resolved.insert((c, false));
+                continue;
+            }
             if let Some(bound) = f
                 .params
                 .iter()
@@ -1268,7 +1314,12 @@ fn effects_of<'p>(
         std::mem::swap(&mut current, &mut next);
     }
 
-    (direct_effs, effects)
+    let pal = pal::Boundaries::inspect(prog, policy, &direct_callees, &effects);
+    EffectAnalysis {
+        direct: direct_effs,
+        transitive: effects,
+        pal,
+    }
 }
 
 fn charged_effects(
@@ -1337,8 +1388,23 @@ pub fn audit_program_effects_sealed(
     budgets: &BTreeMap<String, BTreeSet<String>>,
     sealed: &BTreeMap<String, BTreeSet<String>>,
 ) -> EffectAuditReport {
+    let mut policy = CrateCapPolicy::from_budgets(budgets.clone());
+    policy.sealed = sealed.clone();
+    audit_program_effects_with_policy(prog, &policy)
+}
+
+pub fn audit_program_effects_with_policy(
+    prog: &Program,
+    policy: &CrateCapPolicy,
+) -> EffectAuditReport {
+    let budgets = &policy.crate_budgets;
+    let sealed = &policy.sealed;
     let (items, _) = crate::items::build(prog);
-    let (fn_direct_effects, fn_effects) = items.effects(sealed, "");
+    let EffectAnalysis {
+        direct: fn_direct_effects,
+        transitive: fn_effects,
+        pal,
+    } = items.analyze_effects(policy);
     let mut fn_transitive_effects: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for key in fn_direct_effects.keys() {
         let charged = charged_effects(key, &fn_effects, &items.generics);
@@ -1378,13 +1444,7 @@ pub fn audit_program_effects_sealed(
             f.crate_name.clone()
         };
 
-        let budget = budgets.get(&f.crate_name).or_else(|| {
-            if f.crate_name.is_empty() {
-                budgets.get("root")
-            } else {
-                None
-            }
-        });
+        let budget = policy.budget_for_crate(&f.crate_name);
 
         let entry = crates
             .entry(crate_label.clone())
@@ -1412,6 +1472,18 @@ pub fn audit_program_effects_sealed(
         }
     }
 
+    for violation in pal.violations {
+        if let Some(entry) = crates.get_mut(&violation.crate_name) {
+            entry.violations.push(violation.clone());
+        }
+        all_violations.push(violation);
+    }
+    let mut entries = pal.entries;
+    if !all_violations.is_empty() {
+        for entry in entries.values_mut() {
+            entry.services.clear();
+        }
+    }
     let raw_mem_crates = crates
         .values()
         .filter(|c| c.direct_effects.contains("raw_mem"))
@@ -1419,6 +1491,7 @@ pub fn audit_program_effects_sealed(
         .collect();
 
     EffectAuditReport {
+        pal: entries,
         raw_mem_crates,
         crates,
         fn_direct_effects,

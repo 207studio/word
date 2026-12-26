@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use word_parse::lexer::{self, TokenKind};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_pkg::{find_std_root, normalize_crate_ident, PkgError, PkgErrorCode};
+use word_pkg::{
+    find_std_root, normalize_crate_ident, KitRoots, PkgError, PkgErrorCode, WorkspaceGraph,
+};
 
 use crate::source;
 
@@ -57,9 +59,53 @@ pub fn workspace(
     explicit: Option<&Path>,
 ) -> Result<LoadedWorkspace, PkgError> {
     let root = std_root(dir, explicit)?;
-    let ws = ResolvedWorkspace::load_for_target(dir, target, root.as_deref())?;
+    let graph = workspace_graph(dir, target, root.as_deref())?;
+    let ws = ResolvedWorkspace::from_graph(graph)?;
     let std_used = std_used(&ws, root.as_deref());
     Ok(LoadedWorkspace { ws, std_used })
+}
+
+pub fn workspace_graph(
+    dir: &Path,
+    target: &str,
+    std_root: Option<&Path>,
+) -> Result<WorkspaceGraph, PkgError> {
+    Ok(WorkspaceGraph::load_with_kits(
+        dir,
+        target,
+        std_root,
+        kit_roots()?,
+    )?)
+}
+
+fn kit_roots() -> Result<KitRoots, PkgError> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let Ok(repo) = fs::canonicalize(repo) else {
+        return Ok(KitRoots::default());
+    };
+    let package = |relative: &str| {
+        let dir = repo.join(relative);
+        match fs::canonicalize(&dir) {
+            Ok(path) if path == dir => Ok(Some(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("invalid canonical kit directory {}", dir.display()),
+            )),
+        }
+    };
+    Ok(KitRoots {
+        ui_core: package("std/word-ui/crates/word-ui-core")?,
+        pal: package("std/word-pal/crates/word-pal")?,
+    })
+}
+
+pub fn pal_constructors(ws: &ResolvedWorkspace) -> word_cap::pal::Constructors {
+    if ws.graph.is_kit("word-pal") {
+        word_cap::pal::constructors(&ws.crates["word-pal"].resolved_program)
+    } else {
+        Default::default()
+    }
 }
 
 fn entry_uses(src: &str) -> Option<(Vec<String>, bool)> {

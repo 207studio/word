@@ -191,3 +191,127 @@ fn every_shipped_manifest_parses() {
         }
     }
 }
+
+const PAL: &str = "[package]\nname='demo'\nkind='lib'\n[pal]\nabi=1\napp='demo'\nfonts=['1:body','32767:title']\nassets=['4:icon']\nservices=['read','timer','image']\n";
+
+#[test]
+fn pal_schema_rejects_ambiguous_metadata_and_intersects_verified_services() {
+    let pal = parse(PAL).unwrap().package.unwrap().pal.unwrap();
+    assert_eq!(pal.fonts[&32767], "title");
+    assert_eq!(pal.assets[&4], "icon");
+    assert_eq!(
+        pal.grants(&["read".into(), "write".into(), "image".into()].into()),
+        34
+    );
+    assert_eq!(pal.grants(&Default::default()), 0);
+    for (key, bad) in [
+        ("abi=1", "abi=2"),
+        ("abi=1", "abi='1'"),
+        ("abi=1", "abi=01"),
+        ("abi=1", ""),
+        ("kind='lib'", "kind='bin'"),
+        ("app='demo'", "app='../demo'"),
+        ("app='demo'", "app='other'"),
+        ("1:body", "0:body"),
+        ("1:body", "32768:body"),
+        ("1:body", "32767:other"),
+        ("4:icon", "4:icon','4:other"),
+        ("4:icon", "4:../icon"),
+        ("4:icon", "-1:icon"),
+        ("4:icon", "9223372036854775808:icon"),
+        ("'timer'", "'read'"),
+        ("'timer'", "'fs'"),
+        ("'timer'", "true"),
+        ("services=", "service="),
+        ("assets=['4:icon']", "assets=['4:icon']\nhook='shell'"),
+    ] {
+        let src = PAL.replace(key, bad);
+        assert_eq!(
+            parse(&src).expect_err(&src).code,
+            PkgErrorCode::ManifestParse
+        );
+    }
+    assert!(parse("[workspace]\nmembers=[]\n[pal]\nabi=1").is_err());
+}
+
+#[test]
+fn independent_ui_copies_remain_local_and_pal_graphs_reject_shadowing() {
+    let fixture = Fixture::new("ui-copy");
+    fixture.write("copy/Word.toml", "[workspace]\nmembers=['ui','draw']\n");
+    fixture.write("copy/ui/Word.toml", "name='word-ui-core'\n");
+    fixture.write(
+        "copy/draw/Word.toml",
+        "name='draw'\ndeps=['word-ui-core']\n",
+    );
+    fixture.write("ui/Word.toml", "name='word-ui-core'\n");
+    let load = || {
+        WorkspaceGraph::load_with_kits(
+            &fixture.0.join("copy"),
+            "wasm32",
+            None,
+            word_manifest::KitRoots {
+                ui_core: Some(fixture.0.join("ui")),
+                pal: None,
+            },
+        )
+    };
+    assert!(!load().unwrap().is_kit("word-ui-core"));
+    fixture.write("copy/draw/Word.toml", PAL);
+    assert_eq!(load().unwrap_err().code, PkgErrorCode::DuplicateCrate);
+}
+
+#[test]
+fn kit_roots_resolve_only_canonical_packages_without_seal_privileges() {
+    let fixture = Fixture::new("kits");
+    let app = fixture.0.join("app");
+    fixture.write("app/Word.toml", "name='app'\ndeps=['word_pal']\n");
+    fixture.write("pal/Word.toml", "name='word-pal'\ndeps=['word-ui-core']\n");
+    fixture.write("ui/Word.toml", "name='word-ui-core'\n");
+    let load = || {
+        WorkspaceGraph::load_with_kits(
+            &app,
+            "wasm32",
+            None,
+            word_manifest::KitRoots {
+                pal: Some(fixture.0.join("pal")),
+                ui_core: Some(fixture.0.join("ui")),
+            },
+        )
+    };
+    let graph = load().unwrap();
+    assert_eq!(graph.topo_order, ["word-ui-core", "word-pal", "app"]);
+    assert!(graph.is_kit("word-pal"));
+    assert!(!graph.is_kit("app"));
+    assert!(graph
+        .crates
+        .values()
+        .all(|spec| spec.sealed_effects.is_empty()));
+    assert_eq!(
+        WorkspaceGraph::load(&app).unwrap_err().code,
+        PkgErrorCode::DepMissing
+    );
+    for (text, code) in [
+        (
+            "name='word-ui-core'\ndeps=['word-pal']",
+            PkgErrorCode::Cycle,
+        ),
+        ("name='word_ui_core'", PkgErrorCode::ManifestParse),
+        (
+            "name='word-ui-core'\nallowed_effects=['ffi']\nsealed_effects=['ffi']",
+            PkgErrorCode::SealUntrusted,
+        ),
+        (
+            "name='word-ui-core'\ndeps=['app']",
+            PkgErrorCode::DepMissing,
+        ),
+        (
+            "name='word-ui-core'\n[dependencies]\napp={path='../app'}",
+            PkgErrorCode::DepMissing,
+        ),
+    ] {
+        fixture.write("ui/Word.toml", text);
+        assert_eq!(load().unwrap_err().code, code, "{text}");
+    }
+    fixture.write("app/Word.toml", "name='word_pal'\n");
+    assert_eq!(load().unwrap_err().code, PkgErrorCode::DuplicateCrate);
+}

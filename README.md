@@ -356,6 +356,7 @@ The remaining directories contain the following resources.
 | :--- | :--- |
 | `std/word-std/` | Standard library crates, written in WORD |
 | `std/word-ui/` | [Metal and Canvas demos](std/word-ui/README.md) consuming the same WORD `DrawCmd` records |
+| `std/word-pal/` | [PAL ABI v1](std/word-pal/README.md) page validation, service queues, DrawCmd v2 encoders and generated C11 and JavaScript bindings for the [dashboard](examples/pal-dashboard/) |
 | `selfhost/` | Bootstrap compiler |
 | `examples/` | Showcase programs, HTTP/1.1 loopback demo, soundness regressions |
 | `bench/` | Benchmark sources and the recorded baseline |

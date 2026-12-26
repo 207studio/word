@@ -8,7 +8,6 @@ use std::time::Instant;
 use word_ast::ast;
 use word_hash::{contract_hash, proof_unit_hash};
 use word_manifest::manifest::TARGET_NAMES;
-use word_pkg::graph::WorkspaceGraph;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
 
@@ -691,8 +690,8 @@ fn verify_and_publish(
             .check_standard_library(root)
             .map_err(|e| MergeFailure::Io(e.to_string()))?;
     }
-    let graph = WorkspaceGraph::load_for_target(staged.path(), "linux-x64", std_root.as_deref())
-        .map_err(|e| package_error(e.into()))?;
+    let graph = load::workspace_graph(staged.path(), "linux-x64", std_root.as_deref())
+        .map_err(package_error)?;
     let scheduler = crate::scheduler::Scheduler::new(default_jobs());
     let mut verified_crates: BTreeSet<String> = BTreeSet::new();
     let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
@@ -746,7 +745,8 @@ fn verify_and_publish(
             skipped_targets.push(target);
             continue;
         }
-        let ws = ResolvedWorkspace::load_for_target(staged.path(), target, std_root.as_deref())
+        let ws = load::workspace_graph(staged.path(), target, std_root.as_deref())
+            .and_then(ResolvedWorkspace::from_graph)
             .map_err(package_error)?;
         let scratch = link::TempDir::create().map_err(MergeFailure::Io)?;
         let summary =

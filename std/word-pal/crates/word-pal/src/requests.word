@@ -1,0 +1,138 @@
+fn closed_handle(view page: [i64; 8192], count: i64{0..=PAL_REQUEST_CAP}, cap: i64, handle: i64) -> bool {
+    for i in 0..count {
+        let base = i * PAL_RECORD_WORDS + PAL_REQUEST_BASE;
+        if page[base + PAL_R_OP] == PAL_OP_CLOSE && page[base + PAL_R_CAP] == cap && page[base + PAL_R_HANDLE] == handle { ret true; }
+    }
+    ret false;
+}
+
+fn push_request(inout page: [i64; 8192], op: i64, id: i64, cap: i64, handle: i64, a: i64, off: i64, len: i64) -> i64 {
+    let count = page[PAL_H_REQUEST_COUNT];
+    let used = page[PAL_H_REQUEST_BYTES];
+    if count < 0 || used < 0 { ret PAL_STATUS_RANGE; }
+    if count >= PAL_REQUEST_CAP || used > PAL_PAYLOAD_CAP { ret PAL_STATUS_CAPACITY; }
+    if page[PAL_H_PHASE] == PAL_PHASE_SHUTDOWN || id <= 0 { ret PAL_STATUS_PROTOCOL; }
+    let base = count * PAL_RECORD_WORDS + PAL_REQUEST_BASE;
+    if count > 0 {
+        if id <= page[base - PAL_RECORD_WORDS + PAL_R_ID] { ret PAL_STATUS_PROTOCOL; }
+    }
+    if pal_range(used, off, len) == false { ret PAL_STATUS_RANGE; }
+    if op == PAL_OP_SET_TITLE || op == PAL_OP_OPEN_READ || op == PAL_OP_OPEN_WRITE || op == PAL_OP_CLIPBOARD_WRITE {
+        let status = check_text(page, PAL_PAYLOAD_BASE, used, off, len, false);
+        if status != PAL_STATUS_OK { ret status; }
+    }
+    if op == PAL_OP_OPEN_READ || op == PAL_OP_OPEN_WRITE {
+        if len == 0 || path_relative(page, off, len) == false { ret PAL_STATUS_PROTOCOL; }
+    }
+    if cap > 0 && handle > 0 {
+        if closed_handle(page, count, cap, handle) { ret PAL_STATUS_PROTOCOL; }
+    }
+    page[base + PAL_R_OP] = op;
+    page[base + PAL_R_ID] = id;
+    page[base + PAL_R_CAP] = cap;
+    page[base + PAL_R_HANDLE] = handle;
+    page[base + PAL_R_A] = a;
+    page[base + PAL_R_B] = 0;
+    page[base + PAL_R_OFF] = off;
+    page[base + PAL_R_LEN] = len;
+    page[PAL_H_REQUEST_COUNT] = count + 1;
+    ret PAL_STATUS_OK;
+}
+
+fn path_relative(view page: [i64; 8192], off: i64, len: i64) -> bool {
+    if off < 0 || off >= PAL_PAYLOAD_CAP || len < 1 { ret false; }
+    if len > PAL_PAYLOAD_CAP - off { ret false; }
+    let segment = 0;
+    let dots = true;
+    let i = 0;
+    while i < len
+        inv i >= 0 && i <= len && segment >= 0 && segment <= i
+        dec len - i
+    {
+        let b = pool_byte(page, PAL_PAYLOAD_BASE, off + i);
+        if b == 0 || b == 58 || b == 92 { ret false; }
+        if b == 47 {
+            if segment == 0 || (dots && segment <= 2) { ret false; }
+            segment = 0;
+            dots = true;
+        } else {
+            segment = segment + 1;
+            if b != 46 { dots = false; }
+        }
+        i = i + 1;
+    }
+    ret segment > 0 && (dots == false || segment > 2);
+}
+
+pub fn pal_arm(inout page: [i64; 8192], id: i64, deadline: i64) -> i64 eff { clock } {
+    if deadline < 0 { ret PAL_STATUS_RANGE; }
+    ret push_request(page, PAL_OP_ARM, id, 0, 0, deadline, 0, 0);
+}
+
+pub fn pal_cancel(inout page: [i64; 8192], id: i64, arm_id: i64) -> i64 eff { clock } {
+    if arm_id <= 0 || arm_id >= id { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CANCEL, id, 0, 0, arm_id, 0, 0);
+}
+
+pub fn pal_set_title(inout page: [i64; 8192], id: i64, off: i64, len: i64) -> i64 eff { os } {
+    let surface = page[PAL_H_SURFACE];
+    if surface <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_SET_TITLE, id, 0, surface, 0, off, len);
+}
+
+pub fn pal_open_read(inout page: [i64; 8192], id: i64, cap: i64, off: i64, len: i64) -> i64 eff { fs } {
+    if cap <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_OPEN_READ, id, cap, 0, 0, off, len);
+}
+
+pub fn pal_open_write(inout page: [i64; 8192], id: i64, cap: i64, off: i64, len: i64) -> i64 eff { fs } {
+    if cap <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_OPEN_WRITE, id, cap, 0, 0, off, len);
+}
+
+pub fn pal_read(inout page: [i64; 8192], id: i64, cap: i64, handle: i64, size: i64) -> i64 eff { fs } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    if size < 1 || size > PAL_INPUT_CAP { ret PAL_STATUS_RANGE; }
+    ret push_request(page, PAL_OP_READ, id, cap, handle, size, 0, 0);
+}
+
+pub fn pal_write(inout page: [i64; 8192], id: i64, cap: i64, handle: i64, off: i64, len: i64) -> i64 eff { fs } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_WRITE, id, cap, handle, 0, off, len);
+}
+
+pub fn pal_connect(inout page: [i64; 8192], id: i64, cap: i64) -> i64 eff { net } {
+    if cap <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CONNECT, id, cap, 0, 0, 0, 0);
+}
+
+pub fn pal_receive(inout page: [i64; 8192], id: i64, cap: i64, handle: i64, size: i64) -> i64 eff { net } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    if size < 1 || size > PAL_INPUT_CAP { ret PAL_STATUS_RANGE; }
+    ret push_request(page, PAL_OP_RECEIVE, id, cap, handle, size, 0, 0);
+}
+
+pub fn pal_send(inout page: [i64; 8192], id: i64, cap: i64, handle: i64, off: i64, len: i64) -> i64 eff { net } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_SEND, id, cap, handle, 0, off, len);
+}
+
+pub fn pal_close_file(inout page: [i64; 8192], id: i64, cap: i64, handle: i64) -> i64 eff { fs } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CLOSE, id, cap, handle, 0, 0, 0);
+}
+
+pub fn pal_close_net(inout page: [i64; 8192], id: i64, cap: i64, handle: i64) -> i64 eff { net } {
+    if cap <= 0 || handle <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CLOSE, id, cap, handle, 0, 0, 0);
+}
+
+pub fn pal_clipboard_read(inout page: [i64; 8192], id: i64, cap: i64) -> i64 eff { os } {
+    if cap <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CLIPBOARD_READ, id, cap, 0, 0, 0, 0);
+}
+
+pub fn pal_clipboard_write(inout page: [i64; 8192], id: i64, cap: i64, off: i64, len: i64) -> i64 eff { os } {
+    if cap <= 0 { ret PAL_STATUS_PROTOCOL; }
+    ret push_request(page, PAL_OP_CLIPBOARD_WRITE, id, cap, 0, 0, off, len);
+}

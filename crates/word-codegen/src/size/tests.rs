@@ -77,6 +77,44 @@ fn byte_ledger_tracks_each_file_format_without_altering_output() {
 }
 
 #[test]
+fn validates_pal_page_global_and_its_export_index() {
+    let src = r#"pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 {
+        let s = slice.from_str("hello");
+        page[8191] = s[0];
+        ret 0;
+    }"#;
+    let (bytes, plan) = artifact(src, "wasm32", "wasm_module");
+    let name = crate::pal::PalSchemaV1::PAGE_GLOBAL;
+    let global = plan.spans.iter().find(|span| span.owner == name).unwrap();
+    let memory_tag = bytes
+        .windows(6)
+        .position(|value| value == b"memory")
+        .unwrap()
+        + 6;
+    let export = bytes
+        .windows(name.len())
+        .position(|value| value == name.as_bytes())
+        .unwrap()
+        + name.len();
+    for (site, mask) in [
+        (global.start + 1, 1),
+        (global.start + 3, 1),
+        (global.start + 3, 8),
+        (global.start + 3, 16),
+        (export, 1),
+        (export + 1, 1),
+        (memory_tag, 2),
+    ] {
+        let mut corrupt = bytes.clone();
+        corrupt[site] ^= mask;
+        assert!(
+            report(&plan, "wasm32", "wasm_module", &corrupt, None).is_err(),
+            "site {site}"
+        );
+    }
+}
+
+#[test]
 fn validates_wasm_memory_ownership_and_global_indices() {
     let (mut bytes, plan) = artifact(ALLOC, "wasm32", "wasm_module");
     let mut missing = plan.clone();

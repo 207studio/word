@@ -453,3 +453,114 @@ fn free_without_alloc_checks_the_heap_bound() {
         .unwrap();
     assert_eq!(&wasm[get.offset..get.offset + 2], &[0x23, top as u8]);
 }
+
+#[test]
+fn pal_page_separates_static_stack_and_growing_heap() {
+    let src = r#"
+        struct Pair { x: i64, y: i64 }
+        pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 {
+            let s = slice.from_str("hello");
+            let v = Pair { x: page[0], y: page[8191] };
+            let p = mem.alloc(1000000);
+            mem.store_u8(p, 0, 200);
+            mem.store_u8(p, 999999, 11);
+            page[1] = p;
+            page[2] = s[0] + s[4] + mem.load_u8(p, 0) + mem.load_u8(p, 999999);
+            mem.free(p, 1000000);
+            ret v.x + v.y;
+        }
+    "#;
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(src)).unwrap();
+    let result = node(
+        &wasm,
+        r#"
+        const assert = require("node:assert/strict");
+        assert.deepEqual(WebAssembly.Module.imports(r.module), []);
+        const g = e.word_pal_page_base;
+        assert(g instanceof WebAssembly.Global);
+        const base = g.value;
+        assert.equal(base, 65536 + 8);
+        assert.throws(() => { g.value = 0; }, TypeError);
+        const before = e.memory.buffer;
+        assert.equal(before.byteLength, 3 * 65536);
+        const page = () => new DataView(e.memory.buffer, base, 65536);
+        assert(new Uint8Array(before, base, 65536).every(v => v === 0));
+        page().setBigInt64(0, 7n, true);
+        page().setBigInt64(65528, 9007199254740993n, true);
+        for (let i = 0; i < 2; ++i) {
+            assert.equal(e.word_pal_v1_step(base), 9007199254741000n);
+            assert(page().getBigInt64(8, true) >= BigInt(base + 65536));
+            assert.equal(page().getBigInt64(16, true), 426n);
+            assert.equal(page().getBigInt64(65528, true), 9007199254740993n);
+            assert.equal(Buffer.from(e.memory.buffer, 65536, 5).toString(), "hello");
+            assert.equal(before.byteLength, 0);
+            e.memory.grow(1);
+        }
+        console.log("ok");
+    "#,
+    );
+    assert_eq!(result, "ok");
+}
+
+#[test]
+fn pal_static_data_without_heap_still_reserves_the_entire_page() {
+    let src = r#"
+        pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 {
+            let s = slice.from_str("pal");
+            page[8191] = s[0];
+            ret 0;
+        }
+    "#;
+    let wasm = CodegenWasm::compile_ir_to_wasm_bytes(&ir(src)).unwrap();
+    let result = node(
+        &wasm,
+        r#"
+        const base = e.word_pal_page_base.value;
+        const status = e.word_pal_v1_step(base);
+        const last = new DataView(e.memory.buffer).getBigInt64(base + 65528, true);
+        console.log(base, e.memory.buffer.byteLength, String(status), String(last));
+    "#,
+    );
+    assert_eq!(result, "65544 196608 0 112");
+}
+
+#[test]
+fn pal_modules_reject_implicit_writer_and_explicit_function_imports() {
+    for source in [
+        r#"pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 eff { io } { io.print(1.5); ret 0; }"#,
+        r#"extern "C" fn host() -> i64;
+           pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 eff { ffi } { ret host(); }"#,
+    ] {
+        let error = CodegenWasm::compile_ir_to_wasm_bytes(&ir(source)).unwrap_err();
+        assert!(error.contains("E_PAL_BOUNDARY"), "{error}");
+    }
+}
+
+#[test]
+fn pal_requires_the_exclusive_i64_array_export() {
+    for signature in [
+        "inout page: [i64; 8191]",
+        "view page: [i64; 8192]",
+        "inout page: [u8; 65536]",
+        "inout page: [i64; 8192], x: i64",
+        "inout page: i64",
+    ] {
+        let src = format!("pub extern \"C\" fn word_pal_v1_step({signature}) -> i64 {{ ret 0; }}");
+        assert!(
+            CodegenWasm::compile_to_wasm_bytes(&parse(&src))
+                .unwrap_err()
+                .contains("word_pal_v1_step"),
+            "{signature}"
+        );
+    }
+    let src = r#"pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i32 { ret 0; }"#;
+    assert!(CodegenWasm::compile_ir_to_wasm_bytes(&ir(src))
+        .unwrap_err()
+        .contains("word_pal_v1_step"));
+    let other = r#"pub extern "C" fn other(inout page: [i64; 8192]) -> i64 { ret 0; }"#;
+    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(other)).unwrap();
+    assert_eq!(
+        node(&wasm, "console.log(Object.keys(e).sort().join());"),
+        "memory,other"
+    );
+}

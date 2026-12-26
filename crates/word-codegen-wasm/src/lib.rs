@@ -7,6 +7,7 @@ use plan::{Body, Needs, Recorder, Reference};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use word_ast::ast::Program;
+use word_c_abi::pal::PalSchemaV1;
 use word_ir::{
     align_up_i32, BasicBlock, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy,
     IrType, MemWidth, Terminator, ValueId,
@@ -15,7 +16,7 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const WORD_WRITE: &str = "word_write";
 const WASM_STACK_TOP: i32 = 65536;
-const WASM_RODATA_BASE: i32 = 65536;
+pub const WASM_RODATA_BASE: i32 = WASM_STACK_TOP;
 
 pub struct CodegenWasm;
 
@@ -221,6 +222,7 @@ impl FnLayout {
 
 impl CodegenWasm {
     pub fn compile_to_wasm_bytes(program: &Program) -> Result<Vec<u8>, String> {
+        abi::validate_pal_source(program)?;
         let module = compile_to_ir(
             program,
             LowerOptions {
@@ -322,16 +324,20 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     let sp_global = needs.stack.then_some(0);
     let ret1_global = needs.ret1.then_some(u32::from(needs.stack));
 
+    let data_end = i32::try_from(data_buf.len())
+        .ok()
+        .and_then(|len| WASM_RODATA_BASE.checked_add(len))
+        .ok_or_else(|| "wasm: .rodata address overflow".to_string())?;
+    let (pal_base, static_end) = abi::reserve_pal(&module.functions, data_end)?;
+    if pal_base.is_some() && !imports.is_empty() {
+        return Err("wasm: E_PAL_BOUNDARY: PAL modules cannot import host functions".into());
+    }
+    let top_global = u32::from(sp_global.is_some()) + u32::from(ret1_global.is_some());
     let heap = if used_helpers.contains_key(&IntrinsicKind::MemAlloc)
         || used_helpers.contains_key(&IntrinsicKind::MemRealloc)
         || used_helpers.contains_key(&IntrinsicKind::MemFree)
     {
-        let data_end = i32::try_from(data_buf.len())
-            .ok()
-            .and_then(|len| WASM_RODATA_BASE.checked_add(len))
-            .ok_or_else(|| "wasm: .rodata address overflow".to_string())?;
-        let top_global = u32::from(sp_global.is_some()) + u32::from(ret1_global.is_some());
-        Some(runtime::Heap::place(data_end, top_global)?)
+        Some(runtime::Heap::place(static_end, top_global)?)
     } else {
         None
     };
@@ -381,6 +387,10 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     let mut exports: Vec<(&str, u8, u32)> = Vec::new();
     if needs_memory {
         exports.push(("memory", 0x02, 0));
+    }
+    let pal_global = top_global + u32::from(heap.is_some());
+    if pal_base.is_some() {
+        exports.push((PalSchemaV1::PAGE_GLOBAL, 0x03, pal_global));
     }
     for (i, func) in module.functions.iter().enumerate() {
         let index = env.func_index(i as u32)?;
@@ -444,7 +454,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     if needs_memory {
         let total_bytes = match &heap {
             Some(h) => h.start as usize,
-            None => (WASM_RODATA_BASE as usize).saturating_add(data_buf.len()),
+            None => static_end as usize,
         };
         let min_pages = total_bytes.div_ceil(65536).max(2) as u32;
         let mut mem_sec = Vec::new();
@@ -456,9 +466,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         recorder.section(&mut wasm, 5, &mem_sec);
     }
 
-    let global_count = u32::from(sp_global.is_some())
-        + u32::from(ret1_global.is_some())
-        + u32::from(heap.is_some());
+    let global_count = pal_global + u32::from(pal_base.is_some());
     if global_count > 0 {
         let mut glob_sec = Vec::new();
         write_uleb(&mut glob_sec, global_count);
@@ -486,6 +494,13 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             write_sleb(&mut glob_sec, i64::from(h.start));
             glob_sec.push(0x0b);
             recorder.global(start, glob_sec.len(), "$heap_top");
+        }
+        if let Some(base) = pal_base {
+            let start = glob_sec.len();
+            glob_sec.extend_from_slice(&[abi::VAL_I32, 0x00, 0x41]);
+            write_sleb(&mut glob_sec, i64::from(base));
+            glob_sec.push(0x0b);
+            recorder.global(start, glob_sec.len(), PalSchemaV1::PAGE_GLOBAL);
         }
         recorder.section(&mut wasm, 6, &glob_sec);
     }

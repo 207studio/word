@@ -530,7 +530,7 @@ def artifact(run, label, source, target, *flags, workspace=False):
     return name
 
 
-def pal_vector(run):
+def pal_vector(run, prefix="pal"):
     vector = json.loads((CORPUS / "abi/pal.json").read_bytes())
     page = bytearray(65536)
     same(len(page), vector["page_bytes"], "PAL bytes")
@@ -540,7 +540,7 @@ def pal_vector(run):
         if kind == "output":
             page[49152:49156] = vector["text"].encode("utf-8")
         same(vector[f"{kind}_sha256"], digest(page), f"PAL {kind}")
-        run.record(f"pal-{kind}", digest(page))
+        run.record(f"{prefix}-{kind}", digest(page))
 
 
 def debug_rows(run, target, profile, *flags):
@@ -1234,7 +1234,7 @@ PRODUCT = {
     "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir own",
     "c-abi": "ast mono ir",
     "codegen-x64": "ast ir ir-lower", "codegen-aarch64": "ast ir ir-lower",
-    "codegen-pe64": "ast ir ir-lower", "codegen-wasm": "ast ir ir-lower",
+    "codegen-pe64": "ast ir ir-lower", "codegen-wasm": "ast ir ir-lower c-abi",
     "codegen": "ast ir c-abi codegen-x64 codegen-aarch64 codegen-pe64 codegen-wasm",
     "verify-borrow": "ast own", "verify-logic": "ast smt", "verify-contracts": "ast hir",
     "verify": "ast cap own hir smt hash ir verify-borrow verify-logic verify-contracts",
@@ -3147,6 +3147,93 @@ def size_ledger(run, reference):
 SIZE_SUITES = {"roots": root_gate, "dead-runtime": dead_runtime, "size-ledger": size_ledger}
 
 
+def pal_inputs():
+    files = [CORPUS / f"abi/pal.{ext}" for ext in ("c", "mjs", "json")]
+    files.extend([ROOT / "crates/word-cli/tests/pal_abi.rs", ROOT / "crates/word-c-abi/src/pal.rs"])
+    files.extend((ROOT / "crates/word-c-abi/src/pal").rglob("*.rs"))
+    for directory in ("std/word-pal", "std/word-ui/crates", "examples/pal-dashboard"):
+        files.extend(p for p in (ROOT / directory).rglob("*")
+                     if p.suffix in (".toml", ".word", ".json", ".h", ".mjs")
+                     and not {"target", ".wordcache"}.intersection(p.parts))
+    return {p.relative_to(ROOT).as_posix(): digest(p.read_bytes()) for p in sorted(files)}
+
+
+def pal_tests(run, label, package, *selection):
+    _, stdout, stderr = run.command(label, "hstn", "cargo", "test", "-p", package, *selection,
+                                    "--", "--format", "pretty", "--show-output", cwd=ROOT)
+    passed = re.findall(r"^test (\S+) \.\.\. ok$", stdout.partition("\nsuccesses:")[0], re.M)
+    require(passed and f"test result: ok. {len(passed)} passed; 0 failed; 0 ignored;" in stdout
+            and not re.search(r"\bSKIP(?:PED)?\b", stdout + stderr), "PAL execution", label)
+    if package == "word-cli":
+        same([label.replace("-", "_")], passed, label)
+        same([run.report["compiler_sha256"]], re.findall(r"^pal-compiler (\w+)$", stdout, re.M), label)
+    else:
+        require(all(name.startswith("pal::host::") for name in passed), "PAL host selection", passed)
+        required = {"every_region_accepts_its_exact_maximum_in_one_page",
+                    "retry_retains_input_state_and_ids_until_the_whole_batch_succeeds",
+                    "failure_to_reserve_terminals_rejects_the_batch_before_execution",
+                    "older_completions_precede_new_input_and_a_full_page_defers_the_remainder",
+                    "reservation_can_be_extended_without_replacing_the_failed_input",
+                    "capacity_is_distinct_from_busy_and_control_operations_can_make_progress",
+                    "undeclared_services_and_fabricated_handles_never_dispatch",
+                    "file_handles_are_instance_scoped_typed_and_invalidated_at_close",
+                    "lifecycle_rejects_replays_and_only_resume_can_replace_the_surface"}
+        missing = required - {name.rsplit("::", 1)[-1] for name in passed}
+        require(not missing, "missing PAL host tests", sorted(missing))
+    run.record(label, sorted(passed))
+    run.counters[label] = len(passed)
+    return stdout
+
+
+def pal_suite(label, run, reference):
+    cargo_environment(run)
+    run.inputs[label] = pal_inputs()
+    run.env["WORD3_PAL_COMPILER"] = str(run.wordc)
+    if label == "pal-bindings":
+        run.command(label + "-check", "hstn", "cargo", "run", "-p", "word-c-abi",
+                    "--example", "pal_bindings", "--", "--check", cwd=ROOT)
+        golden = json.loads((ROOT / "std/word-pal/bindings/golden.json").read_bytes())
+        fixture = json.loads((CORPUS / "abi/pal.json").read_bytes())
+        same(fixture, {key: golden[key] for key in fixture}, "independent PAL vector")
+        same("little", golden["byte_order"], "PAL byte order")
+        run.record(label + "-regions", golden["regions"])
+        run.agent(label + "-verify", "ws", "verify", "std/word-pal", "--no-cache", "--jobs=1", cwd=ROOT)
+    if label == "pal-wire":
+        pal_vector(run, label)
+    if label in ("pal-wire", "pal-faults"):
+        require(TARGET == "macos-arm64", "PAL native host", HOST, "BLOCKED")
+    if label == "pal-faults":
+        for mode, flags in (("fast", []), ("release", ["--release"])):
+            data = run.agent(label + "-" + mode, "test", "std/word-pal", "--filter=test_pal_", *flags, cwd=ROOT)
+            passed = {test["name"] for test in data["tests"] if test["status"] == "passed"}
+            required = {"test_pal_capacity", "test_pal_clip_stack", "test_pal_draw_assets",
+                        "test_pal_requests", "test_pal_text_rejection"}
+            require(required <= passed, "missing WORD cases", sorted(required - passed))
+    stdout = pal_tests(run, label, "word-cli", "--test", "pal_abi", label.replace("-", "_"))
+    reports = [json.loads(line) for line in re.findall(r"^pal-agent (.+)$", stdout, re.M)]
+    if label == "pal-grants":
+        grants = re.findall(r"^pal-constructor (\w+) (\d+)$", stdout, re.M)
+        same(14, len(dict(grants)), "PAL constructors")
+        run.record(label + "-constructors", {name: int(bits) for name, bits in grants})
+        audits = [r for r in reports if r.get("status") == "audit_ok"]
+        require(len(audits) >= 3, "missing workspace audits", label)
+        run.record(label + "-audits", [normalize(r, run.root) for r in audits[:3]])
+    if label in ("pal-wire", "pal-faults"):
+        rows = re.findall(r"^pal-run (\S+) (true|false) (\d+) ([a-f0-9]{64}) ([a-f0-9]{64})$", stdout, re.M)
+        same([(target, mode) for mode in ("false", "true") for target in ("wasm32", TARGET)],
+             [(target, mode) for target, mode, *_ in rows], label + " builds")
+        same(1, len({(count, result) for _, _, count, _, result in rows}), label + " parity")
+        same([artifact for _, _, _, artifact, _ in rows],
+             [a["sha256"] for report in reports for a in report["artifacts"]], label + " artifact provenance")
+        run.counters[label + "-pages"] = int(rows[0][2])
+        run.record(label + "-builds", [{"target": t, "release": m == "true", "artifact_sha256": a,
+                                       "results_sha256": r} for t, m, _, a, r in rows])
+    if label in ("pal-faults", "pal-grants"):
+        pal_tests(run, label + "-host", "word-c-abi", "pal::host")
+    same(run.inputs[label], pal_inputs(), label + " inputs changed")
+
+
+PAL_SUITES = {name: partial(pal_suite, name) for name in ("pal-bindings", "pal-wire", "pal-faults", "pal-grants")}
 CACHE_SUITES = {"cache-matrix": cache_matrix, "ir-equivalence": ir_equivalence, "scheduler": scheduler}
 REPAIR_SUITES = {"edits": edits, "repair-faults": repair_faults}
 
@@ -3155,7 +3242,7 @@ STANDALONE = {"detector-controls": detector_controls, "dag": dag, "shared-hir": 
               "try-exits": try_exits, "closures": closures,
               **{name: partial(stage_three, name) for name in RANGE_SUITES},
               **{name: partial(stage_two, suite) for name, suite in LOOP_SUITES.items()},
-              **LIBRARY_SUITES, **REPAIR_SUITES, **CACHE_SUITES, **SIZE_SUITES}
+              **LIBRARY_SUITES, **REPAIR_SUITES, **CACHE_SUITES, **SIZE_SUITES, **PAL_SUITES}
 SUITES = {"baseline": baseline, **STANDALONE}
 
 
@@ -3178,10 +3265,10 @@ def arguments():
     for key in ("wordc", "baseline_wordc", "reference", "out"):
         if path := getattr(args, key, None):
             setattr(args, key, path.expanduser().resolve())
-    if args.suite in SIZE_SUITES and not args.wordc and os.environ.get("WORDC"):
+    if args.suite in (*SIZE_SUITES, *PAL_SUITES) and not args.wordc and os.environ.get("WORDC"):
         args.wordc = Path(os.environ["WORDC"]).expanduser().resolve()
     if args.suite in (*SIZE_SUITES, *LOOP_SUITES, *RANGE_SUITES, *LIBRARY_SUITES, *REPAIR_SUITES,
-                      *CACHE_SUITES, "cache-bench", "closures") and not args.wordc:
+                      *CACHE_SUITES, *PAL_SUITES, "cache-bench", "closures") and not args.wordc:
         target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
         args.wordc = (target / "release" / ("wordc.exe" if os.name == "nt" else "wordc")).resolve()
     if args.suite not in STANDALONE and args.command != "cache-bench":

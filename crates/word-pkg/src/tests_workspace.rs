@@ -830,3 +830,57 @@ fn test_bin_dep_main_and_call_fn_vis_and_toml_line_numbers() {
         parse_manifest("[package]\nname = \"a\"\nname = \"b\"\n", None, None).unwrap_err();
     assert_eq!(err_dup_key.line, Some(3));
 }
+
+#[test]
+fn pal_workspace_resolves_kit_and_requires_local_export() {
+    let td = TempDir::new("pal_workspace");
+    td.write("app/Word.toml", "name='app'\ndeps=['word-pal']\n[pal]\nabi=1\napp='app'\nfonts=[]\nassets=[]\nservices=['timer']\n");
+    td.write(
+        "kit/Word.toml",
+        "name='word-pal'\nallowed_effects=['clock']\n",
+    );
+    td.write(
+        "kit/src/lib.word",
+        "pub fn pal_arm() -> i64 eff { clock } { ret 0; }",
+    );
+    let load = || {
+        let graph = WorkspaceGraph::load_with_kits(
+            &td.path().join("app"),
+            "wasm32",
+            None,
+            crate::KitRoots {
+                pal: Some(td.path().join("kit")),
+                ui_core: None,
+            },
+        )
+        .unwrap();
+        ResolvedWorkspace::from_graph(graph)
+    };
+    td.write(
+        "app/src/lib.word",
+        "pub fn word_pal_v1_step() -> i64 { ret 0; }",
+    );
+    assert_eq!(load().unwrap_err().code, PkgErrorCode::InvalidEntry);
+    td.write("app/src/lib.word", r#"use word_pal::pal_arm;
+pub extern "C" fn word_pal_v1_step(inout page: [i64; 8192]) -> i64 eff { clock } { ret pal_arm(); }"#);
+    let ws = load().unwrap();
+    let program = &ws.crates["app"].verify_program;
+    assert!(program
+        .functions
+        .iter()
+        .any(|f| f.name == "word_pal__pal_arm" && f.crate_name == "word-pal"));
+    assert!(program
+        .functions
+        .iter()
+        .any(|f| f.name == "word_pal_v1_step" && f.crate_name == "app"));
+    #[cfg(unix)]
+    {
+        td.write("outside.word", "pub fn other() {}");
+        std::os::unix::fs::symlink(
+            td.path().join("outside.word"),
+            td.path().join("kit/src/link.word"),
+        )
+        .unwrap();
+        assert_eq!(load().unwrap_err().code, PkgErrorCode::InvalidEntry);
+    }
+}

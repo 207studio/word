@@ -127,7 +127,7 @@ pub fn checked_closure_plan_with_policy(
         return Ok(word_hir::Elaboration::default());
     }
     let (items, _) = word_cap::items::build(program);
-    let (_, effects) = items.effects(&policy.sealed, &policy.crate_name);
+    let effects = items.analyze_effects(policy).transitive;
     let elaboration = word_hir::plan_closures_with_effects(program, &|caller, decl| {
         effects
             .get(&fn_canonical_key(decl))

@@ -268,6 +268,19 @@ impl<'g> Workspace<'g> {
         source_files: Vec<(u32, PathBuf)>,
     ) -> Result<(), PkgError> {
         let spec = &self.graph.crates[cname];
+        if spec.pal.is_some()
+            && !own_program
+                .functions
+                .iter()
+                .any(|f| f.is_pub && f.is_extern_c && f.name == "word_pal_v1_step")
+        {
+            return Err(PkgError::new(
+                crate::PkgErrorCode::InvalidEntry,
+                "`[pal]` requires a public C export word_pal_v1_step",
+            )
+            .with_crate(cname)
+            .with_file(spec.manifest_path.display().to_string()));
+        }
         let mut dep_abi_hashes = BTreeMap::new();
         for dep in &spec.deps {
             let dep_hash = self.resolved_crates[dep].crate_abi_hash.clone();

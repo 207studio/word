@@ -29,7 +29,7 @@ use crate::link::{
     check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
     take_target_flag, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
-use crate::load::{self, sealed_sets, LoadedWorkspace};
+use crate::load::{self, LoadedWorkspace};
 use crate::merge;
 use crate::pipeline::{self, ArtifactKind, CheckedUnit};
 use crate::run;
@@ -456,7 +456,8 @@ fn verify_single_crate(
         }
     };
     policy.crate_budgets = all_budgets.clone();
-    policy.sealed = sealed_sets(ws);
+    policy.sealed = load::sealed_sets(ws);
+    policy.pal_constructors = load::pal_constructors(ws);
 
     let mut proof_context = rc.dep_abi_hashes.clone();
     proof_context.extend(target_source_hashes(ws, cname, target));
@@ -1002,6 +1003,7 @@ fn cmd_ws_verify(args: &[String]) {
 }
 
 struct Assembled {
+    pal_fields: String,
     plan: Option<word_ir::live::RuntimePlan>,
     roots: pipeline::Roots,
     kind: ArtifactKind,
@@ -1053,6 +1055,7 @@ impl AssemblyError {
 }
 
 struct BuildArtifactTelemetry {
+    pal_fields: String,
     size_fields: String,
     crate_name: String,
     target: String,
@@ -1356,12 +1359,14 @@ fn cmd_ws_build(args: &[String]) {
             }
         };
         let spec = &ws.graph.crates[&canon];
-        let all_apple_obj = targets.iter().all(|t| is_apple_object_target(t));
-        if spec.kind != CrateKind::Bin && !all_apple_obj {
+        let can_emit_library = targets
+            .iter()
+            .all(|t| is_apple_object_target(t) || t == "wasm32" && spec.pal.is_some());
+        if spec.kind != CrateKind::Bin && !can_emit_library {
             let err = PkgError::new(
                 PkgErrorCode::InvalidEntry,
                 format!(
-                    "crate '{}' is a `lib` crate; `ws build` requires a `bin` crate (except for Apple object targets `macos-arm64`, `ios-arm64`)",
+                    "crate '{}' is a library. Building a library requires an Apple object target or a PAL app targeting wasm32",
                     canon
                 ),
             )
@@ -1384,7 +1389,10 @@ fn cmd_ws_build(args: &[String]) {
             let mut matched_any = false;
             for cname in &ws.graph.topo_order {
                 let spec = &ws.graph.crates[cname];
-                if spec.kind == CrateKind::Bin && spec.supports_target(target) {
+                if (spec.kind == CrateKind::Bin
+                    || spec.pal.is_some() && (is_apple_object_target(target) || target == "wasm32"))
+                    && spec.supports_target(target)
+                {
                     // Validate dependency closure supports `target` (fail-closed if broken).
                     if let Err(e) = select_crates_for_verify(ws, Some(cname), target) {
                         emit_pkg_error(&e, agent_fmt);
@@ -1528,10 +1536,16 @@ fn cmd_ws_build(args: &[String]) {
             let link_exe = linker == Some(Linker::System)
                 && is_apple_object_target(target)
                 && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
-            let kind = ArtifactKind::build(target, is_apple_object_target(target) && !link_exe);
+            let kind = if ws.graph.crates[bin_crate].pal.is_some() {
+                ArtifactKind::Pal
+            } else {
+                ArtifactKind::build(target, is_apple_object_target(target) && !link_exe)
+            };
             let (mut linked, link_stats) =
                 linked_target_program(ws, bin_crate, target, kind, worker, use_cache)
                     .map_err(AssemblyError::Link)?;
+            let pal_fields = audit::checked_pal(ws, bin_crate, linked.program())
+                .map_err(AssemblyError::Codegen)?;
             let opt = if release {
                 word_ir_lower::OptLevel::Release
             } else {
@@ -1565,6 +1579,7 @@ fn cmd_ws_build(args: &[String]) {
             let header =
                 is_apple_object_target(target).then(|| c_header_source(&linked, bin_crate));
             Ok(Assembled {
+                pal_fields,
                 plan,
                 kind: linked.kind,
                 roots: linked.roots,
@@ -1583,6 +1598,7 @@ fn cmd_ws_build(args: &[String]) {
         .collect();
     for ((bin_crate, target), artifact) in plan.iter().zip(ready) {
         let Assembled {
+            pal_fields,
             plan,
             roots,
             kind,
@@ -1756,6 +1772,7 @@ fn cmd_ws_build(args: &[String]) {
 
         let (verify_us, codegen_us) = link_stats.timings(crate_verify_us, link_and_codegen_us);
         artifacts.push(BuildArtifactTelemetry {
+            pal_fields,
             size_fields,
             crate_name: bin_crate.clone(),
             target: target.clone(),
@@ -1779,7 +1796,8 @@ fn cmd_ws_build(args: &[String]) {
             .iter()
             .map(|a| {
                 format!(
-                    "{{{}\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    "{{{}{}\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    a.pal_fields,
                     a.size_fields,
                     json_str(&a.crate_name),
                     json_str(&a.target),
@@ -2646,8 +2664,15 @@ fn cmd_ws_audit(args: &[String]) {
                 .map(|c| c.violations.iter().map(violation).collect())
                 .unwrap_or_default();
 
+            let pal_fields = ws.graph.crates[cname]
+                .pal
+                .as_ref()
+                .zip(report.pal.get(cname))
+                .map(|(manifest, entry)| audit::pal_json(manifest, entry, ok))
+                .unwrap_or_default();
             crates_json.push(format!(
-                "{{\"crate\": {}, \"kind\": {}, \"pure\": {}, \"allowed_effects\": {}, \"direct_effects\": {}, \"transitive_effects\": {}, \"sealed\": {}, \"touches\": {}, \"violations\": [{}]}}",
+                "{{{}\"crate\": {}, \"kind\": {}, \"pure\": {}, \"allowed_effects\": {}, \"direct_effects\": {}, \"transitive_effects\": {}, \"sealed\": {}, \"touches\": {}, \"violations\": [{}]}}",
+                pal_fields,
                 json_str(cname),
                 json_str(kind_str),
                 pure,

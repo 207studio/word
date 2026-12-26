@@ -95,6 +95,14 @@ impl ResolvedWorkspace {
         source: &str,
     ) -> Result<Self, PkgError> {
         let graph = WorkspaceGraph::load_for_target(root, target, std_root)?;
+        Self::from_graph_with_source(graph, entry, source)
+    }
+
+    pub fn from_graph_with_source(
+        graph: WorkspaceGraph,
+        entry: &Path,
+        source: &str,
+    ) -> Result<Self, PkgError> {
         Self::resolve_graph(graph, None, Some((entry, source)))
     }
 

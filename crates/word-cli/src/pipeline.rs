@@ -132,6 +132,7 @@ pub enum ArtifactKind {
     Executable,
     Object,
     WasmModule,
+    Pal,
     #[cfg(unix)]
     TestHarness,
     #[default]
@@ -175,6 +176,9 @@ impl ArtifactKind {
         }
         match self {
             Self::CheckOnly => false,
+            Self::Pal => {
+                f.is_pub && f.is_extern_c && f.name == word_codegen::pal::PalSchemaV1::ENTRY
+            }
             #[cfg(unix)]
             Self::TestHarness => f.name == crate::test::DISPATCH,
             _ => {
@@ -234,9 +238,10 @@ impl ArtifactKind {
             .collect()
     }
 
-    fn label(self) -> &'static str {
+    fn label(self, target: &str) -> &'static str {
         match self {
-            Self::Object => "object",
+            Self::Pal if target == "wasm32" => "wasm_module",
+            Self::Object | Self::Pal => "object",
             Self::WasmModule => "wasm_module",
             Self::Executable => "executable",
             Self::CheckOnly => "check_only",
@@ -391,7 +396,7 @@ impl Roots {
         let json = word_codegen::size::report_with_format(
             plan,
             target,
-            kind.label(),
+            kind.label(target),
             bytes,
             object,
             agent,

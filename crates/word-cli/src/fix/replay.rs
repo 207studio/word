@@ -273,12 +273,8 @@ fn workspace(
 
 pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Result<Review> {
     if let Some(root) = &snapshot.root {
-        return match ResolvedWorkspace::load_with_source(
-            root,
-            req.target,
-            snapshot.std_root.as_deref(),
-            Path::new(req.file),
-            text,
+        return match load::workspace_graph(root, req.target, snapshot.std_root.as_deref()).and_then(
+            |graph| ResolvedWorkspace::from_graph_with_source(graph, Path::new(req.file), text),
         ) {
             Ok(ws) => workspace(req, snapshot, ws, text),
             Err(error) => Ok(Review::package(error)),

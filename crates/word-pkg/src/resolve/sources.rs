@@ -362,6 +362,7 @@ pub fn single_file_graph(
         dep_specs,
         sealed_effects: BTreeSet::new(),
         target_entries: BTreeMap::new(),
+        pal: None,
     };
     WorkspaceGraph::assemble(Assembly {
         root_dir: dir,
@@ -372,6 +373,7 @@ pub fn single_file_graph(
         canon_dir_to_name: BTreeMap::new(),
         trusted_seals: BTreeSet::new(),
         std_root: Some(std_root.to_path_buf()),
+        kits: Default::default(),
         target: target.to_string(),
     })
     .map_err(Into::into)

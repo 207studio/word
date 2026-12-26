@@ -16,7 +16,12 @@ pub(super) fn validate(
         .map(|name| owners[name.as_str()].start)
         .collect();
     for (name, offset) in &image.exports {
-        if !(roots.contains(offset) || (image.format == "wasm" && name == "memory")) {
+        let wasm_data = image.format == "wasm"
+            && (name == "memory"
+                || owners
+                    .get(name.as_str())
+                    .is_some_and(|span| span.section == "global" && span.start == *offset));
+        if !roots.contains(offset) && !wasm_data {
             return Err(format!("export '{name}' has no matching root"));
         }
     }

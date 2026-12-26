@@ -51,7 +51,7 @@ python3 bench/word3_metrics.py check origins
 python3 bench/word3_metrics.py check detector-controls
 ```
 
-The DAG check compares all 26 local packages and 80 direct product dependencies with the product graph. Stage 4 adds the single edge from `word-ir-lower` to `word-own`. The check compares development dependencies with the lockfile separately and rejects external packages. The shared HIR check exercises verification, proof summaries, cache selection, lowering and rejection of mismatched input. The origins check follows UTF-8 byte ranges through parsing, generated loops, imported sources, remapping and workspace resolution. A missing required test fails its suite.
+The DAG check compares all 26 local packages and 81 direct product dependencies with the product graph. Stage 4 adds the edge from `word-ir-lower` to `word-own`. Stage 10 uses `word-c-abi` in `word-codegen-wasm` to reserve the PAL page from the shared schema. The check compares development dependencies with the lockfile separately and rejects external packages. The shared HIR check exercises verification, proof summaries, cache selection, lowering and rejection of mismatched input. The origins check follows UTF-8 byte ranges through parsing, generated loops, imported sources, remapping and workspace resolution. A missing required test fails its suite.
 
 The CLI obtains the checked HIR and exit plans from the verifier with `into_checked_parts`. The verifier can reuse proofs for the HIR it builds from the program. Callers of `Verifier::new_with_hir` can supply edited bindings or call targets, so those checks neither read nor populate the program's proof cache. Linked verification keeps public declarations visible and records separately which functions are needed only to check interface contracts. These functions do not create export roots.
 
@@ -157,6 +157,19 @@ Each suite builds the same output path twice with caching disabled. It compares 
 `roots` checks declaration-wide verification, emitted bodies, exposed symbols, public types, unreachable invalid code, and a WASM C wrapper. Apple Silicon also runs a filtered test calling the original entry point. `dead-runtime` covers integer and string output, three write shapes and a WASM heap with a host import. It removes a helper or import and inserts an extra helper in separate copies of the report. Each internally consistent mutation must fail against the unchanged WASM file. Node.js runs the WASM behavior checks.
 
 `size-ledger` checks six minimal file budgets, Android and iOS emission, a fast build and both artifacts from a workspace build. On Apple Silicon it executes the four release kernels, checks their checksums and public C boundaries, and records measured `__text` bytes and differences from the probe in `ledger-text-*`. Other hosts record the skipped kernel lane. The separate `compare` command measures performance.
+
+## Stage 10 checks
+
+Run the [PAL ABI v1](../../std/word-pal/README.md) checks on an Apple Silicon Mac with Clang and Node available.
+
+```bash
+python3 bench/word3_metrics.py check pal-bindings --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check pal-wire --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check pal-faults --wordc "$W" --out "$OUT"
+python3 bench/word3_metrics.py check pal-grants --wordc "$W" --out "$OUT"
+```
+
+The binding check regenerates all four files in memory and compares them with the checked-in versions. The wire check packs the independent [fixture](abi/pal.json) and compares every byte across C11 and WASM32 in both optimization modes. The fault and grant suites also exercise the host state machine, including malformed output, pending requests, retries, and access to resources.
 
 ## Frozen inputs
 

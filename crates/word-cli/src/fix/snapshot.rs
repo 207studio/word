@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use word_ast::SourceMap;
 use word_hash::sha256_hex;
 use word_parse::lexer::{tokenize, TokenKind};
-use word_pkg::{ManifestFile, WorkspaceGraph};
+use word_pkg::ManifestFile;
 
 use crate::{load, single, source};
 
@@ -153,10 +153,7 @@ impl Snapshot {
         };
         let graph = if let Some(root) = &root {
             snapshot.record(&root.join("Word.toml"))?;
-            Some(
-                WorkspaceGraph::load_for_target(root, req.target, std_root.as_deref())
-                    .map_err(word_pkg::PkgError::from),
-            )
+            Some(load::workspace_graph(root, req.target, std_root.as_deref()))
         } else if let Some(root) = std_root.as_deref().filter(|dir| load::uses_std(&text, dir)) {
             snapshot.record(&root.join("Word.toml"))?;
             Some(word_pkg::resolve::single_file_graph(

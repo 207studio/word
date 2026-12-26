@@ -12,7 +12,7 @@ use word_codegen::macho64::MachODebugObject;
 use word_hash::ProofCache;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
-use word_verify::{CrateCapPolicy, Diagnostic};
+use word_verify::Diagnostic;
 
 use crate::json::{diag_to_json, emit_error, emit_human_diag};
 use crate::pipeline::{self, ArtifactKind};
@@ -271,8 +271,7 @@ pub fn check_linked(
     scheduler: &Scheduler,
     use_cache: bool,
 ) -> Result<(pipeline::CheckedUnit, usize), LinkError> {
-    let mut policy = CrateCapPolicy::from_budgets(crate::ws::collect_all_budgets(ws));
-    policy.sealed = crate::load::sealed_sets(ws);
+    let policy = crate::audit::workspace_policy(ws, crate::ws::collect_all_budgets(ws));
     let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map, &policy)
         .map_err(|d| LinkError::Rejected(vec![*d]))?;
     drop(linked);

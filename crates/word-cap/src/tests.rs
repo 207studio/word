@@ -1165,3 +1165,152 @@ fn proof_calls_and_bodies_have_no_runtime_capabilities() {
     }
     assert!(effects["lib::f"].keys().any(|s| s.effect == "clock"));
 }
+
+fn pal_program(callees: &[&str]) -> Program {
+    let mut entry = function(
+        "app",
+        pal::ENTRY,
+        vec![(
+            "page",
+            Ownership::Inout,
+            Type::Array(Box::new(Type::I64), 8192),
+        )],
+        Type::I64,
+        vec![ret(call("forward", vec![], vec![]))],
+    );
+    entry.is_extern_c = true;
+    entry.type_params.clear();
+    entry.effects = strings(&["clock", "fs", "os", "net"]);
+    let mut forward = function(
+        "app",
+        "forward",
+        vec![],
+        Type::I64,
+        callees
+            .iter()
+            .map(|name| stmt(StmtKind::Expr(call(name, vec![], vec![]))))
+            .chain([ret(int(0))])
+            .collect(),
+    );
+    forward.type_params.clear();
+    let mut program = Program {
+        functions: vec![entry, forward],
+        ..Program::default()
+    };
+    for (name, effect) in [
+        ("pal_open_read", "fs"),
+        ("pal_open_write", "fs"),
+        ("pal_read", "fs"),
+        ("pal_write", "fs"),
+        ("pal_close_file", "fs"),
+        ("pal_arm", "clock"),
+        ("pal_cancel", "clock"),
+        ("pal_connect", "net"),
+        ("pal_receive", "net"),
+        ("pal_send", "net"),
+        ("pal_close_net", "net"),
+        ("pal_set_title", "os"),
+        ("pal_clipboard_read", "os"),
+        ("pal_clipboard_write", "os"),
+    ] {
+        let mut f = function(
+            "word-pal",
+            &format!("word_pal__{name}"),
+            vec![],
+            Type::I64,
+            vec![ret(int(0))],
+        );
+        f.type_params.clear();
+        f.effects.push(effect.into());
+        program.functions.push(f);
+    }
+    program
+}
+
+#[test]
+fn pal_grants_follow_reachable_definitions_and_package_policy() {
+    let mut program = pal_program(&[
+        "word_pal__pal_read",
+        "word_pal__pal_arm",
+        "word_pal__pal_close_file",
+    ]);
+    let mut policy = CrateCapPolicy::default();
+    let unregistered = audit_program_effects_with_policy(&program, &policy);
+    assert!(!unregistered.pal["app"].services.contains("timer"));
+    policy.pal_constructors = pal::constructors(&program);
+    assert_eq!(policy.pal_constructors.len(), 14);
+    let report = audit_program_effects_with_policy(&program, &policy);
+    assert!(report.is_clean());
+    let entry = &report.pal["app"];
+    assert!(entry.services.contains("read"));
+    assert!(entry.services.contains("timer"));
+    assert!(!entry.services.contains("write"));
+    assert!(!entry.services.contains("net"));
+    assert!(entry.system_calls.is_empty());
+    assert!(entry.extern_calls.is_empty());
+    policy.crate_budgets.insert("app".into(), set(&["clock"]));
+    let denied = audit_program_effects_with_policy(&program, &policy);
+    assert!(!denied.is_clean());
+    assert!(!denied.pal["app"].services.contains("read"));
+    program
+        .functions
+        .iter_mut()
+        .find(|f| f.name == "word_pal__pal_arm")
+        .unwrap()
+        .effects
+        .clear();
+    policy.crate_budgets.clear();
+    let missing = audit_program_effects_with_policy(&program, &policy);
+    assert!(!missing.is_clean());
+    assert!(missing.fn_transitive_effects["app::forward"].contains("clock"));
+}
+
+#[test]
+fn pal_audit_keeps_actual_system_and_foreign_calls_separate_from_semantic_effects() {
+    let mut p = pal_program(&["clock.now_ns", "fs.open", "net.recv", "os.syscall6", "host"]);
+    p.extern_fns.push(ExternFnDecl {
+        is_pub: true,
+        crate_name: "shim".into(),
+        name: "host".into(),
+        params: vec![],
+        ret_ty: Type::I64,
+        effects: vec![],
+        span: at(),
+    });
+    let mut policy = CrateCapPolicy::default();
+    policy.sealed.insert("shim".into(), set(&["ffi"]));
+    let report = audit_program_effects_with_policy(&p, &policy);
+    let entry = &report.pal["app"];
+    assert!(!report.is_clean());
+    assert_eq!(
+        entry.system_calls,
+        set(&["clock.now_ns", "fs.open", "net.recv", "os.syscall6"])
+    );
+    assert_eq!(entry.extern_calls, set(&["shim::host"]));
+    assert!(entry.services.is_empty());
+    assert!(!entry.effects.contains("ffi"));
+}
+
+#[test]
+fn pal_grants_fail_closed_on_missing_entry_effect_and_foreign_exports() {
+    let mut program = pal_program(&["word_pal__pal_arm"]);
+    let mut policy = CrateCapPolicy::for_crate("app", set(&["clock"]));
+    policy.pal_constructors = pal::constructors(&program);
+    program.functions[0].effects.clear();
+    let missing = audit_program_effects_with_policy(&program, &policy);
+    assert!(!missing.is_clean());
+    assert!(missing.pal["app"].services.is_empty());
+    program.functions[0].effects = strings(&["clock"]);
+    let clean = audit_program_effects_with_policy(&program, &policy);
+    assert!(clean.is_clean());
+    assert!(clean.pal["app"].services.contains("timer"));
+    policy.allowed_effects = Some(BTreeSet::new());
+    let denied = audit_program_effects_with_policy(&program, &policy);
+    assert!(!denied.is_clean());
+    assert!(denied.pal["app"].services.is_empty());
+    policy.allowed_effects = None;
+    program.functions[1].is_extern_c = true;
+    let external = audit_program_effects_with_policy(&program, &policy);
+    assert!(!external.is_clean());
+    assert_eq!(external.pal["app"].extern_calls, set(&["app::forward"]));
+}

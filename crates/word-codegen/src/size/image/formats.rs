@@ -1,4 +1,5 @@
 use super::{File, Image, Role};
+use crate::pal::PalSchemaV1 as Pal;
 use crate::size::{code, RuntimePlan, SpanKind};
 use std::collections::BTreeMap;
 
@@ -272,6 +273,8 @@ impl Image {
         let mut pos = 8;
         let mut exports = BTreeMap::new();
         let mut memory = None;
+        let mut pal_global = None;
+        let mut data_end = crate::wasm::WASM_RODATA_BASE as usize;
         let mut defined = 0;
         let names = [
             "custom",
@@ -331,11 +334,25 @@ impl Image {
                     for _ in 0..count {
                         let record = pos;
                         self.wasm_globals.push(record);
-                        if !matches!(f.slice(pos, 3)?, [0x7f, 1, 0x41] | [0x7e, 1, 0x42]) {
-                            return Err("unexpected WASM global initializer".into());
-                        }
+                        let page = match f.slice(pos, 3)? {
+                            [0x7f, 1, 0x41] | [0x7e, 1, 0x42] => false,
+                            [0x7f, 0, 0x41] if pal_global.is_none() => true,
+                            _ => return Err("unexpected WASM global initializer".into()),
+                        };
                         pos += 3;
-                        f.sleb(&mut pos)?;
+                        let value = f.sleb(&mut pos)?;
+                        if page {
+                            let base =
+                                usize::try_from(value).map_err(|_| "invalid WASM PAL base")?;
+                            if value % Pal::WORD_BYTES != 0
+                                || base
+                                    .checked_add(Pal::PAGE_BYTES as usize)
+                                    .is_none_or(|end| end > self.virtual_bytes)
+                            {
+                                return Err("invalid WASM PAL page extent".into());
+                            }
+                            pal_global = Some((record, base));
+                        }
                         if f.uleb(&mut pos)? != 0x0b {
                             return Err("unterminated WASM global".into());
                         }
@@ -347,11 +364,25 @@ impl Image {
                         let name = f.wasm_name(&mut pos)?;
                         let tag = f.uleb(&mut pos)?;
                         let index = f.uleb(&mut pos)?;
-                        if tag == 2 {
-                            self.exports
-                                .insert(name, memory.ok_or("missing exported WASM memory")?);
-                        } else {
-                            exports.insert(name, index);
+                        match tag {
+                            0 if name != "memory" && name != Pal::PAGE_GLOBAL => {
+                                exports.insert(name, index);
+                            }
+                            2 if index == 0 && name == "memory" => {
+                                self.exports
+                                    .insert(name, memory.ok_or("missing exported WASM memory")?);
+                            }
+                            3 if name == Pal::PAGE_GLOBAL => {
+                                let record = *self
+                                    .wasm_globals
+                                    .get(index)
+                                    .ok_or("missing exported WASM global")?;
+                                if pal_global.map(|(offset, _)| offset) != Some(record) {
+                                    return Err("invalid WASM PAL global index".into());
+                                }
+                                self.exports.insert(name, record);
+                            }
+                            _ => return Err("unexpected WASM export".into()),
                         }
                     }
                 }
@@ -379,6 +410,8 @@ impl Image {
                         return Err("unterminated WASM data offset".into());
                     }
                     let size = f.uleb(&mut pos)?;
+                    data_end =
+                        data_end.max(addr.checked_add(size).ok_or("invalid WASM data extent")?);
                     self.wasm_data = Some((pos, addr));
                     self.wasm_records.push((pos..pos + size, SpanKind::Data));
                     pos += size;
@@ -389,6 +422,18 @@ impl Image {
                 return Err("truncated WASM section".into());
             }
             pos = end;
+        }
+        if let Some((record, base)) = pal_global {
+            if base < data_end || base - data_end >= Pal::WORD_BYTES as usize {
+                return Err("invalid WASM PAL page placement".into());
+            }
+            if self.exports.get(Pal::PAGE_GLOBAL) != Some(&record)
+                || !exports.contains_key(Pal::ENTRY)
+                || !self.exports.contains_key("memory")
+                || !self.imports.is_empty()
+            {
+                return Err("incomplete WASM PAL exports".into());
+            }
         }
         let imports = self.wasm_indices.len();
         let mut spans: Vec<_> = plan.spans.iter().filter(|s| code(s.kind)).collect();

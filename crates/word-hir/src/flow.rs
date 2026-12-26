@@ -1287,7 +1287,11 @@ impl<'a> Scan<'a> {
                     borrowed: !var.owns_on_write && (var.param.is_none() || !var.drops_on_write),
                     ..Val::default()
                 },
-                None => Val::default(),
+                None => self
+                    .types
+                    .const_ty(self.crate_name, v)
+                    .map(Val::scalar)
+                    .unwrap_or_default(),
             },
             ExprKind::FieldAccess(base, field) => {
                 let b = self.eval(base);

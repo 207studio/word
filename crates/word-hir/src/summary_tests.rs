@@ -49,6 +49,26 @@ fn putting_an_owner_transfers_it_and_preserves_its_provenance() {
 }
 
 #[test]
+fn a_constant_base_plus_an_inout_array_element_is_a_scalar_offset() {
+    let src = "const BASE: i64 = 1;
+        fn send(inout page: [i64; 8]) -> i64 {
+            let count = page[0];
+            if count < 0 || count >= 7 { ret 5; }
+            let index = BASE + count;
+            page[index] = 9;
+            page[0] = count + 1;
+            ret 0;
+        }";
+    assert!(frees(src, "send").is_empty());
+    let freeing = "const BASE: i64 = 0;
+        fn release(inout page: [i64; 8]) eff { mem, raw_mem } {
+            let ptr = BASE + page[0];
+            mem.free(ptr, 16);
+        }";
+    assert_eq!(frees(freeing, "release"), [0]);
+}
+
+#[test]
 fn inferred_call_result_local_is_dropped() {
     assert_eq!(kill_frees("let d = mk(p); ret 0;"), [0]);
 }

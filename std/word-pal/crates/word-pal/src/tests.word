@@ -1,0 +1,99 @@
+fn test_pal_requests() -> i64 eff { clock, fs, net, os } {
+    let page: [i64; 8192] = [0; 8192];
+    page[PAL_H_SURFACE] = 29;
+    if pal_append_payload(page, slice.from_str("logs/한")) != PAL_STATUS_OK { ret 1; }
+    if pal_arm(page, 1, 4000) != PAL_STATUS_OK { ret 2; }
+    if pal_cancel(page, 2, 1) != PAL_STATUS_OK { ret 3; }
+    if pal_set_title(page, 3, 5, 3) != PAL_STATUS_OK { ret 4; }
+    if pal_open_read(page, 4, 7, 0, 8) != PAL_STATUS_OK { ret 5; }
+    if pal_open_write(page, 5, 8, 0, 8) != PAL_STATUS_OK { ret 6; }
+    if pal_read(page, 6, 7, 12, PAL_INPUT_CAP) != PAL_STATUS_OK { ret 7; }
+    if pal_write(page, 7, 8, 13, 0, 8) != PAL_STATUS_OK { ret 8; }
+    if pal_connect(page, 8, 9) != PAL_STATUS_OK { ret 9; }
+    if pal_receive(page, 9, 9, 14, PAL_INPUT_CAP) != PAL_STATUS_OK { ret 10; }
+    if pal_send(page, 10, 9, 14, 0, 8) != PAL_STATUS_OK { ret 11; }
+    if pal_close_file(page, 11, 7, 12) != PAL_STATUS_OK { ret 12; }
+    if pal_close_net(page, 12, 9, 14) != PAL_STATUS_OK { ret 13; }
+    if pal_clipboard_read(page, 13, 10) != PAL_STATUS_OK { ret 14; }
+    if pal_clipboard_write(page, 14, 10, 5, 3) != PAL_STATUS_OK { ret 15; }
+    if page[PAL_REQUEST_BASE + 2 * PAL_RECORD_WORDS + PAL_R_HANDLE] != 29 { ret 16; }
+    if page[PAL_REQUEST_BASE + 8 * PAL_RECORD_WORDS + PAL_R_A] != PAL_INPUT_CAP { ret 17; }
+    if page[PAL_REQUEST_BASE + 13 * PAL_RECORD_WORDS + PAL_R_OFF] != 5 { ret 18; }
+    if pal_read(page, 15, 7, 12, 1) != PAL_STATUS_PROTOCOL { ret 19; }
+    if pal_send(page, 15, 9, 14, 0, 8) != PAL_STATUS_PROTOCOL { ret 20; }
+    if pal_arm(page, 14, 4000) != PAL_STATUS_PROTOCOL { ret 21; }
+    if pal_receive(page, 15, 9, 15, PAL_INPUT_CAP + 1) != PAL_STATUS_RANGE { ret 22; }
+    if pal_set_title(page, 15, 6, 2) != PAL_STATUS_UTF8 { ret 23; }
+    if pal_clipboard_write(page, 15, 10, 5, 9223372036854775807) != PAL_STATUS_RANGE { ret 24; }
+    if pal_append_payload(page, slice.from_str("tmp/../file")) != PAL_STATUS_OK { ret 25; }
+    if pal_open_write(page, 15, 8, 8, 11) != PAL_STATUS_PROTOCOL { ret 26; }
+    if page[PAL_H_REQUEST_COUNT] != 14 { ret 27; }
+    ret pal_finish(page);
+}
+
+fn test_pal_capacity() -> i64 eff { clock } {
+    let page: [i64; 8192] = [0; 8192];
+    for i in 0..PAL_REQUEST_CAP {
+        if pal_arm(page, i + 1, 1000) != PAL_STATUS_OK { ret 1; }
+    }
+    if pal_arm(page, PAL_REQUEST_CAP + 1, 1000) != PAL_STATUS_CAPACITY { ret 2; }
+    for j in 0..PAL_DRAW_CAP {
+        if pal_rect(page, j, j, 1, 1, 0) != PAL_STATUS_OK { ret 3; }
+    }
+    if pal_rect(page, 0, 0, 1, 1, 0) != PAL_STATUS_CAPACITY { ret 4; }
+    let pool: [u8; 8192] = [65; 8192];
+    if pal_append_payload(page, slice.from_array(pool, 0, PAL_PAYLOAD_CAP)) != PAL_STATUS_OK { ret 5; }
+    if pal_append_text(page, slice.from_array(pool, 0, PAL_TEXT_CAP)) != PAL_STATUS_OK { ret 6; }
+    if pal_append_payload(page, slice.from_str("x")) != PAL_STATUS_CAPACITY { ret 7; }
+    if pal_append_text(page, slice.from_str("x")) != PAL_STATUS_CAPACITY { ret 8; }
+    if page[PAL_PAGE_WORDS - 1] != 4702111234474983745 { ret 9; }
+    if page[PAL_H_DRAW_COUNT] != PAL_DRAW_CAP || page[PAL_H_REQUEST_COUNT] != PAL_REQUEST_CAP { ret 10; }
+    ret pal_finish(page);
+}
+
+fn test_pal_clip_stack() -> i64 {
+    let page: [i64; 8192] = [0; 8192];
+    if pal_clip_pop(page) != PAL_STATUS_PROTOCOL { ret 1; }
+    for i in 0..PAL_MAX_CLIPS {
+        if pal_clip_push(page, i, i, 0, 0) != PAL_STATUS_OK { ret 2; }
+    }
+    if pal_clip_push(page, 0, 0, 1, 1) != PAL_STATUS_CAPACITY { ret 3; }
+    if pal_finish(page) != PAL_STATUS_PROTOCOL { ret 4; }
+    for j in 0..PAL_MAX_CLIPS {
+        if pal_clip_pop(page) != PAL_STATUS_OK { ret 5; }
+    }
+    if page[PAL_H_DRAW_COUNT] != 2 * PAL_MAX_CLIPS { ret 6; }
+    ret pal_finish(page);
+}
+
+fn test_pal_draw_assets() -> i64 {
+    let page: [i64; 8192] = [0; 8192];
+    let available: [i64; 2] = [2, 7];
+    let slots = slice.from_array(available, 0, 2);
+    if pal_append_text(page, slice.from_str("1234567한")) != PAL_STATUS_OK { ret 1; }
+    if pal_text_run(page, 0, 0, 40, 40, 0, 16, 7, 7, 3, slots) != PAL_STATUS_OK { ret 2; }
+    if page[PAL_DRAW_BASE + PAL_D_Q] != ((7 << 48) | (3 << 32) | 7) { ret 3; }
+    if pal_text_run(page, 0, 0, 40, 40, 0, 16, 1, 7, 3, slots) != PAL_STATUS_PROTOCOL { ret 4; }
+    if pal_text_run(page, 0, 0, 40, 40, 0, 16, 7, 8, 2, slots) != PAL_STATUS_UTF8 { ret 5; }
+    if pal_text_run(page, 0, 0, 40, 40, 0, 16, 7, 7, 2, slots) != PAL_STATUS_UTF8 { ret 6; }
+    if pal_text_run(page, 0, 0, 40, 40, 0, 16, 7, 9223372036854775807, 1, slots) != PAL_STATUS_RANGE { ret 7; }
+    if pal_image(page, 0, 0, 40, 40, 2, slots) != PAL_STATUS_PROTOCOL { ret 8; }
+    page[PAL_H_GRANTS] = PAL_GRANT_IMAGE;
+    if pal_image(page, 0, 0, 40, 40, 1, slots) != PAL_STATUS_PROTOCOL { ret 9; }
+    if pal_image(page, 0, 0, 40, 40, 2, slots) != PAL_STATUS_OK { ret 10; }
+    if pal_rounded_rect(page, 0, 0, 41, 40, 0, 21) != PAL_STATUS_RANGE { ret 11; }
+    if pal_rect(page, 0, 0, 40, 40, 4294967296) != PAL_STATUS_RANGE { ret 12; }
+    if page[PAL_H_DRAW_COUNT] != 2 { ret 13; }
+    ret pal_finish(page);
+}
+
+fn test_pal_text_rejection() -> i64 {
+    let page: [i64; 8192] = [0; 8192];
+    let surrogate: [u8; 3] = [237, 160, 128];
+    if pal_append_text(page, slice.from_array(surrogate, 0, 3)) != PAL_STATUS_UTF8 { ret 1; }
+    if page[PAL_TEXT_BASE] != 0 || page[PAL_H_TEXT_BYTES] != 0 { ret 2; }
+    if pal_append_payload(page, slice.from_array(surrogate, 0, 3)) != PAL_STATUS_OK { ret 3; }
+    if pal_append_text(page, slice.from_str("🌙")) != PAL_STATUS_OK { ret 4; }
+    if page[PAL_H_TEXT_BYTES] != 4 { ret 5; }
+    ret pal_finish(page);
+}

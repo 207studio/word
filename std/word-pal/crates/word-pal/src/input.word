@@ -1,0 +1,138 @@
+fn pal_extent(size: i64, near: i64, far: i64) -> bool {
+    if size < 1 || size > PAL_MAX_DIMENSION || near < 0 || near > size { ret false; }
+    ret far >= 0 && far <= size - near;
+}
+
+fn pal_header(view page: [i64; 8192], schema: i64) -> i64 {
+    if page[PAL_H_MAGIC] != PAL_MAGIC || page[PAL_H_MAJOR] != PAL_MAJOR || page[PAL_H_MINOR] != PAL_MINOR || page[PAL_H_PAGE_BYTES] != PAL_PAGE_BYTES || page[PAL_H_DRAW_VERSION] != PAL_DRAW_VERSION { ret PAL_STATUS_ABI; }
+    if schema <= 0 || page[PAL_H_STATE_SCHEMA] != schema { ret PAL_STATUS_STATE; }
+    let phase = page[PAL_H_PHASE];
+    let seq = page[PAL_H_SEQ];
+    if seq < 1 || phase < PAL_PHASE_INIT || phase > PAL_PHASE_SHUTDOWN { ret PAL_STATUS_PROTOCOL; }
+    if (phase == PAL_PHASE_INIT) != (seq == 1) { ret PAL_STATUS_PROTOCOL; }
+    if page[PAL_H_INSTANCE] < 1 || page[PAL_H_SURFACE] < 1 || page[PAL_H_PLATFORM] < PAL_PLATFORM_MAC || page[PAL_H_PLATFORM] > PAL_PLATFORM_IOS { ret PAL_STATUS_RANGE; }
+    if page[PAL_H_GRANTS] < 0 || page[PAL_H_GRANTS] >= PAL_GRANT_WINDOW * 2 { ret PAL_STATUS_PROTOCOL; }
+    if pal_extent(page[PAL_H_WIDTH], page[PAL_H_INSET_LEFT], page[PAL_H_INSET_RIGHT]) == false { ret PAL_STATUS_RANGE; }
+    if pal_extent(page[PAL_H_HEIGHT], page[PAL_H_INSET_TOP], page[PAL_H_INSET_BOTTOM]) == false { ret PAL_STATUS_RANGE; }
+    if page[PAL_H_SCALE_Q16] < PAL_MIN_SCALE || page[PAL_H_SCALE_Q16] > PAL_MAX_SCALE { ret PAL_STATUS_RANGE; }
+    if page[PAL_H_NOW_US] < 0 || page[PAL_H_DELTA_US] < 0 { ret PAL_STATUS_RANGE; }
+    if (phase == PAL_PHASE_INIT || phase == PAL_PHASE_RESUME) && page[PAL_H_DELTA_US] != 0 { ret PAL_STATUS_PROTOCOL; }
+    if page[PAL_H_EVENT_COUNT] < 0 || page[PAL_H_EVENT_COUNT] > PAL_EVENT_CAP || page[PAL_H_INPUT_BYTES] < 0 || page[PAL_H_INPUT_BYTES] > PAL_INPUT_CAP { ret PAL_STATUS_RANGE; }
+    if page[PAL_H_STATE_BYTES] < 0 || page[PAL_H_STATE_BYTES] > PAL_STATE_CAP { ret PAL_STATUS_RANGE; }
+    for i in PAL_H_DRAW_COUNT..PAL_HEADER_WORDS {
+        if page[i] != 0 { ret PAL_STATUS_PROTOCOL; }
+    }
+    ret PAL_STATUS_OK;
+}
+
+fn valid_modifiers(bits: i64) -> bool {
+    ret bits >= 0 && bits <= (PAL_MOD_CTRL | PAL_MOD_SHIFT | PAL_MOD_ALT | PAL_MOD_CMD);
+}
+
+fn valid_usage(id: i64) -> bool {
+    ret (id >= 4 && id <= 164) || (id >= 176 && id <= 221) || (id >= 224 && id <= 231);
+}
+
+fn validate_event(view page: [i64; 8192], base: i64{PAL_EVENT_BASE..PAL_INPUT_BASE}) -> i64 {
+    let kind = page[base + PAL_E_KIND];
+    let id = page[base + PAL_E_ID];
+    let time = page[base + PAL_E_TIME_US];
+    let detail = page[base + PAL_E_DETAIL];
+    let a = page[base + PAL_E_A];
+    let b = page[base + PAL_E_B];
+    let c = page[base + PAL_E_C];
+    let d = page[base + PAL_E_D];
+    if id < 0 || time < 0 || time > page[PAL_H_NOW_US] { ret PAL_STATUS_RANGE; }
+    if kind == PAL_EVENT_POINTER {
+        if detail < PAL_POINTER_MOUSE || detail > PAL_POINTER_PEN || c < PAL_POINTER_DOWN || c > PAL_POINTER_CANCEL || d < 0 { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if kind == PAL_EVENT_SCROLL {
+        if valid_modifiers(detail) == false { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if kind == PAL_EVENT_COMPLETION {
+        if id == 0 || detail < PAL_SERVICE_OK || detail > PAL_SERVICE_BUSY { ret PAL_STATUS_PROTOCOL; }
+        if pal_range(page[PAL_H_INPUT_BYTES], c, d) == false { ret PAL_STATUS_RANGE; }
+        if a < 0 || b < 0 || b > PAL_PAYLOAD_CAP { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if d != 0 { ret PAL_STATUS_PROTOCOL; }
+    if kind == PAL_EVENT_RESIZE {
+        if id != page[PAL_H_SURFACE] || detail != 0 || a != page[PAL_H_WIDTH] || b != page[PAL_H_HEIGHT] || c != page[PAL_H_SCALE_Q16] { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if c != 0 { ret PAL_STATUS_PROTOCOL; }
+    if kind == PAL_EVENT_KEY {
+        if valid_usage(id) == false || valid_modifiers(detail) == false || a < 0 || a > 1 || b < 0 || b > 1 { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if detail != 0 { ret PAL_STATUS_PROTOCOL; }
+    if kind == PAL_EVENT_TEXT {
+        if id != 0 { ret PAL_STATUS_PROTOCOL; }
+        ret check_text(page, PAL_INPUT_BASE, page[PAL_H_INPUT_BYTES], a, b, false);
+    }
+    if b != 0 { ret PAL_STATUS_PROTOCOL; }
+    if kind == PAL_EVENT_TIMER {
+        if id == 0 || a < 0 || a > time { ret PAL_STATUS_PROTOCOL; }
+        ret PAL_STATUS_OK;
+    }
+    if id != page[PAL_H_SURFACE] { ret PAL_STATUS_PROTOCOL; }
+    if kind == PAL_EVENT_FOCUS && (a == 0 || a == 1) { ret PAL_STATUS_OK; }
+    if kind == PAL_EVENT_CLOSE && a == 0 { ret PAL_STATUS_OK; }
+    ret PAL_STATUS_PROTOCOL;
+}
+
+pub fn pal_validate(view page: [i64; 8192], schema: i64) -> i64 {
+    let status = pal_header(page, schema);
+    if status != PAL_STATUS_OK { ret status; }
+    let count = page[PAL_H_EVENT_COUNT];
+    if count < 0 || count > PAL_EVENT_CAP { ret PAL_STATUS_RANGE; }
+    if zero_words(page, PAL_REQUEST_BASE, PAL_EVENT_BASE) == false { ret PAL_STATUS_PROTOCOL; }
+    if zero_words(page, count * PAL_RECORD_WORDS + PAL_EVENT_BASE, PAL_INPUT_BASE) == false { ret PAL_STATUS_PROTOCOL; }
+    if zero_pool_tail(page, PAL_INPUT_BASE, page[PAL_H_INPUT_BYTES], PAL_INPUT_CAP) == false { ret PAL_STATUS_PROTOCOL; }
+    if zero_pool_tail(page, PAL_STATE_BASE, page[PAL_H_STATE_BYTES], PAL_STATE_CAP) == false { ret PAL_STATUS_PROTOCOL; }
+    if zero_words(page, PAL_DRAW_BASE, PAL_PAGE_WORDS) == false { ret PAL_STATUS_PROTOCOL; }
+    let i = 0;
+    while i < count
+        inv i >= 0 && i <= count
+        dec count - i
+    {
+        let result = validate_event(page, i * PAL_RECORD_WORDS + PAL_EVENT_BASE);
+        if result != PAL_STATUS_OK { ret result; }
+        i = i + 1;
+    }
+    ret PAL_STATUS_OK;
+}
+
+pub fn pal_last_pointer(view page: [i64; 8192]) -> i64{-1..PAL_EVENT_CAP} {
+    let count = page[PAL_H_EVENT_COUNT];
+    if count < 0 || count > PAL_EVENT_CAP { ret -1; }
+    let last = -1;
+    let i = 0;
+    while i < count
+        inv i >= 0 && i <= count && last >= -1 && last < i
+        dec count - i
+    {
+        if page[i * PAL_RECORD_WORDS + PAL_EVENT_BASE + PAL_E_KIND] == PAL_EVENT_POINTER { last = i; }
+        i = i + 1;
+    }
+    ret last;
+}
+
+fn zero_words(view page: [i64; 8192], start: i64{0..=PAL_PAGE_WORDS}, end: i64{0..=PAL_PAGE_WORDS}) -> bool {
+    for i in start..end {
+        if page[i] != 0 { ret false; }
+    }
+    ret true;
+}
+
+fn zero_pool_tail(view page: [i64; 8192], base: i64{PAL_INPUT_BASE..=PAL_STATE_BASE}, used: i64, capacity: i64{0..=PAL_STATE_CAP}) -> bool {
+    if used < 0 || used > capacity { ret false; }
+    let first = base + used / PAL_WORD_BYTES;
+    let next = base + (used + PAL_WORD_BYTES - 1) / PAL_WORD_BYTES;
+    if first < next {
+        if (page[first] >> ((used % PAL_WORD_BYTES) * 8)) != 0 { ret false; }
+    }
+    ret zero_words(page, next, base + capacity / PAL_WORD_BYTES);
+}

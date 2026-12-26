@@ -1,0 +1,96 @@
+pub fn pal_range(used: i64, off: i64, len: i64) -> bool {
+    if off < 0 || off > used { ret false; }
+    ret len >= 0 && len <= used - off;
+}
+
+fn pool_byte(view page: [i64; 8192], base: i64{0..=PAL_PAYLOAD_BASE}, pos: i64{0..PAL_PAYLOAD_CAP}) -> i64 {
+    ret (page[base + pos / PAL_WORD_BYTES] >> ((pos % PAL_WORD_BYTES) * 8)) & 255;
+}
+
+fn utf8_step(remaining: i64{0..=3}, previous: i64, b: i64) -> i64{-1..=3} {
+    if remaining == 0 {
+        if b < 128 { ret 0; }
+        if b < 194 || b > 244 { ret -1; }
+        if b >= 240 { ret 3; }
+        if b >= 224 { ret 2; }
+        ret 1;
+    }
+    if b < 128 || b > 191 { ret -1; }
+    if previous == 224 && b < 160 { ret -1; }
+    if previous == 237 && b > 159 { ret -1; }
+    if previous == 240 && b < 144 { ret -1; }
+    if previous == 244 && b > 143 { ret -1; }
+    ret remaining - 1;
+}
+
+fn valid_utf8(view bytes: Slice<u8>) -> bool {
+    let remaining = 0;
+    let previous = 0;
+    let i = 0;
+    while i < bytes.len
+        inv i >= 0 && remaining >= 0 && remaining <= 3
+        dec bytes.len - i
+    {
+        let b = slice.load_u8(bytes, i) as i64;
+        remaining = utf8_step(remaining, previous, b);
+        if remaining < 0 { ret false; }
+        previous = b;
+        i = i + 1;
+    }
+    ret remaining == 0;
+}
+
+fn check_text(view page: [i64; 8192], base: i64{0..=PAL_PAYLOAD_BASE}, used: i64, off: i64, len: i64, single_line: bool) -> i64 {
+    if used < 0 || used > PAL_PAYLOAD_CAP || off < 0 || off > used { ret PAL_STATUS_RANGE; }
+    if len < 0 || len > used - off { ret PAL_STATUS_RANGE; }
+    if len == 0 && off < used {
+        let first = pool_byte(page, base, off);
+        if first >= 128 && first <= 191 { ret PAL_STATUS_UTF8; }
+    }
+    let end = off + len;
+    let i = off;
+    let remaining = 0;
+    let previous = 0;
+    while i < end
+        inv i >= off && i <= end && remaining >= 0 && remaining <= 3
+        dec end - i
+    {
+        let b = pool_byte(page, base, i);
+        if single_line && (b == 10 || b == 13) { ret PAL_STATUS_PROTOCOL; }
+        remaining = utf8_step(remaining, previous, b);
+        if remaining < 0 { ret PAL_STATUS_UTF8; }
+        previous = b;
+        i = i + 1;
+    }
+    if remaining != 0 { ret PAL_STATUS_UTF8; }
+    ret PAL_STATUS_OK;
+}
+
+fn append_bytes(inout page: [i64; 8192], base: i64{0..=PAL_PAYLOAD_BASE}, header: i64{0..PAL_HEADER_WORDS}, capacity: i64{0..=PAL_PAYLOAD_CAP}, view bytes: Slice<u8>) -> i64 {
+    let used = page[header];
+    if used < 0 || used > capacity || bytes.len < 0 { ret PAL_STATUS_RANGE; }
+    if bytes.len > capacity - used { ret PAL_STATUS_CAPACITY; }
+    if base == PAL_TEXT_BASE && valid_utf8(bytes) == false { ret PAL_STATUS_UTF8; }
+    let i = 0;
+    while i < bytes.len
+        inv i >= 0 && i <= bytes.len
+        dec bytes.len - i
+    {
+        let pos = used + i;
+        let idx = base + pos / PAL_WORD_BYTES;
+        let shift = (pos % PAL_WORD_BYTES) * 8;
+        let b = slice.load_u8(bytes, i) as i64;
+        page[idx] = (page[idx] & ((255 << shift) ^ -1)) | (b << shift);
+        i = i + 1;
+    }
+    page[header] = used + bytes.len;
+    ret PAL_STATUS_OK;
+}
+
+pub fn pal_append_text(inout page: [i64; 8192], view bytes: Slice<u8>) -> i64 {
+    ret append_bytes(page, PAL_TEXT_BASE, PAL_H_TEXT_BYTES, PAL_TEXT_CAP, bytes);
+}
+
+pub fn pal_append_payload(inout page: [i64; 8192], view bytes: Slice<u8>) -> i64 {
+    ret append_bytes(page, PAL_PAYLOAD_BASE, PAL_H_REQUEST_BYTES, PAL_PAYLOAD_CAP, bytes);
+}

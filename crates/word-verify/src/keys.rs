@@ -119,6 +119,14 @@ impl Frozen<'_> {
                 .any(|f| f.effects.iter().any(|e| e == "raw_mem")),
         );
         env.write_dependency(DependencyKind::EffectPolicy);
+        if !self.cap_policy.pal_constructors.is_empty() {
+            env.write_str("PAL_V1");
+            env.write_u64(self.cap_policy.pal_constructors.len() as u64);
+            for (key, op) in &self.cap_policy.pal_constructors {
+                env.write_str(key);
+                env.write_str(op.effect());
+            }
+        }
         env.write_u64(self.cap_policy.sealed.len() as u64);
         for (name, effects) in &self.cap_policy.sealed {
             env.write_str(name);

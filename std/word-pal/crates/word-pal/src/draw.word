@@ -1,0 +1,103 @@
+fn registered(view slots: Slice<i64>, slot: i64) -> bool {
+    if slot <= 0 { ret false; }
+    for i in 0..slots.len {
+        if slice.load_i64(slots, i) == slot { ret true; }
+    }
+    ret false;
+}
+
+fn clip_depth(view page: [i64; 8192], count: i64{0..=PAL_DRAW_CAP}) -> i64 {
+    let depth = 0;
+    let i = 0;
+    while i < count
+        inv i >= 0 && i <= count && depth >= 0 && depth <= PAL_MAX_CLIPS
+        dec count - i
+    {
+        let op = page[i * PAL_RECORD_WORDS + PAL_DRAW_BASE + PAL_D_OP];
+        if op < PAL_DRAW_RECT || op > PAL_DRAW_IMAGE { ret -1; }
+        if op == PAL_DRAW_CLIP_PUSH {
+            if depth == PAL_MAX_CLIPS { ret -1; }
+            depth = depth + 1;
+        }
+        if op == PAL_DRAW_CLIP_POP {
+            if depth == 0 { ret -1; }
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    ret depth;
+}
+
+fn push_draw(inout page: [i64; 8192], op: i64, x: i64, y: i64, w: i64, h: i64, rgba: i64, p: i64, q: i64) -> i64 {
+    let count = page[PAL_H_DRAW_COUNT];
+    if count < 0 { ret PAL_STATUS_RANGE; }
+    if count >= PAL_DRAW_CAP { ret PAL_STATUS_CAPACITY; }
+    if x < -PAL_MAX_COORD || x > PAL_MAX_COORD || y < -PAL_MAX_COORD || y > PAL_MAX_COORD { ret PAL_STATUS_RANGE; }
+    if w < 0 || w > PAL_MAX_COORD || h < 0 || h > PAL_MAX_COORD || rgba < 0 || rgba > 4294967295 { ret PAL_STATUS_RANGE; }
+    if op == PAL_DRAW_CLIP_PUSH || op == PAL_DRAW_CLIP_POP {
+        let depth = clip_depth(page, count);
+        if depth < 0 || (depth == 0 && op == PAL_DRAW_CLIP_POP) { ret PAL_STATUS_PROTOCOL; }
+        if depth == PAL_MAX_CLIPS && op == PAL_DRAW_CLIP_PUSH { ret PAL_STATUS_CAPACITY; }
+    }
+    let base = count * PAL_RECORD_WORDS + PAL_DRAW_BASE;
+    page[base + PAL_D_OP] = op;
+    page[base + PAL_D_X] = x;
+    page[base + PAL_D_Y] = y;
+    page[base + PAL_D_W] = w;
+    page[base + PAL_D_H] = h;
+    page[base + PAL_D_RGBA] = rgba;
+    page[base + PAL_D_P] = p;
+    page[base + PAL_D_Q] = q;
+    page[PAL_H_DRAW_COUNT] = count + 1;
+    ret PAL_STATUS_OK;
+}
+
+pub fn pal_rect(inout page: [i64; 8192], x: i64, y: i64, w: i64, h: i64, rgba: i64) -> i64 {
+    ret push_draw(page, PAL_DRAW_RECT, x, y, w, h, rgba, 0, 0);
+}
+
+pub fn pal_rounded_rect(inout page: [i64; 8192], x: i64, y: i64, w: i64, h: i64, rgba: i64, radius: i64) -> i64 {
+    if radius < 0 || radius > w / 2 || radius > h / 2 { ret PAL_STATUS_RANGE; }
+    ret push_draw(page, PAL_DRAW_ROUNDED_RECT, x, y, w, h, rgba, radius, 0);
+}
+
+pub fn pal_clip_push(inout page: [i64; 8192], x: i64, y: i64, w: i64, h: i64) -> i64 {
+    ret push_draw(page, PAL_DRAW_CLIP_PUSH, x, y, w, h, 0, 0, 0);
+}
+
+pub fn pal_clip_pop(inout page: [i64; 8192]) -> i64 {
+    ret push_draw(page, PAL_DRAW_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+}
+
+pub fn pal_text_run(inout page: [i64; 8192], x: i64, y: i64, w: i64, h: i64, rgba: i64, size: i64, slot: i64, off: i64, len: i64, view fonts: Slice<i64>) -> i64 {
+    if slot < 1 || slot > PAL_MAX_FONT_SLOT { ret PAL_STATUS_RANGE; }
+    if registered(fonts, slot) == false { ret PAL_STATUS_PROTOCOL; }
+    if size < 1 || size > PAL_MAX_FONT_SIZE || len < 1 || len > PAL_TEXT_CAP || off < 0 || off > PAL_TEXT_CAP { ret PAL_STATUS_RANGE; }
+    let used = page[PAL_H_TEXT_BYTES];
+    if used > PAL_TEXT_CAP { ret PAL_STATUS_CAPACITY; }
+    let status = check_text(page, PAL_TEXT_BASE, used, off, len, true);
+    if status != PAL_STATUS_OK { ret status; }
+    let packed = (slot << 48) | (len << 32) | off;
+    ret push_draw(page, PAL_DRAW_TEXT_RUN, x, y, w, h, rgba, size, packed);
+}
+
+pub fn pal_image(inout page: [i64; 8192], x: i64, y: i64, w: i64, h: i64, slot: i64, view images: Slice<i64>) -> i64 {
+    if (page[PAL_H_GRANTS] & PAL_GRANT_IMAGE) == 0 || registered(images, slot) == false { ret PAL_STATUS_PROTOCOL; }
+    ret push_draw(page, PAL_DRAW_IMAGE, x, y, w, h, 4294967295, slot, 0);
+}
+
+pub fn pal_finish(view page: [i64; 8192]) -> i64 {
+    let draws = page[PAL_H_DRAW_COUNT];
+    let requests = page[PAL_H_REQUEST_COUNT];
+    let text = page[PAL_H_TEXT_BYTES];
+    let payload = page[PAL_H_REQUEST_BYTES];
+    let state = page[PAL_H_STATE_BYTES];
+    if draws < 0 || requests < 0 || text < 0 || payload < 0 || state < 0 { ret PAL_STATUS_RANGE; }
+    if draws > PAL_DRAW_CAP || requests > PAL_REQUEST_CAP || text > PAL_TEXT_CAP || payload > PAL_PAYLOAD_CAP || state > PAL_STATE_CAP { ret PAL_STATUS_CAPACITY; }
+    let actions = page[PAL_H_ACTIONS];
+    if actions < 0 || actions > (PAL_ACTION_REDRAW | PAL_ACTION_CLOSE) { ret PAL_STATUS_PROTOCOL; }
+    if (actions & PAL_ACTION_CLOSE) != 0 && (page[PAL_H_GRANTS] & PAL_GRANT_WINDOW) == 0 { ret PAL_STATUS_PROTOCOL; }
+    if requests != 0 && page[PAL_H_PHASE] == PAL_PHASE_SHUTDOWN { ret PAL_STATUS_PROTOCOL; }
+    if clip_depth(page, draws) != 0 { ret PAL_STATUS_PROTOCOL; }
+    ret PAL_STATUS_OK;
+}

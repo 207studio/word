@@ -1,0 +1,5 @@
+[package]
+name = "word-pal"
+kind = "lib"
+allowed_effects = ["clock", "fs", "net", "os"]
+targets = ["linux-x64", "wasm32", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]
