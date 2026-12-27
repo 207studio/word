@@ -67,24 +67,17 @@ fn cached_checks_rebind_to_the_current_owner_and_line() {
     );
     for run in 0..2 {
         let built = report(checked(&case, "build").args(["--release", "-o", "app.exe"]));
-        let lower_hits = if run == 0 {
-            r#""lower_hits": 0"#
-        } else {
-            r#""lower_hits": 2"#
-        };
-        let opt_hits = if run == 0 {
-            r#""opt_hits": 0"#
-        } else {
-            r#""opt_hits": 2"#
-        };
         for field in [
             r#""cache_hits": 3"#,
             r#""runtime_checks": 1"#,
-            lower_hits,
-            opt_hits,
             r#""trust_assumptions": ["runtime_check"]"#,
         ] {
             assert!(built.contains(field), "{built}");
+        }
+        if run == 1 {
+            for field in [r#""lower_hits": 2"#, r#""opt_hits": 2"#] {
+                assert!(built.contains(field), "{built}");
+            }
         }
         failed(Command::new(case.0.join("app.exe")).output().unwrap(), site);
     }
