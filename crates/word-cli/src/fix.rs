@@ -48,6 +48,7 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     }
     Some(Options {
         req: single::Request {
+            proof: Default::default(),
             file: file?,
             target,
             std_dir: std_dir.map(Path::new),

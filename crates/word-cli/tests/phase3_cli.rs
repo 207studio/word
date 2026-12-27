@@ -1125,7 +1125,15 @@ fn assert_trust(t: &Temp, source: &str, names: &[&str]) {
         verdict.clone()
     };
     let verify = ["verify", "t.word", "--no-cache"];
-    let build = ["build", "t.word", "--emit=obj", "-o", "t.o", "--no-cache"];
+    let build = [
+        "build",
+        "t.word",
+        "--target=linux-x64",
+        "--emit=obj",
+        "-o",
+        "t.o",
+        "--no-cache",
+    ];
     for (args, status, banner) in [
         (&verify[..], "proven", format!("{verdict} | fns=")),
         (

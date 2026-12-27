@@ -155,6 +155,7 @@ enum State {
 
 pub(crate) struct Mono<'a> {
     pub program: &'a Program,
+    drops: std::cell::OnceCell<word_ast::DropInfo>,
     pub closures: Closures,
     pub types: Index<TypeDecl<'a>>,
     pub fns: Index<FnRef<'a>>,
@@ -162,7 +163,8 @@ pub(crate) struct Mono<'a> {
     pub const_table: ConstTable,
     const_ints: HashMap<String, i64>,
     pub instances: HashMap<String, Instance>,
-    fn_instances: HashMap<String, Instance>,
+    fn_instances: HashMap<String, (Instance, Span)>,
+    pub(crate) instantiation_site: Option<Span>,
     pub probes: Probes,
     pub in_proof: bool,
     proven_bounds: HashMap<BoundKey, Option<usize>>,
@@ -224,7 +226,8 @@ impl<'a> Mono<'a> {
         let const_ints = const_table.as_i64_map();
         Self {
             program,
-            closures: Closures::new(plans, program),
+            drops: Default::default(),
+            closures: Closures::new(plans),
             types,
             fns,
             consts: HashMap::new(),
@@ -232,6 +235,7 @@ impl<'a> Mono<'a> {
             const_ints,
             instances: HashMap::new(),
             fn_instances: HashMap::new(),
+            instantiation_site: None,
             probes: Probes::default(),
             in_proof: false,
             proven_bounds: HashMap::new(),
@@ -492,7 +496,7 @@ impl<'a> Mono<'a> {
         } else {
             mangle_static(&base, &args, &callbacks)
         };
-        if let Some(prev) = self.fn_instances.get(&name) {
+        if let Some((prev, _)) = self.fn_instances.get(&name) {
             if prev.template != i
                 || prev.args != args
                 || self
@@ -512,7 +516,8 @@ impl<'a> Mono<'a> {
         if !callbacks.is_empty() {
             self.closures.instances.insert(name.clone(), callbacks);
         }
-        self.fn_instances.insert(name.clone(), inst);
+        let site = self.instantiation_site.unwrap_or(self.span);
+        self.fn_instances.insert(name.clone(), (inst, site));
         Ok(name)
     }
 
@@ -562,7 +567,7 @@ impl<'a> Mono<'a> {
             .owners
             .get(name)
             .map_or(name, |(target, _)| target);
-        if let Some(inst) = self.fn_instances.get(name) {
+        if let Some((inst, _)) = self.fn_instances.get(name) {
             self.enqueue(Work::Body(inst.template, name.to_owned()));
         } else if let Some(i) = self.fns.find(name, &self.crate_name) {
             match self.fns.items[i].decl {
@@ -627,6 +632,7 @@ impl<'a> Mono<'a> {
         subst: Subst,
     ) {
         self.closures.context = Default::default();
+        self.instantiation_site = None;
         self.subst = subst;
         self.crate_name = crate_name.to_string();
         self.span = span;
@@ -871,11 +877,10 @@ impl<'a> Mono<'a> {
     }
 
     fn expand_fn(&mut self, i: usize, name: &str) -> Result<(), String> {
-        let inst = self
-            .fn_instances
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| Instance::plain(i));
+        let (inst, site) = self.fn_instances.get(name).cloned().map_or_else(
+            || (Instance::plain(i), None),
+            |(inst, site)| (inst, Some(site)),
+        );
         let FnRef::Fn(f) = self.fns.items[inst.template].decl else {
             return Ok(());
         };
@@ -887,6 +892,7 @@ impl<'a> Mono<'a> {
             inst.ancestors,
             subst.clone(),
         );
+        self.instantiation_site = site;
         let callbacks = self.closures.instances.get(name).cloned();
         self.check_type_bounds(
             &f.type_bounds,
@@ -1121,6 +1127,23 @@ impl<'a> Mono<'a> {
         None
     }
 
+    pub(crate) fn missing_bound(&self, span: Span, message: &str) -> String {
+        let site = self.instantiation_site.unwrap_or(span);
+        let mut chain: Vec<_> =
+            std::iter::successors(Some(&self.current), |at| self.reason.get(*at))
+                .take(self.reason.len())
+                .take_while(|at| self.reason.contains_key(*at))
+                .map(String::as_str)
+                .collect();
+        chain.reverse();
+        let error = Self::error(site, "E_IFACE_NOT_IMPLEMENTED", message);
+        format!(
+            "{error} ({}) [file_id={}]",
+            chain.join(" -> "),
+            site.file_id
+        )
+    }
+
     pub(crate) fn check_type_bounds(
         &mut self,
         bounds: &[(String, Vec<Bound>)],
@@ -1194,9 +1217,8 @@ impl<'a> Mono<'a> {
                 continue;
             }
             let Some(concrete) = subst.get(tp) else {
-                return Err(Self::error(
+                return Err(self.missing_bound(
                     span,
-                    "E_IFACE_NOT_IMPLEMENTED",
                     &format!(
                         "unconstrained type parameter `{}` cannot satisfy interface bound(s)",
                         tp
@@ -1205,13 +1227,9 @@ impl<'a> Mono<'a> {
             };
             for b in bs.iter().filter_map(Bound::interface) {
                 if b.iface == "Copy" {
-                    let mut visiting = HashSet::new();
-                    let mut memo = HashMap::new();
-                    if !self.is_concrete_copy(concrete, context_crate, &mut visiting, &mut memo, 0)
-                    {
-                        return Err(Self::error(
+                    if !self.is_concrete_copy(concrete) {
+                        return Err(self.missing_bound(
                             span,
-                            "E_IFACE_NOT_IMPLEMENTED",
                             &format!(
                                 "type `{}` does not satisfy `Copy` bound required for `{}`",
                                 concrete.display(),
@@ -1247,9 +1265,8 @@ impl<'a> Mono<'a> {
                         let args_s: Vec<String> = concrete_args.iter().map(Type::display).collect();
                         format!("{}<{}>", b.iface, args_s.join(", "))
                     };
-                    return Err(Self::error(
+                    return Err(self.missing_bound(
                         span,
-                        "E_IFACE_NOT_IMPLEMENTED",
                         &format!(
                             "type `{}` does not implement interface `{}` required for `{}`",
                             concrete.display(),
@@ -1276,135 +1293,35 @@ impl<'a> Mono<'a> {
         Ok(nested + 1)
     }
 
-    fn subst_type_pure(ty: &Type, subst: &Subst) -> Type {
-        match ty {
-            Type::TypeParam(p) => subst.get(p).cloned().unwrap_or_else(|| ty.clone()),
-            Type::Array(e, n) => Type::Array(Box::new(Self::subst_type_pure(e, subst)), *n),
-            Type::NamedArray(e, n) => {
-                Type::NamedArray(Box::new(Self::subst_type_pure(e, subst)), n.clone())
-            }
-            Type::Slice(e) => Type::Slice(Box::new(Self::subst_type_pure(e, subst))),
-            Type::Generic { name, args } => Type::Generic {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| Self::subst_type_pure(a, subst))
-                    .collect(),
-            },
-            other => other.clone(),
-        }
+    pub(crate) fn drop_info(&self) -> &word_ast::DropInfo {
+        self.drops
+            .get_or_init(|| word_ast::DropInfo::new(self.program))
     }
 
-    pub(crate) fn is_concrete_copy(
-        &self,
-        root_ty: &Type,
-        root_crate: &str,
-        _visiting: &mut HashSet<String>,
-        memo: &mut HashMap<String, bool>,
-        _depth: usize,
-    ) -> bool {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut stack: Vec<(Type, String)> = vec![(root_ty.clone(), root_crate.to_string())];
-        while let Some((ty, context_crate)) = stack.pop() {
-            match ty {
-                Type::Resource { .. } => return false,
-                Type::Slice(_) | Type::Bool | Type::Unit | Type::Infer => {}
-                t if t.is_numeric() => {}
-                Type::Array(e, _) | Type::NamedArray(e, _) => {
-                    stack.push((*e, context_crate));
-                }
-                Type::Struct(n) | Type::Enum(n) => {
-                    if let Some(&res) = memo.get(&n) {
-                        if !res {
-                            return false;
-                        }
-                        continue;
-                    }
-                    if !seen.insert(n.clone()) {
-                        continue;
-                    }
-                    if let Some(inst) = self.instance(&n) {
-                        let i = inst.template;
-                        if !self.drops_of(i).is_empty() {
-                            memo.insert(n, false);
-                            return false;
-                        }
-                        let subst = zip_subst(self.type_params(i), &inst.args);
-                        let decl_crate = self.types.items[i].crate_name.clone();
-                        match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => {
-                                for (_, fty) in &s.fields {
-                                    stack.push((
-                                        Self::subst_type_pure(fty, &subst),
-                                        decl_crate.clone(),
-                                    ));
-                                }
-                            }
-                            TypeDecl::Enum(e) => {
-                                for v in &e.variants {
-                                    if let Some(pty) = &v.payload {
-                                        stack.push((
-                                            Self::subst_type_pure(pty, &subst),
-                                            decl_crate.clone(),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(i) = self.types.find(&n, &context_crate) {
-                        if !self.drops_of(i).is_empty() {
-                            memo.insert(n, false);
-                            return false;
-                        }
-                        let decl_crate = self.types.items[i].crate_name.clone();
-                        match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => {
-                                for (_, fty) in &s.fields {
-                                    stack.push((fty.clone(), decl_crate.clone()));
-                                }
-                            }
-                            TypeDecl::Enum(e) => {
-                                for v in &e.variants {
-                                    if let Some(pty) = &v.payload {
-                                        stack.push((pty.clone(), decl_crate.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Type::Generic { name, args } => {
-                    for a in &args {
-                        stack.push((a.clone(), context_crate.clone()));
-                    }
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
-                    if let Some(i) = self.types.find(&name, &context_crate) {
-                        if !self.drops_of(i).is_empty() {
-                            return false;
-                        }
-                        let decl_crate = self.types.items[i].crate_name.clone();
-                        match self.types.items[i].decl {
-                            TypeDecl::Struct(s) => {
-                                for (_, fty) in &s.fields {
-                                    stack.push((fty.clone(), decl_crate.clone()));
-                                }
-                            }
-                            TypeDecl::Enum(e) => {
-                                for v in &e.variants {
-                                    if let Some(pty) = &v.payload {
-                                        stack.push((pty.clone(), decl_crate.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
+    pub(crate) fn is_concrete_copy(&self, ty: &Type) -> bool {
+        self.declared_type(ty, 0)
+            .is_some_and(|ty| !self.drop_info().is_move_only(&ty))
+    }
+
+    fn declared_type(&self, ty: &Type, depth: usize) -> Option<Type> {
+        if depth > MAX_DEPTH {
+            return None;
         }
-        true
+        let nested = |ty: &Type| self.declared_type(ty, depth + 1);
+        Some(match ty {
+            Type::Array(elem, len) => Type::Array(Box::new(nested(elem)?), *len),
+            Type::NamedArray(elem, len) => Type::NamedArray(Box::new(nested(elem)?), len.clone()),
+            Type::Struct(name) | Type::Enum(name) => {
+                let Some(inst) = self.instance(name) else {
+                    return Some(ty.clone());
+                };
+                Type::Generic {
+                    name: self.types.canonical(inst.template),
+                    args: inst.args.iter().map(nested).collect::<Option<_>>()?,
+                }
+            }
+            _ => ty.clone(),
+        })
     }
 
     pub(crate) fn run(

@@ -610,6 +610,7 @@ impl<'a> UnitCx<'_, 'a> {
             },
         };
         let mut covered_variants: HashSet<String> = HashSet::new();
+        let mut seen_patterns = HashSet::new();
         let mut seen_true = false;
         let mut seen_false = false;
         let mut all_diverge = !arms.is_empty();
@@ -631,7 +632,7 @@ impl<'a> UnitCx<'_, 'a> {
                 arm_st.assume_guard(neg.clone());
             }
             if let Some(ref pat) = arm.pattern {
-                self.check_pattern(f, match_ty.as_ref(), pat);
+                self.check_pattern(f, st, match_ty.as_ref(), pat, &mut seen_patterns);
                 if let ExprKind::EnumVariant {
                     enum_name, variant, ..
                 } = &pat.kind
@@ -768,10 +769,9 @@ impl<'a> UnitCx<'_, 'a> {
                             self.unmodeled_assumption = true;
                         }
                     }
-                } else if let (Some(ref sl), Some(pl)) =
-                    (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new()))
+                } else if let Some(eq_f) =
+                    self.pattern_guard(st, scrutinee, match_ty.as_ref(), scr_lin.as_ref(), pat)
                 {
-                    let eq_f = Formula::eq(sl.clone(), pl);
                     arm_st.assume_guard(eq_f.clone());
                     neg_pats.push(Formula::negation(eq_f));
                 } else {

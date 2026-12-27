@@ -1,0 +1,31 @@
+use std_core::*;
+use std_alloc::*;
+
+enum Expr { Num(i64), Neg(Box<Expr>) }
+
+struct Parser { src: view Slice<u8>, pos: i64 }
+
+fn atom(inout p: Parser) -> Result<Expr, i64> eff { mem, diverge } {
+    if p.pos < 0 || p.pos >= p.src.len { ret Result::Err(p.pos); }
+    let c = p.src[p.pos];
+    p.pos = p.pos + 1;
+    if c == 45 {
+        let e = top(p)?;
+        if p.pos > 100 { ret Result::Err(0); }
+        ret Result::Ok(Expr::Neg(box_new(e)));
+    }
+    ret Result::Ok(Expr::Num((c as i64) - 48));
+}
+
+fn top(inout p: Parser) -> Result<Expr, i64> eff { mem, diverge } {
+    let e = atom(p)?;
+    ret Result::Ok(e);
+}
+
+fn main() -> i64 eff { mem, diverge } {
+    let p = Parser { src: slice.from_str("--7"), pos: 0 };
+    match top(p) {
+        Result::Ok(e) => { if p.pos == 3 { ret 0; } ret 2; }
+        Result::Err(_) => { ret 1; }
+    }
+}

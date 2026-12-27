@@ -361,7 +361,8 @@ impl<'a> UnitCx<'_, 'a> {
                 Formula::ge(amt.clone(), LinExpr::constant(0)),
                 Formula::lt(amt.clone(), LinExpr::constant(width)),
             ]);
-            self.check_obligation(
+            self.check_executable(
+                crate::hir_view::CheckAt::Arithmetic,
                 f,
                 st,
                 &goal,
@@ -388,7 +389,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ),
                 },
             );
-        } else {
+        } else if !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span) {
             self.emit_fn_diag(
                 f,
                 "E_SHIFT_OVERFLOW",

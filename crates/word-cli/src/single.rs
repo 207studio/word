@@ -14,6 +14,7 @@ use crate::ws::try_verify_workspace_crates;
 use crate::{load_source_with_imports, pipeline, LoadError};
 
 pub struct Request<'a> {
+    pub proof: word_verify::ProofOptions,
     pub file: &'a str,
     pub target: &'a str,
     pub std_dir: Option<&'a Path>,
@@ -126,8 +127,9 @@ pub fn check_plain(
         || !program.ifaces.is_empty()
     {
         if let Ok(raw_resolved) = word_mono::elaborate_templates(&program) {
-            let mut verifier =
-                Verifier::new_for_target(&raw_resolved, req.target).with_sourcemap(&source_map);
+            let mut verifier = Verifier::new_for_target(&raw_resolved, req.target)
+                .with_options(&req.proof)
+                .with_sourcemap(&source_map);
             let (verified_fns, mut mod_report) = match cache.as_mut() {
                 Some(cache) => verifier.verify_modular_generics(cache, true),
                 None => verifier.verify_modular_generics_uncached(),
@@ -159,7 +161,7 @@ pub fn check_plain(
         &source_map,
         policy,
         cache.as_mut(),
-        &Scheduler::new(req.jobs),
+        &Scheduler::new(req.jobs).with_proof(&req.proof),
     )
     .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
     if let Some(cache) = cache {
@@ -220,7 +222,7 @@ pub(crate) fn check_std(
         .into());
     }
     let cache = cache_root(req.use_cache);
-    let scheduler = Scheduler::new(req.jobs);
+    let scheduler = Scheduler::new(req.jobs).with_proof(&req.proof);
     let results =
         try_verify_workspace_crates(&ws, &closure, req.target, &scheduler, cache.as_deref())
             .map_err(|message| {
@@ -282,7 +284,9 @@ pub(crate) fn check_std(
         report.eliminated_bounds_checks += r.eliminated_bounds_checks;
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
-    let trust = Trust::of_crates(&ws, &closure).with_unverified(&unverified);
+    let trust = Trust::of_crates(&ws, &closure)
+        .with_unverified(&unverified)
+        .with_crate_checks(results.iter().map(|r| r.runtime_checks).sum());
     Ok(Checked {
         trust,
         unit,

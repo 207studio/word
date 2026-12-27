@@ -1206,9 +1206,8 @@ impl Mono<'_> {
         if let Some(rest) = callee.strip_prefix("__iface::") {
             if let Some((iface_name, method_name)) = rest.rsplit_once("::") {
                 let Some(self_ty_raw) = type_args.first() else {
-                    return Err(Self::error(
+                    return Err(self.missing_bound(
                         span,
-                        "E_IFACE_NOT_IMPLEMENTED",
                         &format!("interface dispatch `{}` missing Self type argument", callee),
                     ));
                 };
@@ -1222,9 +1221,8 @@ impl Mono<'_> {
                 let (imp, imp_subst) = self
                     .find_iface_impl(iface_name, &concrete_iface_args, &concrete_self, &ctx_crate)
                     .ok_or_else(|| {
-                        Self::error(
+                        self.missing_bound(
                             span,
-                            "E_IFACE_NOT_IMPLEMENTED",
                             &format!(
                                 "type `{}` does not implement interface `{}`",
                                 concrete_self.display(),
@@ -1585,7 +1583,22 @@ impl Mono<'_> {
                 ),
             );
         }
-        type_args.iter().map(|t| self.concrete_here(t)).collect()
+        let ty = self.concrete_here(&type_args[0])?;
+        if callee == "mem.copy"
+            && self.instantiation_site.is_some()
+            && mentions_params(&type_args[0])
+            && !self.probes.active
+            && !self.is_concrete_copy(&ty)
+        {
+            return Err(self.missing_bound(
+                self.span,
+                &format!(
+                    "type `{}` does not satisfy `Copy` bound required by `mem.copy`",
+                    ty.display()
+                ),
+            ));
+        }
+        Ok(vec![ty])
     }
 
     fn spawn_argument(&mut self, target: &Expr) -> Result<Option<Type>, String> {

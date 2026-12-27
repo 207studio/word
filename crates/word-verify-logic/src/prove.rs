@@ -106,7 +106,7 @@ pub fn same_meaning(a: &(Formula, Formula), b: &(Formula, Formula)) -> bool {
     same_formula(&a.0, &b.0) && same_formula(&a.1, &b.1)
 }
 
-fn referenced_definitions(
+pub fn referenced_definitions(
     conds: &Facts,
     definitions: &Definitions,
     goal: &Formula,

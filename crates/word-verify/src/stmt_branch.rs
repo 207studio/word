@@ -24,13 +24,7 @@ impl VerifyState {
             .then_some((value, equation))
     }
 
-    fn linear_arm<'s>(
-        &self,
-        arm: &'s Self,
-        modified: &BTreeSet<String>,
-    ) -> Option<(&'s str, i128, Vec<LinExpr>)> {
-        let facts: Vec<_> = arm.path_conds.iter().skip(self.path_conds.len()).collect();
-        let guard = *facts.first()?;
+    fn literal<'s>(&self, guard: &'s Formula) -> Option<(&'s str, i128)> {
         let Formula::And(parts) = guard else {
             return None;
         };
@@ -46,6 +40,16 @@ impl VerifyState {
         {
             return None;
         }
+        Some((selector, -test.constant))
+    }
+
+    fn linear_arm<'s>(
+        &self,
+        arm: &'s Self,
+        modified: &BTreeSet<String>,
+    ) -> Option<(&'s Formula, Vec<LinExpr>)> {
+        let facts: Vec<_> = arm.path_conds.iter().skip(self.path_conds.len()).collect();
+        let guard = *facts.first()?;
         let mut definitions = Vec::new();
         let mut values = Vec::with_capacity(modified.len());
         for key in modified {
@@ -67,14 +71,15 @@ impl VerifyState {
             .all(|fact| {
                 same_formula(fact, guard) || definitions.iter().any(|f| same_formula(fact, f))
             })
-            .then_some((selector, -test.constant, values))
+            .then_some((guard, values))
     }
 
     fn linear_join(
-        &self,
+        &mut self,
         arms: &[&Self],
         modified: &BTreeSet<String>,
         narrowed: bool,
+        condition: Option<(usize, &[u32])>,
     ) -> Option<Vec<LinExpr>> {
         let [a, b] = arms else {
             return None;
@@ -82,23 +87,110 @@ impl VerifyState {
         if narrowed || modified.is_empty() {
             return None;
         }
-        let (x, a_bit, left) = self.linear_arm(a, modified)?;
-        let (y, b_bit, right) = self.linear_arm(b, modified)?;
-        if x != y || a_bit == b_bit {
-            return None;
-        }
-        let (zero, one) = if a_bit == 0 {
+        let (yes, left) = self.linear_arm(a, modified)?;
+        let (no, right) = self.linear_arm(b, modified)?;
+        let (selector, bit, run) = if let Some((name, bit)) = self.literal(yes) {
+            if self.literal(no)? != (name, 1 - bit) {
+                return None;
+            }
+            (LinExpr::var(name), bit, None)
+        } else {
+            let (start, _) = condition?;
+            let selector = self.path_conds.iter().skip(start).find_map(|fact| {
+                let Formula::Le(bound) = fact else {
+                    return None;
+                };
+                let (name, _) = bound.coeffs.first_key_value()?;
+                let pair = self.bool_defs.get(name)?;
+                if same_formula(yes, &pair.0) && same_formula(no, &pair.1) {
+                    Some(LinExpr::var(name))
+                } else if same_formula(yes, &pair.1) && same_formula(no, &pair.0) {
+                    LinExpr::constant(1).checked_sub(&LinExpr::var(name))
+                } else {
+                    None
+                }
+            })?;
+            (selector, 1, condition)
+        };
+        let (zero, one) = if bit == 0 {
             (left, right)
         } else {
             (right, left)
         };
-        zero.into_iter()
+        let values = zero
+            .into_iter()
             .zip(one)
             .map(|(base, high)| {
                 let delta = high.checked_sub(&base)?.as_const()?;
-                base.checked_add(&LinExpr::var(x).checked_scale(delta)?)
+                base.checked_add(&selector.checked_scale(delta)?)
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        if let Some((start, path)) = run {
+            self.join_guards(start, path, selector, yes, no);
+        }
+        Some(values)
+    }
+
+    fn join_guards(
+        &mut self,
+        start: usize,
+        path: &[u32],
+        bit: LinExpr,
+        yes: &Formula,
+        no: &Formula,
+    ) {
+        let mut taken = vec![Formula::eq(bit.clone(), LinExpr::constant(1)), yes.clone()];
+        let mut skipped = vec![Formula::eq(bit, LinExpr::constant(0)), no.clone()];
+        let mut exact = vec![Formula::Or(vec![
+            Formula::And(taken.clone()),
+            Formula::And(skipped.clone()),
+        ])];
+        for branch in [&mut taken, &mut skipped] {
+            if let Formula::Or(parts) = &branch[1] {
+                if let Some(first) = parts.first() {
+                    branch[1] = first.clone();
+                }
+            }
+        }
+        for fact in self.path_conds.iter().skip(start) {
+            exact.push(fact.clone());
+            let (on_true, on_false) = match fact {
+                Formula::Or(parts) if parts.len() == 2 => (&parts[1], &parts[0]),
+                _ => (fact, fact),
+            };
+            taken.push(on_true.clone());
+            skipped.push(on_false.clone());
+        }
+        self.path_conds.truncate(start);
+        if let Some((_, at)) = self
+            .join_run
+            .take()
+            .filter(|(next, at)| next == path && *at < start)
+        {
+            let mut tail = self.path_conds.iter().skip(at);
+            if let Some(Formula::Or(paths)) = tail.next() {
+                if let [Formula::And(all), Formula::And(none), Formula::And(mixed)] =
+                    paths.as_slice()
+                {
+                    taken.extend(all.iter().cloned());
+                    skipped.extend(none.iter().cloned());
+                    exact.extend(mixed.iter().cloned());
+                    let intervening: Vec<_> = tail.cloned().collect();
+                    self.path_conds.truncate(at);
+                    self.path_conds.extend(intervening);
+                }
+            }
+        }
+        let mut next = path.to_vec();
+        if let Some(index) = next.last_mut() {
+            *index = index.saturating_add(1);
+            self.join_run = Some((next, self.path_conds.len()));
+        }
+        self.path_conds.push(Formula::Or(vec![
+            Formula::And(taken),
+            Formula::And(skipped),
+            Formula::And(exact),
+        ]));
     }
 
     fn offset_hull(key: &str, arms: &[&Self], shared: usize) -> Option<(LinExpr, LinExpr)> {
@@ -172,7 +264,20 @@ impl VerifyState {
         let name = self.current_ssa(key);
         let merged = LinExpr::var(&name);
         let limits = self.var_types.get(key).and_then(Type::int_bounds);
-        let inferred = linear.and_then(|v| extract_lin_bounds(&self.path_conds, v));
+        let inferred = linear.and_then(|v| {
+            v.coeffs
+                .iter()
+                .try_fold((v.constant, v.constant), |(lo, hi), (name, c)| {
+                    let (a, b) = if self.bool_ssas.contains(name) {
+                        (0, 1)
+                    } else {
+                        *self.join_bounds.get(name)?
+                    };
+                    let (x, y) = (c.checked_mul(a)?, c.checked_mul(b)?);
+                    Some((lo.checked_add(x.min(y))?, hi.checked_add(x.max(y))?))
+                })
+                .or_else(|| extract_lin_bounds(&self.path_conds, v))
+        });
         match (inferred, limits) {
             (Some((lo, hi)), Some((min, max)))
                 if !self.slice_len_keys.contains(key) && min <= lo && hi <= max =>
@@ -236,6 +341,7 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         // SOUNDNESS FIX (Mythos): NEVER default opaque condition to Formula::True!
+        let start = st.path_conds.len();
         let meaning = self.eval_condition(f, cond, st);
         let (cond_form, else_form) = meaning.map_or((None, None), |(y, n)| (Some(y), Some(n)));
         let outer_linear_keys: HashSet<String> = st.linear_state.keys().cloned().collect();
@@ -390,7 +496,10 @@ impl<'a> UnitCx<'_, 'a> {
             let else_new = else_st.join_weight(pre_path_len);
             let or_count = st.scalar_or_count();
             let arms = [&then_st, &else_st];
-            let linear = st.linear_join(&arms, &modified, narrowed);
+            let condition = cond_form
+                .as_ref()
+                .map(|_| (start, self.facts.path.ordinals()));
+            let linear = st.linear_join(&arms, &modified, narrowed, condition);
 
             let mut merged_pairs: Vec<(String, String, String)> =
                 Vec::with_capacity(modified.len());
@@ -575,6 +684,7 @@ impl<'a> UnitCx<'_, 'a> {
             },
         };
         let mut covered_variants: HashSet<String> = HashSet::new();
+        let mut seen_patterns = HashSet::new();
         let mut seen_true = false;
         let mut seen_false = false;
 
@@ -591,7 +701,7 @@ impl<'a> UnitCx<'_, 'a> {
                 arm_st.assume_guard(neg.clone());
             }
             if let Some(ref pat) = arm.pattern {
-                self.check_pattern(f, match_ty.as_ref(), pat);
+                self.check_pattern(f, st, match_ty.as_ref(), pat, &mut seen_patterns);
                 if let ExprKind::EnumVariant {
                     enum_name, variant, ..
                 } = &pat.kind
@@ -728,10 +838,9 @@ impl<'a> UnitCx<'_, 'a> {
                             self.unmodeled_assumption = true;
                         }
                     }
-                } else if let (Some(ref sl), Some(pl)) =
-                    (&scr_lin, self.expr_to_lin(pat, st, &HashMap::new()))
+                } else if let Some(eq_f) =
+                    self.pattern_guard(st, scrutinee, match_ty.as_ref(), scr_lin.as_ref(), pat)
                 {
-                    let eq_f = Formula::eq(sl.clone(), pl);
                     arm_st.assume_guard(eq_f.clone());
                     neg_pats.push(Formula::negation(eq_f));
                 } else {
@@ -878,7 +987,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                 }
             }
-            let linear = st.linear_join(&arm_refs, &modified, narrowed);
+            let linear = st.linear_join(&arm_refs, &modified, narrowed, None);
             let guards = arm_guards(st, &surviving_arms, pre_path_len, narrowed);
             let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(modified.len());
             for (index, var) in modified.into_iter().enumerate() {

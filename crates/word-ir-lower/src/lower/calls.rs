@@ -49,9 +49,7 @@ impl FnLowerCtx<'_> {
                     self.require_type(arr, "lower: cannot infer array type for slice index")?;
                 let elem_ty = self.element_type(&arr_ty)?;
                 self.expect_slice_type(&elem_ty, expr)?;
-                let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
-                let idx_val = self.lower_i64(idx)?;
-                let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, 16);
+                let elem_addr = self.index_address(arr, &arr_ty, idx, 16)?;
                 let ptr = self.emit_load(elem_addr, 0, MemWidth::I64, IrType::Ptr);
                 let len = self.emit_load(elem_addr, 8, MemWidth::I64, IrType::I64);
                 Ok((ptr, len))
@@ -101,18 +99,25 @@ impl FnLowerCtx<'_> {
                             ));
                         }
                     };
-                    let base_ptr = self.lower_indexable_base(&args[0], &arr_ty)?;
+                    let base_ptr = match &arr_ty {
+                        Type::Slice(_) => self.lower_slice_expr(&args[0])?.0,
+                        _ => self.lower_agg_addr(&args[0])?,
+                    };
                     let start = self.lower_i64(&args[1])?;
                     let len = self.lower_i64(&args[2])?;
+                    if let Type::Array(_, n) = arr_ty {
+                        self.guard_array_slice(expr, start, len, n);
+                    }
                     let ptr = self.offset_ptr_scaled(base_ptr, start, esize);
                     Ok((ptr, len))
                 }
                 "slice.sub" | "slice.subslice" if args.len() == 3 => {
                     let elem = self.slice_elem_of(&args[0], callee)?;
                     let esize = self.mod_ctx.layouts.type_size(&elem)?;
-                    let (s_ptr, _s_len) = self.lower_slice_expr(&args[0])?;
+                    let (s_ptr, s_len) = self.lower_slice_expr(&args[0])?;
                     let lo = self.lower_i64(&args[1])?;
                     let hi = self.lower_i64(&args[2])?;
+                    self.guard_subslice(expr, lo, hi, s_len);
                     let new_len = self.emit_binop(IrBinOp::Sub, hi, lo, IrType::I64);
                     let new_ptr = self.offset_ptr_scaled(s_ptr, lo, esize);
                     Ok((new_ptr, new_len))
@@ -120,9 +125,7 @@ impl FnLowerCtx<'_> {
                 "slice.get" if args.len() == 2 => {
                     let elem = self.slice_elem_of(&args[0], callee)?;
                     self.expect_slice_type(&elem, expr)?;
-                    let (s_ptr, _) = self.lower_slice_expr(&args[0])?;
-                    let idx_val = self.lower_i64(&args[1])?;
-                    let elem_addr = self.offset_ptr_scaled(s_ptr, idx_val, 16);
+                    let elem_addr = self.slice_index_address(&args[0], &args[1], 16)?;
                     let ptr = self.emit_load(elem_addr, 0, MemWidth::I64, IrType::Ptr);
                     let len = self.emit_load(elem_addr, 8, MemWidth::I64, IrType::I64);
                     Ok((ptr, len))
@@ -206,38 +209,34 @@ impl FnLowerCtx<'_> {
                 return Ok(ptr);
             }
             "slice.load_u8" if args.len() == 2 => {
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
-                let idx = self.lower_i64(&args[1])?;
-                let addr = self.offset_ptr_scaled(ptr, idx, 1);
+                let addr = self.slice_index_address(&args[0], &args[1], 1)?;
                 return Ok(self.emit_load(addr, 0, MemWidth::U8, IrType::U8));
             }
             "slice.load_i64" if args.len() == 2 => {
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
-                let idx = self.lower_i64(&args[1])?;
-                let addr = self.offset_ptr_scaled(ptr, idx, 8);
+                let addr = self.slice_index_address(&args[0], &args[1], 8)?;
                 return Ok(self.emit_load(addr, 0, MemWidth::I64, IrType::I64));
             }
             "slice.get" if args.len() == 2 => {
                 let elem_ty = self.slice_elem_of(&args[0], callee)?;
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
-                let idx = self.lower_i64(&args[1])?;
-                let addr = self.offset_ptr_scaled(ptr, idx, esize);
+                let addr = self.slice_index_address(&args[0], &args[1], esize)?;
                 return Ok(self.load_element(addr, &elem_ty));
             }
             "slice.store_u8" if args.len() == 3 => {
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
+                let (ptr, len) = self.lower_slice_expr(&args[0])?;
                 let idx = self.lower_i64(&args[1])?;
                 let val = self.lower_i64(&args[2])?;
+                self.guard_index(&args[1], idx, len);
                 let masked = self.emit_mask_u8(val);
                 let addr = self.offset_ptr_scaled(ptr, idx, 1);
                 self.emit_store(addr, 0, masked, MemWidth::U8);
                 return Ok(self.emit_const_int(0, IrType::I64));
             }
             "slice.store_i64" if args.len() == 3 => {
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
+                let (ptr, len) = self.lower_slice_expr(&args[0])?;
                 let idx = self.lower_i64(&args[1])?;
                 let val = self.lower_i64(&args[2])?;
+                self.guard_index(&args[1], idx, len);
                 let addr = self.offset_ptr_scaled(ptr, idx, 8);
                 self.emit_store(addr, 0, val, MemWidth::I64);
                 return Ok(self.emit_const_int(0, IrType::I64));
@@ -245,9 +244,7 @@ impl FnLowerCtx<'_> {
             "slice.set" if args.len() == 3 => {
                 let elem_ty = self.slice_elem_of(&args[0], callee)?;
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
-                let (ptr, _) = self.lower_slice_expr(&args[0])?;
-                let idx = self.lower_i64(&args[1])?;
-                let addr = self.offset_ptr_scaled(ptr, idx, esize);
+                let addr = self.slice_index_address(&args[0], &args[1], esize)?;
                 if self.mod_ctx.drops.needs_drop(&elem_ty) {
                     self.check_supported(&Type::Slice(Box::new(elem_ty.clone())))?;
                 }
@@ -338,92 +335,32 @@ impl FnLowerCtx<'_> {
                 self.emit_store(addr, 0, val, MemWidth::I64);
                 return Ok(self.emit_const_int(0, IrType::I64));
             }
-            "io.write_str" if args.len() == 1 => {
+            "io.write_str" | "io.write_slice" if args.len() == 1 => {
                 let (ptr, len) = self.lower_slice_expr(&args[0])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoWriteStr,
-                    vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
+                return Ok(self.print_bytes(ptr, len, false));
             }
-            "io.write_str" if args.len() == 2 => {
+            "io.write" | "io.write_str" if args.len() == 2 => {
                 let ptr = self.lower_i64(&args[0])?;
                 let len = self.lower_i64(&args[1])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoWriteStr,
-                    vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
+                return Ok(self.print_bytes(ptr, len, false));
             }
-            "io.write_slice" if args.len() == 1 => {
-                let (ptr, len) = self.lower_slice_expr(&args[0])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoWriteStr,
-                    vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
-            }
-            "io.write_slice" if args.len() == 2 => {
-                let fd_is_stdout = self.try_const_i64(&args[0]) == Some(1);
-                if fd_is_stdout {
-                    let (ptr, len) = self.lower_slice_expr(&args[1])?;
-                    let (dst, _) = self.emit_intrinsic(
-                        IntrinsicKind::IoWriteStr,
-                        vec![ptr, len],
-                        Some(IrType::I64),
-                        None,
-                    );
-                    return Ok(dst.unwrap());
-                }
-                let fd = self.lower_i64(&args[0])?;
-                let (ptr, len) = self.lower_slice_expr(&args[1])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::FsWrite,
-                    vec![fd, ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
-            }
-            "io.write" if args.len() == 1 => {
-                let val = self.lower_i64(&args[0])?;
-                let (dst, _) =
-                    self.emit_intrinsic(IntrinsicKind::IoWrite, vec![val], Some(IrType::I64), None);
-                return Ok(dst.unwrap());
-            }
-            "io.write" if args.len() == 2 => {
-                let ptr = self.lower_i64(&args[0])?;
-                let len = self.lower_i64(&args[1])?;
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoWriteStr,
-                    vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
-            }
-            "io.write" if args.len() == 3 => {
-                let fd_is_stdout = self.try_const_i64(&args[0]) == Some(1);
-                if fd_is_stdout {
-                    let ptr = self.lower_i64(&args[1])?;
-                    let len = self.lower_i64(&args[2])?;
-                    let (dst, _) = self.emit_intrinsic(
-                        IntrinsicKind::IoWriteStr,
-                        vec![ptr, len],
-                        Some(IrType::I64),
-                        None,
-                    );
-                    return Ok(dst.unwrap());
-                }
-                let fd = self.lower_i64(&args[0])?;
-                let ptr = self.lower_i64(&args[1])?;
-                let len = self.lower_i64(&args[2])?;
+            "io.write" | "io.write_slice"
+                if (callee == "io.write" && args.len() == 3)
+                    || (callee == "io.write_slice" && args.len() == 2) =>
+            {
+                let fd = if self.try_const_i64(&args[0]) == Some(1) {
+                    None
+                } else {
+                    Some(self.lower_i64(&args[0])?)
+                };
+                let (ptr, len) = if args.len() == 2 {
+                    self.lower_slice_expr(&args[1])?
+                } else {
+                    (self.lower_i64(&args[1])?, self.lower_i64(&args[2])?)
+                };
+                let Some(fd) = fd else {
+                    return Ok(self.print_bytes(ptr, len, false));
+                };
                 let (dst, _) = self.emit_intrinsic(
                     IntrinsicKind::FsWrite,
                     vec![fd, ptr, len],
@@ -435,24 +372,22 @@ impl FnLowerCtx<'_> {
             "fmt.float_byte" if args.len() == 2 => {
                 return self.lower_float_byte(&args[0], &args[1]);
             }
-            "io.print_i64" | "io.print" | "io.println" if args.len() == 1 => {
+            "io.print_i64" | "io.print" | "io.println" | "io.write" if args.len() == 1 => {
                 let newline = callee == "io.println";
                 if callee != "io.print_i64" && self.is_string_or_slice_expr(&args[0]) {
                     let (ptr, len) = self.lower_slice_expr(&args[0])?;
-                    let kind = if newline {
-                        IntrinsicKind::IoPrintln
-                    } else {
-                        IntrinsicKind::IoWriteStr
-                    };
-                    let (dst, _) =
-                        self.emit_intrinsic(kind, vec![ptr, len], Some(IrType::I64), None);
-                    return Ok(dst.unwrap());
+                    return Ok(self.print_bytes(ptr, len, newline));
                 }
                 let value = self.lower_scalar_expr(&args[0])?;
-                if callee != "io.print_i64" && self.val_type(value).is_float() {
+                let ty = self.val_type(value);
+                if ty.is_unsigned64() {
+                    let (ptr, len) = self.unsigned_text(value);
+                    return Ok(self.print_bytes(ptr, len, newline));
+                }
+                if callee != "io.print_i64" && ty.is_float() {
                     return Ok(self.print_float(value, newline));
                 }
-                let val = self.printable_integer(value)?;
+                let val = self.coerce_to_i64(value)?;
                 let (dst, _) = self.emit_intrinsic(
                     IntrinsicKind::IoPrintI64,
                     vec![val],
@@ -474,13 +409,7 @@ impl FnLowerCtx<'_> {
             "io.println" if args.is_empty() => {
                 let ptr = self.emit_str_ptr("");
                 let len = self.emit_const_int(0, IrType::I64);
-                let (dst, _) = self.emit_intrinsic(
-                    IntrinsicKind::IoPrintln,
-                    vec![ptr, len],
-                    Some(IrType::I64),
-                    None,
-                );
-                return Ok(dst.unwrap());
+                return Ok(self.print_bytes(ptr, len, true));
             }
             "clock.now_ns" if args.is_empty() => {
                 let (dst, _) = self.emit_intrinsic(
@@ -624,6 +553,17 @@ impl FnLowerCtx<'_> {
                 None => Ok(self.emit_const_int(0, IrType::Unit)),
             }
         }
+    }
+
+    fn print_bytes(&mut self, ptr: ValueId, len: ValueId, newline: bool) -> ValueId {
+        let kind = if newline {
+            IntrinsicKind::IoPrintln
+        } else {
+            IntrinsicKind::IoWriteStr
+        };
+        self.emit_intrinsic(kind, vec![ptr, len], Some(IrType::I64), None)
+            .0
+            .unwrap()
     }
 
     fn is_string_or_slice_expr(&self, expr: &Expr) -> bool {

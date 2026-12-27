@@ -89,12 +89,19 @@ impl<'a> UnitCx<'_, 'a> {
             target,
         } = *cx;
 
+        let output = matches!(
+            callee,
+            "io.print"
+                | "io.println"
+                | "io.write"
+                | "io.print_i64"
+                | "io.write_str"
+                | "io.write_slice"
+        );
         if callee.contains('.')
+            && !output
             && !callee.starts_with("slice.")
-            && !matches!(
-                callee,
-                "mem.put" | "io.println" | "io.print" | "fmt.float_byte"
-            )
+            && !matches!(callee, "mem.put" | "fmt.float_byte")
         {
             for (info, a) in arg_infos.iter().zip(args) {
                 if info.ty.as_ref().is_some_and(Type::is_float) {
@@ -121,18 +128,8 @@ impl<'a> UnitCx<'_, 'a> {
         {
             return self.judge_numeric_call(cx, st);
         }
-        if callee == "io.print_i64" {
-            for (info, a) in arg_infos.iter().zip(args) {
-                if self
-                    .known_type(f, info, a)
-                    .is_some_and(|t| matches!(t, Type::Slice(_) | Type::Struct(_)))
-                {
-                    self.type_mismatch(f, &a.span, format!("`{}` is not a number", a.to_source()));
-                }
-            }
-        }
         if callee == "str.ptr" || callee == "str.len" {
-            return judge_str_call(callee, args, st);
+            return self.judge_str_call(cx, st);
         }
 
         // =========================================================================
@@ -152,13 +149,11 @@ impl<'a> UnitCx<'_, 'a> {
             );
         }
 
+        if output {
+            return self.judge_io_call(cx, st);
+        }
         if callee.contains('.') || matches!(callee, "bits_i64_to_u64" | "bits_u64_to_i64") {
-            let wasm_float_output = self.target == "wasm32"
-                && matches!(callee, "io.print" | "io.println")
-                && matches!(arg_infos, [info] if info.ty.as_ref().is_some_and(Type::is_float));
-            if !wasm_float_output {
-                self.check_target(f, callee, &expr.span);
-            }
+            self.check_target(f, callee, &expr.span);
             if let Some(info) = self.verify_sys_intrinsic(
                 f,
                 expr,
@@ -175,15 +170,6 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        if callee == "io.println"
-            || callee == "io.print"
-            || callee == "io.write_str"
-            || callee == "io.write_slice"
-            || callee == "io.write"
-            || callee == "io.print_i64"
-        {
-            return self.judge_io_call(cx, st);
-        }
         if callee == "clock.now_ns" {
             return self.judge_clock_call(cx, st);
         }
@@ -208,19 +194,51 @@ impl<'a> UnitCx<'_, 'a> {
 
         self.judge_user_call(cx, st)
     }
-}
 
-fn judge_str_call(callee: &str, args: &[Expr], st: &mut VerifyState) -> ExprInfo {
-    if callee == "str.len" {
-        if let Some(Expr {
-            kind: ExprKind::Str(s),
+    fn judge_str_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
+        let CallCx {
+            callee,
+            args,
+            arg_infos,
+            f,
+            expr,
             ..
-        }) = args.first()
+        } = *cx;
+        let ([arg], [info]) = (args, arg_infos) else {
+            self.emit_fn_diag(
+                f,
+                "E_ARITY_MISMATCH",
+                &expr.span,
+                format!("`{callee}` expects one argument"),
+                None,
+                "pass a string or a slice".into(),
+            );
+            return ExprInfo::none();
+        };
+        let ty = self.known_type(f, info, arg);
+        if !matches!(ty, Some(Type::Slice(_)))
+            && !(callee == "str.ptr" && ty.as_ref().is_some_and(Type::is_integer))
         {
-            return ExprInfo::with_lin(LinExpr::constant(s.len() as i128), Type::I64);
+            self.type_mismatch(
+                f,
+                &arg.span,
+                format!(
+                    "`{callee}` expected a string or slice, got `{}`",
+                    arg.to_source()
+                ),
+            );
+            return ExprInfo::none();
         }
+        if callee == "str.len" {
+            if let ExprKind::Str(s) = &arg.kind {
+                return ExprInfo::with_lin(LinExpr::constant(s.len() as i128), Type::I64);
+            }
+            if let Some(len) = &info.slice_len {
+                return ExprInfo::with_lin(len.clone(), Type::I64);
+            }
+        }
+        let r = st.fresh("str");
+        st.assume_i64_range(&r);
+        ExprInfo::with_lin(LinExpr::var(r), Type::I64)
     }
-    let r = st.fresh("str");
-    st.assume_i64_range(&r);
-    ExprInfo::with_lin(LinExpr::var(r), Type::I64)
 }

@@ -89,6 +89,40 @@ fn a_drop_frees_the_pointers_its_value_holds() {
 }
 
 #[test]
+fn nested_enum_returns_keep_owned_payloads_separate_from_offsets() {
+    let cases = "enum Reply { Value(O), At(i64) }
+        fn parse(p: i64, offset: i64) -> Reply {
+            if offset < 0 { ret Reply::At(offset); }
+            ret Reply::Value(O::S(D { p: p }));
+        }
+        fn discard(own result: Reply) RAW {}
+        fn caller(p: i64, offset: i64) RAW {
+            discard(parse(p, offset));
+            mem.free(offset, 16);
+        }";
+    assert_ok(&raw(cases));
+    assert_rejects(
+        &raw(&cases.replace("mem.free(offset,", "mem.free(p,")),
+        "E_USE_AFTER_FREE",
+    );
+    let consume = "enum Result<T, E> { Ok(T), Err(E) }
+        fn read(p: i64, n: i64) -> Result<D, i64> {
+            if n < 0 { ret Result::Err(n); }
+            ret Result::Ok(D { p: p });
+        }
+        fn forward(p: i64, n: i64) -> Result<D, i64> RAW {
+            let d = read(p, n)?;
+            ret Result::Ok(d);
+        }
+        fn caller(p: i64, n: i64) RAW {
+            let result = forward(p, n);
+            match result { Result::Ok(d) => {} Result::Err(at) => {} }
+            mem.free(p, 16);
+        }";
+    assert_rejects(&raw(consume), "E_USE_AFTER_FREE");
+}
+
+#[test]
 fn a_callee_reports_what_it_frees_stores_and_returns() {
     for src in [
         "fn put(inout b: B, p: i64) -> i64 { b.ptr = p; ret 0; }\nfn f() -> i64 RAW { let p = mem.alloc(16); let b = B { ptr: 0, cap: 1 }; let z = put(b, p); let y = kill(b.ptr); mem.free(p, 16); ret 0; }",

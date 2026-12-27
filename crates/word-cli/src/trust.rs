@@ -2,10 +2,36 @@ use std::collections::BTreeMap;
 
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects, has_recursive_calls};
+use word_verify::{audit_program_effects, has_recursive_calls, ProofOptions, SolverStats};
 
 use crate::audit;
 use crate::json::json_str_array;
+
+pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
+    match arg {
+        "--solver=z3" => options.enable_z3(),
+        "--runtime-checks" => options.runtime_checks = true,
+        _ => return false,
+    }
+    true
+}
+
+pub fn solver_field(options: &ProofOptions) -> String {
+    if let Some(SolverStats {
+        unsat,
+        sat,
+        unknown,
+        errors,
+    }) = options.solver_stats()
+    {
+        let queries = unsat + sat + unknown + errors;
+        format!(
+            r#""solver": "word-smt", "solver_fallback": {{"name": "z3", "queries": {queries}, "unsat": {unsat}, "sat": {sat}, "unknown": {unknown}, "errors": {errors}}}, "#
+        )
+    } else {
+        String::new()
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Trust {
@@ -14,6 +40,9 @@ pub struct Trust {
     diverge: bool,
     stack_bound: bool,
     rt_trap: bool,
+    runtime_checks: usize,
+    crate_runtime_checks: usize,
+    z3: bool,
     unverified_generic: bool,
 }
 
@@ -66,7 +95,37 @@ impl Trust {
             diverge: self.diverge || other.diverge,
             stack_bound: self.stack_bound || other.stack_bound,
             rt_trap: self.rt_trap || other.rt_trap,
+            runtime_checks: self.runtime_checks + other.runtime_checks,
+            crate_runtime_checks: self.crate_runtime_checks + other.crate_runtime_checks,
+            z3: self.z3 || other.z3,
             unverified_generic: self.unverified_generic || other.unverified_generic,
+        }
+    }
+
+    pub fn with_proof(self, proof: &ProofOptions, runtime_checks: usize) -> Self {
+        Self {
+            runtime_checks,
+            z3: proof.solver_stats().is_some_and(|s| s.unsat > 0),
+            ..self
+        }
+    }
+
+    pub fn with_crate_checks(self, crate_runtime_checks: usize) -> Self {
+        Self {
+            crate_runtime_checks,
+            ..self
+        }
+    }
+
+    pub fn has_guards(&self) -> bool {
+        self.runtime_checks > 0 || self.crate_runtime_checks > 0
+    }
+
+    pub fn status(&self) -> &'static str {
+        if !self.has_guards() {
+            "proven"
+        } else {
+            "runtime_checked"
         }
     }
 
@@ -84,6 +143,8 @@ impl Trust {
             (self.diverge, "diverge"),
             (self.stack_bound, "stack_bound"),
             (self.rt_trap, "rt.trap"),
+            (self.has_guards(), "runtime_check"),
+            (self.z3, "z3"),
             (self.unverified_generic, "unverified_generic"),
         ]
         .into_iter()
@@ -98,23 +159,50 @@ impl Trust {
 
     pub fn verdict(&self) -> String {
         match self.qualifier() {
-            Some(q) => format!("PROVEN ({q})"),
+            Some(_) => self.proven(),
             None => "PROVEN OK".to_string(),
         }
     }
 
     pub fn proven(&self) -> String {
         match self.qualifier() {
+            Some(q) if self.has_guards() => format!("RUNTIME CHECKED ({q})"),
             Some(q) => format!("PROVEN ({q})"),
             None => "PROVEN".to_string(),
         }
     }
 
     pub fn json_field(&self) -> String {
+        let mut count = String::new();
+        if self.has_guards() {
+            count = format!("\"runtime_checks\": {}, ", self.runtime_checks);
+            if self.crate_runtime_checks > 0 {
+                count.push_str(&format!(
+                    "\"crate_runtime_checks\": {}, ",
+                    self.crate_runtime_checks
+                ));
+            }
+        }
         format!(
-            "\"trust_assumptions\": {}",
+            "{count}\"trust_assumptions\": {}",
             json_str_array(self.assumptions().into_iter())
         )
+    }
+
+    pub fn print_proof(&self, options: &ProofOptions, agent: bool) {
+        if options.is_default() {
+            return;
+        }
+        if agent {
+            eprintln!(
+                r#"{{{}"status": "{}", {}}}"#,
+                solver_field(options),
+                self.status(),
+                self.json_field(),
+            );
+        } else {
+            eprintln!("[wordc] {}", self.proven());
+        }
     }
 }
 

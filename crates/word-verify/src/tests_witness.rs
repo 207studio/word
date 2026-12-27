@@ -534,6 +534,120 @@ fn loop_model_that_satisfies_the_condition_is_dropped() {
         .unwrap_or_else(|| panic!("{diags:?}"));
     assert_eq!(d.cause, DiagCause::InsufficientInvariant, "{d:?}");
     assert_eq!(d.counterexample, None, "{d:?}");
+    assert!(d.message.contains("unconfirmed"), "{d:?}");
+}
+
+#[test]
+fn preservation_witness_uses_the_guarded_loop_header() {
+    for (invariant, update) in [
+        ("acc == i", "acc = acc + 2;"),
+        ("2 * acc == i * (i - 1)", "acc = acc + i + 1;"),
+    ] {
+        let errors = verify(&format!(
+            "fn bad(n:i64) -> i64 req 1 <= n && n <= 100 {{
+                let i = 0;
+                let acc = 0;
+                while i < n inv 0 <= i && i <= n inv {invariant} dec n-i {{
+                    {update}
+                    i = i + 1;
+                }}
+                ret acc;
+            }}"
+        ));
+        let error = errors
+            .iter()
+            .find(|d| d.code == "E_LOOP_INV_PRESERVE")
+            .unwrap();
+        assert_eq!(error.cause, DiagCause::InsufficientInvariant);
+        if invariant == "acc == i" {
+            assert!(error.counterexample.is_some(), "{error:?}");
+        }
+        if let Some(model) = &error.counterexample {
+            let (n, i, acc) = (model["n"], model["i"], model["acc"]);
+            assert!((1..=100).contains(&n) && (0..n).contains(&i), "{model:?}");
+            if invariant == "acc == i" {
+                assert_eq!(acc, i);
+            } else {
+                assert_eq!(2 * acc, i * (i - 1));
+            }
+        } else {
+            assert!(error.message.contains("unconfirmed"), "{error:?}");
+        }
+    }
+}
+
+#[test]
+fn mutated_parameter_has_distinct_entry_and_loop_header_values() {
+    let errors = verify(
+        "fn bad(i: i64) req i == 41 {
+            i = 0;
+            while i < 1 inv i == 0 dec 1 - i { i = i + 1; }
+        }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let d = &errors[0];
+    assert_eq!(d.code, "E_LOOP_INV_PRESERVE");
+    assert_eq!(d.cause, DiagCause::InsufficientInvariant);
+    assert!(d.message.contains("unconfirmed"));
+    let w = d.counterexample.as_ref().unwrap();
+    assert_eq!((w["old(i)"], w["i"]), (41, 0));
+}
+
+#[test]
+fn loop_exit_models_do_not_blame_callee_contracts() {
+    let weak = "fn count() -> i64 ens ret == 1 {
+        let i = 0;
+        while i < 1 inv 0 <= i && i <= 2 dec 1 - i { i = i + 1; }
+        ret i;
+    }";
+    let errors = verify(weak);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let d = &errors[0];
+    assert_eq!(d.code, "E_POSTCOND_FAIL");
+    assert_eq!(d.cause, DiagCause::InsufficientInvariant);
+    assert!(d.message.contains("loop-exit") && d.message.contains("unconfirmed"));
+    assert_eq!(d.counterexample.as_ref().unwrap()["i"], 2);
+    assert!(verify(&weak.replace("i <= 2", "i <= 1")).is_empty());
+    let pick = "fn pick() -> i64 ens ret >= 0 { ret 1; }";
+    for body in ["let x = pick(); ret x;", "ret 0;"] {
+        let after = weak.replace("ret i;", &format!("if i == 2 {{ {body} }} ret 1;"));
+        let src = format!("{pick} {after}");
+        let errors = verify(&src);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let d = &errors[0];
+        assert_eq!(d.cause, DiagCause::InsufficientInvariant, "{d:?}");
+        assert_eq!(d.counterexample.as_ref().unwrap()["i"], 2);
+        assert!(d.message.contains("unconfirmed"));
+        assert!(verify(&src.replace("i <= 2", "i <= 1")).is_empty());
+    }
+    let independent = |body: &str| {
+        format!(
+            "{pick}
+        fn count(c: bool) -> i64 ens ret == 1 {{
+            if c {{
+                let i = 0;
+                while i < 1 inv 0 <= i && i <= 2 dec 1 - i {{ i = i + 1; }}
+                ret 1;
+            }}
+            {body}
+        }}"
+        )
+    };
+    assert_contract(
+        &independent("let x = pick(); ret x;"),
+        "E_POSTCOND_FAIL",
+        |w| w["c"] == 0 && w["x"] != 1,
+    );
+    assert_real(&independent("ret 0;"), "E_POSTCOND_FAIL", |w| w["c"] == 0);
+}
+
+#[test]
+fn witness_preserves_a_reassigned_input_precondition() {
+    assert_real(
+        "fn f(x:i64) -> i64 req x == 41 ens ret == 0 { x = x + 1; ret x; }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 41,
+    );
 }
 
 #[test]

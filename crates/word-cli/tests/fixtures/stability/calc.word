@@ -1,0 +1,163 @@
+use std_core::*;
+use std_alloc::*;
+
+enum Expr {
+    Num(i64),
+    Neg(Box<Expr>),
+    Add(Box<Expr>, Box<Expr>),
+    Sub(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+    Div(Box<Expr>, Box<Expr>)
+}
+
+enum ParseErr {
+    ExpectedNumber(i64),
+    ExpectedClose(i64),
+    TrailingInput(i64),
+    InvalidDivision
+}
+
+struct Parser {
+    src: view Slice<u8>,
+    pos: i64
+}
+
+fn peek(view p: Parser) -> u8 eff { mem } {
+    if p.pos >= 0 && p.pos < slice.len(p.src) { ret p.src[p.pos]; }
+    ret 0;
+}
+
+fn advance(inout p: Parser) eff { mem } {
+    if p.pos >= 0 && p.pos < slice.len(p.src) { p.pos = p.pos + 1; }
+}
+
+fn skip_space(inout p: Parser) eff { mem, diverge } {
+    while is_ascii_space(peek(p)) { advance(p); }
+}
+
+fn parse_factor(inout p: Parser) -> Result<Box<Expr>, ParseErr> eff { mem, diverge } {
+    skip_space(p);
+    let c = peek(p);
+    if c == 40 {
+        advance(p);
+        let inner = parse_expr(p)?;
+        skip_space(p);
+        if peek(p) != 41 { ret Result::Err(ParseErr::ExpectedClose(p.pos)); }
+        advance(p);
+        ret Result::Ok(inner);
+    }
+    if c == 45 {
+        advance(p);
+        let inner = parse_factor(p)?;
+        ret Result::Ok(box_new(Expr::Neg(inner)));
+    }
+    if !is_ascii_digit(c) { ret Result::Err(ParseErr::ExpectedNumber(p.pos)); }
+    let value = 0;
+    while is_ascii_digit(peek(p)) {
+        value = wrapping_add(wrapping_mul(value, 10), (peek(p) as i64) - 48);
+        advance(p);
+    }
+    ret Result::Ok(box_new(Expr::Num(value)));
+}
+
+fn parse_term(inout p: Parser) -> Result<Box<Expr>, ParseErr> eff { mem, diverge } {
+    let lhs = parse_factor(p)?;
+    skip_space(p);
+    while peek(p) == 42 || peek(p) == 47 {
+        let op = peek(p);
+        advance(p);
+        let rhs = parse_factor(p)?;
+        if op == 42 {
+            lhs = box_new(Expr::Mul(lhs, rhs));
+        } else {
+            lhs = box_new(Expr::Div(lhs, rhs));
+        }
+        skip_space(p);
+    }
+    ret Result::Ok(lhs);
+}
+
+fn parse_expr(inout p: Parser) -> Result<Box<Expr>, ParseErr> eff { mem, diverge } {
+    let lhs = parse_term(p)?;
+    skip_space(p);
+    while peek(p) == 43 || peek(p) == 45 {
+        let op = peek(p);
+        advance(p);
+        let rhs = parse_term(p)?;
+        if op == 43 {
+            lhs = box_new(Expr::Add(lhs, rhs));
+        } else {
+            lhs = box_new(Expr::Sub(lhs, rhs));
+        }
+        skip_space(p);
+    }
+    ret Result::Ok(lhs);
+}
+
+fn eval(view e: Expr) -> Result<i64, ParseErr> eff { mem, diverge } {
+    match e {
+        Expr::Num(n) => { ret Result::Ok(n); }
+        Expr::Neg(a) => {
+            let x = eval(box_at(a))?;
+            ret Result::Ok(wrapping_sub(0, x));
+        }
+        Expr::Add(a, b) => {
+            let x = eval(box_at(a))?;
+            let y = eval(box_at(b))?;
+            ret Result::Ok(wrapping_add(x, y));
+        }
+        Expr::Sub(a, b) => {
+            let x = eval(box_at(a))?;
+            let y = eval(box_at(b))?;
+            ret Result::Ok(wrapping_sub(x, y));
+        }
+        Expr::Mul(a, b) => {
+            let x = eval(box_at(a))?;
+            let y = eval(box_at(b))?;
+            ret Result::Ok(wrapping_mul(x, y));
+        }
+        Expr::Div(a, b) => {
+            let x = eval(box_at(a))?;
+            let y = eval(box_at(b))?;
+            if y == 0 || (x == -9223372036854775808 && y == -1) {
+                ret Result::Err(ParseErr::InvalidDivision);
+            }
+            ret Result::Ok(x / y);
+        }
+    }
+}
+
+fn calculate(view input: Slice<u8>) -> Result<i64, ParseErr> eff { mem, diverge } {
+    let p = Parser { src: input, pos: 0 };
+    let expr = parse_expr(p)?;
+    if p.pos != slice.len(input) { ret Result::Err(ParseErr::TrailingInput(p.pos)); }
+    ret eval(box_at(expr));
+}
+
+fn expects(view input: Slice<u8>, expected: i64) -> bool eff { mem, diverge } {
+    match calculate(input) {
+        Result::Ok(n) => { ret n == expected; }
+        Result::Err(_) => { ret false; }
+    }
+}
+
+fn invalid(view input: Slice<u8>) -> bool eff { mem, diverge } {
+    match calculate(input) {
+        Result::Ok(_) => { ret false; }
+        Result::Err(_) => { ret true; }
+    }
+}
+
+fn main() -> i64 eff { mem, io, diverge } {
+    if !expects("2 + 3 * (4 + -1) * 2", 20) { ret 1; }
+    if !expects(" (120 - 36) / 2 ", 42) { ret 2; }
+    if !expects("9-3-2", 4) { ret 3; }
+    if !expects("--7 + -3", 4) { ret 4; }
+    if !expects("24 / 3 / 2", 4) { ret 5; }
+    if !invalid("1 + (3 * 2") { ret 6; }
+    if !invalid("1 + * 3") { ret 7; }
+    if !invalid("3 / (4-4)") { ret 8; }
+    if !invalid("2 3") { ret 9; }
+    io.println("calculator ok");
+    ret 0;
+}

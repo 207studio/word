@@ -2387,6 +2387,46 @@ mod v3_tests {
     }
 
     #[test]
+    fn match_alternatives_preserve_spans_and_expression_pipes() {
+        let b = body("fn f(n: i64) { match n | 4 {\n  1 | 2 | 3 => { use_n(n | 8); }\n  (4 | 8) => {}\n  _ => {} } }");
+        let StmtKind::Match { scrutinee, arms } = &b[0].kind else {
+            panic!()
+        };
+        assert_eq!(scrutinee.to_source(), "(n | 4)");
+        assert_eq!(arms.len(), 5);
+        for (i, arm) in arms[..3].iter().enumerate() {
+            let pat = arm.pattern.as_ref().unwrap();
+            assert_eq!(pat.to_source(), (i + 1).to_string());
+            assert_eq!((pat.span.line, pat.span.col), (2, 3 + 4 * i));
+            assert!(
+                matches!(&arm.body[0].kind, StmtKind::Expr(e) if e.to_source() == "use_n((n | 8))")
+            );
+        }
+        assert_eq!(arms[3].pattern.as_ref().unwrap().to_source(), "(4 | 8)");
+        assert!(arms[4].pattern.is_none());
+    }
+
+    #[test]
+    fn match_alternatives_reject_overlap_and_invalid_bindings() {
+        for (patterns, message) in [
+            ("1 | 1 => 0", "duplicate match pattern"),
+            ("1 | 2 => 0, 2 | 3 => 1", "duplicate match pattern"),
+            ("-1 | 0 => 0, -1 => 1", "duplicate match pattern"),
+            ("_ => 0, 1 => 1", "unreachable match pattern"),
+            ("_ | 1 => 0", "unreachable match pattern"),
+            ("1 | _ => 0", "wildcard overlaps"),
+            ("true | false => 0, false => 1", "duplicate match pattern"),
+            ("E::A(x) | E::B => x", "payload binding"),
+            (".A | .B(x, y) => x", "payload binding"),
+        ] {
+            assert_err(
+                &format!("fn f(n: i64) -> i64 {{ ret match n {{ {patterns} }}; }}"),
+                message,
+            );
+        }
+    }
+
+    #[test]
     fn generic_match_patterns() {
         let b = body("enum Option<T> { Some(T), None } fn f(o: Option<i64>) { match o { Option<i64>::Some(v) => ret, Option::<i64>::None => ret, Option::Some(w) => ret, _ => ret } }");
         let StmtKind::Match { arms, .. } = &b[0].kind else {

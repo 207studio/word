@@ -1,0 +1,25 @@
+fn tally(view votes: Slice<u8>, inout bins: [i64; 5])
+    eff { mem }
+{
+    for stars in 1..6 {
+        let count = 0;
+        let i = 0;
+        while i < votes.len
+            inv 0 <= count && count <= i && i <= votes.len
+            dec votes.len - i
+        {
+            if (votes[i] as i64) == stars { count = count + 1; }
+            i = i + 1;
+        }
+        bins[stars - 1] = count;
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    let votes: [u8; 8] = [5, 3, 0, 1, 5, 6, 3, 5];
+    let bins: [i64; 5] = [9; 5];
+    tally(slice.from_array(votes, 0, 8), bins);
+    if !(bins[0] == 1 && bins[1] == 0 && bins[2] == 2) { ret 1; }
+    if !(bins[3] == 0 && bins[4] == 3) { ret 2; }
+    ret 0;
+}

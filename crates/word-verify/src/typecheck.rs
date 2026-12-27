@@ -1,7 +1,17 @@
+use std::collections::{HashMap, HashSet};
 use word_ast::ast::*;
 
-use crate::state::ExprInfo;
+use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::UnitCx;
+
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum PatternKey {
+    Integer(i128),
+    Boolean(bool),
+    Float(u64),
+    Variant(String),
+    Value(String),
+}
 
 fn base(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
@@ -274,45 +284,122 @@ impl<'a> UnitCx<'_, 'a> {
         );
     }
 
-    pub(crate) fn check_pattern(&mut self, f: &FnDecl, scrutinee: Option<&Type>, pattern: &Expr) {
-        if matches!(pattern.kind, ExprKind::Bool(_)) {
-            if matches!(scrutinee, Some(t) if *t != Type::Bool && *t != Type::Infer) {
-                self.type_mismatch(
-                    f,
-                    &pattern.span,
-                    format!(
-                        "boolean pattern `{}` requires a `bool` scrutinee, found `{}`",
-                        pattern.to_source(),
-                        scrutinee.unwrap().display()
-                    ),
-                );
-            }
-            return;
-        }
-        let ExprKind::EnumVariant { enum_name, .. } = &pattern.kind else {
+    pub(crate) fn check_pattern(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        scrutinee: Option<&Type>,
+        pattern: &Expr,
+        seen: &mut HashSet<PatternKey>,
+    ) {
+        let Some(ty) = scrutinee.filter(|t| **t != Type::Infer) else {
             return;
         };
-        let wrong = match scrutinee {
-            Some(Type::Enum(name)) => {
-                self.canonical_enum_id(&f.crate_name, name)
-                    != self.canonical_enum_id(&f.crate_name, enum_name)
+        let key = if let ExprKind::EnumVariant {
+            enum_name, variant, ..
+        } = &pattern.kind
+        {
+            match ty {
+                Type::Enum(name) | Type::Generic { name, .. }
+                    if self.canonical_enum_id(&f.crate_name, name)
+                        == self.canonical_enum_id(&f.crate_name, enum_name) =>
+                {
+                    Some(PatternKey::Variant(variant.clone()))
+                }
+                _ => None,
             }
-            Some(Type::Generic { name, .. }) => {
-                self.canonical_enum_id(&f.crate_name, name)
-                    != self.canonical_enum_id(&f.crate_name, enum_name)
-            }
-            Some(Type::Infer) | None => false,
-            Some(_) => true,
+        } else {
+            self.scalar_pattern(f, st, ty, pattern)
         };
-        if wrong {
+        let Some(key) = key else {
             self.type_mismatch(
                 f,
                 &pattern.span,
                 format!(
-                    "pattern `{}` does not match the scrutinee type",
-                    pattern.to_source()
+                    "pattern `{}` does not match scrutinee type `{}`",
+                    pattern.to_source(),
+                    ty.display()
                 ),
             );
+            return;
+        };
+        if !seen.insert(key) {
+            self.emit_fn_diag(
+                f,
+                "E_DUPLICATE_PATTERN",
+                &pattern.span,
+                format!("duplicate match pattern `{}`", pattern.to_source()),
+                None,
+                "remove the repeated pattern".into(),
+            );
         }
+    }
+
+    fn scalar_pattern(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ty: &Type,
+        pattern: &Expr,
+    ) -> Option<PatternKey> {
+        let integer = |value| {
+            let (lo, hi) = ty.int_bounds()?;
+            (lo..=hi)
+                .contains(&value)
+                .then_some(PatternKey::Integer(value))
+        };
+        if let ExprKind::Bool(b) = pattern.kind {
+            return (*ty == Type::Bool).then_some(PatternKey::Boolean(b));
+        }
+        if !ty.is_float() {
+            if let Some(value) = pattern.pattern_integer() {
+                return integer(value);
+            }
+        }
+        let literal = word_ir::layout::is_numeric_literal(pattern);
+        if !literal && !matches!(pattern.kind, ExprKind::Var(_) | ExprKind::Cast(..)) {
+            return None;
+        }
+        let info = self.with_expr(None, |cx| cx.verify_expr_info(f, pattern, &mut st.clone()));
+        let source = info.ty.as_ref()?;
+        if ty.is_float() && (source.is_float() || literal && source.is_integer()) {
+            let value = self.float_value(pattern, st, &HashMap::new())?.cast(ty)?;
+            if let crate::float_order::FloatValue::Constant(n, _) = value {
+                return Some(PatternKey::Float(if n == 0.0 { 0 } else { n.to_bits() }));
+            }
+        } else if source.is_integer() && ty.is_integer() {
+            if let Some(value) = info.lin.as_ref().and_then(word_smt::LinExpr::as_const) {
+                return integer(value);
+            }
+        } else if *ty == Type::Bool && source == ty {
+            if let ExprKind::Var(name) = &pattern.kind {
+                if !st.var_types.contains_key(name) {
+                    if let Some(ConstVal::Bool(value)) = self.const_value(&f.crate_name, name) {
+                        return Some(PatternKey::Boolean(value));
+                    }
+                }
+            }
+        } else {
+            return None;
+        }
+        (source == ty || source.can_widen_to(ty)).then(|| PatternKey::Value(pattern.to_source()))
+    }
+
+    pub(crate) fn pattern_guard(
+        &self,
+        st: &VerifyState,
+        scrutinee: &Expr,
+        ty: Option<&Type>,
+        value: Option<&word_smt::LinExpr>,
+        pattern: &Expr,
+    ) -> Option<word_smt::Formula> {
+        let subst = HashMap::new();
+        if let Some(ty) = ty.filter(|t| t.is_float()) {
+            let lhs = self.float_value(scrutinee, st, &subst)?.cast(ty)?;
+            let rhs = self.float_value(pattern, st, &subst)?.cast(ty)?;
+            return crate::float_order::compare(BinOp::Eq, &lhs, &rhs);
+        }
+        let rhs = self.expr_to_lin(pattern, st, &subst)?;
+        Some(word_smt::Formula::eq(value?.clone(), rhs))
     }
 }

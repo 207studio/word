@@ -55,20 +55,28 @@ impl<'a> UnitCx<'_, 'a> {
         self.fresh_queries.set(self.fresh_queries.get() + 1);
         let config = SolverConfig::default();
         let outcome = word_verify_logic::prove(conds, &self.definitions, goal, &config);
-        if outcome.is_ok() || self.theory.borrow().is_empty() {
-            return outcome;
+        let outcome = if outcome.is_ok() || self.theory.borrow().is_empty() {
+            outcome
+        } else {
+            let bounded = word_verify_logic::prove::bounded(
+                conds,
+                &self.definitions,
+                goal,
+                config,
+                &self.theory.borrow(),
+            );
+            if bounded.is_some() {
+                self.fresh_queries.set(self.fresh_queries.get() + 1);
+            }
+            bounded.unwrap_or(outcome)
+        };
+        match outcome {
+            Err(ProveErr::Unknown(reason)) if !self.discovery.in_trial() => {
+                self.options
+                    .fallback(conds, &self.definitions, goal, reason)
+            }
+            other => other,
         }
-        let bounded = word_verify_logic::prove::bounded(
-            conds,
-            &self.definitions,
-            goal,
-            config,
-            &self.theory.borrow(),
-        );
-        if bounded.is_some() {
-            self.fresh_queries.set(self.fresh_queries.get() + 1);
-        }
-        bounded.unwrap_or(outcome)
     }
 
     pub(crate) fn mentions_float_atom(&self, conds: &Facts, goal: &Formula) -> bool {

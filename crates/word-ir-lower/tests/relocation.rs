@@ -66,6 +66,7 @@ fn parsed(src: &str, file: u32) -> (Program, ExitPlans) {
 
 fn options(level: OptLevel, lines: bool, contract_only: &BTreeSet<String>) -> CompileOptions<'_> {
     CompileOptions {
+        runtime_checks: Default::default(),
         opts: LowerOptions {
             keep_pub_exports: true,
         },
@@ -471,6 +472,24 @@ fn cache_and_debug_visibility_follow_each_artifacts_exports() {
         assert_eq!(hidden.functions[0].name, "spare");
         assert_eq!(build(level, true, &[]).functions, object.functions);
     }
+}
+
+#[test]
+fn unsigned_print_survives_helper_relocation() {
+    let store = Store::default();
+    let src = r#"fn main() -> i64 eff { io } {
+        io.println(18446744073709551615);
+        io.print(0 as usize);
+        io.write(9223372036854775808);
+        ret 0;
+    }"#;
+    check(&store, src, 0, OptLevel::Release);
+    let (module, stats) = check(&store, src, 0, OptLevel::Release);
+    warm(stats, 2);
+    assert_eq!(
+        interpret_entry(&module).unwrap().stdout,
+        b"18446744073709551615\n09223372036854775808"
+    );
 }
 
 #[test]

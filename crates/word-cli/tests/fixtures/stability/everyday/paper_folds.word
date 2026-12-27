@@ -1,0 +1,15 @@
+fn folds(width: i64{1..=10000}, limit: i64{1..=10000}) -> i64
+    ens 0 <= ret && ret < width
+    dec width
+{
+    if width <= limit { ret 0; }
+    ret 1 + folds((width + 1) / 2, limit);
+}
+
+fn main() -> i64 {
+    if folds(210, 105) != 1 { ret 1; }
+    if folds(211, 105) != 2 { ret 2; }
+    if folds(17, 1) != 5 { ret 3; }
+    if folds(80, 100) != 0 { ret 4; }
+    ret 0;
+}

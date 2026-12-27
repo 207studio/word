@@ -14,7 +14,7 @@ fn is_legacy_class(ty: IrType) -> bool {
     )
 }
 
-fn ast_int_type(ty: IrType) -> Option<Type> {
+pub(crate) fn ast_int_type(ty: IrType) -> Option<Type> {
     Some(match ty {
         IrType::I8 => Type::I8,
         IrType::I16 => Type::I16,
@@ -229,24 +229,12 @@ impl<'a> FnLowerCtx<'a> {
         self.coerce_to_i64(v)
     }
 
-    pub(crate) fn printable_integer(&mut self, v: ValueId) -> Result<ValueId, String> {
-        self.reject_unit(v)?;
-        let ty = self.val_type(v);
-        if ty.is_float() || ty.is_unsigned64() {
-            return Err(format!(
-                "lower: printing a {:?} value is not supported; cast it to i64",
-                ty
-            ));
-        }
-        self.coerce_to_i64(v)
-    }
-
     pub(crate) fn lower_coerced(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {
         self.lower_as(expr, ir_type_of(ty))
     }
 
     fn lower_as(&mut self, expr: &Expr, want: IrType) -> Result<ValueId, String> {
-        if matches!(expr.kind, ExprKind::U64(_)) && want != IrType::U64 {
+        if matches!(expr.kind, ExprKind::U64(_)) && !want.is_unsigned64() {
             return Err(format!(
                 "lower: E_TYPE_MISMATCH: literal {} does not fit {:?}",
                 expr.to_source(),
@@ -493,7 +481,7 @@ impl<'a> FnLowerCtx<'a> {
         if let Some(value) = literal_value(expr) {
             return self.emit_literal(value, IrType::I64);
         }
-        match &expr.kind {
+        let value = match &expr.kind {
             ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
             ExprKind::U64(n) => Ok(self.emit_const_int(*n as i64, IrType::U64)),
             ExprKind::Quantifier => {
@@ -535,6 +523,7 @@ impl<'a> FnLowerCtx<'a> {
                     Ok(self.emit_unop(IrUnOp::FNeg, v, ty))
                 } else {
                     let res = if is_legacy_class(ty) { IrType::I64 } else { ty };
+                    self.guard_negation(expr, v, res)?;
                     Ok(self.emit_unop(IrUnOp::Neg, v, res))
                 }
             }
@@ -546,7 +535,7 @@ impl<'a> FnLowerCtx<'a> {
             ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
                 self.lower_short_circuit(*op == BinOp::Or, lhs, rhs)
             }
-            ExprKind::BinOp(op, lhs, rhs) => self.lower_binop(*op, lhs, rhs),
+            ExprKind::BinOp(op, lhs, rhs) => self.lower_binop(expr, *op, lhs, rhs),
             ExprKind::FieldAccess(_, _) => self.lower_field_read(expr),
             ExprKind::Index(arr, idx) => self.lower_index_read(arr, idx),
             ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(_, _) => {
@@ -561,7 +550,9 @@ impl<'a> FnLowerCtx<'a> {
                 "lower: unresolved surface expression at line {}:{}",
                 expr.span.line, expr.span.col
             )),
-        }
+        }?;
+        self.guard_narrowing(expr, value)?;
+        Ok(value)
     }
 
     fn lower_var(&mut self, name: &str) -> Result<ValueId, String> {
@@ -671,7 +662,13 @@ impl<'a> FnLowerCtx<'a> {
         Ok((lv, rv))
     }
 
-    fn lower_binop(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<ValueId, String> {
+    fn lower_binop(
+        &mut self,
+        expr: &Expr,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<ValueId, String> {
         let compare = matches!(
             op,
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
@@ -708,6 +705,14 @@ impl<'a> FnLowerCtx<'a> {
             int_op(op)?
         };
         let res_ty = if compare { IrType::Bool } else { operand };
+        if self.checked_site(expr, word_hir::RuntimeCheck::Arithmetic) {
+            if !shift {
+                return self.checked_op(ir_op, lv, rv, operand);
+            }
+            let amount = self.coerce_to_i64(rv)?;
+            let width = self.emit_const_int(i64::from(operand.bits()), IrType::I64);
+            self.guard_index_value(amount, width);
+        }
         let out = self.emit_binop(ir_op, lv, rv, res_ty);
         let renormalise = is_narrow(operand) && op == BinOp::Shl;
         Ok(if renormalise {
@@ -802,9 +807,7 @@ impl<'a> FnLowerCtx<'a> {
         let elem_ty = self.element_type(&arr_ty)?;
         self.reject_droppable_temp(arr, &arr_ty)?;
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
-        let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
-        let idx_val = self.lower_i64(idx)?;
-        let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
+        let elem_addr = self.index_address(arr, &arr_ty, idx, esize)?;
         Ok(self.load_element(elem_addr, &elem_ty))
     }
 
@@ -1122,7 +1125,13 @@ impl<'a> FnLowerCtx<'a> {
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
         let idx_val = self.lower_i64(index)?;
         let mut base_ptr = self.place_addr(binding.place);
-        if matches!(binding.ty, Type::Slice(_)) {
+        if let Type::Array(_, n) = binding.ty {
+            self.guard_array_index(index, idx_val, n);
+        } else if matches!(binding.ty, Type::Slice(_)) {
+            if self.checked_site(index, word_hir::RuntimeCheck::Index) {
+                let len = self.emit_load(base_ptr, 8, MemWidth::I64, IrType::I64);
+                self.guard_index_value(idx_val, len);
+            }
             base_ptr = self.emit_load(base_ptr, 0, MemWidth::I64, IrType::Ptr);
         }
         let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
@@ -1300,7 +1309,7 @@ impl<'a> FnLowerCtx<'a> {
         self.terminate(Terminator::Return { val, len });
     }
 
-    fn lower_expr_discard(&mut self, expr: &Expr) -> Result<(), String> {
+    pub(crate) fn lower_expr_discard(&mut self, expr: &Expr) -> Result<(), String> {
         if let ExprKind::Call { callee, args, .. } = &expr.kind {
             if self.is_os_result_call(callee) {
                 let slot = self.alloc_slot(16, 8);

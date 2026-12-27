@@ -136,6 +136,7 @@ pub fn default_jobs() -> usize {
 
 #[derive(Debug, Clone)]
 pub struct CrateVerifyResult {
+    pub runtime_checks: usize,
     pub crate_name: String,
     pub abi_hash: String,
     pub functions_verified: usize,
@@ -222,7 +223,21 @@ pub fn dispatch_ws(args: &[String]) {
     }
 
     let sub = args[0].as_str();
-    let rest = &args[1..];
+    let rest = load::take_kit_flags(&args[1..]).unwrap_or_else(|message| {
+        emit_error(
+            agent_fmt,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &message,
+            Some("pass `--pal=DIR` or `--ui=DIR`"),
+        );
+        process::exit(2);
+    });
+    let rest = rest.as_slice();
     match sub {
         "verify" => cmd_ws_verify(rest),
         "run" => run::cmd_ws_run(rest),
@@ -261,6 +276,7 @@ pub fn ws_usage() {
     eprintln!(
         "  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]"
     );
+    eprintln!("  Kit directories: --std=DIR (WORD_STD), --pal=DIR (WORD_PAL), --ui=DIR (WORD_UI)");
     eprintln!("  Targets: {}", target_list());
 }
 
@@ -490,6 +506,7 @@ fn verify_single_crate(
     {
         if let Ok(raw_resolved) = word_mono::elaborate_templates(&rc.verify_program) {
             let (verified_fns, mut mod_report) = Verifier::new_for_target(&raw_resolved, target)
+                .with_options(&scheduler.proof)
                 .with_sourcemap(&ws.source_map)
                 .with_cap_policy(policy.clone())
                 .with_crate_budgets(all_budgets.clone())
@@ -499,6 +516,7 @@ fn verify_single_crate(
             if !mod_report.diagnostics.is_empty() {
                 pipeline::order_diagnostics(&mut mod_report.diagnostics);
                 return Ok(CrateVerifyResult {
+                    runtime_checks: 0,
                     crate_name: rc.name.clone(),
                     abi_hash: rc.crate_abi_hash.clone(),
                     functions_verified: mod_report.total_functions,
@@ -525,6 +543,7 @@ fn verify_single_crate(
             Ok(p) => p,
             Err(d) => {
                 return Ok(CrateVerifyResult {
+                    runtime_checks: 0,
                     crate_name: rc.name.clone(),
                     abi_hash: rc.crate_abi_hash.clone(),
                     functions_verified: 0,
@@ -544,6 +563,7 @@ fn verify_single_crate(
         };
 
     let mut verifier = Verifier::new_for_target(&program, target)
+        .with_options(&scheduler.proof)
         .with_sourcemap(&ws.source_map)
         .with_cap_policy(policy)
         .with_crate_budgets(all_budgets.clone())
@@ -596,6 +616,7 @@ fn verify_single_crate(
     instantiated.extend(modular_verified);
     pipeline::order_diagnostics(&mut own_diags);
     let result = CrateVerifyResult {
+        runtime_checks: report.runtime_checks.len(),
         crate_name: rc.name.clone(),
         abi_hash: rc.crate_abi_hash.clone(),
         functions_verified: report.total_functions,
@@ -748,6 +769,7 @@ fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
 }
 
 fn cmd_ws_verify(args: &[String]) {
+    let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
     let mut crate_filter: Option<String> = None;
@@ -800,7 +822,7 @@ fn cmd_ws_verify(args: &[String]) {
                     process::exit(2);
                 }
             }
-        } else if arg == "--no-cache" {
+        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
             use_cache = false;
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
@@ -914,8 +936,13 @@ fn cmd_ws_verify(args: &[String]) {
         }
     };
 
-    let summary =
-        verify_workspace_crates(&ws, &selected, &target, &Scheduler::new(jobs), use_cache);
+    let summary = verify_workspace_crates(
+        &ws,
+        &selected,
+        &target,
+        &Scheduler::new(jobs).with_proof(&proof),
+        use_cache,
+    );
     release_verification(&mut ws);
     let total_us = t0.elapsed().as_micros();
     let ok = summary.is_ok();
@@ -923,6 +950,10 @@ fn cmd_ws_verify(args: &[String]) {
     let trust = ok.then(|| {
         Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name))
             .with_unverified(&unverified)
+            .with_proof(
+                &proof,
+                summary.results.iter().map(|r| r.runtime_checks).sum(),
+            )
     });
 
     if agent_fmt {
@@ -938,10 +969,11 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
+            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
+            crate::trust::solver_field(&proof),
             std_root_field(std_used.as_deref()),
             ok,
-            json_str(if ok { "proven" } else { "rejected" }),
+            json_str(trust.as_ref().map_or("rejected", Trust::status)),
             json_str(&target),
             jobs,
             summary.results.len(),
@@ -1003,6 +1035,7 @@ fn cmd_ws_verify(args: &[String]) {
 }
 
 struct Assembled {
+    runtime_checks: usize,
     pal_fields: String,
     plan: Option<word_ir::live::RuntimePlan>,
     roots: pipeline::Roots,
@@ -1022,14 +1055,14 @@ enum AssemblyError {
 }
 
 impl AssemblyError {
-    fn exit(self, name: &str, agent_fmt: bool) -> ! {
+    fn exit(self, name: &str, agent_fmt: bool, proof: &word_verify::ProofOptions) -> ! {
         let (status, code, message, hint) = match self {
             Self::Link(LinkError::Pkg(e)) => {
                 emit_pkg_error(&e, agent_fmt);
                 process::exit(2);
             }
             Self::Link(LinkError::Rejected(diagnostics)) => {
-                crate::link::reject_link(&diagnostics, agent_fmt)
+                crate::link::reject_link(&diagnostics, agent_fmt, proof)
             }
             Self::Linker(message) => (2, "E_LINKER", message, OBJ_WORKFLOW_HINT),
             Self::Codegen(message) => (
@@ -1114,6 +1147,7 @@ fn resolve_artifact_output_path(
 }
 
 fn cmd_ws_build(args: &[String]) {
+    let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
     let mut crate_filter: Option<String> = None;
@@ -1174,7 +1208,7 @@ fn cmd_ws_build(args: &[String]) {
             release = true;
         } else if arg == "--size-report" {
             size_report = true;
-        } else if arg == "--no-cache" {
+        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
             use_cache = false;
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
@@ -1318,7 +1352,7 @@ fn cmd_ws_build(args: &[String]) {
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
     let t_parse = Instant::now();
-    let scheduler = Scheduler::new(jobs);
+    let scheduler = Scheduler::new(jobs).with_proof(&proof);
     let prepared = scheduler.batch(Phase::Prepare, &vec![1; targets.len()], |i, _| {
         load::workspace(Path::new(ws_dir), &targets[i], std_dir.as_deref())
     });
@@ -1475,7 +1509,8 @@ fn cmd_ws_build(args: &[String]) {
                     .map(diag_to_json)
                     .collect();
                 println!(
-                    "{{\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+                    "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+                    crate::trust::solver_field(&proof),
                     json_str(target),
                     parse_us,
                     summary.total_verify_us,
@@ -1512,6 +1547,7 @@ fn cmd_ws_build(args: &[String]) {
                 &loads[target].ws,
                 summary.results.iter().map(|r| &r.crate_name),
             )
+            .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
         })
         .fold(Trust::default(), Trust::union)
         .with_unverified(&unverified);
@@ -1579,6 +1615,7 @@ fn cmd_ws_build(args: &[String]) {
             let header =
                 is_apple_object_target(target).then(|| c_header_source(&linked, bin_crate));
             Ok(Assembled {
+                runtime_checks: linked.runtime_checks.len(),
                 pal_fields,
                 plan,
                 kind: linked.kind,
@@ -1594,10 +1631,12 @@ fn cmd_ws_build(args: &[String]) {
     let ready: Vec<_> = assembled
         .into_iter()
         .zip(&plan)
-        .map(|(result, (name, _))| result.unwrap_or_else(|err| err.exit(name, agent_fmt)))
+        .map(|(result, (name, _))| result.unwrap_or_else(|err| err.exit(name, agent_fmt, &proof)))
         .collect();
+    let trust = trust.with_proof(&proof, ready.iter().map(|a| a.runtime_checks).sum());
     for ((bin_crate, target), artifact) in plan.iter().zip(ready) {
         let Assembled {
+            runtime_checks: _,
             pal_fields,
             plan,
             roots,
@@ -1816,7 +1855,8 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}, {}}}",
+            "{{{}{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}, {}}}",
+            crate::trust::solver_field(&proof),
             std_root_field(std_used.as_deref()),
             release,
             parse_us,
@@ -1833,9 +1873,14 @@ fn cmd_ws_build(args: &[String]) {
             .map(|q| format!(" {q}"))
             .unwrap_or_default();
         println!(
-            "WS BUILT {} artifact(s) in {}µs (PROVEN{}):",
+            "WS BUILT {} artifact(s) in {}µs ({}{}):",
             artifacts.len(),
             total_us,
+            if trust.has_guards() {
+                "RUNTIME CHECKED"
+            } else {
+                "PROVEN"
+            },
             assumed
         );
         for a in &artifacts {

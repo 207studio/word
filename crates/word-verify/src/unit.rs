@@ -113,6 +113,7 @@ impl UnitSelection<'_> {
 }
 
 struct Outcome {
+    runtime_checks: word_hir::RuntimeChecks,
     key: ProofKey,
     cached: bool,
     counts: [usize; 3],
@@ -164,6 +165,7 @@ impl Frozen<'_> {
                     h.finish_hex()
                 });
                 Outcome {
+                    runtime_checks: cx.runtime_checks,
                     key: key.clone(),
                     cached: hits.is_some(),
                     counts,
@@ -310,6 +312,7 @@ impl Verifier<'_> {
         };
         let frozen = &self.frozen;
         let reusable = use_cache
+            && frozen.options.is_default()
             && matches!(frozen.view.program, Cow::Owned(_))
             && !crate::loop_replay::enabled();
         let mut store = reusable
@@ -359,6 +362,7 @@ impl Verifier<'_> {
                     .or_insert(outcome.key.digest);
             }
             self.fallbacks += outcome.fallbacks;
+            report.runtime_checks.extend(outcome.runtime_checks);
             report.proven_obligations += outcome.counts[0];
             report.eliminated_bounds_checks += outcome.counts[1];
             report.eliminated_div_checks += outcome.counts[2];

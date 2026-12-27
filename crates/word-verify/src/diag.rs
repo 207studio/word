@@ -115,6 +115,7 @@ impl Diagnostic {
 
 #[derive(Debug, Clone, Default)]
 pub struct VerifyReport {
+    pub runtime_checks: word_hir::RuntimeChecks,
     pub total_functions: usize,
     pub cached_hits: usize,
     pub fresh_queries: usize,

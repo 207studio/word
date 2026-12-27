@@ -72,6 +72,7 @@ fn usage() {
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
+    eprintln!("  Proof options for verify, build, run and ir: --solver=z3 (fallback on Unknown), --runtime-checks (trap on unproved arithmetic or bounds)");
     eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
@@ -334,11 +335,13 @@ fn report_rejection(
     parse_us: u128,
     verify_us: u128,
     std_used: Option<&str>,
+    proof: &word_verify::ProofOptions,
 ) {
     if format_agent {
         let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            "{{{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+            "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+            trust::solver_field(proof),
             ws::std_root_field(std_used),
             parse_us,
             verify_us,
@@ -518,13 +521,16 @@ fn compiler_main() {
 }
 
 fn cmd_ir(args: &[String]) {
+    let mut proof = word_verify::ProofOptions::default();
     let mut file: Option<String> = None;
     let mut no_opt = false;
     let (args, std_dir) = take_std_flag(args);
     let (args, target) = take_target_flag(&args, false);
 
     for arg in &args {
-        if arg == "--no-opt" {
+        if trust::proof_flag(arg, &mut proof) {
+            continue;
+        } else if arg == "--no-opt" {
             no_opt = true;
         } else if arg.starts_with('-') {
             eprintln!("error: unknown flag '{}' for `ir`", arg);
@@ -550,6 +556,7 @@ fn cmd_ir(args: &[String]) {
 
     let checked = check_single(
         single::inspect(single::Request {
+            proof: proof.clone(),
             file: &file,
             target: &target,
             std_dir: std_dir.as_deref(),
@@ -558,8 +565,13 @@ fn cmd_ir(args: &[String]) {
             artifact: ArtifactKind::build(&target, false),
         }),
         false,
+        &proof,
     );
     let unit = checked.unit;
+    checked
+        .trust
+        .with_proof(&proof, unit.runtime_checks.len())
+        .print_proof(&proof, false);
     let opt = if no_opt {
         word_ir_lower::OptLevel::Fast
     } else {
@@ -1046,6 +1058,7 @@ fn cmd_inspect(args: &[String]) {
 fn check_single(
     result: Result<single::Checked, single::Failure>,
     format_agent: bool,
+    proof: &word_verify::ProofOptions,
 ) -> single::Checked {
     match result {
         Ok(c) => c,
@@ -1066,6 +1079,7 @@ fn check_single(
                 parse_us,
                 verify_us,
                 std_used.as_deref(),
+                proof,
             );
             process::exit(if has_cap { 3 } else { 1 });
         }
@@ -1073,6 +1087,7 @@ fn check_single(
 }
 
 fn cmd_single_file(cmd: &str, args: &[String]) {
+    let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut file: Option<String> = None;
     let mut format_agent = false;
@@ -1143,7 +1158,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         } else if arg == "--jobs" {
             i += 1;
             jobs = ws::parse_jobs(args.get(i).map_or("", String::as_str), agent_fmt_early);
-        } else if arg == "--no-cache" {
+        } else if arg == "--no-cache" || trust::proof_flag(arg, &mut proof) {
             use_cache = false;
         } else if cmd == "run" && arg == "--interp" {
             interp = true;
@@ -1324,7 +1339,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    if cmd == "run" && !target_explicit && !interp {
+    if matches!(cmd, "build" | "run") && !target_explicit && !interp {
         if let Some(host) = link::host_target() {
             target = host.to_string();
         }
@@ -1340,7 +1355,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             None,
             None,
             &format!(
-                "`wordc run` requires a matching linux-x64, linux-arm64 or macos-arm64 host (got '{}')",
+                "`wordc run` requires a matching linux-x64, linux-arm64, macos-arm64 or windows-x64 host (got '{}')",
                 target
             ),
             Some(&format!(
@@ -1402,6 +1417,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
 
     let t0 = Instant::now();
     let request = single::Request {
+        proof,
         file: &file,
         target: &target,
         std_dir: std_dir.as_deref(),
@@ -1422,7 +1438,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             _ => ArtifactKind::Executable,
         },
     };
-    let checked = check_single(single::check_input(&request, None), format_agent);
+    let checked = check_single(
+        single::check_input(&request, None),
+        format_agent,
+        &request.proof,
+    );
     let single::Checked {
         mut unit,
         source_map,
@@ -1433,13 +1453,16 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         verify_us,
         trust,
     } = checked;
+    let trust = trust.with_proof(&request.proof, unit.runtime_checks.len());
+    let solver_field = trust::solver_field(&request.proof);
 
     if cmd == "verify" {
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{{}\"ok\": true, \"status\": \"proven\", \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{solver_field}{}\"ok\": true, \"status\": {}, \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
+                json_str(trust.status()),
                 json_str(&target),
                 report.total_functions,
                 report.cached_hits,
@@ -1475,6 +1498,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
     let link_build =
         cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;
+    if cmd == "run" && (interp || format_agent) {
+        trust.print_proof(&request.proof, format_agent);
+    }
     if interp {
         run::interpret(
             &unit,
@@ -1580,7 +1606,11 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 process::exit(4);
             }
         };
-        let file_name = if link_native { "prog.o" } else { "prog.elf" };
+        let file_name = match target.as_str() {
+            "macos-arm64" => "prog.o",
+            "windows-x64" => "prog.exe",
+            _ => "prog.elf",
+        };
         let mut bin = match dir.write_executable(file_name, &compiled_bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -1752,7 +1782,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{}{debug_field}{size_fields}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{solver_field}{}{debug_field}{size_fields}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 release,
                 json_str(&target),
@@ -1807,16 +1837,24 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                     .map(|q| format!(" ({q})"))
                     .unwrap_or_default();
                 eprintln!(
-                    "[wordc] verified+compiled{} [{}] in {}µs ({}B {}, 0 bounds checks) | exit={}",
+                    "[wordc] {}+compiled{} [{}] in {}µs ({}B {}, {} runtime checks) | exit={}",
+                    if trust.has_guards() {
+                        "runtime-checked"
+                    } else {
+                        "verified"
+                    },
                     assumed,
                     target,
                     total_us,
                     out_bytes,
                     if link_native {
                         "Mach-O object + cc"
+                    } else if target == "windows-x64" {
+                        "PE64"
                     } else {
                         "W^X ELF64"
                     },
+                    unit.runtime_checks.len(),
                     code
                 );
             }

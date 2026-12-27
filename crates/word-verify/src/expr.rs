@@ -77,6 +77,7 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
     ) -> ExprInfo {
         let mut info = self.verify_expr_kind(f, expr, st);
+        info.hir_id = self.facts.expr_id(expr.span);
         info.hir_ty = self.facts.expr.map(|e| e.ty.clone());
         if info.ty.as_ref().is_some_and(Type::is_float) {
             info.lin = None;
@@ -826,7 +827,8 @@ impl<'a> UnitCx<'_, 'a> {
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
                         Formula::lt(idx_e, LinExpr::constant(n as i128)),
                     ]);
-                    if self.check_obligation(
+                    if self.check_executable(
+                        crate::hir_view::CheckAt::Index,
                         f,
                         st,
                         &bounds_goal,
@@ -941,7 +943,8 @@ impl<'a> UnitCx<'_, 'a> {
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
                         Formula::lt(idx_e, slen),
                     ]);
-                    if self.check_obligation(
+                    if self.check_executable(
+                        crate::hir_view::CheckAt::Index,
                         f,
                         st,
                         &bounds_goal,
@@ -1027,7 +1030,9 @@ impl<'a> UnitCx<'_, 'a> {
             let ri = self.with_expr(crate::hir_view::child(parent, 1), |cx| {
                 cx.verify_expr_info(f, r_expr, st)
             });
-            acc = self.verify_binop_evaluated(f, st, op, node, (acc, l_expr), (ri, r_expr));
+            acc = self.with_expr(parent, |cx| {
+                cx.verify_binop_evaluated(f, st, op, node, (acc, l_expr), (ri, r_expr))
+            });
             acc.hir_ty = parent.map(|e| e.ty.clone());
         }
         acc

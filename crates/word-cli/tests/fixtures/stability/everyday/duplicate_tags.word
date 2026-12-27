@@ -1,0 +1,28 @@
+fn first_repeat(view tags: Slice<i64>) -> i64
+    ens -1 <= ret && ret < tags.len
+{
+    let i = 0;
+    while i < tags.len
+        inv 0 <= i && i <= tags.len
+        dec tags.len - i
+    {
+        let j = 0;
+        while j < i
+            inv 0 <= j && j <= i
+            dec i - j
+        {
+            if tags[j] == tags[i] { ret i; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret -1;
+}
+
+fn main() -> i64 {
+    let tags: [i64; 6] = [11, 90, 37, 90, 11, 11];
+    if first_repeat(slice.from_array(tags, 0, 6)) != 3 { ret 1; }
+    if first_repeat(slice.from_array(tags, 0, 3)) != -1 { ret 2; }
+    if first_repeat(slice.from_array(tags, 4, 2)) != 1 { ret 3; }
+    ret 0;
+}

@@ -60,6 +60,7 @@ fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, sin
     }
     let checked = single::check_input(
         &single::Request {
+            proof: Default::default(),
             file: out,
             target,
             std_dir: None,

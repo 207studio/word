@@ -2,6 +2,7 @@ use super::*;
 use std::ops::Deref;
 
 pub(crate) struct UnitCx<'s, 'p> {
+    pub(crate) runtime_checks: word_hir::RuntimeChecks,
     pub(crate) frozen: &'s Frozen<'p>,
     pub(crate) fresh_queries: std::rc::Rc<std::cell::Cell<usize>>,
     pub(crate) accepted_plans: Vec<String>,
@@ -35,6 +36,7 @@ impl<'s, 'p> UnitCx<'s, 'p> {
     pub(crate) fn new(frozen: &'s Frozen<'p>) -> Self {
         Self {
             frozen,
+            runtime_checks: Default::default(),
             fresh_queries: Default::default(),
             accepted_plans: Vec::new(),
             discovery: Default::default(),

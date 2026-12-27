@@ -1,6 +1,6 @@
 use crate::array_ssa::{element_key, source_name, written_marker};
 use crate::cap::fn_canonical_key;
-use crate::confirm::{model_satisfies, replay, Candidate, Model, WitnessClass};
+use crate::confirm::{replay, Candidate, Model, WitnessClass};
 use crate::content::ENTRY_ONLY;
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
@@ -15,11 +15,18 @@ pub(crate) use word_verify_logic::prove::{bool_equality, comparison, formula_siz
 
 fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
     let mut out = Vec::new();
+    let binding = |name: &str| {
+        st.active_loop_invs
+            .last()
+            .and_then(|frame| frame.header.get(name))
+            .cloned()
+            .unwrap_or_else(|| st.current_ssa(name))
+    };
     for p in &f.params {
         if out.len() >= 8 {
             break;
         }
-        let ssa = st.current_ssa(&p.name);
+        let ssa = binding(&p.name);
         if let Some((lo, hi)) =
             crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&ssa))
         {
@@ -29,7 +36,7 @@ fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
         }
         if matches!(p.ty, Type::Slice(_)) {
             let len_key = format!("{}.len", p.name);
-            let len_ssa = st.current_ssa(&len_key);
+            let len_ssa = binding(&len_key);
             if let Some((lo, hi)) =
                 crate::interval::extract_lin_bounds(&st.path_conds, &LinExpr::var(&len_ssa))
             {
@@ -59,6 +66,7 @@ fn source_model(
     f: &FnDecl,
     st: &VerifyState,
     model: Model,
+    loop_model: bool,
     entry_copy: impl Fn(&Param) -> bool,
 ) -> Model {
     let mut clean = Model::new();
@@ -69,14 +77,30 @@ fn source_model(
             }
         }
     }
-    for (src_name, ssa_name) in &st.ssa_map {
+    let bindings = st
+        .active_loop_invs
+        .last()
+        .map_or(&st.ssa_map, |frame| &frame.header);
+    for (src_name, ssa_name) in bindings {
         let root = src_name.split('.').next().unwrap_or(src_name);
         let entry = f.params.iter().any(|p| {
             p.name == root
-                && (entry_copy(p)
+                && (model.contains_key(src_name)
+                    || entry_copy(p)
                     || p.ownership == Ownership::Inout && crate::array_ssa::is_element(src_name))
         });
-        let source = if entry { src_name } else { ssa_name };
+        if loop_model && entry && src_name != ssa_name {
+            let name = source_name(src_name);
+            clean.remove(&name);
+            if let Some(&initial) = model.get(src_name) {
+                clean.insert(format!("old({name})"), initial);
+            }
+        }
+        let source = if entry && !loop_model {
+            src_name
+        } else {
+            ssa_name
+        };
         if let Some(&v) = model.get(source) {
             clean.insert(source_name(src_name), v);
         }
@@ -128,19 +152,21 @@ impl<'a> UnitCx<'_, 'a> {
             guards: &st.witness_guards,
             goal,
         };
-        if !st.active_loop_invs.is_empty() {
-            let refuted = model_satisfies(candidate);
-            return (
-                crate::DiagCause::InsufficientInvariant,
-                (!refuted).then_some(model),
-            );
-        }
         let witness = if self.unmodeled_assumption {
             WitnessClass::Unconfirmed
         } else {
             replay(candidate)
         };
         match witness {
+            WitnessClass::Loop(model) => (crate::DiagCause::InsufficientInvariant, Some(model)),
+            WitnessClass::Real(model) | WitnessClass::Contract(model)
+                if !st.active_loop_invs.is_empty() =>
+            {
+                (crate::DiagCause::InsufficientInvariant, Some(model))
+            }
+            WitnessClass::Unconfirmed if !st.active_loop_invs.is_empty() => {
+                (crate::DiagCause::InsufficientInvariant, None)
+            }
             WitnessClass::Real(model) => (crate::DiagCause::RealCounterexample, Some(model)),
             WitnessClass::Contract(model) => {
                 (crate::DiagCause::ContractCounterexample, Some(model))
@@ -155,6 +181,28 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
         goal: &Formula,
         obligation: Obligation<'_>,
+    ) -> bool {
+        self.check_with_fallback(f, st, goal, obligation, None)
+    }
+
+    pub(crate) fn check_executable(
+        &mut self,
+        site: crate::hir_view::CheckAt,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        goal: &Formula,
+        obligation: Obligation<'_>,
+    ) -> bool {
+        self.check_with_fallback(f, st, goal, obligation, Some(site))
+    }
+
+    fn check_with_fallback(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        goal: &Formula,
+        obligation: Obligation<'_>,
+        site: Option<crate::hir_view::CheckAt>,
     ) -> bool {
         let Obligation {
             code,
@@ -186,14 +234,31 @@ impl<'a> UnitCx<'_, 'a> {
                 st.proven_obligations += 1;
                 true
             }
+            Err(_) if site.is_some_and(|at| self.defer_check(at, span)) => false,
             Err(ProveErr::Counterexample(raw_model)) => {
                 let (cause, model) = self.classify_model(f, st, goal, raw_model);
                 let clean_ce = model.map(|m| {
-                    source_model(f, st, m, |p| {
-                        code == "E_POSTCOND_FAIL" && self.copies_aggregate(p.ownership, &p.ty)
-                    })
+                    source_model(
+                        f,
+                        st,
+                        m,
+                        cause == crate::DiagCause::InsufficientInvariant,
+                        |p| code == "E_POSTCOND_FAIL" && self.copies_aggregate(p.ownership, &p.ty),
+                    )
                 });
                 let (message, hint) = match cause {
+                    crate::DiagCause::InsufficientInvariant if clean_ce.is_none() => (
+                        format!("unconfirmed: {msg} ({UNCONFIRMED_REASON})"),
+                        hint.to_string(),
+                    ),
+                    crate::DiagCause::InsufficientInvariant if st.active_loop_invs.is_empty() => (
+                        format!("{msg} (loop-exit model, reachability unconfirmed)"),
+                        "strengthen the loop invariant to establish the required fact after the loop".to_string(),
+                    ),
+                    crate::DiagCause::InsufficientInvariant => (
+                        format!("{msg} (loop-head model, reachability unconfirmed)"),
+                        hint.to_string(),
+                    ),
                     crate::DiagCause::UnconfirmedCounterexample => (
                         format!("unconfirmed: {} ({})", msg, UNCONFIRMED_REASON),
                         UNCONFIRMED_HINT.to_string(),

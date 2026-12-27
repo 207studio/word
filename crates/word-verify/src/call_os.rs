@@ -5,6 +5,14 @@ use crate::UnitCx;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
+#[derive(Clone, Copy)]
+enum OutputArg {
+    Printable,
+    Integer,
+    Bytes,
+    Raw,
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn judge_io_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
@@ -16,75 +24,71 @@ impl<'a> UnitCx<'_, 'a> {
             ..
         } = *cx;
         self.require_effect(f, "io", callee, &expr.span);
-        if matches!(callee, "io.print" | "io.println") {
-            if !cx.type_args.is_empty() || args.len() > 1 || args.is_empty() && callee == "io.print"
-            {
-                self.emit_fn_diag(
-                    f,
-                    "E_ARITY_MISMATCH",
-                    &expr.span,
-                    format!("invalid arguments to `{callee}`"),
-                    None,
-                    "pass one printable value or use io.println()".into(),
-                );
-            }
-            if let Some((arg, info)) = args.first().zip(arg_infos.first()) {
-                if let Some(ty) = self.known_type(f, info, arg) {
-                    let accepted = ty.is_numeric()
-                        || ty == Type::Bool
-                        || matches!(&ty, Type::Slice(elem) if **elem == Type::U8)
-                        || matches!(&ty, Type::Enum(name) if self.enums.get(name).is_some_and(|variants| variants.values().all(|v| v.payload.is_none())));
-                    if !accepted {
-                        self.type_mismatch(
-                            f,
-                            &arg.span,
-                            format!("cannot print a value of type `{}`", ty.display()),
-                        );
-                    }
-                }
-            }
+        use OutputArg::*;
+        let signature: Option<&[OutputArg]> = match (callee, args.len()) {
+            ("io.println", 0) => Some(&[]),
+            ("io.print" | "io.println" | "io.write", 1) => Some(&[Printable]),
+            ("io.print_i64", 1) => Some(&[Integer]),
+            ("io.write_str" | "io.write_slice", 1) => Some(&[Bytes]),
+            ("io.write_slice", 2) => Some(&[Raw, Bytes]),
+            ("io.write" | "io.write_str", 2) => Some(&[Raw, Raw]),
+            ("io.write", 3) => Some(&[Raw, Raw, Raw]),
+            _ => None,
+        };
+        let wasm_float_output = self.target == "wasm32"
+            && matches!(signature, Some([Printable]))
+            && matches!(arg_infos, [info] if info.ty.as_ref().is_some_and(Type::is_float));
+        if !wasm_float_output {
+            self.check_target(f, callee, &expr.span);
         }
-        if callee == "io.write_slice" {
-            if args.len() != 2 {
-                self.emit_fn_diag(
-                    f,
-                    "E_ARITY_MISMATCH",
-                    &expr.span,
-                    format!(
-                        "`io.write_slice` expects 2 args (fd, slice), got {}",
-                        args.len()
-                    ),
-                    None,
-                    "call `io.write_slice(fd, s)` with an fd and a `Slice<u8>`".to_string(),
-                );
-            } else {
-                if arg_infos[1].is_freed_slice {
+        if let Some(signature) = signature.filter(|_| cx.type_args.is_empty()) {
+            for ((arg, info), kind) in args.iter().zip(arg_infos).zip(signature) {
+                if info.is_freed_slice && matches!(kind, Printable | Bytes) {
                     self.emit_fn_diag(
                         f,
                         "E_USE_AFTER_FREE",
-                        &args[1].span,
+                        &arg.span,
                         format!(
-                            "use-after-free: slice `{}` passed to `io.write_slice` derives from a freed buffer",
-                            args[1].to_source()
+                            "slice `{}` passed to `{callee}` derives from a freed buffer",
+                            arg.to_source()
                         ),
-                        Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                        "call `io.write_slice` before freeing the backing buffer".to_string(),
+                        Some(format!("backing buffer of `{}` live", arg.to_source())),
+                        format!("call `{callee}` before freeing the backing buffer"),
                     );
                 }
-                if !matches!(arg_infos[1].ty, Some(Type::Slice(_)))
-                    && !matches!(args[1].kind, ExprKind::Str(_))
-                {
-                    self.emit_fn_diag(
+                let Some(ty) = self.known_type(f, info, arg) else {
+                    continue;
+                };
+                let bytes = matches!(&ty, Type::Slice(elem) if **elem == Type::U8);
+                let integer = ty.is_integer()
+                    || ty == Type::Bool
+                    || matches!(&ty, Type::Enum(name) if self.enums.get(name).is_some_and(|variants| variants.values().all(|v| v.payload.is_none())));
+                let accepted = match kind {
+                    Printable => integer || ty.is_float() || bytes,
+                    Integer => integer,
+                    Bytes => bytes,
+                    Raw => ty.is_integer(),
+                };
+                if !accepted {
+                    self.type_mismatch(
                         f,
-                        "E_TYPE_MISMATCH",
-                        &args[1].span,
-                        "`io.write_slice` second argument must be a `Slice<u8>`".to_string(),
-                        None,
-                        "pass a `Slice<u8>` (e.g. `slice.from_str(...)` or `slice.from_buf(...)`)"
-                            .to_string(),
+                        &arg.span,
+                        format!(
+                            "`{callee}` cannot print a value of type `{}` here",
+                            ty.display()
+                        ),
                     );
                 }
             }
+        } else {
+            self.emit_fn_diag(
+                f,
+                "E_ARITY_MISMATCH",
+                &expr.span,
+                format!("invalid arguments to `{callee}`"),
+                None,
+                "check the output intrinsic's argument count and omit type arguments".into(),
+            );
         }
         let r = st.fresh_input("io");
         st.assume_i64_range(&r);

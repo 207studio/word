@@ -1,6 +1,6 @@
 mod usage;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 use word_ast::{
@@ -18,7 +18,6 @@ use crate::walk::{Slot, Typed, Walked};
 #[derive(Default)]
 pub(crate) struct Closures {
     plans: HashMap<String, HashMap<Vec<u32>, ClosurePlan>>,
-    drops: Option<word_ast::DropInfo>,
     bodies: HashMap<String, (StaticArg, Rc<Body>)>,
     pub instances: HashMap<String, Specialization>,
     pub owners: BTreeMap<String, (String, Vec<usize>)>,
@@ -27,11 +26,8 @@ pub(crate) struct Closures {
 }
 
 impl Closures {
-    pub fn new(plans: Elaboration, program: &word_ast::Program) -> Self {
+    pub fn new(plans: Elaboration) -> Self {
         let mut result = Self::default();
-        if !plans.closures.is_empty() {
-            result.drops = Some(word_ast::DropInfo::new(program));
-        }
         for (key, plan) in plans.closures {
             result
                 .plans
@@ -265,16 +261,6 @@ impl Mono<'_> {
         Ok(sig)
     }
 
-    fn capture_copy(&self, ty: &Type) -> bool {
-        self.is_concrete_copy(
-            ty,
-            &self.crate_name,
-            &mut HashSet::new(),
-            &mut HashMap::new(),
-            0,
-        )
-    }
-
     fn enqueue_body(&mut self, argument: &StaticArg, body: Body) -> Result<(), String> {
         let decl = &body.decl;
         if self.probes.active {
@@ -353,7 +339,7 @@ impl Mono<'_> {
         for capture in &mut captures {
             let raw_ty = capture.ty.clone();
             capture.ty = self.concrete_here(&capture.ty)?;
-            let copy = self.capture_copy(&capture.ty) && !capture.ty.is_linear();
+            let copy = self.is_concrete_copy(&capture.ty);
             let usage = usage.access(capture, copy);
             let writes = capture.mode == CaptureMode::Unique || usage == Some(Ownership::Inout);
             let consumes = !copy && usage == Some(Ownership::Own);
@@ -399,16 +385,15 @@ impl Mono<'_> {
                 Ownership::View
             };
             if capture.mode == CaptureMode::Move && !copy {
-                if let Some(info) = &self.closures.drops {
-                    let needed = info
-                        .effects(&raw_ty)
-                        .into_iter()
-                        .chain(info.effects(&capture.ty));
-                    if access == Ownership::Own {
-                        effects.extend(needed);
-                    } else {
-                        drops.extend(needed);
-                    }
+                let info = self.drop_info();
+                let needed = info
+                    .effects(&raw_ty)
+                    .into_iter()
+                    .chain(info.effects(&capture.ty));
+                if access == Ownership::Own {
+                    effects.extend(needed);
+                } else {
+                    drops.extend(needed);
                 }
             }
             let name = format!("__capture_{}", environment.len());

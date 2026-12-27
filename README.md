@@ -31,13 +31,36 @@ Not proven, and therefore trusted:
 
 Functional correctness is only as strong as the contracts you write. Properties that no contract states, and everything behind the trusted boundary, still need testing. The compiler itself is covered by over 1,000 unit and integration tests (`cargo test --workspace`) and a differential fuzzer.
 
-A successful `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `stack_bound`, `rt.trap` and `unverified_generic`. An empty array still assumes a correct compiler and host environment.
+A successful default `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `stack_bound`, `rt.trap` and `unverified_generic`. The optional proof settings can add `runtime_check` and `z3`. An empty array still assumes a correct compiler and host environment.
 
 The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated.
+
+Witness replay checks the active path, type ranges and invariants. For an `insufficient_invariant` diagnostic, a displayed model satisfies the assumptions at the loop header or exit. Its reachability from the function entry is unconfirmed. If a parameter changes before the loop, the model shows its entry value as `old(i)` and its loop value as `i`. The verifier withholds a candidate that fails replay.
+
+### Optional proof settings
+
+By default, WORD requires static proof and uses only the built-in solver. The following options apply to `verify`, `build`, `run`, `ir` and the workspace commands `ws verify`, `ws build` and `ws run`. Both options disable cache reuse for the invocation.
+
+- `--solver=z3` tries the installed `z3` on `PATH` when the built-in solver returns unknown. Only a successful `unsat` answer to the assumptions and negated goal proves the obligation. An unavailable solver, a timeout, malformed output, `unknown` or `sat` leaves it unproved. Agent JSON records the query counts in `solver_fallback` and includes `z3` in `trust_assumptions` when a proof used Z3.
+- `--runtime-checks` permits explicit traps for unproved executable integer addition, subtraction, multiplication, negation, division, remainder, shift counts, narrowing conversions and array or slice accesses. A failing check stops execution before a bad access or conversion. Verification reports `runtime_checked` and adds `runtime_check` to `trust_assumptions` when any checks are needed. The `runtime_checks` field counts check sites in the selected unit. For linked programs, `crate_runtime_checks` also reports sites from the separate crate checks, including code omitted by reachability analysis. Contracts, effects, ownership, ghost code and out-of-range literals still require static validation.
+
+When both options are present, the solver fallback runs first. For `run --format=agent` with proof options, the proof report goes to stderr so the program owns stdout.
 
 To cross-check the solver, build `smt_oracle` and `wordc` in the same directory and run `python3 tools/smt_z3_check.py --oracle /path/to/smt_oracle --queries 1000 --require-z3`. Linear queries exercise the solver directly. For nonlinear integer arithmetic, array reads after writes and bitwise operations, the driver also checks each generated WORD obligation with the verifier. The corpus covers selected identities and counterexamples in these theories.
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
+
+### Match alternatives
+
+An unparenthesized `|` separates alternatives in a match pattern. The scrutinee runs once. Each alternative must satisfy the arm's proof and ownership checks. Duplicate patterns and arms after `_` are errors. Use separate arms to bind named enum payloads. Alternatives can discard payloads with `_`.
+
+```word
+fn classify(n: i64) -> i64 {
+    ret match n { 1 | 2 => 10, 3 | 4 | 5 => 20, _ => 0 };
+}
+```
+
+`classify(1)` returns 10. In an expression, `|` is still bitwise OR, so `classify(1 | 2)` returns 20.
 
 ### Ghost collections and permutation
 
@@ -275,7 +298,7 @@ RUSTFLAGS="-D warnings" cargo build --release --bin wordc
 ./target/release/wordc run examples/v2_1_showcase.word
 ./target/release/wordc run examples/http_loopback_demo.word
 
-./target/release/wordc build selfhost/wordc_bootstrap.word --release -o /tmp/wordc_s1
+./target/release/wordc build selfhost/wordc_bootstrap.word --target=linux-x64 --release -o /tmp/wordc_s1
 
 ./target/release/wordc ws verify std/word-std
 ./target/release/wordc ws audit std/word-std
@@ -287,7 +310,7 @@ RUSTFLAGS="-D warnings" cargo build --release --bin wordc
 python3 tools/diff_fuzz.py --cases=100 --mutations=60 --seed=2026
 ```
 
-`wordc run` selects the native target on Linux x64, Linux ARM64 and macOS ARM64. On Windows x64, use `wordc build --target=windows-x64 -o app.exe` with the source path and run the executable directly. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
+`wordc build` and `wordc run` select the native target on Linux x64, Linux ARM64, macOS ARM64 and Windows x64. Pass `--target=<target>` to build for another platform. Run `wordc --help` for the full command list, including `ir`, `fmt`, `inspect`, `parallel-check`, `parallel-merge` and `run --interp`. `wordc ws audit` exits with code 3 when a crate exceeds its capability budget.
 
 `wordc ws parallel-merge base a b -o out` verifies a staged sibling directory before publishing. A conflict or verification failure leaves `out` untouched. Use a dedicated output directory. A successful merge replaces its contents, including any old auxiliary files. Existing workspaces with unrelated WORD sources are protected.
 
@@ -295,13 +318,17 @@ Replacing an existing directory first saves a recovery copy of its files. Reserv
 
 `wordc inspect examples/collections_test.word --std=std/word-std --format=agent` lists the declaring program's contracts, including private functions. Omit `--std` to use standard library discovery. Single-file builds with standard library imports lower the same typed HIR that the verifier checked.
 
+For a standalone compiler, pass `--std=DIR` or set `WORD_STD` to the `word-std` workspace. Workspace commands also take `--pal=DIR` and `--ui=DIR`, with `WORD_PAL` and `WORD_UI` as defaults. Explicit paths take precedence over the environment. The compiler next checks `std/` beside the executable. For a `bin/wordc` installation it also checks `std/`, `share/word/std/` and `share/word/` under the installation prefix. Finally it looks for kits near the input workspace or beside the selected standard library. A different crate that shadows a canonical kit remains an error.
+
 In `std_collections`, a `HashMap` has no stable iteration order. Removing a key moves the final dense entry into the vacated index and updates its slot. Reacquire indices for `map_key_at` and `map_val_at` after deletion. The operation takes expected constant time for fixed-size keys with well-distributed hashes. Long collision chains can take linear time, and hashing a string costs time proportional to its length.
 
-The free functions `map_insert` and `map_get` scan the dense entries in linear time. This lets the verifier track key and value updates for 64-bit integer pairs without assuming that hash probes locate every stored key. Use the `HashMap.insert` and `HashMap.get` methods or the specialized integer helpers for indexed access.
+The generic methods `m.insert(k, v)` and `m.get(k)` forward to `map_insert` and `map_get`. Both forms scan dense entries in linear time and share the same proof model for 64-bit integer pairs. This avoids assuming that a hash probe locates every stored key. For indexed access, use the specialized helpers such as `m.insert_i64(k, v)` and `m.get_i64(k)`. Vector methods `push`, `get` and `pop` share the sequence model of the corresponding free functions.
 
 For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. Equal keys must produce the same hash. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
 
-### Float output
+### Output
+
+`io.print`, `io.println` and single-argument `io.write` accept integer and floating-point scalars, booleans, byte slices and owned strings. Unsigned 64-bit values print in decimal through `18446744073709551615`. Booleans print as `1` and `0`. Use `io.println()` for a line break.
 
 `io.print`, `io.println`, `std_fmt::write_f32`, `std_fmt::write_f64` and `format_into` share the decimal conversion code. Special values render as `-0.0`, `0.0`, `NaN`, `inf` and `-inf`. The [formatting examples](examples/fmt_test.word) include subnormal values and mixed argument types.
 

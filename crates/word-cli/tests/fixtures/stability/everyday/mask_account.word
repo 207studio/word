@@ -1,0 +1,24 @@
+fn hide_prefix(inout digits: Slice<u8>)
+    ens forall j in 0..digits.len - 4 => digits[j] == 42
+    eff { mem }
+{
+    let i = 0;
+    while i < digits.len - 4
+        inv 0 <= i && i <= digits.len
+        inv forall j in 0..i => digits[j] == 42
+        dec digits.len - i
+    {
+        digits[i] = 42;
+        i = i + 1;
+    }
+}
+
+fn main() -> i64 eff { mem } {
+    let line: [u8; 8] = [35, 49, 50, 51, 52, 53, 54, 33];
+    let account = slice.from_array(line, 1, 6);
+    hide_prefix(account);
+    if !(line[0] == 35 && line[7] == 33) { ret 1; }
+    if !(line[1] == 42 && line[2] == 42) { ret 2; }
+    if !(line[3] == 51 && line[4] == 52 && line[5] == 53 && line[6] == 54) { ret 3; }
+    ret 0;
+}

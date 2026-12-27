@@ -102,6 +102,32 @@ pub(crate) fn is_membership(e: &Expr) -> bool {
 }
 
 impl UnitCx<'_, '_> {
+    fn map_domain(&self, st: &VerifyState, version: &str) -> String {
+        let key = Column::Present.key(version);
+        if let Some(domain) = st.content.get(&key) {
+            return domain.clone();
+        }
+        let empty = Formula::eq(LinExpr::var(version), LinExpr::constant(0));
+        if self.prove(&st.path_conds, &empty).is_ok() {
+            return "$empty_domain".into();
+        }
+        key
+    }
+
+    fn map_read(&self, st: &VerifyState, mut array: String, key: LinExpr) -> LinExpr {
+        while let Some((base, written, value)) = self.theory.borrow().last_store(&array) {
+            if written == key {
+                return value;
+            }
+            let distinct = Formula::ne(written, key.clone());
+            if self.prove(&st.path_conds, &distinct).is_err() {
+                break;
+            }
+            array = base;
+        }
+        self.select(&array, key)
+    }
+
     pub(crate) fn content_lin(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<LinExpr> {
         if let Some(value) = self.ghost_read(e, st, subst) {
             return Some(value);
@@ -133,8 +159,14 @@ impl UnitCx<'_, '_> {
             };
             self.prove(&st.path_conds, &bounds.contains(i.clone()))
                 .ok()?;
+            return Some(self.select(&column.array(st, &version), i));
         }
-        Some(self.select(&column.array(st, &version), i))
+        let array = if column == Column::Present {
+            self.map_domain(st, &version)
+        } else {
+            column.array(st, &version)
+        };
+        Some(self.map_read(st, array, i))
     }
 
     fn projects_buffer_element(&self, sig: &FnDecl, suffix: &str, depth: usize) -> Option<()> {
@@ -205,6 +237,44 @@ impl UnitCx<'_, '_> {
         }
     }
 
+    fn collection_operation(&self, f: &FnDecl) -> Option<Operation> {
+        let direct = |sig| {
+            self.vector_operation(sig)
+                .or_else(|| self.table_operation(sig))
+        };
+        if f.crate_name != "std-collections" || f.method_name.is_none() {
+            return direct(f);
+        }
+        let [stmt] = f.body.as_slice() else {
+            return None;
+        };
+        let call = match &stmt.kind {
+            StmtKind::Return(e) => e,
+            StmtKind::Expr(e) if f.ret_ty == Type::Unit => e,
+            _ => return None,
+        };
+        let ExprKind::Call { args, .. } = &call.kind else {
+            return None;
+        };
+        let target = self.resolve_call_sig(f, call)?;
+        if target.ret_ty != f.ret_ty
+            || target.ret_ownership != f.ret_ownership
+            || args.len() != f.params.len()
+            || target.params.len() != f.params.len()
+            || !f
+                .params
+                .iter()
+                .zip(args)
+                .zip(&target.params)
+                .all(|((p, a), q)| {
+                    vector::var(a, &p.name) && p.ty == q.ty && p.ownership == q.ownership
+                })
+        {
+            return None;
+        }
+        direct(&target)
+    }
+
     pub(crate) fn model_collection_call(
         &self,
         call: &UserCall<'_>,
@@ -220,8 +290,7 @@ impl UnitCx<'_, '_> {
         let Some(operation) = raw
             .as_ref()
             .and_then(|ty| self.buffer_operation(call.sig, ty))
-            .or_else(|| self.vector_operation(call.sig))
-            .or_else(|| self.table_operation(call.sig))
+            .or_else(|| self.collection_operation(call.sig))
         else {
             return;
         };
@@ -300,13 +369,30 @@ impl UnitCx<'_, '_> {
             }
             Insert | Find => {
                 let Some(key) = arg(1) else { return };
-                let domain = Column::Present.array(st, before);
-                let present = Formula::eq(self.select(&domain, key.clone()), LinExpr::constant(1));
+                let domain = self.map_domain(st, before);
+                let has = self.map_read(st, domain.clone(), key.clone());
+                let present = Formula::eq(has, LinExpr::constant(1));
                 st.path_conds.push(Formula::Or(vec![
-                    Formula::gt(length, LinExpr::constant(0)),
+                    Formula::gt(length.clone(), LinExpr::constant(0)),
                     Formula::negation(present.clone()),
                 ]));
-                self.option_result(st, &call.sig.ret_ty, ret, present, select(key.clone()));
+                if operation == Insert {
+                    let Some(grown) = length.checked_add(&LinExpr::constant(1)) else {
+                        return;
+                    };
+                    st.path_conds.push(Formula::Or(vec![
+                        Formula::And(vec![
+                            present.clone(),
+                            Formula::eq(LinExpr::var(after), length),
+                        ]),
+                        Formula::And(vec![
+                            Formula::negation(present.clone()),
+                            Formula::eq(LinExpr::var(after), grown),
+                        ]),
+                    ]));
+                }
+                let previous = self.map_read(st, array.clone(), key.clone());
+                self.option_result(st, &call.sig.ret_ty, ret, present, previous);
                 if let Some(value) = arg(2).filter(|_| operation == Insert) {
                     st.content.insert(
                         Column::Present.key(after),

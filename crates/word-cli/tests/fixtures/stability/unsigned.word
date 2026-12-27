@@ -1,0 +1,13 @@
+fn unsigned_id(view text: Slice<u8>) -> u64 {
+    let id: u64 = 14695981039346656037;
+    for i in 0..text.len {
+        id = wrapping_mul(id ^ (text[i] as u64), 1099511628211);
+    }
+    ret id;
+}
+
+fn main() -> i64 eff { io } {
+    io.println(unsigned_id("hello"));
+    io.println(18446744073709551615);
+    ret 0;
+}

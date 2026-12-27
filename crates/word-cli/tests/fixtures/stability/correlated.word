@@ -1,0 +1,13 @@
+fn count(c: bool) -> i64
+    ens ret == 1
+{
+    let n = 0;
+    if c { n = n + 1; }
+    if !c { n = n + 1; }
+    ret n;
+}
+
+fn main() -> i64 {
+    if count(true) != 1 || count(false) != 1 { ret 1; }
+    ret 0;
+}

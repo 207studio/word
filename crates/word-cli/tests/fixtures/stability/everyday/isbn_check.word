@@ -1,0 +1,29 @@
+fn valid_isbn10(view code: Slice<u8>) -> bool {
+    if code.len != 10 { ret false; }
+    let sum = 0;
+    let i = 0;
+    while i < 10
+        inv 0 <= i && i <= 10
+        inv 0 <= sum && sum <= i * 100
+        dec 10 - i
+    {
+        let value = (code[i] as i64) - 48;
+        if i == 9 && code[i] == 88 {
+            value = 10;
+        } else {
+            if value < 0 { ret false; }
+            if value > 9 { ret false; }
+        }
+        sum = sum + value * (10 - i);
+        i = i + 1;
+    }
+    ret sum % 11 == 0;
+}
+
+fn main() -> i64 {
+    if !valid_isbn10(slice.from_str("0306406152")) { ret 1; }
+    if !valid_isbn10(slice.from_str("080442957X")) { ret 2; }
+    if valid_isbn10(slice.from_str("0306406153")) { ret 3; }
+    if valid_isbn10(slice.from_str("X804429570")) { ret 4; }
+    ret 0;
+}

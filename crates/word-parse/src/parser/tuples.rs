@@ -2,14 +2,65 @@ use super::{reject_reserved_ident, Parser, TokenKind};
 use std::collections::HashSet;
 use word_ast::ast::*;
 
-pub(super) struct Pattern {
+struct Pattern {
     expr: Option<Expr>,
     binding: Option<String>,
+    names_payload: bool,
     projections: Vec<Stmt>,
 }
 
+#[derive(Default)]
+struct PatternSet {
+    integers: HashSet<i128>,
+    booleans: HashSet<bool>,
+    wildcard: bool,
+}
+
+impl PatternSet {
+    fn insert(&mut self, pattern: &Pattern, first: bool, more: bool) -> Result<(), &'static str> {
+        if self.wildcard {
+            return Err("unreachable match pattern after wildcard");
+        }
+        let grouped = !first || more;
+        if grouped && pattern.names_payload {
+            return Err("payload bindings are not supported in OR patterns");
+        }
+        let Some(expr) = &pattern.expr else {
+            if !first {
+                return Err("wildcard overlaps earlier alternatives in OR pattern");
+            }
+            self.wildcard = true;
+            return Ok(());
+        };
+        let unique = if let Some(value) = expr.pattern_integer() {
+            self.integers.insert(value)
+        } else {
+            match &expr.kind {
+                ExprKind::Bool(value) => self.booleans.insert(*value),
+                ExprKind::EnumVariant { payload: None, .. }
+                | ExprKind::Float(_)
+                | ExprKind::Var(_) => true,
+                ExprKind::UnOp(UnOp::Neg, value) if matches!(value.kind, ExprKind::Float(_)) => {
+                    true
+                }
+                _ if grouped => return Err("expected a scalar or enum variant in OR pattern"),
+                _ => true,
+            }
+        };
+        unique.then_some(()).ok_or("duplicate match pattern")
+    }
+}
+
 impl Pattern {
-    pub(super) fn binds_move(&self) -> bool {
+    fn expand(mut patterns: Vec<Self>, body: Vec<Stmt>, inout: bool, arms: &mut Vec<MatchArm>) {
+        let last = patterns.pop().unwrap();
+        for pattern in patterns {
+            arms.push(pattern.arm(crate::copy::copy_block(&body), inout));
+        }
+        arms.push(last.arm(body, inout));
+    }
+
+    fn binds_move(&self) -> bool {
         self.binding.as_deref() == Some("move")
             || self
                 .projections
@@ -17,7 +68,7 @@ impl Pattern {
                 .any(|s| matches!(&s.kind, StmtKind::Let {name, ..} if name == "move"))
     }
 
-    pub(super) fn arm(mut self, body: Vec<Stmt>, inout: bool) -> MatchArm {
+    fn arm(mut self, body: Vec<Stmt>, inout: bool) -> MatchArm {
         self.projections.extend(body);
         MatchArm {
             inout,
@@ -132,11 +183,68 @@ impl Parser {
         self.payload_expr(args, span)
     }
 
-    pub(super) fn match_pattern(&mut self, inout: bool) -> Result<Pattern, String> {
+    pub(super) fn match_arms(
+        &mut self,
+        inout: bool,
+        mut parse_body: impl FnMut(&mut Self) -> Result<Vec<Stmt>, String>,
+    ) -> Result<Vec<MatchArm>, String> {
+        const MAX_EXPANDED_PATTERN_TOKENS: usize = 1 << 16;
+        self.expect(TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        let mut seen = PatternSet::default();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let start = self.peek().span;
+            let alternatives = self.match_alternatives(inout, &mut seen)?;
+            self.expect(TokenKind::FatArrow)?;
+            let before = self.pos + self.expanded_pattern_tokens;
+            let body = self.with_move_binding(alternatives[0].binds_move(), &mut parse_body)?;
+            let size = self.pos + self.expanded_pattern_tokens - before;
+            self.expanded_pattern_tokens = self
+                .expanded_pattern_tokens
+                .saturating_add(size.saturating_mul(alternatives.len() - 1));
+            if self.expanded_pattern_tokens > MAX_EXPANDED_PATTERN_TOKENS {
+                return Err(self.pattern_error(start, "expanded match patterns exceed size limit"));
+            }
+            Pattern::expand(alternatives, body, inout, &mut arms);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        self.expect(TokenKind::RBrace)?;
+        Ok(arms)
+    }
+
+    fn match_alternatives(
+        &mut self,
+        inout: bool,
+        seen: &mut PatternSet,
+    ) -> Result<Vec<Pattern>, String> {
+        let mut patterns = Vec::new();
+        loop {
+            let at = self.peek().span;
+            let pattern = self.match_pattern(inout)?;
+            let more = self.peek().kind == TokenKind::Pipe;
+            seen.insert(&pattern, patterns.is_empty(), more)
+                .map_err(|message| self.pattern_error(at, message))?;
+            patterns.push(pattern);
+            if !more {
+                return Ok(patterns);
+            }
+            self.advance();
+        }
+    }
+
+    fn pattern_error(&mut self, span: Span, message: &str) -> String {
+        self.record_failure(span);
+        format!("line {}:{}: {message}", span.line, span.col)
+    }
+
+    fn match_pattern(&mut self, inout: bool) -> Result<Pattern, String> {
         let expr = self.parse_match_pattern()?;
         let mut result = Pattern {
             expr,
             binding: None,
+            names_payload: false,
             projections: Vec::new(),
         };
         if matches!(
@@ -144,7 +252,7 @@ impl Parser {
             Some(ExprKind::EnumVariant { .. })
         ) && self.peek().kind == TokenKind::LParen
         {
-            let (binding, projections) = self.unpack_bindings(
+            let (binding, projections, names_payload) = self.unpack_bindings(
                 true,
                 if inout {
                     Ownership::Inout
@@ -153,6 +261,7 @@ impl Parser {
                 },
             )?;
             result.binding = (binding != "_").then_some(binding);
+            result.names_payload = names_payload;
             result.projections = projections;
         }
         Ok(result)
@@ -162,7 +271,7 @@ impl Parser {
         &mut self,
         pattern: bool,
         ownership: Ownership,
-    ) -> Result<(String, Vec<Stmt>), String> {
+    ) -> Result<(String, Vec<Stmt>, bool), String> {
         let span = self.expect(TokenKind::LParen)?.span;
         let mut names = Vec::new();
         let mut seen = HashSet::new();
@@ -189,7 +298,7 @@ impl Parser {
         let n = names.len();
         if n == 1 {
             if pattern {
-                return Ok((names.remove(0).0, Vec::new()));
+                return Ok((names.remove(0).0, Vec::new(), !seen.is_empty()));
             }
             self.record_failure(span);
             return Err(arity_error(span));
@@ -227,7 +336,7 @@ impl Parser {
                 }
             })
             .collect();
-        Ok((temp, projections))
+        Ok((temp, projections, !seen.is_empty()))
     }
 
     pub(super) fn unpack_let(
@@ -235,7 +344,7 @@ impl Parser {
         span: Span,
         ownership: Ownership,
     ) -> Result<Vec<Stmt>, String> {
-        let (name, projections) = self.unpack_bindings(
+        let (name, projections, _) = self.unpack_bindings(
             false,
             match ownership {
                 Ownership::View | Ownership::Inout => ownership,

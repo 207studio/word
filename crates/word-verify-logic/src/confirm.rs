@@ -19,6 +19,7 @@ pub struct Guard {
 pub enum Term {
     Input,
     Contract,
+    Loop,
     Linear(LinExpr),
     Binary {
         op: BinOp,
@@ -82,7 +83,7 @@ impl Terms {
             }
             Entry::Occupied(mut occupied) => match (occupied.get(), term) {
                 (Slot::Known(_), Term::Input) => {}
-                (Slot::Opaque | Slot::Known(Term::Input | Term::Contract), term) => {
+                (Slot::Opaque | Slot::Known(Term::Input | Term::Contract | Term::Loop), term) => {
                     occupied.insert(Slot::Known(term));
                 }
                 _ => {
@@ -146,13 +147,14 @@ pub struct Candidate<'a> {
 enum Replay {
     Inputs,
     Contracts,
-    LoopModel,
+    All,
 }
 
 struct Exact<'a> {
     candidate: Candidate<'a>,
     replay: Replay,
     read_contract: bool,
+    read_loop: bool,
     values: HashMap<String, Option<i128>>,
     elements: HashMap<(String, i128), i128>,
 }
@@ -163,6 +165,7 @@ impl<'a> Exact<'a> {
             candidate,
             replay,
             read_contract: false,
+            read_loop: false,
             values: HashMap::new(),
             elements: HashMap::new(),
         }
@@ -199,12 +202,8 @@ impl<'a> Exact<'a> {
                 .then(|| self.input(name))
                 .flatten(),
         };
-        let value = match exact {
-            None if self.replay == Replay::LoopModel => self.candidate.model.get(name).copied(),
-            exact => exact,
-        };
-        self.values.insert(name.to_string(), value);
-        value
+        self.values.insert(name.to_string(), exact);
+        exact
     }
 
     fn term(&mut self, name: &str, term: &Term, depth: usize) -> Option<i128> {
@@ -216,6 +215,14 @@ impl<'a> Exact<'a> {
                     None
                 } else {
                     self.input(name)
+                }
+            }
+            Term::Loop => {
+                self.read_loop = true;
+                if self.replay == Replay::All {
+                    self.input(name)
+                } else {
+                    None
                 }
             }
             Term::Linear(lin) => self.lin(lin, depth),
@@ -321,6 +328,7 @@ fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
 pub enum WitnessClass {
     Real(Model),
     Contract(Model),
+    Loop(Model),
     Unconfirmed,
 }
 
@@ -337,7 +345,7 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
     } = candidate;
     let facts = facts.to_vec();
     let assumptions = link_payload_equalities(&facts, goal).unwrap_or(facts);
-    let mut exact = Exact::new(candidate, Replay::Contracts);
+    let mut exact = Exact::new(candidate, Replay::All);
     let assumed = assumptions
         .iter()
         .all(|fact| exact.formula(fact, 0) == Some(true));
@@ -355,16 +363,14 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?))),
     );
-    if !exact.read_contract {
+    if !exact.read_contract && !exact.read_loop {
         return WitnessClass::Real(witness);
     }
-    let mut direct = Exact::new(
-        Candidate {
-            model: &witness,
-            ..candidate
-        },
-        Replay::Inputs,
-    );
+    let projected = Candidate {
+        model: &witness,
+        ..candidate
+    };
+    let mut direct = Exact::new(projected, Replay::Inputs);
     direct.elements = exact.elements;
     if assumptions
         .iter()
@@ -373,14 +379,16 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
         return WitnessClass::Unconfirmed;
     }
     if direct.falsifies(guards, goal) {
-        WitnessClass::Real(witness)
-    } else {
-        WitnessClass::Contract(witness)
+        return WitnessClass::Real(witness);
     }
-}
-
-pub fn model_satisfies(candidate: Candidate<'_>) -> bool {
-    Exact::new(candidate, Replay::LoopModel).formula(candidate.goal, 0) == Some(true)
+    if exact.read_loop {
+        let mut contracts = Exact::new(projected, Replay::Contracts);
+        contracts.elements = direct.elements;
+        if !exact.read_contract || !contracts.falsifies(guards, goal) {
+            return WitnessClass::Loop(witness);
+        }
+    }
+    WitnessClass::Contract(witness)
 }
 
 #[test]

@@ -80,6 +80,7 @@ pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bo
 }
 
 pub fn cmd_ws_run(args: &[String]) {
+    let mut proof = word_verify::ProofOptions::default();
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let (own, rest) = args.split_at(split);
     let program_args = rest.get(1..).unwrap_or_default();
@@ -110,7 +111,7 @@ pub fn cmd_ws_run(args: &[String]) {
             jobs = crate::ws::parse_jobs(j, agent_fmt);
         } else if arg == "--jobs" {
             jobs = crate::ws::parse_jobs(iter.next().unwrap_or_default(), agent_fmt);
-        } else if arg == "--no-cache" {
+        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
             use_cache = false;
         } else if arg == "--format=agent" || arg == "--json" || arg == "--format=human" {
         } else if arg.starts_with('-') || dir.is_some() {
@@ -195,14 +196,15 @@ pub fn cmd_ws_run(args: &[String]) {
         );
     }
     crate::ws::prepare_verification(&mut ws);
-    let scheduler = crate::scheduler::Scheduler::new(jobs);
+    let scheduler = crate::scheduler::Scheduler::new(jobs).with_proof(&proof);
     let summary = verify_workspace_crates(&ws, &closure, target, &scheduler, use_cache);
     if !summary.is_ok() {
         let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
         if agent_fmt {
             let json: Vec<String> = diags.map(diag_to_json).collect();
             println!(
-                "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
+                "{{{}\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
+                crate::trust::solver_field(&proof),
                 json.join(", ")
             );
         } else {
@@ -225,7 +227,9 @@ pub fn cmd_ws_run(args: &[String]) {
             emit_pkg_error(&e, agent_fmt);
             process::exit(2);
         }
-        Err(LinkError::Rejected(diagnostics)) => crate::link::reject_link(&diagnostics, agent_fmt),
+        Err(LinkError::Rejected(diagnostics)) => {
+            crate::link::reject_link(&diagnostics, agent_fmt, &proof)
+        }
     };
     let bytes = match lower_unit(&unit, word_ir_lower::OptLevel::Release)
         .and_then(|(module, _)| compile_module_bytes(&unit, &module))
@@ -238,7 +242,12 @@ pub fn cmd_ws_run(args: &[String]) {
         Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
     };
     let apple = target == "macos-arm64";
-    let written = temp.write_executable(if apple { "prog.o" } else { "prog" }, &bytes);
+    let file_name = match target {
+        "macos-arm64" => "prog.o",
+        "windows-x64" => "prog.exe",
+        _ => "prog",
+    };
+    let written = temp.write_executable(file_name, &bytes);
     let mut exe = match written {
         Ok(p) => p,
         Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
@@ -250,6 +259,13 @@ pub fn cmd_ws_run(args: &[String]) {
             fail(agent_fmt, "E_LINK", &e, Some(LINK_HINT), 4);
         }
         exe = linked;
+    }
+    if !proof.is_default() {
+        crate::trust::Trust::of_crates(&ws, &closure)
+            .with_unverified(&summary.unverified_generics())
+            .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
+            .with_proof(&proof, unit.runtime_checks.len())
+            .print_proof(&proof, agent_fmt);
     }
     let status = Command::new(&exe).args(program_args).status();
     drop(temp);

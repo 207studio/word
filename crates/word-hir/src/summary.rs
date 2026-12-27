@@ -57,6 +57,7 @@ pub struct FnSummary {
     pub replaces_params: BTreeSet<usize>,
     pub param_stores: BTreeMap<(usize, String), BTreeSet<usize>>,
     pub returns_params: BTreeSet<usize>,
+    pub(crate) return_sources: BTreeMap<String, BTreeSet<MemorySource>>,
     pub mutates_params: BTreeSet<usize>,
     pub memory: MemoryFlow,
     pub direct_effects: BTreeSet<String>,
@@ -76,6 +77,9 @@ impl FnSummary {
             self.param_stores.entry(dst).or_default().extend(srcs);
         }
         self.returns_params.extend(facts.ret_params);
+        for (tag, sources) in facts.return_sources {
+            self.return_sources.entry(tag).or_default().extend(sources);
+        }
         self.memory.join(facts.memory);
     }
 
@@ -91,6 +95,7 @@ impl FnSummary {
             unreplaced: BTreeSet::new(),
             param_stores: other.param_stores,
             ret_params: other.returns_params,
+            return_sources: other.return_sources,
             memory: other.memory,
         });
         self.mutates_params.extend(other.mutates_params);
@@ -109,6 +114,7 @@ impl FnSummary {
             replaces_params,
             param_stores,
             returns_params,
+            return_sources,
             mutates_params,
             memory,
             direct_effects,
@@ -165,6 +171,11 @@ impl FnSummary {
             push_usize_set(&mut out, srcs);
         }
         push_usize_set(&mut out, returns_params);
+        push_usize(&mut out, return_sources.len());
+        for (tag, sources) in return_sources {
+            push_str(&mut out, tag);
+            push_sources(&mut out, sources);
+        }
         push_usize_set(&mut out, mutates_params);
         push_memory(&mut out, memory);
         push_str_set(&mut out, direct_effects);
@@ -334,6 +345,15 @@ impl SummaryStore {
                     && f.effects.iter().any(|e| e == "mem" || e == "raw_mem")
                 {
                     sum.memory = opaque_memory(f);
+                    sum.return_sources.insert(
+                        String::new(),
+                        sum.memory
+                            .returns
+                            .iter()
+                            .copied()
+                            .map(MemorySource::Memory)
+                            .collect(),
+                    );
                     for (i, p) in f.params.iter().enumerate() {
                         if matches!(p.ty, Type::I64) {
                             sum.frees_params.insert(i);

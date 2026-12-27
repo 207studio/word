@@ -34,7 +34,30 @@ pub(crate) struct FreeFacts {
     pub unreplaced: Params,
     pub param_stores: BTreeMap<(usize, String), Params>,
     pub ret_params: Params,
+    pub return_sources: BTreeMap<String, BTreeSet<MemorySource>>,
     pub memory: MemoryFlow,
+}
+
+fn variant_paths(variant: &str, payload: &Paths) -> Paths {
+    let mut out = Paths::new();
+    let tag = format!("@{variant}");
+    for (path, atoms) in payload {
+        add_path(&mut out, &prefixed(&tag, path), atoms);
+    }
+    out
+}
+
+fn payload_paths(prov: &Paths, variant: &str) -> Paths {
+    let mut out = Paths::new();
+    let tag = format!("@{variant}");
+    for (path, atoms) in prov {
+        if !path.starts_with('@') {
+            add_path(&mut out, path, &blur(atoms));
+        } else if let Some(rest) = under(path, &tag) {
+            add_path(&mut out, rest, &blur(atoms));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -512,25 +535,66 @@ impl<'a> Scan<'a> {
         hit
     }
 
-    fn discard(&mut self, set: &Atoms, ty: Option<&Type>) {
-        if set.is_empty() || !self.may_drop(ty) {
+    fn drop_sources(&self, paths: &Paths, ty: Option<&Type>) -> Atoms {
+        let mut sources = Atoms::new();
+        for (path, atoms) in paths {
+            let mut payload = ty.cloned();
+            for tag in path.split('.').map_while(|part| part.strip_prefix('@')) {
+                let Some(parent @ (Type::Enum(name) | Type::Generic { name, .. })) = &payload
+                else {
+                    break;
+                };
+                if self.types.drop_info.decl(name).is_some()
+                    || self
+                        .types
+                        .drop_info
+                        .decl(&crate::canonical_key(self.crate_name, name))
+                        .is_some()
+                {
+                    break;
+                }
+                payload = self
+                    .types
+                    .payload_ty(name, tag, Some(parent), self.crate_name);
+            }
+            if payload
+                .as_ref()
+                .is_some_and(|ty| ty.is_numeric() || matches!(ty, Type::Bool | Type::Unit))
+            {
+                continue;
+            }
+            if path.is_empty() {
+                join_atoms(&mut sources, atoms.iter().cloned());
+            } else {
+                join_atoms(&mut sources, blur(atoms));
+            }
+        }
+        sources
+    }
+
+    fn discard(&mut self, paths: &Paths, ty: Option<&Type>) {
+        if paths.is_empty() || !self.may_drop(ty) {
             return;
         }
-        self.free_whole(set);
+        let set = self.drop_sources(paths, ty);
+        if set.is_empty() {
+            return;
+        }
+        self.free_whole(&set);
         if self.drop_frees_memory(ty) {
-            self.free_whole(&self.reach(set));
+            self.free_whole(&self.reach(&set));
         }
     }
 
     fn discard_temp(&mut self, val: &Val) {
         if val.temp {
-            self.discard(&val.all(), val.ty.as_ref());
+            self.discard(&val.prov, val.ty.as_ref());
         }
     }
 
     fn drop_var(&mut self, var: &Var) {
         if var.owned {
-            self.discard(&flatten(&var.prov), var.ty.as_ref());
+            self.discard(&var.prov, var.ty.as_ref());
         }
     }
 
@@ -541,6 +605,34 @@ impl<'a> Scan<'a> {
                     self.drop_var(var);
                 }
             }
+        }
+    }
+
+    fn record_return(&mut self, prov: &Paths) {
+        for (path, atoms) in prov {
+            let tag = path
+                .split('.')
+                .take_while(|s| s.starts_with('@'))
+                .collect::<Vec<_>>()
+                .join(".");
+            for source in MemorySource::of(atoms) {
+                self.facts
+                    .return_sources
+                    .entry(tag.to_owned())
+                    .or_default()
+                    .insert(source);
+            }
+        }
+        let all = flatten(prov);
+        self.facts.ret_params.extend(params_of(&all));
+        for atom in &all {
+            if let Atom::Memory(src) = atom {
+                self.facts.memory.returns.insert(*src);
+            }
+        }
+        if !all.is_empty() && !self.state.buffers.is_empty() {
+            let held = self.reach(&all);
+            self.facts.memory.result.extend(MemorySource::of(&held));
         }
     }
 
@@ -1034,17 +1126,7 @@ impl<'a> Scan<'a> {
             StmtKind::Return(value) => {
                 let val = self.consume(value);
                 if self.live {
-                    let all = val.all();
-                    self.facts.ret_params.extend(params_of(&all));
-                    for atom in &all {
-                        if let Atom::Memory(src) = atom {
-                            self.facts.memory.returns.insert(*src);
-                        }
-                    }
-                    if !all.is_empty() && !self.state.buffers.is_empty() {
-                        let held = self.reach(&all);
-                        self.facts.memory.result.extend(MemorySource::of(&held));
-                    }
+                    self.record_return(&val.prov);
                     self.exit_function();
                     self.live = false;
                 }
@@ -1189,11 +1271,16 @@ impl<'a> Scan<'a> {
                 );
             }
             if let Some(binding) = &arm.binding {
-                let prov = scr
-                    .prov
-                    .iter()
-                    .map(|(path, atoms)| (path.clone(), blur(atoms)))
-                    .collect();
+                let prov = match arm.pattern.as_ref().map(|p| &p.kind) {
+                    Some(ExprKind::EnumVariant { variant, .. }) => {
+                        payload_paths(&scr.prov, variant)
+                    }
+                    _ => scr
+                        .prov
+                        .iter()
+                        .map(|(path, atoms)| (path.clone(), blur(atoms)))
+                        .collect(),
+                };
                 scope.insert(
                     binding.clone(),
                     Var {
@@ -1394,18 +1481,32 @@ impl<'a> Scan<'a> {
             }
             ExprKind::Try(x) => {
                 let v = self.consume(x);
+                let (ty, prov) = match &v.ty {
+                    Some(Type::Generic { args, .. }) => match args.as_slice() {
+                        [ok, _] => {
+                            if self.live {
+                                self.record_return(&variant_paths(
+                                    "Err",
+                                    &payload_paths(&v.prov, "Err"),
+                                ));
+                            }
+                            (Some(ok.clone()), payload_paths(&v.prov, "Ok"))
+                        }
+                        [some] => (Some(some.clone()), payload_paths(&v.prov, "Some")),
+                        _ => (None, v.prov),
+                    },
+                    _ => (None, v.prov),
+                };
                 if self.live {
                     let saved = self.state.clone();
                     self.exit_function();
                     self.state = saved;
                 }
-                let ty = match &v.ty {
-                    Some(Type::Generic { args, .. }) => args.first().cloned(),
-                    _ => None,
-                };
                 Val {
                     temp: true,
-                    ..Val::whole(&v.all(), ty)
+                    ty,
+                    prov,
+                    ..Val::default()
                 }
             }
             ExprKind::ArrayRepeat(x, n) => {
@@ -1477,9 +1578,9 @@ impl<'a> Scan<'a> {
             }
             ExprKind::EnumVariant {
                 enum_name,
+                variant,
                 payload,
                 type_args,
-                ..
             } => {
                 let ty = if type_args.is_empty() {
                     Type::Enum(enum_name.clone())
@@ -1491,7 +1592,7 @@ impl<'a> Scan<'a> {
                 };
                 let prov = payload
                     .as_deref()
-                    .map(|p| self.consume(p).prov)
+                    .map(|p| variant_paths(variant, &self.consume(p).prov))
                     .unwrap_or_default();
                 Val {
                     temp: true,
@@ -1976,15 +2077,15 @@ impl<'a> Scan<'a> {
             }
         }
 
-        let mut set = Atoms::new();
-        for i in &csum.returns_params {
-            join_atoms(&mut set, value(i));
+        let mut prov = Paths::new();
+        for (tag, sources) in &csum.return_sources {
+            add_path(&mut prov, tag, &resolve(sources));
         }
-        for i in &csum.memory.returns {
-            join_atoms(&mut set, held(i));
-        }
-        let mut set = blur(&set);
-        let cell = if borrowed { set.clone() } else { Atoms::new() };
+        let cell = if borrowed {
+            flatten(&prov)
+        } else {
+            Atoms::new()
+        };
         if csum.transitive_effects.contains("mem") || csum.transitive_effects.contains("raw_mem") {
             let fresh = self.site();
             self.mem_store(
@@ -1992,13 +2093,14 @@ impl<'a> Scan<'a> {
                 None,
                 &resolve(&csum.memory.result),
             );
-            join_atoms(&mut set, [fresh]);
+            add_path(&mut prov, "", &Atoms::from([fresh]));
         }
         Val {
             temp: !borrowed,
             borrowed,
             cell,
-            ..Val::holding(&set, ty)
+            prov,
+            ty,
         }
     }
 

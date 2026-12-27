@@ -37,6 +37,8 @@ pub fn host_target() -> Option<&'static str> {
         Some("linux-x64")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("linux-arm64")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x64")
     } else {
         None
     }
@@ -292,11 +294,16 @@ pub fn check_linked(
     Ok((unit, report.fresh_queries))
 }
 
-pub fn reject_link(diagnostics: &[Diagnostic], agent_fmt: bool) -> ! {
+pub fn reject_link(
+    diagnostics: &[Diagnostic],
+    agent_fmt: bool,
+    proof: &word_verify::ProofOptions,
+) -> ! {
     if agent_fmt {
         let json: Vec<_> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}]}}"#,
+            r#"{{{}"ok": false, "status": "rejected", "diagnostics": [{}]}}"#,
+            crate::trust::solver_field(proof),
             json.join(", ")
         );
     } else {

@@ -2,6 +2,7 @@ use crate::nodes::{flatten_field_access, Expr, ExprKind, Origin, Stmt};
 mod aggregate;
 mod calls;
 mod emit;
+mod guards;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,10 +141,13 @@ pub(crate) fn assemble(
                 Helper::Thread(h.def_id),
             );
         }
+        session.helpers.insert("u64$text".into(), Helper::Unsigned);
         session.helpers.insert("float$text".into(), Helper::Decimal);
         session.helpers.insert("float$scale".into(), Helper::Scale);
     }
     let mut mod_ctx = ModuleLowerCtx {
+        runtime_checks: std::mem::take(&mut session.runtime_checks),
+        emitted_checks: Default::default(),
         origins,
         recording: session.cache.is_some(),
         literal_order: Vec::new(),
@@ -195,6 +199,7 @@ pub(crate) fn assemble(
             let mut function = session.lower(&mut mod_ctx, id, |ctx| {
                 lower_function(id, f, types, exits, ctx)
             })?;
+            mod_ctx.check_coverage(types.owner)?;
             function.is_pub &= roots.contains(&f.name);
             function
         } else if let Some((ty, crate_name)) = drop_types.get(idx - ordinary.len()) {
@@ -247,7 +252,9 @@ pub(crate) fn assemble(
             }
             let function = session.lower(&mut mod_ctx, id, |ctx| match helper {
                 Helper::Thread(target) => lower_trampoline(id, target, &bodies.glue, ctx),
-                Helper::Decimal | Helper::Scale => lower_decimal(id, helper, &bodies.glue, ctx),
+                Helper::Unsigned | Helper::Decimal | Helper::Scale => {
+                    lower_decimal(id, helper, &bodies.glue, ctx)
+                }
             })?;
             if mod_ctx.fn_index.insert(function.name.clone(), id).is_some() {
                 return Err(format!("lower: duplicate helper '{}'", function.name));
@@ -341,11 +348,14 @@ fn export_roots(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Helper {
     Thread(DefId),
+    Unsigned,
     Decimal,
     Scale,
 }
 
 pub(crate) struct ModuleLowerCtx {
+    runtime_checks: word_hir::RuntimeChecks,
+    emitted_checks: word_hir::RuntimeChecks,
     pub(crate) origins: crate::cache::Origins,
     recording: bool,
     pub(crate) literal_order: Vec<StrId>,

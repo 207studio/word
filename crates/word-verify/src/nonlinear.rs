@@ -229,7 +229,7 @@ impl<'a> UnitCx<'_, 'a> {
         if bounded(&a) && bounded(&b) {
             st.path_conds
                 .push(Formula::ge(tv.clone(), LinExpr::constant(0)));
-        } else {
+        } else if !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span) {
             let fits = if *ty == Type::I64 {
                 "i64".to_string()
             } else {

@@ -1,0 +1,26 @@
+use std_core::*;
+use std_collections::*;
+
+fn roundtrip(x: i64) -> i64
+    ens ret == x
+    eff { mem }
+{
+    let v: Vec<i64> = vec_new();
+    v.push(x);
+    v.push(9);
+    let popped = v.pop();
+    assert(popped == Option::Some(9));
+    let m = map_new::<i64, i64>();
+    let old = m.insert(7, v.get(0));
+    assert(old == Option::None);
+    let missing = m.get(19);
+    assert(missing == Option::None);
+    let entry = m.get(7);
+    assert(entry == Option::Some(x));
+    ret v.get(0);
+}
+
+fn main() -> i64 eff { mem } {
+    if roundtrip(42) != 42 { ret 1; }
+    ret 0;
+}

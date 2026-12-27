@@ -182,6 +182,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 _ => None,
             };
+            let field = format!("?{}", variant.as_deref().unwrap_or_default());
             if arm.inout
                 && decl.is_some_and(|d| {
                     d.variants
@@ -190,7 +191,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 })
             {
                 if let Some((root, path)) = &location {
-                    let payload = format!("{path}?");
+                    let payload = format!("{path}{field}");
                     if is_exact(&payload) {
                         write(&mut self.st.var(*root).prov, &payload, &Paths::new(), true);
                     }
@@ -209,19 +210,19 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if let Some(b) = &arm.binding {
                     self.renamed(b, None);
                 }
-                let prov = self.project(&scr.prov, "?", scr.sweep);
+                let prov = self.project(&scr.prov, &field, scr.sweep);
                 let v = Val {
                     prov,
                     borrow: scr.borrow.clone(),
                     owns: take && self.needs_drop(payload.as_ref()),
                     ty: payload,
                     sweep: scr.sweep,
-                    source,
+                    source: source.map(|i| (i, field.clone())),
                     replaces: arm.inout,
                     writeback: location
                         .as_ref()
                         .filter(|_| arm.inout)
-                        .map(|(i, path)| (*i, format!("{path}?"))),
+                        .map(|(i, path)| (*i, format!("{path}{field}"))),
                     ..Val::default()
                 };
                 let v = self.filtered(v);
@@ -496,7 +497,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     };
                     self.renamed(name, step);
                     (v.owns, v.replaces, v.temp, v.source) =
-                        (old.owns, old.replaces, false, old.source);
+                        (old.owns, old.replaces, false, old.source.clone());
                     v.writeback = old.writeback.clone();
                     let v = self.filtered(v);
                     *self.st.var(i) = v.clone();

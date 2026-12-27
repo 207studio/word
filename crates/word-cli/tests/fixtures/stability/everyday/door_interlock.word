@@ -1,0 +1,30 @@
+enum Door {
+    Locked,
+    Closed,
+    Open
+}
+
+fn release(own state: Door, authorized: bool) -> Door
+    ens state == Door::Locked => ret != Door::Open
+    ens state == Door::Locked && !authorized => ret == Door::Locked
+{
+    match state {
+        Door::Locked => {
+            if authorized { ret Door::Closed; }
+            ret Door::Locked;
+        }
+        Door::Closed => { ret Door::Open; }
+        Door::Open => { ret Door::Open; }
+    }
+}
+
+fn main() -> i64 {
+    let denied = release(Door::Locked, false);
+    if denied != Door::Locked { ret 1; }
+    let ready = release(denied, true);
+    if ready != Door::Closed { ret 2; }
+    let opened = release(ready, false);
+    if opened != Door::Open { ret 3; }
+    if release(opened, true) != Door::Open { ret 4; }
+    ret 0;
+}

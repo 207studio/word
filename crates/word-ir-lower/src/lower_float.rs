@@ -8,6 +8,7 @@ use word_ir::ir::{
     IrFunc, IrParam, IrRetTy, IrType, MemWidth, Terminator, ValueId,
 };
 
+const U64_DIGITS: i32 = 20;
 const TEXT_CAPACITY: i32 = 32;
 const LIMB_BASE: i64 = 1_000_000_000;
 const SCALE_LIMBS: i32 = 88;
@@ -24,6 +25,21 @@ impl FnLowerCtx<'_> {
             sret: None,
         });
         dst
+    }
+
+    pub(crate) fn unsigned_text(&mut self, value: ValueId) -> (ValueId, ValueId) {
+        let slot = self.alloc_slot(U64_DIGITS, 8);
+        let out = self.emit_slot_addr(slot);
+        let value = if self.val_type(value) == IrType::Usize {
+            self.emit_cast(value, IrType::U64)
+        } else {
+            value
+        };
+        let start = self.decimal_call(Helper::Unsigned, vec![out, value]);
+        let ptr = self.offset_ptr_scaled(out, start, 1);
+        let end = self.emit_const_int(i64::from(U64_DIGITS), IrType::I64);
+        let len = self.emit_binop(Sub, end, start, IrType::I64);
+        (ptr, len)
     }
 
     fn float_text(&mut self, value: ValueId) -> (ValueId, ValueId) {
@@ -114,6 +130,7 @@ pub(crate) fn lower_decimal<'a>(
     let mut ctx = FnLowerCtx::new(module, types, Type::I64, IrRetTy::Scalar(IrType::I64));
     let mut decimal = Decimal(&mut ctx);
     let (name, result) = match helper {
+        Helper::Unsigned => ("u64$text", decimal.unsigned()),
         Helper::Decimal => ("float$text", decimal.text()),
         Helper::Scale => ("float$scale", decimal.scale()),
         Helper::Thread(_) => unreachable!(),
@@ -382,6 +399,37 @@ impl Decimal<'_, '_> {
         }
         let len = self.op(Add, sign, bytes.len() as i64);
         self.0.emit_return(Some(len), None);
+    }
+
+    fn unsigned(&mut self) -> ValueId {
+        let out = self.param("out", IrType::Ptr);
+        let value = self.param("value", IrType::U64);
+        let end = self.value(i64::from(U64_DIGITS));
+        let ten = self.0.emit_const_int(10, IrType::U64);
+        let (body, state) = self.0.new_block_with_params(&[IrType::U64, IrType::I64]);
+        self.0.terminate(Terminator::Jump {
+            target: body,
+            args: vec![value, end],
+        });
+        self.0.switch_to(body);
+        let quotient = self.0.emit_binop(Div, state[0], ten, IrType::U64);
+        let digit = self.0.emit_binop(Mod, state[0], ten, IrType::U64);
+        let digit = self.0.emit_cast(digit, IrType::I64);
+        let byte = self.op(Add, digit, i64::from(b'0'));
+        let start = self.op(Sub, state[1], 1);
+        self.put(out, start, byte);
+        let zero = self.0.emit_const_int(0, IrType::U64);
+        let more = self.op(Ne, quotient, zero);
+        let done = self.0.new_block();
+        self.0.terminate(Terminator::Branch {
+            cond: more,
+            then_bb: body,
+            then_args: vec![quotient, start],
+            else_bb: done,
+            else_args: vec![],
+        });
+        self.0.switch_to(done);
+        start
     }
 
     fn text(&mut self) -> ValueId {

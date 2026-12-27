@@ -880,7 +880,8 @@ impl<'a> UnitCx<'_, 'a> {
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
                         Formula::lt(idx_e, LinExpr::constant(n as i128)),
                     ]);
-                    if self.check_obligation(
+                    if self.check_executable(
+                        crate::hir_view::CheckAt::Store,
                         f,
                         st,
                         &bounds_goal,
@@ -975,7 +976,8 @@ impl<'a> UnitCx<'_, 'a> {
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
                         Formula::lt(idx_e, len_e),
                     ]);
-                    if self.check_obligation(
+                    if self.check_executable(
+                        crate::hir_view::CheckAt::Store,
                         f,
                         st,
                         &bounds_goal,

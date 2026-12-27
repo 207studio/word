@@ -1,0 +1,25 @@
+fn balanced(view text: Slice<u8>) -> bool {
+    let depth = 0;
+    let i = 0;
+    while i < text.len
+        inv 0 <= depth && depth <= i && i <= text.len
+        dec text.len - i
+    {
+        if text[i] == 40 {
+            depth = depth + 1;
+        } else if text[i] == 41 {
+            if depth == 0 { ret false; }
+            depth = depth - 1;
+        }
+        i = i + 1;
+    }
+    ret depth == 0;
+}
+
+fn main() -> i64 {
+    if !balanced(slice.from_str("sum(a, avg(b))")) { ret 1; }
+    if balanced(slice.from_str(")(")) { ret 2; }
+    if balanced(slice.from_str("((x)")) { ret 3; }
+    if !balanced(slice.from_str("")) { ret 4; }
+    ret 0;
+}

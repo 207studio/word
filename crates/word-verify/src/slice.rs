@@ -312,7 +312,8 @@ impl<'a> UnitCx<'_, 'a> {
                     Formula::ge(len.clone(), LinExpr::constant(0)),
                     Formula::le(end, LinExpr::constant(arr_n as i128)),
                 ]);
-                if self.check_obligation(
+                if self.check_executable(
+                    crate::hir_view::CheckAt::SliceRange,
                     f,
                     st,
                     &goal,
@@ -452,7 +453,8 @@ impl<'a> UnitCx<'_, 'a> {
                 Formula::le(lo.clone(), hi.clone()),
                 Formula::le(hi.clone(), slen.clone()),
             ]);
-            if self.check_obligation(
+            if self.check_executable(
+                crate::hir_view::CheckAt::SliceRange,
                 f,
                 st,
                 &goal,
@@ -590,7 +592,8 @@ impl<'a> UnitCx<'_, 'a> {
                 Formula::ge(idx.clone(), LinExpr::constant(0)),
                 Formula::lt(idx.clone(), slen.clone()),
             ]);
-            if self.check_obligation(
+            if self.check_executable(
+                crate::hir_view::CheckAt::Index,
                 f,
                 st,
                 &goal,
@@ -748,7 +751,8 @@ impl<'a> UnitCx<'_, 'a> {
                 Formula::ge(idx.clone(), LinExpr::constant(0)),
                 Formula::lt(idx.clone(), slen.clone()),
             ]);
-            if self.check_obligation(
+            if self.check_executable(
+                crate::hir_view::CheckAt::Index,
                 f,
                 st,
                 &goal,

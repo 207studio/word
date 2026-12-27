@@ -621,9 +621,7 @@ impl<'a> UnitCx<'_, 'a> {
             && (any_freed_arg || ret_buf_origins.iter().any(|b| st.freed_bufs.contains(b)));
 
         ExprInfo {
-            hir_ty: None,
             lin: Some(LinExpr::var(ret_var)),
-            alloc_bytes: None,
             ty: Some(callee_ret_ty),
             slice_len: ret_slice_len,
             is_view: ret_is_view,
@@ -633,8 +631,7 @@ impl<'a> UnitCx<'_, 'a> {
             is_freed_slice: ret_is_freed,
             is_stack_slice: ret_is_stack_slice,
             stack_struct_fields: ret_stack_struct_fields,
-            elements: None,
-            float_value: None,
+            ..ExprInfo::none()
         }
     }
 

@@ -1,0 +1,98 @@
+use std_core::*;
+use std_alloc::*;
+
+enum Expr {
+    Num(i64),
+    Add(Box<Expr>, Box<Expr>),
+    Mul(Box<Expr>, Box<Expr>),
+    Neg(Box<Expr>)
+}
+
+struct Parser {
+    src: view Slice<u8>,
+    pos: i64
+}
+
+fn peek(view p: Parser) -> u8 eff { mem } {
+    if p.pos >= 0 && p.pos < slice.len(p.src) { ret slice.load_u8(p.src, p.pos); }
+    ret 0;
+}
+
+fn skip_ws(inout p: Parser) eff { mem, diverge } {
+    while peek(p) == 32 { p.pos = wrapping_add(p.pos, 1); }
+}
+
+fn parse_atom(inout p: Parser) -> Result<Expr, i64> eff { mem, diverge } {
+    skip_ws(p);
+    let c = peek(p);
+    if c == 40 {
+        p.pos = wrapping_add(p.pos, 1);
+        let e = parse_expr(p)?;
+        skip_ws(p);
+        if peek(p) != 41 { ret Result::Err(p.pos); }
+        p.pos = wrapping_add(p.pos, 1);
+        ret Result::Ok(e);
+    }
+    if c == 45 {
+        p.pos = wrapping_add(p.pos, 1);
+        let e = parse_atom(p)?;
+        ret Result::Ok(Expr::Neg(box_new(e)));
+    }
+    if is_ascii_digit(c) {
+        let v = 0;
+        while is_ascii_digit(peek(p)) {
+            v = wrapping_add(wrapping_mul(v, 10), (peek(p) as i64) - 48);
+            p.pos = wrapping_add(p.pos, 1);
+        }
+        ret Result::Ok(Expr::Num(v));
+    }
+    ret Result::Err(p.pos);
+}
+
+fn parse_term(inout p: Parser) -> Result<Expr, i64> eff { mem, diverge } {
+    let lhs = parse_atom(p)?;
+    skip_ws(p);
+    while peek(p) == 42 {
+        p.pos = wrapping_add(p.pos, 1);
+        let rhs = parse_atom(p)?;
+        lhs = Expr::Mul(box_new(lhs), box_new(rhs));
+        skip_ws(p);
+    }
+    ret Result::Ok(lhs);
+}
+
+fn parse_expr(inout p: Parser) -> Result<Expr, i64> eff { mem, diverge } {
+    let lhs = parse_term(p)?;
+    skip_ws(p);
+    while peek(p) == 43 {
+        p.pos = wrapping_add(p.pos, 1);
+        let rhs = parse_term(p)?;
+        lhs = Expr::Add(box_new(lhs), box_new(rhs));
+        skip_ws(p);
+    }
+    ret Result::Ok(lhs);
+}
+
+fn eval(view e: Expr) -> i64 eff { mem, diverge } {
+    match e {
+        Expr::Num(n) => { ret n; }
+        Expr::Add(a, b) => { ret wrapping_add(eval(box_at(a)), eval(box_at(b))); }
+        Expr::Mul(a, b) => { ret wrapping_mul(eval(box_at(a)), eval(box_at(b))); }
+        Expr::Neg(a) => { ret wrapping_sub(0, eval(box_at(a))); }
+    }
+}
+
+fn evaluate(view text: Slice<u8>) -> i64 eff { mem, diverge } {
+    let p = Parser { src: text, pos: 0 };
+    match parse_expr(p) {
+        Result::Ok(e) => { ret eval(e); }
+        Result::Err(_) => { ret -1; }
+    }
+}
+
+fn main() -> i64 eff { mem, diverge } {
+    if evaluate("2 + 3 * (4 + -1) * 2") != 20 { ret 1; }
+    if evaluate("3 * (2 + 4) + 2 +") != -1 { ret 2; }
+    if evaluate("(3 + 4 * 2") != -1 { ret 3; }
+    ret 0;
+}

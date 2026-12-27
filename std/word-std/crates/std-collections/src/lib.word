@@ -1484,7 +1484,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         eff { mem }
     {
-        ret map_insert_indexed(self, k, val);
+        ret map_insert(self, k, val);
     }
 
     pub fn get_or_insert(inout self, own k: K, own fallback: V) -> i64
@@ -1511,7 +1511,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     pub fn get(view self, view k: K) -> Option<V>
         eff { mem }
     {
-        ret map_get_indexed(self, k);
+        ret map_get(self, k);
     }
 
     pub fn contains(view self, view k: K) -> bool

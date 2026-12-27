@@ -274,7 +274,8 @@ impl Sites {
                     pending.extend(payload.as_deref());
                 }
                 ExprKind::Call { callee, args, .. } => {
-                    self.needs_surface |= callee.contains("::") || callee == "io.println";
+                    self.needs_surface |= callee.contains("::")
+                        || matches!(callee.as_str(), "io.print" | "io.println" | "io.write");
                     pending.extend(args.iter().rev());
                 }
                 ExprKind::MethodCall { receiver, args, .. } => {

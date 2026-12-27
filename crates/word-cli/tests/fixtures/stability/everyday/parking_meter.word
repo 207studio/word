@@ -1,0 +1,17 @@
+fn charge(minutes: i64{0..=1440}) -> i64
+    ens 0 <= ret && ret <= 1800
+    ens minutes <= 15 => ret == 0
+{
+    if minutes <= 15 { ret 0; }
+    let blocks = (minutes - 15 + 29) / 30;
+    if blocks >= 12 { ret 1800; }
+    ret blocks * 150;
+}
+
+fn main() -> i64 {
+    if charge(15) != 0 { ret 1; }
+    if charge(45) != 150 { ret 2; }
+    if charge(46) != 300 { ret 3; }
+    if charge(1440) != 1800 { ret 4; }
+    ret 0;
+}

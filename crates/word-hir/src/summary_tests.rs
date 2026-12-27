@@ -314,6 +314,10 @@ fn canonical_bytes_cover_every_field() {
         |s, v, _| s.replaces_params = v,
         |s, v, _| s.param_stores = BTreeMap::from([((0, String::new()), v)]),
         |s, v, _| s.returns_params = v,
+        |s, _, _| {
+            s.return_sources =
+                BTreeMap::from([("@Ok".into(), BTreeSet::from([MemorySource::Param(1)]))])
+        },
         |s, v, _| s.mutates_params = v,
         |s, v, _| s.memory.frees = v,
         |s, v, _| s.memory.explicit_frees = v,
@@ -841,6 +845,36 @@ fn tuple_unpack_only_frees_owned_fields_that_are_not_returned() {
             .unwrap()
             .frees_params
             .is_empty());
+    }
+}
+
+#[test]
+fn recursive_result_drops_only_the_selected_payload() {
+    let src = format!(
+        "{D}
+        enum Result<T, E> {{ Ok(T), Err(E) }}
+        fn read(p: i64, at: i64) -> Result<D, i64> eff {{ mem, diverge }} {{
+            if at < 0 {{ ret Result::Err(at); }}
+            if at == 0 {{ ret Result::Ok(mk(p)); }}
+            let d = forward(p, at - 1)?;
+            if at == 1 {{ ret Result::Err(at); }}
+            ret Result::Ok(d);
+        }}
+        fn forward(p: i64, at: i64) -> Result<D, i64> eff {{ mem, diverge }} {{
+            let d = read(p, at)?;
+            ret Result::Ok(d);
+        }}"
+    );
+    let raw = Parser::new(tokenize(&src).unwrap())
+        .parse_program_raw()
+        .unwrap();
+    for program in [&raw, &word_mono::elaborate_program(&raw).unwrap()] {
+        let summaries = compute_summaries(program);
+        for name in ["read", "forward"] {
+            let s = summaries.get_for_callee("", name).unwrap();
+            assert_eq!(s.frees_params, BTreeSet::from([0]), "{s:?}");
+            assert_eq!(s.returns_params, BTreeSet::from([0, 1]), "{s:?}");
+        }
     }
 }
 

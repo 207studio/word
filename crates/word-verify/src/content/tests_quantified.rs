@@ -87,6 +87,9 @@ fn vector_reads_depend_on_the_actual_storage_offset() {
         }
         fn renamed(view xs: Vec__i64, i: i64) -> i64 eff { mem } {
             ret fetch(xs.buf, i);
+        }
+        impl Vec__i64 {
+            fn get(view self, index: i64) -> i64 eff { mem } { ret renamed(self, index); }
         }";
     let read = |src: &str| {
         let mut ast = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
@@ -96,14 +99,19 @@ fn vector_reads_depend_on_the_actual_storage_offset() {
         ast.structs[1].mono_origin = Some("Vec".into());
         ast.functions[0].crate_name = "std-alloc".into();
         ast.functions[1].crate_name = "std-collections".into();
+        ast.functions[2].crate_name = "std-collections".into();
         let verifier = Verifier::new(&ast);
         let cx = crate::UnitCx::new(&verifier.frozen);
         matches!(
-            cx.vector_operation(&ast.functions[1]),
+            cx.collection_operation(&ast.functions[2]),
             Some(super::Operation::Get)
         )
     };
     assert!(read(source));
+    assert!(!read(
+        &source.replace("renamed(self, index)", "renamed(self, 0)")
+    ));
+    assert!(!read(&source.replace("renamed(self, index)", "0")));
     assert!(!read(&source.replace("i * mem.size_of", "0 * mem.size_of")));
     assert!(!read(
         &source.replace("fetch(xs.buf, i)", "fetch(xs.buf, 0)")

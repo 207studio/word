@@ -275,6 +275,10 @@ impl<'a> FnLowerCtx<'a> {
             .is_some_and(|n| self.mod_ctx.drops.decl(n).is_some());
 
         let (scrut_addr, scrut_tag) = match &droppable {
+            None if !inout && !is_payload && arms.iter().all(|arm| arm.pattern.is_none()) => {
+                self.lower_expr_discard(scrutinee)?;
+                (None, self.emit_const_int(0, IrType::I64))
+            }
             _ if inout => {
                 if !self.mutable_place(scrutinee) {
                     return Err("lower: E_VIEW_MUTATE: match inout requires a mutable place".into());
@@ -564,6 +568,14 @@ impl<'a> FnLowerCtx<'a> {
                 .copied()
                 .ok_or_else(|| format!("lower: unknown enum variant {}::{}", enum_name, variant))?;
             return Ok(self.emit_const_int(disc, IrType::I64));
+        }
+        if is_numeric_literal(pat) && tag_ty.is_float() {
+            let value = self.lower_scalar_expr(pat)?;
+            return Ok(if self.val_type(value) == tag_ty {
+                value
+            } else {
+                self.emit_cast(value, tag_ty)
+            });
         }
         if is_numeric_literal(pat) && tag_ty != IrType::Bool {
             return self.lower_literal_operand(pat, tag_ty);

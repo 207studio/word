@@ -193,6 +193,7 @@ impl Options<'_> {
             program.functions.push(suite.dispatch.clone());
         }
         let req = single::Request {
+            proof: Default::default(),
             file,
             target: self.target,
             std_dir: self.std,

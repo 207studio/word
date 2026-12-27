@@ -1,0 +1,30 @@
+struct Tank {
+    level: i64,
+    pump: bool
+}
+
+fn drain(inout tank: Tank, amount: i64) -> i64
+    req 0 <= tank.level && tank.level <= 200
+    req amount >= 0
+    ens 0 <= ret && ret <= amount
+    ens 0 <= tank.level && tank.level <= 200
+    ens tank.level + ret == old(tank.level)
+    ens tank.level < 20 => tank.pump == true
+{
+    let taken = amount;
+    if taken > tank.level { taken = tank.level; }
+    tank.level = tank.level - taken;
+    if tank.level < 20 { tank.pump = true; }
+    ret taken;
+}
+
+fn main() -> i64 {
+    let tank = Tank { level: 70, pump: false };
+    if drain(tank, 50) != 50 { ret 1; }
+    if tank.pump { ret 2; }
+    if drain(tank, 3) != 3 { ret 3; }
+    if !tank.pump { ret 4; }
+    if drain(tank, 30) != 17 { ret 5; }
+    if tank.level != 0 { ret 6; }
+    ret 0;
+}

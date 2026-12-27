@@ -1,0 +1,22 @@
+enum Result<T, E> {
+    Ok(T),
+    Err(E)
+}
+
+fn payload_size(view packet: Slice<u8>) -> Result<i64, i64> {
+    if packet.len < 3 { ret Result::Err(1); }
+    if packet[0] != 165 { ret Result::Err(2); }
+    let size = (packet[1] as i64) * 256 + (packet[2] as i64);
+    if size != packet.len - 3 { ret Result::Err(3); }
+    ret Result::Ok(size);
+}
+
+fn main() -> i64 {
+    let good: [u8; 5] = [165, 0, 2, 7, 9];
+    let long: [u8; 5] = [165, 1, 2, 7, 9];
+    if payload_size(slice.from_array(good, 0, 5)) != Result::Ok(2) { ret 1; }
+    if payload_size(slice.from_array(long, 0, 5)) != Result::Err(3) { ret 2; }
+    if payload_size(slice.from_array(good, 0, 2)) != Result::Err(1) { ret 3; }
+    if payload_size(slice.from_array(good, 1, 4)) != Result::Err(2) { ret 4; }
+    ret 0;
+}

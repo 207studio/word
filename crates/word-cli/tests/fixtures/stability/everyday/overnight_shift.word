@@ -1,0 +1,16 @@
+fn elapsed(start: i64{0..1440}, finish: i64{0..1440}) -> i64
+    ens 0 <= ret && ret < 1440
+    ens start <= finish => start + ret == finish
+    ens finish < start => start + ret == finish + 1440
+{
+    let minutes = finish - start;
+    if minutes < 0 { ret minutes + 1440; }
+    ret minutes;
+}
+
+fn main() -> i64 {
+    if elapsed(1380, 30) != 90 { ret 1; }
+    if elapsed(510, 1020) != 510 { ret 2; }
+    if elapsed(720, 720) != 0 { ret 3; }
+    ret 0;
+}

@@ -2174,7 +2174,16 @@ fn test_showcase_build_targets_and_static_extern_failures() {
         header
     );
 
-    let (code, out, err) = wordc_in(&dir, &["build", &src, "--emit=obj", "--no-cache"]);
+    let (code, out, err) = wordc_in(
+        &dir,
+        &[
+            "build",
+            &src,
+            "--target=linux-x64",
+            "--emit=obj",
+            "--no-cache",
+        ],
+    );
     assert_eq!(code, Some(0), "{}{}", out, err);
     let object = fs::read(dir.join("a.word.o")).expect("elf object");
     assert!(object.starts_with(b"\x7fELF"));

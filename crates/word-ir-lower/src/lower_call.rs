@@ -50,16 +50,21 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(Some((self.add_const_offset(addr, off), ty)))
             }
             ExprKind::Index(arr, idx) => {
-                let (base, elem) = match self.ty_of(arr) {
-                    Some(Type::Slice(elem)) => (self.lower_slice_expr(arr)?.0, *elem),
-                    Some(Type::Array(elem, _)) => match self.lower_place(arr)? {
-                        Some((addr, _)) => (addr, *elem),
+                let (base, elem, len) = match self.ty_of(arr) {
+                    Some(Type::Slice(elem)) => {
+                        let size = self.mod_ctx.layouts.type_size(&elem)?;
+                        let addr = self.slice_index_address(arr, idx, size)?;
+                        return Ok(Some((addr, *elem)));
+                    }
+                    Some(Type::Array(elem, n)) => match self.lower_place(arr)? {
+                        Some((addr, _)) => (addr, *elem, n),
                         None => return Ok(None),
                     },
                     _ => return Ok(None),
                 };
                 let size = self.mod_ctx.layouts.type_size(&elem)?;
                 let i = self.lower_i64(idx)?;
+                self.guard_array_index(idx, i, len);
                 Ok(Some((self.offset_ptr_scaled(base, i, size), elem)))
             }
             _ => Ok(None),

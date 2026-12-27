@@ -45,6 +45,7 @@ pub(crate) use word_cap::items;
 mod nonlinear;
 mod numeric;
 mod old;
+mod options;
 mod permutation;
 mod prove;
 mod quantified;
@@ -72,6 +73,7 @@ pub use cap::{
     CrateCapPolicy, CrateEffectAudit, EffectAuditReport, EffectBudgetViolation,
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
+pub use options::{ProofOptions, SolverStats};
 pub use termination::has_recursive_calls;
 pub use unit::UnitScheduler;
 
@@ -93,7 +95,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "astra-bounded-v17";
+const RULES_VERSION: &str = "astra-bounded-v18";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -123,6 +125,7 @@ pub struct Verifier<'a> {
 }
 
 pub(crate) struct Frozen<'a> {
+    options: ProofOptions,
     program: &'a Program,
     program_index: ProgramIndex<'a>,
     target: String,
@@ -320,6 +323,7 @@ impl<'a> Verifier<'a> {
             fallbacks: 0,
             preparation_diags: Vec::new(),
             frozen: Frozen {
+                options: ProofOptions::default(),
                 program,
                 program_index: ProgramIndex::with_hir(program, &view.program),
                 target: target.to_string(),
@@ -355,6 +359,11 @@ impl<'a> Verifier<'a> {
                 param_writes: array_alias::WriteTable::new(),
             },
         }
+    }
+
+    pub fn with_options(mut self, options: &ProofOptions) -> Self {
+        self.frozen.options = options.clone();
+        self
     }
 
     pub fn with_sourcemap(mut self, sm: &SourceMap) -> Self {

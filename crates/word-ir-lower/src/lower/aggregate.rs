@@ -453,18 +453,35 @@ impl FnLowerCtx<'_> {
         Ok(())
     }
 
-    pub(crate) fn lower_indexable_base(
+    pub(crate) fn index_address(
         &mut self,
         expr: &Expr,
         arr_ty: &Type,
+        idx: &Expr,
+        size: i32,
     ) -> Result<ValueId, String> {
         match arr_ty {
-            Type::Slice(_) => {
-                let (ptr, _) = self.lower_slice_expr(expr)?;
-                Ok(ptr)
+            Type::Slice(_) => self.slice_index_address(expr, idx, size),
+            Type::Array(_, len) => {
+                let ptr = self.lower_agg_addr(expr)?;
+                let value = self.lower_i64(idx)?;
+                self.guard_array_index(idx, value, *len);
+                Ok(self.offset_ptr_scaled(ptr, value, size))
             }
-            _ => self.lower_agg_addr(expr),
+            _ => Err("lower: expected a slice or an array".into()),
         }
+    }
+
+    pub(crate) fn slice_index_address(
+        &mut self,
+        expr: &Expr,
+        idx: &Expr,
+        size: i32,
+    ) -> Result<ValueId, String> {
+        let (ptr, len) = self.lower_slice_expr(expr)?;
+        let value = self.lower_i64(idx)?;
+        self.guard_index(idx, value, len);
+        Ok(self.offset_ptr_scaled(ptr, value, size))
     }
 
     pub(crate) fn lower_agg_as(&mut self, expr: &Expr, ty: &Type) -> Result<ValueId, String> {
@@ -529,9 +546,7 @@ impl FnLowerCtx<'_> {
                     }
                 };
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
-                let base_ptr = self.lower_indexable_base(arr, &arr_ty)?;
-                let idx_val = self.lower_i64(idx)?;
-                Ok(self.offset_ptr_scaled(base_ptr, idx_val, esize))
+                self.index_address(arr, &arr_ty, idx, esize)
             }
             ExprKind::Call { callee, args, .. } if self.is_os_result_call(callee) => {
                 let slot = self.alloc_slot(16, 8);
@@ -548,9 +563,7 @@ impl FnLowerCtx<'_> {
                     _ => return Err("lower: slice.get expects a Slice".to_string()),
                 };
                 let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
-                let (s_ptr, _) = self.lower_slice_expr(&args[0])?;
-                let idx_val = self.lower_i64(&args[1])?;
-                Ok(self.offset_ptr_scaled(s_ptr, idx_val, esize))
+                self.slice_index_address(&args[0], &args[1], esize)
             }
             ExprKind::Call { callee, .. } if self.types.extern_callee(expr).is_none() => {
                 let ret_ty = self

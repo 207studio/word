@@ -1,0 +1,17 @@
+fn delay(attempt: i64{0..=10}) -> i64
+    ens 1 <= ret && ret <= 60
+    dec attempt
+{
+    if attempt == 0 { ret 1; }
+    let prior = delay(attempt - 1);
+    if prior > 30 { ret 60; }
+    ret prior * 2;
+}
+
+fn main() -> i64 {
+    if delay(0) != 1 { ret 1; }
+    if delay(5) != 32 { ret 2; }
+    if delay(6) != 60 { ret 3; }
+    if delay(10) != 60 { ret 4; }
+    ret 0;
+}

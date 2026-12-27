@@ -1,0 +1,26 @@
+fn columns(view row: Slice<u8>) -> i64
+    req row.len <= 4096
+    ens -1 <= ret && ret <= row.len + 1
+{
+    let quoted = false;
+    let count = 1;
+    let i = 0;
+    while i < row.len
+        inv 0 <= i && i <= row.len
+        inv 1 <= count && count <= i + 1
+        dec row.len - i
+    {
+        if row[i] == 34 { quoted = !quoted; }
+        if row[i] == 44 && !quoted { count = count + 1; }
+        i = i + 1;
+    }
+    if quoted { ret -1; }
+    ret count;
+}
+
+fn main() -> i64 {
+    if columns(slice.from_str("1,\"Lee, Jo\",ok")) != 3 { ret 1; }
+    if columns(slice.from_str("a,,b,")) != 4 { ret 2; }
+    if columns(slice.from_str("\"open,x")) != -1 { ret 3; }
+    ret 0;
+}

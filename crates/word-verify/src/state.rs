@@ -42,8 +42,9 @@ impl ResourceStatus {
 
 pub(crate) use word_verify_logic::prove::single_var;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ExprInfo {
+    pub(crate) hir_id: Option<word_hir::HirExprId>,
     pub(crate) hir_ty: Option<word_hir::HirTy>,
     pub(crate) lin: Option<LinExpr>,
     pub(crate) alloc_bytes: Option<LinExpr>,
@@ -68,59 +69,20 @@ pub(crate) struct ExprInfo {
 
 impl ExprInfo {
     pub(crate) fn none() -> Self {
-        Self {
-            lin: None,
-            hir_ty: None,
-            alloc_bytes: None,
-            ty: None,
-            slice_len: None,
-            is_view: false,
-            ro_struct_fields: BTreeSet::new(),
-            struct_field_ssas: BTreeMap::new(),
-            buf_origins: BTreeSet::new(),
-            is_freed_slice: false,
-            is_stack_slice: false,
-            stack_struct_fields: BTreeSet::new(),
-            elements: None,
-            float_value: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn with_lin(lin: LinExpr, ty: Type) -> Self {
         Self {
             lin: Some(lin),
-            hir_ty: None,
-            alloc_bytes: None,
-            ty: Some(ty),
-            slice_len: None,
-            is_view: false,
-            ro_struct_fields: BTreeSet::new(),
-            struct_field_ssas: BTreeMap::new(),
-            buf_origins: BTreeSet::new(),
-            is_freed_slice: false,
-            is_stack_slice: false,
-            stack_struct_fields: BTreeSet::new(),
-            elements: None,
-            float_value: None,
+            ..Self::with_ty(ty)
         }
     }
 
     pub(crate) fn with_ty(ty: Type) -> Self {
         Self {
-            lin: None,
-            hir_ty: None,
-            alloc_bytes: None,
             ty: Some(ty),
-            slice_len: None,
-            is_view: false,
-            ro_struct_fields: BTreeSet::new(),
-            struct_field_ssas: BTreeMap::new(),
-            buf_origins: BTreeSet::new(),
-            is_freed_slice: false,
-            is_stack_slice: false,
-            stack_struct_fields: BTreeSet::new(),
-            elements: None,
-            float_value: None,
+            ..Self::default()
         }
     }
 }
@@ -174,6 +136,7 @@ pub(crate) struct VerifyState {
     pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) path_conds: Facts,
     pub(crate) join_bounds: Shared<BTreeMap<String, (i128, i128)>>,
+    pub(crate) join_run: Option<(Vec<u32>, usize)>,
     pub(crate) terms: TermTable,
     pub(crate) ranges: Shared<Vec<Range>>,
     pub(crate) persistent: Shared<BTreeMap<String, crate::ranges::FrozenRange>>,
@@ -242,6 +205,7 @@ impl VerifyState {
             linear_state: Shared::default(),
             path_conds: Facts::default(),
             join_bounds: Shared::default(),
+            join_run: None,
             terms: TermTable::default(),
             ranges: Shared::default(),
             persistent: Shared::default(),

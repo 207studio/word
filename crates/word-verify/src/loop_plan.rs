@@ -4,7 +4,7 @@ use crate::state::{ConstVal, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_hir::{HirExpr, LoopVersion, Place, Projection};
@@ -55,6 +55,7 @@ impl Discovery {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
+    pub(crate) header: crate::shared::Shared<HashMap<String, String>>,
     pub(crate) ranges: Vec<String>,
     pub(crate) measure: Option<(Expr, LinExpr)>,
     pub(crate) audit: Rc<Option<crate::loop_replay::Audit>>,

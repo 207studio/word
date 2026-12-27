@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use word_ast::ast::*;
+use word_smt::{Formula, LinExpr};
 
 use crate::own::children;
 use crate::state::VerifyState;
@@ -107,7 +108,77 @@ pub(crate) fn bottom_exit<'a>(cond: &Expr, body: &'a [Stmt]) -> Option<BottomExi
     (shaped && !stmts_break(prefix)).then_some(BottomExit { prefix, exit, step })
 }
 
+fn entry_constraints<'a>(fact: &'a Formula, known: &mut HashSet<&'a LinExpr>) {
+    match fact {
+        Formula::Le(e) => {
+            known.insert(e);
+        }
+        Formula::And(parts) => {
+            for part in parts {
+                entry_constraints(part, known);
+            }
+        }
+        Formula::Or(parts) if parts.len() == 1 => entry_constraints(&parts[0], known),
+        _ => {}
+    }
+}
+
+fn excluded_on_entry(fact: &Formula, known: &HashSet<&LinExpr>) -> bool {
+    match fact {
+        Formula::False => true,
+        Formula::Le(e) => e.as_const().map_or_else(
+            || {
+                LinExpr::constant(1)
+                    .checked_sub(e)
+                    .is_some_and(|opposite| known.contains(&opposite))
+            },
+            |n| n > 0,
+        ),
+        Formula::And(parts) => parts.iter().any(|p| excluded_on_entry(p, known)),
+        _ => false,
+    }
+}
+
+fn simplify_entry_fact(fact: &Formula, known: &HashSet<&LinExpr>) -> Option<Formula> {
+    let Formula::Or(parts) = fact else {
+        return None;
+    };
+    if parts.iter().any(|p| {
+        matches!(p, Formula::True)
+            || matches!(p, Formula::Le(e) if e.as_const().is_some_and(|n| n <= 0))
+    }) {
+        return Some(Formula::True);
+    }
+    let mut live = parts.iter().filter(|p| !excluded_on_entry(p, known));
+    match (live.next(), live.next()) {
+        (None, _) => Some(Formula::False),
+        (Some(only), None) => Some(only.clone()),
+        _ => None,
+    }
+}
+
 impl VerifyState {
+    pub(crate) fn simplify_loop_entry(&mut self) {
+        let previous = self.path_conds.clone();
+        let Some(start) = previous.iter().position(|f| matches!(f, Formula::Or(_))) else {
+            return;
+        };
+        let mut known = HashSet::new();
+        for fact in previous.iter() {
+            entry_constraints(fact, &mut known);
+        }
+        let mut facts = previous.iter().enumerate().skip(start);
+        if let Some((index, reduced)) =
+            facts.find_map(|(index, f)| simplify_entry_fact(f, &known).map(|fact| (index, fact)))
+        {
+            self.path_conds.truncate(index);
+            self.path_conds.push(reduced);
+            self.path_conds.extend(
+                facts.map(|(_, f)| simplify_entry_fact(f, &known).unwrap_or_else(|| f.clone())),
+            );
+        }
+    }
+
     pub(crate) fn drop_scoped_locals(&mut self, outer: &HashSet<String>) {
         let locals: Vec<String> = self
             .var_types

@@ -38,6 +38,8 @@ impl Suite {
         let mut cmd = Command::new(&self.compiler);
         cmd.current_dir(root())
             .env_remove("WORD_STD")
+            .env("WORD_PAL", root().join("std/word-pal"))
+            .env("WORD_UI", root().join("std/word-ui"))
             .env("WORD_CACHE_DIR", self.dir.join("cache"))
             .args(["ws", action])
             .arg(workspace)

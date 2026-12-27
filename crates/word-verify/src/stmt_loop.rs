@@ -321,8 +321,10 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         let mut body_st = st.clone();
+        body_st.simplify_loop_entry();
         body_st.break_states = Vec::new();
         body_st.active_loop_invs.push(Frame {
+            header: Default::default(),
             ranges: pinned.clone(),
             measure: None,
             audit: Rc::new(None),
@@ -363,6 +365,7 @@ impl<'a> UnitCx<'_, 'a> {
         });
         let audit = Rc::new(self.loop_audit(f, stmt, &body_st));
         let frame = body_st.active_loop_invs.last_mut().unwrap();
+        frame.header = body_st.ssa_map.clone();
         frame.audit = audit.clone();
         frame.measure = decreases.cloned().zip(dec_before.clone());
         let header = body_st.clone();
@@ -796,6 +799,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
             self.havoc_array(st, v);
             let hv = st.fresh(v);
+            st.define(&hv, crate::confirm::Term::Loop);
             st.bind_ssa(v.clone(), hv.clone());
             st.buf_caps.remove(v);
             self.assume_range_for_ssa_key(st, v, &hv);
@@ -805,10 +809,19 @@ impl<'a> UnitCx<'_, 'a> {
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", v);
                         let lhv = st.fresh(&len_key);
+                        st.define(&lhv, crate::confirm::Term::Loop);
                         st.bind_ssa(len_key.clone(), lhv.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&lhv);
                     }
+                    Type::Struct(ref sname)
+                    | Type::Generic {
+                        name: ref sname, ..
+                    } if self.structs.get(sname).is_some_and(|fields| {
+                        fields
+                            .iter()
+                            .all(|(field, ..)| assigned.contains(&format!("{v}.{field}")))
+                    }) => {}
                     Type::Struct(sname) => {
                         self.havoc_struct_fields(st, v, &sname, 0);
                     }
@@ -820,7 +833,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         for v in assigned {
-            self.assume_invariants_along(st, v);
+            if v.rsplit_once('.')
+                .is_none_or(|(parent, _)| !assigned.contains(parent))
+            {
+                self.assume_invariants_along(st, v);
+            }
         }
     }
 }

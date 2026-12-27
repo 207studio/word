@@ -412,6 +412,7 @@ impl Roots {
 }
 
 pub struct CheckedUnit {
+    pub runtime_checks: word_hir::RuntimeChecks,
     pub kind: ArtifactKind,
     pub roots: Roots,
     fragments: crate::fragments::Fragments,
@@ -433,6 +434,7 @@ impl CheckedUnit {
         scheduler: &crate::scheduler::Scheduler,
     ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
         let mut verifier = Verifier::new_for_target(&program, target)
+            .with_options(&scheduler.proof)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
         let enabled = cache.is_some();
@@ -448,6 +450,7 @@ impl CheckedUnit {
             .map_err(|error| vec![hir_diagnostic(error, sources)])?;
         Ok((
             Self {
+                runtime_checks: report.runtime_checks.clone(),
                 kind: ArtifactKind::CheckOnly,
                 roots: Roots {
                     check: exits.keys().cloned().collect(),
@@ -518,6 +521,7 @@ impl CheckedUnit {
             &self.program,
             &self.exits,
             CompileOptions {
+                runtime_checks: self.runtime_checks.clone(),
                 opts,
                 opt_level: opt,
                 track_lines,

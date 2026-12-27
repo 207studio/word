@@ -84,6 +84,7 @@ pub enum Phase {
 }
 
 pub struct Scheduler {
+    pub proof: word_verify::ProofOptions,
     jobs: usize,
     budget: usize,
     samples: Mutex<BTreeMap<(Phase, u32), usize>>,
@@ -95,10 +96,16 @@ impl Scheduler {
             .map(|raw| raw.parse::<usize>().unwrap_or(0))
             .unwrap_or(1024);
         Self {
+            proof: Default::default(),
             jobs,
             budget: mb.saturating_mul(MIB),
             samples: Mutex::default(),
         }
+    }
+
+    pub fn with_proof(mut self, proof: &word_verify::ProofOptions) -> Self {
+        self.proof = proof.clone();
+        self
     }
 
     pub fn batch<T: Send>(
@@ -111,6 +118,7 @@ impl Scheduler {
             return vec![run(0, self)];
         }
         let serial = Self {
+            proof: self.proof.clone(),
             jobs: 1,
             budget: self.budget,
             samples: Mutex::default(),

@@ -722,7 +722,14 @@ fn debug_build_reports_the_malformed_expression_at_its_source() {
     sandbox.write("main.word", "import \"bad.word\";\n");
     sandbox.write("bad.word", "fn main() -> i64 {\n    ret 1 + ;\n}\n");
     for entry in ["bad.word", "main.word"] {
-        let out = sandbox.run(&["build", "-g", entry, "--format=agent", "--no-cache"]);
+        let out = sandbox.run(&[
+            "build",
+            "-g",
+            entry,
+            "--target=linux-x64",
+            "--format=agent",
+            "--no-cache",
+        ]);
         expect(&out, 2, "\"code\": \"E_PARSE\"");
         assert!(
             text(&out).contains("\"file\": \"bad.word\", \"line\": 2, \"col\": 13"),
@@ -781,8 +788,8 @@ fn debug_outputs_are_opt_in_and_reproducible() {
         expect(&sandbox.run(&args), 0, "BUILT");
         fs::read(sandbox.0.join(name)).unwrap()
     };
-    let plain = build(&[], "plain");
-    let elf = build(&["--debug"], "debug");
+    let plain = build(&["--target=linux-x64"], "plain");
+    let elf = build(&["--target=linux-x64", "--debug"], "debug");
     assert!(elf.starts_with(b"\x7fELF"));
     assert!(!plain.windows(11).any(|w| w == b".debug_line"));
     assert!(elf.windows(11).any(|w| w == b".debug_line"));

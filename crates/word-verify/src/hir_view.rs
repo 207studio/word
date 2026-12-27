@@ -13,6 +13,7 @@ use crate::{Owner, UnitCx};
 
 #[derive(Default, Clone)]
 pub(crate) struct FnFacts<'s> {
+    checks: Option<std::rc::Rc<CheckSites>>,
     pub(crate) exits: Option<std::rc::Rc<word_own::ExitIndex>>,
     pub(crate) params: HashMap<String, word_hir::LocalId>,
     pub(crate) path: word_own::HirPath,
@@ -20,7 +21,91 @@ pub(crate) struct FnFacts<'s> {
     pub(crate) expr: Option<&'s HirExpr>,
 }
 
+struct CheckSites {
+    owner: DefId,
+    ids: HashMap<*const HirExpr, word_hir::HirExprId>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CheckAt {
+    Arithmetic,
+    Index,
+    Store,
+    SliceRange,
+    Narrow {
+        id: Option<word_hir::HirExprId>,
+        min: i64,
+        max: u64,
+    },
+}
+
+impl UnitCx<'_, '_> {
+    pub(crate) fn defer_check(&mut self, site: CheckAt, span: &Span) -> bool {
+        use word_hir::RuntimeCheck;
+        let Some(sites) = &self.facts.checks else {
+            return false;
+        };
+        let Some(stmt) = self.facts.stmt(&self.facts.path) else {
+            return false;
+        };
+        if self.discovery.in_trial() || matches!(stmt, HirStmtKind::GhostLet { .. }) {
+            return false;
+        }
+        if let HirStmtKind::Expr(HirExpr {
+            kind: HirExprKind::Call { target, .. },
+            ..
+        }) = stmt
+        {
+            let proof = match target {
+                HirCallTarget::Intrinsic(_, name, _) | HirCallTarget::Unresolved(name, _) => {
+                    name == "assert"
+                }
+                HirCallTarget::Direct(id, _) => self
+                    .frozen
+                    .view
+                    .program
+                    .fns
+                    .iter()
+                    .any(|f| f.def_id == *id && f.is_lemma),
+                _ => false,
+            };
+            if proof {
+                return false;
+            }
+        }
+        let expr = self.facts.expr.filter(|node| node.span == *span);
+        let (node, kind) = match site {
+            CheckAt::Arithmetic => (expr, RuntimeCheck::Arithmetic),
+            CheckAt::Index => (child(expr, 1), RuntimeCheck::Index),
+            CheckAt::SliceRange => (expr, RuntimeCheck::SliceRange),
+            CheckAt::Narrow { id, min, max } => {
+                let Some(id) = id else {
+                    return false;
+                };
+                self.runtime_checks
+                    .insert((sites.owner, id, RuntimeCheck::Narrow { min, max }));
+                return true;
+            }
+            CheckAt::Store => match stmt {
+                HirStmtKind::ElemStore { index, .. } => (Some(index), RuntimeCheck::Index),
+                _ => return false,
+            },
+        };
+        let Some(id) = node.and_then(|e| sites.ids.get(&std::ptr::from_ref(e))) else {
+            return false;
+        };
+        self.runtime_checks.insert((sites.owner, *id, kind));
+        true
+    }
+}
+
 impl<'s> FnFacts<'s> {
+    pub(crate) fn expr_id(&self, span: Span) -> Option<word_hir::HirExprId> {
+        let checks = self.checks.as_ref()?;
+        let expr = self.expr.filter(|node| node.span == span)?;
+        checks.ids.get(&std::ptr::from_ref(expr)).copied()
+    }
+
     pub(crate) fn stmt(&self, path: &word_own::HirPath) -> Option<&'s HirStmtKind> {
         let mut steps = path.ordinals().iter().copied();
         let mut body = self.body;
@@ -172,10 +257,20 @@ impl<'a> HirView<'a> {
         self.contracts.as_ref().ok()?.signature(id)
     }
 
-    fn function_facts(&self, at: usize, f: &FnDecl) -> Option<FnFacts<'_>> {
+    fn function_facts(&self, at: usize, f: &FnDecl, runtime: bool) -> Option<FnFacts<'_>> {
         let typed = self.program.fns.get(at)?;
-        HirNodeIndex::for_fn(f, typed).ok()?;
+        let index = HirNodeIndex::for_fn(f, typed).ok()?;
         Some(FnFacts {
+            checks: (runtime && !f.is_lemma).then(|| {
+                std::rc::Rc::new(CheckSites {
+                    owner: typed.def_id,
+                    ids: index
+                        .expressions()
+                        .enumerate()
+                        .map(|(i, (_, node))| (std::ptr::from_ref(node), word_hir::HirExprId(i)))
+                        .collect(),
+                })
+            }),
             params: typed
                 .params
                 .iter()
@@ -247,7 +342,8 @@ impl<'a> UnitCx<'_, 'a> {
             UnitId::Drop { index, .. } => {
                 view.drop_facts(self.program, &self.items.units[index].type_name, f)
             }
-            UnitId::Function(i) | UnitId::Modular(i) => view.function_facts(i, f),
+            UnitId::Function(i) => view.function_facts(i, f, self.options.runtime_checks),
+            UnitId::Modular(i) => view.function_facts(i, f, false),
         };
         if facts.is_none() {
             self.fallbacks += 1;

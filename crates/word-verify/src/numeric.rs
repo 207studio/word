@@ -142,7 +142,7 @@ impl<'a> UnitCx<'_, 'a> {
         &mut self,
         f: &FnDecl,
         st: &mut VerifyState,
-        lin: Option<&LinExpr>,
+        info: &ExprInfo,
         narrowing: Narrowing<'_>,
     ) {
         let Narrowing {
@@ -155,7 +155,19 @@ impl<'a> UnitCx<'_, 'a> {
         let src = expr.to_source();
         let name = ty.display();
         let violated = format!("{} <= {} && {} <= {}", lo, src, src, hi);
-        let Some(lin) = lin else {
+        let site = crate::hir_view::CheckAt::Narrow {
+            id: info.hir_id.filter(|_| {
+                info.ty.as_ref().is_some_and(Type::is_integer)
+                    && !is_numeric_literal(expr)
+                    && !matches!(expr.kind, ExprKind::SpecInt(_))
+            }),
+            min: lo as i64,
+            max: hi as u64,
+        };
+        let Some(lin) = info.lin.as_ref() else {
+            if self.defer_check(site, span) {
+                return;
+            }
             self.emit_fn_diag(
                 f,
                 code,
@@ -179,7 +191,8 @@ impl<'a> UnitCx<'_, 'a> {
             Formula::ge(lin.clone(), LinExpr::constant(lo)),
             Formula::le(lin.clone(), LinExpr::constant(hi)),
         ]);
-        self.check_obligation(
+        self.check_executable(
+            site,
             f,
             st,
             &goal,
@@ -327,7 +340,7 @@ impl<'a> UnitCx<'_, 'a> {
                 self.prove_range(
                     f,
                     st,
-                    info.lin.as_ref(),
+                    info,
                     Narrowing {
                         ty: target,
                         expr,
@@ -357,7 +370,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.prove_range(
             f,
             st,
-            info.lin.as_ref(),
+            info,
             Narrowing {
                 ty: target,
                 expr,
@@ -493,6 +506,9 @@ impl<'a> UnitCx<'_, 'a> {
             )
         };
         let Some(e) = res else {
+            if self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span) {
+                return Some(LinExpr::var(self.fresh_op(st, "checked", ty, None)));
+            }
             self.emit_fn_diag(
                 f,
                 "E_INT_OVERFLOW",
@@ -516,7 +532,8 @@ impl<'a> UnitCx<'_, 'a> {
             Formula::ge(e.clone(), LinExpr::constant(lo)),
             Formula::le(e.clone(), LinExpr::constant(hi)),
         ]);
-        self.check_obligation(
+        self.check_executable(
+            crate::hir_view::CheckAt::Arithmetic,
             f,
             st,
             &goal,
@@ -883,7 +900,8 @@ impl<'a> UnitCx<'_, 'a> {
             } else {
                 format!("{}::MIN", ty.display())
             };
-            if self.check_obligation(
+            if self.check_executable(
+                crate::hir_view::CheckAt::Arithmetic,
                 f,
                 st,
                 &safe_trap,
@@ -912,7 +930,7 @@ impl<'a> UnitCx<'_, 'a> {
             ) {
                 st.eliminated_div_checks += 1;
             }
-        } else {
+        } else if !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span) {
             self.emit_fn_diag(
                 f,
                 "E_DIV_BY_ZERO",
@@ -953,7 +971,7 @@ impl<'a> UnitCx<'_, 'a> {
                     self.prove_range(
                         f,
                         st,
-                        info.lin.as_ref(),
+                        &info,
                         Narrowing {
                             ty: to,
                             expr: inner,

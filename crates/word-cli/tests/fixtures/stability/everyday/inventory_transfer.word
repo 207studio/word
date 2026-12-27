@@ -1,0 +1,24 @@
+fn move_stock(inout bins: [i64; 2], count: i64) -> bool
+    req 0 <= bins[0] && bins[0] <= 100
+    req 0 <= bins[1] && bins[1] <= 100
+    ens bins[0] + bins[1] == old(bins[0]) + old(bins[1])
+    ens 0 <= bins[0] && bins[0] <= old(bins[0])
+    ens old(bins[1]) <= bins[1] && bins[1] <= 100
+    ens ret == false => bins[0] == old(bins[0])
+{
+    if count <= 0 { ret false; }
+    if count > bins[0] { ret false; }
+    if count > 100 - bins[1] { ret false; }
+    bins[0] = bins[0] - count;
+    bins[1] = bins[1] + count;
+    ret true;
+}
+
+fn main() -> i64 {
+    let bins: [i64; 2] = [25, 90];
+    if move_stock(bins, 11) { ret 1; }
+    if !move_stock(bins, 10) { ret 2; }
+    if bins[0] != 15 { ret 3; }
+    if bins[1] != 100 { ret 4; }
+    ret 0;
+}

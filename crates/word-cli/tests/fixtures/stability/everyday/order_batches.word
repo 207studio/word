@@ -1,0 +1,23 @@
+fn batches(items: i64{0..=500}, capacity: i64{1..=50}) -> i64
+    ens 0 <= ret && ret <= items
+{
+    let left = items;
+    let loads = 0;
+    while left >= capacity
+        inv 0 <= left && left <= items
+        inv 0 <= loads && loads + left <= items
+        dec left
+    {
+        left = left - capacity;
+        loads = loads + 1;
+    }
+    if left > 0 { ret loads + 1; }
+    ret loads;
+}
+
+fn main() -> i64 {
+    if batches(0, 4) != 0 { ret 1; }
+    if batches(24, 6) != 4 { ret 2; }
+    if batches(25, 6) != 5 { ret 3; }
+    ret 0;
+}

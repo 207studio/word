@@ -1,0 +1,33 @@
+fn digit(byte: u8) -> i64
+    ens -1 <= ret && ret <= 9
+{
+    if byte < 48 { ret -1; }
+    if byte > 57 { ret -1; }
+    ret (byte as i64) - 48;
+}
+
+fn parse_clock(view text: Slice<u8>) -> i64
+    ens -1 <= ret && ret < 1440
+{
+    if text.len != 5 { ret -1; }
+    if text[2] != 58 { ret -1; }
+    let a = digit(text[0]);
+    let b = digit(text[1]);
+    let c = digit(text[3]);
+    let d = digit(text[4]);
+    if !(a >= 0 && b >= 0 && c >= 0 && d >= 0) { ret -1; }
+    let hour = 10 * a + b;
+    let minute = 10 * c + d;
+    if hour >= 24 { ret -1; }
+    if minute >= 60 { ret -1; }
+    ret hour * 60 + minute;
+}
+
+fn main() -> i64 {
+    if parse_clock(slice.from_str("23:59")) != 1439 { ret 1; }
+    if parse_clock(slice.from_str("07:03")) != 423 { ret 2; }
+    if parse_clock(slice.from_str("24:00")) != -1 { ret 3; }
+    if parse_clock(slice.from_str("03:60")) != -1 { ret 4; }
+    if parse_clock(slice.from_str("01:2x")) != -1 { ret 5; }
+    ret 0;
+}

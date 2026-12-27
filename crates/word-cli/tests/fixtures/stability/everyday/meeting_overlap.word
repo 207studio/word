@@ -1,0 +1,19 @@
+fn shared_minutes(a: i64, b: i64, c: i64, d: i64) -> i64
+    req 0 <= a && a <= b && b <= 1440
+    req 0 <= c && c <= d && d <= 1440
+    ens 0 <= ret && ret <= b - a && ret <= d - c
+{
+    let start = a;
+    let end = b;
+    if c > start { start = c; }
+    if d < end { end = d; }
+    if end <= start { ret 0; }
+    ret end - start;
+}
+
+fn main() -> i64 {
+    if shared_minutes(480, 540, 525, 570) != 15 { ret 1; }
+    if shared_minutes(90, 100, 60, 120) != 10 { ret 2; }
+    if shared_minutes(30, 45, 45, 60) != 0 { ret 3; }
+    ret 0;
+}

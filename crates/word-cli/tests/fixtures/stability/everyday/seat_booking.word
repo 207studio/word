@@ -1,0 +1,24 @@
+fn reserve(inout seats: Slice<i64>, guest: i64) -> i64
+    req guest > 0
+    ens -1 <= ret && ret < seats.len
+    ens ret >= 0 => seats[ret] == guest
+    eff { mem }
+{
+    for i in 0..seats.len {
+        if seats[i] == 0 {
+            seats[i] = guest;
+            ret i;
+        }
+    }
+    ret -1;
+}
+
+fn main() -> i64 eff { mem } {
+    let row: [i64; 4] = [8, 0, 6, 0];
+    let seats = slice.from_array(row, 0, 4);
+    if reserve(seats, 5) != 1 { ret 1; }
+    if reserve(seats, 9) != 3 { ret 2; }
+    if reserve(seats, 7) != -1 { ret 3; }
+    if !(row[0] == 8 && row[1] == 5 && row[2] == 6 && row[3] == 9) { ret 4; }
+    ret 0;
+}

@@ -1,0 +1,29 @@
+fn compact(inout stops: Slice<i64>) -> i64
+    ens 0 <= ret && ret <= stops.len
+    eff { mem }
+{
+    if stops.len == 0 { ret 0; }
+    let used = 1;
+    let i = 1;
+    while i < stops.len
+        inv 1 <= used && used <= i && i <= stops.len
+        dec stops.len - i
+    {
+        if stops[i] != stops[used - 1] {
+            stops[used] = stops[i];
+            used = used + 1;
+        }
+        i = i + 1;
+    }
+    ret used;
+}
+
+fn main() -> i64 eff { mem } {
+    let route: [i64; 7] = [4, 4, 2, 2, 2, 4, 9];
+    let stops = slice.from_array(route, 0, 7);
+    if compact(stops) != 4 { ret 1; }
+    if !(route[0] == 4 && route[1] == 2 && route[2] == 4 && route[3] == 9) { ret 2; }
+    let empty = slice.from_array(route, 0, 0);
+    if compact(empty) != 0 { ret 3; }
+    ret 0;
+}

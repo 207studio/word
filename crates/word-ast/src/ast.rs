@@ -1126,6 +1126,15 @@ fn float_source(bits: u64) -> String {
 }
 
 impl Expr {
+    pub fn pattern_integer(&self) -> Option<i128> {
+        match &self.kind {
+            ExprKind::Int(n) => Some(i128::from(*n)),
+            ExprKind::SpecInt(n) => Some(n.0),
+            ExprKind::UnOp(UnOp::Neg, inner) => inner.pattern_integer()?.checked_neg(),
+            _ => None,
+        }
+    }
+
     pub fn range_spec(&self) -> Option<RangeSpec<&Expr>> {
         let ExprKind::BinOp(BinOp::And, lo, hi) = &self.kind else {
             return None;

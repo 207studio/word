@@ -104,8 +104,8 @@ impl SurfaceResolver {
                 type_args,
             } => {
                 self.resolve_call(callee, args, type_args, expected, &site)?;
-                if callee == "io.println" {
-                    self.lower_println(args, env);
+                if matches!(callee.as_str(), "io.print" | "io.println" | "io.write") {
+                    self.lower_print_string(args, env);
                 }
             }
             ExprKind::EnumVariant {

@@ -38,6 +38,16 @@ pub use refinement::RefinementIndex;
 pub use summary::{FnSummary, RoReturn, RoWrite, SummaryStore};
 pub use ty::HirTy;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuntimeCheck {
+    Arithmetic,
+    Index,
+    SliceRange,
+    Narrow { min: i64, max: u64 },
+}
+
+pub type RuntimeChecks = std::collections::BTreeSet<(DefId, HirExprId, RuntimeCheck)>;
+
 pub fn compute_summaries(program: &word_ast::ast::Program) -> SummaryStore {
     let consts = eval_program_consts(program);
     let defs = DefTable::default();

@@ -1,0 +1,39 @@
+fn blocks(a: i64, b: i64) -> i64
+    req -100 <= a && a <= 100 && -100 <= b && b <= 100
+    ens 0 <= ret && ret <= 200
+{
+    if a > b { ret a - b; }
+    ret b - a;
+}
+
+fn walk(view stops: Slice<(i64, i64)>) -> i64
+    req stops.len <= 100
+    ens -1 <= ret && ret <= 400 * stops.len
+{
+    let x = 0;
+    let y = 0;
+    let total = 0;
+    let i = 0;
+    while i < stops.len
+        inv 0 <= i && i <= stops.len
+        inv -100 <= x && x <= 100 && -100 <= y && y <= 100
+        inv 0 <= total && total <= 400 * i
+        dec stops.len - i
+    {
+        let (a, b) = stops[i];
+        if !(-100 <= a && a <= 100 && -100 <= b && b <= 100) { ret -1; }
+        total = total + blocks(x, a) + blocks(y, b);
+        x = a;
+        y = b;
+        i = i + 1;
+    }
+    ret total;
+}
+
+fn main() -> i64 {
+    let stops: [(i64, i64); 4] = [(3, -4), (3, 2), (-1, 1), (101, 0)];
+    if walk(slice.from_array(stops, 0, 3)) != 18 { ret 1; }
+    if walk(slice.from_array(stops, 0, 4)) != -1 { ret 2; }
+    if walk(slice.from_array(stops, 0, 0)) != 0 { ret 3; }
+    ret 0;
+}

@@ -173,12 +173,7 @@ impl Parser {
                 }));
             }
         }
-        let saved_implies = self.allow_implies;
-        self.allow_implies = false;
-        let expr_res = self.parse_expr_no_struct();
-        self.allow_implies = saved_implies;
-        let expr = expr_res?;
-        Ok(Some(expr))
+        self.parse_pattern_expr().map(Some)
     }
 
     fn match_inout(&mut self) -> bool {
@@ -198,21 +193,8 @@ impl Parser {
         let keyword = self.expect(TokenKind::Match)?;
         let inout = self.match_inout();
         let scrutinee = self.parse_value_subject(keyword)?;
-        self.expect(TokenKind::LBrace)?;
-        let mut arms = Vec::new();
         let mut first_ty = None;
-        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let pattern = self.match_pattern(inout)?;
-            self.expect(TokenKind::FatArrow)?;
-            let body = self.with_move_binding(pattern.binds_move(), |parser| {
-                parser.parse_value_arm(&mut first_ty)
-            })?;
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            }
-            arms.push(pattern.arm(body, inout));
-        }
-        self.expect(TokenKind::RBrace)?;
+        let arms = self.match_arms(inout, |parser| parser.parse_value_arm(&mut first_ty))?;
         Ok((scrutinee, arms, first_ty))
     }
 
@@ -412,30 +394,17 @@ impl Parser {
         self.advance();
         let inout = self.match_inout();
         let scrutinee = self.parse_expr_no_struct()?;
-        self.expect(TokenKind::LBrace)?;
-        let mut arms = Vec::new();
-        while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let pattern = self.match_pattern(inout)?;
-            self.expect(TokenKind::FatArrow)?;
-            let outer_move = self.move_bound;
-            self.move_bound |= pattern.binds_move();
-            let body = if self.peek().kind == TokenKind::LBrace {
-                self.parse_block()?
-            } else {
-                self.enter_stmt_depth(span)?;
-                let res = self.parse_stmts();
-                self.leave_stmt_depth();
-                let stmts = res?;
-                self.eat_optional_semi();
-                stmts
-            };
-            self.move_bound = outer_move;
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
+        let arms = self.match_arms(inout, |parser| {
+            if parser.peek().kind == TokenKind::LBrace {
+                return parser.parse_block();
             }
-            arms.push(pattern.arm(body, inout));
-        }
-        self.expect(TokenKind::RBrace)?;
+            parser.enter_stmt_depth(span)?;
+            let res = parser.parse_stmts();
+            parser.leave_stmt_depth();
+            let stmts = res?;
+            parser.eat_optional_semi();
+            Ok(stmts)
+        })?;
         Ok(vec![Stmt {
             kind: StmtKind::Match { scrutinee, arms },
             span,

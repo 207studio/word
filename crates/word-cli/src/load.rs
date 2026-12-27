@@ -2,41 +2,149 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use word_parse::lexer::{self, TokenKind};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_pkg::{
-    find_std_root, normalize_crate_ident, KitRoots, PkgError, PkgErrorCode, WorkspaceGraph,
-};
+use word_pkg::{normalize_crate_ident, KitRoots, PkgError, PkgErrorCode, WorkspaceGraph};
 
 use crate::source;
 
-fn std_root_error(dir: &Path, origin: &str) -> PkgError {
-    PkgError::new(
-        PkgErrorCode::ManifestIo,
-        format!("{} '{}' has no Word.toml", origin, dir.display()),
-    )
-    .with_hint("point `--std=DIR` (or WORD_STD) at the std workspace, e.g. std/word-std")
+static OVERRIDES: OnceLock<KitRoots> = OnceLock::new();
+
+pub fn take_kit_flags(args: &[String]) -> Result<Vec<String>, String> {
+    let mut roots = KitRoots::default();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            rest.push(arg.clone());
+            rest.extend(iter.cloned());
+            break;
+        }
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let slot = match flag {
+            "--pal" => &mut roots.pal,
+            "--ui" => &mut roots.ui_core,
+            _ => {
+                rest.push(arg.clone());
+                continue;
+            }
+        };
+        let dir = value
+            .or_else(|| iter.next().map(String::as_str))
+            .filter(|dir| !dir.is_empty() && !dir.starts_with("--"))
+            .ok_or_else(|| format!("missing value for `{flag}`"))?;
+        *slot = Some(PathBuf::from(dir));
+    }
+    OVERRIDES
+        .set(roots)
+        .expect("one workspace command per process");
+    Ok(rest)
+}
+
+struct Kit {
+    flag: &'static str,
+    variable: &'static str,
+    workspace: &'static str,
+    package: Option<&'static str>,
+}
+
+impl Kit {
+    fn locate(&self, start: &Path, std_root: Option<&Path>) -> Option<PathBuf> {
+        let exe = env::current_exe().ok();
+        let bin = exe.as_deref().and_then(Path::parent);
+        let prefix = bin.filter(|p| p.ends_with("bin")).and_then(Path::parent);
+        let installed = [
+            bin.map(|p| p.join("std")),
+            prefix.map(|p| p.join("std")),
+            prefix.map(|p| p.join("share/word/std")),
+            prefix.map(|p| p.join("share/word")),
+        ];
+        let under = |base: PathBuf| {
+            let dir = base.join(self.workspace);
+            dir.join("Word.toml").is_file().then_some(dir)
+        };
+        installed
+            .into_iter()
+            .flatten()
+            .find_map(under)
+            .or_else(|| {
+                let start = if start.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    start
+                };
+                let root = fs::canonicalize(start).ok()?;
+                root.ancestors()
+                    .find_map(|dir| under(dir.join("std")))
+                    .or_else(|| {
+                        (root.ends_with(self.workspace)
+                            && root.join("crates").is_dir()
+                            && root.join("Word.toml").is_file())
+                        .then_some(root)
+                    })
+            })
+            .or_else(|| under(std_root?.parent()?.to_owned()))
+    }
+
+    fn discover(
+        &self,
+        start: &Path,
+        explicit: Option<&Path>,
+        std_root: Option<&Path>,
+    ) -> Result<Option<PathBuf>, PkgError> {
+        let selected = explicit.map(|p| (p.to_owned(), self.flag)).or_else(|| {
+            env::var_os(self.variable)
+                .filter(|v| !v.is_empty())
+                .map(|v| (PathBuf::from(v), self.variable))
+        });
+        let Some((mut path, origin)) = selected.or_else(|| {
+            self.locate(start, std_root)
+                .map(|dir| (dir, self.workspace))
+        }) else {
+            return Ok(None);
+        };
+        if let Some(name) = self.package {
+            if path.join("crates").is_dir() {
+                path = path.join("crates").join(name);
+            }
+            if path.is_symlink() {
+                return Err(PkgError::new(
+                    PkgErrorCode::ManifestIo,
+                    format!("kit root {} cannot be a symlink", path.display()),
+                ));
+            }
+        }
+        if path.as_os_str().is_empty() || !path.join("Word.toml").is_file() {
+            return Err(PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("{origin} directory '{}' has no Word.toml", path.display()),
+            )
+            .with_hint(format!(
+                "point `{}=DIR` (or {}) at std/{}",
+                self.flag, self.variable, self.workspace
+            )));
+        }
+        fs::canonicalize(&path).map(Some).map_err(|e| {
+            PkgError::new(
+                PkgErrorCode::ManifestIo,
+                format!("invalid {origin} directory {}: {e}", path.display()),
+            )
+        })
+    }
 }
 
 pub fn std_root(start: &Path, explicit: Option<&Path>) -> Result<Option<PathBuf>, PkgError> {
-    let env_dir = env::var_os("WORD_STD")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let chosen = explicit
-        .map(|d| (d.to_path_buf(), "--std directory"))
-        .or_else(|| env_dir.map(|d| (d, "WORD_STD directory")));
-    if let Some((dir, origin)) = chosen {
-        if !dir.join("Word.toml").is_file() {
-            return Err(std_root_error(&dir, origin));
-        }
+    Kit {
+        flag: "--std",
+        variable: "WORD_STD",
+        workspace: "word-std",
+        package: None,
     }
-    let start = if start.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        start
-    };
-    Ok(find_std_root(start, explicit).map(|d| fs::canonicalize(&d).unwrap_or(d)))
+    .discover(start, explicit, None)
 }
 
 pub struct LoadedWorkspace {
@@ -74,29 +182,27 @@ pub fn workspace_graph(
         dir,
         target,
         std_root,
-        kit_roots()?,
+        kit_roots(dir, std_root)?,
     )?)
 }
 
-fn kit_roots() -> Result<KitRoots, PkgError> {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let Ok(repo) = fs::canonicalize(repo) else {
-        return Ok(KitRoots::default());
+fn kit_roots(dir: &Path, std_root: Option<&Path>) -> Result<KitRoots, PkgError> {
+    let flags = OVERRIDES.get_or_init(KitRoots::default);
+    let pal = Kit {
+        flag: "--pal",
+        variable: "WORD_PAL",
+        workspace: "word-pal",
+        package: Some("word-pal"),
     };
-    let package = |relative: &str| {
-        let dir = repo.join(relative);
-        match fs::canonicalize(&dir) {
-            Ok(path) if path == dir => Ok(Some(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            _ => Err(PkgError::new(
-                PkgErrorCode::ManifestIo,
-                format!("invalid canonical kit directory {}", dir.display()),
-            )),
-        }
+    let ui = Kit {
+        flag: "--ui",
+        variable: "WORD_UI",
+        workspace: "word-ui",
+        package: Some("word-ui-core"),
     };
     Ok(KitRoots {
-        ui_core: package("std/word-ui/crates/word-ui-core")?,
-        pal: package("std/word-pal/crates/word-pal")?,
+        pal: pal.discover(dir, flags.pal.as_deref(), std_root)?,
+        ui_core: ui.discover(dir, flags.ui_core.as_deref(), std_root)?,
     })
 }
 

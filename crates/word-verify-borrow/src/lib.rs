@@ -22,7 +22,7 @@ struct Val {
     temp: bool,
     owns: bool,
     replaces: bool,
-    source: Option<usize>,
+    source: Option<(usize, String)>,
     writeback: Option<(usize, String)>,
 }
 
@@ -568,8 +568,8 @@ impl<'t, 'a> Flow<'t, 'a> {
             } else {
                 write(&mut v.prov, &rel, &Paths::new(), true);
             }
-            match v.source {
-                Some(outer) => (i, rel) = (outer, format!("?{rel}")),
+            match &v.source {
+                Some((outer, payload)) => (i, rel) = (*outer, format!("{payload}{rel}")),
                 None => return,
             }
         }
@@ -719,7 +719,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                 out
             }
             ExprKind::EnumVariant {
-                enum_name, payload, ..
+                enum_name,
+                variant,
+                payload,
+                ..
             } => {
                 let mut out = Val {
                     temp: true,
@@ -728,7 +731,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if let Some(p) = payload {
                     let v = self.consume(p);
                     out.borrows(&v);
-                    embed(&mut out.prov, "?", &v.prov);
+                    embed(&mut out.prov, &format!("?{variant}"), &v.prov);
                 }
                 out
             }
@@ -1110,7 +1113,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 for variant in &decl.variants {
                     self.st = entry.clone();
                     if let Some(ty) = &variant.payload {
-                        self.drop_at(0, "?", ty, span, "the payload");
+                        self.drop_at(0, &format!("?{}", variant.name), ty, span, "the payload");
                     }
                     exits = Some(match exits {
                         Some(prev) => prev.merge(std::mem::take(&mut self.st), &mut self.ids),

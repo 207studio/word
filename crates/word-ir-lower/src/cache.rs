@@ -24,6 +24,7 @@ pub struct CacheStats {
 }
 
 pub struct CompileOptions<'a> {
+    pub runtime_checks: word_hir::RuntimeChecks,
     pub opts: LowerOptions,
     pub opt_level: OptLevel,
     pub track_lines: bool,
@@ -73,6 +74,7 @@ fn location(span: &Span) -> Option<SourceLocation> {
 
 #[derive(Default)]
 pub(crate) struct Session<'a> {
+    pub(crate) runtime_checks: word_hir::RuntimeChecks,
     pub(crate) expose: Option<&'a BTreeMap<String, String>>,
     pub(crate) cache: Option<&'a dyn FragmentCache>,
     pub(crate) names: Vec<String>,
@@ -249,7 +251,8 @@ pub fn compile_selected(
 ) -> Result<(IrModule, CacheStats), String> {
     let mut session = Session {
         expose,
-        cache: cache.enabled().then_some(cache),
+        cache: (options.runtime_checks.is_empty() && cache.enabled()).then_some(cache),
+        runtime_checks: options.runtime_checks,
         ..Session::default()
     };
     let mut module = lower::assemble(

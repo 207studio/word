@@ -1,5 +1,12 @@
 use super::*;
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExprMode {
+    Normal,
+    Complete,
+    Pattern,
+}
+
 struct PendingOp {
     left: Expr,
     origin: Option<Operand>,
@@ -27,20 +34,27 @@ impl Parser {
     }
 
     pub fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_expr_with_eof(false)
+        self.parse_expr_mode(ExprMode::Normal)
     }
 
     pub fn parse_complete_expr(&mut self) -> Result<Expr, String> {
         self.reject_reserved_tokens()?;
-        self.parse_expr_with_eof(true)
+        self.parse_expr_mode(ExprMode::Complete)
     }
 
-    fn parse_expr_with_eof(&mut self, require_eof: bool) -> Result<Expr, String> {
+    pub(super) fn parse_pattern_expr(&mut self) -> Result<Expr, String> {
+        let prev = std::mem::replace(&mut self.allow_struct_lit, false);
+        let result = self.parse_expr_mode(ExprMode::Pattern);
+        self.allow_struct_lit = prev;
+        result
+    }
+
+    fn parse_expr_mode(&mut self, mode: ExprMode) -> Result<Expr, String> {
         let root = self.tracking.as_deref().and_then(Tracking::root);
         let siblings = std::mem::take(&mut self.expr_height);
         self.start_node();
-        let result = self.parse_expr_inner().and_then(|expr| {
-            if require_eof {
+        let result = self.parse_expr_inner(mode).and_then(|expr| {
+            if mode == ExprMode::Complete {
                 self.expect(TokenKind::Eof)?;
             }
             Ok(expr)
@@ -57,9 +71,13 @@ impl Parser {
         result
     }
 
-    fn parse_expr_inner(&mut self) -> Result<Expr, String> {
-        let left = self.parse_binop()?;
-        self.parse_implies_tail(left)
+    fn parse_expr_inner(&mut self, mode: ExprMode) -> Result<Expr, String> {
+        let left = self.parse_binop(mode)?;
+        if mode == ExprMode::Pattern {
+            Ok(left)
+        } else {
+            self.parse_implies_tail(left)
+        }
     }
 
     pub(super) fn parse_implies_tail(&mut self, mut left: Expr) -> Result<Expr, String> {
@@ -68,7 +86,7 @@ impl Parser {
                 let span = self.advance().span;
                 self.enter_depth(span)?;
                 let mut height = std::mem::take(&mut self.expr_height);
-                let right = self.parse_expr_inner();
+                let right = self.parse_expr_inner(ExprMode::Normal);
                 self.leave_depth();
                 let right = right?;
                 height.extend(1, 1, span)?;
@@ -84,7 +102,7 @@ impl Parser {
             } else if self.peek().kind == TokenKind::Iff {
                 let span = self.advance().span;
                 let height = std::mem::take(&mut self.expr_height);
-                let right = self.parse_binop()?;
+                let right = self.parse_binop(ExprMode::Normal)?;
                 self.expr_height.binary(height, span)?;
                 left = Expr {
                     kind: ExprKind::BinOp(BinOp::Eq, Box::new(left), Box::new(right)),
@@ -119,10 +137,10 @@ impl Parser {
         }
     }
 
-    fn parse_binop(&mut self) -> Result<Expr, String> {
+    fn parse_binop(&mut self, mode: ExprMode) -> Result<Expr, String> {
         let origin = self.operand();
         let left = self.parse_cast()?;
-        self.parse_binop_tail(left, origin)
+        self.binop_tail(left, origin, mode)
     }
 
     pub(super) fn operand(&self) -> Option<Operand> {
@@ -131,17 +149,31 @@ impl Parser {
 
     pub(super) fn parse_binop_tail(
         &mut self,
+        right: Expr,
+        origin: Option<Operand>,
+    ) -> Result<Expr, String> {
+        self.binop_tail(right, origin, ExprMode::Normal)
+    }
+
+    fn binop_tail(
+        &mut self,
         mut right: Expr,
         mut origin: Option<Operand>,
+        mode: ExprMode,
     ) -> Result<Expr, String> {
-        if self.peek_binop().is_some() {
+        let next_op = |parser: &Self| {
+            parser
+                .peek_binop()
+                .filter(|(op, _)| mode != ExprMode::Pattern || *op != BinOp::BitOr)
+        };
+        if next_op(self).is_some() {
             if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
                 t.group(mark, self.pos);
             }
         }
         let mut pending: Vec<PendingOp> = Vec::new();
         loop {
-            let next = self.peek_binop();
+            let next = next_op(self);
             let floor = next.map_or(0, |(_, prec)| prec);
             while let Some(PendingOp {
                 left,

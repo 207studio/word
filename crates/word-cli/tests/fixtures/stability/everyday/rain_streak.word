@@ -1,0 +1,29 @@
+fn longest_wet_spell(view days: Slice<i64>) -> i64
+    ens 0 <= ret && ret <= days.len
+{
+    let i = 0;
+    let streak = 0;
+    let best = 0;
+    while i < days.len
+        inv 0 <= i && i <= days.len
+        inv 0 <= streak && streak <= best && best <= i
+        dec days.len - i
+    {
+        if days[i] > 0 {
+            streak = streak + 1;
+            if streak > best { best = streak; }
+        } else {
+            streak = 0;
+        }
+        i = i + 1;
+    }
+    ret best;
+}
+
+fn main() -> i64 {
+    let rain: [i64; 7] = [1, 5, 0, 2, 1, 6, 0];
+    if longest_wet_spell(slice.from_array(rain, 0, 7)) != 3 { ret 1; }
+    if longest_wet_spell(slice.from_array(rain, 0, 2)) != 2 { ret 2; }
+    if longest_wet_spell(slice.from_array(rain, 2, 1)) != 0 { ret 3; }
+    ret 0;
+}

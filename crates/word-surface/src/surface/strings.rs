@@ -3,7 +3,7 @@ use word_ast::ast::*;
 use super::{strip_qualifier, LocalTypes, SurfaceResolver};
 
 impl SurfaceResolver {
-    pub(super) fn lower_println(&self, args: &mut [Expr], env: &LocalTypes) {
+    pub(super) fn lower_print_string(&self, args: &mut [Expr], env: &LocalTypes) {
         let [arg] = args else { return };
         let Some(owner) = self.string_type(arg, env) else {
             return;

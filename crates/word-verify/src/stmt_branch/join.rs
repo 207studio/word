@@ -36,8 +36,178 @@ fn increments(count: usize, upper: usize, use_match: bool) -> String {
 
 #[test]
 fn independent_if_bounds() {
-    for count in [7, 20, 50] {
-        proves(&increments(count, count, false));
+    for count in [4, 7, 9, 20, 50] {
+        let simple = increments(count, count, false);
+        let paired = simple
+            .replace("fn count(", "fn count(flag: bool, ")
+            .replace("if c", "if flag && c");
+        let reads: String = (0..count)
+            .map(|i| format!("if k > {i} && s[{i}] == 97 {{ n = n + 1; }}"))
+            .collect();
+        let slice = format!(
+            "fn count(view s: Slice<u8>) -> i64 ens 0 <= ret && ret <= {count} {{
+            let n = 0; let k = slice.len(s); {reads} ret n; }}"
+        );
+        let post = format!("ens 0 <= ret && ret <= {count}");
+        for source in [&simple, &paired, &slice] {
+            proves(&source.replace(&post, ""));
+            proves(source);
+            let wrong = source.replace(&post, &format!("ens 0 <= ret && ret <= {}", count - 1));
+            let errors = diagnostics(&wrong);
+            assert_eq!(errors.len(), 1, "{wrong}: {errors:?}");
+            assert_eq!(errors[0].code, "E_POSTCOND_FAIL", "{wrong}: {errors:?}");
+            assert_eq!(errors[0].cause, DiagCause::RealCounterexample, "{errors:?}");
+            let model = errors[0].counterexample.as_ref().unwrap();
+            assert_eq!(model["n"], count as i128);
+            if source == &slice {
+                assert!(model["s.len"] >= count as i128);
+            }
+            if source == &paired {
+                assert_eq!(model["flag"], 1);
+                for i in 0..count {
+                    assert_eq!(model[&format!("c{i}")], 1);
+                }
+            }
+            if count == 50 && source != &simple {
+                let errors = diagnostics(&source.replace("0 <= ret", "1 <= ret"));
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].code, "E_POSTCOND_FAIL", "{errors:?}");
+                assert_eq!(errors[0].cause, DiagCause::RealCounterexample, "{errors:?}");
+                assert_eq!(errors[0].counterexample.as_ref().unwrap()["n"], 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn conjunction_retains_both_operands() {
+    let source = "fn count(a: bool, b: bool) -> i64 ens ret == 1 {
+        let n = 0;
+        if a && !b { n = n + 1; }
+        if !a { n = n + 1; }
+        if a && b { n = n + 1; }
+        ret n;
+    }";
+    proves(source);
+    let errors = diagnostics(&source.replace("a && !b", "a && b"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].cause, DiagCause::RealCounterexample);
+}
+
+#[test]
+fn mixed_paths_retain_guarded_reads() {
+    let source = "fn count(view s: Slice<u8>) -> i64 ens ret <= 1 {
+        let n = 0;
+        let k = slice.len(s);
+        if k > 0 && s[0] == 97 { n = n + 1; }
+        if k > 0 && s[0] == 98 { n = n + 1; }
+        ret n;
+    }";
+    proves(source);
+    let errors = diagnostics(&source.replace("ret <= 1", "ret == 0"));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].code, "E_POSTCOND_FAIL", "{errors:?}");
+    assert_eq!(errors[0].cause, DiagCause::RealCounterexample, "{errors:?}");
+    let overlap = diagnostics(&source.replace("== 98", "== 97"));
+    assert_eq!(overlap.len(), 1, "{overlap:?}");
+    assert_eq!(overlap[0].code, "E_POSTCOND_FAIL", "{overlap:?}");
+    assert_eq!(
+        overlap[0].cause,
+        DiagCause::RealCounterexample,
+        "{overlap:?}"
+    );
+    assert_eq!(overlap[0].counterexample.as_ref().unwrap()["n"], 2);
+}
+
+#[test]
+fn repeated_disjunctions_preserve_both_endpoint_witnesses() {
+    let source = "fn count(a:bool, b:bool, c:bool) -> i64 ens -1 <= ret && ret <= 10 {
+        let n = 0;
+        if a || b { n = n - 1; }
+        if a || b { n = n + 3; }
+        if c && (a || b) { n = n + 3; }
+        if a && !b { n = n + 2; }
+        if b { n = n + 3; }
+        if !a && !b { n = n - 1; }
+        if a || b { n = n + 2; }
+        ret n;
+    }";
+    proves(source);
+    for (bound, expected) in [("ret < 10", 10), ("ret > -1", -1)] {
+        let errors = diagnostics(&source.replace("-1 <= ret && ret <= 10", bound));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "E_POSTCOND_FAIL", "{errors:?}");
+        assert_eq!(errors[0].cause, DiagCause::RealCounterexample, "{errors:?}");
+        let model = errors[0].counterexample.as_ref().unwrap();
+        assert_eq!(model["n"], expected, "{model:?}");
+        if expected == 10 {
+            assert_eq!((model["b"], model["c"]), (1, 1));
+        } else {
+            assert_eq!((model["a"], model["b"]), (0, 0));
+        }
+    }
+}
+
+#[test]
+fn arithmetic_guards_and_their_complements_share_precise_joins() {
+    let source = "fn count(x:i64, y:i64) -> i64
+        req -2 <= x && x <= 2 && -2 <= y && y <= 2
+        ens 1 <= ret && ret <= 2 {
+            let n = 0;
+            if x + y == 2 { n = n + 2; }
+            if x <= y { n = n + 2; }
+            if x < 1 || y < 0 { n = n - 2; }
+            if x <= y { n = n - 1; }
+            if !(x < 1 || y < 0) { n = n - 2; }
+            if !(x <= y) { n = n + 2; }
+            if !(x + y == 2) { n = n + 2; }
+            ret n;
+        }";
+    proves(source);
+    for (bound, expected) in [("ret < 2", 2), ("ret > 1", 1)] {
+        let errors = diagnostics(&source.replace("1 <= ret && ret <= 2", bound));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let d = &errors[0];
+        assert_eq!(d.code, "E_POSTCOND_FAIL", "{d:?}");
+        assert_eq!(d.cause, DiagCause::RealCounterexample, "{d:?}");
+        let w = d.counterexample.as_ref().unwrap();
+        assert_eq!(w["n"], expected);
+        assert_eq!(w["x"] > w["y"], expected == 2);
+    }
+}
+
+#[test]
+fn guarded_increments_at_the_integer_limit_respect_reassignment() {
+    let source = "fn count(x:i64) -> i64 req 0 <= x && x <= 1 ens ret == 9223372036854775807 {
+        let n = 9223372036854775806;
+        if x == 0 { n = n + 1; }
+        if !(x == 0) { n = n + 1; }
+        ret n;
+    }";
+    proves(source);
+    let changed = source.replace("if !", "x = 1 - x; if !");
+    let errors = diagnostics(&changed);
+    let overflow = errors.iter().find(|d| d.code == "E_INT_OVERFLOW").unwrap();
+    assert_eq!(overflow.cause, DiagCause::RealCounterexample, "{errors:?}");
+    let w = overflow.counterexample.as_ref().unwrap();
+    assert_eq!((w["x"], w["n"]), (0, i64::MAX as i128));
+}
+
+#[test]
+fn complementary_increments() {
+    for complement in ["!c", "c == false"] {
+        let source = format!(
+            "fn count(c: bool) -> i64 ens ret == 1 {{
+            let n = 0; if c {{ n = n + 1; }} if {complement} {{ n = n + 1; }} ret n; }}"
+        );
+        proves(&source);
+        let overlap = diagnostics(&source.replace(&format!("if {complement}"), "if c"));
+        assert_eq!(overlap.len(), 1, "{overlap:?}");
+        assert_eq!(overlap[0].code, "E_POSTCOND_FAIL", "{overlap:?}");
+        assert_eq!(overlap[0].cause, DiagCause::RealCounterexample);
+        let errors = diagnostics(&source.replace("ret == 1", "ret == 0"));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].cause, DiagCause::RealCounterexample);
     }
 }
 
