@@ -291,6 +291,7 @@ fn fs_maps_linux_flags_and_reports_negative_win32_errors() {
             &[
                 "ExitProcess",
                 "GetStdHandle",
+                "GetConsoleMode",
                 "WriteFile",
                 "ReadFile",
                 "CreateFileW",
@@ -482,6 +483,7 @@ fn threads_return_full_i64_results_and_share_atomics() {
             &[
                 "ExitProcess",
                 "GetStdHandle",
+                "GetConsoleMode",
                 "WriteFile",
                 "VirtualAlloc",
                 "VirtualFree",
@@ -574,6 +576,7 @@ fn environment_lookups_keep_earlier_values_alive() {
             &[
                 "ExitProcess",
                 "GetStdHandle",
+                "GetConsoleMode",
                 "WriteFile",
                 "VirtualAlloc",
                 "VirtualFree",
@@ -675,7 +678,7 @@ fn trap_aborts_and_os_exit_ends_the_process_from_any_depth() {
         imports(&compile(exit)),
         vec![dll(
             "KERNEL32.dll",
-            &["ExitProcess", "GetStdHandle", "WriteFile"]
+            &["ExitProcess", "GetStdHandle", "WriteFile", "GetConsoleMode"]
         )]
     );
 }

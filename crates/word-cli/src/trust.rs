@@ -152,7 +152,7 @@ impl Trust {
     pub fn with_proof(self, proof: &ProofOptions, runtime_checks: usize) -> Self {
         Self {
             runtime_checks,
-            z3: proof.solver_stats().is_some_and(|s| s.unsat > 0),
+            z3: proof.used_z3(),
             ..self
         }
     }

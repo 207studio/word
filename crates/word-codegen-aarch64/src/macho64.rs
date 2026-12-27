@@ -100,6 +100,7 @@ pub fn compile_ir_to_macho_arm64_bytes(
     module: &IrModule,
     platform: ApplePlatform,
 ) -> Result<Vec<u8>, String> {
+    let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::LibSystem)?;
     encode_module(module, apple_codegen(module, platform)?, platform, &[], &[])
         .map(|(bytes, _)| bytes)
 }
@@ -115,6 +116,7 @@ pub fn compile_ir_to_macho_arm64_debug(
     platform: ApplePlatform,
     debug: &DebugInfo<'_>,
 ) -> Result<MachODebugObject, String> {
+    let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::LibSystem)?;
     let cg = apple_codegen(module, platform)?;
     let functions = debug.functions(&cg.fn_offsets, &cg.lines, "main", 0, cg.code.len())?;
     let sections = word_ir::debug::dwarf_sections(&functions)?;
@@ -318,6 +320,19 @@ fn encode_object(
         extern_sym_indices.insert(name, sym_idx);
     }
 
+    let stdio = macho_sym_index(syms.len())?;
+    if !artifact.stdio_relocs.is_empty() {
+        syms.push(MachSym {
+            strx: u32::try_from(strtab.len())
+                .map_err(|_| "macho64: string table offset overflow")?,
+            n_type: N_EXT | N_UNDF,
+            n_sect: 0,
+            n_desc: 3 << 8,
+            n_value: u64::from(word_ir::stdio::STATE_BYTES),
+        });
+        strtab.extend_from_slice(b"_word$stdio\0");
+    }
+
     // Pad string table to 4-byte boundary.
     while strtab.len() % 4 != 0 {
         strtab.push(0);
@@ -349,6 +364,18 @@ fn encode_object(
         ));
     }
 
+    for &(pos, _) in &artifact.stdio_relocs {
+        let addr = i32::try_from(pos).map_err(|_| "macho64: stdio relocation overflow")?;
+        relocs.push((
+            addr,
+            pack_arm64_reloc_word(stdio, true, 2, true, ARM64_RELOC_PAGE21),
+        ));
+        relocs.push((
+            addr.checked_add(4)
+                .ok_or("macho64: stdio relocation overflow")?,
+            pack_arm64_reloc_word(stdio, false, 2, true, ARM64_RELOC_PAGEOFF12),
+        ));
+    }
     for r in &artifact.extern_relocs {
         let &sym_idx = extern_sym_indices
             .get(r.symbol.as_str())

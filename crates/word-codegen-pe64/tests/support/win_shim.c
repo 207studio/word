@@ -148,6 +148,11 @@ static MS uint32_t k_read(uint64_t h, void *buf, uint32_t n, uint32_t *got, void
     return 1;
 }
 
+static MS uint32_t k_console_mode(uint64_t h, uint32_t *mode) {
+    ENTER();
+    *mode = 0;
+    return isatty(file_fd(h));
+}
 static MS uint32_t k_write(uint64_t h, const void *buf, uint32_t n, uint32_t *written, void *overlapped) {
     ENTER();
     REQUIRE(written && !overlapped);
@@ -327,7 +332,7 @@ struct sym { const char *dll, *name; void *fn; };
 #define K(n, f) {"KERNEL32.dll", n, (void *)f}
 #define W(n, f) {"WS2_32.dll", n, (void *)f}
 static const struct sym SYMS[] = {
-    K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("WriteFile", k_write), K("ReadFile", k_read),
+    K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("GetConsoleMode", k_console_mode), K("WriteFile", k_write), K("ReadFile", k_read),
     K("MultiByteToWideChar", k_wide), K("CreateFileW", k_create_file), K("CloseHandle", k_close), K("GetLastError", k_last_error),
     K("CreateThread", k_create_thread), K("WaitForSingleObject", k_wait), K("VirtualAlloc", k_alloc),
     K("VirtualFree", k_free), K("GetEnvironmentVariableW", k_env), K("WideCharToMultiByte", k_utf8),

@@ -59,11 +59,12 @@ impl Traversal {
     pub fn for_allocation(func: &IrFunc) -> (Self, Vec<usize>) {
         let mut successors = Self::successors(func);
         let traversal = Self::from_entry(&successors);
-        let depths = traversal.loop_depths();
+        let (depths, headers) = traversal.loop_nesting();
         let mut reordered = false;
-        for targets in &mut successors {
+        for (block, targets) in successors.iter_mut().enumerate() {
             if let [first, second] = targets.as_slice() {
-                if depths[*first] > depths[*second] {
+                let priority = |target: usize| (depths[target], headers[target] == headers[block]);
+                if priority(*first) > priority(*second) {
                     targets.swap(0, 1);
                     reordered = true;
                 }
@@ -107,6 +108,10 @@ impl Traversal {
     }
 
     pub fn loop_depths(&self) -> Vec<usize> {
+        self.loop_nesting().0
+    }
+
+    fn loop_nesting(&self) -> (Vec<usize>, Vec<Option<usize>>) {
         let mut depth = vec![0; self.preds.len()];
         let mut visited = vec![None; self.preds.len()];
         let mut pending = Vec::new();
@@ -130,7 +135,7 @@ impl Traversal {
                 }
             }
         }
-        depth
+        (depth, visited)
     }
 
     pub fn cyclic_nodes(&self) -> Vec<bool> {

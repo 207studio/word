@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::{self, Command};
 
@@ -30,6 +30,21 @@ pub fn exit_code_of(status: process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+fn set_process_stdout(hosts: &mut HostRegistry) {
+    let stdout = std::io::stdout();
+    let line_buffered = stdout.is_terminal();
+    #[cfg(unix)]
+    let descriptor = std::os::fd::AsFd::as_fd(&stdout);
+    #[cfg(windows)]
+    let descriptor = std::os::windows::io::AsHandle::as_handle(&stdout);
+    #[cfg(any(unix, windows))]
+    if let Ok(owned) = descriptor.try_clone_to_owned() {
+        hosts.set_stdout(std::fs::File::from(owned), line_buffered);
+        return;
+    }
+    hosts.set_stdout(stdout, line_buffered);
+}
+
 pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
     let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
@@ -43,6 +58,7 @@ pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bo
     let mut hosts = HostRegistry::new();
     hosts.set_step_limit(steps);
     hosts.set_stdin(std::io::stdin());
+    set_process_stdout(&mut hosts);
     if let Ok(cwd) = std::env::current_dir() {
         hosts.set_cwd(cwd.as_os_str().as_encoded_bytes());
     }
@@ -51,18 +67,9 @@ pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bo
     }
     let result = match interpret_entry_with_hosts(&module, &hosts) {
         Ok(r) => r,
+        Err(e) if e.starts_with("interpreter: stdout:") => fail(agent_fmt, "E_IO", &e, None, 4),
         Err(e) => fail(agent_fmt, "E_INTERP", &e, None, 4),
     };
-    let mut out = std::io::stdout();
-    if let Err(e) = out.write_all(&result.stdout).and_then(|()| out.flush()) {
-        fail(
-            agent_fmt,
-            "E_IO",
-            &format!("failed to write stdout: {}", e),
-            None,
-            4,
-        );
-    }
     let code = match result.ret {
         InterpVal::Scalar(v) => (v & 255) as i32,
         InterpVal::Unit => 0,
@@ -116,7 +123,7 @@ pub fn cmd_ws_run(args: &[String]) {
         } else if arg == "--jobs" {
             jobs = crate::ws::parse_jobs(iter.next().unwrap_or_default(), agent_fmt);
         } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache = false;
+            use_cache &= arg != "--no-cache";
         } else if arg == "--format=agent" || arg == "--json" || arg == "--format=human" {
         } else if arg.starts_with('-') || dir.is_some() {
             fail(

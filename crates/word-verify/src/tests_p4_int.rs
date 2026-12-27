@@ -196,6 +196,60 @@ fn row_major_index_is_below_a_product_the_body_computed_first() {
 }
 
 #[test]
+fn named_integer_factors_preserve_affine_slice_bounds() {
+    ok("const STRIDE: i64 = 8;
+        fn write(buf: Slice<i64>, count: i64{0..=1000000}) -> i64
+        req (count + 1) * STRIDE <= buf.len
+        eff { mem }
+        {
+            slice.store_i64(buf, STRIDE * count + 7, count)
+            ret count + 1
+        }");
+}
+
+#[test]
+fn signed_contract_factors_preserve_mathematical_products() {
+    let head = "const K:i8 = 2; fn f(x:i8,k:i8) req k == 2";
+    for factor in ["2", "K", "k"] {
+        ok(&format!(
+            "{head} ens x*{factor} == x+x && {factor}*x == x+x {{}}"
+        ));
+        ok(&format!("{head} req x == 100 ens x*{factor} > 0 {{}}"));
+        rejects(
+            &format!("{head} req x == 100 ens x*{factor} < 0 {{}}"),
+            "E_POSTCOND_FAIL",
+        );
+        rejects(
+            &format!("{head} req x == 100 ens (x*{factor}) / 2 == x {{}}"),
+            "E_CONTRACT_UNDECIDABLE",
+        );
+        rejects(
+            &format!("const K:i8 = 2; lemma fn f(x:i8,k:i8) req k == 2 && x == 100 ens x*{factor} > 0 {{}}"),
+            "E_CONTRACT_UNDECIDABLE",
+        );
+        rejects(
+            &format!(
+                "const K:i8 = 2; fn f(x:i8,k:i8) -> i8 req k == 2 && x == 100 {{ ret x*{factor} }}"
+            ),
+            "E_INT_OVERFLOW",
+        );
+    }
+}
+
+#[test]
+fn signed_array_contract_factors_use_the_element_type() {
+    ok("fn f(a:[i32;1],k:i32) req k == 1 ens a[0]*k == a[0] {}");
+    rejects(
+        "fn f(a:[i32;1],k:i32) req k == 1 ens a[0]*k == 0 {}",
+        "E_POSTCOND_FAIL",
+    );
+    rejects(
+        "fn f(a:[i8;1]) ens (a[0]*2) / 2 == a[0] {}",
+        "E_CONTRACT_UNDECIDABLE",
+    );
+}
+
+#[test]
 fn a_contract_only_product_that_may_not_fit_stays_undecidable_without_overflow_reports() {
     let unbounded = "fn f(a: i64, b: i64) -> i64 ens ret <= a * b { ret 0 }";
     assert_eq!(codes(unbounded), ["E_CONTRACT_UNDECIDABLE"]);
@@ -507,6 +561,59 @@ fn contract_division_and_remainder_agree_with_the_body() {
         "fn f(x: i64) -> i64 ens ret == x / -1 { ret 0 }",
         "E_CONTRACT_UNDECIDABLE",
     );
+}
+
+#[test]
+fn signed_remainder_bounds_follow_the_dividend() {
+    for d in ["2", "-2"] {
+        let q = format!("(x % {d} + 1) / 2");
+        ok(&format!(
+            "fn f(x:i64) req x >= 0 ens {q} >= 0 && {q} <= 1 {{}}"
+        ));
+        ok(&format!(
+            "fn f(x:i64) req x <= 0 ens x % {d} <= 0 && x % {d} >= -1 {{}}"
+        ));
+        rejects(
+            &format!("fn f(x:i64) req x == -3 ens x % {d} >= 0 {{}}"),
+            "E_POSTCOND_FAIL",
+        );
+    }
+    rejects("fn f(x:i64) ens x % -1 == 0 {}", "E_CONTRACT_UNDECIDABLE");
+}
+
+#[test]
+fn signed_division_can_recheck_a_symbolic_operand_range() {
+    if !std::process::Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let verify = |src: &str, expected: &[&str]| {
+        let mut options = ProofOptions::default();
+        options.enable_z3();
+        let report = Verifier::new(&parse(src))
+            .with_options(&options)
+            .verify_uncached();
+        let found: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(found, expected, "{src}");
+        options.solver_stats().unwrap()
+    };
+    let src = "fn f(x:i64,d:i64) req x>=0 && d>=-3 && d<=-2 ens (x % d + 1) / 2 >= 0 {}";
+    rejects(src, "E_CONTRACT_UNDECIDABLE");
+    assert!(verify(src, &[]).unsat > 0);
+    assert_eq!(
+        verify("fn f(x:i64) req x>=0 ens (x % -2 + 1) / 2 >= 0 {}", &[]),
+        SolverStats::default()
+    );
+    for op in ["/", "%"] {
+        let expr = format!("x {op} d == x {op} d");
+        verify(
+            &format!("fn f(x:i64,d:i64) req x > -100 && (d == 0 || {expr}) ens {expr} {{}}"),
+            &["E_CONTRACT_UNDECIDABLE"],
+        );
+    }
 }
 
 #[test]

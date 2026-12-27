@@ -1,0 +1,15 @@
+use std_core::*;
+use std_collections::*;
+struct Pair { lo: i64, hi: i64 }
+fn main() -> i64 eff { io, mem } {
+    let a = Pair { lo: 1, hi: 2 };
+    let b = Pair { lo: 1, hi: 2 };
+    if a == b {
+        let v: Vec<i64> = vec_new();
+        v.push(7);
+        let s = 4;
+        s += v[0];
+        if let Option::Some(x) = v.pop() { io.println(wrapping_add(s,x)); }
+    }
+    ret 0;
+}

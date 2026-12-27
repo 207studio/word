@@ -17,7 +17,6 @@ type RuntimeEmitter = fn(&mut CodegenAArch64);
 
 const RUNTIME: &[(&str, RuntimeEmitter)] = &[
     ("$rt_print_i64", CodegenAArch64::emit_darwin_print_i64),
-    ("$rt_println_str", CodegenAArch64::emit_darwin_println_str),
     ("$rt_write_all", CodegenAArch64::emit_darwin_write_all),
     ("$rt_errno", CodegenAArch64::emit_darwin_errno),
     ("$rt_alloc", CodegenAArch64::emit_darwin_alloc),
@@ -67,10 +66,15 @@ impl CodegenAArch64 {
             self.emit_load_val(reg as u32, arg, layout)?;
         }
         match kind {
-            K::IoWriteStr | K::IoWriteFloat => self.emit_darwin_stdout_write(),
+            K::IoRead => return Err("codegen (macho-arm64): unlowered stdin read".into()),
+            K::IoState => self.emit_load_bss_addr(X0),
+            K::IoIsTty => {
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_extern_call("isatty");
+                self.emit_canonical(X0, IrType::I32);
+            }
             K::IoWrite if args.len() == 3 => self.emit_runtime_call("$rt_write_all"),
-            K::IoWrite if args.len() == 2 => self.emit_darwin_stdout_write(),
-            K::IoWrite | K::IoPrintI64 => {
+            K::IoWrite | K::IoPrintI64 if args.len() == 1 || kind == K::IoPrintI64 => {
                 if args.len() < 2 {
                     self.emit_u32(enc_movz(X1, 0, 0));
                 }
@@ -80,7 +84,9 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_movz(X1, 1, 0));
                 self.emit_runtime_call("$rt_print_i64");
             }
-            K::IoPrintln => self.emit_runtime_call("$rt_println_str"),
+            K::IoWriteStr | K::IoWriteFloat | K::IoPrintln | K::IoWrite | K::IoPrintI64 => {
+                return Err("codegen (macho-arm64): unlowered console output".into());
+            }
             K::ClockNowNs => {
                 self.emit_u32(enc_movz(X0, CLOCK_MONOTONIC, 0));
                 self.emit_extern_call("clock_gettime_nsec_np");
@@ -191,13 +197,6 @@ impl CodegenAArch64 {
         self.emit_extern_call(symbol);
     }
 
-    fn emit_darwin_stdout_write(&mut self) {
-        self.emit_u32(enc_mov_reg(X2, X1));
-        self.emit_u32(enc_mov_reg(X1, X0));
-        self.emit_u32(enc_movz(X0, 1, 0));
-        self.emit_runtime_call("$rt_write_all");
-    }
-
     pub(super) fn emit_darwin_posix(&mut self, symbol: &'static str, returns_int: bool) {
         self.emit_extern_call(symbol);
         if returns_int {
@@ -268,38 +267,32 @@ impl CodegenAArch64 {
     }
 
     fn emit_darwin_print_i64(&mut self) {
-        self.enter(32);
-        self.emit_print_i64_digits();
-        self.emit_u32(enc_movz(X0, 1, 0));
-        self.emit_u32(enc_sub_reg(X2, X9, X10));
-        self.emit_u32(enc_mov_reg(X1, X10));
-        self.emit_runtime_call("$rt_write_all");
+        self.enter(16);
+        self.emit_u32(enc_str_uimm(X0, SP, 0));
+        self.emit_mov_imm64(X9, u64::from_le_bytes(*b"%lld\0\0\0\0"));
+        self.emit_mov_imm64(X10, u64::from_le_bytes(*b"%lld\n\0\0\0"));
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        self.emit_u32(enc_csel(X9, X9, X10, COND_EQ));
+        self.emit_u32(enc_str_uimm(X9, SP, 1));
+        self.emit_u32(enc_add_imm(X0, SP, 8, false));
+        self.emit_extern_call("printf");
+        self.emit_u32(enc_sxtw(X0, X0));
+        self.emit_u32(enc_cmp_imm(X0, 0));
+        let printed = self.emit_b_cond_placeholder(COND_GE);
+        self.emit_u32(enc_movz(X0, 4, 0));
+        self.emit_extern_call("exit");
+        let _ = self.patch_b_cond(printed, COND_GE, self.code.len());
         self.emit_epilogue();
     }
 
-    fn emit_darwin_println_str(&mut self) {
-        self.enter(32);
-        self.emit_u32(enc_movz(X9, b'\n' as u16, 0));
-        self.emit_u32(enc_strb_uimm(X9, SP, 0));
-        self.emit_u32(enc_mov_reg(X2, X1));
-        self.emit_u32(enc_mov_reg(X1, X0));
-        self.emit_u32(enc_movz(X0, 1, 0));
-        self.emit_runtime_call("$rt_write_all");
+    pub(super) fn emit_darwin_flush(&mut self) {
+        self.emit_u32(enc_stp_pre(X0, LR, SP, -2));
+        self.emit_u32(enc_movz(X0, 0, 0));
+        self.emit_extern_call("fflush");
         self.emit_u32(enc_cmp_imm(X0, 0));
-        let failed = self.emit_b_cond_placeholder(COND_LT);
-        self.emit_u32(enc_str_uimm(X0, SP, 1));
-        self.emit_u32(enc_movz(X0, 1, 0));
-        self.emit_u32(enc_mov_sp(X1, SP));
-        self.emit_u32(enc_movz(X2, 1, 0));
-        self.emit_runtime_call("$rt_write_all");
-        self.emit_u32(enc_cmp_imm(X0, 0));
-        let nl_failed = self.emit_b_cond_placeholder(COND_LT);
-        self.emit_u32(enc_ldr_uimm(X9, SP, 1));
-        self.emit_u32(enc_add_reg(X0, X9, X0));
-        let done = self.code.len();
-        let _ = self.patch_b_cond(failed, COND_LT, done);
-        let _ = self.patch_b_cond(nl_failed, COND_LT, done);
-        self.emit_epilogue();
+        self.emit_u32(enc_ldp_post(X1, LR, SP, 2));
+        self.emit_u32(enc_movz(X0, 4, 0));
+        self.emit_u32(enc_csel(X0, X1, X0, COND_EQ));
     }
 
     fn branch_if_mapped(&mut self, size: u32) -> usize {

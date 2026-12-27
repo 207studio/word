@@ -1,6 +1,6 @@
 use super::{collect_from_array_roots, content, holds_pointer, root_var, single_slot, Flow, Val};
 use crate::prov::{
-    embed, flatten, is_exact, portable, reindexed, single, write, Mask, Origins, Outside, Paths,
+    embed, flatten, is_exact, join_slot, portable, reindexed, single, write, Mask, Outside, Paths,
     Slot, Source, ANY_INDEX, ZERO,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             let v = self.eval(a);
             self.st.push("", v);
         }
-        if let Some(freed) = self.keyed(self.cx.frees, callee) {
+        let key = self.callee_key(callee);
+        self.asked.insert(key.to_owned());
+        let known = self.cx.placements.get(key).filter(|_| self.cx.track);
+        if let Some(freed) = self.cx.frees.get(key).filter(|_| known.is_none()) {
             for i in freed {
                 if let Some((_, v)) = self.st.vars.get(base + i) {
                     let sites = v
@@ -32,10 +35,34 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
         }
-        let known = self.summary(callee).filter(|_| self.cx.track);
         let mut ret = Paths::new();
         let mut exits = Vec::new();
         let mut cells = Vec::new();
+        let accesses = known.map(|p| &p.uses).or_else(|| self.cx.derefs.get(key));
+        if let Some(accesses) = accesses.filter(|_| self.cx.track) {
+            for (i, path) in accesses {
+                if let Some((_, v)) = self.st.vars.get(base + i).cloned() {
+                    let mut projected = self.project(&v.prov, path, v.sweep);
+                    let slot = if known.is_some() {
+                        projected.remove("").unwrap_or_default()
+                    } else {
+                        flatten(&projected)
+                    };
+                    self.live(&slot, e.span, || {
+                        format!(
+                            "`{}` accesses reclaimed storage through `{}`",
+                            callee,
+                            args[*i].to_source()
+                        )
+                    });
+                    for o in slot.keys() {
+                        if let Some((p, q)) = self.ids.entry(*o) {
+                            self.out.uses.insert((p, portable(q)));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(callee_out) = known {
             let sites: BTreeSet<usize> = callee_out
                 .rets
@@ -52,22 +79,6 @@ impl<'t, 'a> Flow<'t, 'a> {
                 .iter()
                 .map(|(_, v)| v.clone())
                 .collect();
-            for (i, path) in &callee_out.uses {
-                if let Some(v) = before.get(*i) {
-                    let slot = self
-                        .project(&v.prov, path, v.sweep)
-                        .remove("")
-                        .unwrap_or_default();
-                    self.live(&slot, e.span, || {
-                        format!("use-after-free: `{}` accesses memory through `{}` after it was (or may have been) freed", callee, args[*i].to_source())
-                    });
-                    for o in slot.keys() {
-                        if let Some((p, q)) = self.ids.entry(*o) {
-                            self.out.uses.insert((p, portable(q)));
-                        }
-                    }
-                }
-            }
             for ((i, path), slot) in &callee_out.exits {
                 exits.push((*i, path.clone(), self.import(slot, &before, e.span)));
             }
@@ -103,18 +114,15 @@ impl<'t, 'a> Flow<'t, 'a> {
                 .iter()
                 .map(|(_, v)| flatten(&v.prov))
                 .collect::<Vec<_>>();
-            let returned = self.keyed(self.cx.returns, callee);
-            let freed = self
-                .keyed(self.cx.explicit, callee)
-                .cloned()
-                .unwrap_or_default();
+            let returned = self.cx.returns.get(key);
+            let freed = self.cx.explicit.get(key);
             for (i, slot) in all.iter().enumerate() {
                 if returned.is_some_and(|r| r.contains(&i))
                     && params.get(i).is_some_and(|p| p.ty.is_numeric())
                 {
                     embed(&mut ret, "", &single_slot(slot.clone()));
                 }
-                if self.cx.track && freed.contains(&i) {
+                if self.cx.track && freed.is_some_and(|f| f.contains(&i)) {
                     self.live(slot, e.span, || {
                         format!("double free: `{}` frees a buffer of `{}` that was (or may have been) freed already", callee, args[i].to_source())
                     });
@@ -171,14 +179,13 @@ impl<'t, 'a> Flow<'t, 'a> {
             let (vals, ret) = self.user_call(e, callee, args, sig.params);
             let mut all = Val::default();
             vals.iter().for_each(|v| all.borrows(v));
-            let ptr: Origins = vals.iter().flat_map(|v| v.ptr()).collect();
             for (p, a) in sig.params.iter().zip(args) {
                 if p.ownership == Ownership::View {
                     continue;
                 }
                 let carries_sos = self.contains_slice_of_slice(&p.ty);
                 if carries_sos {
-                    Rc::make_mut(&mut self.st.escaped).extend(all.borrow.iter().copied());
+                    Rc::make_mut(&mut self.st.escaped).extend(all.borrow.keys().copied());
                     let mut embedded = BTreeSet::new();
                     collect_from_array_roots(a, &self.st.aliases, &mut embedded);
                     for r in embedded {
@@ -214,10 +221,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             out.temp = !matches!(sig.projection, Ownership::View | Ownership::Inout);
             if self.contains_slice(sig.ret_ty) {
                 out.borrow = all.borrow;
-                out.borrow.extend(ptr);
+                for val in vals {
+                    join_slot(&mut out.borrow, &flatten(&val.prov));
+                }
             } else if sig.projection != Ownership::Copy {
-                out.borrow = out.ptr();
-                out.borrow.remove(&ZERO);
+                out.borrow = flatten(&out.prov);
             }
             if !holds_pointer(out.ty.as_ref()) {
                 out.prov.clear();
@@ -312,7 +320,10 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         match callee {
             "mem.free" => {
-                if first.ptr().iter().any(|o| self.st.released.contains(o)) {
+                if flatten(&first.prov)
+                    .iter()
+                    .any(|(o, mask)| *mask != 0 || self.st.released.contains(o))
+                {
                     self.report.untracked.insert(e.span);
                 }
                 if let Some(a) = args.first() {
@@ -323,21 +334,15 @@ impl<'t, 'a> Flow<'t, 'a> {
             "slice.from_buf" | "mem.slice" => {
                 let elem = type_args.first().cloned().unwrap_or(Type::U8);
                 let mut out = Val::of(Some(Type::Slice(Box::new(elem))));
-                out.borrow.extend(first.ptr());
-                out.borrow.extend(first.borrow.iter().copied());
+                out.borrow = flatten(&first.prov);
+                out.borrows(&first);
                 out
             }
-            "slice.ptr" => {
-                let mut slot = Slot::new();
-                for o in &first.borrow {
-                    slot.insert(*o, self.ids.killed(*o, &self.st.freed));
-                }
-                Val {
-                    prov: single_slot(slot),
-                    ty: Some(Type::I64),
-                    ..Val::default()
-                }
-            }
+            "slice.ptr" => Val {
+                prov: single_slot(first.borrow.clone()),
+                ty: Some(Type::I64),
+                ..Val::default()
+            },
             "slice.from_array" => {
                 let elem = match first.ty.clone() {
                     Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(Type::Slice(t)),
@@ -383,7 +388,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             "slice.set" | "slice.store_u8" | "slice.store_i64" => {
                 let v = val(2);
-                Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
+                Rc::make_mut(&mut self.st.escaped).extend(v.borrow.keys().copied());
                 if let Some((i, rel)) = args.first().and_then(|a| self.located(a)) {
                     let key = args
                         .get(1)

@@ -368,7 +368,10 @@ tags!(IntrinsicKind {
     NetSetReadTimeout,
     NetSetWriteTimeout,
     NetPollReadable,
-    MemTryAlloc
+    MemTryAlloc,
+    IoRead,
+    IoState,
+    IoIsTty
 });
 
 macro_rules! variants {

@@ -193,13 +193,12 @@ pub(crate) fn assemble(
                     (&f.span, &types.body),
                     types,
                     (&exits.index, exits.plan),
-                    &mut mod_ctx.origins,
+                    &mut mod_ctx,
                 );
             }
             let mut function = session.lower(&mut mod_ctx, id, |ctx| {
                 lower_function(id, f, types, exits, ctx)
             })?;
-            mod_ctx.check_coverage(types.owner)?;
             function.is_pub &= roots.contains(&f.name);
             function
         } else if let Some((ty, crate_name)) = drop_types.get(idx - ordinary.len()) {
@@ -226,7 +225,7 @@ pub(crate) fn assemble(
                         (&decl.span, &types.body),
                         types,
                         (&exits.index, exits.plan),
-                        &mut mod_ctx.origins,
+                        &mut mod_ctx,
                     );
                 } else if matches!(body, DropBody::Chain(_)) {
                     session.derive(&name, b"iterative-box-drop-v1");
@@ -354,8 +353,8 @@ pub(crate) enum Helper {
 }
 
 pub(crate) struct ModuleLowerCtx {
-    runtime_checks: word_hir::RuntimeChecks,
-    emitted_checks: word_hir::RuntimeChecks,
+    pub(crate) runtime_checks: word_hir::RuntimeChecks,
+    emitted_checks: BTreeSet<word_hir::RuntimeSite>,
     pub(crate) origins: crate::cache::Origins,
     recording: bool,
     pub(crate) literal_order: Vec<StrId>,
@@ -677,6 +676,7 @@ impl<'a> FnLowerCtx<'a> {
             is_extern_c,
         };
         self.exits.verify(&func)?;
+        self.mod_ctx.check_coverage(self.types.owner)?;
         Ok(func)
     }
 

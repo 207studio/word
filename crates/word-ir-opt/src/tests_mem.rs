@@ -335,7 +335,37 @@ fn constant_slot_offset_forwards_the_latest_derived_write() {
 }
 
 #[test]
-fn memcopy_and_memzero_invalidate_the_destination_slot() {
+fn overlapping_pair_copies_read_both_words_before_writing() {
+    for (src, dst, offset, expected) in [(2, 4, 16, 9), (4, 2, 0, 9), (2, 2, 0, 5)] {
+        let m = single(
+            &[WORD, WORD],
+            WORD,
+            &[24],
+            vec![
+                slot_addr(2),
+                constant(3, 8),
+                bin(4, IrBinOp::Add, 2, 3),
+                store(2, 0),
+                store_at(2, 8, 1, MemWidth::I64),
+                store_at(2, 16, 0, MemWidth::I64),
+                Inst::MemCopy {
+                    dst: ValueId(dst),
+                    src: ValueId(src),
+                    size: 16,
+                },
+                load_at(5, 2, offset, MemWidth::I64),
+            ],
+            5,
+            vec![WORD, WORD, PTR, WORD, PTR, WORD],
+        );
+        let opt = check(&m, &binary_args(&EDGES, &EDGES));
+        assert_eq!(run(&opt, &[5, 9]), scalar(expected));
+        assert!(opt.functions[0].slots.is_empty());
+    }
+}
+
+#[test]
+fn memcopy_and_memzero_replace_the_destination_values() {
     let m = single(
         &[WORD, WORD],
         WORD,
@@ -362,7 +392,7 @@ fn memcopy_and_memzero_invalidate_the_destination_slot() {
         vec![WORD, WORD, PTR, PTR, WORD, WORD, WORD],
     );
     let opt = check(&m, &binary_args(&EDGES, &EDGES));
-    assert_eq!((loads(&opt), stores(&opt)), (2, 2));
+    assert!(opt.functions[0].slots.is_empty());
     assert_eq!(run(&opt, &[1, 7]), scalar(7));
 }
 

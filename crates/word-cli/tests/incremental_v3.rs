@@ -153,6 +153,30 @@ fn equivalent_builds(case: &Case, args: &[&str]) -> Vec<u8> {
 }
 
 #[test]
+fn failed_checks_keep_successful_units_in_individual_and_batch_records() {
+    for n in [2, 40] {
+        let case = Case::new(&format!("partial-{n}"));
+        let unchanged: String = (0..n)
+            .map(|i| format!("fn keep{i}() -> i64 ens ret == {i} {{ ret {i}; }}\n"))
+            .collect();
+        let app = |result| format!("{unchanged}fn main() -> i64 ens ret == 1 {{ ret {result}; }}");
+        case.write("app.word", &app(0));
+        for jobs in ["--jobs=1", "--jobs=2"] {
+            let failed = case.run(VERIFY, &[jobs], 1);
+            assert!(failed.contains("E_POSTCOND_FAIL"), "{failed}");
+        }
+        case.write("app.word", &app(1));
+        let fixed = case.run(VERIFY, &[], 0);
+        assert_eq!(count(&fixed, "cache_hits"), n, "{fixed}");
+        assert!(count(&fixed, "fresh_queries") > 0, "{fixed}");
+        assert_eq!(
+            semantic(&fixed),
+            semantic(&case.run(VERIFY, &["--no-cache"], 0))
+        );
+    }
+}
+
+#[test]
 fn stable_summary_invalidates_only_the_leaf_and_contract_invalidates_its_reader() {
     let case = Case::new("graph");
     let edit = GRAPH.replace("ret 1;", "ret 2;");
@@ -427,6 +451,65 @@ fn cancellation_and_concurrent_writers_leave_reusable_records() {
         assert_eq!(fs::read(case.0.join(name)).unwrap(), bytes);
     }
     assert_eq!(bytes, case.build(BUILD, &["--no-cache", "--jobs=1"]).1);
+}
+
+#[test]
+fn std_dependency_proofs_track_sources_policies_and_targets() {
+    let case = Case::new("std-dependencies");
+    let manifest = "[package]\nname = \"std-example\"\nkind = \"lib\"\nentry = \"src/lib.word\"\n";
+    let package = "std/crates/std-example/Word.toml";
+    let source = "std/crates/std-example/src/lib.word";
+    let good = "fn local() -> i64 ens ret == 7 { ret 7; }\n\
+                pub fn answer() -> i64 ens ret == 7 { ret local(); }";
+    case.write("std/Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    case.write(package, manifest);
+    case.write(source, good);
+    case.write(
+        "app.word",
+        "use std_example::*; fn main() -> i64 { ret answer(); }",
+    );
+    let flags = ["--std=std", "--target=wasm32"];
+    let cold = case.run(VERIFY, &flags, 0);
+    let warm = case.run(VERIFY, &flags, 0);
+    assert_eq!(count(&cold, "cache_hits"), 0);
+    assert_eq!(count(&warm, "cache_hits"), count(&warm, "functions"));
+    assert_eq!(count(&warm, "fresh_queries"), 0);
+    assert_eq!(semantic(&warm), semantic(&cold));
+    for path in case.records(PROOF) {
+        fs::write(path, b"truncated").unwrap();
+    }
+    let recovered = case.run(VERIFY, &flags, 0);
+    assert_eq!(count(&recovered, "cache_hits"), 0);
+    assert_eq!(semantic(&recovered), semantic(&cold));
+    let other = case.run(VERIFY, &["--std=std", "--target=linux-arm64"], 0);
+    assert_eq!(count(&other, "cache_hits"), 0);
+    case.write(source, &good.replace("ret 7;", "ret 8;"));
+    let invalid = case.run(VERIFY, &flags, 1);
+    assert!(invalid.contains("E_POSTCOND_FAIL"), "{invalid}");
+    assert_eq!(
+        semantic(&invalid),
+        semantic(&case.run(VERIFY, &["--std=std", "--target=wasm32", "--no-cache"], 1))
+    );
+    case.write(source, good);
+    case.write(
+        "app.word",
+        "use std_example::*; fn main() -> i64 ens ret == 8 { ret answer(); }",
+    );
+    assert!(case.run(VERIFY, &flags, 1).contains("E_POSTCOND_FAIL"));
+    case.write(
+        "app.word",
+        "use std_example::*; fn main() -> i64 { ret answer(); }",
+    );
+    case.write(
+        source,
+        &format!("{good}\nfn log() eff {{ io }} {{ io.println(1); }}"),
+    );
+    let native = ["--std=std", "--target=linux-arm64"];
+    case.run(VERIFY, &native, 0);
+    assert!(case.run(VERIFY, &flags, 1).contains("E_TARGET_UNSUPPORTED"));
+    case.write(package, &format!("{manifest}allowed_effects = []\n"));
+    let denied = case.run(VERIFY, &native, 3);
+    assert!(denied.contains("E_CAP_BUDGET_EXCEEDED"), "{denied}");
 }
 
 #[test]

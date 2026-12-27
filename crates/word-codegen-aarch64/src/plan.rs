@@ -35,7 +35,13 @@ impl CodegenAArch64 {
             starts.insert(offset, (name.as_str(), SpanKind::Helper));
         }
         for f in &module.functions {
-            starts.insert(self.fn_offsets[&f.name], (&f.name, SpanKind::Function));
+            let kind = if word_ir::stdio::is_helper(&f.name) {
+                plan.planned.insert(f.name.clone());
+                SpanKind::Helper
+            } else {
+                SpanKind::Function
+            };
+            starts.insert(self.fn_offsets[&f.name], (&f.name, kind));
             if f.is_extern_c || (self.apple_abi && (f.is_pub || f.name == "main")) {
                 plan.roots.insert(local(&f.name));
             }
@@ -44,6 +50,10 @@ impl CodegenAArch64 {
         while let Some((start, (owner, kind))) = spans.next() {
             let end = spans.peek().map_or(self.code.len(), |&(offset, _)| offset);
             plan.span(text, base + start, base + end, &local(owner), kind);
+        }
+        if self.apple_abi {
+            plan.stdio_sites
+                .extend(self.bss_relocs.iter().map(|(pos, _)| base + pos));
         }
         let mut edge = |pos: usize, target: &str| {
             let offset = base + pos;

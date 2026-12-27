@@ -89,6 +89,9 @@ fn debug_symbols_and_section_relocations() {
             (4, "L_.const.0"),
             (2, "_labs"),
             (2, "_write"),
+            (2, "_isatty"),
+            (3, "_word$stdio"),
+            (4, "_word$stdio"),
         ] {
             assert!(targets.contains(&target), "{targets:?}");
         }

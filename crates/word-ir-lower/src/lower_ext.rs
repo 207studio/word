@@ -450,68 +450,6 @@ impl<'a> FnLowerCtx<'a> {
         self.emit_const_int(0, IrType::Unit)
     }
 
-    fn stdin_read(&mut self, ptr: ValueId, len: ValueId, line: bool) -> Result<ValueId, String> {
-        use word_ir::MemWidth;
-        let zero = self.emit_const_int(0, IrType::I64);
-        if !line {
-            return self.intrinsic_value(IntrinsicKind::FsRead, vec![zero, ptr, len]);
-        }
-        let one = self.emit_const_int(1, IrType::I64);
-        let (check, cursor) = self.new_block_with_params(&[IrType::I64]);
-        let read = self.new_block();
-        let advance = self.new_block();
-        let stop = self.new_block();
-        let (done, result) = self.new_block_with_params(&[IrType::I64]);
-        self.terminate(Terminator::Jump {
-            target: check,
-            args: vec![zero],
-        });
-        self.switch_to(check);
-        let pos = cursor[0];
-        let room = self.emit_binop(IrBinOp::Lt, pos, len, IrType::Bool);
-        self.terminate(Terminator::Branch {
-            cond: room,
-            then_bb: read,
-            then_args: vec![],
-            else_bb: done,
-            else_args: vec![pos],
-        });
-        self.switch_to(read);
-        let at = self.offset_ptr_scaled(ptr, pos, 1);
-        let n = self.intrinsic_value(IntrinsicKind::FsRead, vec![zero, at, one])?;
-        let got = self.emit_binop(IrBinOp::Eq, n, one, IrType::Bool);
-        self.terminate(Terminator::Branch {
-            cond: got,
-            then_bb: advance,
-            then_args: vec![],
-            else_bb: stop,
-            else_args: vec![],
-        });
-        self.switch_to(stop);
-        let empty = self.emit_binop(IrBinOp::Eq, pos, zero, IrType::Bool);
-        self.terminate(Terminator::Branch {
-            cond: empty,
-            then_bb: done,
-            then_args: vec![n],
-            else_bb: done,
-            else_args: vec![pos],
-        });
-        self.switch_to(advance);
-        let byte = self.emit_load(at, 0, MemWidth::U8, IrType::U8);
-        let lf = self.emit_const_int(10, IrType::U8);
-        let end = self.emit_binop(IrBinOp::Eq, byte, lf, IrType::Bool);
-        let next = self.emit_binop(IrBinOp::Add, pos, one, IrType::I64);
-        self.terminate(Terminator::Branch {
-            cond: end,
-            then_bb: done,
-            then_args: vec![next],
-            else_bb: check,
-            else_args: vec![next],
-        });
-        self.switch_to(done);
-        Ok(result[0])
-    }
-
     pub(crate) fn lower_ext_call(
         &mut self,
         full_expr: &Expr,
@@ -524,6 +462,16 @@ impl<'a> FnLowerCtx<'a> {
         if self.is_projection_expr(full_expr) {
             let (ptr, ty) = self.lower_projection_call(full_expr)?;
             return Ok(Some(self.load_element(ptr, &ty)));
+        }
+        if let ("io.println", [arg]) = (callee, args) {
+            if self.ty_of(arg).is_some_and(|ty| {
+                ty.is_signed_int() || matches!(ty, Type::Bool | Type::U8 | Type::U16 | Type::U32)
+            }) {
+                let value = self.lower_i64(arg)?;
+                let n = self.intrinsic_value(IntrinsicKind::IoPrintln, vec![value])?;
+                let one = self.emit_const_int(1, IrType::I64);
+                return Ok(Some(self.emit_binop(IrBinOp::Sub, n, one, IrType::I64)));
+            }
         }
         if !is_ext_intrinsic(callee) {
             return Ok(None);
@@ -538,7 +486,8 @@ impl<'a> FnLowerCtx<'a> {
                     self.lower_i64(handle)?;
                 }
                 let (ptr, len) = self.lower_slice_expr(out)?;
-                self.stdin_read(ptr, len, callee == "io.read_line")?
+                let line = self.emit_const_int(i64::from(callee == "io.read_line"), IrType::I64);
+                self.intrinsic_value(IntrinsicKind::IoRead, vec![ptr, len, line])?
             }
             ("time.sleep_ms", [millis]) => {
                 let ms = self.lower_i64(millis)?;

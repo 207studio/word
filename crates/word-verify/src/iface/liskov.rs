@@ -120,6 +120,7 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         let mut st = self.liskov_entry_state(f).st;
+        self.enter_param_ranges(f, &mut st);
         for p in &f.params {
             for pred in p
                 .refinement
@@ -132,12 +133,12 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        for req in &f.requires {
+        for req in word_verify_contracts::requirements(&f.requires) {
             if let Some(goal) = self.contract_formula(req, &mut st, &HashMap::new()) {
                 st.path_conds.push(goal);
             }
         }
-        self.enter_ranges(f, &mut st, ret_ty);
+        self.check_entry_ranges(f, &mut st, ret_ty);
         self.check_entry_consistency(f, &st);
     }
 
@@ -222,7 +223,7 @@ impl<'a> UnitCx<'_, 'a> {
                 &renamed,
             );
         }
-        for req in &im.requires {
+        for req in word_verify_contracts::requirements(&im.requires) {
             let renamed = rename_vars_in_expr(req, param_rename);
             self.check_contract_opaque_privacy(impl_fn, st, actual_ret, &renamed);
         }
@@ -272,7 +273,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        for req in &im.requires {
+        for req in word_verify_contracts::requirements(&im.requires) {
             let renamed = rename_vars_in_expr(req, param_rename);
             match self.contract_formula(&renamed, st, &HashMap::new()) {
                 Some(f) => st.path_conds.push(f),
@@ -331,7 +332,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        for impl_req in &impl_fn.requires {
+        for impl_req in word_verify_contracts::requirements(&impl_fn.requires) {
             match self.contract_formula(impl_req, st, &HashMap::new()) {
                 Some(goal) => {
                     self.check_obligation(

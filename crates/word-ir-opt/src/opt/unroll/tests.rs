@@ -414,3 +414,67 @@ fn checked_arithmetic_executes_in_order_in_each_lane_and_tail() {
         assert!(run(&optimized, &[i64::MAX - end + 1]).is_err());
     }
 }
+
+#[test]
+fn schedules_only_complete_contiguous_updates_before_unrolling() {
+    use word_ir::{
+        simd::{schedules, Schedule},
+        IrType::{Bool, Ptr, F64},
+        MemWidth,
+    };
+    let mut m = empty_module(vec![func(
+        &[Ptr, Ptr, WORD],
+        WORD,
+        &[],
+        vec![
+            block(
+                0,
+                vec![constant(3, 0), constant(4, 1), constant(5, 8)],
+                jump(1, &[3]),
+            ),
+            param_block(
+                1,
+                &[(6, WORD)],
+                vec![bin(7, Lt, 6, 2)],
+                branch(7, 2, &[], 3, &[]),
+            ),
+            block(
+                2,
+                vec![
+                    bin(8, Mul, 6, 5),
+                    bin(9, Add, 0, 8),
+                    load_at(10, 9, 0, MemWidth::F64),
+                    bin(11, Add, 1, 8),
+                    load_at(12, 11, 0, MemWidth::F64),
+                    bin(13, FSub, 10, 12),
+                    store_at(9, 0, 13, MemWidth::F64),
+                    bin(14, Add, 6, 4),
+                ],
+                jump(1, &[14]),
+            ),
+            block(3, vec![], ret(6)),
+        ],
+        vec![
+            Ptr, Ptr, WORD, WORD, WORD, WORD, WORD, Bool, WORD, Ptr, F64, Ptr, F64, F64, WORD,
+        ],
+    )]);
+    verify_module(&m).unwrap();
+    let f = &mut m.functions[0];
+    assert!(!super::run(f, &word_ir::cfg::ControlFlow::new(f)));
+    assert!(matches!(schedules(f)[1], Some(Schedule::Update(_))));
+    for (pos, inst) in [
+        (0, bin(8, Mul, 6, 4)),
+        (3, bin(11, Add, 6, 8)),
+        (4, load_at(12, 11, 8, MemWidth::F64)),
+        (6, store_at(11, 0, 13, MemWidth::F64)),
+        (7, bin(14, Add, 6, 5)),
+    ] {
+        let mut changed = f.clone();
+        changed.blocks[2].insts[pos] = inst;
+        assert!(schedules(&changed)[1].is_none());
+    }
+    f.blocks[2]
+        .insts
+        .insert(5, store_at(11, 0, 10, MemWidth::F64));
+    assert!(schedules(f)[1].is_none());
+}

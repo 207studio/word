@@ -373,3 +373,69 @@ fn exported_text_has_the_same_meaning_as_eval() {
     assert!(compared >= 100, "{compared}");
     assert_eq!(outcomes.len(), 2);
 }
+
+#[test]
+fn signed_arithmetic_equations_leave_traps_unconstrained() {
+    use smtlib2::{arithmetic_implication_script, Arithmetic, Equation};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Some(z3) = std::env::var_os("Z3") else {
+        return;
+    };
+    let equations = [
+        ("p", Arithmetic::Product),
+        ("q", Arithmetic::Quotient { min: -128 }),
+        ("r", Arithmetic::Remainder { min: -128 }),
+    ]
+    .map(|(name, op)| Equation {
+        name: name.into(),
+        op,
+        lhs: var("x"),
+        rhs: var("y"),
+    });
+    let mut input = String::new();
+    let mut expected = String::new();
+    for (x, y) in [
+        (7, 3),
+        (-7, 3),
+        (7, -3),
+        (-7, -3),
+        (-2, 3),
+        (7, 0),
+        (-128, -1),
+    ] {
+        let facts = [Formula::eq(var("x"), c(x)), Formula::eq(var("y"), c(y))];
+        let defined = y != 0 && (x, y) != (-128, -1);
+        let result = Formula::And(vec![
+            Formula::eq(var("p"), c(x * y)),
+            Formula::eq(var("q"), c(if defined { x / y } else { 0 })),
+            Formula::eq(var("r"), c(if defined { x % y } else { 0 })),
+        ]);
+        for goal in [result.clone(), Formula::negation(result)] {
+            input.push_str(&arithmetic_implication_script(&facts, &goal, &equations).unwrap());
+            input.push_str("(reset)\n");
+        }
+        expected.push_str(if defined {
+            "unsat\nsat\n"
+        } else {
+            "sat\nsat\n"
+        });
+    }
+    let mut child = Command::new(z3)
+        .args(["-in", "-smt2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let actual = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{actual}");
+    assert_eq!(actual, expected);
+}

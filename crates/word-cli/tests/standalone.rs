@@ -125,6 +125,16 @@ fn copied_compiler_builds_for_host_and_honors_target_override() {
     let verify = ["verify", "main.word", "--target=wasm32"];
     check(&mut install.command(&verify), 0, "word-std");
     check(
+        &mut install.command(&["verify", "main.word", "--format=agent"]),
+        0,
+        &format!(r#""target": "{host}""#),
+    );
+    check(
+        install.command(&verify).arg("--format=agent"),
+        0,
+        r#""target": "wasm32""#,
+    );
+    check(
         install.command(&verify).env("WORD_STD", "missing"),
         2,
         "WORD_STD",

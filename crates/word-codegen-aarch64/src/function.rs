@@ -232,7 +232,7 @@ impl CodegenAArch64 {
         let mut bb_offsets = vec![0usize; func.blocks.len()];
         let mut fixups: Vec<BranchFixup> = Vec::new();
 
-        let vectors = word_ir::simd::plans(func);
+        let vectors = word_ir::simd::schedules(func);
         let order = select::order(func, &layout.exits);
         for (position, &bb_idx) in order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
@@ -468,6 +468,9 @@ impl CodegenAArch64 {
                         })?;
                         self.emit_load_fp(X0, sret_disp, MemWidth::I64);
                     }
+                }
+                if self.libsystem_stdout == Some(func.id) {
+                    self.emit_darwin_flush();
                 }
                 if layout.frameless {
                     self.emit_u32(enc_ret());

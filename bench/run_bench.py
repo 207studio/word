@@ -147,7 +147,7 @@ def build(wordc, blood, variants, out, baseline=None, kernels=KERNELS):
                        "--no-cache", f"--std={ROOT / 'std' / 'word-std'}", "-o", binary]
             elif variant in ("blood-release", "blood-dev"):
                 cmd = [*blood, "build", "--" + variant[6:], f"bench_kernels.{kernel}.main", "-o", binary]
-                cwd = word_source(kernel).parent / "blood"
+                cwd = BENCH / "kernels/blood"
             else:
                 flags = ["-O2", "-DWORD_BENCH_COMPACT_MAP"] if variant == "cc-compact-O2" else [variant[2:]]
                 cmd = ["cc", *flags, "-Wall", "-Wextra", "-Werror", word_source(kernel).with_suffix(".c"), "-o", binary]

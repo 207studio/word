@@ -1,0 +1,47 @@
+use std_collections::*;
+
+fn mk(n: i64, s: i64) -> Vec<f64>
+    req n >= 0 && n <= 2000
+    ens ret.len == n * n
+    eff { mem }
+{
+    let v: Vec<f64> = vec_new();
+    for i in 0..n * n inv v.len == i {
+        v.push(((wrapping_add(wrapping_mul(i, 7), s & 7)) & 15) as f64);
+    }
+    ret v;
+}
+
+fn matmul(view a: Vec<f64>, view b: Vec<f64>, inout c: Vec<f64>, n: i64)
+    req n >= 0 && n <= 2000
+    req a.len == n * n && b.len == n * n && c.len == n * n
+    ens c.len == n * n
+    eff { mem }
+{
+    for i in 0..n inv c.len == n * n {
+        for k in 0..n inv c.len == n * n {
+            let aik = a[i * n + k];
+            for j in 0..n inv c.len == n * n {
+                c[i * n + j] += aik * b[k * n + j];
+            }
+        }
+    }
+}
+
+fn main() -> i64 eff { mem, io, clock } {
+    let n = 400;
+    let a = mk(n, 1);
+    let b = mk(n, 2);
+    let c: Vec<f64> = vec_new();
+    for i in 0..n * n inv c.len == i { c.push(0.0); }
+    let t = clock.now_ns();
+    matmul(a, b, c, n);
+    let elapsed = wrapping_sub(clock.now_ns(), t);
+    for i in 0..160000 {
+        if c.get(i) != (3000 * ((i * 7 + 2) & 15)) as f64 { ret 1; }
+    }
+    io.println(160000);
+    io.println(elapsed);
+
+    ret 0;
+}

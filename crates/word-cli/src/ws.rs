@@ -538,29 +538,39 @@ fn verify_single_crate(
         }
     }
 
-    let program =
-        match pipeline::monomorphize(&rc.verify_program, "", &rc.name, &ws.source_map, &policy) {
-            Ok(p) => p,
-            Err(d) => {
-                return Ok(CrateVerifyResult {
-                    runtime_checks: 0,
-                    crate_name: rc.name.clone(),
-                    abi_hash: rc.crate_abi_hash.clone(),
-                    functions_verified: 0,
-                    cache_hits: 0,
-                    fresh_queries: modular_queries,
-                    proven_obligations: 0,
-                    eliminated_bounds_checks: 0,
-                    eliminated_div_checks: 0,
-                    verify_us: t0.elapsed().as_micros(),
-                    diagnostics: vec![*d],
-                    templates: BTreeSet::new(),
-                    instantiated: BTreeSet::new(),
-                    checked: BTreeSet::new(),
-                    instances: BTreeSet::new(),
-                });
-            }
-        };
+    let pipeline::Expansion {
+        program,
+        diagnostics,
+        dropped_returns,
+    } = match pipeline::monomorphize(
+        &rc.verify_program,
+        "",
+        &rc.name,
+        &ws.source_map,
+        &policy,
+        &scheduler.proof,
+    ) {
+        Ok(p) => p,
+        Err(d) => {
+            return Ok(CrateVerifyResult {
+                runtime_checks: 0,
+                crate_name: rc.name.clone(),
+                abi_hash: rc.crate_abi_hash.clone(),
+                functions_verified: 0,
+                cache_hits: 0,
+                fresh_queries: modular_queries,
+                proven_obligations: 0,
+                eliminated_bounds_checks: 0,
+                eliminated_div_checks: 0,
+                verify_us: t0.elapsed().as_micros(),
+                diagnostics: d,
+                templates: BTreeSet::new(),
+                instantiated: BTreeSet::new(),
+                checked: BTreeSet::new(),
+                instances: BTreeSet::new(),
+            });
+        }
+    };
 
     let mut verifier = Verifier::new_for_target(&program, target)
         .with_options(&scheduler.proof)
@@ -569,13 +579,15 @@ fn verify_single_crate(
         .with_crate_budgets(all_budgets.clone())
         .with_dep_abi_hashes(proof_context);
 
-    let report = verifier.verify_crate_scheduled(&cache, use_cache, scheduler);
+    let report =
+        verifier.verify_crate_scheduled(&cache, use_cache && diagnostics.is_empty(), scheduler);
 
     // Filter out diagnostics emitted only for upstream empty-body pub fn stubs (which were
     // already verified in full in their own earlier DAG wave).
     let mut own_diags: Vec<Diagnostic> = report
         .diagnostics
         .into_iter()
+        .filter(|d| !(d.code == "E_MISSING_RETURN" && dropped_returns.contains(&d.function)))
         .filter(|d| {
             d.owner_crate.is_empty()
                 || d.owner_crate == rc.name
@@ -598,6 +610,7 @@ fn verify_single_crate(
                     .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
         })
         .collect();
+    pipeline::merge_diagnostics(&mut own_diags, diagnostics);
     if own_diags.is_empty() {
         if let Err(error) =
             pipeline::validate_hir(&program, verifier.hir(), verifier.hir_fallbacks())
@@ -773,7 +786,7 @@ fn cmd_ws_verify(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
     let mut crate_filter: Option<String> = None;
-    let mut target = String::from("linux-x64");
+    let mut target = crate::link::default_target().to_owned();
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
     let mut use_cache = true;
@@ -823,7 +836,7 @@ fn cmd_ws_verify(args: &[String]) {
                 }
             }
         } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache = false;
+            use_cache &= arg != "--no-cache";
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
         } else if arg == "--crate" {
@@ -1211,7 +1224,7 @@ fn cmd_ws_build(args: &[String]) {
         } else if arg == "--size-report" {
             size_report = true;
         } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache = false;
+            use_cache &= arg != "--no-cache";
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
         } else if arg == "--crate" {

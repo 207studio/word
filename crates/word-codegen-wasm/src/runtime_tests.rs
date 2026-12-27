@@ -223,6 +223,46 @@ fn allocator_failures_trap() {
     }
 }
 
+#[path = "../../word-codegen-x64/tests/fixtures/memcopy.rs"]
+mod memcopy;
+
+#[test]
+fn memcopy_preserves_overlap_and_guards() {
+    let wasm = CodegenWasm::compile_ir_to_wasm_bytes(&memcopy::module()).unwrap();
+    assert_eq!(node(&wasm, "console.log(String(e.main()));"), "0");
+    assert!(wasm.windows(4).any(|w| w == [0xfc, 0x0a, 0, 0]));
+}
+
+#[test]
+fn memcopy_checks_both_ranges_before_writing() {
+    let mut module = ir("pub fn transfer(d: i64, s: i64) -> i64 { ret d; }");
+    let func = &mut module.functions[0];
+    let [IrParam::Scalar { val: dst, .. }, IrParam::Scalar { val: src, .. }] = func.params[..]
+    else {
+        unreachable!()
+    };
+    func.blocks[0]
+        .insts
+        .push(Inst::MemCopy { dst, src, size: 17 });
+    let wasm = CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap();
+    node(
+        &wasm,
+        r#"
+        const assert = require("node:assert/strict");
+        const bytes = new Uint8Array(e.memory.buffer);
+        const end = BigInt(bytes.length);
+        bytes.fill(42, 0, 17);
+        e.transfer(end - 17n, 0n);
+        assert.ok(bytes.slice(-17).every(v => v === 42));
+        bytes.fill(0, 0, 17);
+        assert.throws(() => e.transfer(0n, end - 16n), WebAssembly.RuntimeError);
+        assert.throws(() => e.transfer(end - 16n, 0n), WebAssembly.RuntimeError);
+        assert.ok(bytes.slice(0, 17).every(v => v === 0));
+        assert.ok(bytes.slice(-17).every(v => v === 42));
+    "#,
+    );
+}
+
 #[test]
 fn move_bytes_handles_overlap_in_both_directions() {
     let (v, _) = matches_interp(

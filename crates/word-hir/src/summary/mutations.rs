@@ -240,9 +240,22 @@ impl Mutations<'_> {
                 self.block(else_body, sources);
             }
             ExprKind::MatchExpr { scrutinee, arms } => self.arms(scrutinee, arms, sources),
-            ExprKind::MethodCall { receiver, args, .. } => {
-                self.expr(receiver, sources);
-                for arg in args {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                let mut affected = BTreeSet::new();
+                for key in self.sigs.method_targets(method, args.len() + 1, None) {
+                    if let Some(summary) = self.summaries.get(key) {
+                        affected.extend(summary.mutates_params.iter().copied());
+                    }
+                }
+                for (i, arg) in std::iter::once(&**receiver).chain(args).enumerate() {
+                    if affected.contains(&i) {
+                        self.out.extend(self.origins(arg, sources));
+                    }
                     self.expr(arg, sources);
                 }
             }

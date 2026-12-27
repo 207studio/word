@@ -58,6 +58,7 @@ pub(crate) struct Frame {
     pub(crate) header: crate::shared::Shared<HashMap<String, String>>,
     pub(crate) ranges: Vec<String>,
     pub(crate) measure: Option<(Expr, LinExpr)>,
+    pub(crate) guard_checked: bool,
     pub(crate) audit: Rc<Option<crate::loop_replay::Audit>>,
     pub(crate) written: Vec<Expr>,
     pub(crate) roots: HashSet<String>,
@@ -79,6 +80,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn has_clauses(&self) -> bool {
+        !self.clauses.is_empty()
+    }
+
     pub(crate) fn digest(&self, cx: &UnitCx<'_, '_>, st: &VerifyState) -> String {
         let bindings: BTreeSet<_> = st
             .locals
@@ -175,9 +180,25 @@ impl Plan {
     }
 
     pub(crate) fn assume(&self, st: &mut VerifyState) {
+        let mut initial = BTreeMap::<_, Vec<_>>::new();
         for c in &self.clauses {
-            if let Some(form) = self.formula(c, st) {
+            if let Clause::WhenZero(delta, change) = c {
+                if let Some(value) = self.encode(change, st) {
+                    initial
+                        .entry(delta)
+                        .or_default()
+                        .push(Formula::eq(value, LinExpr::constant(0)));
+                }
+            } else if let Some(form) = self.formula(c, st) {
                 st.path_conds.push(form);
+            }
+        }
+        for (delta, facts) in initial {
+            if let Some(test) = self.encode(delta, st) {
+                st.path_conds.push(Formula::Or(vec![
+                    Formula::ne(test, LinExpr::constant(0)),
+                    Formula::And(facts),
+                ]));
             }
         }
     }
@@ -206,6 +227,7 @@ impl UnitCx<'_, '_> {
     pub(crate) fn isolated(&self) -> Self {
         Self {
             fresh_queries: self.fresh_queries.clone(),
+            used_z3: self.used_z3.clone(),
             facts: self.facts.clone(),
             entry_ssa: self.entry_ssa.clone(),
             lemma: self.lemma,
@@ -558,6 +580,12 @@ impl Generator<'_, '_, '_> {
         } else {
             self.bounds(term, crate::hir_view::child(node, side))?
         };
+        if lo != hi {
+            let (min, max) = self.cx.resolve_ssa_key_type(self.st, name)?.int_bounds()?;
+            if lo <= min && hi >= max {
+                return None;
+            }
+        }
         if *op == BinOp::Sub {
             (lo, hi) = (hi.checked_neg()?, lo.checked_neg()?);
         }

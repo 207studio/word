@@ -76,6 +76,7 @@ impl Frozen<'_> {
             SCHEMA_VERSION,
             RULES_VERSION,
             "solver:bounded-v1",
+            self.options.solver_identity().unwrap_or("z3-unavailable"),
             "synthesis:affine-v1",
             "intrinsics:checked-v2",
             "loans:last-use-v2",
@@ -136,6 +137,7 @@ impl Frozen<'_> {
             env.write_str(&deps);
             env.write_bool(typed);
         }
+        env.write_bool(self.options.runtime_checks);
         env.write_bool(crate::loop_replay::enabled());
         env.write_bool(crate::loop_replay::written_only());
         env.write_bool(crate::loop_replay::force_unknown());

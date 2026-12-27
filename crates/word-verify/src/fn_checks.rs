@@ -248,12 +248,31 @@ impl<'a> UnitCx<'_, 'a> {
             drops.insert(u.key.clone(), key.clone());
             bodies.insert(key, (&u.function, true));
         }
+        let summaries = &self.view.program.summaries;
+        let mut derefs = BTreeMap::new();
+        for (key, summary) in &summaries.by_key {
+            let mut accesses = BTreeSet::new();
+            for &index in &summary.derefs_params {
+                if let Some(Some(fields)) = summary.derefs_param_fields.get(&index) {
+                    for field in fields {
+                        accesses.insert((index, format!(".{field}")));
+                    }
+                } else {
+                    accesses.insert((index, String::new()));
+                }
+            }
+            if !accesses.is_empty() {
+                derefs.insert(key.clone(), accesses);
+            }
+        }
         borrow::place_all(
             borrow::Context {
                 table: &self.types,
+                callee_keys: &summaries.name_to_key,
+                derefs: &derefs,
                 frees: &self.fn_frees_params,
                 returns: &self.fn_returns_params,
-                explicit: &self.fn_explicit_frees,
+                explicit: &self.fn_fallback_frees,
                 placements: &prov::Placements::new(),
                 drops: &drops,
                 element_sweeps: &element_sweeps,

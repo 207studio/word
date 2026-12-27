@@ -16,6 +16,28 @@ impl<const BASE: u8> Integer for Bytes<BASE> {}
 impl<const BASE: u8> Scalar for Bytes<BASE> {}
 
 #[test]
+fn memcopy_snapshots_unaligned_words_and_bounds_large_loops() {
+    let encode = |size, simd| {
+        let mut code = Bytes::<5>::default();
+        memcopy::emit(&mut code, R10, R11, size, simd);
+        code.0
+    };
+    assert_eq!(
+        encode(7, true),
+        [0x41, 0x8b, 0x03, 0x41, 0x8b, 0x53, 3, 0x41, 0x89, 0x02, 0x41, 0x89, 0x52, 3]
+    );
+    for simd in [false, true] {
+        let code = encode(4099, simd);
+        assert_eq!(code.len(), encode(i32::MAX, simd).len());
+        assert_eq!(code.windows(4).any(|w| w == [0xf3, 0x41, 0x0f, 0x6f]), simd);
+        assert_eq!(
+            code.windows(4).any(|w| w == [0x49, 0x8b, 0x0c, 0x03]),
+            !simd
+        );
+    }
+}
+
+#[test]
 fn immediate_widths_preserve_zero_and_sign_extension() {
     let mut code = Bytes::<5>::default();
     code.emit_mov_reg_imm64(R8, 0);

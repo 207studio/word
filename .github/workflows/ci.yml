@@ -81,6 +81,9 @@ jobs:
       - name: Check benchmark runtime inputs in optimized IR
         run: python3 bench/run_bench.py --wordc ./target/release/wordc --check-inputs
 
+      - name: Check HashMap insert and lookup scaling
+        run: python3 bench/hash_doubling.py --wordc ./target/release/wordc
+
       - name: Verify and extract the Z3 5.5.0 Linux x64 executable
         shell: bash
         run: |
@@ -94,13 +97,14 @@ jobs:
       - name: SMT Soundness Cross-Check (word-smt vs Z3)
         shell: bash
         run: |
-          python3 tools/smt_z3_check.py --oracle ./target/release/smt_oracle --z3 "$RUNNER_TEMP/z3" --queries=1000 --seed=2026 --require-z3 | tee "$RUNNER_TEMP/z3.log"
+          PATH="$RUNNER_TEMP:$PATH" hstn cargo test --frozen -p word-cli --test solver_arithmetic
+          python3 tools/smt_z3_check.py --oracle ./target/release/smt_oracle --wordc ./target/release/wordc --z3 "$RUNNER_TEMP/z3" --queries=1000 --seed=2026 --require-z3 | tee "$RUNNER_TEMP/z3.log"
           awk '$1 == "total" && $2 == 1000 && $5 == 0 && $6 == 1000 && $7 == 0 { agreed = 1 }
                END { exit !agreed }' "$RUNNER_TEMP/z3.log"
 
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
-          ./target/release/wordc fmt --check examples std/word-std std/word-ui std/word-pal bench/kernels bench/bounds_rattle_bench.word bench/workloads bench/stage99 selfhost bench/word3
+          ./target/release/wordc fmt --check examples std/word-std std/word-ui std/word-pal bench/kernels bench/bounds_rattle_bench.word bench/workloads bench/stage99 selfhost bench/word3 bench/wave_a
           ./target/release/wordc inspect examples/collections_test.word --format=agent
           ./target/release/wordc test examples/collections_test.word --std=std/word-std
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
@@ -157,7 +161,7 @@ jobs:
 
       - &native-tests
         name: Check ownership, native runtime, numeric intrinsics and transactional repairs
-        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3 --test shared_ownership --test runtime_surface --test numeric_intrinsics
+        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3 --test shared_ownership --test runtime_surface --test numeric_intrinsics --test buffered_stdio --test runtime_guards --test recursive_ownership
 
       - *stdlib-examples
 

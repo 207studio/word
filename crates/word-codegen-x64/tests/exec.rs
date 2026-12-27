@@ -95,6 +95,20 @@ fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
 #[path = "fixtures/popcount.rs"]
 mod popcount;
 
+#[path = "fixtures/memcopy.rs"]
+mod memcopy;
+
+#[test]
+fn memcopy_preserves_overlap_and_guards() {
+    let module = memcopy::module();
+    assert_eq!(interpret_entry(&module).unwrap().ret, InterpVal::Scalar(0));
+    let elf = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    assert!(elf.windows(2).any(|w| w == [0x0f, 0x6f]));
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(run_elf(&elf), Some((0, Vec::new())));
+    }
+}
+
 #[test]
 fn popcount_preserves_live_inputs() {
     let module = popcount::module();

@@ -118,6 +118,10 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 _ => {}
             }
+        }
+
+        self.enter_param_ranges(f, &mut st);
+        for p in &f.params {
             for ref_expr in p
                 .refinement
                 .iter()
@@ -145,7 +149,7 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some(ref rr) = f.ret_refinement {
             self.check_contract_opaque_privacy_with_v(f, &st, &fn_ret_ty, Some(&fn_ret_ty), rr);
         }
-        for req in &f.requires {
+        for req in word_verify_contracts::requirements(&f.requires) {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
             match self.contract_formula(req, &mut st, &empty_subst) {
                 Some(form) => st.path_conds.push(form),
@@ -155,7 +159,7 @@ impl<'a> UnitCx<'_, 'a> {
         for ens in &f.ensures {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, ens);
         }
-        self.enter_ranges(f, &mut st, &fn_ret_ty);
+        self.check_entry_ranges(f, &mut st, &fn_ret_ty);
         let is_external_stub = f.body.is_empty()
             && !f.crate_name.is_empty()
             && !self.cap_policy.crate_name.is_empty()
@@ -257,7 +261,7 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn check_entry_consistency(&mut self, f: &FnDecl, st: &VerifyState) {
-        if self.prove(&st.path_conds, &Formula::False).is_ok() {
+        if self.inconsistent_entry(f, st) {
             self.emit_fn_diag(
                 f,
                 "E_REQ_UNSAT",
@@ -421,7 +425,9 @@ impl<'a> UnitCx<'_, 'a> {
             StmtKind::FieldAssign { .. } => self.field_assign(f, stmt, st),
             StmtKind::PlaceAssign { target, value } => self.place_assign(f, st, target, value),
             StmtKind::IndexAssign { .. } => self.index_assign(f, stmt, st),
-            StmtKind::If { .. } => self.if_stmt(f, stmt, st, fn_ret_ty),
+            StmtKind::If { .. } => self
+                .for_range(f, stmt, st, fn_ret_ty)
+                .unwrap_or_else(|| self.if_stmt(f, stmt, st, fn_ret_ty, false)),
             StmtKind::Match { .. } => self.match_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::While { .. } => self.while_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::Continue => {

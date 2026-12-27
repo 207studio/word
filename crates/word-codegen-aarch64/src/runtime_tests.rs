@@ -1332,6 +1332,83 @@ fn instruction_words(code: &[u8]) -> Vec<u32> {
     words.iter().copied().map(u32::from_le_bytes).collect()
 }
 
+fn copy_function(id: u32, size: i32) -> F {
+    let (mut f, dst) = F::new(id, &format!("copy_{size}"), Some(IrType::Ptr));
+    f.func.is_pub = true;
+    let dst = dst.unwrap();
+    let src = f.value(IrType::Ptr);
+    f.func.params.push(IrParam::Scalar {
+        name: "src".into(),
+        val: src,
+        ty: IrType::Ptr,
+    });
+    f.push(Inst::MemCopy { dst, src, size });
+    let result = f.bin(IrBinOp::WrappingAdd, dst, src);
+    f.ret_val(result);
+    f
+}
+
+#[test]
+fn fixed_copies_match_memmove_and_preserve_addresses() {
+    let mut driver = String::from(
+        r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static int check(int n, int64_t (*copy)(void *, void *)) {
+    _Alignas(16) unsigned char a[2*n+64], b[sizeof a];
+    int gaps[] = {0, 1, 7, 31, 16, 32, n-1, n, n+3};
+    for (size_t i=0; i<sizeof gaps/sizeof gaps[0]; ++i) for (int reverse=0; reverse<2; ++reverse) {
+        int lo = 16 + i%4, hi = lo + gaps[i];
+        int d = reverse ? hi : lo, s = reverse ? lo : hi;
+        for (int j=0; j<2*n+64; ++j) a[j] = b[j] = j*37 + j/13;
+        memmove(b+d, b+s, n);
+        if (copy(a+d, a+s) != ((uintptr_t)(a+d) + (uintptr_t)(a+s)) ||
+            memcmp(a, b, sizeof a)) {
+            fprintf(stderr, "size %d dst %d src %d", n, d, s);
+            return 1;
+        }
+    }
+    return 0;
+}
+int main(void) {
+"#,
+    );
+    let mut funcs = Vec::new();
+    for size in (0..=97).chain([127, 128, 129, 4095, 4096, 4097, 65567]) {
+        funcs.push(copy_function(funcs.len() as u32, size));
+        driver.push_str(&format!(
+            "extern int64_t copy_{size}(void *, void *); if (check({size}, copy_{size})) return 1;\n"
+        ));
+    }
+    driver.push_str("return 0; }");
+    let module = M::default().module(funcs);
+    word_ir::verify_module(&module).unwrap();
+    if let Some((dir, bin)) = link_macos(&module, Some(&driver)) {
+        assert_code(Os::Mac, &run_native(dir, bin, &[], &[]), 0);
+    }
+}
+
+#[test]
+fn fixed_copies_inline_small_transfers_and_bound_large_loops() {
+    let words = |size| {
+        let module = M::default().module(vec![copy_function(0, size)]);
+        let mut cg = crate::CodegenAArch64::new();
+        cg.compile_fn(&module.functions[0], &module, true).unwrap();
+        instruction_words(&cg.code)
+    };
+    let empty = words(0).len();
+    for size in [1, 2, 4, 8, 16, 32] {
+        assert_eq!(words(size).len(), empty + 2, "size {size}");
+    }
+    assert_eq!(words(64).len(), empty + 4);
+    let large = words(i32::MAX);
+    assert!(large.len() <= words(95).len() + 1);
+    for pair in [0xacc0_0000, 0xac80_0000, 0xadc0_0000, 0xad80_0000] {
+        assert!(large.iter().any(|w| w & 0xffc0_0000 == pair), "{pair:08x}");
+    }
+}
+
 #[test]
 fn release_loop_uses_direct_alu_fpu_and_flag_branches() {
     let source = r#"
@@ -1443,11 +1520,11 @@ fn output_helpers_follow_the_emitted_operand_shape() {
     use crate::macho64::compile_ir_to_macho_arm64_bytes;
     use word_ir::live::{capture, SpanKind};
     for (kind, arity, printer) in [
-        (K::IoWrite, 1, Some("$rt_print_i64")),
-        (K::IoWrite, 2, None),
+        (K::IoWrite, 1, Some("$stdio_integer")),
+        (K::IoWrite, 2, Some("$stdio_write")),
         (K::IoWrite, 3, None),
-        (K::IoPrintln, 1, Some("$rt_print_i64")),
-        (K::IoPrintln, 2, Some("$rt_println_str")),
+        (K::IoPrintln, 1, Some("$stdio_integer")),
+        (K::IoPrintln, 2, Some("$stdio_write")),
     ] {
         let mut m = M::default();
         let (mut f, _) = F::new(0, "main", None);
@@ -1474,8 +1551,20 @@ fn output_helpers_follow_the_emitted_operand_shape() {
             assert_eq!(bytes, emit());
             let plan = plan.unwrap();
             let mut expected: BTreeSet<_> = printer.into_iter().map(str::to_owned).collect();
-            if platform.is_some() {
-                expected.insert("$rt_write_all".to_owned());
+            if platform.is_some() && arity == 1 {
+                expected = BTreeSet::from(["$rt_print_i64".into()]);
+            } else if printer.is_some() {
+                expected.insert("$stdio_write".into());
+            }
+            if platform.is_some() && arity != 1 {
+                expected.insert(
+                    if printer.is_some() {
+                        "$rt_errno"
+                    } else {
+                        "$rt_write_all"
+                    }
+                    .into(),
+                );
             }
             assert_eq!(plan.planned, expected);
             let emitted = plan

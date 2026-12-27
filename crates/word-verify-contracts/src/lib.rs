@@ -12,6 +12,19 @@ use std::sync::Arc;
 use word_ast::ast::*;
 use word_hir::{DefId, DefKind, HirProgram};
 
+pub fn requirements(clauses: &[Expr]) -> impl Iterator<Item = &Expr> {
+    let mut stack: Vec<_> = clauses.iter().rev().collect();
+    std::iter::from_fn(move || loop {
+        let expr = stack.pop()?;
+        if let ExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
+            stack.push(right);
+            stack.push(left);
+        } else {
+            return Some(expr);
+        }
+    })
+}
+
 pub fn free_predicates(expr: &Expr) -> Vec<&Expr> {
     if !expr.has_range() {
         return vec![expr];

@@ -1,6 +1,15 @@
 use crate::{BasicBlock, Inst, IrBinOp, IrFunc, IrType, MemWidth, Terminator, ValueId};
 use IrBinOp::*;
 
+mod update;
+pub use update::{Address, Bias, Update};
+
+#[derive(Clone, Copy)]
+pub enum Schedule {
+    Stream(Plan),
+    Update(Update),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Element {
     Byte,
@@ -311,7 +320,7 @@ impl Analysis<'_> {
         })
     }
 
-    fn plan(&self, head: &BasicBlock) -> Option<Plan> {
+    fn schedule(&self, head: &BasicBlock) -> Option<Schedule> {
         let [Inst::BinOp {
             dst,
             op: Lt,
@@ -342,10 +351,18 @@ impl Analysis<'_> {
             return None;
         }
         let body = self.func.blocks.get(then_bb.0 as usize)?;
-        if !body.params.is_empty() || body.insts.len() > 12 {
+        if !body.params.is_empty() || body.insts.len() > 18 {
             return None;
         }
         let slot = head.params.iter().position(|p| p.0 == index)?;
+        if head.params.len() == 1 {
+            if let Some(plan) = self.update(head, body, index, limit, cond) {
+                return Some(Schedule::Update(plan));
+            }
+        }
+        if body.insts.len() > 12 {
+            return None;
+        }
         let invariant = |v: ValueId| {
             !head.params.iter().any(|p| p.0 == v)
                 && v != cond
@@ -459,18 +476,28 @@ impl Analysis<'_> {
             }
             _ => return None,
         };
-        Some(Plan {
+        Some(Schedule::Stream(Plan {
             index,
             limit,
             source,
             element,
             kernel,
             checked,
-        })
+        }))
     }
 }
 
 pub fn plans(func: &IrFunc) -> Vec<Option<Plan>> {
+    schedules(func)
+        .into_iter()
+        .map(|schedule| match schedule {
+            Some(Schedule::Stream(plan)) => Some(plan),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn schedules(func: &IrFunc) -> Vec<Option<Schedule>> {
     let mut plans = vec![None; func.blocks.len()];
     if !func
         .blocks
@@ -488,7 +515,7 @@ pub fn plans(func: &IrFunc) -> Vec<Option<Plan>> {
     let analysis = Analysis { func, constants };
     for (index, head) in func.blocks.iter().enumerate().skip(1) {
         if (1..=2).contains(&head.params.len()) {
-            plans[index] = analysis.plan(head);
+            plans[index] = analysis.schedule(head);
         }
     }
     plans

@@ -103,6 +103,46 @@ fn test_limits() -> i64 eff { mem } {
     ret 0;
 }
 
+struct Tagged {
+    key: i64,
+    id: i64
+}
+
+fn compare_tagged(view a: Tagged, view b: Tagged) -> Ordering {
+    ret cmp_i64(a.key, b.key);
+}
+
+fn records_intact(view xs: Vec<Tagged>, descending: bool) -> bool eff { mem } {
+    if xs.len() != 137 { ret false; }
+    let seen: [bool; 137] = [false; 137];
+    let last = 0;
+    for i in 0..xs.len() {
+        let view item = xs.at(i);
+        let id = item.id;
+        if id < 0 || id >= 137 { ret false; }
+        if seen[id] || item.key != id % 17 { ret false; }
+        seen[id] = true;
+        if i > 0 {
+            if descending && item.key > last { ret false; }
+            if !descending && item.key < last { ret false; }
+        }
+        last = item.key;
+    }
+    ret true;
+}
+
+fn test_record_permutation() -> i64 eff { mem } {
+    let xs: Vec<Tagged> = vec_new();
+    for i in 0..137 {
+        xs.push(Tagged { key: i % 17, id: i });
+    }
+    xs.sort_by(compare_tagged);
+    if !records_intact(xs, false) { ret 1; }
+    xs.sort_by(|a, b| cmp_i64(b.key, a.key));
+    if !records_intact(xs, true) { ret 2; }
+    ret 0;
+}
+
 struct Entry {
     key: i64,
     payload: String
@@ -133,5 +173,6 @@ fn main() -> i64 eff { mem } {
     if test_distributions() != 0 { ret 1; }
     if test_limits() != 0 { ret 2; }
     if test_cutoff() != 0 { ret 3; }
+    if test_record_permutation() != 0 { ret 4; }
     ret test_owned_comparator();
 }

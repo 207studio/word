@@ -361,6 +361,26 @@ fn descends_through_owned_fields_and_enum_payloads() {
 }
 
 #[test]
+fn updating_a_separate_accumulator_preserves_sibling_descent() {
+    let alloc = format!("{BOX}{BORROW}");
+    let app = TRAVERSE
+        .replace("Node>>) -> i64", "Node>>, inout count: i64) -> i64")
+        .replace(
+            "visit(node.left);",
+            "visit(node.left, count); count = wrapping_add(count, 1);",
+        )
+        .replace("visit(node.right)", "visit(node.right, count)");
+    let diagnostics = verify(&alloc, "std-alloc", true, &app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let same = app.replace("visit(node.right, count)", "visit(t, count)");
+    expect_error(
+        &verify(&alloc, "std-alloc", true, &same),
+        "E_RECURSION_DEC_FAIL",
+        "visit",
+    );
+}
+
+#[test]
 fn replacing_or_shadowing_a_subterm_breaks_descent() {
     let alloc = format!("{BOX}{BORROW}");
     let app = "enum Option<T> { Some(T), None }

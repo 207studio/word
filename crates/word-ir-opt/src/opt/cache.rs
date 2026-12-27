@@ -29,7 +29,7 @@ struct Unit {
     shared: bool,
     visited: bool,
     fingerprint: Option<String>,
-    decisions: Vec<Decision>,
+    decisions: BTreeMap<usize, Decision>,
 }
 
 pub(super) struct Pass<'a> {
@@ -95,11 +95,16 @@ impl Pass<'_> {
     pub(super) fn retry(&mut self, id: usize, body: &IrFunc) {
         let retry = self.capture(body);
         let unit = &mut self.units[id];
-        if let Some(key) = &unit.fingerprint {
-            unit.fingerprint = Some(
-                self.storage
-                    .digest(OPT, &[b"sret", key.as_bytes(), &retry.bytes()]),
-            );
+        if let Some(key) = &unit.key {
+            unit.fingerprint = Some(self.storage.digest(
+                OPT,
+                &[
+                    b"inline-body",
+                    key.as_bytes(),
+                    &[unit.shared as u8],
+                    &retry.bytes(),
+                ],
+            ));
         }
         unit.retry = Some(retry);
     }
@@ -142,17 +147,28 @@ impl Pass<'_> {
     }
 
     pub(super) fn decision(&mut self, id: usize, callee: usize, accepted: bool) {
-        if let Some(digest) = self.units[callee].fingerprint.clone() {
-            let visited = self.units[callee].visited && callee != id;
-            self.units[id].decisions.push(Decision {
+        if self.units[id].key.is_none() {
+            return;
+        }
+        if let Some(prior) = self.units[id].decisions.get_mut(&callee) {
+            prior.accepted |= accepted;
+            return;
+        }
+        let Some(digest) = self.units[callee].fingerprint.clone() else {
+            self.units[id].key = None;
+            self.units[id].fingerprint = None;
+            return;
+        };
+        let visited = self.units[callee].visited && callee != id;
+        self.units[id].decisions.insert(
+            callee,
+            Decision {
                 visited,
                 name: self.names[callee].clone(),
                 digest,
                 accepted,
-            });
-        } else {
-            self.units[id].key = None;
-        }
+            },
+        );
     }
 
     fn finish(mut self, functions: &mut [IrFunc], has_calls: bool, stable: bool) -> OptReport {
@@ -179,7 +195,7 @@ impl Pass<'_> {
                     stable_after: stable,
                     candidate: unit.candidate,
                     shared: unit.shared,
-                    decisions: unit.decisions,
+                    decisions: unit.decisions.into_values().collect(),
                 };
                 let fragment = Fragment {
                     function: self.capture(func),
@@ -225,7 +241,7 @@ pub fn optimize_cached_selected(
         let key = lower.get(&f.name).map(|lower| {
             storage.digest(
                 OPT,
-                &[b"release-v7", lower.as_bytes(), &flags, &[f.is_pub as u8]],
+                &[b"release-v9", lower.as_bytes(), &flags, &[f.is_pub as u8]],
             )
         });
         let saved = key.as_ref().and_then(|key| {

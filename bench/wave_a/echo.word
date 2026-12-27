@@ -1,0 +1,11 @@
+fn main() -> i64 eff { io, diverge } {
+    let data: [u8; 4096] = [0; 4096];
+    let buf = slice.from_array(data, 0, 4096);
+    while true {
+        let n = io.read_line(buf);
+        if n <= 0 { ret n; }
+        if n > buf.len { ret 1; }
+        io.println(slice.sub(buf, 0, n - 1));
+    }
+    ret 0;
+}

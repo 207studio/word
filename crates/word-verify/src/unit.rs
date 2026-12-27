@@ -1,5 +1,6 @@
 use super::*;
 use crate::keys::ProofKey;
+use word_hir::{HirExprId, HirNodeIndex, RuntimeCheck, RuntimeChecks};
 
 pub trait UnitScheduler {
     fn map<T: Send>(&self, weights: &[usize], run: impl Fn(usize) -> T + Sync) -> Vec<T>;
@@ -36,8 +37,9 @@ impl Cache<'_> {
             "WORD_PROOF_SCOPE_3",
             &[
                 frozen.target.as_bytes(),
+                frozen.options.solver_identity()?.as_bytes(),
                 owner.as_bytes(),
-                &[modular as u8],
+                &[modular as u8, frozen.options.runtime_checks as u8],
                 digest("WORD_OWNERS_3", &owners.into_iter().collect::<Vec<_>>()).as_bytes(),
             ],
         );
@@ -123,16 +125,116 @@ struct Outcome {
     plan: Option<String>,
 }
 
+struct CachedPlan {
+    checks: RuntimeChecks,
+    used_z3: bool,
+}
+
 impl Frozen<'_> {
+    fn encode_plan(
+        &self,
+        unit: UnitId,
+        mut plan: String,
+        checks: &RuntimeChecks,
+        used_z3: bool,
+    ) -> Option<String> {
+        use std::fmt::Write;
+        if self.options.z3_enabled() {
+            write!(plan, " {}", u8::from(used_z3)).ok()?;
+        }
+        if !self.options.runtime_checks {
+            return checks.is_empty().then_some(plan);
+        }
+        write!(plan, " {}", checks.len()).ok()?;
+        for &(owner, id, check) in checks.keys() {
+            let UnitId::Function(i) = unit else {
+                return None;
+            };
+            if self.view.program.fns.get(i)?.def_id != owner {
+                return None;
+            }
+            write!(plan, "\n{} ", id.0).ok()?;
+            match check {
+                RuntimeCheck::Arithmetic => plan.push('a'),
+                RuntimeCheck::Index => plan.push('i'),
+                RuntimeCheck::VecIndex => plan.push('v'),
+                RuntimeCheck::SliceRange => plan.push('s'),
+                RuntimeCheck::Narrow { min, max } => write!(plan, "n {min} {max}").ok()?,
+            }
+        }
+        Some(plan)
+    }
+
+    fn decode_plan(&self, unit: UnitId, payload: &[u8]) -> Option<CachedPlan> {
+        let mut checks = RuntimeChecks::new();
+        let mut lines = std::str::from_utf8(payload).ok()?.split('\n');
+        let mut header = lines.next()?.split(' ');
+        let hash = header.next()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let used_z3 = if self.options.z3_enabled() {
+            match header.next()? {
+                "0" => false,
+                "1" => true,
+                _ => return None,
+            }
+        } else {
+            false
+        };
+        let count = if self.options.runtime_checks {
+            header.next()?.parse::<usize>().ok()?
+        } else {
+            0
+        };
+        if header.next().is_some() || lines.clone().count() != count {
+            return None;
+        }
+        if count == 0 {
+            return Some(CachedPlan { checks, used_z3 });
+        }
+        let UnitId::Function(i) = unit else {
+            return None;
+        };
+        let typed = self.view.program.fns.get(i)?;
+        let index = HirNodeIndex::for_fn(unit.declaration(self), typed).ok()?;
+        for line in lines {
+            let mut parts = line.split(' ');
+            let id = HirExprId(parts.next()?.parse().ok()?);
+            let expr = index.expr(id)?;
+            let check = match parts.next()? {
+                "a" => RuntimeCheck::Arithmetic,
+                "i" => RuntimeCheck::Index,
+                "v" => RuntimeCheck::VecIndex,
+                "s" => RuntimeCheck::SliceRange,
+                "n" => RuntimeCheck::Narrow {
+                    min: parts.next()?.parse().ok()?,
+                    max: parts.next()?.parse().ok()?,
+                },
+                _ => return None,
+            };
+            if parts.next().is_some()
+                || checks
+                    .insert(
+                        (typed.def_id, id, check),
+                        self.check_file(expr.span.file_id),
+                    )
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Some(CachedPlan { checks, used_z3 })
+    }
+
     fn verify_group(&self, group: &[ProofKey], store: Option<&Store>) -> Vec<Outcome> {
         let reusable = store.is_some() && group.iter().all(|key| key.reusable);
-        let hits = if reusable {
+        let mut hits = if reusable {
             group
                 .iter()
                 .map(|key| {
                     let entry = store?.get(&key.digest, key.dependencies.as_bytes())?;
-                    (entry.payload.len() == 64 && entry.payload.iter().all(u8::is_ascii_hexdigit))
-                        .then_some(entry.counts)
+                    Some((entry.counts, self.decode_plan(key.unit, &entry.payload)?))
                 })
                 .collect::<Option<Vec<_>>>()
         } else {
@@ -150,20 +252,31 @@ impl Frozen<'_> {
                 {
                     cx.instance_drop = Some(&self.items.units[index].type_name);
                 }
-                let counts = if let Some(hits) = &hits {
-                    hits[i]
+                let counts = if let Some(hits) = &mut hits {
+                    if hits[i].1.used_z3 {
+                        self.options.reuse_z3_proof();
+                    }
+                    cx.runtime_checks = std::mem::take(&mut hits[i].1.checks);
+                    hits[i].0
                 } else {
                     let (obligations, bounds, divisions) = cx.verify_fn(key.unit);
                     [obligations, bounds, divisions]
                 };
-                let plan = (reusable && hits.is_none() && cx.diagnostics.is_empty()).then(|| {
+                let plan = if reusable && hits.is_none() && cx.diagnostics.is_empty() {
                     let mut h = word_hash::DomainHasher::new("WORD_SYNTHESIS_3");
                     h.write_u64(cx.accepted_plans.len() as u64);
                     for plan in cx.accepted_plans {
                         h.write_str(&plan);
                     }
-                    h.finish_hex()
-                });
+                    self.encode_plan(
+                        key.unit,
+                        h.finish_hex(),
+                        &cx.runtime_checks,
+                        cx.used_z3.get(),
+                    )
+                } else {
+                    None
+                };
                 Outcome {
                     runtime_checks: cx.runtime_checks,
                     key: key.clone(),
@@ -312,7 +425,6 @@ impl Verifier<'_> {
         };
         let frozen = &self.frozen;
         let reusable = use_cache
-            && frozen.options.is_default()
             && matches!(frozen.view.program, Cow::Owned(_))
             && !crate::loop_replay::enabled();
         let mut store = reusable
@@ -337,20 +449,16 @@ impl Verifier<'_> {
             .collect();
         outcomes.sort_by_key(|outcome| outcome.key.order);
         assert_eq!(outcomes.len(), report.total_functions);
-        let publish =
-            report.diagnostics.is_empty() && outcomes.iter().all(|o| o.diagnostics.is_empty());
         for (index, outcome) in outcomes.into_iter().enumerate() {
             assert_eq!(index, outcome.key.order);
             let f = outcome.key.unit.declaration(frozen);
-            if publish {
-                if let (Some(store), Some(plan)) = (&mut store, &outcome.plan) {
-                    store.put(
-                        &outcome.key.digest,
-                        outcome.key.dependencies.as_bytes(),
-                        outcome.counts,
-                        plan.as_bytes(),
-                    );
-                }
+            if let (Some(store), Some(plan)) = (&mut store, &outcome.plan) {
+                store.put(
+                    &outcome.key.digest,
+                    outcome.key.dependencies.as_bytes(),
+                    outcome.counts,
+                    plan.as_bytes(),
+                );
             }
             report
                 .proof_hashes
@@ -375,6 +483,9 @@ impl Verifier<'_> {
         }
         if let Some(store) = &mut store {
             store.commit();
+            if let Cache::File(Some(file)) = cache {
+                let _ = file.save();
+            }
         }
         (names, report)
     }

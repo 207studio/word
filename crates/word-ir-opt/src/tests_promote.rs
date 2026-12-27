@@ -309,7 +309,7 @@ fn promotion_renumbers_the_remaining_memzero_and_aliased_slots() {
     let m = single(
         &[WORD],
         WORD,
-        &[8, 8, 8, 16],
+        &[8, 72, 8, 80],
         vec![
             addr_of(1, 0),
             addr_of(2, 1),
@@ -319,12 +319,12 @@ fn promotion_renumbers_the_remaining_memzero_and_aliased_slots() {
             store(3, 0),
             Inst::MemZero {
                 dst: ValueId(2),
-                size: 8,
+                size: 72,
             },
             Inst::MemCopy {
                 dst: ValueId(4),
                 src: ValueId(2),
-                size: 8,
+                size: 72,
             },
             load(5, 1),
             load(6, 3),
@@ -340,7 +340,7 @@ fn promotion_renumbers_the_remaining_memzero_and_aliased_slots() {
     assert_eq!(slots.len(), 2);
     assert_eq!(
         (slots[0].id, slots[1].id, slots[1].size),
-        (SlotId(0), SlotId(1), 16)
+        (SlotId(0), SlotId(1), 80)
     );
     assert_eq!(&insts(&opt)[..2], &[addr_of(2, 0), addr_of(4, 1)]);
     assert_eq!((loads(&opt), stores(&opt)), (1, 0));
@@ -527,4 +527,180 @@ fn indexed_write_may_clobber_a_later_read_across_blocks() {
     let opt = check(&m, &binary_args(&[1, 9], &[0, 8, 16]));
     assert_eq!(run(&opt, &[1, 8]), scalar(8));
     assert_eq!((loads(&opt), stores(&opt)), (1, 2));
+}
+
+#[test]
+fn aggregate_copies_preserve_mixed_fields_and_tails() {
+    for size in [15, 24, 31, 48, 63, 64] {
+        let mut m = single(
+            &[WORD, IrType::I32, IrType::U16, IrType::U8],
+            WORD,
+            &[size, size],
+            vec![
+                addr_of(4, 0),
+                addr_of(5, 1),
+                Inst::MemZero {
+                    dst: ValueId(4),
+                    size,
+                },
+                store(4, 0),
+                store_at(4, 8, 1, MemWidth::I32),
+                store_at(4, 12, 2, MemWidth::U16),
+                store_at(4, size - 1, 3, MemWidth::U8),
+                Inst::MemCopy {
+                    dst: ValueId(5),
+                    src: ValueId(4),
+                    size,
+                },
+                load(6, 5),
+                load_at(7, 5, 8, MemWidth::I32),
+                load_at(8, 5, 12, MemWidth::U16),
+                load_at(9, 5, size - 1, MemWidth::U8),
+                cast(10, 7, IrType::I32, WORD),
+                cast(11, 8, IrType::U16, WORD),
+                cast(12, 9, IrType::U8, WORD),
+                bin(13, BitXor, 6, 10),
+                bin(14, BitXor, 11, 12),
+                bin(15, BitXor, 13, 14),
+            ],
+            15,
+            vec![
+                WORD,
+                IrType::I32,
+                IrType::U16,
+                IrType::U8,
+                PTR,
+                PTR,
+                WORD,
+                IrType::I32,
+                IrType::U16,
+                IrType::U8,
+                WORD,
+                WORD,
+                WORD,
+                WORD,
+                WORD,
+                WORD,
+            ],
+        );
+        if size % 2 == 0 {
+            m.functions[0].blocks[0]
+                .insts
+                .retain(|inst| !matches!(inst, Inst::MemZero { .. }));
+        }
+        let opt = assert_same_behaviour(&m, &[&[5, -7, 65535, 255], &[i64::MIN, 1 << 31, -1, 511]]);
+        assert!(opt.functions[0].slots.is_empty(), "size={size}");
+    }
+}
+
+#[test]
+fn offset_copies_snapshot_overlapping_ranges_in_both_directions() {
+    for (src, dst) in [(2, 4), (4, 2)] {
+        let m = single(
+            &[WORD, WORD],
+            WORD,
+            &[40],
+            vec![
+                slot_addr(2),
+                constant(3, 8),
+                bin(4, Add, 2, 3),
+                store(2, 0),
+                store_at(2, 8, 1, MemWidth::I64),
+                store_at(2, 16, 0, MemWidth::I64),
+                store_at(2, 24, 1, MemWidth::I64),
+                store_at(2, 32, 0, MemWidth::I64),
+                Inst::MemCopy {
+                    src: ValueId(src),
+                    dst: ValueId(dst),
+                    size: 32,
+                },
+                load_at(5, 2, 16, MemWidth::I64),
+                load_at(6, 2, 24, MemWidth::I64),
+                bin(7, WrappingSub, 5, 6),
+            ],
+            7,
+            vec![WORD, WORD, PTR, WORD, PTR, WORD, WORD, WORD],
+        );
+        let opt = check(&m, &binary_args(&EDGES, &[5, 9]));
+        assert_eq!(run(&opt, &[5, 9]), scalar(4));
+        assert!(opt.functions[0].slots.is_empty());
+    }
+}
+
+#[test]
+fn temporary_buffers_swap_heap_ranges_using_aligned_lanes() {
+    for (size, align) in [(15, 1), (22, 2), (36, 4), (64, 8)] {
+        let copy = |dst, src| Inst::MemCopy {
+            dst: ValueId(dst),
+            src: ValueId(src),
+            size,
+        };
+        let mut m = single(
+            &[WORD, WORD],
+            WORD,
+            &[size, size],
+            vec![
+                constant(2, i64::from(size * 2)),
+                intrinsic(IntrinsicKind::MemAlloc, Some(3), &[2]),
+                constant(4, i64::from(size)),
+                bin(5, Add, 3, 4),
+                store(3, 0),
+                store(5, 1),
+                addr_of(6, 0),
+                addr_of(7, 1),
+                copy(6, 3),
+                copy(7, 5),
+                copy(3, 7),
+                copy(5, 6),
+                load(8, 3),
+                load(9, 5),
+                bin(10, WrappingSub, 8, 9),
+            ],
+            10,
+            vec![WORD, WORD, WORD, PTR, WORD, PTR, PTR, PTR, WORD, WORD, WORD],
+        );
+        for slot in &mut m.functions[0].slots {
+            slot.align = align;
+        }
+        let opt = check(&m, &binary_args(&EDGES, &[7]));
+        assert_eq!(run(&opt, &[1, 7]).map(|o| o.0), scalar(6).map(|o| o.0));
+        assert!(opt.functions[0].slots.is_empty());
+        assert_eq!(count(&opt, |i| matches!(i, Inst::MemCopy { .. })), 0);
+        assert_eq!(count(&opt, |i| matches!(i, Inst::Cast { .. })), 0);
+        assert_eq!(stores(&opt), 2 + (size / align) as usize * 2);
+    }
+}
+
+#[test]
+fn escaping_or_partially_overwritten_aggregates_stay_addressable() {
+    for overwrite in [false, true] {
+        let [size, alloc] = alloc_word(1, 2);
+        let mut body = vec![
+            size,
+            alloc,
+            slot_addr(3),
+            Inst::MemZero {
+                dst: ValueId(3),
+                size: 32,
+            },
+            store_at(3, 8, 0, MemWidth::I64),
+        ];
+        if overwrite {
+            body.push(store_at(3, 9, 0, MemWidth::U8));
+        } else {
+            body.extend([store(2, 3), load(4, 2), store_at(4, 8, 1, MemWidth::I64)]);
+        }
+        body.push(load_at(5, 3, 8, MemWidth::I64));
+        let m = single(
+            &[WORD],
+            WORD,
+            &[32],
+            body,
+            5,
+            vec![WORD, WORD, PTR, PTR, PTR, WORD],
+        );
+        let opt = check(&m, &unary_args(&EDGES));
+        assert_eq!(opt.functions[0].slots.len(), 1);
+        assert_eq!(count(&opt, |i| matches!(i, Inst::MemZero { .. })), 1);
+    }
 }

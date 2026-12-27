@@ -6,6 +6,7 @@ use crate::{FuncId, Inst, IrFunc, IrModule, StrId};
 #[derive(Clone, Debug, Default)]
 pub struct RuntimePlan {
     pub planned: BTreeSet<String>,
+    pub stdio_sites: BTreeSet<usize>,
     pub roots: BTreeSet<String>,
     pub spans: Vec<ByteSpan>,
     pub imports: BTreeSet<String>,

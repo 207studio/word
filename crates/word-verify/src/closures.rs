@@ -108,9 +108,28 @@ pub fn checked_closure_plan_with_policy(
     program: &Program,
     policy: &word_cap::CrateCapPolicy,
 ) -> Result<word_hir::Elaboration, String> {
+    checked_closure_plan_with_options(program, policy, &crate::ProofOptions::default())
+}
+
+pub fn checked_closure_plan_with_options(
+    program: &Program,
+    policy: &word_cap::CrateCapPolicy,
+    options: &crate::ProofOptions,
+) -> Result<word_hir::Elaboration, String> {
+    let mut issues = Vec::new();
+    let plan = collect_closure_plan(program, policy, options, &mut issues);
+    issues.into_iter().next().map_or(Ok(plan), Err)
+}
+
+pub fn collect_closure_plan(
+    program: &Program,
+    policy: &word_cap::CrateCapPolicy,
+    options: &crate::ProofOptions,
+    issues: &mut Vec<String>,
+) -> word_hir::Elaboration {
     for c in &program.consts {
         if let Some(span) = flow::closure_site(&[], Some(&c.value)) {
-            return Err(escape(span));
+            issues.push(escape(span));
         }
     }
     let targets = program
@@ -124,15 +143,19 @@ pub fn checked_closure_plan_with_policy(
         })
         .collect::<Vec<_>>();
     if targets.is_empty() {
-        return Ok(word_hir::Elaboration::default());
+        return word_hir::Elaboration::default();
     }
     let (items, _) = word_cap::items::build(program);
     let effects = items.analyze_effects(policy).transitive;
-    let elaboration = word_hir::plan_closures_with_effects(program, &|caller, decl| {
-        effects
-            .get(&fn_canonical_key(decl))
-            .map(|sources| visible_effects(policy, caller, sources))
-    })?;
+    let elaboration = word_hir::collect_closure_plans(
+        program,
+        &|caller, decl| {
+            effects
+                .get(&fn_canonical_key(decl))
+                .map(|sources| visible_effects(policy, caller, sources))
+        },
+        issues,
+    );
     let mut plans = HashMap::<&str, Vec<&ClosurePlan>>::new();
     for plan in elaboration.closures.values() {
         plans
@@ -168,11 +191,15 @@ pub fn checked_closure_plan_with_policy(
             nesting: 0,
             receivers: BTreeMap::new(),
         };
-        check.function()?;
+        if let Err(issue) = check.function() {
+            issues.push(issue);
+        }
     }
-    cx.obligations.check()?;
-    cx.proofs.verify(program, policy)?;
-    Ok(elaboration)
+    if let Err(issue) = cx.obligations.check() {
+        issues.push(issue);
+    }
+    cx.proofs.verify(program, policy, options, issues);
+    elaboration
 }
 
 impl Check<'_, '_> {

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
+use word_ir::stdio::CAPACITY;
 
 use word_ir::ir::{
     canonical_int, eval_cast, BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc,
@@ -46,7 +47,9 @@ pub type HostFn = Box<dyn Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String>>;
 pub struct HostRegistry {
     fns: BTreeMap<String, HostFn>,
     env: BTreeMap<Vec<u8>, Vec<u8>>,
-    stdin: Option<RefCell<Box<dyn Read>>>,
+    stdin: Option<RefCell<BufReader<Box<dyn Read>>>>,
+    stdout: Option<RefCell<Box<dyn Write>>>,
+    line_buffered: bool,
     cwd: Option<Vec<u8>>,
     step_limit: Option<u64>,
 }
@@ -70,7 +73,15 @@ impl HostRegistry {
     }
 
     pub fn set_stdin(&mut self, input: impl Read + 'static) {
-        self.stdin = Some(RefCell::new(Box::new(input)));
+        self.stdin = Some(RefCell::new(BufReader::with_capacity(
+            CAPACITY,
+            Box::new(input),
+        )));
+    }
+
+    pub fn set_stdout(&mut self, output: impl Write + 'static, line_buffered: bool) {
+        self.stdout = Some(RefCell::new(Box::new(output)));
+        self.line_buffered = line_buffered;
     }
 
     pub fn set_cwd(&mut self, path: &[u8]) {
@@ -564,7 +575,7 @@ impl<'a> Interpreter<'a> {
         let call_ret = self.exec_iterative(func, args, sret_addr)?;
 
         if let CallReturn::Exit(code) = call_ret {
-            return Ok(self.finish(InterpVal::Scalar(code)));
+            return self.finish(InterpVal::Scalar(code));
         }
 
         let ret = match func.ret_ty {
@@ -603,15 +614,23 @@ impl<'a> Interpreter<'a> {
 
         self.mem.pop_stack(prev_stack);
 
-        Ok(self.finish(ret))
+        self.finish(ret)
     }
 
-    fn finish(&mut self, ret: InterpVal) -> InterpResult {
-        InterpResult {
+    fn flush_stdout(&mut self) -> Result<(), String> {
+        if let Some(output) = self.hosts.and_then(|h| h.stdout.as_ref()) {
+            drain_stdout(output, &mut self.stdout)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, ret: InterpVal) -> Result<InterpResult, String> {
+        self.flush_stdout()?;
+        Ok(InterpResult {
             ret,
             stdout: std::mem::take(&mut self.stdout),
             live_heap_blocks: self.mem.live_blocks,
-        }
+        })
     }
 
     fn build_frame(
@@ -1152,136 +1171,90 @@ impl<'a> Interpreter<'a> {
         vals: &mut Vec<Option<i64>>,
     ) -> Result<(), String> {
         match kind {
-            IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
-                if args.len() != 2 {
-                    return Err(format!(
-                        "interpreter: IoWriteStr expects 2 args, got {}",
-                        args.len()
-                    ));
+            IntrinsicKind::IoWrite | IntrinsicKind::FsWrite if matches!(args, [1 | 2, _, _]) => {
+                let [fd, ptr, len] = expect_args::<3>("write", args)?;
+                if fd == 1 || kind == IntrinsicKind::IoWrite {
+                    self.flush_stdout()?;
                 }
-                let (ptr, len) = (args[0], args[1]);
-                let len_usize = checked_io_len(len, "IoWriteStr")?;
-                if len_usize > 0 {
-                    let bytes = self.mem.read_slice(ptr, len_usize)?;
+                let bytes = self.mem.read_slice(ptr, checked_io_len(len, "write")?)?;
+                let result = if fd == 2 {
+                    write_descriptor(&mut std::io::stderr().lock(), bytes)
+                } else if let Some(output) = self.hosts.and_then(|h| h.stdout.as_ref()) {
+                    write_descriptor(&mut *output.borrow_mut(), bytes)
+                } else {
                     self.stdout.extend_from_slice(bytes);
-                }
+                    len
+                };
                 if let Some(d) = dst {
-                    set_val(vals, d, len);
+                    set_val(vals, d, result);
                 }
                 Ok(())
             }
-            IntrinsicKind::IoPrintln => match args.len() {
-                2 => {
-                    let (ptr, len) = (args[0], args[1]);
-                    let len_usize = checked_io_len(len, "IoPrintln")?;
-                    if len_usize > 0 {
-                        let bytes = self.mem.read_slice(ptr, len_usize)?;
-                        self.stdout.extend_from_slice(bytes);
+            IntrinsicKind::IoWriteStr
+            | IntrinsicKind::IoWriteFloat
+            | IntrinsicKind::IoPrintln
+            | IntrinsicKind::IoPrintI64
+            | IntrinsicKind::IoWrite => {
+                use IntrinsicKind::{IoPrintI64, IoPrintln, IoWrite, IoWriteFloat, IoWriteStr};
+                let number;
+                let bytes = match (kind, args) {
+                    (IoPrintI64 | IoPrintln | IoWrite, [val]) | (IoPrintI64, [val, _]) => {
+                        number = val.to_string();
+                        number.as_bytes()
                     }
-                    self.stdout.push(b'\n');
-                    let written = len
-                        .checked_add(1)
-                        .ok_or_else(|| "interpreter: IoPrintln length overflow".to_string())?;
-                    if let Some(d) = dst {
-                        set_val(vals, d, written);
+                    (IoWrite, [fd, _, _]) => {
+                        return Err(format!("interpreter: unsupported IoWrite descriptor {fd}"))
                     }
-                    Ok(())
-                }
-                1 => {
-                    let s = format!("{}\n", args[0]);
-                    self.stdout.extend_from_slice(s.as_bytes());
-                    if let Some(d) = dst {
-                        set_val(vals, d, s.len() as i64);
+                    (IoWriteStr | IoWriteFloat | IoPrintln | IoWrite, [ptr, len]) => {
+                        self.mem.read_slice(*ptr, checked_io_len(*len, "stdout")?)?
                     }
-                    Ok(())
-                }
-                n => Err(format!(
-                    "interpreter: IoPrintln expects 1 or 2 args, got {}",
-                    n
-                )),
-            },
-            IntrinsicKind::IoPrintI64 => match args.len() {
-                1 => {
-                    let s = args[0].to_string();
-                    self.stdout.extend_from_slice(s.as_bytes());
-                    if let Some(d) = dst {
-                        set_val(vals, d, s.len() as i64);
-                    }
-                    Ok(())
-                }
-                2 => {
-                    let mut s = args[0].to_string();
-                    if args[1] != 0 {
-                        s.push('\n');
-                    }
-                    self.stdout.extend_from_slice(s.as_bytes());
-                    if let Some(d) = dst {
-                        set_val(vals, d, s.len() as i64);
-                    }
-                    Ok(())
-                }
-                n => Err(format!(
-                    "interpreter: IoPrintI64 expects 1 or 2 args, got {}",
-                    n
-                )),
-            },
-            IntrinsicKind::IoWrite => match args.len() {
-                1 => {
-                    let s = args[0].to_string();
-                    self.stdout.extend_from_slice(s.as_bytes());
-                    if let Some(d) = dst {
-                        set_val(vals, d, s.len() as i64);
-                    }
-                    Ok(())
-                }
-                2 => {
-                    let (ptr, len) = (args[0], args[1]);
-                    let len_usize = checked_io_len(len, "IoWrite")?;
-                    if len_usize > 0 {
-                        let bytes = self.mem.read_slice(ptr, len_usize)?;
-                        self.stdout.extend_from_slice(bytes);
-                    }
-                    if let Some(d) = dst {
-                        set_val(vals, d, len);
-                    }
-                    Ok(())
-                }
-                3 => {
-                    let (fd, ptr, len) = (args[0], args[1], args[2]);
-                    if fd != 1 {
+                    _ => {
                         return Err(format!(
-                            "interpreter: IoWrite to non-stdout fd {} unsupported in pure interpreter",
-                            fd
-                        ));
+                            "interpreter: invalid {kind:?} argument count {}",
+                            args.len()
+                        ))
                     }
-                    let len_usize = checked_io_len(len, "IoWrite")?;
-                    if len_usize > 0 {
-                        let bytes = self.mem.read_slice(ptr, len_usize)?;
-                        self.stdout.extend_from_slice(bytes);
-                    }
-                    if let Some(d) = dst {
-                        set_val(vals, d, len);
-                    }
-                    Ok(())
+                };
+                let newline = kind == IoPrintln
+                    || (kind == IoPrintI64 && args.get(1).is_some_and(|v| *v != 0));
+                write_console(self.hosts, &mut self.stdout, bytes)?;
+                if newline {
+                    write_console(self.hosts, &mut self.stdout, b"\n")?;
                 }
-                n => Err(format!(
-                    "interpreter: IoWrite expects 1, 2, or 3 args, got {}",
-                    n
-                )),
-            },
-            IntrinsicKind::FsRead if args.first() == Some(&0) => {
-                let [_, ptr, len] = expect_args::<3>("FsRead", args)?;
-                let input = self
-                    .hosts
-                    .and_then(|h| h.stdin.as_ref())
-                    .ok_or_else(|| "interpreter: no standard input provided".to_string())?;
+                if let Some(d) = dst {
+                    set_val(vals, d, bytes.len() as i64 + i64::from(newline));
+                }
+                Ok(())
+            }
+            IntrinsicKind::IoRead | IntrinsicKind::FsRead
+                if kind == IntrinsicKind::IoRead || args.first() == Some(&0) =>
+            {
+                if self.hosts.is_some_and(|h| h.line_buffered) {
+                    self.flush_stdout()?;
+                }
+                let [ptr, len, line] = if kind == IntrinsicKind::IoRead {
+                    expect_args::<3>("IoRead", args)?
+                } else {
+                    let [_, ptr, len] = expect_args::<3>("FsRead", args)?;
+                    [ptr, len, 0]
+                };
                 let bytes = self
                     .mem
-                    .write_slice_mut(ptr, checked_io_len(len, "FsRead")?)?;
+                    .write_slice_mut(ptr, checked_io_len(len, "stdin")?)?;
                 let n = if bytes.is_empty() {
                     0
                 } else {
-                    match input.borrow_mut().read(bytes) {
+                    let input = self
+                        .hosts
+                        .and_then(|h| h.stdin.as_ref())
+                        .ok_or_else(|| "interpreter: no standard input provided".to_string())?;
+                    let mut input = input.borrow_mut();
+                    let result = if kind == IntrinsicKind::FsRead {
+                        input.get_mut().read(bytes)
+                    } else {
+                        read_console(&mut *input, bytes, line != 0)
+                    };
+                    match result {
                         Ok(n) if n <= bytes.len() => n as i64,
                         Ok(_) => return Err("interpreter: input exceeded buffer".into()),
                         Err(e) => -i64::from(
@@ -1295,6 +1268,9 @@ impl<'a> Interpreter<'a> {
                     set_val(vals, d, n);
                 }
                 Ok(())
+            }
+            IntrinsicKind::IoState | IntrinsicKind::IoIsTty | IntrinsicKind::IoRead => {
+                Err("interpreter: invalid console intrinsic".into())
             }
             IntrinsicKind::OsCwd => {
                 let [ptr, len] = expect_args::<2>("OsCwd", args)?;
@@ -1423,7 +1399,10 @@ impl<'a> Interpreter<'a> {
                 let tmp = self.mem.read_bytes(from, len)?;
                 self.mem.write_bytes(to, &tmp)
             }
-            IntrinsicKind::Trap => Err("interpreter: trap: rt.trap() executed".to_string()),
+            IntrinsicKind::Trap => {
+                self.flush_stdout()?;
+                Err("interpreter: trap: rt.trap() executed".to_string())
+            }
             IntrinsicKind::AtomicLoad => {
                 let [ptr] = expect_args::<1>("AtomicLoad", args)?;
                 let v = self.atomic_read(ptr)?;
@@ -1558,6 +1537,78 @@ fn check_atomic_align(addr: i64) -> Result<(), String> {
         return Err(format!("interpreter: unaligned atomic access at {}", addr));
     }
     Ok(())
+}
+
+fn write_descriptor(output: &mut dyn Write, bytes: &[u8]) -> i64 {
+    output.write(bytes).map_or(-1, |n| n as i64)
+}
+
+fn drain_stdout(output: &RefCell<Box<dyn Write>>, buf: &mut Vec<u8>) -> Result<(), String> {
+    if !buf.is_empty() {
+        let mut output = output.borrow_mut();
+        output
+            .write_all(buf)
+            .and_then(|()| output.flush())
+            .map_err(|e| format!("interpreter: stdout: {e}"))?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+fn write_console(
+    hosts: Option<&HostRegistry>,
+    buf: &mut Vec<u8>,
+    mut bytes: &[u8],
+) -> Result<(), String> {
+    let Some((output, tty)) = hosts.and_then(|h| h.stdout.as_ref().map(|s| (s, h.line_buffered)))
+    else {
+        buf.extend_from_slice(bytes);
+        return Ok(());
+    };
+    while !bytes.is_empty() {
+        if buf.len() >= CAPACITY {
+            drain_stdout(output, buf)?;
+        }
+        let chunk = &bytes[..bytes.len().min(CAPACITY - buf.len())];
+        let newline = tty
+            .then(|| chunk.iter().position(|&b| b == b'\n'))
+            .flatten();
+        let n = newline.map_or(chunk.len(), |i| i + 1);
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() == CAPACITY || newline.is_some() {
+            drain_stdout(output, buf)?;
+        }
+        bytes = &bytes[n..];
+    }
+    Ok(())
+}
+
+fn read_console(input: &mut impl BufRead, bytes: &mut [u8], line: bool) -> std::io::Result<usize> {
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let available = match input.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) if pos != 0 => break,
+            other => other?,
+        };
+        let chunk = &available[..available.len().min(bytes.len() - pos)];
+        if chunk.is_empty() {
+            break;
+        }
+        let end = if line {
+            chunk.iter().position(|&b| b == b'\n')
+        } else {
+            None
+        };
+        let n = end.map_or(chunk.len(), |i| i + 1);
+        bytes[pos..pos + n].copy_from_slice(&chunk[..n]);
+        input.consume(n);
+        pos += n;
+        if !line || end.is_some() {
+            break;
+        }
+    }
+    Ok(pos)
 }
 
 fn checked_io_len(len: i64, name: &str) -> Result<usize, String> {
@@ -2780,6 +2831,106 @@ mod tests {
     fn fails(insts: Vec<Inst>, needle: &str) {
         let err = run(insts, 0).unwrap_err();
         assert!(err.contains(needle), "expected '{}' in: {}", needle, err);
+    }
+
+    #[test]
+    fn raw_stdout_returns_the_count_after_the_console_prefix() {
+        let module = make_module(
+            vec![main_fn(
+                vec![
+                    Inst::StrPtr {
+                        dst: ValueId(0),
+                        str_id: StrId(0),
+                    },
+                    konst(1, 1),
+                    konst(2, 3),
+                    intr(None, IntrinsicKind::IoWriteStr, &[0, 1]),
+                    intr(Some(3), IntrinsicKind::FsWrite, &[1, 0, 2]),
+                ],
+                3,
+            )],
+            Some(FuncId(0)),
+            vec!["abc".into()],
+        );
+        let captured = interpret_entry(&module).unwrap();
+        assert_eq!(captured.stdout, b"aabc");
+        assert_eq!(captured.ret, InterpVal::Scalar(3));
+
+        let mut hosts = HostRegistry::new();
+        hosts.set_stdout(std::io::Cursor::new([0u8; 3]), false);
+        let streamed = interpret_entry_with_hosts(&module, &hosts).unwrap();
+        assert_eq!(streamed.ret, InterpVal::Scalar(2));
+        assert!(streamed.stdout.is_empty());
+    }
+
+    #[test]
+    fn console_batches_short_reads_and_flushes_at_line_or_capacity() {
+        use std::rc::Rc;
+        struct Chunks {
+            calls: Rc<RefCell<Vec<usize>>>,
+        }
+        impl Read for Chunks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut calls = self.calls.borrow_mut();
+                let bytes = match calls.len() {
+                    0 => b"a".as_slice(),
+                    1 => b"bc\nZ",
+                    _ => b"",
+                };
+                calls.push(buf.len());
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+        struct Sink(Rc<RefCell<Vec<usize>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().push(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let calls = Rc::new(RefCell::new(vec![]));
+        let mut hosts = HostRegistry::new();
+        hosts.set_stdin(Chunks {
+            calls: calls.clone(),
+        });
+        let mut reader = hosts.stdin.as_ref().unwrap().borrow_mut();
+        let mut buf = [0; 16];
+        assert_eq!(read_console(&mut *reader, &mut buf, true).unwrap(), 4);
+        assert_eq!(&buf[..4], b"abc\n");
+        assert_eq!(read_console(&mut *reader, &mut buf, false).unwrap(), 1);
+        assert_eq!(buf[0], b'Z');
+        assert_eq!(*calls.borrow(), [CAPACITY, CAPACITY]);
+        drop(reader);
+
+        let module = make_module(
+            vec![main_fn(
+                vec![
+                    Inst::StrPtr {
+                        dst: ValueId(0),
+                        str_id: StrId(0),
+                    },
+                    konst(1, CAPACITY as i64),
+                    intr(Some(2), IntrinsicKind::IoWriteStr, &[0, 1]),
+                    konst(3, 42),
+                    intr(Some(4), IntrinsicKind::IoPrintln, &[3]),
+                    intr(Some(5), IntrinsicKind::IoPrintI64, &[3]),
+                ],
+                5,
+            )],
+            Some(FuncId(0)),
+            vec!["x".repeat(CAPACITY)],
+        );
+        for (tty, expected) in [(true, vec![CAPACITY, 3, 2]), (false, vec![CAPACITY, 5])] {
+            let calls = Rc::new(RefCell::new(vec![]));
+            hosts.set_stdout(Sink(calls.clone()), tty);
+            let result = interpret_entry_with_hosts(&module, &hosts).unwrap();
+            assert!(result.stdout.is_empty());
+            assert_eq!(*calls.borrow(), expected);
+        }
     }
 
     fn alloc16() -> Vec<Inst> {

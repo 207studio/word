@@ -1,7 +1,7 @@
 use crate::prov::{
-    embed, flatten, index_key, is_exact, is_zero, join_freed, names_in, portable, segments, single,
-    write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, Source,
-    ANY_INDEX, KILLED, ZERO,
+    embed, flatten, index_key, is_exact, is_zero, join_freed, join_slot, names_in, portable,
+    segments, single, split_deref, write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside,
+    Paths, Placement, Slot, Source, ANY_INDEX, KILLED, ZERO,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -14,7 +14,7 @@ pub mod prov;
 #[derive(Clone, Default, PartialEq)]
 struct Val {
     prov: Paths,
-    borrow: Origins,
+    borrow: Slot,
     owner: bool,
     ty: Option<Type>,
     sweep: Mask,
@@ -45,7 +45,13 @@ impl Val {
     }
 
     fn borrows(&mut self, other: &Val) {
-        self.borrow.extend(other.borrow.iter().copied());
+        join_slot(&mut self.borrow, &other.borrow);
+    }
+
+    fn dangling(&self, released: &Origins) -> bool {
+        self.borrow
+            .iter()
+            .any(|(o, mask)| *mask != 0 || released.contains(o))
     }
 }
 
@@ -202,6 +208,8 @@ struct Loop {
 #[derive(Clone, Copy)]
 pub struct Context<'t, 'a> {
     pub table: &'t TypeTable<'a>,
+    pub callee_keys: &'t BTreeMap<String, String>,
+    pub derefs: &'t BTreeMap<String, BTreeSet<(usize, String)>>,
     pub frees: &'t BTreeMap<String, BTreeSet<usize>>,
     pub returns: &'t BTreeMap<String, BTreeSet<usize>>,
     pub placements: &'t prov::Placements,
@@ -447,7 +455,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn check(&mut self, v: &Val, e: &Expr) {
-        if v.borrow.iter().any(|o| self.st.released.contains(o)) {
+        if v.dangling(&self.st.released) {
             self.diag(
                 e.span,
                 format!(
@@ -465,7 +473,30 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn project(&mut self, prov: &Paths, rel: &str, sweep: Mask) -> Paths {
-        self.ids.project(prov, rel, &self.st.freed, sweep)
+        let Some((holder, inside)) = split_deref(rel) else {
+            return self.ids.project(prov, rel, &self.st.freed, sweep);
+        };
+        let slot = self
+            .ids
+            .project(prov, holder, &self.st.freed, sweep)
+            .remove("")
+            .unwrap_or_default();
+        self.read_cells(slot, inside, sweep)
+    }
+
+    fn read_cells(&mut self, slot: Slot, path: &str, sweep: Mask) -> Paths {
+        let mut prov = Paths::new();
+        for o in slot.into_keys() {
+            let cell = self
+                .st
+                .cells
+                .get(&o)
+                .cloned()
+                .unwrap_or_else(|| content(&mut self.ids, o));
+            let got = self.project(&cell, path, sweep);
+            embed(&mut prov, "", &got);
+        }
+        prov
     }
 
     fn field_ty(&self, base: Option<&Type>, field: &str) -> Option<Type> {
@@ -711,11 +742,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let base = self.st.vars.len();
                 for x in es {
                     let v = self.consume(x);
-                    out.borrows(&v);
                     elem = elem.or(v.ty.clone());
                     self.st.push("", v);
                 }
                 for (i, (_, v)) in self.st.vars.split_off(base).into_iter().enumerate() {
+                    out.borrows(&v);
                     if !flatten(&v.prov).is_empty() {
                         embed(&mut out.prov, &format!("[|{i}]"), &v.prov);
                     }
@@ -731,10 +762,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let base = self.st.vars.len();
                 for (_, x) in fields {
                     let v = self.consume(x);
-                    out.borrows(&v);
                     self.st.push("", v);
                 }
                 for ((field, _), (_, v)) in fields.iter().zip(self.st.vars.split_off(base)) {
+                    out.borrows(&v);
                     if holds_pointer(self.field_ty(out.ty.as_ref(), field).as_ref()) {
                         embed(&mut out.prov, &format!(".{field}"), &v.prov);
                     }
@@ -787,15 +818,13 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         let stale = |o: &Origin| !o.1 && sites.contains(&o.0);
         let ids = &mut self.ids;
-        let mut moved = |paths: &mut Paths| {
-            for slot in paths.values_mut() {
-                if slot.keys().any(|o| stale(&ids.split(*o).0)) {
-                    let mut out = Slot::new();
-                    for (o, m) in std::mem::take(slot) {
-                        *out.entry(ids.aged(o, sites)).or_default() |= m;
-                    }
-                    *slot = out;
+        let mut moved = |slot: &mut Slot| {
+            if slot.keys().any(|o| stale(&ids.split(*o).0)) {
+                let mut out = Slot::new();
+                for (o, m) in std::mem::take(slot) {
+                    *out.entry(ids.aged(o, sites)).or_default() |= m;
                 }
+                *slot = out;
             }
         };
         let old = |set: &mut Rc<Origins>| {
@@ -808,14 +837,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         };
         for (_, v) in &mut self.st.vars {
-            if !v.prov.is_empty() || v.borrow.iter().any(stale) {
+            if !v.prov.is_empty() || !v.borrow.is_empty() {
                 let v = Rc::make_mut(v);
-                moved(&mut v.prov);
-                v.borrow = v
-                    .borrow
-                    .iter()
-                    .map(|o| if stale(o) { (o.0, true) } else { *o })
-                    .collect();
+                v.prov.values_mut().for_each(&mut moved);
+                moved(&mut v.borrow);
             }
         }
         if !self.st.cells.is_empty() {
@@ -823,8 +848,8 @@ impl<'t, 'a> Flow<'t, 'a> {
             for (o, paths) in self.st.cells.iter() {
                 let mut held = Paths::from([(String::new(), Slot::from([(*o, 0)]))]);
                 let mut paths = paths.clone();
-                moved(&mut held);
-                moved(&mut paths);
+                held.values_mut().for_each(&mut moved);
+                paths.values_mut().for_each(&mut moved);
                 let at = held
                     .into_values()
                     .flat_map(BTreeMap::into_keys)
@@ -854,13 +879,17 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.ids.id(source)
     }
 
-    fn release(&mut self, origins: &Origins, span: Span) {
+    fn check_escaped(&mut self, origins: &Origins, span: Span) {
         if origins.iter().any(|o| self.st.escaped.contains(o)) {
             self.diag(
                 span,
                 "use-after-free: buffer is freed while a slice of it is stored in memory that outlives this value".to_string(),
             );
         }
+    }
+
+    fn release(&mut self, origins: &Origins, span: Span) {
+        self.check_escaped(origins, span);
         if origins.iter().any(|o| !self.st.released.contains(o)) {
             Rc::make_mut(&mut self.st.released).extend(origins.iter().copied());
         }
@@ -868,10 +897,11 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     fn kill(&mut self, slot: &Slot, sweep: Mask, span: Span, guards: &BTreeSet<(usize, String)>) {
         let set: Origins = slot.keys().copied().filter(|o| *o != ZERO).collect();
-        self.release(&set, span);
         if !self.cx.track {
+            self.release(&set, span);
             return;
         }
+        self.check_escaped(&set, span);
         let bits = if sweep == 0 { KILLED } else { sweep };
         for o in set {
             self.log.push(o);
@@ -885,6 +915,13 @@ impl<'t, 'a> Flow<'t, 'a> {
             };
             let touched = |paths: &Paths| paths.values().any(|s| s.keys().any(|o| hit.contains(o)));
             for (_, v) in &mut self.st.vars {
+                if v.borrow.keys().any(|o| hit.contains(o)) {
+                    for (origin, mask) in &mut Rc::make_mut(v).borrow {
+                        if hit.contains(origin) {
+                            *mask |= KILLED;
+                        }
+                    }
+                }
                 let mut hidden: Vec<String> = Vec::new();
                 for (k, slot) in &v.prov {
                     hidden.extend(
@@ -988,41 +1025,87 @@ impl<'t, 'a> Flow<'t, 'a> {
                 Some(self.project(&prov, &rel, 0))
             })
             .collect();
-        for ((i, path), guards) in &callee.kills {
-            let Some((v, rel)) = at(*i) else {
-                continue;
-            };
-            let mut outer = BTreeSet::new();
-            let mut skipped = false;
-            for (g, test) in guards {
-                if let Some(Some(prov)) = before.get(*g) {
-                    let tested = self.project(prov, test, 0);
-                    skipped |= is_zero(&tested);
-                    let slot = tested.get("").cloned().unwrap_or_default();
-                    if let (1, Some(Some((p, q)))) =
-                        (slot.len(), slot.keys().next().map(|o| self.ids.entry(*o)))
-                    {
-                        outer.insert((p, portable(q)));
+        let apply_one =
+            |this: &mut Self, i: usize, path: &str, guards: &BTreeSet<(usize, String)>| {
+                let Some((v, rel)) = at(i) else {
+                    return;
+                };
+                let mut outer = BTreeSet::new();
+                let mut skipped = false;
+                for (g, test) in guards {
+                    if let Some(Some(prov)) = before.get(*g) {
+                        let tested = this.project(prov, test, 0);
+                        skipped |= is_zero(&tested);
+                        let slot = tested.get("").cloned().unwrap_or_default();
+                        if let (1, Some(Some((p, q)))) =
+                            (slot.len(), slot.keys().next().map(|o| this.ids.entry(*o)))
+                        {
+                            outer.insert((p, portable(q)));
+                        }
                     }
                 }
+                if skipped {
+                    return;
+                }
+                let (prov, sweep) = (this.st.vars[v].1.prov.clone(), this.st.vars[v].1.sweep);
+                let full = format!("{rel}{path}");
+                if let Some((holder, inside)) = split_deref(&full) {
+                    this.kill_content(&prov, holder, inside, sweep, span, &|| what(i));
+                    return;
+                }
+                let slot = flatten(&this.project(&prov, &full, sweep));
+                this.live(&slot, span, || what(i));
+                this.kill(&slot, sweep, span, &outer);
+            };
+        type KillEntry<'b> = (&'b str, &'b BTreeSet<(usize, String)>);
+        let mut by_param: BTreeMap<usize, BTreeMap<Option<&str>, Vec<KillEntry<'_>>>> =
+            BTreeMap::new();
+        for ((i, path), guards) in &callee.kills {
+            let variant = segments(path)
+                .first()
+                .copied()
+                .filter(|seg| seg.starts_with('?'));
+            by_param
+                .entry(*i)
+                .or_default()
+                .entry(variant)
+                .or_default()
+                .push((path.as_str(), guards));
+        }
+        let sort_innermost_first = |entries: &mut Vec<(&str, &BTreeSet<(usize, String)>)>| {
+            entries.sort_by(|(a, _), (b, _)| {
+                (b.matches('*').count(), b.len()).cmp(&(a.matches('*').count(), a.len()))
+            });
+        };
+        for (i, mut groups) in by_param {
+            if let Some(mut common) = groups.remove(&None) {
+                sort_innermost_first(&mut common);
+                for (path, guards) in common {
+                    apply_one(self, i, path, guards);
+                }
             }
-            if skipped {
-                continue;
+            if groups.len() <= 1 {
+                for (_, mut entries) in groups {
+                    sort_innermost_first(&mut entries);
+                    for (path, guards) in entries {
+                        apply_one(self, i, path, guards);
+                    }
+                }
+            } else {
+                let pre = self.st.clone();
+                let mut ends = Vec::with_capacity(groups.len());
+                for (_, mut entries) in groups {
+                    sort_innermost_first(&mut entries);
+                    self.st = pre.clone();
+                    for (path, guards) in entries {
+                        apply_one(self, i, path, guards);
+                    }
+                    ends.push(self.st.clone());
+                }
+                if let Some(joined) = self.join(ends) {
+                    self.st = joined;
+                }
             }
-            let (prov, sweep) = (self.st.vars[v].1.prov.clone(), self.st.vars[v].1.sweep);
-            let full = format!("{rel}{path}");
-            if let Some(cut) = full
-                .find('*')
-                .filter(|c| *c == 0 || !full[..*c].ends_with('['))
-            {
-                self.kill_content(&prov, &full[..cut], &full[cut + 1..], sweep, span, &|| {
-                    what(*i)
-                });
-                continue;
-            }
-            let slot = flatten(&self.project(&prov, &full, sweep));
-            self.live(&slot, span, || what(*i));
-            self.kill(&slot, sweep, span, &outer);
         }
     }
 
@@ -1185,17 +1268,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             };
         }
         let (key, sweep) = offset.map_or((ANY_INDEX.to_string(), 0), |o| self.index(o));
-        let mut prov = Paths::new();
-        for o in ptr.scalar().into_keys() {
-            let cell = self
-                .st
-                .cells
-                .get(&o)
-                .cloned()
-                .unwrap_or_else(|| content(&mut self.ids, o));
-            let got = self.project(&cell, &key, sweep);
-            embed(&mut prov, "", &got);
-        }
+        let mut prov = self.read_cells(ptr.scalar(), &key, sweep);
         Self::swept(&mut prov, sweep);
         Val {
             prov,
@@ -1240,23 +1313,14 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    fn summary(&mut self, callee: &str) -> Option<&'t Placement> {
-        let found = self.keyed(self.cx.placements, callee);
-        if found.is_none() {
-            self.asked
-                .insert(format!("{}::{}", self.crate_name, callee));
-        }
-        self.asked.insert(callee.to_string());
-        found
-    }
-
-    fn keyed<'m, T>(&self, map: &'m BTreeMap<String, T>, callee: &str) -> Option<&'m T> {
-        [
-            format!("{}::{}", self.crate_name, callee),
-            callee.to_string(),
-        ]
-        .iter()
-        .find_map(|k| map.get(k))
+    fn callee_key<'c>(&self, callee: &'c str) -> &'c str
+    where
+        't: 'c,
+    {
+        let keys = self.cx.callee_keys;
+        keys.get(&format!("{}::{}", self.crate_name, callee))
+            .or_else(|| keys.get(callee))
+            .map_or(callee, String::as_str)
     }
 
     fn block(&mut self, stmts: &[Stmt], end: Span) -> bool {
@@ -1317,7 +1381,7 @@ pub fn analyze(
         flow.st.vars.truncate(f.params.len());
         flow.leave(Val::default(), f.span);
     }
-    flow.finish(&f.params)
+    flow.finish(&f.params, f.ret_ty.is_numeric())
 }
 
 const CYCLE_ROUNDS: usize = 8;
@@ -1335,6 +1399,7 @@ pub fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>
                 continue;
             }
             open.insert(key);
+            out.placements.entry(key.to_string()).or_default();
             let (f, unit) = bodies[key];
             let (report, placement, mut asked) = analyze(
                 Context {

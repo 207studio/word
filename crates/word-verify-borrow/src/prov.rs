@@ -49,6 +49,20 @@ pub(crate) fn segments(path: &str) -> Vec<&str> {
     out
 }
 
+pub(crate) fn split_deref(path: &str) -> Option<(&str, &str)> {
+    if !path.contains('*') {
+        return None;
+    }
+    let mut offset = 0;
+    for part in segments(path) {
+        if part == "*" {
+            return Some((&path[..offset], &path[offset + 1..]));
+        }
+        offset += part.len();
+    }
+    None
+}
+
 fn index_parts(seg: &str) -> Option<(&str, &str)> {
     seg.strip_prefix('[')?.strip_suffix(']')?.rsplit_once('|')
 }

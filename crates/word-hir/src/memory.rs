@@ -12,6 +12,7 @@ pub enum MemorySource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MemoryFlow {
+    pub derefs: BTreeSet<usize>,
     pub frees: BTreeSet<usize>,
     pub explicit_frees: BTreeSet<usize>,
     pub returns: BTreeSet<usize>,
@@ -40,6 +41,7 @@ impl MemoryFlow {
     }
 
     pub(crate) fn join(&mut self, other: MemoryFlow) {
+        self.derefs.extend(other.derefs);
         self.frees.extend(other.frees);
         self.explicit_frees.extend(other.explicit_frees);
         self.returns.extend(other.returns);

@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use word_ast::Program;
+use word_hir::{HirExprId, HirExprKind, HirNodeIndex, RuntimeCheck};
 use word_ir::debug::DebugEvent;
 use word_ir::{verify_module, Inst, IrModule};
 use word_ir_interp::{interpret_entry, InterpVal};
@@ -92,19 +93,107 @@ fn check(store: &Store, src: &str, file: u32, level: OptLevel) -> (IrModule, Cac
     )
     .unwrap();
     let (module, stats) = compile_cached(&hir, &program, &plans, opts, store).unwrap();
-    verify_module(&module).unwrap();
+    equivalent(&module, &cold);
+    (module, stats)
+}
+
+fn equivalent(module: &IrModule, cold: &IrModule) {
+    verify_module(module).unwrap();
     assert_eq!(module.functions, cold.functions);
     assert_eq!(module.fn_index, cold.fn_index);
     assert_eq!(module.entry, cold.entry);
     assert_eq!(module.strings, cold.strings);
     assert_eq!(module.used_intrinsics, cold.used_intrinsics);
     assert_eq!(module.externs, cold.externs);
-    (module, stats)
 }
 
 fn warm(stats: CacheStats, count: usize) {
     assert_eq!((stats.lower_runs, stats.opt_runs), (0, 0), "{stats:?}");
     assert_eq!((stats.lower_hits, stats.opt_hits), (count, count));
+}
+
+#[test]
+fn runtime_sites_invalidate_the_body_and_its_inline_consumers() {
+    use RuntimeCheck::*;
+    let source = "fn add(x:i64) -> i64 { ret x+1+2; }
+        pub fn caller(x:i64) -> i64 { ret add(x); }
+        pub fn other() -> i64 { ret 7; }";
+    let store = Store::default();
+    let uncached = Store {
+        disabled: true,
+        ..Default::default()
+    };
+    let run = |src: &str, site: usize, kind, path: Option<&str>| {
+        let (program, plans) = parsed(src, 0);
+        let hir = word_hir::build_hir(&program);
+        let f = &hir.fns[0];
+        let index = HirNodeIndex::for_fn(&program.functions[0], f).unwrap();
+        let (id, _) = index
+            .expressions()
+            .enumerate()
+            .filter(|(_, (_, e))| matches!(e.kind, HirExprKind::BinOp(..)))
+            .nth(site)
+            .unwrap();
+        let skip = BTreeSet::new();
+        let build = |cache: &Store| {
+            let mut opts = options(OptLevel::Release, false, &skip);
+            opts.runtime_checks
+                .insert((f.def_id, HirExprId(id), kind), path.map(str::to_owned));
+            compile_cached(&hir, &program, &plans, opts, cache)
+        };
+        let cold = build(&uncached).unwrap().0;
+        let (module, stats) = build(&store).unwrap();
+        equivalent(&module, &cold);
+        let (again, hits) = build(&store).unwrap();
+        equivalent(&again, &cold);
+        warm(hits, 3);
+        (module, stats)
+    };
+    check(&store, source, 0, OptLevel::Release);
+    let (module, stats) = run(source, 0, Arithmetic, Some("a.word"));
+    assert_eq!((stats.lower_runs, stats.opt_runs), (1, 2));
+    assert_eq!(
+        module.strings,
+        ["a.word:1: runtime check failed: arithmetic overflow\n"]
+    );
+    let moved = format!("\n{source}");
+    for (src, site, kind, path) in [
+        (source, 0, Arithmetic, Some("b.word")),
+        (&moved, 0, Arithmetic, Some("b.word")),
+        (source, 0, Arithmetic, None),
+        (source, 1, Narrow { min: 0, max: 255 }, None),
+        (source, 1, Narrow { min: 0, max: 127 }, None),
+        (source, 1, Arithmetic, None),
+    ] {
+        let (_, stats) = run(src, site, kind, path);
+        assert_eq!((stats.lower_runs, stats.opt_runs), (1, 2));
+    }
+    warm(run(&moved, 1, Arithmetic, None).1, 3);
+    let (strict, stats) = check(&store, source, 0, OptLevel::Release);
+    assert!(!strict
+        .used_intrinsics
+        .contains(&word_ir::IntrinsicKind::Trap));
+    assert_eq!(stats.lower_hits, 3);
+}
+
+#[test]
+fn warm_fragments_do_not_hide_unhandled_runtime_sites() {
+    let store = Store::default();
+    let source = "fn main() -> i64 { ret 42; }";
+    check(&store, source, 0, OptLevel::Release);
+    let (program, plans) = parsed(source, 0);
+    let hir = word_hir::build_hir(&program);
+    let skip = BTreeSet::new();
+    for id in [0, usize::MAX] {
+        let mut opts = options(OptLevel::Release, false, &skip);
+        opts.runtime_checks.insert(
+            (hir.fns[0].def_id, HirExprId(id), RuntimeCheck::Arithmetic),
+            None,
+        );
+        let error = compile_cached(&hir, &program, &plans, opts, &store).unwrap_err();
+        assert!(error.contains("missing runtime check"), "{error}");
+    }
+    warm(check(&store, source, 0, OptLevel::Release).1, 1);
 }
 
 #[test]

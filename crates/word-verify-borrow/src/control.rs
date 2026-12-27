@@ -14,7 +14,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn exit_check(&mut self, span: Span) {
         let dangling: Vec<Rc<str>> = self.st.vars[..self.params]
             .iter()
-            .filter(|(_, v)| v.borrow.iter().any(|o| self.st.released.contains(o)))
+            .filter(|(_, v)| v.dangling(&self.st.released))
             .map(|(n, _)| n.clone())
             .collect();
         for n in dangling {
@@ -40,7 +40,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         self.exit_check(span);
         let (_, value) = self.st.vars.pop().expect("return slot");
-        if !value.borrow.is_disjoint(&self.st.released) {
+        if value.dangling(&self.st.released) {
             self.diag(
                 span,
                 "use-after-free: returned value borrows a buffer released before return".into(),
@@ -183,20 +183,16 @@ impl<'t, 'a> Flow<'t, 'a> {
                 _ => None,
             };
             let field = format!("?{}", variant.as_deref().unwrap_or_default());
-            if arm.inout
-                && decl.is_some_and(|d| {
-                    d.variants
-                        .iter()
-                        .any(|v| Some(&v.name) == variant.as_ref() && v.payload.is_none())
-                })
-            {
-                if let Some((root, path)) = &location {
-                    let payload = format!("{path}{field}");
-                    if is_exact(&payload) {
-                        write(&mut self.st.var(*root).prov, &payload, &Paths::new(), true);
-                        self.st.write_back(*root);
+            if let (Some(matched), Some(decl), Some((root, path))) = (&variant, decl, &location) {
+                for other in &decl.variants {
+                    if &other.name != matched && other.payload.is_some() {
+                        let inactive = format!("{path}?{}", other.name);
+                        if is_exact(&inactive) {
+                            write(&mut self.st.var(*root).prov, &inactive, &Paths::new(), true);
+                        }
                     }
                 }
+                self.st.write_back(*root);
             }
             if arm.binding.is_some() || (take && variant.is_some()) {
                 let payload = decl.and_then(|d| {
@@ -258,12 +254,17 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if let Some(v) = got {
                     let v = Val {
                         prov: self.st.vars[held].1.prov.clone(),
+                        borrow: self.st.vars[held].1.borrow.clone(),
                         ..v
                     };
                     result = Some(match result.take() {
                         Some(r) => Val {
                             prov: self.ids.join(&r.prov, &freed, &v.prov, &self.st.freed),
-                            borrow: r.borrow.union(&v.borrow).copied().collect(),
+                            borrow: {
+                                let mut loans = r.borrow;
+                                crate::prov::join_slot(&mut loans, &v.borrow);
+                                loans
+                            },
                             owner: r.owner && v.owner,
                             ty: r.ty.or(v.ty),
                             sweep: r.sweep | v.sweep,
@@ -429,7 +430,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 ownership,
                 ..
             } => {
-                let ownership = match (&value.kind, ownership) {
+                let mut ownership = match (&value.kind, ownership) {
                     (ExprKind::Call { callee, .. }, Ownership::Copy) => self
                         .cx
                         .table
@@ -437,6 +438,24 @@ impl<'t, 'a> Flow<'t, 'a> {
                         .map_or(*ownership, |sig| sig.projection),
                     _ => *ownership,
                 };
+                if ownership == Ownership::Copy {
+                    if let ExprKind::FieldAccess(base, _) = &value.kind {
+                        if let ExprKind::Var(temp) = &base.kind {
+                            if word_ast::ast::unpack_arity(temp).is_some() {
+                                if let Some(idx) = self.st.find(temp) {
+                                    let held = &self.st.vars[idx].1;
+                                    if !held.owns {
+                                        ownership = if held.replaces {
+                                            Ownership::Inout
+                                        } else {
+                                            Ownership::View
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut v = if matches!(ownership, Ownership::View | Ownership::Inout) {
                     self.eval(value)
                 } else {
@@ -565,7 +584,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                             &format!("the old value of `{name}{rel}`"),
                         );
                     }
-                    Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
+                    Rc::make_mut(&mut self.st.escaped).extend(v.borrow.keys().copied());
                     let var = self.st.var(i);
                     var.borrows(&v);
                     if holds_pointer(old.ty.as_ref()) {
@@ -595,7 +614,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                         },
                     );
                     if matches!(base_v.ty, Some(Type::Slice(_)) | None) {
-                        Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
+                        Rc::make_mut(&mut self.st.escaped).extend(v.borrow.keys().copied());
                     }
                     let (mut key, sweep) = self.index(index);
                     let elem = match &base_v.ty {
@@ -694,12 +713,20 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    pub(super) fn outside(&self, slot: &Slot, fresh: &mut BTreeMap<Origin, u32>) -> OutSlot {
+    pub(super) fn outside(
+        &self,
+        slot: &Slot,
+        fresh: &mut BTreeMap<Origin, u32>,
+        allow_deref: bool,
+    ) -> OutSlot {
         let mut out = OutSlot::new();
         for (o, m) in slot {
             let from = match self.ids.entry(*o) {
                 _ if *o == ZERO => Outside::Zero,
-                Some((i, path)) if is_exact(&portable(path)) && !segments(path).contains(&"*") => {
+                Some((i, path))
+                    if is_exact(&portable(path))
+                        && (allow_deref || !segments(path).contains(&"*")) =>
+                {
                     Outside::Entry(i, portable(path))
                 }
                 _ => {
@@ -715,11 +742,12 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn finish(
         mut self,
         params: &[Param],
+        scalar_ret: bool,
     ) -> (BorrowReport, Placement, BTreeSet<String>) {
         if let Some(exit) = self.exit.take() {
             let mut fresh = BTreeMap::new();
             for (k, slot) in &exit.ret {
-                let slot = self.outside(slot, &mut fresh);
+                let slot = self.outside(slot, &mut fresh, scalar_ret && k.is_empty());
                 if !slot.is_empty() {
                     let into = self.out.rets.entry(portable(k)).or_default();
                     slot.into_iter()
@@ -737,7 +765,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let path = portable(path);
                 for (k, slot) in held.iter().filter(|(k, _)| !k.is_empty()) {
                     let key = portable(k);
-                    let mut out = self.outside(slot, &mut BTreeMap::new());
+                    let mut out = self.outside(slot, &mut BTreeMap::new(), false);
                     out.retain(|o, _| !matches!(o, Outside::Fresh(_)));
                     if out.is_empty() && !is_exact(&key) {
                         continue;
@@ -759,7 +787,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 for (k, slot) in &v.prov {
                     let path = portable(k);
-                    let out = self.outside(slot, &mut fresh);
+                    let out = self.outside(slot, &mut fresh, false);
                     if out != OutSlot::from([(Outside::Entry(i, path.clone()), false)]) {
                         let into = self.out.exits.entry((i, path)).or_default();
                         out.into_iter()

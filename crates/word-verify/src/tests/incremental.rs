@@ -69,13 +69,14 @@ fn leaf_reuse_and_failure_preserve_cold_results() {
     let contract = run(2, "ens ret >= 1");
     assert_eq!(changed(&body, &contract), ["a", "b"]);
     assert_eq!(contract.cached_hits, 1);
-    for _ in 0..2 {
+    for expected_hits in [1, 2] {
         let failed = run(0, "ens ret > 0");
         assert_eq!(failed.cached_hits, 2);
         assert!(!failed.diagnostics.is_empty());
         assert!(failed.diagnostics.iter().all(|d| d.function == "a"));
         let removed = run(2, "");
-        assert_eq!(removed.cached_hits, 1);
+        assert_eq!(removed.cached_hits, expected_hits);
+        assert!(removed.fresh_queries > 0);
         assert!(removed.diagnostics.iter().any(|d| d.function == "b"));
     }
     let reverted = run(1, "ens ret > 0");

@@ -1037,7 +1037,7 @@ fn msvcrt_imports_are_a_separate_sorted_descriptor() {
         vec![
             (
                 "KERNEL32.dll".to_string(),
-                ["ExitProcess", "GetStdHandle", "WriteFile"]
+                ["ExitProcess", "GetStdHandle", "WriteFile", "GetConsoleMode"]
                     .map(String::from)
                     .to_vec()
             ),

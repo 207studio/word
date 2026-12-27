@@ -13,17 +13,12 @@ const TAG_LIVE: i32 = 0x57a1_0000;
 const TAG_FREE: i32 = 0x57f4_0000;
 
 const UNREACHABLE: u8 = 0x00;
-const BLOCK: u8 = 0x02;
-const LOOP: u8 = 0x03;
 const IF: u8 = 0x04;
 const ELSE: u8 = 0x05;
 const END: u8 = 0x0b;
 const VOID: u8 = 0x40;
-const I32_EQZ: u8 = 0x45;
 const I32_EQ: u8 = 0x46;
 const I32_NE: u8 = 0x47;
-const I32_LE_U: u8 = 0x4d;
-const I32_GE_U: u8 = 0x4f;
 const I64_EQ: u8 = 0x51;
 const I64_LT_U: u8 = 0x54;
 const I64_GT_U: u8 = 0x56;
@@ -183,7 +178,7 @@ fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32,
     c32(o, 0);
     get(o, size);
     o.push(WRAP);
-    o.memory(&[0xfc, 0x0b, 0x00]);
+    o.memory_fill();
     o.push(ELSE);
     emit_global_get(o, heap.top_global);
     o.push(EXTEND_U);
@@ -291,7 +286,7 @@ fn realloc(o: &mut Body, heap: &Heap) {
         get(o, value);
     }
     o.extend_from_slice(&[I64_LT_U, 0x1b, WRAP]);
-    o.memory(&[0xfc, 0x0a, 0, 0]);
+    o.memory_copy();
     release(o, heap, class, block);
     get(o, fresh);
 }
@@ -306,53 +301,16 @@ fn trap_unless_range(o: &mut Body, ptr: u32, len: u32) {
     trap_if(o);
 }
 
-fn copy_byte(o: &mut Body, dst: u32, src: u32, idx: u32) {
-    get(o, dst);
-    get(o, idx);
-    o.push(I32_ADD);
-    get(o, src);
-    get(o, idx);
-    o.push(I32_ADD);
-    mem(o, 0x2d, 0, 0);
-    mem(o, 0x3a, 0, 0);
-}
-
 fn memmove(o: &mut Body) {
-    let (dst, src, len, d, s, n, i) = (0, 1, 2, 3, 4, 5, 6);
+    let (dst, src, len) = (0, 1, 2);
     trap_unless_addr32(o, len);
     trap_unless_range(o, dst, len);
     trap_unless_range(o, src, len);
-    for (from, to) in [(dst, d), (src, s), (len, n)] {
-        get(o, from);
+    for value in [dst, src, len] {
+        get(o, value);
         o.push(WRAP);
-        set(o, to);
     }
-    get(o, d);
-    get(o, s);
-    o.extend_from_slice(&[I32_LE_U, IF, VOID]);
-    o.extend_from_slice(&[BLOCK, VOID, LOOP, VOID]);
-    get(o, i);
-    get(o, n);
-    o.extend_from_slice(&[I32_GE_U, 0x0d, 0x01]);
-    copy_byte(o, d, s, i);
-    get(o, i);
-    c32(o, 1);
-    o.push(I32_ADD);
-    set(o, i);
-    o.extend_from_slice(&[0x0c, 0x00, END, END]);
-    o.push(ELSE);
-    get(o, n);
-    set(o, i);
-    o.extend_from_slice(&[BLOCK, VOID, LOOP, VOID]);
-    get(o, i);
-    o.extend_from_slice(&[I32_EQZ, 0x0d, 0x01]);
-    get(o, i);
-    c32(o, 1);
-    o.push(I32_SUB);
-    set(o, i);
-    copy_byte(o, d, s, i);
-    o.extend_from_slice(&[0x0c, 0x00, END, END]);
-    o.push(END);
+    o.memory_copy();
     c64(o, 0);
 }
 
@@ -393,7 +351,7 @@ pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Bo
             c64(&mut o, 0);
         }
         IntrinsicKind::MemMove => {
-            o.extend_from_slice(&[1, 4, 0x7f]);
+            o.push(0);
             memmove(&mut o);
         }
         IntrinsicKind::AtomicLoad => {

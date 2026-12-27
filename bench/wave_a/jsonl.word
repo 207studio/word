@@ -1,0 +1,52 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+struct Row { path: String, n: i64, ms: i64 }
+
+fn field_i64(view d: Document, r: i64, view k: Slice<u8>) -> i64 eff { mem } {
+    ret match std_json::get(d, r, k) {
+        .Some(i) => match i64_value(d, i) { .Some(v) => v, .None => 0 },
+        .None => 0
+    };
+}
+
+fn main() -> i64 eff { mem, io, diverge } {
+    let buf: [u8; 65536] = [0; 65536];
+    let idx: HashMap<String, i64> = map_new();
+    let rows: Vec<Row> = vec_new();
+    let bad = 0;
+    let lim = default_limits();
+    while true {
+        let n = io.read_line(slice.from_array(buf, 0, 65536));
+        if n <= 0 { break; }
+        match parse(slice.from_array(buf, 0, n), lim) {
+            .Ok(d) => {
+                let r = root(d);
+                let ms = field_i64(d, r, "ms");
+                if let .Some(pi) = std_json::get(d, r, "path") {
+                    if let .Some(p) = string_value(d, pi) {
+                        let at = idx.get_or_insert(string_clone(p), rows.len());
+                        if at >= 0 && at < idx.len() {
+                            let slot = map_val_at(idx, at);
+                            if slot == rows.len() { rows.push(Row { path: p, n: 0, ms: 0 }); }
+                            if slot >= 0 && slot < rows.len() {
+                                let inout row = rows.at_mut(slot);
+                                row.n = wrapping_add(row.n, 1);
+                                row.ms = wrapping_add(row.ms, ms);
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(_) => { bad = wrapping_add(bad, 1); }
+        }
+    }
+    rows.sort_by(|a, b| cmp_i64(b.n, a.n));
+    for i in 0..min(5, rows.len()) {
+        let view r = rows.at(i);
+        io.print(r.n); io.print(" "); io.print(r.ms); io.print(" "); io.println(r.path);
+    }
+    io.print("bad "); io.println(bad);
+    ret 0;
+}

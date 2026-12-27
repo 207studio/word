@@ -49,13 +49,39 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn prove(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
+        match self.prove_internal(conds, goal) {
+            Err(ProveErr::Unknown(reason)) => self.fallback(conds, goal, reason),
+            other => other,
+        }
+    }
+
+    pub(crate) fn fallback(
+        &self,
+        conds: &Facts,
+        goal: &Formula,
+        reason: String,
+    ) -> Result<(), ProveErr> {
+        if self.discovery.in_trial() {
+            return Err(ProveErr::Unknown(reason));
+        }
+        self.options.fallback(reason, &self.fresh_queries, || {
+            conds
+                .terms
+                .borrow()
+                .implication_script(conds, &self.definitions, goal)
+        })?;
+        self.used_z3.set(true);
+        Ok(())
+    }
+
+    pub(crate) fn prove_internal(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
         if !self.discovery_query() {
             return Err(ProveErr::Unknown("loop discovery budget".into()));
         }
         self.fresh_queries.set(self.fresh_queries.get() + 1);
         let config = SolverConfig::default();
         let outcome = word_verify_logic::prove(conds, &self.definitions, goal, &config);
-        let outcome = if outcome.is_ok() || self.theory.borrow().is_empty() {
+        if outcome.is_ok() || self.theory.borrow().is_empty() {
             outcome
         } else {
             let bounded = word_verify_logic::prove::bounded(
@@ -69,13 +95,6 @@ impl<'a> UnitCx<'_, 'a> {
                 self.fresh_queries.set(self.fresh_queries.get() + 1);
             }
             bounded.unwrap_or(outcome)
-        };
-        match outcome {
-            Err(ProveErr::Unknown(reason)) if !self.discovery.in_trial() => {
-                self.options
-                    .fallback(conds, &self.definitions, goal, reason)
-            }
-            other => other,
         }
     }
 

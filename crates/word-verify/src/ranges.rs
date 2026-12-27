@@ -499,7 +499,7 @@ impl UnitCx<'_, '_> {
         }
     }
 
-    pub(crate) fn enter_ranges(&mut self, f: &FnDecl, st: &mut VerifyState, ret_ty: &Type) {
+    pub(crate) fn enter_param_ranges(&mut self, f: &FnDecl, st: &mut VerifyState) {
         for param in &f.params {
             let Some(ty) = st.var_types.get(&param.name) else {
                 continue;
@@ -511,6 +511,9 @@ impl UnitCx<'_, '_> {
                 st.persistent.insert(param.name.clone(), range);
             }
         }
+    }
+
+    pub(crate) fn check_entry_ranges(&mut self, f: &FnDecl, st: &mut VerifyState, ret_ty: &Type) {
         for param in &f.params {
             if let Some(range) = st.persistent.get(&param.name) {
                 self.check_range_bounds(f, st, range, &param.span);
@@ -546,7 +549,13 @@ impl UnitCx<'_, '_> {
         let mut actuals = subst.clone();
         let mut view = VerifyState::new();
         view.crate_name = sig.crate_name.clone();
-        for ((p, arg), info) in sig.params.iter().zip(call.cx.args).zip(call.cx.arg_infos) {
+        for (i, ((p, arg), info)) in sig
+            .params
+            .iter()
+            .zip(call.cx.args)
+            .zip(call.cx.arg_infos)
+            .enumerate()
+        {
             if field_path(arg).is_none() {
                 for (field, ssa) in &info.struct_field_ssas {
                     actuals.insert(format!("{}.{field}", p.name), LinExpr::var(ssa));
@@ -557,16 +566,40 @@ impl UnitCx<'_, '_> {
             if let Some(range) =
                 self.freeze_range(f, &view, &ty, p.refinement.as_ref(), Some(&actuals), None)
             {
-                if self.check_range_bounds(f, st, &range, &arg.span)
-                    && self.check_range_value(
-                        f,
-                        st,
-                        &range,
-                        actuals.get(&p.name),
-                        &arg.span,
-                        "E_PRECOND_FAIL",
-                    )
-                    && p.ownership == Ownership::Inout
+                if !self.check_range_bounds(f, st, &range, &arg.span) {
+                    continue;
+                }
+                if i == 1 && self.vec_index_range(call, &view) {
+                    let site = crate::hir_view::CheckAt::VecIndex;
+                    let span = &call.cx.expr.span;
+                    if let Some(value) = actuals.get(&p.name) {
+                        self.check_executable(
+                            site,
+                            f,
+                            st,
+                            &range.contains(value),
+                            Obligation {
+                                code: "E_PRECOND_FAIL",
+                                span,
+                                msg: "Vec index may be outside its bounds",
+                                violated: Some(range.source.clone()),
+                                hint: "prove the index is nonnegative and below the Vec length",
+                            },
+                        );
+                        continue;
+                    }
+                    if self.defer_check(site, span) {
+                        continue;
+                    }
+                }
+                if self.check_range_value(
+                    f,
+                    st,
+                    &range,
+                    actuals.get(&p.name),
+                    &arg.span,
+                    "E_PRECOND_FAIL",
+                ) && p.ownership == Ownership::Inout
                     && !imported
                 {
                     results.insert(p.name.clone(), range);

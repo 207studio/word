@@ -358,7 +358,7 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
             && cfg.preds[header].len() == 2
             && (1..=MAX_PARAMS).contains(&func.blocks[header].params.len())
         {
-            if vectors.get_or_insert_with(|| word_ir::simd::plans(func))[header].is_some() {
+            if vectors.get_or_insert_with(|| word_ir::simd::schedules(func))[header].is_some() {
                 continue;
             }
             let values = constants.get_or_insert_with(|| collect_consts(func));

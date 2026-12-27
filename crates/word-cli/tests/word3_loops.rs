@@ -125,7 +125,7 @@ fn written_loop_clauses_before_desugaring() {
         ("bench/kernels", (13, 13, 13)),
         (
             "std/word-std",
-            if live { (69, 48, 24) } else { (29, 34, 28) },
+            if live { (69, 49, 25) } else { (29, 34, 28) },
         ),
     ] {
         let mut files = vec![];

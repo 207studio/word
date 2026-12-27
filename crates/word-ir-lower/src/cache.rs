@@ -251,7 +251,7 @@ pub fn compile_selected(
 ) -> Result<(IrModule, CacheStats), String> {
     let mut session = Session {
         expose,
-        cache: (options.runtime_checks.is_empty() && cache.enabled()).then_some(cache),
+        cache: cache.enabled().then_some(cache),
         runtime_checks: options.runtime_checks,
         ..Session::default()
     };

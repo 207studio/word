@@ -71,7 +71,10 @@ fn reject_externs(module: &IrModule, target: &str) -> Result<(), String> {
 fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
     matches!(
         kind,
-        IntrinsicKind::IoWriteStr
+        IntrinsicKind::IoState
+            | IntrinsicKind::IoIsTty
+            | IntrinsicKind::IoRead
+            | IntrinsicKind::IoWriteStr
             | IntrinsicKind::TimeSleepMs
             | IntrinsicKind::OsCwd
             | IntrinsicKind::FsSeek
@@ -238,7 +241,7 @@ impl FrameLayout {
         });
         let uses_string_regs = |inst: &Inst| {
             matches!(inst,
-                Inst::MemCopy { size, .. } | Inst::MemZero { size, .. }
+                Inst::MemZero { size, .. }
                     if *size > 0 && CodegenX64::copy_width(*size).is_none()
             )
         };
@@ -427,6 +430,7 @@ impl CodegenX64 {
     fn emit_elf(module: &IrModule, debug: Option<&DebugInfo<'_>>) -> Result<Vec<u8>, String> {
         Self::validate_target_intrinsics(module, false)?;
         reject_externs(module, "linux-x64")?;
+        let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::Posix)?;
 
         let entry_id = module
             .entry
@@ -454,7 +458,7 @@ impl CodegenX64 {
                 if debug.is_some() {
                     cg.fn_offsets.insert(entry_fn.name.clone(), 0);
                 }
-                return wrap_elf64_pie_wx(cg, false, &entry_fn.name, debug);
+                return wrap_elf64_pie_wx(cg, 0, &entry_fn.name, debug);
             }
         }
 
@@ -477,13 +481,20 @@ impl CodegenX64 {
         cg.record_startup();
         cg.emit_runtime_helpers(&needs);
 
-        for func in &module.functions {
+        for func in word_ir::stdio::emission_order(module) {
             cg.compile_ir_fn(module, func)?;
         }
 
         cg.patch_calls()?;
         cg.patch_strings_rip(cg.code.len());
-        wrap_elf64_pie_wx(cg, needs.initial_stack || popcount, &entry_fn.name, debug)
+        let bss_size = if module.uses_intrinsic(IntrinsicKind::IoState) {
+            u64::from(word_ir::stdio::STATE_BYTES) + 16
+        } else if needs.initial_stack || popcount {
+            u64::from(PAGE_SIZE)
+        } else {
+            0
+        };
+        wrap_elf64_pie_wx(cg, bss_size, &entry_fn.name, debug)
     }
 
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
@@ -597,6 +608,7 @@ impl CodegenX64 {
 
     pub fn compile_ir_to_elf_object_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
         Self::validate_target_intrinsics(module, false)?;
+        let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::Posix)?;
         let mut needs = RuntimeNeeds::scan(module);
         needs.helpers.remove(&Helper::Popcount);
         if needs.initial_stack {
@@ -615,16 +627,14 @@ impl CodegenX64 {
         let mut cg = Self::new(module, false);
         cg.emit_runtime_helpers(&needs);
         let mut ranges = Vec::with_capacity(module.functions.len());
-        for func in &module.functions {
+        for func in word_ir::stdio::emission_order(module) {
             let start = cg.code.len();
             cg.compile_ir_fn(module, func)?;
             ranges.push((start, cg.code.len()));
         }
         cg.patch_calls()?;
 
-        let funcs: Vec<object::FuncSym<'_>> = module
-            .functions
-            .iter()
+        let funcs: Vec<object::FuncSym<'_>> = word_ir::stdio::emission_order(module)
             .zip(&ranges)
             .map(|(f, &(start, end))| object::FuncSym {
                 name: f.export_name.as_deref().unwrap_or(&f.name),
@@ -642,6 +652,14 @@ impl CodegenX64 {
                 addend: str_off as i64 - 4,
             });
         }
+        for &pos in &cg.bss_fixups {
+            relocs.push(object::Reloc {
+                offset: pos as u64,
+                target: object::RelocTarget::Bss,
+                kind: object::R_X86_64_PC32,
+                addend: -4,
+            });
+        }
         for (pos, name) in &cg.extern_fixups {
             relocs.push(object::Reloc {
                 offset: *pos as u64,
@@ -652,6 +670,8 @@ impl CodegenX64 {
         }
         let bytes = object::write_elf_object(cg.code.clone(), cg.rodata.clone(), &funcs, &relocs)?;
         if let Some(mut plan) = cg.finish_plan(EHDR_SIZE as usize) {
+            plan.stdio_sites
+                .extend(cg.bss_fixups.iter().map(|pos| EHDR_SIZE as usize + pos));
             plan.roots.extend(
                 module
                     .functions
@@ -807,10 +827,11 @@ impl CodegenX64 {
 
 fn wrap_elf64_pie_wx(
     mut cg: CodegenX64,
-    with_bss: bool,
+    bss_size: u64,
     entry: &str,
     debug: Option<&DebugInfo<'_>>,
 ) -> Result<Vec<u8>, String> {
+    let with_bss = bss_size != 0;
     let phdr_count: u64 = if with_bss { 3 } else { 2 };
     let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
     let total_size = header_size + cg.code.len() as u64 + cg.rodata.len() as u64;
@@ -850,7 +871,7 @@ fn wrap_elf64_pie_wx(
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&page.to_le_bytes());
+        out.extend_from_slice(&bss_size.to_le_bytes());
         out.extend_from_slice(&page.to_le_bytes());
     }
 
@@ -871,7 +892,7 @@ fn wrap_elf64_pie_wx(
             &mut out,
             cg.code,
             cg.rodata,
-            with_bss.then_some(bss_vaddr),
+            with_bss.then_some((bss_vaddr, bss_size)),
             &functions,
         )?;
     } else {

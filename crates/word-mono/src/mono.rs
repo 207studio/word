@@ -155,6 +155,8 @@ enum State {
 
 pub(crate) struct Mono<'a> {
     pub program: &'a Program,
+    pub issues: Option<&'a mut Vec<String>>,
+    pub dropped_returns: Option<&'a mut BTreeSet<String>>,
     drops: std::cell::OnceCell<word_ast::DropInfo>,
     pub closures: Closures,
     pub types: Index<TypeDecl<'a>>,
@@ -174,7 +176,7 @@ pub(crate) struct Mono<'a> {
     mode: PlanMode,
     rewrite_bodies: bool,
     reason: BTreeMap<String, String>,
-    current: String,
+    pub(crate) current: String,
     constants: Index<usize>,
     out_structs: HashMap<usize, BTreeMap<String, StructDecl>>,
     out_enums: HashMap<usize, BTreeMap<String, EnumDecl>>,
@@ -227,6 +229,8 @@ impl<'a> Mono<'a> {
         let const_ints = const_table.as_i64_map();
         Self {
             program,
+            issues: None,
+            dropped_returns: None,
             drops: Default::default(),
             closures: Closures::new(plans),
             types,
@@ -264,7 +268,10 @@ impl<'a> Mono<'a> {
     }
 
     pub(crate) fn error(span: Span, code: &str, msg: &str) -> String {
-        format!("line {}:{}: {}: {}", span.line, span.col, code, msg)
+        format!(
+            "line {}:{}: {code}: {msg} [file_id={}]",
+            span.line, span.col, span.file_id
+        )
     }
 
     pub(crate) fn fail<T>(&self, code: &str, msg: &str) -> Result<T, String> {
@@ -1151,11 +1158,10 @@ impl<'a> Mono<'a> {
                 .map(String::as_str)
                 .collect();
         chain.reverse();
-        let error = Self::error(site, "E_IFACE_NOT_IMPLEMENTED", message);
-        format!(
-            "{error} ({}) [file_id={}]",
-            chain.join(" -> "),
-            site.file_id
+        Self::error(
+            site,
+            "E_IFACE_NOT_IMPLEMENTED",
+            &format!("{message} ({})", chain.join(" -> ")),
         )
     }
 

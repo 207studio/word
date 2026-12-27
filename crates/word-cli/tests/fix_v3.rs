@@ -351,6 +351,29 @@ fn package_rechecks_callers_and_preserves_budget() {
 }
 
 #[test]
+fn workspace_and_fix_select_the_same_default_target_as_verify() {
+    let case = Case::new("pub fn f() -> i64 { ret 1; }\n");
+    let report = case.agent(&["verify", "fix.word", "--no-cache"], 0);
+    let host = report
+        .split_once(r#""target": ""#)
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    fs::write(
+        case.0.join("Word.toml"),
+        format!("[package]\nname = \"lib\"\nkind = \"lib\"\nentry = \"fix.word\"\ntargets = [\"{host}\"]\n"),
+    )
+    .unwrap();
+    let ws = case.agent(&["ws", "verify", ".", "--no-cache"], 0);
+    assert!(ws.contains(&format!(r#""target": "{host}""#)), "{ws}");
+    case.unchanged(&["fix", "fix.word", "--check"], 0);
+    case.agent(&["ws", "verify", ".", "--target=wasm32", "--no-cache"], 2);
+    case.unchanged(&["fix", "fix.word", "--check", "--target=wasm32"], 2);
+}
+
+#[test]
 fn ambiguous_call_and_target_mismatch_are_not_applied() {
     let case = Case::new("fn g() eff { io } { io.println(1) } fn f() eff { io } { ret (g() }");
     let refusal = case.unchanged(&["fix", "fix.word"], 1);

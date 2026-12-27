@@ -527,6 +527,9 @@ fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
         IntrinsicKind::NetSetReadTimeout => "net_set_read_timeout",
         IntrinsicKind::NetSetWriteTimeout => "net_set_write_timeout",
         IntrinsicKind::NetPollReadable => "net_poll_readable",
+        IntrinsicKind::IoRead => "io_read",
+        IntrinsicKind::IoState => "io_state",
+        IntrinsicKind::IoIsTty => "io_is_tty",
         IntrinsicKind::MemTryAlloc => "mem_try_alloc",
     }
 }

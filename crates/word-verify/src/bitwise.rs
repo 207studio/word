@@ -162,7 +162,7 @@ impl<'a> UnitCx<'_, 'a> {
         ty: &Type,
         operands: &[LinExpr],
     ) -> Option<LinExpr> {
-        let typed = matches!(op, BinOp::Shl | BinOp::Shr);
+        let typed = matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Div | BinOp::Mod);
         st.op_terms
             .iter()
             .find(|t| t.op == op && (!typed || t.ty == *ty) && t.operands == operands)
@@ -459,10 +459,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
             BinOp::Div | BinOp::Mod => {
                 let (x, c) = (self.resolve_operand(st, &a), self.resolve_operand(st, &b));
-                let (_, hi) = ty.int_bounds()?;
-                if !c.as_const().is_some_and(|c| c > 0 && c <= hi)
-                    || !self.in_type_range(st, &x, ty)
-                {
+                if !self.division_defined(st, ty, &x, &c, true) {
                     return None;
                 }
                 (vec![x.clone(), c.clone()], (x, c))

@@ -1,0 +1,6 @@
+namespace bench_kernels.ikj
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let dt: u64 = bench_kernels.matrix.measure(true)
+    std.sys.Stdio.write_out("160000\n$dt\n")?
+}

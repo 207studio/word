@@ -40,7 +40,7 @@ fn options(args: &[String]) -> Option<Options<'_>> {
             _ => return None,
         }
     }
-    let target = target.unwrap_or("linux-x64");
+    let target = target.unwrap_or(crate::link::default_target());
     if !crate::ws::is_valid_target(target)
         || std_dir.is_some_and(|s| s.is_empty() || s.starts_with('-'))
     {

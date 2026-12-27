@@ -369,18 +369,11 @@ impl FnLowerCtx<'_> {
                 if (callee == "io.write" && args.len() == 3)
                     || (callee == "io.write_slice" && args.len() == 2) =>
             {
-                let fd = if self.try_const_i64(&args[0]) == Some(1) {
-                    None
-                } else {
-                    Some(self.lower_i64(&args[0])?)
-                };
+                let fd = self.lower_i64(&args[0])?;
                 let (ptr, len) = if args.len() == 2 {
                     self.lower_slice_expr(&args[1])?
                 } else {
                     (self.lower_i64(&args[1])?, self.lower_i64(&args[2])?)
-                };
-                let Some(fd) = fd else {
-                    return Ok(self.print_bytes(ptr, len, false));
                 };
                 let (dst, _) = self.emit_intrinsic(
                     IntrinsicKind::FsWrite,

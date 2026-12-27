@@ -778,6 +778,9 @@ fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
         IntrinsicKind::OsEnv => (2, Some(IrType::Ptr), word),
         IntrinsicKind::OsSyscall6 => (7, word, None),
         IntrinsicKind::TimeSleepMs => (1, word, None),
+        IntrinsicKind::IoRead => (3, word, None),
+        IntrinsicKind::IoState => (0, Some(IrType::Ptr), None),
+        IntrinsicKind::IoIsTty => (1, word, None),
         IntrinsicKind::MemTryAlloc => (1, Some(IrType::Ptr), None),
         IntrinsicKind::OsCwd
         | IntrinsicKind::FsRemoveFile

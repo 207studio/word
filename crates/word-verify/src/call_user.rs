@@ -159,6 +159,47 @@ impl<'a> UnitCx<'_, 'a> {
         true
     }
 
+    pub(crate) fn vec_index_range(&self, call: &UserCall<'_>, view: &VerifyState) -> bool {
+        use crate::summary::field_path;
+        let sig = call.sig;
+        let [receiver, index, rest @ ..] = sig.params.as_slice() else {
+            return false;
+        };
+        if !self.options.runtime_checks
+            || !matches!(call.cx.target, crate::hir_view::Callee::Direct(_))
+            || sig.method_name.is_none()
+            || sig.ret_ownership != Ownership::Copy
+            || index.ty != Type::I64
+            || index.ownership != Ownership::Copy
+            || !matches!(
+                (receiver.ownership, rest, &sig.ret_ty),
+                (Ownership::View, [], _) | (Ownership::Inout, [_], Type::Unit)
+            )
+        {
+            return false;
+        }
+        let Type::Struct(name) = &receiver.ty else {
+            return false;
+        };
+        let Some(decl) = self.types.struct_decl(&sig.crate_name, name) else {
+            return false;
+        };
+        let Some(range) = index.refinement.as_ref().and_then(Expr::range_spec) else {
+            return false;
+        };
+        let path = format!("{}.len", receiver.name);
+        decl.crate_name == sig.crate_name
+            && decl.collection_kind() == Some(CollectionKind::Vector)
+            && !range.upper_closed
+            && matches!(range.lower.kind, ExprKind::Int(0))
+            && field_path(range.upper).as_ref() == Some(&path)
+            && self
+                .resolve_model_path(view, None, &path, range.upper.span)
+                .is_some_and(|(ty, e)| {
+                    ty == Type::I64 && field_path(&e) == Some(format!("{}.buf.init", receiver.name))
+                })
+    }
+
     fn judge_resolved_call(&mut self, call: &UserCall<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f, expr, callee, ..
@@ -303,10 +344,10 @@ impl<'a> UnitCx<'_, 'a> {
                 )
             })
             .collect();
-        for req in &sig.requires {
+        for req in word_verify_contracts::requirements(&sig.requires) {
             match self.contract_formula_in(req, st, &mut req_st_view, subst) {
                 Some(goal) => {
-                    self.check_obligation(
+                    if self.check_obligation(
                         f,
                         st,
                         &goal,
@@ -325,7 +366,10 @@ impl<'a> UnitCx<'_, 'a> {
                                 callee
                             ),
                         },
-                    );
+                    ) {
+                        st.path_conds.push(goal);
+                        req_st_view.path_conds = st.path_conds.clone();
+                    }
                 }
                 None => self.push_undecidable(f, req),
             }
@@ -418,7 +462,24 @@ impl<'a> UnitCx<'_, 'a> {
             ..
         } = *call.cx;
         let callee_key = call.callee_key;
-        if let Some(freed_idxs) = self.fn_frees_params.get(callee_key).cloned() {
+        if let Some(summary) = self.view.program.summaries.by_key.get(callee_key) {
+            let mut freed_idxs = summary.frees_params.clone();
+            for &idx in &summary.opaque_inputs {
+                let has_origin = arg_infos
+                    .get(idx)
+                    .is_some_and(|info| !info.buf_origins.is_empty());
+                let tracked = args.get(idx).is_some_and(|arg| match &arg.kind {
+                    ExprKind::Var(name) => {
+                        st.buf_caps.contains_key(name)
+                            || st.freed_bufs.contains(name)
+                            || !st.collect_struct_buf_origins(name).0.is_empty()
+                    }
+                    _ => false,
+                });
+                if has_origin || tracked {
+                    freed_idxs.insert(idx);
+                }
+            }
             let replaces = self.fn_replaces_params.get(callee_key).cloned();
             for idx in freed_idxs {
                 if let Some(arg_expr) = args.get(idx) {

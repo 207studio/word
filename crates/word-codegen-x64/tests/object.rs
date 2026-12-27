@@ -179,6 +179,7 @@ fn object_has_the_required_sections_symbols_and_relocations() {
     assert_eq!(secs[rela.info as usize].name, ".text");
     let mut plt = Vec::new();
     let mut pc32 = 0;
+    let mut bss = 0;
     for r in rela.data.chunks(24) {
         let at = u64_at(r, 0) as usize;
         let info = u64_at(r, 8);
@@ -186,6 +187,17 @@ fn object_has_the_required_sections_symbols_and_relocations() {
         let target = &syms[(info >> 32) as usize];
         assert_eq!(u32_at(text, at), 0);
         let offset = find(&secs, ".text").offset as usize + at;
+        if plan.stdio_sites.contains(&offset) {
+            assert_eq!((info as u32, target.kind, addend), (2, 3, -4));
+            let section = &secs[target.shndx as usize];
+            assert_eq!(
+                (section.name.as_str(), section.kind, section.flags),
+                (".bss", 8, 3)
+            );
+            assert_eq!(section.size, u64::from(word_ir::stdio::STATE_BYTES) + 16);
+            bss += 1;
+            continue;
+        }
         let edge = plan
             .spans
             .iter()
@@ -211,7 +223,7 @@ fn object_has_the_required_sections_symbols_and_relocations() {
     }
     plt.sort();
     assert_eq!(plt, ["alpha", "host_log"]);
-    assert_eq!(pc32, 1);
+    assert_eq!((pc32, bss), (1, 1));
 }
 
 #[test]
@@ -602,12 +614,12 @@ fn runtime_selection_follows_ir_operand_count() {
     let program = parse("fn main() -> i64 eff { io, fs } { ret io.write(2, 42, 1); }");
     let base = word_ir_lower::compile_to_ir(&program, Default::default()).unwrap();
     for (op, n, helper) in [
-        (IoWrite, 1, Some("__word_print_i64")),
-        (IoWrite, 2, None),
+        (IoWrite, 1, Some("$stdio_integer")),
+        (IoWrite, 2, Some("$stdio_write")),
         (IoWrite, 3, None),
-        (IoPrintI64, 2, Some("__word_print_i64")),
-        (IoPrintln, 1, Some("__word_print_i64")),
-        (IoPrintln, 2, Some("__word_println_str")),
+        (IoPrintI64, 2, Some("$stdio_integer")),
+        (IoPrintln, 1, Some("$stdio_integer")),
+        (IoPrintln, 2, Some("$stdio_write")),
     ] {
         let mut module = base.clone();
         module.used_intrinsics = [op].into();
@@ -622,7 +634,13 @@ fn runtime_selection_follows_ir_operand_count() {
         });
         let plan = plan.unwrap();
         check_payload(&elf, &plan, u64_at(&elf, 24) as usize, elf.len());
-        assert_eq!(plan.planned, helper.into_iter().map(String::from).collect());
+        let calls = helper
+            .map(|name| vec![name, "$stdio_write"])
+            .unwrap_or_default();
+        assert_eq!(
+            plan.planned,
+            calls.iter().copied().map(String::from).collect()
+        );
         assert_eq!(
             plan.spans
                 .iter()
@@ -637,7 +655,7 @@ fn runtime_selection_follows_ir_operand_count() {
                 .iter()
                 .map(|e| e.target.as_str())
                 .collect::<Vec<_>>(),
-            helper.into_iter().collect::<Vec<_>>()
+            calls
         );
     }
 }

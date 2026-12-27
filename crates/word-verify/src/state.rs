@@ -121,6 +121,7 @@ pub(crate) struct VerifyState {
     pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
     pub(crate) arrays: Shared<BTreeMap<String, ArrayState>>,
     pub(crate) content: Shared<BTreeMap<String, String>>,
+    pub(crate) sequences: Shared<BTreeMap<String, (String, LinExpr)>>,
     pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
     pub(crate) element_joins: usize,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
@@ -170,14 +171,16 @@ pub(crate) struct BreakExitState {
 
 impl VerifyState {
     pub(crate) fn isolated(&self) -> Self {
+        let path_conds = self.path_conds.isolated();
         Self {
-            terms: crate::confirm::Terms::isolated(&self.terms),
-            path_conds: self.path_conds.isolated(),
+            terms: Rc::clone(&path_conds.terms),
+            path_conds,
             ..self.clone()
         }
     }
 
     pub(crate) fn new() -> Self {
+        let path_conds = Facts::default();
         Self {
             crate_name: String::new(),
             floats: Shared::default(),
@@ -194,6 +197,7 @@ impl VerifyState {
             slice_buf_origin: Shared::default(),
             arrays: Shared::default(),
             content: Shared::default(),
+            sequences: Shared::default(),
             array_escapes: None,
             element_joins: 0,
             freed_bufs: Shared::default(),
@@ -203,10 +207,10 @@ impl VerifyState {
             fn_dec_entry: None,
             argc_ssa: None,
             linear_state: Shared::default(),
-            path_conds: Facts::default(),
+            terms: Rc::clone(&path_conds.terms),
+            path_conds,
             join_bounds: Shared::default(),
             join_run: None,
-            terms: TermTable::default(),
             ranges: Shared::default(),
             persistent: Shared::default(),
             result_range: None,

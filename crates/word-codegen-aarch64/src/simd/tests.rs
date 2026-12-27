@@ -26,6 +26,10 @@ fn native(module: &IrModule, driver: &str) {
             word_ir::format_module(module)
         );
     }
+    run_native(module, driver);
+}
+
+fn run_native(module: &IrModule, driver: &str) {
     let artifact = object_artifact_from_module(module).unwrap();
     let object = wrap_macho64_arm64_object(&artifact, ApplePlatform::MacOS).unwrap();
     let base = std::env::temp_dir().join(format!(
@@ -243,6 +247,107 @@ int main(void){
         }
     }
     return 0;
+}
+"#,
+    );
+}
+
+#[test]
+fn updates_preserve_overlap_operand_order_and_tails() {
+    let mut module = compile(
+        r#"
+        pub fn update(view src: Slice<f64>, dst: Slice<f64>, k: f64, start: i64) -> i64 eff { mem } {
+            let i = start
+            while i < slice.len(src) inv i >= 0 dec slice.len(src) - i {
+                dst[i] = dst[i] + k * src[i]
+                i = i + 1
+            }
+            ret i
+        }
+        pub fn offset(view src: Slice<f64>, dst: Slice<f64>, k: f64, row: i64, n: i64) -> i64 eff { mem } {
+            let i: i64 = 0
+            while i < n inv i >= 0 dec n - i {
+                dst[i] = dst[i] - (src[row * n + i] / k)
+                i = i + 1
+            }
+            ret i
+        }
+    "#,
+    );
+    let offset = module
+        .functions
+        .iter_mut()
+        .find(|f| f.name.ends_with("offset"))
+        .unwrap();
+    let IrParam::Slice { ptr, .. } = &mut offset.params[0] else {
+        panic!()
+    };
+    let data = *ptr;
+    *ptr = ValueId(offset.value_types.len() as u32);
+    offset.value_types.push(IrType::Ptr);
+    let body = offset
+        .blocks
+        .iter_mut()
+        .find(|b| b.insts.iter().any(|i| matches!(i, Inst::Store { .. })))
+        .unwrap();
+    body.insts.insert(
+        0,
+        Inst::Load {
+            dst: data,
+            addr: *ptr,
+            offset: 0,
+            width: MemWidth::I64,
+        },
+    );
+    word_ir::verify_module(&module).unwrap();
+    for func in &module.functions {
+        assert!(
+            word_ir::simd::schedules(func)
+                .iter()
+                .any(|s| matches!(s, Some(Schedule::Update(_)))),
+            "{}",
+            word_ir::format_module(&module)
+        );
+    }
+    run_native(
+        &module,
+        r#"
+#include <stdint.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#pragma clang fp contract(off)
+int64_t update(double*,int64_t,double*,int64_t,double,int64_t);
+int64_t offset(void*,int64_t,double*,int64_t,double,int64_t,int64_t);
+int main(void){
+    for(int n=-1;n<=39;n++){
+        double a[128],e[128];
+        for(int d=-9;d<=10;d++){
+            for(int start=0;start<4;start++){
+                for(int i=0;i<128;i++)a[i]=e[i]=i/7.0-1;
+                for(int i=start;i<n;i++)e[9+d+i]+=1.1*e[9+i];
+                if(update(a+9,n,a+9+d,n,1.1,start)!=(n>start?n:start))return 1;
+                if(memcmp(a,e,sizeof a))return 2;
+            }
+        }
+        for(int i=0;i<128;i++)a[i]=e[i]=i/7.0-1;
+        for(int i=0;i<n;i++)e[i]-=e[2*n+i]/1.1;
+        double *p=a;
+        if(offset(&p,3*n,a,n,1.1,2,n)!=(n>0?n:0))return 3;
+        if(memcmp(a,e,sizeof a))return 4;
+    }
+    double x[10]={-0x8p-1074,1,2,3,4,5,6,7,8,9}, y[9]={0}, *p=x;
+    memcpy(y,&p,sizeof p);
+    if(offset(y,9,y,9,1,0,9)!=9)return 5;
+    for(int i=1;i<9;i++)if(y[i]!=-x[i+1])return 6;
+    size_t page=getpagesize();
+    char *mem=mmap(0,2*page,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);
+    if(mem==MAP_FAILED || mprotect(mem+page,page,PROT_NONE))return 7;
+    double *end=(double*)(mem+page);
+    for(int n=0;n<=17;n++){
+        if(update(end-n,n,end-n,n,1.1,0)!=n)return 8;
+    }
+    return munmap(mem,2*page);
 }
 "#,
     );

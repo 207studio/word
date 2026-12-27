@@ -48,6 +48,7 @@ pub(super) struct Image {
     pub wasm_data: Option<(usize, usize)>,
     wasm_records: Vec<(Range<usize>, SpanKind)>,
     pub object_data: BTreeMap<usize, usize>,
+    stdio_sites: BTreeSet<usize>,
     pub text_bias: usize,
     pub data_bias: usize,
     pub linked: bool,
@@ -172,6 +173,9 @@ impl Image {
             _ => return Err(format!("unrecognized artifact for '{target}'")),
         }
         image.sections.sort_unstable_by_key(|s| s.start);
+        if image.kind() == "object" && image.stdio_sites != plan.stdio_sites {
+            return Err("stdio object relocation mismatch".into());
+        }
         let mut offset = 0;
         for s in std::mem::take(&mut image.sections) {
             if s.start < offset || s.end > bytes.len() {
@@ -396,9 +400,23 @@ impl Image {
                 for r in (offset..offset + size).step_by(24) {
                     let at = self.section(".text")?.start + f.u64(r)?;
                     let symbol = symbols + 24 * f.u32(r + 12)?;
-                    if f.u16(symbol + 6)? == 0 {
+                    let section = f.u16(symbol + 6)?;
+                    if section == 0 {
                         self.import_sites
                             .insert(at, f.string(strtab + f.u32(symbol)?)?.to_owned());
+                    } else if section < count && f.u32(sh + 64 * section + 4)? == 8 {
+                        let header = sh + 64 * section;
+                        if f.string(strings + f.u32(header)?)? != ".bss"
+                            || f.u64(header + 32)? != word_ir::stdio::STATE_BYTES as usize + 16
+                            || f.u32(r + 8)? != 2
+                            || f.u64(r + 16)? != (-4i64) as usize
+                            || f.u64(symbol + 8)? != 0
+                            || f.u32(at)? != 0
+                            || f.slice(at - 2, 2)? != [0x8d, 0x05]
+                            || !self.stdio_sites.insert(at)
+                        {
+                            return Err("invalid stdio BSS relocation".into());
+                        }
                     } else {
                         let data = self.section(".rodata")?.start;
                         self.object_data

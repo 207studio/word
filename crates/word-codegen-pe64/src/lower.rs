@@ -292,9 +292,9 @@ impl CodegenPe64 {
                     return Err(format!("codegen (pe64): negative MemCopy size {}", size));
                 }
                 if *size > 0 {
-                    let to = self.emit_input(*dst, RCX, layout)?;
-                    let from = self.emit_input(*src, RDX, layout)?;
-                    self.emit_overlap_safe_memcpy(to, from, *size)?;
+                    let to = self.emit_input(*dst, R10, layout)?;
+                    let from = self.emit_input(*src, R11, layout)?;
+                    memcopy::emit(self, to, from, *size, true);
                 }
             }
             Inst::MemZero { dst, size } => {
@@ -350,6 +350,19 @@ impl CodegenPe64 {
             ));
         }
         match kind {
+            IntrinsicKind::IoRead => return Err("codegen (pe64): unlowered stdin read".into()),
+            IntrinsicKind::IoState => {
+                let pos = self.emit_lea_rip(RAX);
+                self.bss_fixups.push((pos, 0));
+            }
+            IntrinsicKind::IoIsTty => {
+                self.emit_mov_reg_imm64(RCX, -11);
+                self.emit_iat_call("GetStdHandle");
+                self.emit_mov_reg_reg(RCX, RAX);
+                self.emit_load_val(RDX, args[0], layout)?;
+                self.emit_iat_call("GetConsoleMode");
+                self.emit(&[0x89, 0xc0]);
+            }
             IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 if args.len() != 2 {
                     return Err(format!(
@@ -583,59 +596,6 @@ impl CodegenPe64 {
             }
             Terminator::Unreachable => {
                 self.emit(&[0x0f, 0x0b]);
-            }
-        }
-        Ok(())
-    }
-
-    fn emit_overlap_safe_memcpy(&mut self, to: Reg, from: Reg, size: i32) -> Result<(), String> {
-        match size {
-            1 => {
-                self.emit_load_reg_disp(RAX, from, 0, MemWidth::U8);
-                self.emit_store_reg_disp(to, 0, RAX, MemWidth::U8);
-            }
-            8 => {
-                self.emit_load_reg_disp(RAX, from, 0, MemWidth::I64);
-                self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64);
-            }
-            16 => {
-                self.emit_load_reg_disp(RAX, from, 0, MemWidth::I64);
-                self.emit_load_reg_disp(R8, from, 8, MemWidth::I64);
-                self.emit_store_reg_disp(to, 0, RAX, MemWidth::I64);
-                self.emit_store_reg_disp(to, 8, R8, MemWidth::I64);
-            }
-            n => {
-                self.emit_mov_reg_reg(RCX, to);
-                self.emit_mov_reg_reg(RDX, from);
-                self.emit(&[0x48, 0x39, 0xd1]);
-                let je_done = self.emit_jz_placeholder();
-                let jb_fwd = self.emit_jcc_placeholder(0x82);
-
-                self.emit_mov_reg_imm64(R8, n as i64);
-                let bwd_top = self.code.len();
-                self.emit(&[0x49, 0xff, 0xc8]);
-                self.emit(&[0x42, 0x8a, 0x04, 0x02]);
-                self.emit(&[0x42, 0x88, 0x04, 0x01]);
-                self.emit(&[0x4d, 0x85, 0xc0]);
-                let jnz_bwd = self.emit_jnz_placeholder();
-                self.patch_rel32(jnz_bwd, bwd_top)?;
-                let jmp_done = self.emit_jmp_placeholder();
-
-                let fwd_off = self.code.len();
-                self.patch_rel32(jb_fwd, fwd_off)?;
-                self.emit(&[0x45, 0x31, 0xc0]);
-                self.emit_mov_reg_imm64(R9, n as i64);
-                let fwd_top = self.code.len();
-                self.emit(&[0x42, 0x8a, 0x04, 0x02]);
-                self.emit(&[0x42, 0x88, 0x04, 0x01]);
-                self.emit(&[0x49, 0xff, 0xc0]);
-                self.emit(&[0x4d, 0x39, 0xc8]);
-                let jb_loop = self.emit_jcc_placeholder(0x82);
-                self.patch_rel32(jb_loop, fwd_top)?;
-
-                let done_off = self.code.len();
-                self.patch_rel32(je_done, done_off)?;
-                self.patch_rel32(jmp_done, done_off)?;
             }
         }
         Ok(())

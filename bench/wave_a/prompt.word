@@ -1,0 +1,21 @@
+fn main() -> i64 eff { io, fs, mem } {
+    let bytes: [u8; 4] = [0; 4];
+    let buf = slice.from_array(bytes, 0, 4);
+    let one = slice.sub(buf, 0, 1);
+    let n = match fs.open("/dev/stdin", 0, 0) {
+        FileResult::Ok(f) => {
+            io.print("file>");
+            let size = fs.read(f, one);
+            let _ = fs.close(f);
+            size
+        },
+        FileResult::Err(_) => { ret 1; }
+    };
+    if n != 1 { ret 2; }
+    io.print("text>");
+    if io.read(one) != 1 { ret 3; }
+    io.print("line>");
+    if io.read_line(buf) != 2 { ret 4; }
+    if io.write_slice(2, "ready") != 5 { ret 5; }
+    ret 0;
+}

@@ -57,19 +57,16 @@ impl SurfaceResolver {
         let Some(owner @ Type::Generic { name, args }) = ty else {
             return Ok(None);
         };
-        if args.len() != 1
-            || !matches!(name.as_str(), "Vec" | "std_collections__Vec")
-            || !self
-                .structs
-                .get(name)
-                .is_some_and(|s| s.crate_name == "std-collections")
-        {
+        let Some(decl) = self.structs.get(name) else {
+            return Ok(None);
+        };
+        if args.len() != 1 || decl.collection_kind() != Some(CollectionKind::Vector) {
             return Ok(None);
         }
         let callee = self.lookup_method(Some(owner), method, caller, span)?;
         Ok(callee.filter(|callee| {
             self.fn_sigs.get(callee).is_some_and(|sig| {
-                sig.crate_name == "std-collections"
+                sig.crate_name == decl.crate_name
                     && sig.is_pub
                     && matches!(sig.param_tys.first(), Some(Type::Generic { name: receiver, .. }) if receiver == name)
             })

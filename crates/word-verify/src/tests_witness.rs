@@ -595,9 +595,19 @@ fn mutated_parameter_has_distinct_entry_and_loop_header_values() {
 
 #[test]
 fn loop_exit_models_do_not_blame_callee_contracts() {
-    let weak = "fn count() -> i64 ens ret == 1 {
+    let counted = "fn count() -> i64 ens ret == 1 {
         let i = 0;
         while i < 1 inv 0 <= i && i <= 2 dec 1 - i { i = i + 1; }
+        ret i;
+    }";
+    assert!(verify(counted).is_empty());
+    let weak = "fn count() -> i64 ens ret == 1 {
+        let i = 0;
+        let j = 0;
+        while j < 1 inv 0 <= j && j <= 1 && j <= i inv 0 <= i && i <= 2 dec 1 - j {
+            i = 1;
+            j = j + 1;
+        }
         ret i;
     }";
     let errors = verify(weak);

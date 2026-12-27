@@ -10,6 +10,19 @@ impl CodegenX64 {
         dst_len: Option<ValueId>,
     ) -> Result<(), String> {
         match kind {
+            IntrinsicKind::IoRead => return Err("codegen (x64): unlowered stdin read".into()),
+            IntrinsicKind::IoState => {
+                let pos = self.emit_lea_rip(RAX);
+                self.bss_fixups.push(pos);
+                self.emit_alu(Alu::Add, RAX, Operand::Imm(16));
+            }
+            IntrinsicKind::IoIsTty => {
+                self.load_args(frame, kind, args, &[RDX])?;
+                self.emit_mov_imm32(RDI, 1);
+                self.emit_mov_imm32(RSI, 0x5401);
+                self.emit_syscall(16);
+                self.emit(&[0x48, 0x85, 0xc0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+            }
             IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 if args.len() != 2 {
                     return Err(format!(

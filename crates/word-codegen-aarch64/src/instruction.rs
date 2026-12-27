@@ -176,35 +176,10 @@ impl CodegenAArch64 {
                 self.emit_store_reg_disp(base, disp, src, *width);
             }
             Inst::MemCopy { dst, src, size } => {
-                if *size > 0 {
+                if *size > 0 && dst != src {
                     let dest = self.gpr(*dst, X12, layout)?;
                     let source = self.gpr(*src, X11, layout)?;
-                    self.emit_u32(enc_cmp_reg(dest, source));
-                    let bhi_bwd = self.emit_b_cond_placeholder(COND_HI);
-
-                    self.emit_u32(enc_movz(X13, 0, 0));
-                    self.emit_mov_imm64(X10, *size as u64);
-                    let fwd_loop = self.code.len();
-                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
-                    self.emit_u32(enc_strb_reg(X14, dest, X13));
-                    self.emit_u32(enc_add_imm(X13, X13, 1, false));
-                    self.emit_u32(enc_cmp_reg(X13, X10));
-                    let fwd_back = ((fwd_loop as isize - self.code.len() as isize) / 4) as i32;
-                    self.emit_u32(enc_b_cond(COND_CC, fwd_back));
-                    let b_done = self.emit_b_placeholder();
-
-                    let bwd_off = self.code.len();
-                    self.patch_b_cond(bhi_bwd, COND_HI, bwd_off)?;
-                    self.emit_mov_imm64(X13, *size as u64);
-                    let bwd_loop = self.code.len();
-                    self.emit_u32(enc_sub_imm(X13, X13, 1, false));
-                    self.emit_u32(enc_ldrb_reg(X14, source, X13));
-                    self.emit_u32(enc_strb_reg(X14, dest, X13));
-                    let bwd_back = ((bwd_loop as isize - self.code.len() as isize) / 4) as i32;
-                    self.emit_u32(enc_cbnz(X13, bwd_back));
-
-                    let done_off = self.code.len();
-                    self.patch_b(b_done, done_off)?;
+                    self.emit_fixed_copy(dest, source, *size as u32)?;
                 }
             }
             Inst::MemZero { dst, size } => {
@@ -266,6 +241,78 @@ impl CodegenAArch64 {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn emit_copy_accesses(&mut self, load: bool, base: u32, size: u32) {
+        let operands = (u32::from(load) << 22) | (base << 5);
+        for pair in 0..size / 32 {
+            let first = 16 + pair * 2;
+            self.emit_u32(
+                0xad00_0000 | operands | ((pair * 2) << 15) | ((first + 1) << 10) | first,
+            );
+        }
+        let mut offset = size & !31;
+        for (width, opcode, reg) in [
+            (16, 0x3d80_0000, 20),
+            (8, 0xfd00_0000, 21),
+            (4, 0xbd00_0000, 22),
+            (2, 0x7d00_0000, 23),
+            (1, 0x3d00_0000, 24),
+        ] {
+            if size & width != 0 {
+                self.emit_u32(opcode | operands | ((offset / width) << 10) | reg);
+                offset += width;
+            }
+        }
+    }
+
+    fn emit_copy_loop(&mut self, dst: u32, src: u32, backward: bool) {
+        const PRE_DECREMENT_32: u32 = 0xadbf_0000;
+        const POST_INCREMENT_32: u32 = 0xac81_0000;
+        let mode = if backward {
+            PRE_DECREMENT_32
+        } else {
+            POST_INCREMENT_32
+        };
+        let pair = mode | (17 << 10) | 16;
+        let start = self.code.len();
+        self.emit_u32(pair | (1 << 22) | (src << 5));
+        self.emit_u32(pair | (dst << 5));
+        self.emit_u32(enc_sub_imm(X15, X15, 1, false));
+        let back = self.here_branch_back(start);
+        self.emit_u32(enc_cbnz(X15, back));
+    }
+
+    fn emit_fixed_copy(&mut self, dst: u32, src: u32, size: u32) -> Result<(), String> {
+        if size <= 64 {
+            self.emit_copy_accesses(true, src, size);
+            self.emit_copy_accesses(false, dst, size);
+            return Ok(());
+        }
+
+        let tail = size % 32;
+        self.emit_mov_imm64(X15, u64::from(size / 32));
+        self.emit_u32(enc_add_reg(X13, src, X15) | (5 << 10));
+        self.emit_u32(enc_add_reg(X14, dst, X15) | (5 << 10));
+        self.emit_copy_accesses(true, X13, tail);
+        self.emit_u32(enc_cmp_reg(dst, src));
+        let backward = self.emit_b_cond_placeholder(COND_HI);
+        self.emit_add_disp(X11, src, 0);
+        self.emit_add_disp(X12, dst, 0);
+        self.emit_copy_loop(X12, X11, false);
+        let done = self.emit_b_placeholder();
+
+        self.patch_b_cond(backward, COND_HI, self.code.len())?;
+        let cursor = if tail == 0 {
+            X14
+        } else {
+            self.emit_u32(enc_mov_reg(X12, X14));
+            X12
+        };
+        self.emit_copy_loop(cursor, X13, true);
+        self.patch_b(done, self.code.len())?;
+        self.emit_copy_accesses(false, X14, tail);
         Ok(())
     }
 
@@ -361,6 +408,20 @@ impl CodegenAArch64 {
         layout: &FnLayout,
     ) -> Result<(), String> {
         match kind {
+            IntrinsicKind::IoRead => return Err("codegen (aarch64): unlowered stdin read".into()),
+            IntrinsicKind::IoState => {
+                self.emit_load_bss_addr(X0);
+                self.emit_u32(enc_add_imm(X0, X0, 16, false));
+            }
+            IntrinsicKind::IoIsTty => {
+                self.emit_load_val(X2, args[0], layout)?;
+                self.emit_u32(enc_movz(X0, 1, 0));
+                self.emit_u32(enc_movz(X1, 0x5401, 0));
+                self.emit_u32(enc_movz(X8, 29, 0));
+                self.emit_u32(enc_svc0());
+                self.emit_u32(enc_cmp_imm(X0, 0));
+                self.emit_u32(enc_cset(X0, COND_EQ));
+            }
             IntrinsicKind::IoWriteStr | IntrinsicKind::IoWriteFloat => {
                 self.emit_u32(enc_movz(X0, 1, 0));
                 self.emit_load_val(X1, args[0], layout)?;

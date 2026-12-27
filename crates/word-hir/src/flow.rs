@@ -11,7 +11,7 @@ use crate::provenance::{
     add_path, blur, carries, flatten, join_atoms, join_paths, overlaps, params_of, prefixed,
     project, under, Atom, Atoms, Paths,
 };
-use crate::summary::{record_freed_field, resolve_callee_key, FnSummary};
+use crate::summary::{record_param_field, resolve_callee_key, FnSummary};
 use crate::types::{substitute, TypeTables};
 
 const SCRUTINEE: &str = "$scrutinee";
@@ -26,11 +26,36 @@ pub(crate) struct Signatures<'a> {
     pub name_to_key: &'a BTreeMap<String, String>,
 }
 
+impl<'a> Signatures<'a> {
+    pub(crate) fn method_targets<'b>(
+        &'b self,
+        name: &'b str,
+        arity: usize,
+        receiver: Option<&'b Type>,
+    ) -> impl Iterator<Item = &'a String> + 'b {
+        self.fns.iter().filter_map(move |(key, decls)| {
+            let f = decls.first()?;
+            let ty = &f.params.first()?.ty;
+            (f.method_name.as_deref() == Some(name)
+                && f.params.len() == arity
+                && receiver.is_none_or(|actual| {
+                    ty == actual
+                        || matches!((ty, actual),
+                        (Type::Generic { name: a, .. }, Type::Generic { name: b, .. }) if a == b)
+                }))
+            .then_some(key)
+        })
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct FreeFacts {
+pub(crate) struct MemoryFacts {
+    pub derefs: Params,
+    pub derefs_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub frees: Params,
     pub frees_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub explicit: Params,
+    pub opaque_inputs: Params,
     pub unreplaced: Params,
     pub param_stores: BTreeMap<(usize, String), Params>,
     pub ret_params: Params,
@@ -215,15 +240,15 @@ struct Scan<'a> {
     looping: usize,
     inout: Params,
     drop_memory: HashMap<Type, bool>,
-    facts: FreeFacts,
+    facts: MemoryFacts,
 }
 
-pub(crate) fn scan_param_frees<'a>(
+pub(crate) fn scan_param_memory<'a>(
     f: &'a FnDecl,
     types: &'a TypeTables,
     sigs: &'a Signatures<'a>,
     summaries: &'a BTreeMap<String, FnSummary>,
-) -> FreeFacts {
+) -> MemoryFacts {
     let params = f
         .params
         .iter()
@@ -231,12 +256,12 @@ pub(crate) fn scan_param_frees<'a>(
     scan_body(params, &f.body, &f.crate_name, types, sigs, summaries)
 }
 
-pub(crate) fn drop_frees_memory<'a>(
+pub(crate) fn scan_drop_memory<'a>(
     d: &'a DropDecl,
     types: &'a TypeTables,
     sigs: &'a Signatures<'a>,
     summaries: &'a BTreeMap<String, FnSummary>,
-) -> bool {
+) -> MemoryFacts {
     let ty = if d.type_params.is_empty() {
         Type::Struct(d.type_name.clone())
     } else {
@@ -246,15 +271,14 @@ pub(crate) fn drop_frees_memory<'a>(
         }
     };
     let own = [(d.self_name.as_str(), Ownership::Inout, ty)];
-    let facts = scan_body(
+    scan_body(
         own.into_iter(),
         &d.body,
         &d.crate_name,
         types,
         sigs,
         summaries,
-    );
-    facts.memory.frees.contains(&0)
+    )
 }
 
 fn scan_body<'a>(
@@ -264,7 +288,7 @@ fn scan_body<'a>(
     types: &'a TypeTables,
     sigs: &'a Signatures<'a>,
     summaries: &'a BTreeMap<String, FnSummary>,
-) -> FreeFacts {
+) -> MemoryFacts {
     let mut scan = Scan {
         types,
         sigs,
@@ -280,7 +304,7 @@ fn scan_body<'a>(
         looping: 0,
         inout: Params::new(),
         drop_memory: HashMap::new(),
-        facts: FreeFacts::default(),
+        facts: MemoryFacts::default(),
     };
     let mut params = BTreeMap::new();
     for (i, (name, ownership, ty)) in declared.enumerate() {
@@ -504,7 +528,7 @@ impl<'a> Scan<'a> {
         for atom in set {
             match atom {
                 Atom::Param { param, .. } => {
-                    record_freed_field(&mut self.facts.frees_fields, *param, None);
+                    record_param_field(&mut self.facts.frees_fields, *param, None);
                     self.facts.unreplaced.insert(*param);
                     self.facts.frees.insert(*param);
                 }
@@ -535,30 +559,42 @@ impl<'a> Scan<'a> {
         hit
     }
 
+    fn drop_path_ty(&self, ty: &Type, mut path: &str) -> Option<Type> {
+        let mut current = ty.clone();
+        while !path.is_empty() {
+            let name = match &current {
+                Type::Struct(name) | Type::Enum(name) | Type::Generic { name, .. } => name,
+                _ => return None,
+            };
+            let drops = &self.types.drop_info;
+            if let Some(d) = drops
+                .decl(&crate::canonical_key(self.crate_name, name))
+                .or_else(|| drops.decl(name))
+            {
+                let key = crate::canonical_key(&d.crate_name, &d.type_name);
+                let drop = self.summaries.get(&crate::summary::drop_node_key(&key))?;
+                let fields = drop.frees_param_fields.get(&0)?.as_ref()?;
+                if fields.iter().any(|field| overlaps(field, path)) {
+                    return None;
+                }
+            }
+            let (part, rest) = path.split_once('.').unwrap_or((path, ""));
+            current = if let Some(tag) = part.strip_prefix('@') {
+                self.types
+                    .payload_ty(name, tag, Some(&current), self.crate_name)?
+            } else {
+                self.types.field_ty(&current, part, self.crate_name)?
+            };
+            path = rest;
+        }
+        Some(current)
+    }
+
     fn drop_sources(&self, paths: &Paths, ty: Option<&Type>) -> Atoms {
         let mut sources = Atoms::new();
         for (path, atoms) in paths {
-            let mut payload = ty.cloned();
-            for tag in path.split('.').map_while(|part| part.strip_prefix('@')) {
-                let Some(parent @ (Type::Enum(name) | Type::Generic { name, .. })) = &payload
-                else {
-                    break;
-                };
-                if self.types.drop_info.decl(name).is_some()
-                    || self
-                        .types
-                        .drop_info
-                        .decl(&crate::canonical_key(self.crate_name, name))
-                        .is_some()
-                {
-                    break;
-                }
-                payload = self
-                    .types
-                    .payload_ty(name, tag, Some(parent), self.crate_name);
-            }
-            if payload
-                .as_ref()
+            if ty
+                .and_then(|ty| self.drop_path_ty(ty, path))
                 .is_some_and(|ty| ty.is_numeric() || matches!(ty, Type::Bool | Type::Unit))
             {
                 continue;
@@ -610,15 +646,10 @@ impl<'a> Scan<'a> {
 
     fn record_return(&mut self, prov: &Paths) {
         for (path, atoms) in prov {
-            let tag = path
-                .split('.')
-                .take_while(|s| s.starts_with('@'))
-                .collect::<Vec<_>>()
-                .join(".");
             for source in MemorySource::of(atoms) {
                 self.facts
                     .return_sources
-                    .entry(tag.to_owned())
+                    .entry(path.clone())
                     .or_default()
                     .insert(source);
             }
@@ -874,7 +905,7 @@ impl<'a> Scan<'a> {
         let Some(pi) = root.filter(|_| !own.is_empty()) else {
             return false;
         };
-        record_freed_field(&mut self.facts.frees_fields, pi, Some(field.to_string()));
+        record_param_field(&mut self.facts.frees_fields, pi, Some(field.to_string()));
         self.facts.frees.insert(pi);
         true
     }
@@ -1433,7 +1464,6 @@ impl<'a> Scan<'a> {
                     let held = self.mem_load(&set, None);
                     join_atoms(&mut set, held);
                 }
-                join_atoms(&mut set, i.all());
                 Val::whole(&set, ty)
             }
             ExprKind::BinOp(..) => {
@@ -1633,34 +1663,30 @@ impl<'a> Scan<'a> {
         args: &'a [Expr],
         type_args: &'a [Type],
     ) -> Val {
-        let recv_ty = match &receiver.kind {
-            ExprKind::Var(v) => self.var(v).and_then(|v| v.ty.clone()),
-            _ => None,
-        };
-        let mut targets = self.sigs.fns.iter().filter(|(_, fs)| {
-            fs.first().is_some_and(|f| {
-                f.method_name.as_deref() == Some(method)
-                    && f.params
-                        .first()
-                        .is_some_and(|p| Some(&p.ty) == recv_ty.as_ref())
-            })
-        });
-        let target = match (targets.next(), targets.next()) {
-            (Some((key, _)), None) => Some(key.clone()),
-            _ => None,
-        };
         let all: Vec<&'a Expr> = std::iter::once(receiver).chain(args).collect();
+        let vals: Vec<_> = all.iter().map(|a| self.eval(a)).collect();
+        let target = {
+            let mut targets = self
+                .sigs
+                .method_targets(method, all.len(), vals[0].ty.as_ref());
+            match (targets.next(), targets.next()) {
+                (Some(key), None) => Some(key),
+                _ => None,
+            }
+        };
         match target {
-            Some(key) => self.user_call(&key, &all, type_args),
+            Some(key) => self.apply_user_call(key, &all, type_args, vals),
             None => {
                 let mut out = Val {
                     temp: true,
                     ..Val::default()
                 };
-                for a in all {
-                    let v = self.eval(a);
+                for v in vals {
+                    let sources = v.all();
+                    self.dereference(&sources);
+                    self.facts.opaque_inputs.extend(params_of(&sources));
                     self.discard_temp(&v);
-                    add_path(&mut out.prov, "", &blur(&v.all()));
+                    add_path(&mut out.prov, "", &blur(&sources));
                 }
                 out
             }
@@ -1720,6 +1746,9 @@ impl<'a> Scan<'a> {
                     return Val::default();
                 };
                 let mut set = first.all();
+                if callee == "slice.from_buf" {
+                    self.dereference(&set);
+                }
                 if let Some(a) = args.first() {
                     for p in self.storage(a) {
                         join_atoms(&mut set, self.lookup_all(&p));
@@ -1817,6 +1846,22 @@ impl<'a> Scan<'a> {
         let atoms = |i: usize| vals.get(i).map(Val::all).unwrap_or_default();
         let offset = |i: usize| args.get(i).and_then(const_offset);
         let elem = type_args.first().cloned();
+        match rule {
+            MemRule::Pure | MemRule::Alloc | MemRule::Free | MemRule::Realloc => {}
+            MemRule::Move { dst, src } => {
+                self.dereference(&atoms(dst));
+                self.dereference(&atoms(src));
+            }
+            MemRule::Load { .. }
+            | MemRule::Store { .. }
+            | MemRule::Exchange { .. }
+            | MemRule::Place
+            | MemRule::Synchronize
+            | MemRule::Address
+            | MemRule::Opaque => {
+                self.dereference(&atoms(0));
+            }
+        }
         let out = match rule {
             MemRule::Pure if callee == "math.sqrt_f64" => Val::scalar(Type::F64),
             MemRule::Pure => Val::scalar(Type::I64),
@@ -1893,6 +1938,27 @@ impl<'a> Scan<'a> {
         out
     }
 
+    fn dereference(&mut self, set: &Atoms) {
+        for atom in set {
+            match atom {
+                Atom::Param {
+                    param, path, exact, ..
+                } => {
+                    self.facts.derefs.insert(*param);
+                    record_param_field(
+                        &mut self.facts.derefs_fields,
+                        *param,
+                        (*exact && !path.is_empty()).then(|| path.to_string()),
+                    );
+                }
+                Atom::Memory(param) => {
+                    self.facts.memory.derefs.insert(*param);
+                }
+                Atom::Site { .. } | Atom::Saturated => {}
+            }
+        }
+    }
+
     fn explicit_free(&mut self, set: &Atoms) {
         for atom in set {
             match atom {
@@ -1916,7 +1982,7 @@ impl<'a> Scan<'a> {
 
     fn free_place(&mut self, pi: usize, path: &str, precise: bool, current: bool) {
         self.facts.frees.insert(pi);
-        record_freed_field(
+        record_param_field(
             &mut self.facts.frees_fields,
             pi,
             precise.then(|| path.to_string()),
@@ -1965,7 +2031,17 @@ impl<'a> Scan<'a> {
     }
 
     fn user_call(&mut self, key: &str, args: &[&'a Expr], type_args: &[Type]) -> Val {
-        let vals: Vec<Val> = args.iter().map(|a| self.eval(a)).collect();
+        let vals = args.iter().map(|a| self.eval(a)).collect();
+        self.apply_user_call(key, args, type_args, vals)
+    }
+
+    fn apply_user_call(
+        &mut self,
+        key: &str,
+        args: &[&'a Expr],
+        type_args: &[Type],
+        vals: Vec<Val>,
+    ) -> Val {
         if !self.live {
             return Val::default();
         }
@@ -1986,6 +2062,16 @@ impl<'a> Scan<'a> {
             };
         };
 
+        for &i in &csum.derefs_params {
+            let Some(val) = vals.get(i) else { continue };
+            if let Some(Some(fields)) = csum.derefs_param_fields.get(&i) {
+                for path in fields {
+                    self.dereference(&flatten(&project(&val.prov, path)));
+                }
+            } else {
+                self.dereference(&val.all());
+            }
+        }
         for &pidx in &csum.frees_params {
             if let (Some(arg), Some(val)) = (args.get(pidx), vals.get(pidx)) {
                 self.callee_frees(csum, pidx, arg, val);
@@ -2010,6 +2096,29 @@ impl<'a> Scan<'a> {
 
         let passed: Vec<Atoms> = vals.iter().map(Val::all).collect();
         let entry = self.entry_memory(csum, &passed);
+        for i in &csum.memory.derefs {
+            if let Some(held) = entry.get(i) {
+                self.dereference(held);
+            }
+        }
+        for i in &csum.opaque_inputs {
+            let Some(set) = passed.get(*i).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            for source in
+                MemorySource::of(set).chain(entry.get(i).into_iter().flat_map(MemorySource::of))
+            {
+                match source {
+                    MemorySource::Param(i) => {
+                        self.facts.opaque_inputs.insert(i);
+                    }
+                    MemorySource::Memory(i) => {
+                        self.facts.memory.frees.insert(i);
+                        self.facts.memory.explicit_frees.insert(i);
+                    }
+                }
+            }
+        }
         let value = |i: &usize| passed.get(*i).cloned().unwrap_or_default();
         let held = |i: &usize| entry.get(i).cloned().unwrap_or_default();
         let resolve = |srcs: &BTreeSet<MemorySource>| {
@@ -2081,8 +2190,8 @@ impl<'a> Scan<'a> {
         }
 
         let mut prov = Paths::new();
-        for (tag, sources) in &csum.return_sources {
-            add_path(&mut prov, tag, &resolve(sources));
+        for (path, sources) in &csum.return_sources {
+            add_path(&mut prov, path, &resolve(sources));
         }
         let cell = if borrowed {
             flatten(&prov)
@@ -2119,6 +2228,8 @@ impl<'a> Scan<'a> {
         used.extend(
             flow.frees
                 .iter()
+                .chain(&flow.derefs)
+                .chain(&csum.opaque_inputs)
                 .chain(&flow.returns)
                 .chain(flow.loads.values().flatten()),
         );
@@ -2199,7 +2310,7 @@ impl<'a> Scan<'a> {
                         if in_place {
                             self.facts.frees.insert(*param);
                             let field = (named && fields.is_some()).then(|| path.to_string());
-                            record_freed_field(&mut self.facts.frees_fields, *param, field);
+                            record_param_field(&mut self.facts.frees_fields, *param, field);
                             self.detach(*param, path);
                             self.state.freed.insert((*param, path.to_string()));
                         } else {

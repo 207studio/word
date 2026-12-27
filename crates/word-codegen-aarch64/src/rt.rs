@@ -53,10 +53,11 @@ pub(crate) fn enc_ldrsw(rt: u32, rn: u32) -> u32 {
 pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
     use IntrinsicKind as K;
     match kind {
-        K::ClockNowNs | K::OsArgc | K::Trap => (0, 0),
+        K::IoState | K::ClockNowNs | K::OsArgc | K::Trap => (0, 0),
         K::IoWrite => (1, 3),
         K::IoPrintI64 | K::IoPrintln => (1, 2),
-        K::TimeSleepMs
+        K::IoIsTty
+        | K::TimeSleepMs
         | K::MemTryAlloc
         | K::MemAlloc
         | K::OsArgv
@@ -86,7 +87,8 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::ThreadSpawn
         | K::OsEnvLen
         | K::OsEnv => (2, 2),
-        K::FsSeek
+        K::IoRead
+        | K::FsSeek
         | K::FsRead
         | K::FsWrite
         | K::NetSend
@@ -211,6 +213,9 @@ impl CodegenAArch64 {
         let mut result = X0;
         match kind {
             IntrinsicKind::Trap => {
+                if self.libsystem_stdout.is_some() {
+                    self.emit_darwin_flush();
+                }
                 self.emit_u32(enc_brk(1));
             }
             IntrinsicKind::AtomicLoad => {

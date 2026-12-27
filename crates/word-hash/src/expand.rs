@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use word_ast::ast::{Ownership, Program};
+use word_ast::ast::Ownership;
 
 use crate::builtins::is_builtin_callee;
 use crate::contract::{drop_decl_hash, fn_body_hash};
@@ -461,13 +461,4 @@ impl<'a> ProgramIndex<'a> {
             }
         }
     }
-}
-
-pub(crate) fn expand_and_hash_symbol_refs(
-    prog: &Program,
-    h: &mut DomainHasher,
-    refs: &mut SymbolRefs,
-    closure: Closure,
-) {
-    ProgramIndex::new(prog).expand_and_hash(h, refs, closure);
 }

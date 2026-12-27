@@ -13,6 +13,7 @@ fn result(command: &mut Command, code: i32) -> String {
 fn verify(case: &Scratch, extra: &[&str], code: i32) -> String {
     result(
         case.wordc(&["verify", "main.word", "--format=agent"])
+            .env("WORD_CACHE_DIR", case.0.join("cache"))
             .args(extra),
         code,
     )
@@ -27,7 +28,61 @@ fn hard(bound: i64) -> String {
 }
 
 #[test]
-fn solver_is_an_explicit_uncached_fallback() {
+fn closure_errors_preserve_independent_diagnostics_and_block_emission() {
+    let case = Scratch::new();
+    fs::write(
+        case.0.join("Word.toml"),
+        "[package]\nname = \"app\"\nkind = \"bin\"\nentry = \"main.word\"\n",
+    )
+    .unwrap();
+    for (callback, code) in [
+        ("|x: i64| x + 1", "E_INT_OVERFLOW"),
+        ("|x: i64| -> bool { x }", "E_CLOSURE_INFER"),
+        ("|x| x", "E_CLOSURE_INFER"),
+    ] {
+        let source = format!(
+            "fn before(a: i64) -> i64 {{ ret 1/a; }}
+             fn middle(n: i64) -> i64 {{
+                 let f = {callback};
+                 let y = 3/n;
+                 ret y;
+             }}
+             fn after(x: i64) -> i64 {{ ret x + 1; }}
+             fn main() -> i64 {{ ret 0; }}"
+        );
+        fs::write(case.0.join("main.word"), source).unwrap();
+        for args in [
+            &["verify", "main.word", "--jobs=1"][..],
+            &["ws", "verify", ".", "--jobs=2"],
+            &["build", "main.word", "--target=wasm32", "-o", "app.wasm"],
+        ] {
+            let report = result(
+                case.wordc(args)
+                    .arg("--format=agent")
+                    .env("WORD_CACHE_DIR", case.0.join("cache")),
+                1,
+            );
+            for (line, kind) in [
+                (1, "E_DIV_BY_ZERO"),
+                (3, code),
+                (4, "E_DIV_BY_ZERO"),
+                (7, "E_INT_OVERFLOW"),
+            ] {
+                assert!(
+                    report
+                        .split(r#""schema": "word.diagnostic.v3""#)
+                        .any(|d| d.contains(&format!(r#""code": "{kind}""#))
+                            && d.contains(&format!(r#""line": {line},"#))),
+                    "{args:?}: {report}"
+                );
+            }
+            assert!(!case.0.join("app.wasm").exists());
+        }
+    }
+}
+
+#[test]
+fn cached_solver_proofs_keep_their_assumptions_and_mode() {
     let case = Scratch::new();
     let main = case.0.join("main.word");
     fs::write(&main, hard(10)).unwrap();
@@ -57,8 +112,15 @@ fn solver_is_an_explicit_uncached_fallback() {
             "{proof}"
         );
         assert!(proof.contains(r#""trust_assumptions": ["z3"]"#), "{proof}");
+        let warm = verify(&case, &["--solver=z3"], 0);
+        assert!(
+            warm.contains(r#""cache_hits": 2"#) && warm.contains(r#""queries": 0"#),
+            "{warm}"
+        );
+        assert!(warm.contains(r#""trust_assumptions": ["z3"]"#), "{warm}");
+        assert!(verify(&case, &["--solver=z3", "--no-cache"], 0).contains(r#""unsat": 1"#));
         let built = result(
-            &mut case.wordc(&[
+            case.wordc(&[
                 "build",
                 "main.word",
                 "--format=agent",
@@ -66,7 +128,8 @@ fn solver_is_an_explicit_uncached_fallback() {
                 "--target=wasm32",
                 "-o",
                 "pack.wasm",
-            ]),
+            ])
+            .env("WORD_CACHE_DIR", case.0.join("cache")),
             0,
         );
         assert!(built.contains(r#""unsat": 1"#), "{built}");
@@ -90,6 +153,29 @@ fn solver_is_an_explicit_uncached_fallback() {
         wrong.contains("E_POSTCOND_FAIL") && wrong.contains(r#""queries": 0"#),
         "{wrong}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_solver_version_change_invalidates_cached_proofs() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Scratch::new();
+    fs::write(case.0.join("main.word"), hard(10)).unwrap();
+    let solver = case.0.join("z3");
+    let run = |version: &str, answer: &str, exit| {
+        fs::write(&solver, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"Z3 version {version}\"; exit 0; fi\n/bin/cat >/dev/null\necho {answer}\n")).unwrap();
+        fs::set_permissions(&solver, fs::Permissions::from_mode(0o700)).unwrap();
+        result(
+            case.wordc(&["verify", "main.word", "--solver=z3", "--format=agent"])
+                .env("PATH", &case.0)
+                .env("WORD_CACHE_DIR", case.0.join("cache")),
+            exit,
+        )
+    };
+    assert!(run("1.0.0", "unsat", 0).contains(r#""unsat": 1"#));
+    assert!(run("1.0.0", "unsat", 0).contains(r#""queries": 0"#));
+    assert!(run("1.0.1", "unknown", 1).contains("E_PROOF_UNKNOWN"));
+    assert!(run("unknown", "unknown", 1).contains("E_PROOF_UNKNOWN"));
 }
 
 #[cfg(unix)]

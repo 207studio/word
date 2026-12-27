@@ -117,11 +117,12 @@ fn canonical_ir(mut module: IrModule, names: &[&str], inline: bool, label: &str)
                     | Inst::Load { .. }
                     | Inst::Store { .. }
                     | Inst::SlotAddr { .. }
-                    | Inst::MemZero { .. }
-                    | Inst::Intrinsic {
-                        kind: IntrinsicKind::IoPrintI64 | IntrinsicKind::IoWriteStr,
+                    | Inst::MemZero { .. } => {}
+                    Inst::Intrinsic {
+                        kind: IntrinsicKind::IoPrintln,
+                        args,
                         ..
-                    } => {}
+                    } => assert_eq!(args.len(), 1),
                     other => panic!("unexpected release operation {other:?}"),
                 }
             }

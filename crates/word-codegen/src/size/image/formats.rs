@@ -104,11 +104,20 @@ impl Image {
             let name = f.string(strings + f.u32(symtab + i * 16)?)?;
             Ok(name.strip_prefix('_').unwrap_or(name).to_owned())
         };
+        let mut stdio = None;
         for i in 0..count {
             let p = symtab + 16 * i;
             let tag = f.slice(p + 4, 1)?[0];
             let value = f.u64(p + 8)?;
-            if tag & 0xf == 1 {
+            if !self.linked && tag == 1 && value != 0 && symbol(i)? == "word$stdio" {
+                if value != word_ir::stdio::STATE_BYTES as usize
+                    || f.u16(p + 6)? != 3 << 8
+                    || stdio.replace(i).is_some()
+                {
+                    return Err("invalid stdio common symbol".into());
+                }
+                self.virtual_bytes += value;
+            } else if tag & 0xf == 1 {
                 self.imports.insert(symbol(i)?);
             } else if tag & 0xf == 0xf && value >= text_va && value - text_va < text_len {
                 self.exports
@@ -132,6 +141,15 @@ impl Image {
                         || f.u32(site)? & 0x9f00_0000 != 0x9000_0000
                     {
                         return Err("invalid Mach-O PAGE21 relocation".into());
+                    }
+                    if Some(index) == stdio {
+                        if f.u32(site)? != 0x9000_0000
+                            || f.u32(site + 4)? != 0x9100_0000
+                            || !self.stdio_sites.insert(site)
+                        {
+                            return Err("invalid stdio common relocation".into());
+                        }
+                        continue;
                     }
                     let section = self.section("__const")?;
                     let address = f.u64(symtab + index * 16 + 8)?;

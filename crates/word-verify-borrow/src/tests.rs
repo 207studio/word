@@ -94,6 +94,8 @@ fn only_a_backedge_exposes_freed_memory_to_the_next_iteration() {
         analyze(
             Context {
                 table: &TypeTable::new(&program),
+                callee_keys: &BTreeMap::new(),
+                derefs: &BTreeMap::new(),
                 frees: &empty,
                 returns: &empty,
                 placements: &prov::Placements::new(),
@@ -145,6 +147,8 @@ fn realloc_invalidates_only_the_old_pointer_across_calls() {
     let placed = place_all(
         Context {
             table: &TypeTable::new(&program),
+            callee_keys: &BTreeMap::new(),
+            derefs: &BTreeMap::new(),
             frees: &empty,
             returns: &empty,
             placements: &prov::Placements::new(),
@@ -243,6 +247,8 @@ fn inout_replacement_reaches_the_owner_before_its_next_use() {
         analyze(
             Context {
                 table: &TypeTable::new(&program),
+                callee_keys: &BTreeMap::new(),
+                derefs: &BTreeMap::new(),
                 frees: &empty,
                 returns: &empty,
                 placements: &prov::Placements::new(),

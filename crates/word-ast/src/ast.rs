@@ -380,6 +380,32 @@ pub struct StructDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollectionKind {
+    Vector,
+    Map,
+}
+
+impl StructDecl {
+    pub fn collection_kind(&self) -> Option<CollectionKind> {
+        if self.crate_name != "std-collections" {
+            return None;
+        }
+        let origin = self.mono_origin.as_deref().unwrap_or(&self.name);
+        match origin.strip_prefix("std_collections__").unwrap_or(origin) {
+            "Vec" => Some(CollectionKind::Vector),
+            "HashMap" => Some(CollectionKind::Map),
+            _ => None,
+        }
+    }
+
+    pub fn instance_suffix(&self) -> Option<&str> {
+        self.name
+            .strip_prefix(self.mono_origin.as_deref()?)?
+            .strip_prefix("__")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnumVariantDecl {
     pub name: String,

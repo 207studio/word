@@ -10,7 +10,7 @@ mod scope;
 mod stmt;
 mod try_plan;
 
-pub use closure::{plan_closures, plan_closures_with_effects};
+pub use closure::{collect_closure_plans, plan_closures, plan_closures_with_effects};
 pub use try_plan::{plan_tries, TryPlans};
 
 use word_ast::ast::{Bound, DropDecl, FnDecl, Program, Span, Type};

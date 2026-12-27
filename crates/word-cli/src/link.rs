@@ -44,6 +44,10 @@ pub fn host_target() -> Option<&'static str> {
     }
 }
 
+pub fn default_target() -> &'static str {
+    host_target().unwrap_or("linux-x64")
+}
+
 pub fn can_link_apple(target: &str) -> bool {
     target == "macos-arm64" && host_target() == Some("macos-arm64")
 }
@@ -274,8 +278,15 @@ pub fn check_linked(
     use_cache: bool,
 ) -> Result<(pipeline::CheckedUnit, usize), LinkError> {
     let policy = crate::audit::workspace_policy(ws, crate::ws::collect_all_budgets(ws));
-    let program = pipeline::monomorphize(&linked, "", bin_crate, &ws.source_map, &policy)
-        .map_err(|d| LinkError::Rejected(vec![*d]))?;
+    let program = pipeline::monomorphize(
+        &linked,
+        "",
+        bin_crate,
+        &ws.source_map,
+        &policy,
+        &scheduler.proof,
+    )
+    .map_err(LinkError::Rejected)?;
     drop(linked);
     let mut cache =
         crate::single::cache_root(use_cache).and_then(|path| path.to_str().map(ProofCache::load));
@@ -288,9 +299,6 @@ pub fn check_linked(
         scheduler,
     )
     .map_err(LinkError::Rejected)?;
-    if let Some(cache) = cache {
-        let _ = cache.save();
-    }
     Ok((unit, report.fresh_queries))
 }
 

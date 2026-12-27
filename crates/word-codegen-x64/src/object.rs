@@ -8,6 +8,7 @@ pub(super) const R_X86_64_PLT32: u32 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RelocTarget<'a> {
     Rodata,
+    Bss,
     Extern(&'a str),
 }
 
@@ -137,6 +138,10 @@ pub(super) fn write_elf_object(
     symtab.push("", STB_LOCAL, STT_SECTION, text_index, 0, 0);
     let rodata_sym =
         has_rodata.then(|| symtab.push("", STB_LOCAL, STT_SECTION, rodata_index, 0, 0));
+    let bss_sym = relocs
+        .iter()
+        .any(|r| r.target == RelocTarget::Bss)
+        .then(|| symtab.push("", STB_LOCAL, STT_SECTION, 2 + u16::from(has_rodata), 0, 0));
     for f in funcs.iter().filter(|f| !f.global) {
         symtab.push(f.name, STB_LOCAL, STT_FUNC, text_index, f.offset, f.size);
     }
@@ -170,6 +175,7 @@ pub(super) fn write_elf_object(
     for r in relocs {
         let sym = match r.target {
             RelocTarget::Rodata => rodata_sym,
+            RelocTarget::Bss => bss_sym,
             RelocTarget::Extern(name) => externs.get(name).copied(),
         }
         .ok_or_else(|| "codegen (x64 object): relocation without a symbol".to_string())?;
@@ -184,6 +190,11 @@ pub(super) fn write_elf_object(
     ];
     if has_rodata {
         sections.push(section(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, 1));
+    }
+    if bss_sym.is_some() {
+        let mut bss = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, Vec::new(), 8);
+        bss.nobits_size = u64::from(word_ir::stdio::STATE_BYTES) + 16;
+        sections.push(bss);
     }
     let symtab_index = sections.len() as u32 + 1;
     let mut rela_sec = section(".rela.text", SHT_RELA, SHF_INFO_LINK, rela, 8);
@@ -208,7 +219,7 @@ pub(super) fn append_debug_sections(
     out: &mut Vec<u8>,
     code: Vec<u8>,
     rodata: Vec<u8>,
-    bss: Option<u64>,
+    bss: Option<(u64, u64)>,
     functions: &[DebugFunction<'_>],
 ) -> Result<(), String> {
     let mut sections = vec![section("", 0, 0, Vec::new(), 0)];
@@ -222,11 +233,11 @@ pub(super) fn append_debug_sections(
         strings.address = rodata_address;
         sections.push(strings);
     }
-    if let Some(address) = bss {
+    if let Some((address, size)) = bss {
         let page = u64::from(super::PAGE_SIZE);
         let mut memory = section(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, Vec::new(), page);
         memory.address = address;
-        memory.nobits_size = page;
+        memory.nobits_size = size;
         sections.push(memory);
     }
 

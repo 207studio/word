@@ -18,6 +18,73 @@ struct Loop<'a> {
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn for_range(
+        &mut self,
+        f: &FnDecl,
+        stmt: &Stmt,
+        st: &mut VerifyState,
+        fn_ret_ty: &Type,
+    ) -> Option<bool> {
+        let StmtKind::If {
+            cond,
+            then_body,
+            else_body,
+        } = &stmt.kind
+        else {
+            return None;
+        };
+        let ExprKind::BinOp(BinOp::Lt, lo, hi) = &cond.kind else {
+            return None;
+        };
+        let (ExprKind::Var(lo), ExprKind::Var(hi)) = (&lo.kind, &hi.kind) else {
+            return None;
+        };
+        if !else_body.is_empty() || !lo.starts_with("__for_lo_") || !hi.starts_with("__for_hi_") {
+            return None;
+        }
+        let [binding, loop_stmt] = then_body.as_slice() else {
+            return None;
+        };
+        let StmtKind::Let {
+            name,
+            value,
+            ty: Type::I64,
+            ownership: Ownership::Copy,
+            refinement: None,
+        } = &binding.kind
+        else {
+            return None;
+        };
+        let StmtKind::While {
+            test_prefix, cond, ..
+        } = &loop_stmt.kind
+        else {
+            return None;
+        };
+        let ExprKind::BinOp(BinOp::Lt, index, end) = &cond.kind else {
+            return None;
+        };
+        if !test_prefix.is_empty()
+            || st.var_types.contains_key(name)
+            || !matches!(&value.kind, ExprKind::Var(v) if v == lo)
+            || !matches!(&index.kind, ExprKind::Var(v) if v == name)
+            || !matches!(&end.kind, ExprKind::Var(v) if v == hi)
+        {
+            return None;
+        }
+        let entered = Formula::lt(
+            LinExpr::var(st.current_ssa(lo)),
+            LinExpr::var(st.current_ssa(hi)),
+        );
+        if self.prove_internal(&st.path_conds, &entered).is_err() {
+            return Some(self.if_stmt(f, stmt, st, fn_ret_ty, true));
+        }
+        let roots = st.var_types.keys().cloned().collect();
+        let returns = self.verify_block(f, then_body, st, fn_ret_ty, &self.facts.path.child(0));
+        st.drop_scoped_locals(&roots);
+        Some(returns)
+    }
+
     #[inline(never)]
     pub(crate) fn while_stmt(
         &mut self,
@@ -30,8 +97,8 @@ impl<'a> UnitCx<'_, 'a> {
             test_prefix,
             cond,
             body,
-            invariants,
             decreases,
+            ..
         } = &stmt.kind
         else {
             return false;
@@ -74,14 +141,10 @@ impl<'a> UnitCx<'_, 'a> {
         let diverges = f.effects.iter().any(|e| e == "diverge");
         let plan = if let Some(selected) = self.discovery.selected(&self.facts.path, st) {
             selected
-        } else if crate::loop_replay::written_only()
-            || guard_writes
-            || diverges
-            || (decreases.is_some() && !invariants.is_empty())
-        {
+        } else if crate::loop_replay::written_only() || guard_writes {
             Plan::default()
         } else {
-            let plan = self.discover(&context, st, cond, body, decreases.is_some());
+            let plan = self.discover(&context, st, cond, body, decreases.is_some() || diverges);
             self.discovery.remember(&self.facts.path, &plan);
             plan
         };
@@ -119,9 +182,15 @@ impl<'a> UnitCx<'_, 'a> {
             return Plan::default();
         }
         plan.filter_entry(&self.discovery_context(limit), &entry);
+        if pinned {
+            if !plan.has_clauses() {
+                return Plan::default();
+            }
+            plan.ranks.clear();
+        }
         let ranks = std::mem::take(&mut plan.ranks);
         let mut removals = 0;
-        for rank in 0..if pinned { 1 } else { ranks.len() } {
+        for rank in 0..ranks.len().max(1) {
             plan.ranks = ranks.get(rank).cloned().into_iter().collect();
             loop {
                 if self.exhausted(limit) {
@@ -327,6 +396,7 @@ impl<'a> UnitCx<'_, 'a> {
             header: Default::default(),
             ranges: pinned.clone(),
             measure: None,
+            guard_checked: false,
             audit: Rc::new(None),
             written: invariants.to_vec(),
             roots: pre_loop_roots.clone(),
@@ -395,23 +465,9 @@ impl<'a> UnitCx<'_, 'a> {
             false_exit.assume_guard(exited);
         }
         self.loop_audit_guard(f, &audit, &body_st);
+        body_st.active_loop_invs.last_mut().unwrap().guard_checked = true;
         if let Some((d, le)) = decreases.zip(dec_before.as_ref()) {
-            let non_neg = Formula::ge(le.clone(), LinExpr::constant(0));
-            self.check_obligation(
-                f,
-                &mut body_st,
-                &non_neg,
-                Obligation {
-                    code: "E_LOOP_DEC_NEG",
-                    msg: &format!(
-                        "termination measure `{}` may be negative inside loop",
-                        d.to_source()
-                    ),
-                    violated: Some(format!("{} >= 0", d.to_source())),
-                    span: &d.span,
-                    hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
-                },
-            );
+            self.check_rank_domain(f, &mut body_st, d, le);
         }
 
         let bottom = crate::loops::bottom_exit(cond, body);
@@ -705,6 +761,24 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn check_rank_domain(&mut self, f: &FnDecl, st: &mut VerifyState, d: &Expr, before: &LinExpr) {
+        self.check_obligation(
+            f,
+            st,
+            &Formula::ge(before.clone(), LinExpr::constant(0)),
+            Obligation {
+                code: "E_LOOP_DEC_NEG",
+                msg: &format!(
+                    "termination measure `{}` may be negative on entry to an iteration",
+                    d.to_source()
+                ),
+                violated: Some(format!("{} >= 0", d.to_source())),
+                span: &d.span,
+                hint: "strengthen loop invariant `inv` to prove termination measure >= 0",
+            },
+        );
+    }
+
     pub(crate) fn check_back_edge(
         &mut self,
         f: &FnDecl,
@@ -719,10 +793,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
         self.loop_audit_edge(f, &frame.audit, st, &frame.roots);
         self.check_candidates(f, st, &frame.plan, span, "E_LOOP_INV_PRESERVE");
-        let measure = frame
-            .measure
-            .as_ref()
-            .map(|(expr, before)| (expr, before.clone()));
+        let measure = frame.measure.as_ref().map(|(expr, before)| {
+            if !frame.guard_checked {
+                self.check_rank_domain(f, st, expr, before);
+            }
+            (expr, before.clone())
+        });
         self.check_loop_preservation(f, st, (&frame.written, measure), &frame.roots);
         true
     }
@@ -763,10 +839,7 @@ impl<'a> UnitCx<'_, 'a> {
             if let Some(d_after) =
                 self.contract_measure(d_expr, body_st, &mut loop_scope_st, &HashMap::new())
             {
-                let dec_goal = Formula::And(vec![
-                    Formula::lt(d_after.clone(), d_before),
-                    Formula::ge(d_after, LinExpr::constant(0)),
-                ]);
+                let dec_goal = Formula::lt(d_after, d_before);
                 self.check_obligation(
                     f,
                     body_st,
@@ -774,7 +847,7 @@ impl<'a> UnitCx<'_, 'a> {
                     Obligation {
                         code: "E_LOOP_NO_PROGRESS",
                         msg: &format!("termination measure `{}` does not strictly decrease (risk of infinite loop)", d_expr.to_source()),
-                        violated: Some(format!("{0}' < {0} && {0}' >= 0", d_expr.to_source())),
+                        violated: Some(format!("{0}' < {0}", d_expr.to_source())),
                         span: &d_expr.span,
                         hint: "ensure loop body makes strict progress toward exit condition",
                     },

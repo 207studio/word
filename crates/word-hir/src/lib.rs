@@ -19,7 +19,10 @@ mod typeck;
 mod types;
 mod visit;
 
-pub use build::{build_hir, plan_closures, plan_closures_with_effects, plan_tries, TryPlans};
+pub use build::{
+    build_hir, collect_closure_plans, plan_closures, plan_closures_with_effects, plan_tries,
+    TryPlans,
+};
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
 pub use hir::{
@@ -42,11 +45,13 @@ pub use ty::HirTy;
 pub enum RuntimeCheck {
     Arithmetic,
     Index,
+    VecIndex,
     SliceRange,
     Narrow { min: i64, max: u64 },
 }
 
-pub type RuntimeChecks = std::collections::BTreeSet<(DefId, HirExprId, RuntimeCheck)>;
+pub type RuntimeSite = (DefId, HirExprId, RuntimeCheck);
+pub type RuntimeChecks = std::collections::BTreeMap<RuntimeSite, Option<String>>;
 
 pub fn compute_summaries(program: &word_ast::ast::Program) -> SummaryStore {
     let consts = eval_program_consts(program);

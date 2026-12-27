@@ -6,13 +6,13 @@ impl CodegenX64 {
         self.fn_offsets.insert(func.name.clone(), start);
         self.emit_function_body(module, func)?;
         if let Some(plan) = &mut self.plan {
-            plan.span(
-                ".text",
-                start,
-                self.code.len(),
-                &func.name,
-                SpanKind::Function,
-            );
+            let kind = if word_ir::stdio::is_helper(&func.name) {
+                plan.planned.insert(func.name.clone());
+                SpanKind::Helper
+            } else {
+                SpanKind::Function
+            };
+            plan.span(".text", start, self.code.len(), &func.name, kind);
         }
         Ok(())
     }
@@ -221,25 +221,10 @@ impl CodegenX64 {
                 }
             }
             Inst::MemCopy { dst, src, size } => {
-                if *size <= 0 {
-                    return Ok(());
-                }
-                if let Some(width) = Self::copy_width(*size) {
-                    let dst = self.input_reg(frame.value(*dst)?, R10);
-                    let src = self.input_reg(frame.value(*src)?, R11);
-                    self.emit_load_reg_disp(RAX, src, 0, width);
-                    if *size == 16 {
-                        self.emit_load_reg_disp(RDX, src, 8, width);
-                    }
-                    self.emit_store_reg_disp(dst, 0, RAX, width);
-                    if *size == 16 {
-                        self.emit_store_reg_disp(dst, 8, RDX, width);
-                    }
-                } else {
-                    self.emit_read(RDI, frame.value(*dst)?);
-                    self.emit_read(RSI, frame.value(*src)?);
-                    self.emit_mov_reg_imm64(RCX, i64::from(*size));
-                    self.emit_memmove();
+                if *size > 0 {
+                    let to = self.input_reg(frame.value(*dst)?, R10);
+                    let from = self.input_reg(frame.value(*src)?, R11);
+                    memcopy::emit(self, to, from, *size, !self.is_baremetal);
                 }
             }
             Inst::MemZero { dst, size } => {

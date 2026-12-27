@@ -36,6 +36,41 @@ fn jumps(m: &IrModule) -> Vec<(u32, Vec<u32>)> {
 }
 
 #[test]
+fn boolean_guards_preserve_branchless_three_way_comparisons() {
+    use IrBinOp::{Eq, Gt, Lt};
+    let mut types = vec![WORD; 11];
+    types[2..7].fill(IrType::Bool);
+    let m = empty_module(vec![func(
+        &[WORD, WORD],
+        WORD,
+        &[],
+        vec![
+            block(
+                0,
+                vec![
+                    bin(2, Lt, 0, 1),
+                    typed_const(3, 1, IrType::Bool),
+                    bin(4, Eq, 2, 3),
+                ],
+                branch(4, 1, &[], 2, &[]),
+            ),
+            block(1, vec![constant(7, -1)], jump(5, &[7])),
+            block(
+                2,
+                vec![bin(5, Gt, 0, 1), bin(6, Eq, 3, 5)],
+                branch(6, 3, &[], 4, &[]),
+            ),
+            block(3, vec![constant(8, 1)], jump(5, &[8])),
+            block(4, vec![constant(9, 0)], jump(5, &[9])),
+            param_block(5, &[(10, WORD)], vec![], ret(10)),
+        ],
+        types,
+    )]);
+    let opt = check(&m, &binary_args(&EDGES, &EDGES));
+    assert_eq!(opt.functions[0].blocks.len(), 1);
+}
+
+#[test]
 fn folds_a_constant_condition_to_the_taken_side_for_both_polarities() {
     for (cond, taken) in [(1, 10_i64), (0, 20)] {
         let m = printing_diamond(vec![typed_const(5, cond, IrType::Bool)], 5);

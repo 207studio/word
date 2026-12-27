@@ -325,6 +325,9 @@ pub enum IntrinsicKind {
     NetSetWriteTimeout,
     NetPollReadable,
     MemTryAlloc,
+    IoRead,
+    IoState,
+    IoIsTty,
 }
 
 impl IntrinsicKind {

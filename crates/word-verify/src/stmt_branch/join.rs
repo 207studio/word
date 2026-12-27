@@ -396,3 +396,123 @@ fn wide_match_preserves_only_common_differences() {
     assert!(!diagnostics(&source.replace("y = 8;", "y = 7;")).is_empty());
     assert!(!diagnostics(&source.replace("let y=0;", "let y=1;")).is_empty());
 }
+
+#[test]
+fn permutation_and_reads_follow_the_same_live_arm() {
+    let source = "fn order(inout a: Slice<i64>, i:i64, j:i64)
+        req 0 <= i && i < a.len && 0 <= j && j < a.len
+        ens perm(a, old(a)) ens a[i] <= a[j] eff { mem } {
+            if a[i] > a[j] { let t = a[j]; a[j] = a[i]; a[i] = t; }
+        }";
+    proves(source);
+    proves(&source.replace("a[i] = t;", "a[i] = t; ret;"));
+    for wrong in [
+        source.replace("a[i] = t;", "a[i] = a[j];"),
+        source.replace("a[i] <= a[j]", "a[i] < a[j]"),
+        source.replace("a[i] = t; }", "a[i] = t; } else { a[j] = 0; }"),
+    ] {
+        assert!(!diagnostics(&wrong).is_empty());
+    }
+}
+
+#[test]
+fn a_range_keeps_permutation_after_a_swap_call_and_on_the_empty_path() {
+    let source = "fn swap(inout xs:Slice<i64>, i:i64, j:i64)
+        req 0 <= i && i < xs.len && 0 <= j && j < xs.len
+        ens perm(xs,old(xs)) eff { mem } {
+            let t = xs[i]; xs[i] = xs[j]; xs[j] = t;
+        }
+        fn reverse(inout xs:Slice<i64>) ens perm(xs,old(xs)) eff { mem } {
+            ghost let before:Seq<i64> = seq_view(xs);
+            let n = slice.len(xs);
+            for i in 0..n inv perm(xs,before) {
+                swap(xs,i,n-1-i);
+            }
+        }";
+    proves(source);
+    proves(&source.replace("inv perm", "inv n > 0 inv perm"));
+    let wrong = source.replace("swap(xs,i,n-1-i);", "swap(xs,i,n-1-i); xs[i]=0;");
+    assert!(!diagnostics(&wrong).is_empty());
+}
+
+#[test]
+fn permutation_preserves_only_shared_array_facts() {
+    for ty in ["[i64;3]", "Slice<i64>"] {
+        let src = format!(
+            "fn flip(inout a:{ty}, b:bool)
+            req a.len >= 3 ens perm(a, old(a))
+            ens a[2] == old(a[2]) ens !b || a[0] == old(a[1]) eff {{ mem }} {{
+                if b {{ let t=a[1]; a[1]=a[0]; a[0]=t; }}
+            }}"
+        );
+        proves(&src);
+        let wrong = src.replace("a[0]=t;", "a[0]=t; a[1]=0;");
+        proves(&wrong.replace("ens perm", "ens b || perm"));
+        let errors = diagnostics(&wrong);
+        assert!(
+            errors.iter().any(|d| d
+                .violated_contract
+                .as_deref()
+                .is_some_and(|s| s.contains("perm"))),
+            "{errors:?}"
+        );
+        assert!(!diagnostics(&src.replace("!b || ", "")).is_empty());
+    }
+}
+
+#[test]
+fn permutation_counts_large_repeated_sequences() {
+    for n in [64, 65, 128, 257] {
+        let mut src = String::from("fn check(x:i64, y:i64) {");
+        for name in ["a", "b"] {
+            let mut prev = String::from("seq_empty()");
+            for i in 0..n {
+                let k = if name == "a" { i } else { n - 1 - i };
+                let v = k % 5;
+                src.push_str(&format!(
+                    "ghost let {name}{i}: Seq<i64> = seq_push({prev}, {v});"
+                ));
+                prev = format!("{name}{i}");
+            }
+        }
+        let end = n - 1;
+        src.push_str(&format!("assert(perm(a{end}, b{end})); }}"));
+        let wrong = src.replace(&format!("b{}, 0", end - 1), &format!("b{}, 1", end - 1));
+        let symbolic = |s: &str| s.replace(", 0)", ", x)").replace(", 1)", ", y)");
+        proves(&src);
+        proves(&symbolic(&src));
+        if n == 128 {
+            let swapped = src.replace("b127)", "seq_swap(a127, x, y))").replace(
+                "y:i64) {",
+                "y:i64) req 0 <= x && x < 128 && 0 <= y && y < 128 {",
+            );
+            proves(&swapped);
+            proves(&src.replace("b127)", "seq_swap(a127, 0, 0))"));
+            let unknown = src.replace("b0, 1", "b0, x").replace("b1, 0", "b1, y");
+            for check in [
+                unknown.clone(),
+                unknown.replace("assert(perm", "assert(!perm"),
+            ] {
+                let errors = diagnostics(&check);
+                assert_eq!(errors.len(), 1, "{errors:?}");
+                assert_eq!(errors[0].code, "E_PROOF_UNKNOWN");
+            }
+        }
+        for bad in [wrong.clone(), symbolic(&wrong)] {
+            let errors = diagnostics(&bad);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].code, "E_ASSERT_FAIL");
+        }
+    }
+}
+
+#[test]
+fn large_if_keeps_common_scalar_differences() {
+    let writes: String = (0..40).map(|i| format!("let k{i} = {i};")).collect();
+    let src = format!(
+        "fn choose(b:bool) -> i64 ens ret == 2 {{
+        let x=3; let y=1; if b {{ {writes} x=7; y=5; }} ret x-y; }}"
+    );
+    proves(&src);
+    assert!(!diagnostics(&src.replace("y=5", "y=4")).is_empty());
+}

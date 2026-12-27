@@ -15,6 +15,16 @@ type Subst = HashMap<String, LinExpr>;
 
 pub(crate) const ENTRY_ONLY: &str = "$entry";
 
+fn scalar_type(suffix: &str) -> Option<Type> {
+    let ty = match suffix {
+        "bool" => Type::Bool,
+        "i64" => Type::I64,
+        "u8" => Type::U8,
+        other => Type::from_contextual_numeric(other)?,
+    };
+    crate::array_ssa::flat_element(&ty).then_some(ty)
+}
+
 pub(crate) fn entry_bindings(subst: &Subst) -> Option<Subst> {
     let mut entry = Subst::from([(ENTRY_ONLY.into(), LinExpr::constant(1))]);
     for (key, value) in subst {
@@ -37,6 +47,8 @@ enum Operation {
     Replace,
     Insert,
     Find,
+    Contains,
+    Remove,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -101,7 +113,98 @@ pub(crate) fn is_membership(e: &Expr) -> bool {
     )
 }
 
+fn map_length_change(
+    length: LinExpr,
+    after: &str,
+    present: Formula,
+    delta: i128,
+) -> Option<Formula> {
+    let changed = length.checked_add(&LinExpr::constant(delta))?;
+    let same = Formula::eq(LinExpr::var(after), length);
+    let different = Formula::eq(LinExpr::var(after), changed);
+    let unchanged = match present {
+        Formula::True => return Some(if delta > 0 { same } else { different }),
+        Formula::False => return Some(if delta > 0 { different } else { same }),
+        _ if delta < 0 => Formula::negation(present),
+        _ => present,
+    };
+    Some(Formula::Or(vec![
+        Formula::And(vec![unchanged.clone(), same]),
+        Formula::And(vec![Formula::negation(unchanged), different]),
+    ]))
+}
+
 impl UnitCx<'_, '_> {
+    pub(crate) fn join_map_insert(
+        &self,
+        st: &mut VerifyState,
+        mut arms: [&VerifyState; 2],
+        field: &str,
+        before: &str,
+        mut phi: impl FnMut(&mut VerifyState, [LinExpr; 2]) -> LinExpr,
+    ) -> Option<()> {
+        let after = st.ssa_map.get(field)?.clone();
+        let reverse = arms[0].ssa_map.get(field)? == before;
+        if reverse {
+            arms.swap(0, 1);
+        }
+        let [write, other] = arms;
+        let version = write.ssa_map.get(field)?;
+        let domain = write.content.get(&Column::Present.key(version))?;
+        let values = write.content.get(&Column::Values.key(version))?;
+        let (array, key, left) = self.theory.borrow().last_store(values)?;
+        let (base, written, bit) = self.theory.borrow().last_store(domain)?;
+        if written != key
+            || bit != LinExpr::constant(1)
+            || array != Column::Values.array(st, before)
+            || base != self.map_domain(st, before)
+        {
+            return None;
+        }
+        let version = other.ssa_map.get(field)?;
+        let ordered = |a, b| if reverse { [b, a] } else { [a, b] };
+        let (domain, merged) = if version == before {
+            if Column::Values.array(other, version) != array
+                || self.map_domain(other, version) != base
+            {
+                return None;
+            }
+            let has = self.map_read(st, base.clone(), key.clone());
+            let old = self.map_read(st, array.clone(), key.clone());
+            let present = phi(st, ordered(bit, has));
+            let joined = self.store(&base, key.clone(), present);
+            let merged = self.store(&array, key.clone(), phi(st, ordered(left, old)));
+            let prior = self.theory.borrow().last_store(&base);
+            if let Some((_, index, value)) = prior {
+                if index != key && value == LinExpr::constant(1) {
+                    let updated = self.map_read(write, values.clone(), index.clone());
+                    let previous = self.map_read(other, array, index.clone());
+                    let retained = phi(st, ordered(updated, previous));
+                    st.path_conds
+                        .push(Formula::eq(self.select(&joined, index.clone()), value));
+                    st.path_conds
+                        .push(Formula::eq(self.select(&merged, index), retained));
+                }
+            }
+            (joined, merged)
+        } else {
+            let other_domain = other.content.get(&Column::Present.key(version))?;
+            let other_values = other.content.get(&Column::Values.key(version))?;
+            let (source, index, right) = self.theory.borrow().last_store(other_values)?;
+            if domain != other_domain || array != source || key != index {
+                return None;
+            }
+            let present = self.map_presence(st, &base, &key);
+            let change = map_length_change(LinExpr::var(before), &after, present, 1)?;
+            st.path_conds.push(change);
+            let merged = self.store(&array, key, phi(st, [left, right]));
+            (domain.clone(), merged)
+        };
+        st.content.insert(Column::Present.key(&after), domain);
+        st.content.insert(Column::Values.key(&after), merged);
+        Some(())
+    }
+
     fn map_domain(&self, st: &VerifyState, version: &str) -> String {
         let key = Column::Present.key(version);
         if let Some(domain) = st.content.get(&key) {
@@ -114,16 +217,61 @@ impl UnitCx<'_, '_> {
         key
     }
 
+    fn map_presence(&self, st: &VerifyState, domain: &str, key: &LinExpr) -> Formula {
+        let has = self.map_read(st, domain.to_owned(), key.clone());
+        match has.as_const() {
+            Some(0) => return Formula::False,
+            Some(1) => return Formula::True,
+            _ => {}
+        }
+        if let Some((base, written, bit)) = self.theory.borrow().last_store(domain) {
+            if base == "$empty_domain" && bit.as_const() == Some(1) {
+                return Formula::eq(key.clone(), written);
+            }
+        }
+        let present = Formula::eq(has, LinExpr::constant(1));
+        if st
+            .path_conds
+            .iter()
+            .any(|fact| crate::prove::same_formula(fact, &present))
+        {
+            Formula::True
+        } else {
+            present
+        }
+    }
+
     fn map_read(&self, st: &VerifyState, mut array: String, key: LinExpr) -> LinExpr {
-        while let Some((base, written, value)) = self.theory.borrow().last_store(&array) {
+        let last = |array: &str| self.theory.borrow().last_store(array);
+        while let Some((base, written, value)) = last(&array) {
             if written == key {
                 return value;
             }
-            let distinct = Formula::ne(written, key.clone());
+            let mut source = base.clone();
+            while let Some((parent, index, _)) = last(&source) {
+                if index != written {
+                    break;
+                }
+                source = parent;
+            }
+            let distinct = Formula::ne(written.clone(), key.clone());
             if self.prove(&st.path_conds, &distinct).is_err() {
+                let mut cursor = source.clone();
+                while let Some((parent, index, prior)) = last(&cursor) {
+                    if prior != value {
+                        break;
+                    }
+                    if index == key {
+                        return value;
+                    }
+                    cursor = parent;
+                }
+                if source != base {
+                    array = self.store(&source, written, value);
+                }
                 break;
             }
-            array = base;
+            array = source;
         }
         self.select(&array, key)
     }
@@ -296,7 +444,7 @@ impl UnitCx<'_, '_> {
         };
         let column = match operation {
             Push | Pop | Get | Set | Replace => Column::Items,
-            Insert | Find => Column::Values,
+            Insert | Find | Contains | Remove => Column::Values,
         };
         let field = if raw.is_some() {
             format!("{}.init", first.name)
@@ -367,42 +515,82 @@ impl UnitCx<'_, '_> {
                 }
                 st.content.insert(column.key(after), array);
             }
-            Insert | Find => {
+            Insert | Find | Contains | Remove => {
                 let Some(key) = arg(1) else { return };
                 let domain = self.map_domain(st, before);
-                let has = self.map_read(st, domain.clone(), key.clone());
-                let present = Formula::eq(has, LinExpr::constant(1));
-                st.path_conds.push(Formula::Or(vec![
-                    Formula::gt(length.clone(), LinExpr::constant(0)),
-                    Formula::negation(present.clone()),
-                ]));
-                if operation == Insert {
-                    let Some(grown) = length.checked_add(&LinExpr::constant(1)) else {
+                let present = self.map_presence(st, &domain, &key);
+                let nonempty = Formula::gt(length.clone(), LinExpr::constant(0));
+                match present {
+                    Formula::True => st.path_conds.push(nonempty),
+                    Formula::False => {}
+                    _ => st.path_conds.push(Formula::Or(vec![
+                        nonempty,
+                        Formula::negation(present.clone()),
+                    ])),
+                }
+                if operation == Contains {
+                    if matches!(present, Formula::True | Formula::False) {
+                        let bit = i128::from(matches!(present, Formula::True));
+                        st.path_conds
+                            .push(Formula::eq(ret.clone(), LinExpr::constant(bit)));
                         return;
-                    };
+                    }
                     st.path_conds.push(Formula::Or(vec![
                         Formula::And(vec![
                             present.clone(),
-                            Formula::eq(LinExpr::var(after), length),
+                            Formula::eq(ret.clone(), LinExpr::constant(1)),
                         ]),
                         Formula::And(vec![
-                            Formula::negation(present.clone()),
-                            Formula::eq(LinExpr::var(after), grown),
+                            Formula::negation(present),
+                            Formula::eq(ret.clone(), LinExpr::constant(0)),
                         ]),
                     ]));
+                    return;
+                }
+                if matches!(operation, Insert | Remove) {
+                    let delta = if operation == Insert { 1 } else { -1 };
+                    let Some(change) = map_length_change(length, after, present.clone(), delta)
+                    else {
+                        return;
+                    };
+                    st.path_conds.push(change);
                 }
                 let previous = self.map_read(st, array.clone(), key.clone());
                 self.option_result(st, &call.sig.ret_ty, ret, present, previous);
-                if let Some(value) = arg(2).filter(|_| operation == Insert) {
+                if matches!(operation, Insert | Remove) {
+                    let (bit, value) = if operation == Remove {
+                        (0, LinExpr::var(st.fresh("$removed")))
+                    } else {
+                        let Some(value) = arg(2) else { return };
+                        (1, value)
+                    };
                     st.content.insert(
                         Column::Present.key(after),
-                        self.store(&domain, key.clone(), LinExpr::constant(1)),
+                        self.store(&domain, key.clone(), LinExpr::constant(bit)),
                     );
                     st.content
                         .insert(column.key(after), self.store(&array, key, value));
                 }
             }
         }
+    }
+
+    fn option_variants(
+        &self,
+        ty: &Type,
+    ) -> Option<(&word_ast::EnumVariantDecl, &word_ast::EnumVariantDecl)> {
+        let name = match ty {
+            Type::Enum(name) | Type::Generic { name, .. } => name,
+            _ => return None,
+        };
+        let variants = self.enums.get(name)?;
+        let some = variants.get("Some")?;
+        let none = variants.get("None")?;
+        (variants.len() == 2
+            && some.payload.is_some()
+            && none.payload.is_none()
+            && some.discriminant != none.discriminant)
+            .then_some((some, none))
     }
 
     fn option_result(
@@ -413,27 +601,22 @@ impl UnitCx<'_, '_> {
         present: Formula,
         value: LinExpr,
     ) {
-        let name = match ty {
-            Type::Enum(name) | Type::Generic { name, .. } => name,
-            _ => return,
-        };
-        let Some(variants) = self.enums.get(name) else {
-            return;
-        };
-        let (Some(some), Some(none), Some(payload)) =
-            (variants.get("Some"), variants.get("None"), payload_var(ret))
+        let (Some((some, none)), Some(payload)) = (self.option_variants(ty), payload_var(ret))
         else {
             return;
         };
         let tag = |n: i64| Formula::eq(ret.clone(), LinExpr::constant(i128::from(n)));
-        st.path_conds.push(Formula::Or(vec![
-            Formula::And(vec![
-                present.clone(),
-                tag(some.discriminant),
-                Formula::eq(payload, value),
+        let some = tag(some.discriminant);
+        let none = tag(none.discriminant);
+        let payload = Formula::eq(payload, value);
+        st.path_conds.push(match present {
+            Formula::False => none,
+            Formula::True => Formula::And(vec![some, payload]),
+            _ => Formula::Or(vec![
+                Formula::And(vec![present.clone(), some, payload]),
+                Formula::And(vec![Formula::negation(present), none]),
             ]),
-            Formula::And(vec![Formula::negation(present), tag(none.discriminant)]),
-        ]));
+        });
     }
 }
 

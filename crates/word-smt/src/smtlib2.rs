@@ -105,6 +105,63 @@ pub fn implication_script_with_logic(
     goal: &Formula,
     logic: &str,
 ) -> Option<String> {
+    implication(assumptions, goal, logic, &[])
+}
+
+pub enum Arithmetic {
+    Product,
+    Quotient { min: i128 },
+    Remainder { min: i128 },
+}
+
+pub struct Equation {
+    pub name: String,
+    pub op: Arithmetic,
+    pub lhs: LinExpr,
+    pub rhs: LinExpr,
+}
+
+impl Equation {
+    fn assertion(&self) -> String {
+        let result = symbol(&self.name);
+        let a = term(&self.lhs);
+        let b = term(&self.rhs);
+        let (min, op, negative) = match self.op {
+            Arithmetic::Product => return format!("(= {result} (* {a} {b}))"),
+            Arithmetic::Quotient { min } => (min, "div", "(xor (< a 0) (< b 0))"),
+            Arithmetic::Remainder { min } => (min, "mod", "(< a 0)"),
+        };
+        let guard = if min < 0 {
+            format!(
+                "(and (distinct b 0) (not (and (= a {}) (= b (- 1)))))",
+                integer(min)
+            )
+        } else {
+            "(distinct b 0)".into()
+        };
+        format!("(let ((a {a}) (b {b})) (=> {guard} (let ((m ({op} (ite (< a 0) (- a) a) (ite (< b 0) (- b) b)))) (= {result} (ite {negative} (- m) m)))))")
+    }
+}
+
+pub fn arithmetic_implication_script(
+    assumptions: &[Formula],
+    goal: &Formula,
+    equations: &[Equation],
+) -> Option<String> {
+    let logic = if equations.is_empty() {
+        DEFAULT_LOGIC
+    } else {
+        "QF_NIA"
+    };
+    implication(assumptions, goal, logic, equations)
+}
+
+fn implication(
+    assumptions: &[Formula],
+    goal: &Formula,
+    logic: &str,
+    equations: &[Equation],
+) -> Option<String> {
     if !valid_logic(logic) {
         return None;
     }
@@ -112,7 +169,15 @@ pub fn implication_script_with_logic(
     for a in assumptions {
         vars.extend(a.vars());
     }
+    for eq in equations {
+        vars.insert(eq.name.clone());
+        vars.extend(eq.lhs.coeffs.keys().cloned());
+        vars.extend(eq.rhs.coeffs.keys().cloned());
+    }
     let mut out = header(logic, &vars);
+    for eq in equations {
+        let _ = writeln!(out, "(assert {})", eq.assertion());
+    }
     for a in assumptions {
         let _ = writeln!(out, "(assert {})", formula(a)?);
     }

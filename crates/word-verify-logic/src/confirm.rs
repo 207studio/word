@@ -123,6 +123,83 @@ impl Terms {
         }
     }
 
+    pub fn implication_script(
+        &self,
+        facts: &Facts,
+        definitions: &crate::Definitions,
+        goal: &Formula,
+    ) -> Option<String> {
+        use word_smt::smtlib2::{arithmetic_implication_script, Arithmetic, Equation};
+
+        let mut assumptions = facts.to_vec();
+        let mut pending = goal.vars();
+        for fact in &assumptions {
+            pending.extend(fact.vars());
+        }
+        let mut seen = HashSet::new();
+        let mut equations = Vec::new();
+        while let Some(name) = pending.pop_first() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let relation = if let Some(def) = definitions.get(&name) {
+                def.clone()
+            } else {
+                let Some(Slot::Known(term)) = self.slots.get(&name) else {
+                    continue;
+                };
+                let value = LinExpr::var(&name);
+                match term {
+                    Term::Linear(rhs) if name.contains('#') => Formula::eq(value, rhs.clone()),
+                    Term::Branch(arms) => {
+                        let [(yes, a), (no, b)] = arms.as_slice() else {
+                            continue;
+                        };
+                        if yes.facts.is_some() || no.facts.is_some() {
+                            continue;
+                        }
+                        Formula::Or(vec![
+                            Formula::And(vec![
+                                yes.condition.clone(),
+                                Formula::eq(value.clone(), a.clone()),
+                            ]),
+                            Formula::And(vec![no.condition.clone(), Formula::eq(value, b.clone())]),
+                            Formula::Not(Box::new(Formula::Or(vec![
+                                yes.condition.clone(),
+                                no.condition.clone(),
+                            ]))),
+                        ])
+                    }
+                    Term::Binary { op, lhs, rhs, ty } => {
+                        let op = match op {
+                            BinOp::Mul => Arithmetic::Product,
+                            BinOp::Div => Arithmetic::Quotient {
+                                min: ty.int_bounds()?.0,
+                            },
+                            BinOp::Mod => Arithmetic::Remainder {
+                                min: ty.int_bounds()?.0,
+                            },
+                            _ => continue,
+                        };
+                        pending.extend(lhs.coeffs.keys().cloned());
+                        pending.extend(rhs.coeffs.keys().cloned());
+                        equations.push(Equation {
+                            name,
+                            op,
+                            lhs: lhs.clone(),
+                            rhs: rhs.clone(),
+                        });
+                        continue;
+                    }
+                    _ => continue,
+                }
+            };
+            pending.extend(relation.vars());
+            assumptions.push(relation);
+        }
+        arithmetic_implication_script(&assumptions, goal, &equations)
+    }
+
     pub fn lose_assumption(&mut self) {
         self.lost_assumption = true;
     }

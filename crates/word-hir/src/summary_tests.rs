@@ -300,6 +300,49 @@ fn shadowed_returned_name_does_not_exempt_the_inner_value() {
 }
 
 #[test]
+fn projected_method_receivers_preserve_effects_in_either_declaration_order() {
+    let types = "struct Cell { address: i64, tag: i64 } struct Row { cell: Cell }";
+    let method = "impl Cell {
+        fn update(view self, value: i64) eff { mem, raw_mem } {
+            mem.store_i64(self.address, 0, value);
+        }
+    }";
+    for name in ["A", "Z"] {
+        let code = format!(
+            "{types} fn {name}(view row: Row, value: i64) {{ row.cell.update(value); }} {method}"
+        );
+        let effects = summary(&code, name);
+        assert_eq!(effects.derefs_params, [0].into());
+        assert_eq!(
+            effects.derefs_param_fields[&0],
+            Some(["cell.address".into()].into())
+        );
+        assert!(effects.transitive_effects.contains("raw_mem"));
+    }
+}
+
+#[test]
+fn memory_access_composes_parameter_projections() {
+    let src = "struct Pair { a: i64, b: i64 }
+        struct Row { pair: Pair }
+        fn read(p:i64) -> i64 eff { mem, raw_mem } { let q = p; ret mem.load_i64(q, 0); }
+        fn write(v:i64, p:i64) eff { mem, raw_mem } { mem.store_i64(p, 0, v); }
+        fn both(view r:Row, v:i64) -> i64 eff { mem, raw_mem } { write(v, r.pair.a); ret read(r.pair.b); }
+        fn move_bytes(a:i64, n:i64, b:i64) eff { mem, raw_mem } { mem.move_bytes(b, 0, a, 0, n); }
+        fn indirect(p:i64) -> i64 eff { mem, raw_mem } { ret read(mem.load_i64(p,0)); }";
+    let both = summary(src, "both");
+    assert_eq!(both.derefs_params, [0].into());
+    assert_eq!(
+        both.derefs_param_fields[&0],
+        Some(["pair.a".into(), "pair.b".into()].into())
+    );
+    assert!(both.frees_params.is_empty());
+    assert_eq!(summary(src, "write").derefs_params, [1].into());
+    assert_eq!(summary(src, "move_bytes").derefs_params, [0, 2].into());
+    assert_eq!(summary(src, "indirect").memory.derefs, [0].into());
+}
+
+#[test]
 fn canonical_bytes_cover_every_field() {
     let set = || BTreeSet::from([1usize]);
     let names = || BTreeSet::from(["x".to_string()]);
@@ -308,9 +351,13 @@ fn canonical_bytes_cover_every_field() {
         |s, _, _| s.canonical_key = "k".into(),
         |s, _, _| s.ret_ro = RoReturn::Whole,
         |s, _, _| s.param_ro_writes = BTreeMap::from([(0, RoWrite::Whole)]),
+        |s, v, _| s.derefs_params = v,
+        |s, _, n| s.derefs_param_fields = BTreeMap::from([(0, Some(n))]),
+        |s, v, _| s.memory.derefs = v,
         |s, v, _| s.frees_params = v,
         |s, _, n| s.frees_param_fields = BTreeMap::from([(0, Some(n))]),
         |s, v, _| s.explicit_frees = v,
+        |s, v, _| s.opaque_inputs = v,
         |s, v, _| s.replaces_params = v,
         |s, v, _| s.param_stores = BTreeMap::from([((0, String::new()), v)]),
         |s, v, _| s.returns_params = v,
@@ -936,4 +983,92 @@ fn scoped_mutation_sources_follow_projections_and_end_at_the_arm() {
         summary(src, "update").mutates_params,
         BTreeSet::from([0, 1, 3])
     );
+}
+
+#[test]
+fn nested_drop_frees_the_handle_but_not_the_capacity() {
+    let src = "
+        struct Buf { ptr: i64, cap: i64 }
+        drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, self.cap); }
+        struct Owner { buf: Buf }
+        fn make(p: i64, n: i64) -> Owner {
+            ret Owner { buf: Buf { ptr: p, cap: n } };
+        }
+        fn run(p: i64, n: i64) -> i64 eff { mem, raw_mem } {
+            let x: Owner = make(p, n);
+            ret n;
+        }";
+    assert_eq!(frees(src, "run"), vec![0]);
+}
+
+#[test]
+fn resizing_a_returned_buffer_does_not_free_its_size() {
+    let src = "
+        struct Buf { ptr: i64, cap: i64 }
+        struct Boxed { buf: Buf }
+        fn sized(n: i64) -> Boxed eff { mem, raw_mem } {
+            ret Boxed { buf: Buf { ptr: mem.alloc(n), cap: n } };
+        }
+        fn grow(inout b: Buf) eff { mem, raw_mem } {
+            b.ptr = mem.realloc(b.ptr, b.cap, 32);
+        }
+        fn run(n: i64) -> Boxed eff { mem, raw_mem } {
+            let x = sized(n);
+            grow(x.buf);
+            ret x;
+        }";
+    assert!(frees(src, "run").is_empty());
+}
+
+#[test]
+fn indexing_keeps_the_element_handle_separate_from_index_and_length() {
+    let src = "
+        fn release(items: [i64; 2], i: i64, len: i64) eff { mem, raw_mem } {
+            mem.free(items[i], len);
+        }
+        fn through(p: i64, i: i64, len: i64) eff { mem, raw_mem } {
+            release([p, 0], i, len);
+        }";
+    assert_eq!(frees(src, "release"), [0]);
+    assert_eq!(frees(src, "through"), [0]);
+}
+
+#[test]
+fn recursive_forwarding_to_an_external_memory_stub_keeps_the_handle() {
+    let src = "
+        pub fn release(p: i64) eff { mem } {}
+        struct Handle { ptr: i64, len: i64 }
+        fn wrap(p: i64, n: i64) -> Handle { ret Handle { ptr: p, len: n }; }
+        fn visit(p: i64, n: i64) eff { mem, diverge } {
+            if n > 0 { visit(p, n - 1); ret; }
+            let h = wrap(p, n);
+            release(h.ptr);
+        }
+        fn scalar(p: i64) eff { mem, raw_mem } {
+            let q = mem.alloc(8);
+            mem.store_i64(q, 0, p);
+            release(12);
+            mem.free(q, 8);
+        }";
+    let mut program = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
+    program.functions[0].crate_name = "dep".into();
+    let summaries = compute_summaries(&program);
+    for name in ["dep::release", "visit"] {
+        let s = summaries.get_for_callee("", name).unwrap();
+        assert!(s.frees_params.is_empty(), "{name}: {s:?}");
+        assert!(s.explicit_frees.is_empty(), "{name}: {s:?}");
+        assert_eq!(s.opaque_inputs, BTreeSet::from([0]));
+        assert_eq!(s.fallback_frees(), BTreeSet::from([0]));
+    }
+    for name in ["dep::release", "scalar"] {
+        let s = summaries.get_for_callee("", name).unwrap();
+        assert!(s.frees_params.is_empty(), "{name}: {s:?}");
+        assert!(s.memory.frees.is_empty(), "{name}: {s:?}");
+        assert!(s.memory.explicit_frees.is_empty(), "{name}: {s:?}");
+    }
+    assert!(summaries
+        .get_for_callee("", "scalar")
+        .unwrap()
+        .opaque_inputs
+        .is_empty());
 }

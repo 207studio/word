@@ -14,7 +14,10 @@ mod call_runtime;
 mod call_user;
 mod carry;
 mod closures;
-pub use closures::{check_closures, checked_closure_plan, checked_closure_plan_with_policy};
+pub use closures::{
+    check_closures, checked_closure_plan, checked_closure_plan_with_options,
+    checked_closure_plan_with_policy, collect_closure_plan,
+};
 mod construct;
 mod consts;
 mod content;
@@ -154,7 +157,7 @@ pub(crate) struct Frozen<'a> {
     view: hir_view::HirView<'a>,
     /// Conservative fixed-point summary: parameter indices freed via `mem.free` inside a function.
     fn_frees_params: BTreeMap<String, BTreeSet<usize>>,
-    fn_explicit_frees: BTreeMap<String, BTreeSet<usize>>,
+    fn_fallback_frees: BTreeMap<String, BTreeSet<usize>>,
     fn_replaces_params: BTreeMap<String, BTreeSet<usize>>,
     fn_returns_params: BTreeMap<String, BTreeSet<usize>>,
     call_graph: CallGraph,
@@ -265,7 +268,7 @@ impl<'a> Verifier<'a> {
         let mut fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>> =
             BTreeMap::new();
         let mut fn_frees_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-        let mut fn_explicit_frees: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        let mut fn_fallback_frees: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut fn_replaces_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let mut fn_returns_params: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         let shapes = shapes::Shapes::default();
@@ -314,7 +317,7 @@ impl<'a> Verifier<'a> {
                 }
                 fn_writes_ro_to_param_fields.insert(key.clone(), pw_map);
                 fn_frees_params.insert(key.clone(), s.frees_params.clone());
-                fn_explicit_frees.insert(key.clone(), s.explicit_frees.clone());
+                fn_fallback_frees.insert(key.clone(), s.fallback_frees());
                 fn_replaces_params.insert(key.clone(), s.replaces_params.clone());
                 fn_returns_params.insert(key.clone(), s.returns_params.clone());
             }
@@ -343,7 +346,7 @@ impl<'a> Verifier<'a> {
                 fn_writes_ro_to_param_fields,
                 view,
                 fn_frees_params,
-                fn_explicit_frees,
+                fn_fallback_frees,
                 fn_replaces_params,
                 fn_returns_params,
                 call_graph,

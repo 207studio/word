@@ -1,0 +1,43 @@
+use std_collections::*;
+
+pub extern "C" fn bench_input(x: i64) -> i64
+    ens ret == x
+{
+    ret x;
+}
+
+fn mix(x: i64, k: i64) -> i64 {
+    let t = wrapping_add(wrapping_mul(x, 6364136223846793005), k);
+    ret t ^ (t >> 17);
+}
+
+fn make(seed: i64) -> Vec<f64>
+    req 0 <= seed && seed < 10
+    ens ret.len == 1000000
+    eff { mem }
+{
+    let v: Vec<f64> = vec_with_capacity(1000000);
+    for i in 0..1000000 inv v.len == i { v.push(((i * 7 + seed) % 13) as f64); }
+    ret v;
+}
+
+fn check(view x: Vec<f64>, view y: Vec<f64>) -> bool
+    req x.len == 1000000 && y.len == 1000000
+    eff { mem }
+{
+    for i in 1..999999 {
+        if y[i] != (x[i - 1] + 2.0 * x[i] + x[i + 1]) / 4.0 { ret false; }
+    }
+    ret true;
+}
+
+fn main() -> i64 eff { mem, io, clock } {
+    let x = make(1); let y = make(2); let state = bench_input(7);
+    let start = clock.now_ns();
+    for pass in 0..20 inv x.len == 1000000 && y.len == 1000000 {
+        for i in 1..999999 inv y.len == 1000000 { y[i] = 0.25 * x[i - 1] + 0.5 * x[i] + 0.25 * x[i + 1]; }
+    }
+    let elapsed = wrapping_sub(clock.now_ns(), start);
+    if !check(x, y) { ret 1; }
+    io.println(state); io.println(elapsed); ret 0;
+}

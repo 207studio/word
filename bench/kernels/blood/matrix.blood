@@ -1,0 +1,44 @@
+namespace bench_kernels.matrix
+
+fn make(seed: u64) -> Vec<f64> {
+    let data: Vec<f64> = Vec.new<f64>()
+    for i in 0..160000u64 {
+        data.push(((i * 7u64 + seed) & 15u64).to_f64())
+    }
+    data
+}
+
+pub fn measure(rows: bool) -> u64 {
+    let left = make(1u64.black_box())
+    let right = make(2u64.black_box())
+    let result: Vec<f64> = Vec.filled(160000u64, 0.0)
+    let a = left.view_of()
+    let b = right.view_of()
+    let c = result.view_of_mut()
+    let t0 = std.perf.now_ns()
+    if rows {
+        for i in 0..400u64 {
+            for k in 0..400u64 {
+                let x = a[i * 400u64 + k]
+                for j in 0..400u64 {
+                    c[i * 400u64 + j] = c[i * 400u64 + j] + x * b[k * 400u64 + j]
+                }
+            }
+        }
+    } else {
+        for i in 0..400u64 {
+            for j in 0..400u64 {
+                let sum: f64 = 0.0
+                for k in 0..400u64 {
+                    sum += a[i * 400u64 + k] * b[k * 400u64 + j]
+                }
+                c[i * 400u64 + j] = sum
+            }
+        }
+    }
+    let dt = std.perf.now_ns().wrapping_sub(t0)
+    for i in 0..160000u64 {
+        assert c[i] == (3000u64 * ((i * 7u64 + 2u64) & 15u64)).to_f64()
+    }
+    dt
+}

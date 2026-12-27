@@ -246,6 +246,22 @@ fn empty_invalid_and_parallel_edges_are_safe() {
 }
 
 #[test]
+fn adjacent_loop_headers_reuse_a_volatile_register_across_a_direct_exit() {
+    for head in [branch(0, 2, 3), branch(0, 3, 2)] {
+        let mut f = function(
+            &[Bool, Bool],
+            vec![jump(1), head, jump(1), branch(1, 4, 5), jump(3), ret()],
+        );
+        f.blocks[0].insts.push(constant(0, Bool));
+        f.blocks[3].insts.push(constant(1, Bool));
+        let a = crate::regalloc::allocate_with_temporaries(&f, &[], &[], &[3], |_| false);
+        assert_eq!(a.spills, 0);
+        assert_eq!(a.location(V(0)), Some(Reg(3)));
+        assert_eq!(a.location(V(1)), Some(Reg(3)));
+    }
+}
+
+#[test]
 fn sequential_loops_reuse_one_volatile_register_before_the_return() {
     let mut f = function(
         &[Bool, Bool],

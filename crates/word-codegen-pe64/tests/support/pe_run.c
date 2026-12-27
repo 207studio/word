@@ -25,6 +25,11 @@ static int64_t bits32(float v) { uint32_t b; if (v != v) return 0x7fc00000; memc
 
 static MS void k_exit(uint32_t code) { dprintf(3, "%u", code); _exit(0); }
 static MS uint64_t k_std_handle(uint32_t which) { ENTER(); return which == (uint32_t)-11 ? 1 : 2; }
+static MS uint32_t k_console_mode(uint64_t h, uint32_t *mode) {
+    ENTER();
+    *mode = 0;
+    return isatty((int)h);
+}
 static MS uint32_t k_write(uint64_t h, const void *p, uint32_t n, uint32_t *written, void *ov) {
     ENTER(); (void)ov; ssize_t w = write((int)h, p, n); if (w < 0) return 0; *written = (uint32_t)w; return 1;
 }
@@ -56,7 +61,7 @@ struct sym { const char *dll, *name; void *fn; };
 #define K(n, f) {"KERNEL32.dll", n, (void *)f}
 #define C(n, f) {"msvcrt.dll", n, (void *)f}
 static const struct sym SYMS[] = {
-    K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("WriteFile", k_write), K("VirtualAlloc", k_alloc),
+    K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("GetConsoleMode", k_console_mode), K("WriteFile", k_write), K("VirtualAlloc", k_alloc),
     K("VirtualFree", k_free), K("QueryPerformanceCounter", k_qpc), K("QueryPerformanceFrequency", k_qpf),
     C("fflush", c_fflush), C("t_i64", t_i64),
     C("t_f64", t_f64), C("t_f32", t_f32), C("t_bits64", t_bits64), C("t_bits32", t_bits32), C("g_i8", t_garbage),

@@ -1,4 +1,5 @@
 pub(crate) mod integer;
+pub(crate) mod memcopy;
 mod scalar;
 pub(crate) mod sse2;
 #[cfg(test)]

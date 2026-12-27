@@ -33,6 +33,7 @@ class Image:
     symbols: dict = field(default_factory=dict)
     calls: dict = field(default_factory=dict)
     addresses: dict = field(default_factory=dict)
+    common_sites: set = field(default_factory=set)
     bodies: dict = field(default_factory=dict)
     code_section: tuple | None = None
     virtual: int | None = None
@@ -44,7 +45,7 @@ def arm_calls(data, image, stubs=None):
         if insn >> 26 == 0x25 and pc not in image.calls:
             dest = pc + (((insn & 0x3ffffff) ^ 0x2000000) - 0x2000000) * 4
             image.calls[pc] = (stubs or {}).get(dest, dest)
-        if insn & 0x1f000000 == 0x10000000 and pc not in image.addresses:
+        if insn & 0x1f000000 == 0x10000000 and pc not in image.addresses and pc not in image.common_sites:
             immediate = ((insn >> 5 & 0x7ffff) << 2) | (insn >> 29 & 3)
             delta = (immediate ^ 0x100000) - 0x100000
             if insn >> 31:
@@ -83,6 +84,7 @@ def elf(data, arm):
         text = next(i for i, s in enumerate(sections) if string(data, strings + s[0]) == ".text")
         pos, size = sections[text][4:6]
         image = Image("elf", "object", pos, pos + size)
+        image.virtual = sum(s[5] for s in sections if s[1] == 8)
         symbols = []
         for _, ty, _, _, offset, length, link, _, _, step in sections:
             if ty == 2:
@@ -136,14 +138,21 @@ def macho(data):
         pos += size
     addr, size, start, _, rel, count, *_ = sections["__text"]
     image = Image("macho", "object" if kind == 1 else "executable", start, start + size, entry)
+    image.virtual = sum(s[1] for s in sections.values() if s[6] & 255 == 1)
     sympos, nsym, strings = symtab
     names, values = [], []
+    common = None
     for i in range(nsym):
-        idx, info, section, _, value = unpack(data, sympos + 16 * i, "IBBHQ")
+        idx, info, section, desc, value = unpack(data, sympos + 16 * i, "IBBHQ")
         name = string(data, strings + idx).removeprefix("_")
         names.append(name)
         values.append(value)
-        if info & 0xf == 1:
+        if kind == 1 and info == 1 and value:
+            check(common is None and name == "word$stdio" and section == 0 and desc == 3 << 8
+                  and value == 2 * (32768 + 24), "invalid common symbol", name)
+            common = i
+            image.virtual += value
+        elif info & 0xf == 1:
             image.imports.add(name)
         elif section and info & 0xe == 0xe and addr <= value < addr + size:
             image.symbols[name] = start + value - addr
@@ -157,12 +166,18 @@ def macho(data):
         if info >> 28 == 3:
             check(info >> 24 == 0x3d and offset + 4 not in pages, "invalid PAGE21", offset)
             pages[offset + 4] = info & 0xffffff
+            if pages[offset + 4] == common:
+                check(unpack(data, start + offset, "II") == (0x90000000, 0x91000000),
+                      "invalid common reference", offset)
+                image.common_sites.add(start + offset)
+                continue
             va, _, file, *_ = sections["__const"]
             image.addresses[start + offset] = file + values[info & 0xffffff] - va
         if info >> 28 == 4:
             check(info >> 24 == 0x4c and offset not in offsets, "invalid PAGEOFF12", offset)
             offsets[offset] = info & 0xffffff
     check(pages == offsets, "mismatched Mach-O PAGE21/PAGEOFF12", (pages, offsets))
+    check((common is not None) == bool(image.common_sites), "unreferenced common symbol", common)
     stubs = {}
     if "__stubs" in sections:
         va, length, _, _, _, _, _, first, step, _ = sections["__stubs"]

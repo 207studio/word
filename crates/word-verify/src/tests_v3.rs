@@ -170,7 +170,12 @@ fn call_results_loops_and_match_bindings_keep_width_bounds() {
         "E_INT_OVERFLOW",
     );
     ok("enum E { A(u16), B } fn f(e: E) -> i64 ens ret <= 65535 { match e { E::A(v) => { ret v } E::B => { ret 0 } } }");
-    rejects("fn f(n: u8) -> u8 { let mut: u8 = 0; let i: u8 = 0; while i < n inv i <= n dec n - i { mut = mut + 1; i = i + 1 } ret mut }", "E_INT_OVERFLOW");
+    let counted = "fn f(n: u8) -> u8 { let mut: u8 = 0; let i: u8 = 0; while i < n inv i <= n dec n - i { mut = mut + 1; i = i + 1 } ret mut }";
+    ok(counted);
+    rejects(
+        &counted.replace("mut: u8 = 0", "mut: u8 = 1"),
+        "E_INT_OVERFLOW",
+    );
 }
 
 #[test]
@@ -805,6 +810,43 @@ fn inferred_loop_bounds_include_zero_trip_and_stride() {
 }
 
 #[test]
+fn for_exit_preserves_skipped_assignments() {
+    ok("fn never() -> bool ens ret == false { let seen = false; for i in 0..0 { seen = true; } ret seen; }");
+    for exit in ["", "break;"] {
+        let source = format!(
+            "fn any(n: i64) -> bool req n >= 0 ens n > 0 || ret == false {{
+                let seen = false; for i in 0..n {{ seen = true; {exit} }} ret seen;
+            }}"
+        );
+        ok(&source);
+        rejects(&source.replace("n > 0 || ", ""), "E_POSTCOND_FAIL");
+    }
+}
+
+#[test]
+fn for_exit_preserves_guarded_quantifiers() {
+    for extra in ["", "inv s.len > 0"] {
+        ok(&format!(
+            "fn fill(inout s: Slice<i64>) ens forall j in 0..s.len => s[j] == j eff {{ mem }} {{
+                for i in 0..s.len {extra} inv forall j in 0..i => s[j] == j {{ s[i] = i; }}
+            }}"
+        ));
+    }
+    rejects(
+        "fn f(n: i64) req n >= 0 ens n > 0 { for i in 0..n inv n > 0 {} }",
+        "E_POSTCOND_FAIL",
+    );
+    rejects(
+        "fn stop(inout s: Slice<i64>) ens forall j in 0..s.len => s[j] == j eff { mem } {
+            for i in 0..s.len inv s.len > 0 inv forall j in 0..i => s[j] == j {
+                if i == 0 { break; } s[i] = i;
+            }
+        }",
+        "E_PROOF_UNKNOWN",
+    );
+}
+
+#[test]
 fn inferred_loop_progress_is_checked_on_every_backedge() {
     for body in [
         "i = i",
@@ -869,7 +911,7 @@ fn inference_uses_independent_masks_constant_steps_and_parameter_ranges() {
     ok("fn count(n: i64) -> i64 req n >= 0 ens ret == n { let i = 0; while i != n { i = i + 1 } ret i }");
     rejects(
         "fn missed() { let i = 0; while i != 5 { i = i + 2 } }",
-        "E_LOOP_NO_PROGRESS",
+        "E_LOOP_DEC_NEG",
     );
     rejects(
         "fn mutable_step() { let k = 4; let i = 0; while i < 12 { i = i + k; k = 0 } }",
@@ -1070,13 +1112,42 @@ fn range_models_shadowing_and_sequenced_calls() {
 }
 
 #[test]
+fn loop_rank_is_bounded_at_entry_and_strict_on_each_edge() {
+    let stride = |rank: &str, step: &str| {
+        format!("fn f(n: i64) req n >= 0 && n <= 100 {{ let i = 0; while i < n inv i >= 0 dec {rank} {{ {step} }} }}")
+    };
+    ok(&stride("n - i", "i += 2"));
+    ok(&stride("n - i", "i += 2; continue"));
+    rejects(&stride("-1 - i", "i += 2"), "E_LOOP_DEC_NEG");
+    rejects(&stride("n - i", "i += 0"), "E_LOOP_NO_PROGRESS");
+    rejects(&stride("n - i", "continue"), "E_LOOP_NO_PROGRESS");
+    rejects(
+        "fn f(b: bool) { let i = -1; while match b { true => { i = -2; continue; } false => i > 0 } dec i { i -= 1; } }",
+        "E_LOOP_DEC_NEG",
+    );
+    let reverse = |step: &str| {
+        format!(
+            "fn reverse(inout a: [i64; 8]) {{
+            let i = 0; let j = 7;
+            while i < j inv 0 <= i && j < 8 dec j - i {{
+                let t = a[i]; a[i] = a[j]; a[j] = t; {step}
+            }}
+        }}"
+        )
+    };
+    ok(&reverse("i += 1; j -= 1;"));
+    rejects(&reverse("i += 1; j += 1;"), "E_LOOP_NO_PROGRESS");
+}
+
+#[test]
 fn continue_proves_every_back_edge_independently() {
     let run = |branch: &str| {
         format!("fn f(b: bool) {{ let i = 5; let x = 0; while i > 0 inv x == 0 && i <= 5 dec i {{ if b {{ {branch}; continue }} i = i - 1 }} }}")
     };
     ok(&run("i = i - 1"));
     rejects(&run("i = i"), "E_LOOP_NO_PROGRESS");
-    rejects(&run("i = i - 2"), "E_LOOP_NO_PROGRESS");
+    ok(&run("i = i - 2"));
+    rejects(&run("i = i + 1"), "E_LOOP_NO_PROGRESS");
     rejects(&run("x = 1; i = i - 1"), "E_LOOP_INV_PRESERVE");
     rejects("fn f(b: bool) { let i = 4; while i > 0 inv i <= 4 dec i { match b { true => { continue } false => { i = i - 1; continue } } } }", "E_LOOP_NO_PROGRESS");
     ok("fn f() { let i = 3; while i > 0 inv i <= 3 dec i { let j = 2; while j > 0 inv j <= 2 dec j { j = j - 1; continue } i = i - 1; continue } }");

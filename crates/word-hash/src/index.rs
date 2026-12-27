@@ -36,7 +36,10 @@ impl<'a> ProgramIndex<'a> {
         Self::with_summaries(prog, Arc::clone(&hir.summaries))
     }
 
-    fn with_summaries(prog: &'a Program, summaries: Arc<word_hir::SummaryStore>) -> Self {
+    pub(crate) fn with_summaries(
+        prog: &'a Program,
+        summaries: Arc<word_hir::SummaryStore>,
+    ) -> Self {
         let mut fn_by_name: BTreeMap<String, Vec<(&'a FnDecl, String)>> = BTreeMap::new();
         for func in &prog.functions {
             let ch = contract_hash(func);

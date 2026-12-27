@@ -93,12 +93,7 @@ impl UnitCx<'_, '_> {
         }
         let element = match args {
             [item] => item.clone(),
-            [] => match name.strip_prefix(origin)?.strip_prefix("__")? {
-                "bool" => Type::Bool,
-                "i64" => Type::I64,
-                "u8" => Type::U8,
-                suffix => Type::from_contextual_numeric(suffix)?,
-            },
+            [] => return super::scalar_type(decl.instance_suffix()?),
             _ => return None,
         };
         flat_element(&element).then_some(element)

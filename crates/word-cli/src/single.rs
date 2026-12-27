@@ -10,8 +10,9 @@ use crate::link::{linked_target_program, LinkError};
 use crate::load::{self, LoadedWorkspace};
 use crate::scheduler::Scheduler;
 use crate::trust::Trust;
-use crate::ws::try_verify_workspace_crates;
 use crate::{load_source_with_imports, pipeline, LoadError};
+
+mod dependencies;
 
 pub struct Request<'a> {
     pub proof: word_verify::ProofOptions,
@@ -150,9 +151,10 @@ pub fn check_plain(
         "",
         &source_map,
         &policy,
+        &req.proof,
     )
-    .map_err(|d| rejected(vec![*d], Vec::new()))?;
-    let mut covered = pipeline::instantiated_templates(&program);
+    .map_err(|d| rejected(d, Vec::new()))?;
+    let mut covered = pipeline::instantiated_templates(&program.program);
     covered.extend(modular_verified.iter().cloned());
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
     let (unit, report) = pipeline::CheckedUnit::verify(
@@ -164,9 +166,6 @@ pub fn check_plain(
         &Scheduler::new(req.jobs).with_proof(&req.proof),
     )
     .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
-    if let Some(cache) = cache {
-        let _ = cache.save();
-    }
     let mut unit = unit
         .select(req.artifact, &source_map)
         .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
@@ -224,15 +223,13 @@ pub(crate) fn check_std(
     }
     let cache = cache_root(req.use_cache);
     let scheduler = Scheduler::new(req.jobs).with_proof(&req.proof);
-    let results =
-        try_verify_workspace_crates(&ws, &closure, req.target, &scheduler, cache.as_deref())
-            .map_err(|message| {
-                Failure::Load(LoadError::Io {
-                    file: req.file.into(),
-                    message,
-                })
-            })?
-            .results;
+    let results = dependencies::verify(&ws, &closure, req.target, &scheduler, cache.as_deref())
+        .map_err(|message| {
+            Failure::Load(LoadError::Io {
+                file: req.file.into(),
+                message,
+            })
+        })?;
     let unverified: Vec<String> = results
         .iter()
         .find(|r| r.crate_name == "root")

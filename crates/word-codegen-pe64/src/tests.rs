@@ -453,6 +453,8 @@ fn test_complex_program_and_conditional_imports() {
                 "WriteFile".to_string(),
                 "VirtualAlloc".to_string(),
                 "VirtualFree".to_string(),
+                "GetLastError".to_string(),
+                "GetConsoleMode".to_string(),
             ]
         )]
     );

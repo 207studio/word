@@ -161,7 +161,7 @@ impl UnitCx<'_, '_> {
         for (e, before) in &audit.measures {
             let goal = Formula::ge(before.clone(), LinExpr::constant(0));
             if cx.prove(&st.path_conds, &goal).is_err() {
-                self.replay_error(f, &audit.span, &format!("{} >= 0", e.to_source()));
+                self.replay_error(f, &audit.span, &format!("dec {}", e.to_source()));
             }
         }
         audit.guard_checked.set(true);
@@ -185,11 +185,15 @@ impl UnitCx<'_, '_> {
             let proved = cx
                 .expr_to_lin(e, &view, &HashMap::new())
                 .is_some_and(|after| {
-                    let goal = Formula::And(vec![
-                        Formula::lt(after.clone(), before.clone()),
-                        Formula::ge(after, LinExpr::constant(0)),
-                    ]);
-                    cx.prove(&st.path_conds, &goal).is_ok()
+                    let strict = Formula::lt(after, before.clone());
+                    cx.prove(&st.path_conds, &strict).is_ok()
+                        && (audit.guard_checked.get()
+                            || cx
+                                .prove(
+                                    &st.path_conds,
+                                    &Formula::ge(before.clone(), LinExpr::constant(0)),
+                                )
+                                .is_ok())
                 });
             if !proved {
                 self.replay_error(f, &audit.span, &format!("dec {}", e.to_source()));

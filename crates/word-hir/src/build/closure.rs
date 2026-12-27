@@ -109,6 +109,16 @@ pub fn plan_closures_with_effects(
     program: &Program,
     callee_effects: &CalleeEffects<'_>,
 ) -> Result<Elaboration, String> {
+    let mut issues = Vec::new();
+    let plans = collect_closure_plans(program, callee_effects, &mut issues);
+    issues.into_iter().next().map_or(Ok(plans), Err)
+}
+
+pub fn collect_closure_plans(
+    program: &Program,
+    callee_effects: &CalleeEffects<'_>,
+    issues: &mut Vec<String>,
+) -> Elaboration {
     let mut out = Elaboration::default();
     let sites = program
         .functions
@@ -117,7 +127,7 @@ pub fn plan_closures_with_effects(
         .filter_map(|(i, f)| sites::present(&f.body).then_some(i))
         .collect::<Vec<_>>();
     if sites.is_empty() {
-        return Ok(out);
+        return out;
     }
     let mut errors = Vec::new();
     let mut env = Env::declare(
@@ -147,12 +157,12 @@ pub fn plan_closures_with_effects(
             next: 0,
         }));
         builder.block(&f.body, None);
-        if let Some(err) = builder
+        for err in builder
             .errors
             .into_iter()
-            .find(|e| e.code == "E_CLOSURE_INFER" || e.code.starts_with("E_PROOF"))
+            .filter(|e| e.code == "E_CLOSURE_INFER" || e.code.starts_with("E_PROOF"))
         {
-            return Err(format!(
+            issues.push(format!(
                 "line {}:{}: {}: {} in {} [file_id={}]",
                 err.span.line,
                 err.span.col,
@@ -165,7 +175,7 @@ pub fn plan_closures_with_effects(
     }
     out.applies
         .sort_by_key(|a| (a.origin.file_id, a.origin.line, a.origin.col));
-    Ok(out)
+    out
 }
 
 fn callable<'a>(bounds: &'a [(String, Vec<Bound>)], ty: &HirTy) -> Option<&'a CallableBound> {

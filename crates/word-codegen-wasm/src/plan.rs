@@ -100,6 +100,14 @@ impl Body {
         write_uleb(self, index);
     }
 
+    pub fn memory_copy(&mut self) {
+        self.memory(&[0xfc, 0x0a, 0, 0]);
+    }
+
+    pub fn memory_fill(&mut self) {
+        self.memory(&[0xfc, 0x0b, 0]);
+    }
+
     pub fn memory(&mut self, bytes: &[u8]) {
         self.reference(Reference::Memory);
         self.extend_from_slice(bytes);

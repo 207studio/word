@@ -98,7 +98,7 @@ pub fn run_parallel_op(
     agent_fmt: bool,
 ) {
     let t0 = Instant::now();
-    let target = link::host_target().unwrap_or("linux-x64");
+    let target = link::default_target();
     let load = |file| {
         load::declarations(file, target, None).unwrap_or_else(|e| handle_load_error(e, agent_fmt))
     };

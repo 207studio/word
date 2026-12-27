@@ -5,6 +5,7 @@ use word_ast::{
 };
 
 use crate::mono::{Mono, MonoPlan, MonoSeeds, PlanMode};
+use std::collections::BTreeSet;
 
 pub fn elaborate_program(program: &Program) -> Result<Program, String> {
     elaborate_program_with(program, word_hir::plan_closures)
@@ -54,6 +55,48 @@ pub fn plan_with(
     mode: PlanMode,
     closures: impl FnOnce(&Program) -> Result<word_hir::Elaboration, String>,
 ) -> Result<MonoPlan, String> {
+    expand_plan(
+        program,
+        seeds,
+        mode,
+        |resolved, _| closures(resolved),
+        None,
+        None,
+    )
+}
+
+pub fn diagnose_program(
+    program: &Program,
+    closures: impl FnOnce(&Program, &mut Vec<String>) -> word_hir::Elaboration,
+) -> (Option<Program>, Vec<String>, BTreeSet<String>) {
+    let mut issues = Vec::new();
+    let mut dropped_returns = BTreeSet::new();
+    let result = expand_plan(
+        program,
+        &MonoSeeds::default(),
+        PlanMode::Check,
+        |resolved, issues| Ok(closures(resolved, issues)),
+        Some(&mut issues),
+        Some(&mut dropped_returns),
+    );
+    let program = match result {
+        Ok(plan) => Some(plan.program),
+        Err(issue) => {
+            issues.push(issue);
+            None
+        }
+    };
+    (program, issues, dropped_returns)
+}
+
+fn expand_plan(
+    program: &Program,
+    seeds: &MonoSeeds,
+    mode: PlanMode,
+    closures: impl FnOnce(&Program, &mut Vec<String>) -> Result<word_hir::Elaboration, String>,
+    mut issues: Option<&mut Vec<String>>,
+    dropped_returns: Option<&mut BTreeSet<String>>,
+) -> Result<MonoPlan, String> {
     let mut resolved = program.clone();
     word_surface::resolve_names_and_defaults(&mut resolved)?;
     let rewrite = resolved.has_generics();
@@ -64,13 +107,16 @@ pub fn plan_with(
         });
     }
     let plans = if rewrite {
-        closures(&resolved)?
+        closures(&resolved, issues.as_deref_mut().unwrap_or(&mut Vec::new()))?
     } else {
         Default::default()
     };
     plans.bind_closure_paths(&mut resolved)?;
     let builtins = builtin_os_result_enums();
-    let (mut result, origins) = Mono::new(&resolved, &builtins, plans).run(seeds, mode, rewrite)?;
+    let mut mono = Mono::new(&resolved, &builtins, plans);
+    mono.issues = issues;
+    mono.dropped_returns = dropped_returns;
+    let (mut result, origins) = mono.run(seeds, mode, rewrite)?;
     if word_surface::program_has_control_exprs(&result.program) {
         let expansions = expansions(&resolved, &result.program, &origins)?;
         expand(&mut result.program, expansions)?;

@@ -147,7 +147,7 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     let mut pinned = debug;
     let mut indexed_writes = false;
     if !func.slots.is_empty() {
-        changed |= promote::fold_addresses(func, &cfg);
+        changed |= promote::fold_addresses(func, &cfg, stable && !debug);
         let slots = analyze_slots(func);
         pinned |= slots.crosses_boundary;
         indexed_writes = slots.indexed_writes;
@@ -613,6 +613,7 @@ fn simplify_binop(
 fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
     let mut const_map = collect_consts(func);
     let mut float_map = collect_float_consts(func);
+    let mut comparisons = vec![false; func.value_types.len()];
     let mut alias: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut changed = false;
 
@@ -721,7 +722,18 @@ fn fold_and_simplify_func(func: &mut IrFunc) -> bool {
                         }
                     }
 
-                    if let Some(simp) = simplify_binop(op, lhs, rhs, lc, rc) {
+                    use IrBinOp::{Eq, Ge, Gt, Le, Lt, Ne};
+                    comparisons[dst.0 as usize] = matches!(op, Eq | Ne | Lt | Le | Gt | Ge);
+                    let identity = match (op, lc, rc) {
+                        (Eq, _, Some(1)) | (Ne, _, Some(0)) => Some(lhs),
+                        (Eq, Some(1), _) | (Ne, Some(0), _) => Some(rhs),
+                        _ => None,
+                    };
+                    let simp = identity
+                        .filter(|v| comparisons[v.0 as usize])
+                        .map(AlgebraicSimplification::Alias)
+                        .or_else(|| simplify_binop(op, lhs, rhs, lc, rc));
+                    if let Some(simp) = simp {
                         match simp {
                             AlgebraicSimplification::Alias(target) => {
                                 let target = resolve_alias(&alias, target);
@@ -1367,39 +1379,36 @@ fn is_removable(inst: &Inst) -> bool {
 }
 
 fn eliminate_dead_pure_insts(func: &mut IrFunc) -> bool {
-    let mut any_removed = false;
-
-    loop {
-        let mut used: BTreeSet<ValueId> = BTreeSet::new();
-        for block in &func.blocks {
-            for inst in &block.insts {
-                for u in inst.uses() {
-                    used.insert(u);
+    let mut producers = vec![None; func.value_types.len()];
+    let mut live = vec![false; func.value_types.len()];
+    let mut pending = Vec::new();
+    for block in &func.blocks {
+        pending.extend(block.term.uses());
+        for inst in &block.insts {
+            if is_removable(inst) {
+                for dst in inst.defs() {
+                    producers[dst.0 as usize] = Some(inst);
                 }
-            }
-            for u in block.term.uses() {
-                used.insert(u);
-            }
-        }
-
-        let mut iter_removed = false;
-        for block in &mut func.blocks {
-            let orig_len = block.insts.len();
-            block
-                .insts
-                .retain(|inst| !is_removable(inst) || inst.defs().iter().any(|d| used.contains(d)));
-            if block.insts.len() != orig_len {
-                iter_removed = true;
+            } else {
+                pending.extend(inst.uses());
             }
         }
-
-        if !iter_removed {
-            break;
-        }
-        any_removed = true;
     }
-
-    any_removed
+    while let Some(ValueId(id)) = pending.pop() {
+        if let Some(inst) = producers[id as usize].take() {
+            live[id as usize] = true;
+            pending.extend(inst.uses());
+        }
+    }
+    let mut changed = false;
+    for block in &mut func.blocks {
+        let before = block.insts.len();
+        block
+            .insts
+            .retain(|inst| !is_removable(inst) || inst.defs().iter().any(|d| live[d.0 as usize]));
+        changed |= before != block.insts.len();
+    }
+    changed
 }
 
 fn detect_leaf_const_ret(func: &IrFunc) -> Option<i64> {
@@ -1441,7 +1450,7 @@ pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModu
     check("inlining", &module);
     for func in &mut module.functions {
         prune_unreachable_blocks(func);
-        promote::fold_addresses(func, &ControlFlow::new(func));
+        promote::fold_addresses(func, &ControlFlow::new(func), stable);
         let slots = analyze_slots(func);
         if !slots.crosses_boundary {
             let compact = !slots.indexed_writes;

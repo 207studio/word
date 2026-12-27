@@ -786,13 +786,13 @@ impl<'a> FnLowerCtx<'a> {
             int_op(op)?
         };
         let res_ty = if compare { IrType::Bool } else { operand };
-        if self.checked_site(expr, word_hir::RuntimeCheck::Arithmetic) {
+        if let Some(guard) = self.checked_site(expr, word_hir::RuntimeCheck::Arithmetic) {
             if !shift {
-                return self.checked_op(ir_op, lv, rv, operand);
+                return self.checked_op(&guard, ir_op, lv, rv, operand);
             }
             let amount = self.coerce_to_i64(rv)?;
             let width = self.emit_const_int(i64::from(operand.bits()), IrType::I64);
-            self.guard_index_value(amount, width);
+            self.guard_index_value(&guard, amount, width);
         }
         let out = self.emit_binop(ir_op, lv, rv, res_ty);
         let renormalise = is_narrow(operand) && op == BinOp::Shl;
@@ -1209,9 +1209,9 @@ impl<'a> FnLowerCtx<'a> {
         if let Type::Array(_, n) = binding.ty {
             self.guard_array_index(index, idx_val, n);
         } else if matches!(binding.ty, Type::Slice(_)) {
-            if self.checked_site(index, word_hir::RuntimeCheck::Index) {
+            if let Some(guard) = self.checked_site(index, word_hir::RuntimeCheck::Index) {
                 let len = self.emit_load(base_ptr, 8, MemWidth::I64, IrType::I64);
-                self.guard_index_value(idx_val, len);
+                self.guard_index_value(&guard, idx_val, len);
             }
             base_ptr = self.emit_load(base_ptr, 0, MemWidth::I64, IrType::Ptr);
         }

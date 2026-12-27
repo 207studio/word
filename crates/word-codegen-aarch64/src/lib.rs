@@ -121,6 +121,7 @@ pub struct Arm64Artifact {
     pub exports: BTreeMap<String, usize>,
     pub rodata_relocs: Vec<Arm64Reloc>,
     pub extern_relocs: Vec<Arm64ExternReloc>,
+    pub stdio_relocs: Vec<(usize, u32)>,
 }
 
 #[derive(Default)]
@@ -213,6 +214,7 @@ struct CodegenAArch64 {
     call_fixups: Vec<(usize, String)>,
     extern_relocs: Vec<Arm64ExternReloc>,
     apple_abi: bool,
+    libsystem_stdout: Option<word_ir::FuncId>,
     addr_fixups: Vec<(usize, u32, String)>,
     runtime_needed: BTreeSet<&'static str>,
     libsystem: BTreeSet<&'static str>,
@@ -238,6 +240,7 @@ fn apple_artifact(
     module: &IrModule,
     platform: macho64::ApplePlatform,
 ) -> Result<Arm64Artifact, String> {
+    let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::LibSystem)?;
     finish_apple_artifact(module, apple_codegen(module, platform)?)
 }
 
@@ -273,6 +276,25 @@ fn apple_codegen(
 
     let mut cg = CodegenAArch64::new();
     cg.apple_abi = true;
+    cg.libsystem_stdout = module.entry.filter(|_| {
+        module
+            .functions
+            .iter()
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .any(|i| match i {
+                Inst::Intrinsic {
+                    kind: IntrinsicKind::IoPrintI64,
+                    ..
+                } => true,
+                Inst::Intrinsic {
+                    kind: IntrinsicKind::IoWrite | IntrinsicKind::IoPrintln,
+                    args,
+                    ..
+                } => args.len() == 1,
+                _ => false,
+            })
+    });
     cg.limit_thread_frames(module);
     for func in &module.functions {
         cg.compile_fn(func, module, true)?;
@@ -320,6 +342,7 @@ fn finish_apple_artifact(module: &IrModule, cg: CodegenAArch64) -> Result<Arm64A
         exports,
         rodata_relocs: cg.rodata_relocs,
         extern_relocs: cg.extern_relocs,
+        stdio_relocs: cg.bss_relocs,
     })
 }
 
@@ -375,6 +398,7 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
         }
     }
 
+    let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::Posix)?;
     let needs = RuntimeNeeds::scan(module);
     let mut cg = CodegenAArch64::new();
     cg.limit_thread_frames(module);
@@ -427,7 +451,8 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
     cg.patch_calls()?;
     cg.patch_func_addrs()?;
 
-    let phdr_count: u64 = if needs.os_rsp { 3 } else { 2 };
+    let stdio = module.uses_intrinsic(IntrinsicKind::IoState);
+    let phdr_count: u64 = if needs.os_rsp || stdio { 3 } else { 2 };
     let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
     let code_len = cg.code.len();
     let payload_len = code_len + cg.rodata.len();
@@ -440,7 +465,14 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
     payload.extend_from_slice(&cg.code);
     payload.extend_from_slice(&cg.rodata);
 
-    let bytes = wrap_elf64_arm64_pie_wx(&payload, needs.os_rsp, bss_vaddr);
+    let bss_size = if stdio {
+        u64::from(word_ir::stdio::STATE_BYTES) + 16
+    } else if needs.os_rsp {
+        4096
+    } else {
+        0
+    };
+    let bytes = wrap_elf64_arm64_pie_wx(&payload, bss_size, bss_vaddr);
     if let Some(plan) = cg.runtime_plan(module, header_size as usize) {
         word_ir::live::publish(plan);
     }
@@ -492,6 +524,7 @@ impl CodegenAArch64 {
             call_fixups: Vec::new(),
             extern_relocs: Vec::new(),
             apple_abi: false,
+            libsystem_stdout: None,
             addr_fixups: Vec::new(),
             runtime_needed: BTreeSet::new(),
             libsystem: BTreeSet::new(),
@@ -506,7 +539,8 @@ impl CodegenAArch64 {
     }
 }
 
-fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Vec<u8> {
+fn wrap_elf64_arm64_pie_wx(payload: &[u8], bss_size: u64, bss_vaddr: u64) -> Vec<u8> {
+    let with_bss = bss_size > 0;
     let phdr_count: u64 = if with_bss { 3 } else { 2 };
     let header_size = EHDR_SIZE + PHDR_SIZE * phdr_count;
     let total_size = header_size + payload.len() as u64;
@@ -543,7 +577,7 @@ fn wrap_elf64_arm64_pie_wx(payload: &[u8], with_bss: bool, bss_vaddr: u64) -> Ve
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&bss_vaddr.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
-        out.extend_from_slice(&0x1000u64.to_le_bytes());
+        out.extend_from_slice(&bss_size.to_le_bytes());
         out.extend_from_slice(&0x10000u64.to_le_bytes());
     }
 

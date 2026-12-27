@@ -18,7 +18,7 @@ mod sealed;
 mod semantic;
 mod stmt;
 
-pub use abi::{cap_policy_hash, crate_abi_hash};
+pub use abi::{cap_policy_hash, crate_abi_hash, WorkspaceAbi};
 pub use builtins::is_builtin_callee;
 pub use cache::{CrateProofCache, ProofCache, DOMAIN_PROOF};
 pub use contract::{contract_hash, extern_contract_hash};

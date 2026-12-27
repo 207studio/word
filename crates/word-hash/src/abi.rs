@@ -7,8 +7,9 @@ use crate::decls::{
     hash_const_decl, hash_enum_decl, hash_iface_decl, hash_iface_impl_decl, hash_resource_decl,
     hash_struct_decl, hash_type_alias,
 };
-use crate::expand::{expand_and_hash_symbol_refs, Closure};
+use crate::expand::Closure;
 use crate::hasher::DomainHasher;
+use crate::index::ProgramIndex;
 use crate::refs::{
     collect_expr_refs, collect_extern_sig_refs, collect_fn_sig_refs, collect_iface_refs,
     collect_type_bound_refs, collect_type_refs, SymbolRefs,
@@ -39,26 +40,46 @@ pub(crate) fn belongs_to_crate(item_crate: &str, crate_name: &str) -> bool {
     item_crate.is_empty() || item_crate == crate_name
 }
 
-/// Computes the public ABI Merkle root for a crate in a mega-repo workspace.
-///
-/// Hashes ONLY:
-/// - `crate_name`
-/// - `cap_policy_hash(allowed_effects)`
-/// - `dep_abi_hashes` in deterministic `BTreeMap` order
-/// - `pub` functions' contracts (bodies only for generic templates, which downstream crates
-///   instantiate), and `pub extern` signatures
-/// - `DropDecl` effects of exposed types (bodies only when the drop is generic)
-/// - `pub` structs (with field types & defaults), `pub` enums (with explicit discriminants),
-///   `pub` resources, `pub` consts, and `pub` type aliases in deterministic `BTreeMap` order.
-///
-/// Editing a non-generic function body without changing its contract does not change
-/// `crate_abi_hash`, unless the body belongs to a generic drop of an exposed type.
 pub fn crate_abi_hash(
     crate_name: &str,
     prog: &Program,
     dep_abi_hashes: &BTreeMap<String, String>,
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> String {
+    WorkspaceAbi::default().hash(crate_name, prog, dep_abi_hashes, allowed_effects)
+}
+
+#[derive(Default)]
+pub struct WorkspaceAbi {
+    imported: BTreeMap<String, word_hir::FnSummary>,
+}
+
+impl WorkspaceAbi {
+    pub fn hash(
+        &mut self,
+        crate_name: &str,
+        prog: &Program,
+        dep_abi_hashes: &BTreeMap<String, String>,
+        allowed_effects: Option<&BTreeSet<String>>,
+    ) -> String {
+        let summaries = word_hir::SummaryStore::with_imports(prog, crate_name, &self.imported);
+        for (key, summary) in &summaries.by_key {
+            self.imported
+                .entry(key.clone())
+                .or_insert_with(|| summary.clone());
+        }
+        let index = ProgramIndex::with_summaries(prog, summaries.into());
+        hash_index(crate_name, &index, dep_abi_hashes, allowed_effects)
+    }
+}
+
+fn hash_index(
+    crate_name: &str,
+    index: &ProgramIndex<'_>,
+    dep_abi_hashes: &BTreeMap<String, String>,
+    allowed_effects: Option<&BTreeSet<String>>,
+) -> String {
+    let prog = index.program;
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag("CRATE_ABI");
     h.write_str(crate_name);
@@ -78,7 +99,6 @@ pub fn crate_abi_hash(
     let mut abi_refs = SymbolRefs::default();
     let empty_env = HashMap::new();
 
-    // pub functions (contracts only, never bodies)
     let mut pub_fns: BTreeMap<&str, Vec<&FnDecl>> = BTreeMap::new();
     for f in &prog.functions {
         if f.is_pub && belongs_to_crate(&f.crate_name, crate_name) {
@@ -93,6 +113,16 @@ pub fn crate_abi_hash(
         h.write_u64(fns.len() as u64);
         for f in fns {
             h.write_str(&contract_hash(f));
+            if let Some(summary) = index.summaries.get_for_callee(&f.crate_name, name) {
+                if !summary.derefs_params.is_empty()
+                    || !summary.frees_params.is_empty()
+                    || !summary.memory.derefs.is_empty()
+                    || !summary.memory.frees.is_empty()
+                {
+                    h.write_tag("MEMORY_ACCESS");
+                    h.write_bytes(&summary.access_bytes());
+                }
+            }
             if !f.type_params.is_empty() {
                 h.write_str(&fn_body_hash(f, &mut abi_refs));
             }
@@ -270,7 +300,7 @@ pub fn crate_abi_hash(
     }
 
     h.write_tag("ABI_TRANSITIVE_REFS");
-    expand_and_hash_symbol_refs(prog, &mut h, &mut abi_refs, Closure::Abi);
+    index.expand_and_hash(&mut h, &mut abi_refs, Closure::Abi);
 
     h.finish_hex()
 }

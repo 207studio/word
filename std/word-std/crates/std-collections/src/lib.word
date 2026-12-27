@@ -741,32 +741,7 @@ pub fn map_find<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.
     ret map_probe(m, k, k.hash(), false);
 }
 
-fn map_entry_index<K: Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.len}
-    eff { mem }
-{
-    let i = 0;
-    while i < m.table.init
-    {
-        if k.eq(tablebuf_key(m.table, i)) { ret i; }
-        i = i + 1;
-    }
-    ret -1;
-}
-
 pub fn map_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
-    ens m.len == old(m.len) || m.len == old(m.len) + 1
-    eff { mem }
-{
-    let i = map_entry_index(m, k);
-    if i >= 0 {
-        let previous: V = tablebuf_replace(m.table, i, val);
-        ret Option::Some(previous);
-    }
-    map_grow_and_append(m, k.hash(), k, val);
-    ret Option::None;
-}
-
-fn map_insert_indexed<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
@@ -802,17 +777,6 @@ fn map_grow_and_append<K: Hash + Eq, V>(inout m: HashMap<K, V>, h: i64, own k: K
 }
 
 pub fn map_get<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
-    eff { mem }
-{
-    let i = map_entry_index(m, k);
-    if i < 0 {
-        ret Option::None;
-    }
-    let value: V = tablebuf_get(m.table, i);
-    ret Option::Some(value);
-}
-
-fn map_get_indexed<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
     eff { mem }
 {
     let i = map_find(m, k);
@@ -928,13 +892,13 @@ pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert_indexed(m, k, val);
+    ret map_insert(m, k, val);
 }
 
 pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
     eff { mem }
 {
-    ret map_get_indexed(m, k);
+    ret map_get(m, k);
 }
 
 pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
@@ -961,13 +925,13 @@ pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert_indexed(m, k, val);
+    ret map_insert(m, k, val);
 }
 
 pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
     eff { mem }
 {
-    ret map_get_indexed(m, k);
+    ret map_get(m, k);
 }
 
 pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
@@ -994,7 +958,7 @@ pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V)
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert_indexed(m, k, val);
+    ret map_insert(m, k, val);
 }
 
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
@@ -1153,12 +1117,11 @@ fn vec_heap<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, 
     }
 }
 
-fn vec_median<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: Vec<T>, lo: i64, last: i64, view compare: F) -> i64
-    req 0 <= lo && lo < last && last < xs.len
+fn vec_median<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: Vec<T>, lo: i64, mid: i64, last: i64, view compare: F) -> i64
+    req 0 <= lo && lo <= mid && mid <= last && last < xs.len
     ens lo <= ret && ret <= last
     eff { mem }
 {
-    let mid = (lo + last) / 2;
     if compare(vec_at(xs, lo), vec_at(xs, mid)) == Ordering::Less {
         if compare(vec_at(xs, mid), vec_at(xs, last)) == Ordering::Less { ret mid; }
         if compare(vec_at(xs, lo), vec_at(xs, last)) == Ordering::Less { ret last; }
@@ -1167,6 +1130,21 @@ fn vec_median<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: Vec<T>,
     if compare(vec_at(xs, lo), vec_at(xs, last)) == Ordering::Less { ret lo; }
     if compare(vec_at(xs, mid), vec_at(xs, last)) == Ordering::Less { ret last; }
     ret mid;
+}
+
+fn vec_pivot<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: Vec<T>, lo: i64, last: i64, view compare: F) -> i64
+    req 0 <= lo && lo < last && last < xs.len
+    ens lo <= ret && ret <= last
+    eff { mem }
+{
+    if last - lo < 128 {
+        ret vec_median(xs, lo, (lo + last) / 2, last, compare);
+    }
+    let step = (last - lo) / 9;
+    let a = vec_median(xs, lo, lo + step, lo + 2 * step, compare);
+    let b = vec_median(xs, lo + 3 * step, lo + 4 * step, lo + 5 * step, compare);
+    let c = vec_median(xs, lo + 6 * step, lo + 7 * step, lo + 8 * step, compare);
+    ret vec_median(xs, a, b, c, compare);
 }
 
 fn vec_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, lo: i64, hi: i64, view compare: F)
@@ -1210,17 +1188,15 @@ fn vec_split<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>,
         ret SortSplit { left: lo, right: hi };
     }
     let last = hi - 1;
-    let median = vec_median(xs, lo, last, compare);
+    let median = vec_pivot(xs, lo, last, compare);
     if median < last { vec_swap(xs, median, last); }
-    let equal = lo > 0 && compare(rawbuf_at(xs.buf, lo - 1), rawbuf_at(xs.buf, last)) == Ordering::Equal;
-    let selected = Ordering::Less;
-    if equal { selected = Ordering::Equal; }
     let cut = lo;
     while cut < last
         inv lo <= cut && cut <= last && last < n && n == xs.len && capacity <= xs.cap
         dec last - cut
     {
-        if compare(rawbuf_at(xs.buf, cut), rawbuf_at(xs.buf, last)) != selected { break; }
+        let order = compare(rawbuf_at(xs.buf, cut), rawbuf_at(xs.buf, last));
+        if order != Ordering::Less { break; }
         cut = cut + 1;
     }
     let i = cut + 1;
@@ -1228,14 +1204,31 @@ fn vec_split<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>,
         inv lo <= cut && cut < i && i <= hi && last < n && n == xs.len && capacity <= xs.cap
         dec last - i
     {
-        let advance = (compare(rawbuf_at(xs.buf, i), rawbuf_at(xs.buf, last)) == selected) as i64;
+        let order = compare(rawbuf_at(xs.buf, i), rawbuf_at(xs.buf, last));
+        let advance = (order == Ordering::Less) as i64;
         vec_swap(xs, cut, i);
         cut = cut + advance;
         i = i + 1;
     }
     if cut < last { vec_swap(xs, cut, last); }
-    if equal { ret SortSplit { left: lo, right: cut + 1 }; }
-    ret SortSplit { left: cut, right: cut + 1 };
+    let right = cut + 1;
+    if right == hi { ret SortSplit { left: cut, right: right }; }
+    let equal = (compare(rawbuf_at(xs.buf, right), rawbuf_at(xs.buf, cut)) == Ordering::Equal) as i64;
+    let gather = ((cut == lo) as i64) | equal;
+    if gather == 0 { ret SortSplit { left: cut, right: right }; }
+    let j = right + 1;
+    right = right + equal;
+    while j < hi
+        inv lo <= cut && cut < right && right <= j && j <= hi && hi <= n && n == xs.len && capacity <= xs.cap
+        dec hi - j
+    {
+        if compare(rawbuf_at(xs.buf, j), rawbuf_at(xs.buf, cut)) == Ordering::Equal {
+            if right < j { vec_swap(xs, right, j); }
+            right = right + 1;
+        }
+        j = j + 1;
+    }
+    ret SortSplit { left: cut, right: right };
 }
 
 fn number_swap<T: Copy>(inout xs: RawBuf<T>, a: i64, b: i64)
@@ -1304,12 +1297,11 @@ fn number_heap<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64)
     }
 }
 
-fn number_median<T: Copy>(view xs: RawBuf<T>, lo: i64, last: i64) -> i64
-    req 0 <= lo && lo < last && last < xs.len
+fn number_median<T: Copy>(view xs: RawBuf<T>, lo: i64, mid: i64, last: i64) -> i64
+    req 0 <= lo && lo <= mid && mid <= last && last < xs.len
     ens lo <= ret && ret <= last
     eff { mem }
 {
-    let mid = (lo + last) / 2;
     let a = rawbuf_get(xs, lo);
     let b = rawbuf_get(xs, mid);
     let c = rawbuf_get(xs, last);
@@ -1321,6 +1313,21 @@ fn number_median<T: Copy>(view xs: RawBuf<T>, lo: i64, last: i64) -> i64
     if a < c { ret lo; }
     if b < c { ret last; }
     ret mid;
+}
+
+fn number_pivot<T: Copy>(view xs: RawBuf<T>, lo: i64, last: i64) -> i64
+    req 0 <= lo && lo < last && last < xs.len
+    ens lo <= ret && ret <= last
+    eff { mem }
+{
+    if last - lo < 128 {
+        ret number_median(xs, lo, (lo + last) / 2, last);
+    }
+    let step = (last - lo) / 9;
+    let a = number_median(xs, lo, lo + step, lo + 2 * step);
+    let b = number_median(xs, lo + 3 * step, lo + 4 * step, lo + 5 * step);
+    let c = number_median(xs, lo + 6 * step, lo + 7 * step, lo + 8 * step);
+    ret number_median(xs, a, b, c);
 }
 
 fn number_split<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64, depth: i64) -> SortSplit
@@ -1335,7 +1342,7 @@ fn number_split<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64, depth: i64) -> S
         ret SortSplit { left: lo, right: hi };
     }
     let last = hi - 1;
-    let median = number_median(xs, lo, last);
+    let median = number_pivot(xs, lo, last);
     number_swap(xs, median, last);
     let pivot = rawbuf_get(xs, last);
     ghost let before: Seq<T> = seq_view(xs);
@@ -1343,32 +1350,36 @@ fn number_split<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64, depth: i64) -> S
     let capacity = xs.cap;
     let cut = lo;
     let i = lo;
-    if lo > 0 && rawbuf_get(xs, lo - 1) == pivot {
-        while i < last
-            inv lo <= cut && cut <= i && i <= last && last < n && n == xs.len && capacity == xs.capacity
-            inv perm(xs, before)
-            dec last - i
-        {
-            let advance = (rawbuf_get(xs, i) == pivot) as i64;
-            number_swap(xs, cut, i);
-            cut = cut + advance;
-            i = i + 1;
-        }
-        number_swap(xs, cut, last);
-        ret SortSplit { left: lo, right: cut + 1 };
-    }
     while i < last
         inv lo <= cut && cut <= i && i <= last && last < n && n == xs.len && capacity == xs.capacity
         inv perm(xs, before)
         dec last - i
     {
-        let advance = (rawbuf_get(xs, i) < pivot) as i64;
+        let value = rawbuf_get(xs, i);
+        let advance = (value < pivot) as i64;
         number_swap(xs, cut, i);
         cut = cut + advance;
         i = i + 1;
     }
     number_swap(xs, cut, last);
-    ret SortSplit { left: cut, right: cut + 1 };
+    let right = cut + 1;
+    if right == hi { ret SortSplit { left: cut, right: right }; }
+    let equal = (rawbuf_get(xs, right) == pivot) as i64;
+    let gather = ((cut == lo) as i64) | equal;
+    if gather == 0 { ret SortSplit { left: cut, right: right }; }
+    let j = right + 1;
+    right = right + equal;
+    while j < hi
+        inv lo <= cut && cut < right && right <= j && j <= hi && hi <= n && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec hi - j
+    {
+        let advance = (rawbuf_get(xs, j) == pivot) as i64;
+        number_swap(xs, right, j);
+        right = right + advance;
+        j = j + 1;
+    }
+    ret SortSplit { left: cut, right: right };
 }
 
 fn number_intro<T: Copy>(inout xs: RawBuf<T>)

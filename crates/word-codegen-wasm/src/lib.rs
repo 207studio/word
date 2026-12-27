@@ -55,11 +55,7 @@ struct FnLayout {
     sret_local: Option<u32>,
     fp_local: Option<u32>,
     pc_local: Option<u32>,
-    mem_dst_local: Option<u32>,
-    mem_src_local: Option<u32>,
-    mem_idx_local: Option<u32>,
     extra_i64_count: u32,
-    extra_i32_count: u32,
     slot_offsets: Vec<i32>,
     frame_bytes: i32,
     is_single_block: bool,
@@ -96,22 +92,15 @@ impl FnLayout {
 
         let mut needed_vals = vec![false; func.value_types.len()];
         let mut used_slots = vec![false; func.slots.len()];
-        let mut has_memcopy = false;
-        let mut has_memzero = false;
         for bb in &func.blocks {
             for &(v, _) in &bb.params {
                 needed_vals[v.0 as usize] = true;
             }
             for inst in &bb.insts {
-                match inst {
-                    Inst::SlotAddr { slot, .. } => {
-                        if let Some(flag) = used_slots.get_mut(slot.0 as usize) {
-                            *flag = true;
-                        }
+                if let Inst::SlotAddr { slot, .. } = inst {
+                    if let Some(flag) = used_slots.get_mut(slot.0 as usize) {
+                        *flag = true;
                     }
-                    Inst::MemCopy { size, .. } if *size > 0 => has_memcopy = true,
-                    Inst::MemZero { size, .. } if *size > 0 => has_memzero = true,
-                    _ => {}
                 }
                 for v in inst.defs() {
                     needed_vals[v.0 as usize] = true;
@@ -170,42 +159,12 @@ impl FnLayout {
                 Terminator::Return { .. } | Terminator::Unreachable
             );
 
-        let i32_start = next_local;
-        let pc_local = if !is_single_block {
-            let idx = next_local;
-            next_local += 1;
-            Some(idx)
-        } else {
-            None
-        };
-
-        let (mem_dst_local, mem_src_local, mem_idx_local) = if has_memcopy {
-            let d = next_local;
-            let s = next_local + 1;
-            let i = next_local + 2;
-            next_local += 3;
-            (Some(d), Some(s), Some(i))
-        } else if has_memzero {
-            let d = next_local;
-            let i = next_local + 1;
-            next_local += 2;
-            (Some(d), None, Some(i))
-        } else {
-            (None, None, None)
-        };
-
-        let extra_i32_count = next_local - i32_start;
-
         Ok(Self {
             val_locals,
             sret_local,
             fp_local,
-            pc_local,
-            mem_dst_local,
-            mem_src_local,
-            mem_idx_local,
+            pc_local: (!is_single_block).then_some(next_local),
             extra_i64_count,
-            extra_i32_count,
             slot_offsets,
             frame_bytes,
             is_single_block,
@@ -579,14 +538,14 @@ fn compile_func(func: &IrFunc, env: &ModuleEnv) -> Result<Body, String> {
 
     let layout = FnLayout::build(func)?;
     let mut body = Body::default();
-    let group_count = u32::from(layout.extra_i64_count > 0) + u32::from(layout.extra_i32_count > 0);
+    let group_count = u32::from(layout.extra_i64_count > 0) + u32::from(layout.pc_local.is_some());
     write_uleb(&mut body, group_count);
     if layout.extra_i64_count > 0 {
         write_uleb(&mut body, layout.extra_i64_count);
         body.push(0x7e);
     }
-    if layout.extra_i32_count > 0 {
-        write_uleb(&mut body, layout.extra_i32_count);
+    if layout.pc_local.is_some() {
+        write_uleb(&mut body, 1);
         body.push(0x7f);
     }
 
@@ -966,98 +925,23 @@ fn emit_inst(
             write_uleb(out, mem_off);
         }
         Inst::MemCopy { dst, src, size } => {
-            if *size <= 0 {
-                return Ok(());
+            if *size > 0 {
+                for ptr in [dst, src] {
+                    emit_local_get(out, layout.local(*ptr)?);
+                    out.push(0xa7);
+                }
+                emit_i32_const(out, *size);
+                out.memory_copy();
             }
-            let d = layout.mem_dst_local.ok_or("wasm: missing mem_dst local")?;
-            let s = layout.mem_src_local.ok_or("wasm: missing mem_src local")?;
-            let i = layout.mem_idx_local.ok_or("wasm: missing mem_idx local")?;
-
-            emit_local_get(out, layout.local(*dst)?);
-            out.push(0xa7);
-            emit_local_set(out, d);
-            emit_local_get(out, layout.local(*src)?);
-            out.push(0xa7);
-            emit_local_set(out, s);
-
-            emit_local_get(out, d);
-            emit_local_get(out, s);
-            out.push(0x4d);
-            out.push(0x04);
-            out.push(0x40);
-
-            emit_i32_const(out, 0);
-            emit_local_set(out, i);
-            out.push(0x03);
-            out.push(0x40);
-            emit_local_get(out, d);
-            emit_local_get(out, i);
-            out.push(0x6a);
-            emit_local_get(out, s);
-            emit_local_get(out, i);
-            out.push(0x6a);
-            out.memory(&[0x31, 0x00, 0x00]);
-            out.memory(&[0x3c, 0x00, 0x00]);
-            emit_local_get(out, i);
-            emit_i32_const(out, 1);
-            out.push(0x6a);
-            emit_local_tee(out, i);
-            emit_i32_const(out, *size);
-            out.push(0x49);
-            emit_br_if(out, 0);
-            out.push(0x0b);
-
-            out.push(0x05);
-
-            emit_i32_const(out, *size);
-            emit_local_set(out, i);
-            out.push(0x03);
-            out.push(0x40);
-            emit_local_get(out, i);
-            emit_i32_const(out, 1);
-            out.push(0x6b);
-            emit_local_tee(out, i);
-            emit_local_get(out, d);
-            out.push(0x6a);
-            emit_local_get(out, s);
-            emit_local_get(out, i);
-            out.push(0x6a);
-            out.memory(&[0x31, 0x00, 0x00]);
-            out.memory(&[0x3c, 0x00, 0x00]);
-            emit_local_get(out, i);
-            emit_br_if(out, 0);
-            out.push(0x0b);
-
-            out.push(0x0b);
         }
         Inst::MemZero { dst, size } => {
-            if *size <= 0 {
-                return Ok(());
+            if *size > 0 {
+                emit_local_get(out, layout.local(*dst)?);
+                out.push(0xa7);
+                emit_i32_const(out, 0);
+                emit_i32_const(out, *size);
+                out.memory_fill();
             }
-            let d = layout.mem_dst_local.ok_or("wasm: missing mem_dst local")?;
-            let i = layout.mem_idx_local.ok_or("wasm: missing mem_idx local")?;
-
-            emit_local_get(out, layout.local(*dst)?);
-            out.push(0xa7);
-            emit_local_set(out, d);
-            emit_i32_const(out, 0);
-            emit_local_set(out, i);
-
-            out.push(0x03);
-            out.push(0x40);
-            emit_local_get(out, d);
-            emit_local_get(out, i);
-            out.push(0x6a);
-            emit_i64_const(out, 0);
-            out.memory(&[0x3c, 0x00, 0x00]);
-            emit_local_get(out, i);
-            emit_i32_const(out, 1);
-            out.push(0x6a);
-            emit_local_tee(out, i);
-            emit_i32_const(out, *size);
-            out.push(0x49);
-            emit_br_if(out, 0);
-            out.push(0x0b);
         }
         Inst::Call {
             dst,
@@ -1173,11 +1057,6 @@ fn emit_i64_const(out: &mut Vec<u8>, val: i64) {
 
 fn emit_br(out: &mut Vec<u8>, depth: u32) {
     out.push(0x0c);
-    write_uleb(out, depth);
-}
-
-fn emit_br_if(out: &mut Vec<u8>, depth: u32) {
-    out.push(0x0d);
     write_uleb(out, depth);
 }
 

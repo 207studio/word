@@ -8,15 +8,15 @@ pub(super) struct Invocation {
 
 pub(super) struct CallScope<'a> {
     crate_name: &'a str,
-    name_to_key: &'a BTreeMap<String, String>,
+    sigs: &'a Signatures<'a>,
     pub(super) locals: Vec<(&'a str, Invocation)>,
 }
 
 impl<'a> CallScope<'a> {
-    pub(super) fn new(crate_name: &'a str, name_to_key: &'a BTreeMap<String, String>) -> Self {
+    pub(super) fn new(crate_name: &'a str, sigs: &'a Signatures<'a>) -> Self {
         Self {
             crate_name,
-            name_to_key,
+            sigs,
             locals: Vec::new(),
         }
     }
@@ -154,13 +154,15 @@ impl<'a> CallScope<'a> {
                         }) = args.first()
                         {
                             if let Some(k) =
-                                resolve_callee_key(self.crate_name, target, self.name_to_key)
+                                resolve_callee_key(self.crate_name, target, self.sigs.name_to_key)
                             {
                                 callees.insert(k);
                             }
                         }
                     }
-                    if let Some(k) = resolve_callee_key(self.crate_name, callee, self.name_to_key) {
+                    if let Some(k) =
+                        resolve_callee_key(self.crate_name, callee, self.sigs.name_to_key)
+                    {
                         callees.insert(k);
                     }
                 }
@@ -174,7 +176,17 @@ impl<'a> CallScope<'a> {
                     self.expr(a, callees, effects);
                 }
             }
-            ExprKind::MethodCall { receiver, args, .. } => {
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                callees.extend(
+                    self.sigs
+                        .method_targets(method, args.len() + 1, None)
+                        .cloned(),
+                );
                 self.expr(receiver, callees, effects);
                 for a in args {
                     self.expr(a, callees, effects);

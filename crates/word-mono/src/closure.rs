@@ -26,6 +26,10 @@ pub(crate) struct Closures {
 }
 
 impl Closures {
+    pub fn active(&self) -> bool {
+        !self.context.forwarded.is_empty() || self.plans.contains_key(&self.context.owner)
+    }
+
     pub fn new(plans: Elaboration) -> Self {
         let mut result = Self::default();
         for (key, plan) in plans.closures {

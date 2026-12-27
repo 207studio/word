@@ -229,7 +229,9 @@ impl<'a> UnitCx<'_, 'a> {
         if bounded(&a) && bounded(&b) {
             st.path_conds
                 .push(Formula::ge(tv.clone(), LinExpr::constant(0)));
-        } else if !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span) {
+        } else if !self.product_fits(st, &tv, ty)
+            && !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span)
+        {
             let fits = if *ty == Type::I64 {
                 "i64".to_string()
             } else {
@@ -254,6 +256,19 @@ impl<'a> UnitCx<'_, 'a> {
         tv
     }
 
+    fn product_fits(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
+        if !self.options.z3_enabled() {
+            return false;
+        }
+        let (lo, hi) = bounds_of(ty);
+        let range = Formula::And(vec![
+            Formula::ge(value.clone(), LinExpr::constant(lo)),
+            Formula::le(value.clone(), LinExpr::constant(hi)),
+        ]);
+        self.fallback(&st.path_conds, &range, "nonlinear product range".into())
+            .is_ok()
+    }
+
     fn contract_product(&self, st: &mut VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
         if let Some(tmp) = find_product(st, a, b).cloned() {
             let mut changed = false;
@@ -267,16 +282,6 @@ impl<'a> UnitCx<'_, 'a> {
         if st.mul_terms.len() >= MAX_PRODUCTS {
             return false;
         }
-        let (lo, hi) = bounds_of(ty);
-        let within = |(min, max): &(i128, i128)| *min >= lo && *max <= hi;
-        let fits = extract_lin_bounds(&st.path_conds, a)
-            .filter(within)
-            .zip(extract_lin_bounds(&st.path_conds, b).filter(within))
-            .and_then(|(a, b)| product_range(a, b))
-            .is_some_and(|range| within(&range));
-        if !fits {
-            return false;
-        }
         let tmp = st.fresh("mul");
         st.define(
             &tmp,
@@ -287,8 +292,57 @@ impl<'a> UnitCx<'_, 'a> {
                 ty: ty.clone(),
             },
         );
-        self.instantiate_product(st, ty, a, b, &tmp);
+        if Self::bounded_product(st, ty, a, b) {
+            self.instantiate_product(st, ty, a, b, &tmp);
+        } else {
+            st.mul_terms.push((a.clone(), b.clone(), tmp));
+        }
         true
+    }
+
+    fn bounded_product(st: &VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
+        let (lo, hi) = bounds_of(ty);
+        let within = |(min, max): &(i128, i128)| *min >= lo && *max <= hi;
+        extract_lin_bounds(&st.path_conds, a)
+            .filter(within)
+            .zip(extract_lin_bounds(&st.path_conds, b).filter(within))
+            .and_then(|(a, b)| product_range(a, b))
+            .is_some_and(|range| within(&range))
+    }
+
+    pub(crate) fn division_defined(
+        &self,
+        st: &VerifyState,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+        allow_fallback: bool,
+    ) -> bool {
+        if !self.check_type_range(st, a, ty, allow_fallback)
+            || !self.check_type_range(st, b, ty, allow_fallback)
+        {
+            return false;
+        }
+        if let Some(c) = b.as_const() {
+            if c != -1 {
+                return c != 0;
+            }
+        }
+        let (lo, _) = bounds_of(ty);
+        let mut checks = vec![Formula::ne(b.clone(), LinExpr::constant(0))];
+        if lo < 0 {
+            checks.push(Formula::Or(vec![
+                Formula::ne(b.clone(), LinExpr::constant(-1)),
+                Formula::gt(a.clone(), LinExpr::constant(lo)),
+            ]));
+        }
+        let goal = Formula::And(checks);
+        self.prove_internal(&st.path_conds, &goal).is_ok()
+            || allow_fallback
+                && self.options.z3_enabled()
+                && self
+                    .fallback(&st.path_conds, &goal, "division safety".into())
+                    .is_ok()
     }
 
     pub(crate) fn quotient_value(
@@ -304,8 +358,7 @@ impl<'a> UnitCx<'_, 'a> {
             self.resolve_operand(st, &num),
             self.resolve_operand(st, &divisor),
         ];
-        let modelled = operands[1].as_const().is_some_and(|c| c > 0);
-        let known = self.find_op(st, op, ty, &operands).filter(|_| modelled);
+        let known = self.find_op(st, op, ty, &operands);
         let name = match known.as_ref().and_then(crate::state::single_var) {
             Some(name) => {
                 let name = name.to_string();
@@ -324,9 +377,7 @@ impl<'a> UnitCx<'_, 'a> {
         };
         self.quotient_facts(st, ty, op, num, divisor, &name);
         let value = LinExpr::var(name);
-        if modelled {
-            self.record_op(st, op, ty, operands, &value);
-        }
+        self.record_op(st, op, ty, operands, &value);
         value
     }
 
@@ -350,7 +401,10 @@ impl<'a> UnitCx<'_, 'a> {
             }
         };
         if op == BinOp::Mod {
-            if let Some(c) = denom.as_const() {
+            if let Some(divisor) = denom.as_const() {
+                let Some(c) = divisor.checked_abs() else {
+                    return;
+                };
                 if c > 0 && c <= MAX_MODELLED_DIVISOR {
                     let quotient = st.fresh("mod_q");
                     st.define(
@@ -363,7 +417,7 @@ impl<'a> UnitCx<'_, 'a> {
                         },
                     );
                     let mq = LinExpr::var(quotient);
-                    if let Some(cmq) = mq.checked_scale(c) {
+                    if let Some(cmq) = mq.checked_scale(divisor) {
                         if let Some(sum) = cmq.checked_add(&q) {
                             st.path_conds.push(Formula::eq(num.clone(), sum));
                         }
@@ -459,6 +513,16 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn in_type_range(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
+        self.check_type_range(st, value, ty, false)
+    }
+
+    fn check_type_range(
+        &self,
+        st: &VerifyState,
+        value: &LinExpr,
+        ty: &Type,
+        recheck: bool,
+    ) -> bool {
         let (lo, hi) = bounds_of(ty);
         if extract_lin_bounds(&st.path_conds, value)
             .is_some_and(|(min, max)| min >= lo && max <= hi)
@@ -469,7 +533,16 @@ impl<'a> UnitCx<'_, 'a> {
             Formula::ge(value.clone(), LinExpr::constant(lo)),
             Formula::le(value.clone(), LinExpr::constant(hi)),
         ]);
-        self.prove(&st.path_conds, &range).is_ok()
+        match self.prove(&st.path_conds, &range) {
+            Ok(()) => true,
+            Err(word_smt::ProveErr::Counterexample(_))
+                if recheck && self.options.z3_enabled() && value.as_const().is_none() =>
+            {
+                self.fallback(&st.path_conds, &range, "division operand range".into())
+                    .is_ok()
+            }
+            _ => false,
+        }
     }
 
     fn named_ty(
@@ -534,6 +607,15 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let (ty, _) = self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)?;
                 typed(ty)
+            }
+            ExprKind::Index(base, _) => {
+                let ExprKind::Var(name) = &base.kind else {
+                    return None;
+                };
+                match st.var_types.get(name)? {
+                    Type::Array(elem, _) | Type::Slice(elem) => typed((**elem).clone()),
+                    _ => None,
+                }
             }
             ExprKind::Cast(_, to) => typed(to.clone()),
             ExprKind::UnOp(UnOp::Neg, x) => self.operand_ty(x, st, subst, depth + 1),
@@ -637,22 +719,38 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             (crate::numeric::pinned(st, a), crate::numeric::pinned(st, b))
         };
-        if let Some(c) = a.as_const() {
-            return b.checked_scale(c);
-        }
-        if let Some(c) = b.as_const() {
-            return a.checked_scale(c);
+        let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
+        if let Some((factor, operand)) = a
+            .as_const()
+            .map(|c| (c, &b))
+            .or_else(|| b.as_const().map(|c| (c, &a)))
+        {
+            let value = operand.checked_scale(factor)?;
+            if ty.is_signed_int() {
+                return Some(value);
+            }
+            return (self.in_type_range(st, &a, &ty)
+                && self.in_type_range(st, &b, &ty)
+                && self.in_type_range(st, &value, &ty))
+            .then_some(value);
         }
         let known = find_product(st, &a, &b).map(LinExpr::var);
-        if known.is_none() || st.mul_terms.len() > 1 && self.wanted.borrow().is_some() {
-            if let Some(ty) = self.contract_op_ty(BinOp::Mul, l, r, st, subst) {
-                self.want(Wanted {
-                    op: BinOp::Mul,
-                    ty,
-                    a,
-                    b,
-                });
+        if let Some(value) = &known {
+            if !Self::bounded_product(st, &ty, &a, &b)
+                && !(self.in_type_range(st, &a, &ty)
+                    && self.in_type_range(st, &b, &ty)
+                    && (self.in_type_range(st, value, &ty) || self.product_fits(st, value, &ty)))
+            {
+                return None;
             }
+        }
+        if known.is_none() || st.mul_terms.len() > 1 && self.wanted.borrow().is_some() {
+            self.want(Wanted {
+                op: BinOp::Mul,
+                ty,
+                a,
+                b,
+            });
         }
         known
     }
@@ -683,8 +781,22 @@ impl<'a> UnitCx<'_, 'a> {
                     self.shift_value(st, op, &ty, Some(a), Some(b));
                 }
             }
-            BinOp::Div | BinOp::Mod if b.as_const().is_some_and(|c| c > 0) => {
-                self.quotient_value(st, &ty, op, a, b);
+            BinOp::Div | BinOp::Mod => {
+                if self.division_defined(st, &ty, &a, &b, false) {
+                    self.quotient_value(st, &ty, op, a, b);
+                } else {
+                    let name = st.fresh("div");
+                    st.define(
+                        &name,
+                        Term::Binary {
+                            op,
+                            lhs: a.clone(),
+                            rhs: b.clone(),
+                            ty: ty.clone(),
+                        },
+                    );
+                    self.record_op(st, op, &ty, vec![a, b], &LinExpr::var(name));
+                }
             }
             _ => {}
         }
@@ -697,17 +809,17 @@ impl<'a> UnitCx<'_, 'a> {
         mut view: Option<&mut VerifyState>,
         e: &Expr,
         subst: &HashMap<String, LinExpr>,
-    ) {
+    ) -> Option<Formula> {
         for _ in 0..MAX_CONTRACT_PASSES {
             *self.wanted.borrow_mut() = Some(Vec::new());
-            let _ = self.bool_meaning_of(e, view.as_deref().unwrap_or(st), subst);
+            let formula = self.expr_to_formula(e, view.as_deref().unwrap_or(st), subst);
             let wanted = self.wanted.borrow_mut().take().unwrap_or_default();
             let mut progressed = false;
             for item in wanted {
                 progressed |= self.materialise_one(st, item);
             }
             if !progressed {
-                return;
+                return formula;
             }
             if let Some(view) = view.as_deref_mut() {
                 view.mul_terms = st.mul_terms.clone();
@@ -715,6 +827,7 @@ impl<'a> UnitCx<'_, 'a> {
                 view.path_conds = st.path_conds.clone();
             }
         }
+        self.expr_to_formula(e, view.as_deref().unwrap_or(st), subst)
     }
 
     pub(crate) fn contract_measure_on(
@@ -744,11 +857,11 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        self.materialise(st, None, e, subst);
+        let formula = self.materialise(st, None, e, subst)?;
         if self.lemma {
             self.proof_arithmetic(e, st, subst)?;
         }
-        self.expr_to_formula(e, st, subst)
+        Some(formula)
     }
 
     pub(crate) fn contract_formula_in(
@@ -758,11 +871,11 @@ impl<'a> UnitCx<'_, 'a> {
         view: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        self.materialise(st, Some(view), e, subst);
+        let formula = self.materialise(st, Some(view), e, subst)?;
         if self.lemma {
             self.proof_arithmetic(e, view, subst)?;
         }
-        self.expr_to_formula(e, view, subst)
+        Some(formula)
     }
 }
 

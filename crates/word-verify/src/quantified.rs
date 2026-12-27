@@ -318,6 +318,22 @@ impl UnitCx<'_, '_> {
             self.type_mismatch(f, span, "assert expects one proposition".into());
             return;
         };
+        self.prove_conjunct(f, st, ret_ty, arg, span);
+    }
+
+    fn prove_conjunct(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        ret_ty: &Type,
+        arg: &Expr,
+        span: &Span,
+    ) {
+        if let ExprKind::BinOp(BinOp::And, left, right) = &arg.kind {
+            self.with_child(0, |cx| cx.prove_conjunct(f, st, ret_ty, left, span));
+            self.with_child(1, |cx| cx.prove_conjunct(f, st, ret_ty, right, span));
+            return;
+        }
         self.check_contract_opaque_privacy(f, st, ret_ty, arg);
         let subst = HashMap::new();
         let goal = if let Some(goal) = self.contract_formula(arg, st, &subst) {

@@ -43,16 +43,8 @@ impl UnitCx<'_, '_> {
         let ssa = st.fresh(name);
         match (kind.as_str(), args.as_slice()) {
             ("Seq", [t]) if flat_element(t) => {
-                let (array, length) = self.sequence_model(value, st, &subst)?;
-                st.content.insert(Column::Items.key(&ssa), array);
-                let len = if let Some(symbol) = single_var(&length) {
-                    symbol.to_owned()
-                } else {
-                    let symbol = st.fresh("$length");
-                    st.equate(&symbol, length);
-                    symbol
-                };
-                st.content.insert(format!("$length:{ssa}"), len);
+                let sequence = self.sequence_model(value, st, &subst)?;
+                st.sequences.insert(ssa.clone(), sequence);
             }
             ("Map", [k, v]) if flat_element(k) && flat_element(v) => {
                 let map = self.map_model(value, st, &subst)?;
@@ -110,6 +102,9 @@ impl UnitCx<'_, '_> {
                 ("seq_set", [i, value]) => (self.store(&array, pos(i)?, lin(value)?), len),
                 ("seq_swap", [i, j]) => {
                     let (i, j) = (pos(i)?, pos(j)?);
+                    if i == j {
+                        return Some((array, len));
+                    }
                     let (a, b) = (
                         self.select(&array, i.clone()),
                         self.select(&array, j.clone()),
@@ -137,11 +132,7 @@ impl UnitCx<'_, '_> {
         match self.resolve_ssa_key_type(st, root)? {
             Type::Generic { name, .. } if name == "Seq" => {
                 let id = version(st, subst, &path)?;
-                let array = st.content.get(&Column::Items.key(&id))?;
-                Some((
-                    array.clone(),
-                    LinExpr::var(st.content.get(&format!("$length:{id}"))?),
-                ))
+                st.sequences.get(&id).cloned()
             }
             ty @ (Type::Struct(_) | Type::Generic { .. }) => {
                 let key = if self.buffer_element(&st.crate_name, &ty).is_some() {
@@ -274,6 +265,11 @@ impl UnitCx<'_, '_> {
                     .or_else(|| self.buffer_element(&st.crate_name, &ty))
                     == Some(Type::Bool)
             }
+            Some(Type::Struct(name)) if position == 1 => self
+                .types
+                .struct_decl(&st.crate_name, &name)
+                .and_then(super::table::map_arguments)
+                .is_some_and(|(_, value)| value == "bool"),
             _ => false,
         }
     }

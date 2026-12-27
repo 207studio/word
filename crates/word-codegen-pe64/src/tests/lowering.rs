@@ -1,3 +1,23 @@
+#[path = "../../../word-codegen-x64/tests/fixtures/memcopy.rs"]
+mod memcopy;
+
+#[test]
+fn memcopy_preserves_overlap_and_guards() {
+    let module = memcopy::module();
+    word_ir::verify_module(&module).unwrap();
+    let result = word_ir_interp::interpret_entry(&module).unwrap();
+    assert_eq!(result.ret, word_ir_interp::InterpVal::Scalar(0));
+    let pe = compile_ir_to_pe64_bytes(&module).unwrap();
+    let exe = image_path();
+    fs::write(&exe, pe).unwrap();
+    let asm = objdump::inspect(&exe, "-d");
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(0));
+    fs::remove_file(exe).unwrap();
+    assert!(asm.contains("movdqu"));
+    assert!(!asm.contains("(bad)") && !asm.contains("<unknown>"));
+}
+
 #[test]
 fn packed_slice_loops_match_scalar_ir() {
     let program = parse(include_str!(
@@ -533,12 +553,12 @@ fn test_all_ir_insts_win64_abi_and_objdump_disassembly() {
 fn io_helpers_follow_ir_operand_count() {
     use IntrinsicKind::{IoPrintI64, IoPrintln, IoWrite};
     for (kind, n, direct) in [
-        (IoWrite, 1, "$win.PrintI64"),
-        (IoWrite, 2, "$win.WinWrite"),
+        (IoWrite, 1, "$stdio_integer"),
+        (IoWrite, 2, "$stdio_write"),
         (IoWrite, 3, "$win.WinWrite"),
-        (IoPrintI64, 2, "$win.PrintI64"),
-        (IoPrintln, 1, "$win.PrintI64"),
-        (IoPrintln, 2, "$win.WinWriteln"),
+        (IoPrintI64, 2, "$stdio_integer"),
+        (IoPrintln, 1, "$stdio_integer"),
+        (IoPrintln, 2, "$stdio_write"),
     ] {
         let mut module = one_block_module(
             vec![IrType::I64; 2],
@@ -565,26 +585,50 @@ fn io_helpers_follow_ir_operand_count() {
         assert_eq!(pe, compile_ir_to_pe64_bytes(&module).unwrap());
         let plan = plan.unwrap();
         let main = plan.spans.iter().find(|s| s.owner == "main").unwrap();
-        assert_eq!(main.relocations.len(), 1);
-        assert_eq!(main.relocations[0].target, direct);
+        let buffered = n != 3;
+        let mut expected = vec![direct];
+        if buffered {
+            expected.push("$stdio_write");
+        }
+        assert_eq!(
+            main.relocations
+                .iter()
+                .map(|edge| edge.target.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if buffered {
+            let writer = plan
+                .spans
+                .iter()
+                .find(|s| s.owner == "$stdio_write")
+                .unwrap();
+            assert!(writer
+                .relocations
+                .iter()
+                .any(|r| r.target == "$win.WinWrite"));
+        }
         let emitted: BTreeSet<_> = plan
             .spans
             .iter()
             .filter(|s| s.kind == SpanKind::Helper)
             .map(|s| s.owner.clone())
             .collect();
-        assert_eq!(emitted, [direct.to_owned(), "$win.WinWrite".into()].into());
+        let mut helpers = BTreeSet::from(["$win.WinWrite".to_owned()]);
+        if buffered {
+            helpers.extend(expected.into_iter().map(str::to_owned));
+        }
+        assert_eq!(emitted, helpers);
         assert_eq!(plan.planned, emitted);
-        assert_eq!(
-            plan.imports,
-            [
-                "KERNEL32.dll!ExitProcess",
-                "KERNEL32.dll!GetStdHandle",
-                "KERNEL32.dll!WriteFile"
-            ]
-            .map(String::from)
-            .into()
-        );
+        let mut imports = BTreeSet::from([
+            "KERNEL32.dll!ExitProcess".to_owned(),
+            "KERNEL32.dll!GetStdHandle".to_owned(),
+            "KERNEL32.dll!WriteFile".to_owned(),
+        ]);
+        if buffered {
+            imports.insert("KERNEL32.dll!GetConsoleMode".to_owned());
+        }
+        assert_eq!(plan.imports, imports);
     }
 }
 

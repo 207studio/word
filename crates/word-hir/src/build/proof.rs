@@ -491,9 +491,7 @@ impl Builder<'_, '_> {
             return None;
         };
         let def = self.env.defs.get(*id);
-        if def.crate_name != "std-collections"
-            || self.env.defs.lookup_type("std-collections", &def.name) != Some(*id)
-        {
+        if self.env.defs.lookup_type(&def.crate_name, &def.name) != Some(*id) {
             return None;
         }
         let decl = self
@@ -502,9 +500,12 @@ impl Builder<'_, '_> {
             .structs
             .iter()
             .find(|s| s.name == def.name && s.crate_name == def.crate_name)?;
-        let origin = decl.mono_origin.as_deref().unwrap_or(&decl.name);
-        let base = if name == "vec_at" { "Vec" } else { "HashMap" };
-        if origin != base && origin != format!("std_collections__{base}") {
+        let kind = if name == "vec_at" {
+            word_ast::CollectionKind::Vector
+        } else {
+            word_ast::CollectionKind::Map
+        };
+        if decl.collection_kind() != Some(kind) {
             return None;
         }
         let scalar = |ty: &Ty| ty.is_scalar() && ty != &Ty::Unit;
@@ -518,7 +519,7 @@ impl Builder<'_, '_> {
             self.env.resolve(&ty, &decl.crate_name, &[]).ok()
         };
         if decl.mono_origin.is_some() {
-            let suffix = decl.name.strip_prefix(origin)?.strip_prefix("__")?;
+            let suffix = decl.instance_suffix()?;
             if name == "vec_at" {
                 return Some((Ty::I64, concrete(suffix)?));
             }

@@ -1,0 +1,20 @@
+use std_core::*;
+use std_collections::*;
+fn main() -> i64 eff { io, mem, clock } {
+    let m: HashMap<i64, i64> = map_new();
+    let start = clock.now_ns();
+    for i in 0..16000 { let _ = m.insert(i, i * 3); }
+    let mid = clock.now_ns();
+    let total = 0;
+    for i in 0..16000 {
+        match m.get(i) {
+            Option::Some(v) => { if v != i * 3 { ret 1; } total = wrapping_add(total, v); }
+            Option::None => { ret 2; }
+        }
+    }
+    let end = clock.now_ns();
+    io.println(total);
+    io.println(wrapping_sub(mid, start));
+    io.println(wrapping_sub(end, mid));
+    ret 0;
+}

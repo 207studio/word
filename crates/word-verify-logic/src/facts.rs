@@ -68,6 +68,7 @@ struct Fact {
 
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
+    pub terms: crate::confirm::TermTable,
     items: Shared<Vec<Rc<Fact>>>,
     latest: Shared<Vec<u32>>,
     names: Rc<RefCell<Names>>,
@@ -87,6 +88,7 @@ impl Extend<Formula> for Facts {
 impl Facts {
     pub fn isolated(&self) -> Self {
         Self {
+            terms: crate::confirm::Terms::isolated(&self.terms),
             items: self.items.clone(),
             latest: self.latest.clone(),
             names: Rc::new(RefCell::new(self.names.borrow().clone())),

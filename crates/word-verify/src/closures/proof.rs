@@ -130,16 +130,21 @@ impl Proofs {
         self,
         program: &Program,
         policy: &word_cap::CrateCapPolicy,
-    ) -> Result<(), String> {
+        options: &crate::ProofOptions,
+        issues: &mut Vec<String>,
+    ) {
         if self.bodies.is_empty() && self.templates.is_empty() {
-            return Ok(());
+            return;
         }
         let mut checks = program.clone();
         let start = checks.functions.len();
         checks.functions.extend(self.bodies);
-        let mut verifier = Verifier::new(&checks).with_cap_policy(policy.clone());
+        let mut verifier = Verifier::new(&checks)
+            .with_options(options)
+            .with_cap_policy(policy.clone());
         if let Err(issue) = &verifier.frozen.view.contracts {
-            return Err(error(issue.span, &issue.message));
+            issues.push(error(issue.span, &issue.message));
+            return;
         }
         verifier.prepare();
         for (i, f) in checks.functions.iter().enumerate() {
@@ -154,7 +159,7 @@ impl Proofs {
             cx.verify_fn(unit);
             for d in cx.diagnostics {
                 if i >= start && d.code == "E_EFFECT_DENIED" {
-                    return Err(error(d.span, &format!("E_CLOSURE_EFFECT: {}", d.message)));
+                    issues.push(error(d.span, &format!("E_CLOSURE_EFFECT: {}", d.message)));
                 }
                 if d.code == "E_PRECOND_FAIL"
                     || i >= start
@@ -170,10 +175,9 @@ impl Proofs {
                                 | "E_RANGE_BOUND"
                         )
                 {
-                    return Err(error(d.span, &format!("{}: {}", d.code, d.message)));
+                    issues.push(error(d.span, &format!("{}: {}", d.code, d.message)));
                 }
             }
         }
-        Ok(())
     }
 }

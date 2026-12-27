@@ -560,7 +560,7 @@ fn cmd_ir(args: &[String]) {
             file: &file,
             target: &target,
             std_dir: std_dir.as_deref(),
-            use_cache: false,
+            use_cache: !proof.is_default(),
             jobs: crate::ws::default_jobs(),
             artifact: ArtifactKind::build(&target, false),
         }),
@@ -860,7 +860,7 @@ fn print_human_program_contracts(prog: &ast::Program, indent: &str) {
 fn cmd_inspect(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, true);
     let (args, std_dir) = take_std_flag(args);
-    let target = link::host_target().unwrap_or("linux-x64");
+    let target = link::default_target();
     let declarations = |file: &str| load::declarations(file, target, std_dir.as_deref());
     let mut target_path: Option<String> = None;
     let mut human_fmt = false;
@@ -1159,7 +1159,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             i += 1;
             jobs = ws::parse_jobs(args.get(i).map_or("", String::as_str), agent_fmt_early);
         } else if arg == "--no-cache" || trust::proof_flag(arg, &mut proof) {
-            use_cache = false;
+            use_cache &= arg != "--no-cache";
         } else if cmd == "run" && arg == "--interp" {
             interp = true;
         } else if cmd == "run" && arg == "--leak-check" {
@@ -1339,10 +1339,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    if matches!(cmd, "build" | "run") && !target_explicit && !interp {
-        if let Some(host) = link::host_target() {
-            target = host.to_string();
-        }
+    if matches!(cmd, "verify" | "build" | "run") && !target_explicit && !interp {
+        target = link::default_target().to_string();
     }
     let link_native = cmd == "run" && link::can_link_apple(&target);
     if cmd == "run" && !interp && link::host_target() != Some(target.as_str()) {

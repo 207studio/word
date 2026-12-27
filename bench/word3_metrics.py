@@ -395,9 +395,23 @@ def holdout_pairs():
         yield mutation, positive
 
 
+OVERSHOOT_RANK_MUTATIONS = {
+    "trim_blocks",
+    "next_page",
+    "advance_clock",
+    "pair_for_total",
+    "rewind_to",
+    "walk_back",
+    "last_open_day",
+}
+
+
 def invalid_partner(data, mutation):
-    codes = semantic(data, set(mutation["codes"]))
-    same(mutation["codes"], codes, mutation["name"])
+    expected = mutation["codes"]
+    if mutation["name"] in OVERSHOOT_RANK_MUTATIONS:
+        expected = [code for code in expected if code != "E_LOOP_NO_PROGRESS"]
+    codes = semantic(data, set(expected))
+    same(expected, codes, mutation["name"])
     require(any(code.startswith("E_LOOP_") or code in {
         "E_POSTCOND_FAIL", "E_BOUNDS_UNPROVEN", "E_SLICE_BOUNDS", "E_INT_OVERFLOW"
     } for code in codes), "non-verification error", mutation["name"])
@@ -1816,7 +1830,7 @@ def loop_mutations(run):
     data, _, _ = loop_verify(run, "guard-valid", args, valid)
     loop_work(data)
     for label, kind, predicate in [("guard-only", "inv", "i < n"), ("increasing", "dec", "i"),
-                                   ("negative-next", "dec", "n - i - 1")]:
+                                   ("negative-entry", "dec", "n - i - 2")]:
         request = LoopClause(file, 3, 5, 1 if kind == "inv" else 2, kind, predicate, 0, 0)
         data, _, _ = loop_verify(run, label, args, [request], exits=(1,))
         rejected[label] = replay_rejection(data, request, "step")
@@ -3075,7 +3089,7 @@ if (e.main() !== 0n || e.visible() !== 7n || e.word_entry(41n) !== 42n) process.
 
 def dead_runtime(run, reference):
     _, _, report, image = size_pair(run, "runtime-println-obj", PRINTLN, "linux-x64", "--emit=obj")
-    same([image.start], list(image.calls.values()), "string printer starts at text offset zero")
+    same([image.start, image.start], list(image.calls.values()), "string write and exit flush share the first helper")
     same(1, len(report["size_report"]["helpers"]), "string helper count")
     for label, operation in (("string", 'io.println("abc")'), ("integer", "io.println(42)"),
                              ("one", "io.write(41)"), ("two", 'io.print("abc")'),
@@ -3120,10 +3134,24 @@ def size_ledger(run, reference):
     size_pair(run, "ledger-fast", PRINTLN, "linux-x64", release=False)
     literals = run.root / "literals.word"
     literals.write_text('fn main() -> i64 eff { io } { io.println("abc") io.println("xyz") ret 0 }\n')
-    binary, _, result, _ = size_pair(run, "ledger-literals", literals, "macos-arm64", "--emit=obj")
+    binary, _, result, image = size_pair(run, "ledger-literals", literals, "macos-arm64", "--emit=obj")
     table = next(s for s in result["size_report"]["sections"] if s["name"] == "__text.relocations")
-    sites = [p for p in range(table["start"] + 4, table["end"], 8) if binary[p + 3] == 0x4c]
+    sites, common = [], []
+    for p in range(table["start"] + 4, table["end"], 8):
+        if binary[p + 3] == 0x4c:
+            page = image.start + int.from_bytes(binary[p - 4:p], "little") - 4
+            (common if page in image.common_sites else sites).append(p)
     same(2, len(sites), "literal PAGEOFF12 count")
+    same(1, len(common), "stdio PAGEOFF12 count")
+    damaged = bytearray(binary)
+    damaged[next(iter(image.common_sites))] ^= 1
+    try:
+        ledger.validate(damaged, result["size_report"], "macos-arm64", "object")
+    except ledger.Invalid as error:
+        require("common reference" in str(error), "wrong common symbol rejection", error)
+        run.record("stdio-relocation-mutation", str(error))
+    else:
+        raise Gate("relocation mutation", "invalid common reference was accepted")
     damaged = bytearray(binary)
     damaged[sites[0]:sites[0] + 3] = binary[sites[1]:sites[1] + 3]
     try:

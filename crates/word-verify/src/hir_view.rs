@@ -24,12 +24,14 @@ pub(crate) struct FnFacts<'s> {
 struct CheckSites {
     owner: DefId,
     ids: HashMap<*const HirExpr, word_hir::HirExprId>,
+    files: Vec<u32>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum CheckAt {
     Arithmetic,
     Index,
+    VecIndex,
     Store,
     SliceRange,
     Narrow {
@@ -74,27 +76,26 @@ impl UnitCx<'_, '_> {
             }
         }
         let expr = self.facts.expr.filter(|node| node.span == *span);
-        let (node, kind) = match site {
-            CheckAt::Arithmetic => (expr, RuntimeCheck::Arithmetic),
-            CheckAt::Index => (child(expr, 1), RuntimeCheck::Index),
-            CheckAt::SliceRange => (expr, RuntimeCheck::SliceRange),
-            CheckAt::Narrow { id, min, max } => {
-                let Some(id) = id else {
-                    return false;
-                };
-                self.runtime_checks
-                    .insert((sites.owner, id, RuntimeCheck::Narrow { min, max }));
-                return true;
-            }
+        let id = |node: Option<&HirExpr>| sites.ids.get(&std::ptr::from_ref(node?)).copied();
+        let (id, kind) = match site {
+            CheckAt::Arithmetic => (id(expr), RuntimeCheck::Arithmetic),
+            CheckAt::Index => (id(child(expr, 1)), RuntimeCheck::Index),
+            CheckAt::VecIndex => (id(expr), RuntimeCheck::VecIndex),
+            CheckAt::SliceRange => (id(expr), RuntimeCheck::SliceRange),
+            CheckAt::Narrow { id, min, max } => (id, RuntimeCheck::Narrow { min, max }),
             CheckAt::Store => match stmt {
-                HirStmtKind::ElemStore { index, .. } => (Some(index), RuntimeCheck::Index),
+                HirStmtKind::ElemStore { index, .. } => (id(Some(index)), RuntimeCheck::Index),
                 _ => return false,
             },
         };
-        let Some(id) = node.and_then(|e| sites.ids.get(&std::ptr::from_ref(e))) else {
+        let Some(id) = id else {
             return false;
         };
-        self.runtime_checks.insert((sites.owner, *id, kind));
+        let Some(&file) = sites.files.get(id.0) else {
+            return false;
+        };
+        self.runtime_checks
+            .insert((sites.owner, id, kind), self.frozen.check_file(file));
         true
     }
 }
@@ -264,6 +265,10 @@ impl<'a> HirView<'a> {
             checks: (runtime && !f.is_lemma).then(|| {
                 std::rc::Rc::new(CheckSites {
                     owner: typed.def_id,
+                    files: index
+                        .expressions()
+                        .map(|(_, node)| node.span.file_id)
+                        .collect(),
                     ids: index
                         .expressions()
                         .enumerate()
@@ -484,6 +489,15 @@ impl<'a> UnitCx<'_, 'a> {
 }
 
 impl crate::Frozen<'_> {
+    pub(crate) fn check_file(&self, file_id: u32) -> Option<String> {
+        (!matches!(self.target.as_str(), "wasm32" | "baremetal-x64")).then(|| {
+            self.sourcemap
+                .as_ref()
+                .and_then(|sm| sm.get(file_id))
+                .map_or_else(|| format!("file#{file_id}"), |(_, path)| path.to_owned())
+        })
+    }
+
     pub(crate) fn typed_body(
         &self,
         unit: UnitId,

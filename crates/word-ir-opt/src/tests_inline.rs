@@ -878,6 +878,62 @@ fn hot_getter_chain_has_priority_over_cold_siblings() {
 }
 
 #[test]
+fn inlined_pair_return_preserves_the_snapshot_across_an_aliased_write() {
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[24],
+        vec![block(
+            0,
+            vec![
+                slot_addr(1),
+                store(1, 0),
+                constant(2, 7),
+                store_at(1, 8, 2, word_ir::MemWidth::I64),
+                sret_call(1, 1, &[1]),
+                load(3, 1),
+                load_at(4, 1, 8, word_ir::MemWidth::I64),
+                bin(5, WrappingSub, 3, 4),
+            ],
+            ret(5),
+        )],
+        vec![WORD, PTR, WORD, WORD, WORD, WORD],
+    );
+    let mut callee = func(
+        &[PTR],
+        WORD,
+        &[16],
+        vec![block(
+            0,
+            vec![
+                slot_addr(1),
+                Inst::MemCopy {
+                    dst: ValueId(1),
+                    src: ValueId(0),
+                    size: 16,
+                },
+                constant(2, 42),
+                store(0, 2),
+                Inst::SRetAddr { dst: ValueId(3) },
+                Inst::MemCopy {
+                    dst: ValueId(3),
+                    src: ValueId(1),
+                    size: 16,
+                },
+            ],
+            finish(),
+        )],
+        vec![PTR, PTR, WORD, PTR],
+    );
+    aggregate(&mut callee);
+    callee.ret_ty = IrRetTy::SRet(16);
+    let m = empty_module(vec![caller, named(callee, 1, "snapshot")]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert_eq!(run(&opt, &[19]), scalar(12));
+    assert_eq!((calls(&opt), loads(&opt), stores(&opt)), (0, 0, 0));
+}
+
+#[test]
 fn an_aggregate_argument_aliasing_the_output_observes_the_first_write() {
     let caller = func(
         &[WORD],
@@ -1017,6 +1073,16 @@ fn late_indexed_store_preserves_loop_inlining_and_prior_counter_promotion() {
     assert_eq!(opt.functions[0].slots.len(), 2);
 }
 
+fn trace(n: u32) -> IrFunc {
+    func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, (1..=n).map(|v| print(0, v)).collect(), ret(0))],
+        vec![WORD; n as usize + 1],
+    )
+}
+
 #[test]
 fn outer_growth_does_not_strand_calls_in_a_busy_loop() {
     let mut setup: Vec<_> = (1..=6).map(|v| call(v, 3, &[v - 1])).collect();
@@ -1049,15 +1115,6 @@ fn outer_growth_does_not_strand_calls_in_a_busy_loop() {
         ],
         types,
     );
-    let trace = |n| {
-        func(
-            &[WORD],
-            WORD,
-            &[],
-            vec![block(0, (1..=n).map(|v| print(0, v)).collect(), ret(0))],
-            vec![WORD; n as usize + 1],
-        )
-    };
     let mut step = named(trace(2), 2, "step");
     step.is_pub = false;
     let m = empty_module(vec![
@@ -1075,7 +1132,7 @@ fn outer_growth_does_not_strand_calls_in_a_busy_loop() {
 }
 
 #[test]
-fn loop_budget_keeps_small_comparisons_ahead_of_larger_siblings() {
+fn tiny_comparisons_leave_the_full_loop_budget_for_larger_siblings() {
     let mut work: Vec<_> = (2..=9).map(|v| call(v, 1, &[v - 1])).collect();
     work.push(call(10, 2, &[9, 0]));
     let mut types = vec![WORD; 14];
@@ -1120,15 +1177,295 @@ fn loop_budget_keeps_small_comparisons_ahead_of_larger_siblings() {
     for n in [0, 1, 3] {
         assert_eq!(run(&m, &[n]), run(&opt, &[n]));
     }
-    assert_eq!(calls(&opt), 1);
+    assert_eq!(calls(&opt), 0);
+    assert_eq!(count(&opt, |i| matches!(i, Inst::Intrinsic { .. })), 144);
+}
+
+fn offset_chain(n: u32, delta: i64) -> IrModule {
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(
+            0,
+            (1..=n).map(|v| call(v, 1, &[v - 1])).collect(),
+            ret(n),
+        )],
+        vec![WORD; n as usize + 1],
+    );
+    let mut wrapper = unary_caller();
+    wrapper.blocks[0].insts[0] = call(1, 2, &[0]);
+    let leaf = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(
+            0,
+            vec![constant(1, delta), bin(2, WrappingAdd, 0, 1)],
+            ret(2),
+        )],
+        vec![WORD; 3],
+    );
+    empty_module(vec![
+        caller,
+        named(wrapper, 1, "wrapper"),
+        named(leaf, 2, "leaf"),
+    ])
+}
+
+#[test]
+fn tiny_leaf_chain_is_independent_of_caller_growth() {
+    for n in [1, 257] {
+        let opt = check(&offset_chain(n, 3), &unary_args(&EDGES));
+        assert_eq!(calls(&opt), 0);
+    }
+}
+
+#[test]
+fn discarded_leaf_chain_preserves_its_live_prefix() {
+    let mut module = offset_chain(2048, 3);
+    module.functions[0].blocks[0].term = ret(2);
+    optimize_and_verify(&mut module);
+    assert_eq!(run(&module, &[11]), scalar(17));
+    assert_eq!(calls(&module), 0);
+    let mut prefix = offset_chain(2, 3);
+    optimize_and_verify(&mut prefix);
+    assert_eq!(count(&module, |_| true), count(&prefix, |_| true));
+}
+
+#[test]
+fn recursive_members_expand_only_their_leaf_calls() {
+    let mut even = recursive(2);
+    even.blocks[1].insts[1] = call(2, 3, &[0, 1]);
+    let step = func(
+        &[WORD, WORD],
+        WORD,
+        &[],
+        vec![block(0, vec![bin(2, Sub, 0, 1)], ret(2))],
+        vec![WORD; 3],
+    );
+    let m = empty_module(vec![
+        unary_caller(),
+        named(even, 1, "even"),
+        named(recursive(1), 2, "odd"),
+        named(step, 3, "step"),
+    ]);
+    let opt = check(&m, &unary_args(&[0, 1, 12]));
+    for (f, target) in opt.functions.iter().zip([1, 2, 1]) {
+        let edges: Vec<_> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|inst| match inst {
+                Inst::Call { callee, .. } => Some(*callee),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(edges, [FuncId(target)]);
+    }
+}
+
+#[test]
+fn cached_leaf_changes_reach_transitive_callers() {
+    use std::collections::{hash_map::DefaultHasher, BTreeMap};
+    use std::hash::{Hash, Hasher};
+    use word_ir::reloc::{FragmentCache, OriginTable};
+
+    #[derive(Default)]
+    struct Cache(BTreeMap<String, Vec<u8>>);
+
+    impl FragmentCache for Cache {
+        fn digest(&self, domain: &str, fields: &[&[u8]]) -> String {
+            let mut h = DefaultHasher::new();
+            (domain, fields).hash(&mut h);
+            format!("{:064x}", h.finish())
+        }
+
+        fn load(&self, _: &str, key: &str) -> Option<Vec<u8>> {
+            self.0.get(key).cloned()
+        }
+        fn store(&self, _: &str, _: &str, _: &[u8]) {
+            unreachable!()
+        }
+        fn proof(&self, _: &str) -> Option<&str> {
+            None
+        }
+        fn target(&self) -> &str {
+            "test"
+        }
+    }
+
+    let mut cache = Cache::default();
+    for (n, delta, hits) in [(2, 4, 0), (2, 4, 3), (3, 4, 2), (3, 7, 0), (3, 7, 3)] {
+        let mut m = offset_chain(n, delta);
+        let lower = BTreeMap::from([
+            ("test".into(), format!("root{n}")),
+            ("wrapper".into(), "middle".into()),
+            ("leaf".into(), delta.to_string()),
+        ]);
+        let report =
+            crate::optimize_cached(&mut m, &cache, &lower, &OriginTable::default()).unwrap();
+        assert_eq!(report.hits, hits);
+        assert_eq!(calls(&m), 0);
+        assert_eq!(run(&m, &[10]), scalar(10 + i64::from(n) * delta));
+        cache.0.extend(report.pending);
+    }
+}
+
+#[test]
+fn a_nested_loop_retains_priority_after_its_parent_is_inlined() {
+    let mut setup: Vec<_> = (1..=5).map(|v| call(v, 2, &[v - 1])).collect();
+    setup.extend([constant(6, 0), constant(7, 1)]);
+    let mut types = vec![WORD; 12];
+    types[9] = IrType::Bool;
+    let worker = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, setup, jump(1, &[6])),
+            param_block(
+                1,
+                &[(8, WORD)],
+                vec![bin(9, Lt, 8, 5)],
+                branch(9, 2, &[], 3, &[]),
+            ),
+            block(
+                2,
+                vec![call(10, 3, &[8]), bin(11, Add, 10, 7)],
+                jump(1, &[11]),
+            ),
+            block(3, vec![], ret(8)),
+        ],
+        types,
+    );
+    let m = empty_module(vec![
+        unary_caller(),
+        named(worker, 1, "worker"),
+        named(trace(28), 2, "setup"),
+        named(trace(42), 3, "step"),
+    ]);
+    let mut opt = m.clone();
+    optimize_and_verify(&mut opt);
+    for n in [0, 1, 3] {
+        assert_eq!(run(&opt, &[n]), run(&m, &[n]));
+    }
+    assert!(calls(&opt) > 0);
     assert_eq!(
         count(&opt, |i| matches!(
             i,
             Inst::Call {
-                callee: FuncId(1),
+                callee: FuncId(2),
                 ..
             }
         )),
-        1
+        calls(&opt)
     );
+}
+
+#[test]
+fn contiguous_lanes_share_the_transfer_cost_across_repeated_calls() {
+    let mut body = vec![
+        constant(2, 128),
+        intrinsic(IntrinsicKind::MemAlloc, Some(3), &[2]),
+        Inst::MemZero {
+            dst: ValueId(3),
+            size: 128,
+        },
+        store(3, 0),
+        store_at(3, 64, 1, word_ir::MemWidth::I64),
+    ];
+    body.extend((0..9).map(|_| Inst::Call {
+        dst: None,
+        dst_len: None,
+        callee: FuncId(1),
+        args: vec![ValueId(3)],
+        sret: None,
+    }));
+    body.extend([
+        load(4, 3),
+        load_at(5, 3, 64, word_ir::MemWidth::I64),
+        bin(6, WrappingSub, 4, 5),
+    ]);
+    let caller = func(
+        &[WORD, WORD],
+        WORD,
+        &[],
+        vec![block(0, body, ret(6))],
+        vec![WORD, WORD, WORD, PTR, WORD, WORD, WORD],
+    );
+    let mut exchange = Vec::new();
+    for i in 0..16 {
+        exchange.push(load_at(i + 1, 0, 8 * i as i32, word_ir::MemWidth::I64));
+    }
+    for i in 0..16 {
+        exchange.push(store_at(
+            0,
+            8 * i as i32,
+            (i ^ 8) + 1,
+            word_ir::MemWidth::I64,
+        ));
+    }
+    let mut helper = func(
+        &[PTR],
+        WORD,
+        &[],
+        vec![block(0, exchange, finish())],
+        [vec![PTR], vec![WORD; 16]].concat(),
+    );
+    helper.ret_ty = IrRetTy::Unit;
+    let input = empty_module(vec![caller, named(helper, 1, "exchange")]);
+    let optimized = check(&input, &binary_args(&EDGES, &[7]));
+    assert_eq!(calls(&optimized), 0);
+    assert_eq!(
+        run(&optimized, &[1, 7]).map(|o| o.0),
+        scalar(6).map(|o| o.0)
+    );
+}
+
+#[test]
+fn repeated_indexed_replacements_return_each_snapshot_without_calls() {
+    let mut body = vec![
+        constant(1, 24),
+        intrinsic(IntrinsicKind::MemAlloc, Some(2), &[1]),
+        slot_addr(3),
+        store(3, 2),
+        constant(4, 2),
+        store_at(2, 16, 0, word_ir::MemWidth::I64),
+    ];
+    for v in 5..=68 {
+        body.push(call(v, 1, &[3, 4, v - 1]));
+    }
+    body.extend([
+        load_at(69, 2, 16, word_ir::MemWidth::I64),
+        bin(70, WrappingSub, 68, 69),
+    ]);
+    let mut types = vec![WORD; 71];
+    types[2] = PTR;
+    types[3] = PTR;
+    let caller = func(&[WORD], WORD, &[24], vec![block(0, body, ret(70))], types);
+    let mut replace = func(
+        &[PTR, WORD, WORD],
+        WORD,
+        &[],
+        vec![block(
+            0,
+            vec![
+                load(3, 0),
+                constant(4, 8),
+                bin(5, Mul, 1, 4),
+                bin(6, Add, 3, 5),
+                load(7, 6),
+                store(6, 2),
+            ],
+            ret(7),
+        )],
+        vec![PTR, WORD, WORD, PTR, WORD, WORD, PTR, WORD],
+    );
+    aggregate(&mut replace);
+    let m = empty_module(vec![caller, named(replace, 1, "exchange")]);
+    let opt = check(&m, &unary_args(&EDGES));
+    assert!(opt.functions[0].slots.is_empty());
+    assert_eq!(calls(&opt), 0);
+    assert_eq!(run(&opt, &[13]).map(|o| o.0), scalar(-11).map(|o| o.0));
 }

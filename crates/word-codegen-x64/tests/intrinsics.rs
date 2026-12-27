@@ -87,6 +87,24 @@ fn module_of(body: &str) -> IrModule {
     let index = module.fn_index.clone();
     let mut used = Vec::new();
     for func in &mut module.functions {
+        if func.name == "worker" {
+            let [IrParam::Scalar { val, ty, .. }] = func.params.as_mut_slice() else {
+                panic!("expected a single worker argument");
+            };
+            let ptr = ValueId(func.value_types.len() as u32);
+            func.value_types.push(IrType::Ptr);
+            func.blocks[0].insts.insert(
+                0,
+                Inst::Cast {
+                    dst: *val,
+                    val: ptr,
+                    from: IrType::Ptr,
+                    to: *ty,
+                },
+            );
+            *val = ptr;
+            *ty = IrType::Ptr;
+        }
         for inst in func.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
             let Inst::ExternCall {
                 dst, name, args, ..
@@ -106,10 +124,11 @@ fn module_of(body: &str) -> IrModule {
                     args: args.clone(),
                 };
             } else if let Some(target) = name.strip_prefix("fn_") {
-                let func = index[target];
+                let dst = dst.expect("address result");
+                func.value_types[dst.0 as usize] = IrType::Ptr;
                 *inst = Inst::FuncAddr {
-                    dst: dst.expect("address result"),
-                    func,
+                    dst,
+                    func: index[target],
                 };
             }
         }

@@ -1847,6 +1847,45 @@ fn test_opus3_struct_return_ens_propagation_and_nested_alias_havoc() {
 }
 
 #[test]
+fn external_memory_effects_follow_buffer_origins_across_calls() {
+    let mut prog = parse(
+        r#"
+        pub fn external_sink(p: i64) -> i64 eff { mem } { ret 0; }
+        fn relay(x: i64) -> i64 eff { mem } { ret external_sink(x); }
+        fn scalar(n: i64) -> i64 eff { mem } {
+            let a = external_sink(n);
+            let b = relay(n);
+            ret n;
+        }
+        fn buffer() -> i64 eff { mem, raw_mem } {
+            let b = mem.alloc(8);
+            let a = relay(b);
+            ret mem.load_i64(b, 0);
+        }
+        "#,
+    );
+    for f in &mut prog.functions {
+        if f.name == "external_sink" {
+            f.crate_name = "dep".into();
+            f.body.clear();
+        } else {
+            f.crate_name = "app".into();
+        }
+    }
+    let report = Verifier::new(&prog).verify_uncached();
+    assert!(
+        diag_codes_for(&report, "scalar").is_empty(),
+        "{:?}",
+        report.diagnostics
+    );
+    assert!(
+        diag_codes_for(&report, "buffer").contains(&"E_USE_AFTER_FREE"),
+        "{:?}",
+        report.diagnostics
+    );
+}
+
+#[test]
 fn test_mythos_r2_external_empty_stubs_fail_closed() {
     let mut prog = parse(
         r#"

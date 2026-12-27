@@ -1,11 +1,11 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::{
-    DropDecl, DropInfo, Expr, ExprKind, FnDecl, Ownership, Param, Program, Stmt, StmtKind, Type,
+    DropDecl, DropInfo, Expr, ExprKind, FnDecl, Ownership, Program, Stmt, StmtKind, Type,
 };
 
 use crate::alias::SliceAliases;
-use crate::flow::{drop_frees_memory, scan_param_frees, FreeFacts, Signatures};
+use crate::flow::{scan_drop_memory, scan_param_memory, MemoryFacts, Signatures};
 use crate::memory::{MemoryFlow, MemorySource};
 use crate::types::TypeTables;
 
@@ -51,9 +51,12 @@ pub struct FnSummary {
     pub canonical_key: String,
     pub ret_ro: RoReturn,
     pub param_ro_writes: BTreeMap<usize, RoWrite>,
+    pub derefs_params: BTreeSet<usize>,
+    pub derefs_param_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub frees_params: BTreeSet<usize>,
     pub frees_param_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub explicit_frees: BTreeSet<usize>,
+    pub opaque_inputs: BTreeSet<usize>,
     pub replaces_params: BTreeSet<usize>,
     pub param_stores: BTreeMap<(usize, String), BTreeSet<usize>>,
     pub returns_params: BTreeSet<usize>,
@@ -67,18 +70,36 @@ pub struct FnSummary {
 }
 
 impl FnSummary {
-    fn join_facts(&mut self, facts: FreeFacts) {
+    pub fn fallback_frees(&self) -> BTreeSet<usize> {
+        let mut frees = self.explicit_frees.clone();
+        if self.in_recursive_scc {
+            for i in &self.replaces_params {
+                if matches!(self.frees_param_fields.get(i), Some(Some(_))) {
+                    frees.remove(i);
+                }
+            }
+        }
+        frees.extend(&self.opaque_inputs);
+        frees
+    }
+
+    fn join_facts(&mut self, facts: MemoryFacts) {
+        self.derefs_params.extend(facts.derefs);
+        for (pi, fields) in &facts.derefs_fields {
+            merge_param_fields(&mut self.derefs_param_fields, *pi, fields);
+        }
         self.frees_params.extend(facts.frees);
         for (pi, fields) in &facts.frees_fields {
-            merge_freed_fields_entry(&mut self.frees_param_fields, *pi, fields);
+            merge_param_fields(&mut self.frees_param_fields, *pi, fields);
         }
         self.explicit_frees.extend(facts.explicit);
+        self.opaque_inputs.extend(facts.opaque_inputs);
         for (dst, srcs) in facts.param_stores {
             self.param_stores.entry(dst).or_default().extend(srcs);
         }
         self.returns_params.extend(facts.ret_params);
-        for (tag, sources) in facts.return_sources {
-            self.return_sources.entry(tag).or_default().extend(sources);
+        for (path, sources) in facts.return_sources {
+            self.return_sources.entry(path).or_default().extend(sources);
         }
         self.memory.join(facts.memory);
     }
@@ -88,10 +109,13 @@ impl FnSummary {
         for (pi, write) in other.param_ro_writes {
             merge_ro_write(self.param_ro_writes.entry(pi).or_default(), write);
         }
-        self.join_facts(FreeFacts {
+        self.join_facts(MemoryFacts {
+            derefs: other.derefs_params,
+            derefs_fields: other.derefs_param_fields,
             frees: other.frees_params,
             frees_fields: other.frees_param_fields,
             explicit: other.explicit_frees,
+            opaque_inputs: other.opaque_inputs,
             unreplaced: BTreeSet::new(),
             param_stores: other.param_stores,
             ret_params: other.returns_params,
@@ -103,20 +127,36 @@ impl FnSummary {
         self.transitive_effects.extend(other.transitive_effects);
     }
 
+    pub fn access_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_usize_set(&mut out, &self.derefs_params);
+        push_param_fields(&mut out, &self.derefs_param_fields);
+        push_usize_set(&mut out, &self.frees_params);
+        push_param_fields(&mut out, &self.frees_param_fields);
+        push_usize_set(&mut out, &self.explicit_frees);
+        push_usize_set(&mut out, &self.opaque_inputs);
+        push_usize_set(&mut out, &self.replaces_params);
+        push_memory(&mut out, &self.memory);
+        out
+    }
+
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let Self {
             canonical_key,
             ret_ro,
             param_ro_writes,
-            frees_params,
-            frees_param_fields,
-            explicit_frees,
-            replaces_params,
+            derefs_params: _,
+            derefs_param_fields: _,
+            frees_params: _,
+            frees_param_fields: _,
+            explicit_frees: _,
+            opaque_inputs: _,
+            replaces_params: _,
             param_stores,
             returns_params,
             return_sources,
             mutates_params,
-            memory,
+            memory: _,
             direct_effects,
             transitive_effects,
             in_recursive_scc,
@@ -150,20 +190,7 @@ impl FnSummary {
                 }
             }
         }
-        push_usize_set(&mut out, frees_params);
-        push_usize(&mut out, frees_param_fields.len());
-        for (idx, fs) in frees_param_fields {
-            push_usize(&mut out, *idx);
-            match fs {
-                None => out.push(0),
-                Some(set) => {
-                    out.push(1);
-                    push_str_set(&mut out, set);
-                }
-            }
-        }
-        push_usize_set(&mut out, explicit_frees);
-        push_usize_set(&mut out, replaces_params);
+        out.extend(self.access_bytes());
         push_usize(&mut out, param_stores.len());
         for ((dst, fld), srcs) in param_stores {
             push_usize(&mut out, *dst);
@@ -172,17 +199,30 @@ impl FnSummary {
         }
         push_usize_set(&mut out, returns_params);
         push_usize(&mut out, return_sources.len());
-        for (tag, sources) in return_sources {
-            push_str(&mut out, tag);
+        for (path, sources) in return_sources {
+            push_str(&mut out, path);
             push_sources(&mut out, sources);
         }
         push_usize_set(&mut out, mutates_params);
-        push_memory(&mut out, memory);
         push_str_set(&mut out, direct_effects);
         push_str_set(&mut out, transitive_effects);
         out.push(if *in_recursive_scc { 1 } else { 0 });
         push_str_set(&mut out, scc_members);
         out
+    }
+}
+
+fn push_param_fields(out: &mut Vec<u8>, fields: &BTreeMap<usize, Option<BTreeSet<String>>>) {
+    push_usize(out, fields.len());
+    for (idx, fs) in fields {
+        push_usize(out, *idx);
+        match fs {
+            None => out.push(0),
+            Some(set) => {
+                out.push(1);
+                push_str_set(out, set);
+            }
+        }
     }
 }
 
@@ -216,6 +256,7 @@ fn push_sources(out: &mut Vec<u8>, set: &BTreeSet<MemorySource>) {
 
 fn push_memory(out: &mut Vec<u8>, memory: &MemoryFlow) {
     let MemoryFlow {
+        derefs,
         frees,
         explicit_frees,
         returns,
@@ -224,6 +265,7 @@ fn push_memory(out: &mut Vec<u8>, memory: &MemoryFlow) {
         indirect_writes,
         loads,
     } = memory;
+    push_usize_set(out, derefs);
     push_usize_set(out, frees);
     push_usize_set(out, explicit_frees);
     push_usize_set(out, returns);
@@ -270,8 +312,21 @@ impl SummaryStore {
     }
 
     pub fn compute(program: &Program, _defs: &DefTable, _consts: &ConstTable) -> Self {
+        Self::with_imports(program, "", &BTreeMap::new())
+    }
+
+    pub fn with_imports(
+        program: &Program,
+        owner: &str,
+        imported: &BTreeMap<String, FnSummary>,
+    ) -> Self {
         let mut store = Self::default();
         let types = TypeTables::new(program);
+        let upstream = |name: &str, key: &str| {
+            (!name.is_empty() && name != owner)
+                .then(|| imported.get(key))
+                .flatten()
+        };
         for f in &program.functions {
             let key = canonical_key(&f.crate_name, &f.name);
             store.name_to_key.insert(key.clone(), key.clone());
@@ -279,6 +334,10 @@ impl SummaryStore {
                 .name_to_key
                 .entry(f.name.clone())
                 .or_insert_with(|| key.clone());
+            if let Some(summary) = upstream(&f.crate_name, &key) {
+                store.by_key.insert(key, summary.clone());
+                continue;
+            }
             let mut sum = FnSummary {
                 canonical_key: key.clone(),
                 ..FnSummary::default()
@@ -354,13 +413,12 @@ impl SummaryStore {
                             .map(MemorySource::Memory)
                             .collect(),
                     );
-                    for (i, p) in f.params.iter().enumerate() {
-                        if matches!(p.ty, Type::I64) {
-                            sum.frees_params.insert(i);
-                            sum.frees_param_fields.insert(i, None);
-                            sum.explicit_frees.insert(i);
-                        }
-                    }
+                    sum.opaque_inputs.extend(
+                        f.params
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, p)| (p.ty == Type::I64).then_some(i)),
+                    );
                 }
             }
             match store.by_key.entry(key) {
@@ -378,6 +436,10 @@ impl SummaryStore {
                 .name_to_key
                 .entry(dkey.clone())
                 .or_insert_with(|| dkey.clone());
+            if let Some(summary) = upstream(&d.crate_name, &dkey) {
+                store.by_key.insert(dkey, summary.clone());
+                continue;
+            }
             store
                 .by_key
                 .entry(dkey.clone())
@@ -388,12 +450,30 @@ impl SummaryStore {
             drops.entry(dkey).or_default().push(d);
         }
 
+        let mut fn_by_key: HashMap<String, Vec<&FnDecl>> =
+            HashMap::with_capacity(program.functions.len());
+        let mut fn_ret_tys: HashMap<String, Type> = HashMap::with_capacity(program.functions.len());
+        for f in &program.functions {
+            let k = canonical_key(&f.crate_name, &f.name);
+            fn_by_key.entry(k.clone()).or_default().push(f);
+            fn_ret_tys.entry(k).or_insert_with(|| f.ret_ty.clone());
+        }
+        for e in &program.extern_fns {
+            let k = canonical_key(&e.crate_name, &e.name);
+            fn_ret_tys.entry(k).or_insert_with(|| e.ret_ty.clone());
+        }
+
+        let sigs = Signatures {
+            fns: &fn_by_key,
+            ret_tys: &fn_ret_tys,
+            name_to_key: &store.name_to_key,
+        };
         let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (dkey, decls) in &drops {
             for d in decls {
                 let mut callees = BTreeSet::new();
                 let mut body_effects: BTreeSet<String> = d.effects.iter().cloned().collect();
-                CallScope::new(&d.crate_name, &store.name_to_key).block(
+                CallScope::new(&d.crate_name, &sigs).block(
                     &d.body,
                     &mut callees,
                     &mut body_effects,
@@ -414,9 +494,12 @@ impl SummaryStore {
         }
         for f in &program.functions {
             let caller = canonical_key(&f.crate_name, &f.name);
+            if upstream(&f.crate_name, &caller).is_some() {
+                continue;
+            }
             let mut callees = BTreeSet::new();
             let mut body_effects = BTreeSet::new();
-            let mut scope = CallScope::new(&f.crate_name, &store.name_to_key);
+            let mut scope = CallScope::new(&f.crate_name, &sigs);
             for p in &f.params {
                 if let Type::TypeParam(name) = &p.ty {
                     let mut invocation = Invocation::default();
@@ -461,24 +544,6 @@ impl SummaryStore {
             }
         }
 
-        let mut fn_by_key: HashMap<String, Vec<&FnDecl>> =
-            HashMap::with_capacity(program.functions.len());
-        let mut fn_ret_tys: HashMap<String, Type> = HashMap::with_capacity(program.functions.len());
-        for f in &program.functions {
-            let k = canonical_key(&f.crate_name, &f.name);
-            fn_by_key.entry(k.clone()).or_default().push(f);
-            fn_ret_tys.entry(k).or_insert_with(|| f.ret_ty.clone());
-        }
-        for e in &program.extern_fns {
-            let k = canonical_key(&e.crate_name, &e.name);
-            fn_ret_tys.entry(k).or_insert_with(|| e.ret_ty.clone());
-        }
-
-        let sigs = Signatures {
-            fns: &fn_by_key,
-            ret_tys: &fn_ret_tys,
-            name_to_key: &store.name_to_key,
-        };
         let mut unreplaced: HashMap<&str, BTreeSet<usize>> = HashMap::new();
         for scc in &sccs {
             let mut scc_fns: Vec<(&str, &FnDecl)> = Vec::new();
@@ -509,13 +574,15 @@ impl SummaryStore {
                 }
                 for &node in &scc_keys {
                     for d in drops.get(node).into_iter().flatten() {
-                        if drop_frees_memory(d, &types, &sigs, &store.by_key) {
-                            changed |= store.by_key.get_mut(node).unwrap().memory.frees.insert(0);
-                        }
+                        let facts = scan_drop_memory(d, &types, &sigs, &store.by_key);
+                        let entry = store.by_key.get_mut(node).unwrap();
+                        let before = entry.clone();
+                        entry.join_facts(facts);
+                        changed |= *entry != before;
                     }
                 }
                 for &(caller, f) in &scc_fns {
-                    let facts = scan_param_frees(f, &types, &sigs, &store.by_key);
+                    let facts = scan_param_memory(f, &types, &sigs, &store.by_key);
                     let kept = unreplaced.entry(caller).or_default();
                     kept.extend(facts.unreplaced.iter().copied());
                     let mutates = scan_param_mutations(f, &sigs, &store.by_key);
@@ -564,10 +631,7 @@ impl SummaryStore {
 fn opaque_memory(f: &FnDecl) -> MemoryFlow {
     let all =
         || (0..f.params.len()).flat_map(|i| [MemorySource::Param(i), MemorySource::Memory(i)]);
-    let raw = |p: &Param| p.ty == Type::I64;
     MemoryFlow {
-        frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
-        explicit_frees: (0..f.params.len()).filter(|&i| raw(&f.params[i])).collect(),
         returns: (0..f.params.len()).collect(),
         result: all().collect(),
         indirect_writes: (0..f.params.len())
@@ -577,7 +641,7 @@ fn opaque_memory(f: &FnDecl) -> MemoryFlow {
             .filter(|&i| f.params[i].ownership != Ownership::View)
             .map(|i| (i, all().collect()))
             .collect(),
-        loads: BTreeMap::new(),
+        ..MemoryFlow::default()
     }
 }
 
@@ -653,7 +717,7 @@ pub(crate) fn drop_node_key(type_key: &str) -> String {
     format!("drop${}", type_key.replace("::", "$"))
 }
 
-pub(crate) fn record_freed_field(
+pub(crate) fn record_param_field(
     map: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
     pi: usize,
     field: Option<String>,
@@ -679,7 +743,7 @@ pub(crate) fn record_freed_field(
     }
 }
 
-fn merge_freed_fields_entry(
+fn merge_param_fields(
     dst: &mut BTreeMap<usize, Option<BTreeSet<String>>>,
     pi: usize,
     src: &Option<BTreeSet<String>>,
@@ -690,7 +754,7 @@ fn merge_freed_fields_entry(
         }
         Some(fs) => {
             for f in fs {
-                record_freed_field(dst, pi, Some(f.clone()));
+                record_param_field(dst, pi, Some(f.clone()));
             }
         }
     }

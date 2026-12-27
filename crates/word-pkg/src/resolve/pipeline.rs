@@ -93,6 +93,7 @@ struct Workspace<'g> {
     crate_exports: BTreeMap<String, ResolvedExports>,
     globals: Globals,
     resolved_crates: BTreeMap<String, ResolvedCrate>,
+    abi: word_hash::WorkspaceAbi,
     reserved: HashMap<String, (String, String)>,
 }
 
@@ -123,6 +124,7 @@ impl ResolvedWorkspace {
             crate_exports: BTreeMap::new(),
             globals,
             resolved_crates: BTreeMap::new(),
+            abi: word_hash::WorkspaceAbi::default(),
             reserved,
         };
 
@@ -286,13 +288,6 @@ impl<'g> Workspace<'g> {
             let dep_hash = self.resolved_crates[dep].crate_abi_hash.clone();
             dep_abi_hashes.insert(dep.clone(), dep_hash);
         }
-        let crate_abi_hash = word_hash::crate_abi_hash(
-            &spec.name,
-            &own_program,
-            &dep_abi_hashes,
-            spec.allowed_effects.as_ref(),
-        );
-
         let (verify_program, resolved_program) = build_verify_program(
             cname,
             &own_program,
@@ -301,6 +296,12 @@ impl<'g> Workspace<'g> {
             &self.source_map,
             self.linked_root == Some(cname),
         )?;
+        let crate_abi_hash = self.abi.hash(
+            &spec.name,
+            &verify_program,
+            &dep_abi_hashes,
+            spec.allowed_effects.as_ref(),
+        );
 
         self.crate_exports.insert(cname.to_string(), exports);
         self.resolved_crates.insert(

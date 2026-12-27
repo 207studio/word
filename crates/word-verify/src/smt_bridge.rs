@@ -175,6 +175,20 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn inconsistent_entry(&self, f: &FnDecl, st: &VerifyState) -> bool {
+        let goal = Formula::False;
+        match self.prove(&st.path_conds, &goal) {
+            Ok(()) => true,
+            Err(ProveErr::Counterexample(model)) if self.options.z3_enabled() => {
+                self.classify_model(f, st, &goal, model).1.is_none()
+                    && self
+                        .fallback(&st.path_conds, &goal, UNCONFIRMED_REASON.into())
+                        .is_ok()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn check_obligation(
         &mut self,
         f: &FnDecl,
@@ -222,10 +236,11 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let outcome = match proof {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
-                Err(ProveErr::Unknown(
-                    "counterexamples over floats cannot be confirmed by exact evaluation"
-                        .to_string(),
-                ))
+                self.fallback(
+                    &st.path_conds,
+                    goal,
+                    "counterexamples over floats cannot be confirmed by exact evaluation".into(),
+                )
             }
             other => other,
         };
@@ -234,9 +249,20 @@ impl<'a> UnitCx<'_, 'a> {
                 st.proven_obligations += 1;
                 true
             }
-            Err(_) if site.is_some_and(|at| self.defer_check(at, span)) => false,
             Err(ProveErr::Counterexample(raw_model)) => {
                 let (cause, model) = self.classify_model(f, st, goal, raw_model);
+                if model.is_none()
+                    && self.options.z3_enabled()
+                    && self
+                        .fallback(&st.path_conds, goal, UNCONFIRMED_REASON.into())
+                        .is_ok()
+                {
+                    st.proven_obligations += 1;
+                    return true;
+                }
+                if site.is_some_and(|at| self.defer_check(at, span)) {
+                    return false;
+                }
                 let clean_ce = model.map(|m| {
                     source_model(
                         f,
@@ -288,6 +314,7 @@ impl<'a> UnitCx<'_, 'a> {
                 });
                 false
             }
+            Err(ProveErr::Unknown(_)) if site.is_some_and(|at| self.defer_check(at, span)) => false,
             Err(ProveErr::Unknown(reason)) => {
                 let cause = if reason.contains("budget") {
                     crate::DiagCause::SolverBudgetExceeded
@@ -494,10 +521,10 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::BinOp(BinOp::Mul, l, r) => {
                 let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
                 let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
-                if let Some(c) = a.as_const() {
-                    b.checked_scale(c)
-                } else if let Some(c) = b.as_const() {
-                    a.checked_scale(c)
+                if word_ir::layout::is_numeric_literal(l) {
+                    b.checked_scale(a.as_const()?)
+                } else if word_ir::layout::is_numeric_literal(r) {
+                    a.checked_scale(b.as_const()?)
                 } else {
                     self.contract_mul_lin((l, r), st, subst, (a, b))
                 }
@@ -923,16 +950,22 @@ impl<'a> UnitCx<'_, 'a> {
                             .filter_map(|i| args.get(i).and_then(field_path)),
                     );
                     for (param, arg) in sig.params.iter().zip(args.iter()) {
-                        if param.ownership == Ownership::Inout {
-                            if let Some(arg_path) = field_path(arg) {
-                                out.insert(arg_path);
-                            }
-                        }
                         let eff_ty = if tp_map.is_empty() {
                             param.ty.clone()
                         } else {
                             subst_bridge_ty(&param.ty, &tp_map)
                         };
+                        if param.ownership == Ownership::Inout {
+                            if !sig.is_extern_c
+                                && matches!(eff_ty, Type::Slice(_))
+                                && matches!(arg.kind, ExprKind::Var(_))
+                            {
+                                continue;
+                            }
+                            if let Some(arg_path) = field_path(arg) {
+                                out.insert(arg_path);
+                            }
+                        }
                         if param.ownership == Ownership::View
                             || self.copies_aggregate(param.ownership, &eff_ty)
                         {

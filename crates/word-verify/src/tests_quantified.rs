@@ -116,6 +116,15 @@ fn checked_ghost_and_lemma() {
 }
 
 #[test]
+fn asserted_conjuncts_are_independent_obligations() {
+    proves("fn f(x:i64) req x == 3 { assert(x >= 0 && x < 4 && x + 1 == 4); }");
+    rejects("fn f(x:i64) req x == 3 { assert(x > 3 && x >= 0); }");
+    rejects("fn f(x:i64) req x == 3 { assert(x >= 0 && x > 3); }");
+    rejects("fn f(x:i64) { assert(true && x + 1 > x); }");
+    rejects("fn f(x:i64) { assert(x > 0 || x < 0 && x == 0); }");
+}
+
+#[test]
 fn lemma_calls_require_proofs_and_strict_descent() {
     proves("lemma fn identity(n:i64) req n >= 0 ens n >= 0 dec n { if n > 0 { identity(n - 1); } } fn g() { identity(4); }");
     rejects("lemma fn identity(n:i64) req n >= 0 ens n >= 0 dec n { if n > 0 { identity(n); } }");

@@ -10,6 +10,7 @@ use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
+mod cells;
 #[cfg(test)]
 mod join;
 
@@ -331,6 +332,7 @@ impl<'a> UnitCx<'_, 'a> {
         stmt: &Stmt,
         st: &mut VerifyState,
         fn_ret_ty: &Type,
+        range_guard: bool,
     ) -> bool {
         let StmtKind::If {
             cond,
@@ -501,6 +503,40 @@ impl<'a> UnitCx<'_, 'a> {
                 .map(|_| (start, self.facts.path.ordinals()));
             let linear = st.linear_join(&arms, &modified, narrowed, condition);
 
+            let maps: Vec<_> = modified
+                .iter()
+                .filter(|key| key.ends_with(".table.init"))
+                .map(|key| (key, st.current_ssa(key)))
+                .collect();
+            let guards = cond_form.as_ref().zip(else_form.as_ref()).map(|(yes, no)| {
+                [yes, no].map(|condition| {
+                    Rc::new(Guard {
+                        condition: condition.clone(),
+                        facts: None,
+                    })
+                })
+            });
+            let define_branch = |st: &VerifyState, merged: &str, values: [LinExpr; 2]| {
+                if let Some(guards) = &guards {
+                    st.define(
+                        merged,
+                        Term::Branch(guards.iter().cloned().zip(values).collect()),
+                    );
+                }
+            };
+            let arrays: BTreeSet<_> = modified
+                .iter()
+                .filter_map(|key| {
+                    key.strip_suffix(".$cells")
+                        .or_else(|| key.split_once(".[").map(|(name, _)| name))
+                })
+                .map(|name| {
+                    (
+                        name,
+                        st.ssa_map.get(&crate::quantified::cells(name)).cloned(),
+                    )
+                })
+                .collect();
             let mut merged_pairs: Vec<(String, String, String)> =
                 Vec::with_capacity(modified.len());
             for (index, var) in modified.iter().enumerate() {
@@ -516,25 +552,7 @@ impl<'a> UnitCx<'_, 'a> {
                     pre_path_len,
                     linear.as_ref().map(|values| &values[index]),
                 );
-                if let (Some(cf), Some(ef)) = (&cond_form, &else_form) {
-                    let arms = vec![
-                        (
-                            Rc::new(Guard {
-                                condition: cf.clone(),
-                                facts: None,
-                            }),
-                            LinExpr::var(&t_ssa),
-                        ),
-                        (
-                            Rc::new(Guard {
-                                condition: ef.clone(),
-                                facts: None,
-                            }),
-                            LinExpr::var(&e_ssa),
-                        ),
-                    ];
-                    st.define(&merged, Term::Branch(arms));
-                }
+                define_branch(st, &merged, [LinExpr::var(&t_ssa), LinExpr::var(&e_ssa)]);
                 merged_pairs.push((merged, t_ssa, e_ssa));
             }
             let element_only = merged_pairs.iter().all(|(merged, ..)| is_element(merged));
@@ -553,8 +571,32 @@ impl<'a> UnitCx<'_, 'a> {
             self.unmodeled_assumption |= linear.is_none()
                 && (narrowed || !merged_pairs.is_empty())
                 && (!joined || (or_count >= 4 && (inner_or(&then_st) || inner_or(&else_st))));
+            if !joined && linear.is_none() && modified.len() > 1 {
+                let pairs = modified
+                    .iter()
+                    .map(|key| (key.clone(), st.current_ssa(key)))
+                    .collect::<Vec<_>>();
+                st.common_differences(&pairs, &arms);
+            }
+            let mut branches = [Vec::new(), Vec::new()];
+            for (name, before) in arrays {
+                self.join_contents(st, arms, name, before, &mut branches);
+            }
             if joined {
-                let mut then_branch = Vec::new();
+                for (field, before) in maps {
+                    self.join_map_insert(st, arms, field, &before, |st, values| {
+                        let phi = st.fresh("$map_phi");
+                        define_branch(st, &phi, values.clone());
+                        for (branch, value) in branches.iter_mut().zip(values) {
+                            branch.push(Formula::eq(LinExpr::var(&phi), value));
+                        }
+                        LinExpr::var(phi)
+                    });
+                }
+                if range_guard {
+                    self.join_range_sequences(f, st, arms, &modified, &mut branches);
+                }
+                let [mut then_branch, mut else_branch] = branches;
                 for (merged, t_ssa, _) in &merged_pairs {
                     then_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(t_ssa)));
                 }
@@ -570,7 +612,6 @@ impl<'a> UnitCx<'_, 'a> {
                         .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
                         .cloned(),
                 );
-                let mut else_branch = Vec::new();
                 for (merged, _, e_ssa) in &merged_pairs {
                     else_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(e_ssa)));
                 }

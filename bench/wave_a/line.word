@@ -1,0 +1,12 @@
+fn main() -> i64 eff { io, diverge } {
+    let a: [u8; 4096] = [0; 4096];
+    let buf = slice.from_array(a, 0, 4096);
+    let total = 0;
+    let n = io.read_line(buf);
+    while n > 0 {
+        total = wrapping_add(total, n);
+        n = io.read_line(buf);
+    }
+    io.println(total);
+    ret n;
+}

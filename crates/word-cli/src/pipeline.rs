@@ -430,19 +430,31 @@ pub struct CheckedUnit {
 
 impl CheckedUnit {
     pub fn verify(
-        program: ast::Program,
+        expanded: impl Into<Expansion>,
         target: &str,
         sources: &word_ast::SourceMap,
         policy: CrateCapPolicy,
         cache: Option<&mut ProofCache>,
         scheduler: &crate::scheduler::Scheduler,
     ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
+        let Expansion {
+            program,
+            diagnostics,
+            dropped_returns,
+        } = expanded.into();
         let mut verifier = Verifier::new_for_target(&program, target)
             .with_options(&scheduler.proof)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
+        let cache = cache.filter(|_| diagnostics.is_empty());
         let enabled = cache.is_some();
         let mut report = verifier.verify_scheduled(cache, scheduler);
+        if !dropped_returns.is_empty() {
+            report.diagnostics.retain(|d| {
+                !(d.code == "E_MISSING_RETURN" && dropped_returns.contains(&d.function))
+            });
+        }
+        merge_diagnostics(&mut report.diagnostics, diagnostics);
         if !report.diagnostics.is_empty() {
             order_diagnostics(&mut report.diagnostics);
             return Err(report.diagnostics);
@@ -679,14 +691,51 @@ pub fn diag_file<'a>(program: &ast::Program, entry: &'a str) -> &'a str {
     }
 }
 
+#[derive(Debug)]
+pub struct Expansion {
+    pub program: ast::Program,
+    pub diagnostics: Vec<Diagnostic>,
+    pub dropped_returns: BTreeSet<String>,
+}
+
+impl From<ast::Program> for Expansion {
+    fn from(program: ast::Program) -> Self {
+        Self {
+            program,
+            diagnostics: Vec::new(),
+            dropped_returns: BTreeSet::new(),
+        }
+    }
+}
+
+pub fn merge_diagnostics(into: &mut Vec<Diagnostic>, additions: Vec<Diagnostic>) {
+    if additions.is_empty() {
+        return;
+    }
+    let mut seen: BTreeSet<_> = into
+        .iter()
+        .map(|d| (d.span.file_id, d.line, d.col, d.code))
+        .collect();
+    into.extend(
+        additions
+            .into_iter()
+            .filter(|d| seen.insert((d.span.file_id, d.line, d.col, d.code))),
+    );
+}
+
 pub fn monomorphize(
     program: &ast::Program,
     file: &str,
     crate_name: &str,
     sources: &word_ast::SourceMap,
     policy: &CrateCapPolicy,
-) -> Result<ast::Program, Box<Diagnostic>> {
-    elaborate_checked(program, policy).map_err(|message| {
+    proof: &word_verify::ProofOptions,
+) -> Result<Expansion, Vec<Diagnostic>> {
+    let (program, issues, dropped_returns) =
+        word_mono::diagnose_program(program, |resolved, issues| {
+            word_verify::collect_closure_plan(resolved, policy, proof, issues)
+        });
+    let diagnose = |message: String| {
         let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
             let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
             Some((text, id))
@@ -698,7 +747,7 @@ pub fn monomorphize(
         let (line, col) = extract_line_col(message);
         let (line, col) = (line.unwrap_or(0), col.unwrap_or(0));
         let (code, hint) = mono_code_and_hint(message);
-        Box::new(Diagnostic {
+        Diagnostic {
             code,
             cause: word_verify::DiagCause::Semantic,
             crate_name: crate_name.to_string(),
@@ -716,8 +765,21 @@ pub fn monomorphize(
             missing: None,
             repair_hint: hint.to_string(),
             fix_hint: Some(hint.to_string()),
-        })
-    })
+        }
+    };
+    let mut diagnostics = Vec::new();
+    merge_diagnostics(&mut diagnostics, issues.into_iter().map(diagnose).collect());
+    match program {
+        Some(program) => Ok(Expansion {
+            program,
+            diagnostics,
+            dropped_returns,
+        }),
+        None => {
+            order_diagnostics(&mut diagnostics);
+            Err(diagnostics)
+        }
+    }
 }
 
 pub fn elaborate_checked(
@@ -871,8 +933,10 @@ mod tests {
                 "main",
                 &sources,
                 &CrateCapPolicy::unrestricted(),
+                &Default::default(),
             )
             .unwrap_err();
+            let diag = &diag[0];
             assert_eq!(diag.code, "E_TYPE_MISMATCH");
             assert_eq!(diag.owner_crate, "dep");
             assert_eq!(diag.file, "dep.word");
@@ -894,8 +958,10 @@ mod tests {
             "",
             &word_ast::SourceMap::new(),
             &CrateCapPolicy::unrestricted(),
+            &Default::default(),
         )
-        .unwrap();
+        .unwrap()
+        .program;
         let mut hir = word_hir::build_hir(&program);
         validate_hir(&program, &hir, 0).unwrap();
         hir.fns[0].ret_ty = word_hir::HirTy::Unknown("Wrap".into());

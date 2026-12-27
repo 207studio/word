@@ -1803,7 +1803,32 @@ impl Mono<'_> {
         let mut out = Vec::with_capacity(stmts.len());
         for (i, s) in stmts.iter().enumerate() {
             let tail = tail.filter(|_| i + 1 == stmts.len());
-            self.emit_statement(s, tail, &mut out)?;
+            let checkpoint = (self.scopes.len(), self.loop_entry.len(), out.len());
+            if let Err(issue) = self.emit_statement(s, tail, &mut out) {
+                let Some(issues) = self.issues.as_mut() else {
+                    return Err(issue);
+                };
+                if issues.is_empty() && !self.closures.active() {
+                    return Err(issue);
+                }
+                issues.push(issue);
+                if matches!(s.kind, StmtKind::Return(_)) {
+                    let owner = if self.current.is_empty() {
+                        self.closures.context.owner.as_str()
+                    } else {
+                        self.current.as_str()
+                    };
+                    let name = owner.rsplit_once("::").map_or(owner, |(_, n)| n);
+                    if !name.is_empty() {
+                        if let Some(dropped) = self.dropped_returns.as_mut() {
+                            dropped.insert(name.to_string());
+                        }
+                    }
+                }
+                self.scopes.truncate(checkpoint.0);
+                self.loop_entry.truncate(checkpoint.1);
+                out.truncate(checkpoint.2);
+            }
         }
         self.scopes.pop();
         Ok(out)

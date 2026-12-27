@@ -325,6 +325,7 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
             "ws",
             "verify",
             dir.to_str().unwrap(),
+            "--target=linux-x64",
             "--jobs=2",
             "--format=agent",
         ])
@@ -353,6 +354,7 @@ fn test_ws_verify_cache_reuse_and_abi_isolation() {
             "ws",
             "verify",
             dir.to_str().unwrap(),
+            "--target=linux-x64",
             "--jobs=2",
             "--format=agent",
         ])
@@ -407,6 +409,7 @@ pub fn bump_sum(x: i64, y: i64) -> i64
             "ws",
             "verify",
             dir.to_str().unwrap(),
+            "--target=linux-x64",
             "--jobs=2",
             "--format=agent",
         ])

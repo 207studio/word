@@ -172,6 +172,13 @@ mod tests {
         assert_eq!((e.start_byte, e.end_byte, e.start_col), (36, 36, 37));
         assert_eq!(e.replacement, "dec i ");
         assert!(d.to_json().contains(&word_ast::edits_json(&d.edits)));
+        let overshoot = PROOF.replace("- 1", "- 2");
+        let d = single(&overshoot);
+        assert_eq!(d.code, "E_LOOP_NON_TOTAL");
+        assert_eq!(
+            apply(&overshoot, &d),
+            overshoot.replace(" { i =", " dec i { i =")
+        );
     }
 
     #[test]
@@ -195,11 +202,7 @@ mod tests {
 
     #[test]
     fn unreachable_or_unproved_measures_are_withheld() {
-        for src in [
-            PROOF.replace("= 5", "= 0"),
-            PROOF.replace("- 1", "- 2"),
-            PROOF.replace("- 1", "- 0"),
-        ] {
+        for src in [PROOF.replace("= 5", "= 0"), PROOF.replace("- 1", "- 0")] {
             let diags = diagnose(&src, "src/f.word", true);
             assert!(diags.iter().any(|d| d.code == "E_LOOP_NON_TOTAL"));
             assert!(diags.iter().all(|d| d.edits.is_empty()), "{diags:?}");

@@ -2,14 +2,17 @@ use crate::nodes::{Expr, ExprKind, Origin, Stmt, StmtKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 use word_ast::*;
+use word_hir::{RuntimeCheck, RuntimeChecks};
 use word_ir::ConstEnv;
 use word_own::{BodyPlan, ExitIndex};
 
-use super::{Origins, Session, LOWER};
+use super::{ModuleLowerCtx, Origins, Session, LOWER};
 use crate::hir_types::BodyTypes;
 
 #[derive(Default)]
-struct Input {
+struct Input<'a> {
+    checks: Option<&'a RuntimeChecks>,
+    encoded_sites: usize,
     bytes: Vec<u8>,
     calls: BTreeSet<String>,
     spans: Vec<Origin>,
@@ -18,7 +21,7 @@ struct Input {
     unsupported: bool,
 }
 
-impl Input {
+impl Input<'_> {
     fn len(&mut self, n: usize) {
         self.bytes.extend((n as u64).to_le_bytes());
     }
@@ -109,8 +112,39 @@ impl Input {
         }
     }
 
+    fn runtime_sites(&mut self, e: &Expr) {
+        if let Some(checks) = self.checks {
+            for (&(owner, id, kind), file) in
+                checks.range((e.owner, e.id, RuntimeCheck::Arithmetic)..)
+            {
+                if (owner, id) != (e.owner, e.id) {
+                    break;
+                }
+                self.encoded_sites += 1;
+                match kind {
+                    RuntimeCheck::Arithmetic => self.bytes.push(1),
+                    RuntimeCheck::Index => self.bytes.push(2),
+                    RuntimeCheck::VecIndex => self.bytes.push(3),
+                    RuntimeCheck::SliceRange => self.bytes.push(4),
+                    RuntimeCheck::Narrow { min, max } => {
+                        self.bytes.push(5);
+                        self.bytes.extend(min.to_le_bytes());
+                        self.bytes.extend(max.to_le_bytes());
+                    }
+                }
+                self.bytes.push(file.is_some() as u8);
+                if let Some(path) = file {
+                    self.text(path);
+                    self.len(e.span.line);
+                }
+            }
+        }
+        self.bytes.push(0);
+    }
+
     fn expr(&mut self, e: &Expr, types: Option<&BodyTypes>) {
         use ExprKind::*;
+        self.runtime_sites(e);
         if let Some(types) = types {
             self.ty(&types.ty(e).unwrap_or(Type::Infer));
         }
@@ -484,7 +518,10 @@ impl Session<'_> {
             s.params(&f.params, &f.ret_ty);
             self.signatures.insert(f.name.clone(), s.bytes);
         }
-        let mut input = Input::default();
+        let mut input = Input {
+            checks: Some(&self.runtime_checks),
+            ..Input::default()
+        };
         input.len(consts.types.len());
         for (name, t) in &consts.types {
             input.text(name);
@@ -556,7 +593,7 @@ impl Session<'_> {
             cache.digest(
                 LOWER,
                 &[
-                    b"layout-v2",
+                    b"layout-v3",
                     cache.target().as_bytes(),
                     &[origins.enabled as u8],
                     &input.bytes,
@@ -572,21 +609,25 @@ impl Session<'_> {
         decl: (&Span, &[Stmt]),
         types: &BodyTypes,
         exits: (&ExitIndex, &BodyPlan),
-        origins: &mut Origins,
+        module: &mut ModuleLowerCtx,
     ) {
         let Some(cache) = self.cache else { return };
-        let mut input = Input::default();
+        let sites = module.runtime_sites(types.owner).count();
+        let mut input = Input {
+            checks: (sites != 0).then_some(&module.runtime_checks),
+            ..Input::default()
+        };
         input.span(Origin::Declaration(types.owner), decl.0);
         input.edges.insert(exits.0.root(), *decl.0);
         input.block(decl.1, types, exits.0);
         input.plan(exits.1, &exits.0.root());
         input.calls.insert(name.to_owned());
         input.signatures(&self.signatures);
-        input.markers(origins, name.to_owned());
+        input.markers(&mut module.origins, name.to_owned());
         let Some(proof) = cache.proof(proof_name).filter(|s| !s.is_empty()) else {
             return;
         };
-        if input.unsupported {
+        if input.unsupported || input.encoded_sites != sites {
             return;
         }
         let exec = cache.digest(

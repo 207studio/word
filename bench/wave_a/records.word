@@ -1,0 +1,37 @@
+use std_core::*;
+use std_collections::*;
+
+struct Rec { key: i64, val: i64 }
+
+fn cmp_rec(view a: Rec, view b: Rec) -> Ordering {
+    if a.key < b.key { ret Ordering::Less; }
+    if a.key > b.key { ret Ordering::Greater; }
+    ret Ordering::Equal;
+}
+
+fn main() -> i64 eff { io, mem, clock } {
+    let rs: Vec<Rec> = vec_new();
+    let x = 999;
+    for i in 0..3000000 {
+        x = wrapping_add(wrapping_mul(x, 6364136223846793005), 1442695040888963407);
+        rs.push(Rec { key: x >> 40, val: i });
+    }
+    let t = clock.now_ns();
+    rs.sort_by(cmp_rec);
+    let delta = wrapping_sub(clock.now_ns(), t);
+    if rs.len() != 3000000 { ret 2; }
+    let acc = 0;
+    let pairs = 0;
+    let prev: i64 = -9223372036854775808;
+    for i in 0..rs.len() {
+        let view item = rs.at(i);
+        if item.key < prev { ret 1; }
+        prev = item.key;
+        acc = wrapping_add(wrapping_mul(acc, 31), item.key);
+        pairs = wrapping_add(pairs, wrapping_mul(item.key, item.val));
+    }
+    io.println(acc);
+    io.println(pairs);
+    io.println(delta);
+    ret 0;
+}

@@ -294,9 +294,13 @@ impl CodegenPe64 {
             }
         }
 
+        let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::Win32)?;
         let needs = RuntimeNeeds::scan(module)?;
         let mut cg = Self::new(module);
         cg.uses_crt = needs.uses_crt;
+        if module.uses_intrinsic(IntrinsicKind::IoState) {
+            cg.bss_reserve(word_ir::stdio::STATE_BYTES);
+        }
 
         if needs.helpers.contains(&CallTarget::Popcount) {
             cg.popcount_offset = cg.bss_reserve(4);
@@ -398,10 +402,17 @@ impl CodegenPe64 {
         plan.span(".text", base, starts[0].0, "$start", SpanKind::Startup);
         for (i, &(start, target)) in starts.iter().enumerate() {
             let end = starts.get(i + 1).map_or(base + self.code.len(), |t| t.0);
-            let kind = if matches!(target, CallTarget::Func(_)) {
-                SpanKind::Function
-            } else {
-                SpanKind::Helper
+            let kind = match target {
+                CallTarget::Func(id)
+                    if !word_ir::stdio::is_helper(&module.functions[id.0 as usize].name) =>
+                {
+                    SpanKind::Function
+                }
+                CallTarget::Func(_) => {
+                    plan.planned.insert(target.owner(module));
+                    SpanKind::Helper
+                }
+                _ => SpanKind::Helper,
             };
             plan.span(".text", start, end, &target.owner(module), kind);
         }
