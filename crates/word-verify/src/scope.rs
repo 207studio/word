@@ -21,6 +21,10 @@ impl Scopes<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match &e.kind {
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr(scrutinee);
+                self.arms(arms);
+            }
             ExprKind::Quantifier {
                 binder,
                 lower,
@@ -68,9 +72,18 @@ impl Scopes<'_> {
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.kind {
-            StmtKind::GhostLet { name, value, .. } => {
+            StmtKind::GhostLet {
+                name,
+                value,
+                update,
+                ..
+            } => {
                 self.expr(value);
-                self.bound.push(name.clone());
+                if *update {
+                    self.name(name, s.span);
+                } else {
+                    self.bound.push(name.clone());
+                }
             }
             StmtKind::Let {
                 name,

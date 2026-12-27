@@ -161,7 +161,7 @@ impl<'p> BodyTypes<'p> {
         };
         match self.target(expr) {
             Some(HirCallTarget::Direct(id, _)) => self.function(*id).is_some_and(|f| {
-                f.is_lemma
+                f.is_proof()
                     && (f.name == *callee
                         || word_hir::canonical_key(&f.crate_name, &f.name) == *callee)
             }),
@@ -255,6 +255,7 @@ fn extern_signature(e: &ExternFnDecl) -> FnDecl {
         method_of: None,
         method_name: None,
         is_lemma: false,
+        is_ghost: false,
         is_extern_c: true,
         span: e.span,
     }

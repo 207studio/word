@@ -77,7 +77,8 @@ impl<'a> ProgramIndex<'a> {
                             refs.owners.insert(cf.crate_name.clone());
                         }
                         collect_fn_sig_refs(cf, refs);
-                        if (closure != Closure::Proof && !cf.type_params.is_empty())
+                        if cf.is_ghost
+                            || (closure != Closure::Proof && !cf.type_params.is_empty())
                             || (closure == Closure::Verified
                                 && cf.ret_ownership == Ownership::Inout)
                         {

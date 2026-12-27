@@ -121,9 +121,25 @@ impl SurfaceResolver {
     ) -> Result<(), String> {
         self.normalize_vec_write(stmt, env, crate_name)?;
         match &mut stmt.kind {
-            StmtKind::GhostLet { name, ty, value } => {
-                self.resolve_expr(value, Some(ty), ret_ty, &env.in_proof(), bounds, crate_name)?;
-                bind_ty(env, name, Some(ty.clone()));
+            StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            } => {
+                let proof = env.in_proof();
+                let expected = if *update {
+                    let mut parts = name.split('.');
+                    let root = known_ty(env, parts.next().unwrap()).cloned();
+                    parts.fold(root, |ty, field| self.lookup_field_ty(ty.as_ref()?, field))
+                } else {
+                    (*ty != Type::Infer).then(|| ty.clone())
+                };
+                self.resolve_expr(value, expected.as_ref(), ret_ty, &proof, bounds, crate_name)?;
+                if !*update {
+                    let resolved = expected.or_else(|| self.infer_expr_ty(value, &proof));
+                    bind_ty(env, name, resolved);
+                }
             }
             StmtKind::Let {
                 name,

@@ -857,6 +857,15 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn lower_field_read(&mut self, expr: &Expr) -> Result<ValueId, String> {
+        if let ExprKind::FieldAccess(base, field) = &expr.kind {
+            if field == "len" {
+                if let Some(ty @ Type::Array(_, n)) = self.ty_of(base) {
+                    self.reject_droppable_temp(base, &ty)?;
+                    self.lower_agg_addr(base)?;
+                    return Ok(self.emit_const_int(n as i64, IrType::I64));
+                }
+            }
+        }
         let (root, fields) = flatten_field_access(expr);
         let root_ty = self.require_type(root, "lower: cannot infer base type of field access")?;
         let (total_off, final_ty) = self

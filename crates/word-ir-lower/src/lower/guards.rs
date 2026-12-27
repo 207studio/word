@@ -2,6 +2,14 @@ use super::*;
 use word_hir::RuntimeCheck;
 use IrBinOp::*;
 
+impl BodyTypes<'_> {
+    pub(crate) fn index_length_path(&self, call: &Expr) -> Option<Vec<String>> {
+        let guard =
+            word_ast::index_guard::resolve(self.callee(call)?, |_, name| self.struct_decl(name))?;
+        Some(guard.fields)
+    }
+}
+
 impl ModuleLowerCtx {
     pub(crate) fn runtime_sites(
         &self,
@@ -52,7 +60,7 @@ impl FnLowerCtx<'_> {
         Some(Guard::new(file.as_deref(), expr, kind))
     }
 
-    pub(crate) fn guard_vec_access(
+    pub(crate) fn guard_model_index(
         &mut self,
         expr: &Expr,
         decl: &FnDecl,
@@ -62,14 +70,21 @@ impl FnLowerCtx<'_> {
             return Ok(());
         };
         let [base, index, ..] = args else {
-            return Err("lower: missing Vec operands".into());
+            return Err("lower: missing index guard operands".into());
         };
+        let path = self
+            .types
+            .index_length_path(expr)
+            .ok_or("lower: unsupported index guard declaration")?;
         let (offset, ty) = self
             .mod_ctx
             .layouts
-            .resolve_field_chain(&decl.params[0].ty, &["buf".into(), "init".into()])?;
-        if ty != Type::I64 || self.val_type(*index) != IrType::I64 {
-            return Err("lower: invalid Vec index or length type".into());
+            .resolve_field_chain(&decl.params[0].ty, &path)?;
+        if ty != Type::I64
+            || self.val_type(*base) != IrType::Ptr
+            || self.val_type(*index) != IrType::I64
+        {
+            return Err("lower: invalid index guard operand type".into());
         }
         let len = self.emit_load(*base, offset, MemWidth::I64, IrType::I64);
         self.guard_index_value(&guard, *index, len);

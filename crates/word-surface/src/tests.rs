@@ -66,6 +66,7 @@ pub(crate) fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
         invariants: vec![],
         type_params: vec![],
         mono_origin: None,
+        instance_args: Vec::new(),
         span: SPAN,
     }
 }
@@ -82,6 +83,7 @@ pub(crate) fn program(body: Vec<Stmt>) -> Program {
     Program {
         functions: vec![FnDecl {
             is_lemma: false,
+            is_ghost: false,
             is_pub: false,
             crate_name: String::new(),
             name: "test".into(),
@@ -455,4 +457,52 @@ fn expanded_default_keeps_range_origin_and_binds_v_only_in_the_predicate() {
     assert_eq!(spec.subject, Subject::Binding(()));
     assert_module_reference(&p, spec.lower, "v");
     assert!(matches!(spec.upper.kind, ExprKind::SpecInt(BoundLit(n)) if n == i128::from(u64::MAX)));
+}
+
+#[test]
+fn proof_indexing_uses_only_a_unique_sequence_model() {
+    let index = expr(ExprKind::Index(Box::new(var("xs")), Box::new(int(0))));
+    let mut p = program(vec![tail(index.clone())]);
+    let mut decl = structure("Buffer", Type::I64, int(0));
+    let model = ModelField {
+        is_key: false,
+        is_ghost: true,
+        name: "items".into(),
+        ty: Type::Generic {
+            name: "Seq".into(),
+            args: vec![Type::Bool],
+        },
+        expr: expr(ExprKind::Call {
+            callee: "seq_empty".into(),
+            args: vec![],
+            type_args: vec![],
+        }),
+        span: SPAN,
+    };
+    decl.models.push(model.clone());
+    p.structs.push(decl);
+    let f = &mut p.functions[0];
+    f.params.push(Param {
+        name: "xs".into(),
+        ty: Type::Struct("Buffer".into()),
+        ownership: Ownership::View,
+        refinement: None,
+        span: SPAN,
+    });
+    f.requires.push(index);
+    let mut ambiguous = p.clone();
+    ambiguous.structs[0].models.push(ModelField {
+        name: "other".into(),
+        ..model
+    });
+    resolve_surface(&mut p).unwrap();
+    assert_eq!(p.functions[0].requires[0].to_source(), "vec_at(xs, 0)");
+    assert!(
+        matches!(&p.functions[0].body[0].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Index(..)))
+    );
+    resolve_surface(&mut ambiguous).unwrap();
+    assert!(matches!(
+        ambiguous.functions[0].requires[0].kind,
+        ExprKind::Index(..)
+    ));
 }

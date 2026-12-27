@@ -21,6 +21,8 @@ fn property(owner: &str, field: &str) -> StructDecl {
         defaults: vec![None],
         is_opaque: true,
         models: vec![ModelField {
+            is_key: false,
+            is_ghost: false,
             name: "value".into(),
             ty: Type::I64,
             expr: var(field),
@@ -29,6 +31,7 @@ fn property(owner: &str, field: &str) -> StructDecl {
         invariants: vec![],
         type_params: vec![],
         mono_origin: None,
+        instance_args: Vec::new(),
         span: SPAN,
     }
 }
@@ -60,6 +63,68 @@ fn model_selection_respects_hir_owner_and_qualification() {
         )
         .unwrap();
     assert_eq!(field_path(&expr).as_deref(), Some("ret.first"));
+}
+
+#[test]
+fn proof_reads_preserve_opaque_element_privacy_in_struct_contracts() {
+    let program = Program {
+        structs: vec![property("source", "raw")],
+        ..Program::default()
+    };
+    let hir = build_hir(&program);
+    let index = prepare(&hir, &program).unwrap();
+    let cx = index.bind(&hir);
+    let mut owner = property("client", "data");
+    owner.name = "Rows".into();
+    let item = Type::Struct("source::Box".into());
+    for (callee, collection, args, expected) in [
+        ("seq_get", "Seq", vec![item.clone()], item.clone()),
+        (
+            "map_get",
+            "Map",
+            vec![Type::I64, item.clone()],
+            item.clone(),
+        ),
+        ("map_has", "Map", vec![Type::I64, item], Type::Bool),
+    ] {
+        owner.models[0].ty = Type::Generic {
+            name: collection.into(),
+            args,
+        };
+        let read = Expr {
+            kind: ExprKind::Call {
+                callee: callee.into(),
+                args: vec![
+                    var("value"),
+                    Expr {
+                        kind: ExprKind::Int(0),
+                        span: SPAN,
+                    },
+                ],
+                type_args: Vec::new(),
+            },
+            span: SPAN,
+        };
+        assert_eq!(
+            cx.infer_struct_expr_ty(&owner, &Bindings::new(), &read),
+            Some(expected.clone())
+        );
+        if expected == Type::Bool {
+            continue;
+        }
+        for (field, private) in [("value", false), ("raw", true)] {
+            let access = Expr {
+                kind: ExprKind::FieldAccess(Box::new(read.clone()), field.into()),
+                span: SPAN,
+            };
+            let mut issues = Vec::new();
+            cx.check_struct_expr_opaque_privacy(&owner, &access, &mut issues);
+            assert_eq!(
+                issues.first().map(|i| i.0),
+                private.then_some("E_OPAQUE_FIELD_IN_CONTRACT")
+            );
+        }
+    }
 }
 
 #[test]

@@ -27,6 +27,7 @@ fn strukt(name: &str, fields: Vec<Type>) -> StructDecl {
         invariants: vec![],
         type_params: vec![],
         mono_origin: None,
+        instance_args: Vec::new(),
         span: span(),
     }
 }

@@ -54,21 +54,24 @@ impl SurfaceResolver {
         caller: &str,
         span: Span,
     ) -> Result<Option<String>, String> {
-        let Some(owner @ Type::Generic { name, args }) = ty else {
+        let Some(name) = ty.and_then(super::nominal_type_name) else {
             return Ok(None);
         };
         let Some(decl) = self.structs.get(name) else {
             return Ok(None);
         };
-        if args.len() != 1 || decl.collection_kind() != Some(CollectionKind::Vector) {
+        if decl.collection_kind() != Some(CollectionKind::Vector) {
             return Ok(None);
         }
-        let callee = self.lookup_method(Some(owner), method, caller, span)?;
+        let callee = self.lookup_impl_method(ty, method, caller, span)?;
         Ok(callee.filter(|callee| {
             self.fn_sigs.get(callee).is_some_and(|sig| {
                 sig.crate_name == decl.crate_name
                     && sig.is_pub
-                    && matches!(sig.param_tys.first(), Some(Type::Generic { name: receiver, .. }) if receiver == name)
+                    && !sig.is_proof
+                    && sig.param_tys.len() == if method == "set" { 3 } else { 2 }
+                    && sig.param_tys.get(1) == Some(&Type::I64)
+                    && sig.param_tys.first().and_then(super::nominal_type_name) == Some(name)
             })
         }))
     }
@@ -149,7 +152,7 @@ impl SurfaceResolver {
                 let proof = (!env.proof
                     && !env.contains_key(callee)
                     && (callee == "assert"
-                        || self.fn_sigs.get(callee).is_some_and(|sig| sig.is_lemma)))
+                        || self.fn_sigs.get(callee).is_some_and(|sig| sig.is_proof)))
                 .then(|| env.in_proof());
                 let call = CallSite {
                     env: proof.as_ref().unwrap_or(env),
@@ -264,13 +267,30 @@ impl SurfaceResolver {
                 self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
                 self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                 let ty = self.infer_expr_ty(l, env);
-                if let Some(get) = self.vec_accessor(ty.as_ref(), "get", crate_name, span)? {
+                let get = if env.proof {
+                    match ty.as_ref() {
+                        Some(Type::Generic { name, args }) if name == "Seq" && args.len() == 1 => {
+                            Some(SpecRead::Sequence.name().into())
+                        }
+                        Some(owner)
+                            if self
+                                .collection_type(owner, CollectionKind::Vector)
+                                .is_some() =>
+                        {
+                            Some(SpecRead::LEGACY_SEQUENCE.into())
+                        }
+                        _ => None,
+                    }
+                } else if let Some(index) =
+                    self.vec_accessor(ty.as_ref(), "index", crate_name, span)?
+                {
+                    Some(index)
+                } else {
+                    self.vec_accessor(ty.as_ref(), "get", crate_name, span)?
+                };
+                if let Some(callee) = get {
                     expr.kind = ExprKind::Call {
-                        callee: if env.proof {
-                            "std_collections__vec_at".into()
-                        } else {
-                            get
-                        },
+                        callee,
                         args: vec![super::take_expr(l), super::take_expr(r)],
                         type_args: Vec::new(),
                     };

@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 
 use word_ast::ast::{
-    BinOp, Expr, ExprKind, MatchArm, Ownership, RefinementKind, Span, Stmt, StmtKind, Type, UnOp,
+    BinOp, Expr, ExprKind, MatchArm, Ownership, RefinementKind, Span, SpecRead, Stmt, StmtKind,
+    Type, UnOp,
 };
+
+use word_surface::proof;
 
 use crate::closure::{self, Local};
 use crate::infer::{is_literal, Goal};
@@ -336,7 +339,7 @@ impl Mono<'_> {
         let TypeDecl::Struct(s) = self.types.items[i].decl else {
             return None;
         };
-        let (_, member) = s.fields.iter().find(|(n, _)| n == field)?;
+        let member = self.member(s, field)?;
         self.member_template(owner, member)
     }
 
@@ -357,12 +360,7 @@ impl Mono<'_> {
     }
 
     pub(crate) fn proof_call(&self, name: &str) -> bool {
-        self.lookup_local(name).is_none()
-            && (name == "assert"
-                || self
-                    .fns
-                    .find(name, &self.crate_name)
-                    .is_some_and(|i| matches!(self.fns.items[i].decl, FnRef::Fn(f) if f.is_lemma)))
+        self.lookup_local(name).is_none() && (name == "assert" || self.proof_function(name))
     }
 
     pub(crate) fn proof_expr(
@@ -983,6 +981,19 @@ impl Mono<'_> {
         self.type_params(i).is_empty().then(|| (i, Vec::new()))
     }
 
+    fn member<'a>(&self, decl: &'a word_ast::StructDecl, field: &str) -> Option<&'a Type> {
+        decl.fields
+            .iter()
+            .find(|(n, _)| n == field)
+            .map(|(_, t)| t)
+            .or_else(|| {
+                decl.models
+                    .iter()
+                    .find(|m| self.in_proof && m.name == field)
+                    .map(|m| &m.ty)
+            })
+    }
+
     fn field_type(&mut self, ty: &Type, field: &str) -> Result<Option<Type>, String> {
         if matches!(ty, Type::Array(..) | Type::NamedArray(..) | Type::Slice(_)) {
             return Ok((field == "len").then_some(Type::I64));
@@ -993,8 +1004,8 @@ impl Mono<'_> {
         let TypeDecl::Struct(s) = self.types.items[i].decl else {
             return Ok(None);
         };
-        match s.fields.iter().find(|(n, _)| n == field) {
-            Some((_, t)) => self.decl_member(i, &args, t).map(Some),
+        match self.member(s, field) {
+            Some(t) => self.decl_member(i, &args, t).map(Some),
             None => Ok(None),
         }
     }
@@ -1201,6 +1212,9 @@ impl Mono<'_> {
         span: Span,
     ) -> Result<Walked, String> {
         if self.lookup_local(callee).is_some() {
+            if self.in_proof && SpecRead::parse(callee).is_some() {
+                return self.fail("E_PROOF_PURITY", "shadowed proof operation");
+            }
             return self.invoke_callback(callee, args, type_args, span);
         }
         if let Some(rest) = callee.strip_prefix("__iface::") {
@@ -1299,61 +1313,97 @@ impl Mono<'_> {
         parametric(self.template(ret, &subst, &decl.crate_name))
     }
 
-    fn collection_call(
+    fn runtime_accessor(&self, index: usize, name: &str) -> bool {
+        let FnRef::Fn(f) = self.fns.items[index].decl else {
+            return false;
+        };
+        let [base, key] = f.params.as_slice() else {
+            return false;
+        };
+        if f.is_proof() || base.ownership != Ownership::View {
+            return false;
+        }
+        let (owner, args) = match &base.ty {
+            Type::Generic { name, args } => (name, args.as_slice()),
+            Type::Struct(name) => (name, &[][..]),
+            _ => return false,
+        };
+        let Some(i) = self.find_type(owner, &f.crate_name) else {
+            return false;
+        };
+        let TypeDecl::Struct(decl) = self.types.items[i].decl else {
+            return false;
+        };
+        let Some(read) = SpecRead::runtime_alias(name) else {
+            return false;
+        };
+        let Some(model) = proof::model(decl, read.collection_kind()) else {
+            return false;
+        };
+        let subst = zip_subst(&decl.type_params, args);
+        let Type::Generic { args, .. } = self.template(&model.ty, &subst, &decl.crate_name) else {
+            return false;
+        };
+        match args.as_slice() {
+            [item] => {
+                key.ty == Type::I64 && f.ret_ownership == Ownership::View && f.ret_ty == *item
+            }
+            [k, _] => key.ty == *k,
+            _ => false,
+        }
+    }
+
+    fn proof_builtin(
         &mut self,
         callee: &str,
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<Walked, String> {
-        let generic = |name: &str, args| Type::Generic {
-            name: name.into(),
-            args,
-        };
-        let seq = |elem| generic("Seq", vec![elem]);
-        let map = |k, v| generic("Map", vec![k, v]);
-        let hint = match (callee, expected) {
-            ("seq_get", Some(t)) => Some(seq(t.clone())),
-            (_, Some(t @ Type::Generic { name, .. })) if matches!(name.as_str(), "Seq" | "Map") => {
-                Some(t.clone())
-            }
-            _ => None,
-        };
+        let mut source = proof::hint(callee, expected);
+        let mut template = None;
         let mut values = Vec::with_capacity(args.len());
         let mut operands = Vec::with_capacity(args.len());
         for (i, arg) in args.iter().enumerate() {
-            let parameters = match operands.first() {
-                Some(Some(Type::Generic { args, .. })) => args.as_slice(),
-                _ => &[],
-            };
-            let want = match (callee, i) {
-                ("perm" | "seq_view", 0) | ("perm", 1) => None,
-                (_, 0) => hint.as_ref(),
-                ("seq_push", 1) | ("seq_set", 2) => parameters.first(),
-                ("map_put" | "map_del" | "map_has" | "map_get", n) => parameters.get(n - 1),
-                _ => Some(&Type::I64),
-            };
+            let want = proof::argument(callee, i, source.as_ref());
             let t = self.scan(arg, want)?;
+            if i == 0 {
+                source = t.ty.clone().or(source);
+                template = t.template;
+                if let Some(kind) = proof::projection(callee) {
+                    if let Some((index, args)) =
+                        source.as_ref().and_then(|ty| self.resolve_nominal(ty))
+                    {
+                        let TypeDecl::Struct(decl) = self.types.items[index].decl else {
+                            return self.fail("E_PROOF_TYPE", "expected a collection model");
+                        };
+                        let Some(model) = proof::model(decl, kind) else {
+                            return self.fail("E_PROOF_TYPE", "expected a unique collection model");
+                        };
+                        source = Some(self.decl_member(index, &args, &model.ty)?);
+                        template = self.member_template(template.as_ref(), &model.ty);
+                    }
+                }
+            }
             values.extend(t.expr);
             operands.push(t.ty);
         }
-        let source = operands.first().and_then(Option::as_ref);
-        let ty = match (callee, operands.as_slice()) {
-            ("seq_len", _) => Some(Type::I64),
-            ("map_has" | "perm", _) => Some(Type::Bool),
-            ("seq_view", _) => element(source)
-                .or_else(|| {
-                    let (_, args) = self.resolve_nominal(source?)?;
-                    args.into_iter().next()
-                })
-                .map(seq),
-            ("seq_get" | "map_get", _) => match source {
-                Some(Type::Generic { args, .. }) => args.last().cloned(),
-                _ => expected.cloned(),
-            },
-            ("seq_push" | "seq_set", [None, .., Some(t)]) => Some(seq(t.clone())),
-            ("map_put", [None, Some(k), Some(v)]) => Some(map(k.clone(), v.clone())),
-            _ => source.cloned().or(hint),
-        };
+        if source.is_none() {
+            source = match (callee, operands.as_slice()) {
+                ("seq_push" | "seq_set", [None, .., Some(t)]) => Some(Type::Generic {
+                    name: "Seq".into(),
+                    args: vec![t.clone()],
+                }),
+                ("map_put" | "map_put_if_absent" | "map_update_at", [None, Some(k), Some(v)]) => {
+                    Some(Type::Generic {
+                        name: "Map".into(),
+                        args: vec![k.clone(), v.clone()],
+                    })
+                }
+                _ => None,
+            };
+        }
+        let ty = proof::result(callee, source, expected);
+        let template = proof::result(callee, template, None).and_then(parametric);
         Ok(strong(
             ExprKind::Call {
                 callee: callee.into(),
@@ -1361,7 +1411,8 @@ impl Mono<'_> {
                 type_args: vec![],
             },
             ty,
-        ))
+        )
+        .templated(template))
     }
 
     fn builtin_call(
@@ -1399,23 +1450,6 @@ impl Mono<'_> {
             [_] if callee == "bits_i64_to_u64" => (Some(Type::U64), None),
             [_] if callee == "bits_u64_to_i64" => (Some(Type::I64), None),
             [l, r] if joins_operands(callee) => (arithmetic(l, r), joined_template(l, r)),
-            [arg] if self.in_proof && callee == "old" => (arg.ty.clone(), arg.template.clone()),
-            [base, _]
-                if self.in_proof
-                    && matches!(callee, "vec_at" | "std_collections__vec_at" | "map_value") =>
-            {
-                let i = usize::from(callee == "map_value");
-                let ty = base
-                    .ty
-                    .as_ref()
-                    .and_then(|t| self.resolve_nominal(t))
-                    .and_then(|(_, args)| args.get(i).cloned());
-                let template = match &base.template {
-                    Some(Type::Generic { args, .. }) => args.get(i).cloned().and_then(parametric),
-                    _ => None,
-                };
-                (ty, template)
-            }
             _ => (None, None),
         };
         Ok(strong(
@@ -1446,49 +1480,20 @@ impl Mono<'_> {
         let found = self
             .fns
             .find(callee, lookup_crate.unwrap_or(&self.crate_name));
-        let callee = if self.in_proof && callee == "std_collections__map_get" {
-            "map_get"
-        } else {
-            callee
-        };
-        if !self.in_proof && word_ast::is_spec_collection_call(callee) && found.is_none() {
+        let spec = word_ast::is_proof_collection_call(callee);
+        if !self.in_proof && spec && found.is_none() {
             return self.fail(
                 "E_PROOF_ESCAPE",
                 "collection operations require a specification position",
             );
         }
-        if self.in_proof && word_ast::is_spec_collection_call(callee) {
-            if found.is_some_and(|i| {
-                callee != "map_get"
-                    || !matches!(
-                        self.fns.items[i].crate_name.as_str(),
-                        "std-collections" | "std_collections"
-                    )
-            }) {
+        if self.in_proof && proof::builtin(callee) {
+            if found.is_some_and(|i| !self.runtime_accessor(i, callee)) {
                 return self.fail("E_PROOF_PURITY", "shadowed proof operation");
             }
             self.reject_type_args(callee, false, type_args)?;
-            return self.collection_call(callee, args, expected);
+            return self.proof_builtin(callee, args, expected);
         }
-        let found = if self.in_proof
-            && matches!(
-                callee,
-                "vec_at" | "std_collections__vec_at" | "map_value" | "assert"
-            ) {
-            if let Some(i) = found {
-                if !matches!(callee, "vec_at" | "std_collections__vec_at")
-                    || !matches!(
-                        self.fns.items[i].crate_name.as_str(),
-                        "std-collections" | "std_collections"
-                    )
-                {
-                    return self.fail("E_PROOF_PURITY", "shadowed proof operation");
-                }
-            }
-            None
-        } else {
-            found
-        };
         let Some(i) = found else {
             return self.builtin_call(callee, args, type_args);
         };
@@ -1846,29 +1851,57 @@ impl Mono<'_> {
         Ok(())
     }
 
+    fn assignment_target(
+        &mut self,
+        target: &str,
+        fields: &[String],
+    ) -> Result<(String, Vec<String>, Option<Type>), String> {
+        let (alias, fields) = self.projected(target, fields);
+        let mut want = self.lookup(target).or_else(|| self.lookup(alias));
+        let target = alias.to_owned();
+        let fields = fields.to_vec();
+        for f in &fields {
+            want = match &want {
+                Some(t) => self.field_type(t, f)?,
+                None => None,
+            };
+        }
+        Ok((target, fields, want))
+    }
+
     fn stmt(&mut self, s: &Stmt, tail: Option<&Type>) -> Result<Stmt, String> {
         self.span = s.span;
         let kind = match &s.kind {
-            StmtKind::GhostLet { name, ty, value } => {
-                let declared = match ty {
-                    Type::Generic { name, args } if matches!(name.as_str(), "Seq" | "Map") => {
-                        Some(Type::Generic {
-                            name: name.clone(),
-                            args: args
-                                .iter()
-                                .map(|a| self.concrete_here(a))
-                                .collect::<Result<_, _>>()?,
-                        })
+            StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            } => {
+                let saved = std::mem::replace(&mut self.in_proof, true);
+                let (name, ty, value) = if *update {
+                    let mut parts = name.split('.');
+                    let root = parts.next().unwrap();
+                    let fields: Vec<_> = parts.map(String::from).collect();
+                    let (mut target, path, want) = self.assignment_target(root, &fields)?;
+                    for field in path {
+                        target.push('.');
+                        target.push_str(&field);
                     }
-                    _ => self.annotation(ty)?,
+                    (target, Type::Infer, self.rewrite(value, want.as_ref())?)
+                } else {
+                    let declared = self.annotation(ty)?;
+                    let value = self.expr(value, declared.as_ref())?;
+                    self.span = s.span;
+                    let (ty, slot) = self.let_types(ty, declared, value.slot())?;
+                    (self.bind_value(name, slot), ty, value.expr)
                 };
-                let value = self.proof_expr(value, declared.as_ref())?;
-                self.span = s.span;
-                let (ty, slot) = self.let_types(ty, declared, value.slot())?;
+                self.in_proof = saved;
                 StmtKind::GhostLet {
-                    name: self.bind_value(name, slot),
+                    name,
                     ty,
-                    value: value.expr,
+                    value,
+                    update: *update,
                 }
             }
             StmtKind::Let {
@@ -1947,16 +1980,7 @@ impl Mono<'_> {
                 fields,
                 value,
             } => {
-                let (alias, fields) = self.projected(target, fields);
-                let mut want = self.lookup(target).or_else(|| self.lookup(alias));
-                let target = alias.to_owned();
-                let fields = fields.to_vec();
-                for f in &fields {
-                    want = match &want {
-                        Some(t) => self.field_type(t, f)?,
-                        None => None,
-                    };
-                }
+                let (target, fields, want) = self.assignment_target(target, fields)?;
                 let value = self.rewrite(value, want.as_ref())?;
                 if fields.is_empty() {
                     StmtKind::Assign {

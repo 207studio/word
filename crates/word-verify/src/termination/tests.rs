@@ -113,22 +113,97 @@ fn expect_error(diagnostics: &[Diagnostic], code: &str, function: &str) {
 }
 
 #[test]
-fn a_container_name_does_not_prove_ownership() {
-    for (owner, sealed, name) in [
-        ("user", true, "std_alloc__Box"),
-        ("std-alloc", false, "std_alloc__Box"),
-        ("std-alloc", true, "std_alloc__FakeBox"),
+fn ownership_follows_the_sealed_receiver_and_cleanup() {
+    for (owner, name) in [
+        ("user", "std_alloc__Box"),
+        ("std-alloc", "std_alloc__FakeBox"),
+        ("arena", "Slot"),
     ] {
-        let diagnostics = verify(
-            &BOX.replace("std_alloc__Box", name),
-            owner,
-            sealed,
-            &NODE.replace("std_alloc__Box", name),
-        );
+        let source = BOX.replace("std_alloc__Box", name);
+        let app = NODE.replace("std_alloc__Box", name);
+        let diagnostics = verify(&source, owner, true, &app);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
         expect_error(
-            &diagnostics,
+            &verify(&source, owner, false, &app),
             "E_RECURSION_NON_TOTAL",
             &format!("drop${owner}${name}__Node"),
+        );
+    }
+}
+
+#[test]
+fn renamed_owner_and_accessor_follow_typed_aliases() {
+    let rename = |s: &str| {
+        s.replace("std_alloc__Box", "Cell")
+            .replace("ptr", "address")
+            .replace("see", "read_child")
+    };
+    let source = rename(&format!("{BOX}{BORROW}"))
+        .replace(
+            "if self.address != 0",
+            "let base = self.address; if 0 != base",
+        )
+        .replace("if true {", "let offset = 0;")
+        .replace("self.address, 0);\n        }", "base, offset);")
+        .replace(
+            "ret mem.place::<T>(b.address, 0);",
+            "let loc = 0; ret mem.place::<T>(b.address, loc);",
+        );
+    let app = rename(TRAVERSE);
+    let diagnostics = verify(&source, "arena", true, &app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    for invalid in [
+        source.replace("0 != base", "0 == base"),
+        source.replace("let offset = 0", "let offset = 1"),
+        source.replace("let loc = 0", "let loc = 1"),
+        source.replace("let loc =", "b.address = 0; let loc ="),
+    ] {
+        expect_error(
+            &verify(&invalid, "arena", true, &app),
+            "E_RECURSION_DEC_FAIL",
+            "visit",
+        );
+    }
+}
+
+#[test]
+fn indexed_cleanup_tracks_the_live_prefix_and_element_stride() {
+    let source = RAW_BUF
+        .replace("std_alloc__RawBuf", "Storage")
+        .replace("ptr", "base")
+        .replace("init", "used")
+        .replace("cap", "limit")
+        .replace("let i =", "let width = mem.size_of::<T>(); let i =")
+        .replace("let element =", "let offset = width * i; let element =")
+        .replace("i * mem.size_of::<T>()", "offset");
+    let app = TREE.replace("std_alloc__RawBuf", "Storage");
+    let diagnostics = verify(&source, "arena", true, &app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let modeled = source.replace(
+        "inv used >= 0 && used <= limit",
+        "model live: i64 = used\nmodel bound: i64 = limit\ninv live >= 0 && live <= bound",
+    );
+    let diagnostics = verify(&modeled, "arena", true, &app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    for invalid in [
+        source.replace("dec i", "dec self.used"),
+        source.replace("i > 0", "i >= 0"),
+        source.replace("i - 1", "i - 2"),
+        source.replace("width * i", "width * self.used"),
+        source.replace("i = self.used", "i = self.limit"),
+        source.replace("self.base, offset", "self.limit, offset"),
+        source.replace("let element =", "i = self.used; let element ="),
+        source.replace(
+            "self.limit * mem.size_of::<T>()",
+            "self.used * mem.size_of::<T>()",
+        ),
+        source.replace("used <= limit", "limit <= used"),
+        source.replace("let element =", "mem.free(self.base, width); let element ="),
+    ] {
+        expect_error(
+            &verify(&invalid, "arena", true, &app),
+            "E_RECURSION_NON_TOTAL",
+            "drop$arena$Storage__Tree",
         );
     }
 }
@@ -178,6 +253,38 @@ fn a_take_of_an_unrelated_type_is_not_a_subterm() {
         "E_RECURSION_NON_TOTAL",
         "drop$std-alloc$std_alloc__Box__i64",
     );
+}
+
+#[test]
+fn ambiguous_instance_encodings_do_not_identify_owned_elements() {
+    let qualified = NODE.replace("Node", "app__Node");
+    let diagnostics = verify(BOX, "arena", true, &qualified);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let source = BOX
+        .replace("std_alloc__Box<T>", "Pair<A, B>")
+        .replace("::<T>", "::<i64__bool>");
+    let app = "struct i64__bool { value: Pair<i64, bool> }
+        fn release(own t: i64__bool) eff { mem } {}";
+    let diagnostics = verify(&source, "arena", true, app);
+    expect_error(
+        &diagnostics,
+        "E_RECURSION_NON_TOTAL",
+        "drop$arena$Pair__i64__bool",
+    );
+    for (ty, name) in [("[i64; 3]", "arr_i64_3"), ("Slice<i64>", "slice_i64")] {
+        let source = BOX
+            .replace("std_alloc__Box", "Cell")
+            .replace("::<T>", &format!("::<{name}>"));
+        let app = format!(
+            "struct {name} {{ value: Cell<{ty}> }} fn release(own t: {name}) eff {{ mem }} {{}}"
+        );
+        let diagnostics = verify(&source, "arena", true, &app);
+        expect_error(
+            &diagnostics,
+            "E_RECURSION_NON_TOTAL",
+            &format!("drop$arena$Cell__{name}"),
+        );
+    }
 }
 
 #[test]
@@ -381,6 +488,36 @@ fn updating_a_separate_accumulator_preserves_sibling_descent() {
 }
 
 #[test]
+fn mutable_siblings_must_be_disjoint_entry_subterms() {
+    let source = format!("{BOX}{BORROW}");
+    let app = "enum Option<T> { Some(T), None }
+    struct Node { left: Option<std_alloc__Box<Node>>, right: Option<std_alloc__Box<Node>> }
+    fn walk(inout t: Option<std_alloc__Box<Node>>) dec t eff { mem } {
+        match inout t {
+            Option::None => {}
+            Option::Some(child) => {
+                let inout n = edit(child);
+                walk(n.left);
+                walk(n.right);
+            }
+        }
+    }";
+    let diagnostics = verify(&source, "arena", true, app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    for invalid in [
+        app.replace("walk(n.right)", "walk(n.left)"),
+        app.replace("walk(n.left);", "n.right = Option::None;"),
+        app.replace("walk(n.right)", "walk(t)"),
+    ] {
+        expect_error(
+            &verify(&source, "arena", true, &invalid),
+            "E_RECURSION_DEC_FAIL",
+            "walk",
+        );
+    }
+}
+
+#[test]
 fn replacing_or_shadowing_a_subterm_breaks_descent() {
     let alloc = format!("{BOX}{BORROW}");
     let app = "enum Option<T> { Some(T), None }
@@ -452,7 +589,20 @@ fn a_conditional_counter_can_start_above_the_inclusive_limit() {
 #[test]
 fn descent_requires_the_certified_owned_element_projection() {
     let alloc = format!("{BOX}{BORROW}");
+    let extended = alloc.replace("ptr: i64", "ptr: i64, other: i64");
+    let diagnostics = verify(&extended, "arena", true, TRAVERSE);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     for (source, sealed) in [
+        (extended.replace("b.ptr, 0", "b.other, 0"), true),
+        (extended.replace("self.ptr !=", "self.other !="), true),
+        (
+            extended.replace("mem.free(self.ptr", "mem.free(self.other"),
+            true,
+        ),
+        (
+            extended.replace("let value =", "self.ptr = self.other; let value ="),
+            true,
+        ),
         (alloc.replace("b.ptr, 0", "b.ptr, 8"), true),
         (alloc.replace("self.ptr, 0", "self.ptr, 8"), true),
         (alloc, false),

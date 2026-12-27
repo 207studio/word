@@ -1,36 +1,53 @@
-use crate::cap::fn_canonical_key;
 use crate::UnitCx;
 use std::collections::HashMap;
-use word_ast::{ExprKind, FnDecl, Ownership, Type};
+use word_ast::{FnDecl, Ownership};
 use word_hir::{
     HirCallTarget, HirExpr, HirExprKind, HirFn, HirStmtKind, HirTy, HirVarRef, IntrinsicKind,
     LocalId,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Root,
-    Child,
+#[derive(Clone, PartialEq, Eq)]
+enum Edge {
+    Payload,
+    Field(String),
+    Element,
 }
 
+type Origin = Vec<Edge>;
 type Origins = HashMap<LocalId, Origin>;
 
-fn measure(f: &FnDecl) -> Option<usize> {
-    let ExprKind::Var(name) = &f.decreases.as_ref()?.kind else {
+fn disjoint(a: &Origin, b: &Origin) -> bool {
+    matches!(
+        a.iter().zip(b).find(|(l, r)| l != r),
+        Some((Edge::Field(_), Edge::Field(_)))
+    )
+}
+
+fn measure(f: &HirFn) -> Option<usize> {
+    let HirExprKind::Var {
+        res: HirVarRef::Local(id),
+        ..
+    } = f.decreases.as_ref()?.kind
+    else {
         return None;
     };
-    f.params.iter().position(|p| {
-        p.name == *name && matches!(p.ty, Type::Enum(_) | Type::Struct(_) | Type::Generic { .. })
-    })
+    f.params
+        .iter()
+        .position(|p| p.local == id && matches!(p.ty, HirTy::Enum(..) | HirTy::Struct(..)))
 }
 
 impl UnitCx<'_, '_> {
     pub(crate) fn structural_measure(&self, f: &FnDecl) -> bool {
-        measure(f).is_some()
+        self.view
+            .program
+            .fn_by_name(&f.crate_name, &f.name)
+            .and_then(measure)
+            .is_some()
     }
 
     pub(crate) fn structural_call(&self, caller: &FnDecl, callee: &FnDecl) -> bool {
-        self.descendant(caller, callee) == Some(Origin::Child)
+        self.descendant(caller, callee)
+            .is_some_and(|origin| !origin.is_empty())
     }
 
     fn descendant(&self, caller: &FnDecl, callee: &FnDecl) -> Option<Origin> {
@@ -46,16 +63,21 @@ impl UnitCx<'_, '_> {
         if typed.name != callee.name || typed.crate_name != callee.crate_name {
             return None;
         }
-        let actual = args.get(measure(callee)?)?;
+        let actual = args.get(measure(typed)?)?;
+        let caller = self
+            .view
+            .program
+            .fn_by_name(&caller.crate_name, &caller.name)?;
         let measured = caller.params.get(measure(caller)?)?;
-        let root = self.facts.params.get(&measured.name)?;
+        let root = measured.local;
         let mut separate: Vec<_> = caller
             .params
             .iter()
             .filter(|p| measured.ownership == Ownership::View && p.ownership == Ownership::Inout)
-            .filter_map(|p| self.facts.params.get(&p.name).copied())
+            .map(|p| p.local)
             .collect();
-        let mut origins = Origins::from([(*root, Origin::Root)]);
+        let mut origins = Origins::from([(root, Origin::new())]);
+        let mut writes = Vec::new();
         let mut parent = word_own::HirPath::default();
         let mut steps = self.facts.path.ordinals().iter().copied();
         loop {
@@ -63,7 +85,24 @@ impl UnitCx<'_, '_> {
             for i in 0..index {
                 let stmt = self.facts.stmt(&parent.child(i))?;
                 if !self.stable_stmt(stmt, &separate) {
-                    return None;
+                    let HirStmtKind::Expr(call) = stmt else {
+                        return None;
+                    };
+                    let HirExprKind::Call {
+                        target: HirCallTarget::Direct(previous, _),
+                        args,
+                    } = &call.kind
+                    else {
+                        return None;
+                    };
+                    let [arg] = args.as_slice() else { return None };
+                    if *previous != caller.def_id
+                        || measured.ownership != Ownership::Inout
+                        || !self.stable_expr(arg, None, &separate)
+                    {
+                        return None;
+                    }
+                    writes.push(self.origin(arg, &origins)?);
                 }
                 if let HirStmtKind::Let {
                     local,
@@ -94,7 +133,11 @@ impl UnitCx<'_, '_> {
                 {
                     return None;
                 }
-                return self.origin(actual, &origins);
+                let origin = self.origin(actual, &origins)?;
+                return writes
+                    .iter()
+                    .all(|write| disjoint(write, &origin))
+                    .then_some(origin);
             };
             if !self.stable_expr(expr, None, &separate) {
                 return None;
@@ -104,10 +147,11 @@ impl UnitCx<'_, '_> {
                 HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => {
                     let arm = arms.get(branch as usize)?;
                     if let Some((_, local, _)) = &arm.binding {
-                        if matches!(expr.ty, HirTy::Enum(..))
-                            && self.origin(expr, &origins).is_some()
-                        {
-                            origins.insert(*local, Origin::Child);
+                        if matches!(expr.ty, HirTy::Enum(..)) {
+                            if let Some(mut path) = self.origin(expr, &origins) {
+                                path.push(Edge::Payload);
+                                origins.insert(*local, path);
+                            }
                         }
                     }
                 }
@@ -122,9 +166,9 @@ impl UnitCx<'_, '_> {
             HirExprKind::Var {
                 res: HirVarRef::Local(local),
                 ..
-            } => origins.get(local).copied(),
+            } => origins.get(local).cloned(),
             HirExprKind::FieldAccess(base, field) => {
-                self.origin(base, origins)?;
+                let mut path = self.origin(base, origins)?;
                 let HirTy::Struct(id, _) = &base.ty else {
                     return None;
                 };
@@ -134,85 +178,28 @@ impl UnitCx<'_, '_> {
                         .fields
                         .iter()
                         .any(|(n, ty)| n == field && ty == &expr.ty))
-                .then_some(Origin::Child)
+                .then_some(())?;
+                path.push(Edge::Field(field.clone()));
+                Some(path)
             }
             HirExprKind::Call {
                 target: HirCallTarget::Direct(id, _),
                 args,
             } => {
                 let [base] = args.as_slice() else { return None };
-                self.origin(base, origins)?;
+                let mut path = self.origin(base, origins)?;
                 let getter = self.view.program.fn_by_def(*id)?;
-                self.box_projection(getter).then_some(Origin::Child)
+                if !self.owned_projection(getter)
+                    || getter.ret_ty != expr.ty
+                    || getter.params.first()?.ty != base.ty
+                {
+                    return None;
+                }
+                path.push(Edge::Element);
+                Some(path)
             }
             _ => None,
         }
-    }
-
-    fn box_projection(&self, getter: &HirFn) -> bool {
-        let ([param], [stmt]) = (getter.params.as_slice(), getter.body.as_slice()) else {
-            return false;
-        };
-        if getter.crate_name != "std-alloc"
-            || !matches!(param.ownership, Ownership::View | Ownership::Inout)
-            || getter.ret_ownership != param.ownership
-        {
-            return false;
-        }
-        let HirStmtKind::Return(value) = &stmt.kind else {
-            return false;
-        };
-        let HirExprKind::Call {
-            target: HirCallTarget::Intrinsic(IntrinsicKind::MemPlace, _, types),
-            args,
-        } = &value.kind
-        else {
-            return false;
-        };
-        let ([ptr, offset], [element]) = (args.as_slice(), types.as_slice()) else {
-            return false;
-        };
-        let HirExprKind::FieldAccess(b, field) = &ptr.kind else {
-            return false;
-        };
-        if !matches!(&b.kind, HirExprKind::Var { res: HirVarRef::Local(id), .. } if *id == param.local)
-            || field != "ptr"
-            || !matches!(offset.kind, HirExprKind::Int(0))
-            || element != &getter.ret_ty
-        {
-            return false;
-        }
-        let HirTy::Struct(box_id, _) = &param.ty else {
-            return false;
-        };
-        let Some(owner) = self.view.program.struct_by_def(*box_id) else {
-            return false;
-        };
-        if owner.crate_name != "std-alloc"
-            || !matches!(owner.fields.as_slice(), [(field, HirTy::I64)] if field == "ptr")
-        {
-            return false;
-        }
-        let Some(unit) = self
-            .items
-            .units
-            .iter()
-            .find(|u| u.type_name == owner.name && u.function.crate_name == owner.crate_name)
-        else {
-            return false;
-        };
-        let key = fn_canonical_key(&unit.function);
-        let target = match element {
-            HirTy::Struct(id, _) | HirTy::Enum(id, _) => self.view.program.defs.get(*id),
-            _ => return false,
-        };
-        let target_key = self.types.type_key(&target.crate_name, &target.name);
-        self.has_structural_drop(&unit.function, &key)
-            && self
-                .call_graph
-                .implicit_drops
-                .get(&key)
-                .is_some_and(|targets| targets.len() == 1 && targets.contains(&target_key))
     }
 
     fn stable_stmt(&self, stmt: &HirStmtKind, separate: &[LocalId]) -> bool {
@@ -285,8 +272,10 @@ impl UnitCx<'_, '_> {
     ) -> bool {
         match target {
             HirCallTarget::Direct(id, _) => self.view.program.fn_by_def(*id).is_some_and(|f| {
+                let summary = self.view.program.summaries.get_for_callee(&f.crate_name, &f.name);
                 f.params.iter().enumerate().all(|(i, p)| match p.ownership {
-                    Ownership::View => true,
+                    Ownership::View => summary.is_some_and(|s| !s.mutates_params.contains(&i)
+                        && !s.frees_params.contains(&i) && !s.replaces_params.contains(&i)),
                     Ownership::Copy => p.ty.is_scalar(),
                     Ownership::Own if p.ty.is_scalar() => true,
                     Ownership::Own | Ownership::Inout => crate::hir_view::child(Some(call), i)
@@ -296,7 +285,7 @@ impl UnitCx<'_, '_> {
                                 HirExprKind::Var { res: HirVarRef::Local(id), .. } if separate.contains(id)
                             ) || p.ownership == Ownership::Own && self.owned_result(actual)
                         }),
-                }) || self.box_projection(f)
+                }) || self.owned_projection(f)
             }),
             HirCallTarget::Intrinsic(
                 IntrinsicKind::Wrapping

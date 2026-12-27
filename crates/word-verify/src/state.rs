@@ -47,6 +47,7 @@ pub(crate) struct ExprInfo {
     pub(crate) hir_id: Option<word_hir::HirExprId>,
     pub(crate) hir_ty: Option<word_hir::HirTy>,
     pub(crate) lin: Option<LinExpr>,
+    pub(crate) index_value: Option<LinExpr>,
     pub(crate) alloc_bytes: Option<LinExpr>,
     pub(crate) ty: Option<Type>,
     pub(crate) slice_len: Option<LinExpr>,
@@ -96,6 +97,14 @@ pub(crate) struct OpTerm {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct KeySource {
+    pub(crate) guard: Formula,
+    pub(crate) token: LinExpr,
+    pub(crate) array: String,
+    pub(crate) length: LinExpr,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
     pub(crate) floats: Shared<BTreeMap<String, FloatValue>>,
@@ -122,6 +131,7 @@ pub(crate) struct VerifyState {
     pub(crate) arrays: Shared<BTreeMap<String, ArrayState>>,
     pub(crate) content: Shared<BTreeMap<String, String>>,
     pub(crate) sequences: Shared<BTreeMap<String, (String, LinExpr)>>,
+    pub(crate) key_sources: Shared<BTreeMap<Type, BTreeMap<String, KeySource>>>,
     pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
     pub(crate) element_joins: usize,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
@@ -198,6 +208,7 @@ impl VerifyState {
             arrays: Shared::default(),
             content: Shared::default(),
             sequences: Shared::default(),
+            key_sources: Shared::default(),
             array_escapes: None,
             element_joins: 0,
             freed_bufs: Shared::default(),

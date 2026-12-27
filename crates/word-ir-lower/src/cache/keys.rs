@@ -112,7 +112,7 @@ impl Input<'_> {
         }
     }
 
-    fn runtime_sites(&mut self, e: &Expr) {
+    fn runtime_sites(&mut self, e: &Expr, types: Option<&BodyTypes>) {
         if let Some(checks) = self.checks {
             for (&(owner, id, kind), file) in
                 checks.range((e.owner, e.id, RuntimeCheck::Arithmetic)..)
@@ -124,7 +124,14 @@ impl Input<'_> {
                 match kind {
                     RuntimeCheck::Arithmetic => self.bytes.push(1),
                     RuntimeCheck::Index => self.bytes.push(2),
-                    RuntimeCheck::VecIndex => self.bytes.push(3),
+                    RuntimeCheck::VecIndex => {
+                        self.bytes.push(3);
+                        if let Some(path) = types.and_then(|t| t.index_length_path(e)) {
+                            self.strings(&path);
+                        } else {
+                            self.unsupported = true;
+                        }
+                    }
                     RuntimeCheck::SliceRange => self.bytes.push(4),
                     RuntimeCheck::Narrow { min, max } => {
                         self.bytes.push(5);
@@ -144,7 +151,7 @@ impl Input<'_> {
 
     fn expr(&mut self, e: &Expr, types: Option<&BodyTypes>) {
         use ExprKind::*;
-        self.runtime_sites(e);
+        self.runtime_sites(e, types);
         if let Some(types) = types {
             self.ty(&types.ty(e).unwrap_or(Type::Infer));
         }
@@ -504,7 +511,7 @@ impl Session<'_> {
                 0,
                 f.is_pub as u8,
                 f.is_extern_c as u8,
-                f.is_lemma as u8,
+                f.is_proof() as u8,
                 f.ret_ownership as u8,
             ]);
             s.params(&f.params, &f.ret_ty);

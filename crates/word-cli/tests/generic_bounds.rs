@@ -36,16 +36,18 @@ fn rejects(source: &str, line: usize, details: &[&str]) {
 }
 
 #[test]
-fn vec_read_requires_copy_at_the_call() {
+fn vec_read_requires_a_value_copy_implementation_at_the_call() {
     let source = r#"use std_collections::*;
+struct Owned { n: i64 }
+drop Owned(self) {}
 fn main() -> i64 eff { mem } {
-    let v: Vec<String> = vec_new();
-    v.push(string_from_str("hello"));
+    let v: Vec<Owned> = vec_new();
+    v.push(Owned { n: 3 });
     let x = v.get(0);
     ret 0;
 }"#;
     for call in ["v.get(0)", "vec_try_get(v, 0)"] {
-        rejects(&source.replace("v.get(0)", call), 5, &["Copy", "String"]);
+        rejects(&source.replace("v.get(0)", call), 7, &["Clone", "Owned"]);
     }
 }
 
@@ -84,7 +86,7 @@ fn main() -> i64 eff { mem } {
     let value = m.get_i64(1);
     ret 0;
 }"#;
-    rejects(source, 5, &["Copy", "Vec"]);
+    rejects(source, 5, &["Clone", "Vec"]);
     verify(&source.replace("get_i64", "remove_i64"), 0);
 }
 

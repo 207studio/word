@@ -1,3 +1,4 @@
+pub use crate::spec_read::SpecRead;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -56,23 +57,30 @@ pub fn writes_output_slice(name: &str) -> bool {
 }
 
 pub fn is_spec_collection_call(name: &str) -> bool {
-    matches!(
-        name,
-        "seq_empty"
-            | "seq_len"
-            | "seq_get"
-            | "seq_set"
-            | "seq_push"
-            | "seq_pop"
-            | "seq_swap"
-            | "seq_view"
-            | "map_empty"
-            | "map_has"
-            | "map_get"
-            | "map_put"
-            | "map_del"
-            | "perm"
-    )
+    !SpecRead::model_only(name) && is_proof_collection_call(name)
+}
+
+pub fn is_proof_collection_call(name: &str) -> bool {
+    SpecRead::parse(name).is_some()
+        || matches!(
+            name,
+            "seq_empty"
+                | "seq_len"
+                | "seq_set"
+                | "seq_push"
+                | "seq_pop"
+                | "seq_swap"
+                | "seq_view"
+                | "map_empty"
+                | "map_put"
+                | "map_del"
+                | "map_len_spec"
+                | "map_put_if_absent"
+                | "map_update_at"
+                | "trusted_model"
+                | "same_value"
+                | "perm"
+        )
 }
 
 pub fn tuple_arity(name: &str) -> Option<usize> {
@@ -207,6 +215,15 @@ impl Type {
         }
     }
 
+    fn contains_generic_in(&self, proof: bool) -> bool {
+        match self {
+            Type::Generic { name, args } if proof && matches!(name.as_str(), "Seq" | "Map") => {
+                args.iter().any(Type::contains_generic)
+            }
+            _ => self.contains_generic(),
+        }
+    }
+
     fn has_open_params(&self) -> bool {
         match self {
             Type::TypeParam(_) | Type::Infer => true,
@@ -242,12 +259,60 @@ fn display_list(types: &[Type]) -> String {
     parts.join(", ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinResource {
+    File,
+    TcpListener,
+    TcpStream,
+}
+
+impl BuiltinResource {
+    const ALL: [Self; 3] = [Self::File, Self::TcpListener, Self::TcpStream];
+    const OPEN: &'static str = "Open";
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::TcpListener => "TcpListener",
+            Self::TcpStream => "TcpStream",
+        }
+    }
+
+    pub fn result_name(self) -> &'static str {
+        match self {
+            Self::File => "FileResult",
+            Self::TcpListener => "TcpListenerResult",
+            Self::TcpStream => "TcpStreamResult",
+        }
+    }
+
+    pub fn ty(self) -> Type {
+        Type::Resource {
+            name: self.name().into(),
+            state: Self::OPEN.into(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    pub fn from_type(ty: &Type) -> Option<Self> {
+        match ty {
+            Type::Resource { name, state } if state == Self::OPEN => Self::from_name(name),
+            _ => None,
+        }
+    }
+}
+
 pub fn is_builtin_os_resource(name: &str) -> bool {
-    matches!(name, "File" | "TcpListener" | "TcpStream")
+    BuiltinResource::from_name(name).is_some()
 }
 
 pub fn is_builtin_os_result_enum(name: &str) -> bool {
-    matches!(name, "FileResult" | "TcpListenerResult" | "TcpStreamResult")
+    BuiltinResource::ALL
+        .into_iter()
+        .any(|kind| kind.result_name() == name)
 }
 
 pub fn synchronization_effects(name: &str) -> Option<&'static [&'static str]> {
@@ -263,13 +328,13 @@ pub fn synchronization_effects(name: &str) -> Option<&'static [&'static str]> {
 
 pub fn builtin_os_resources() -> Vec<ResourceDecl> {
     let sp = Span::new(0, 0);
-    ["File", "TcpListener", "TcpStream"]
-        .iter()
-        .map(|name| ResourceDecl {
+    BuiltinResource::ALL
+        .into_iter()
+        .map(|kind| ResourceDecl {
             is_pub: true,
             crate_name: String::new(),
-            name: (*name).to_string(),
-            states: vec!["Open".to_string()],
+            name: kind.name().into(),
+            states: vec![BuiltinResource::OPEN.into()],
             span: sp,
         })
         .collect()
@@ -277,25 +342,17 @@ pub fn builtin_os_resources() -> Vec<ResourceDecl> {
 
 pub fn builtin_os_result_enums() -> Vec<EnumDecl> {
     let sp = Span::new(0, 0);
-    let specs = [
-        ("FileResult", "File"),
-        ("TcpListenerResult", "TcpListener"),
-        ("TcpStreamResult", "TcpStream"),
-    ];
-    specs
-        .iter()
-        .map(|(ename, rname)| EnumDecl {
+    BuiltinResource::ALL
+        .into_iter()
+        .map(|kind| EnumDecl {
             is_pub: true,
             crate_name: String::new(),
-            name: (*ename).to_string(),
+            name: kind.result_name().into(),
             variants: vec![
                 EnumVariantDecl {
                     name: "Ok".to_string(),
                     discriminant: 0,
-                    payload: Some(Type::Resource {
-                        name: (*rname).to_string(),
-                        state: "Open".to_string(),
-                    }),
+                    payload: Some(kind.ty()),
                 },
                 EnumVariantDecl {
                     name: "Err".to_string(),
@@ -308,6 +365,34 @@ pub fn builtin_os_result_enums() -> Vec<EnumDecl> {
             span: sp,
         })
         .collect()
+}
+
+#[test]
+fn builtin_os_results_carry_only_the_declared_open_handle() {
+    let resources = builtin_os_resources();
+    let results = builtin_os_result_enums();
+    assert_eq!(resources.len(), BuiltinResource::ALL.len());
+    assert_eq!(resources.len(), results.len());
+    for (resource, result) in resources.iter().zip(results) {
+        let kind = BuiltinResource::from_name(&resource.name).unwrap();
+        assert_eq!(resource.states, ["Open"]);
+        assert_eq!(result.name, format!("{}Result", resource.name));
+        assert!(Type::Enum(result.name).is_linear());
+        assert_eq!(result.variants[0].name, "Ok");
+        let payload = result.variants[0].payload.as_ref().unwrap();
+        assert_eq!(BuiltinResource::from_type(payload), Some(kind));
+        assert_eq!(result.variants[1].name, "Err");
+        assert_eq!(result.variants[1].payload, Some(Type::I64));
+        let same_name = Type::Struct(resource.name.clone());
+        assert_eq!(BuiltinResource::from_type(&same_name), None);
+        let closed = Type::Resource {
+            name: resource.name.clone(),
+            state: "Closed".into(),
+        };
+        assert_eq!(BuiltinResource::from_type(&closed), None);
+    }
+    assert!(!is_builtin_os_resource("Handle"));
+    assert!(!is_builtin_os_result_enum("HandleResult"));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +441,8 @@ pub struct ResourceDecl {
 
 #[derive(Debug, Clone)]
 pub struct ModelField {
+    pub is_ghost: bool,
+    pub is_key: bool,
     pub name: String,
     pub ty: Type,
     pub expr: Expr,
@@ -376,6 +463,7 @@ pub struct StructDecl {
     pub invariants: Vec<Expr>,
     pub type_params: Vec<String>,
     pub mono_origin: Option<String>,
+    pub instance_args: Vec<Type>,
     #[allow(dead_code)]
     pub span: Span,
 }
@@ -386,23 +474,28 @@ pub enum CollectionKind {
     Map,
 }
 
-impl StructDecl {
+impl Type {
     pub fn collection_kind(&self) -> Option<CollectionKind> {
-        if self.crate_name != "std-collections" {
-            return None;
-        }
-        let origin = self.mono_origin.as_deref().unwrap_or(&self.name);
-        match origin.strip_prefix("std_collections__").unwrap_or(origin) {
-            "Vec" => Some(CollectionKind::Vector),
-            "HashMap" => Some(CollectionKind::Map),
+        match self {
+            Type::Generic { name, args } if name == "Seq" && args.len() == 1 => {
+                Some(CollectionKind::Vector)
+            }
+            Type::Generic { name, args } if name == "Map" && args.len() == 2 => {
+                Some(CollectionKind::Map)
+            }
             _ => None,
         }
     }
+}
 
-    pub fn instance_suffix(&self) -> Option<&str> {
-        self.name
-            .strip_prefix(self.mono_origin.as_deref()?)?
-            .strip_prefix("__")
+impl StructDecl {
+    pub fn collection_kind(&self) -> Option<CollectionKind> {
+        let mut kinds = self
+            .models
+            .iter()
+            .filter_map(|model| model.ty.collection_kind());
+        let kind = kinds.next()?;
+        kinds.next().is_none().then_some(kind)
     }
 }
 
@@ -606,6 +699,7 @@ pub struct IfaceImplDecl {
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub is_lemma: bool,
+    pub is_ghost: bool,
     pub is_pub: bool,
     pub crate_name: String,
     pub name: String,
@@ -667,10 +761,10 @@ pub struct Program {
     pub extern_fns: Vec<ExternFnDecl>,
 }
 
-fn params_have_generics(params: &[Param]) -> bool {
-    params
-        .iter()
-        .any(|p| p.ty.contains_generic() || p.refinement.as_ref().is_some_and(Expr::has_generics))
+fn params_have_generics(params: &[Param], proof: bool) -> bool {
+    params.iter().any(|p| {
+        p.ty.contains_generic_in(proof) || p.refinement.as_ref().is_some_and(Expr::has_generics)
+    })
 }
 
 pub fn is_static_instance_name(name: &str) -> bool {
@@ -688,10 +782,14 @@ fn is_closure_digest(s: &str) -> bool {
 }
 
 impl FnDecl {
+    pub fn is_proof(&self) -> bool {
+        self.is_lemma || self.is_ghost
+    }
+
     pub fn has_generics(&self) -> bool {
         !self.type_params.is_empty()
-            || params_have_generics(&self.params)
-            || self.ret_ty.contains_generic()
+            || params_have_generics(&self.params, self.is_proof())
+            || self.ret_ty.contains_generic_in(self.is_proof())
             || self.ret_refinement.as_ref().is_some_and(Expr::has_generics)
             || self.decreases.as_ref().is_some_and(Expr::has_generics)
             || self
@@ -722,7 +820,7 @@ impl Program {
                     || exprs(&s.invariants)
                     || s.models
                         .iter()
-                        .any(|m| m.ty.contains_generic() || m.expr.has_generics())
+                        .any(|m| m.ty.contains_generic_in(true) || m.expr.has_generics())
             })
             || self.enums.iter().any(|e| {
                 !e.type_params.is_empty()
@@ -738,7 +836,7 @@ impl Program {
             || self
                 .extern_fns
                 .iter()
-                .any(|f| params_have_generics(&f.params) || f.ret_ty.contains_generic())
+                .any(|f| params_have_generics(&f.params, false) || f.ret_ty.contains_generic())
     }
 }
 
@@ -750,13 +848,7 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
     };
     stmts.iter().any(|s| match &s.kind {
         StmtKind::GhostLet { ty, value, .. } => {
-            let generic = match ty {
-                Type::Generic { name, args } if matches!(name.as_str(), "Seq" | "Map") => {
-                    args.iter().any(Type::contains_generic)
-                }
-                _ => ty.contains_generic(),
-            };
-            generic || value.has_generics()
+            ty.contains_generic_in(true) || value.has_generics()
         }
         StmtKind::Let {
             ty,
@@ -1069,6 +1161,7 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub enum StmtKind {
     GhostLet {
+        update: bool,
         name: String,
         ty: Type,
         value: Expr,

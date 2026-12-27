@@ -241,6 +241,12 @@ impl SurfaceResolver {
                         super::LocalType::Value(_) => None,
                     };
                 }
+                if env.proof && crate::proof::builtin(callee) {
+                    let source = args
+                        .first()
+                        .and_then(|arg| self.proof_source(callee, arg, env));
+                    return crate::proof::result(callee, source, None);
+                }
                 if callee == "slice.from_str" {
                     return Some(Type::Slice(Box::new(Type::U8)));
                 }
@@ -380,7 +386,12 @@ impl SurfaceResolver {
                     .filter(|ty| *ty != Type::Infer);
             }
             match &stmt.kind {
-                StmtKind::GhostLet { name, ty, value }
+                StmtKind::GhostLet {
+                    name,
+                    ty,
+                    value,
+                    update: false,
+                }
                 | StmtKind::Let {
                     name, ty, value, ..
                 } => {

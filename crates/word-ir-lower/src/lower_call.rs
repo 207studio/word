@@ -280,7 +280,7 @@ impl<'a> FnLowerCtx<'a> {
             .callee(call)
             .ok_or_else(|| format!("lower: missing signature for function '{}'", callee))?;
         let ir_args = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
-        self.guard_vec_access(call, decl, &ir_args)?;
+        self.guard_model_index(call, decl, &ir_args)?;
 
         let (dst, dst_len) = match fn_ret_ty(&self.mod_ctx.layouts, decl)? {
             IrRetTy::Unit | IrRetTy::SRet(_) => (None, None),

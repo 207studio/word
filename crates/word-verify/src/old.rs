@@ -28,7 +28,7 @@ fn aggregate_argument(f: &FnDecl, expression: &Expr, comparable: bool) -> bool {
         let direct = |arg: &Expr| std::ptr::eq(arg, expression);
         match &parent.kind {
             ExprKind::Call { callee, args, .. }
-                if matches!(callee.as_str(), "perm" | "seq_view") && args.iter().any(direct) =>
+                if word_ast::is_proof_collection_call(callee) && args.iter().any(direct) =>
             {
                 return true;
             }
@@ -77,15 +77,15 @@ impl<'a> UnitCx<'_, 'a> {
                     kind: ExprKind::Index(base, _),
                     ..
                 }] => field_path(base).is_some_and(|name| {
-                    f.params.iter().any(|p| p.name == name)
+                    f.params.iter().any(|p| Some(p.name.as_str()) == name.split('.').next())
                         && matches!(
-                            st.var_types.get(&name),
+                            self.resolve_ssa_key_type(st, &name),
                             Some(Type::Slice(_) | Type::Array(..))
                         )
                 }),
                 [arg] if crate::content::access(arg).is_some() => crate::content::access(arg)
                     .and_then(|(_, receiver, _)| field_path(receiver))
-                    .is_some_and(|path| f.params.iter().any(|p| p.name == path)),
+                    .is_some_and(|path| f.params.iter().any(|p| Some(p.name.as_str()) == path.split('.').next())),
                 [arg] => field_path(arg).is_some_and(|path| {
                     let root = path.split('.').next().unwrap_or_default();
                     let ty = self.resolve_ssa_key_type(st, &path).or_else(|| {
@@ -95,7 +95,7 @@ impl<'a> UnitCx<'_, 'a> {
                     f.params.iter().any(|p| p.name == root)
                         && (ty
                             .as_ref()
-                            .is_some_and(|t| t.is_integer() || *t == Type::Bool)
+                            .is_some_and(|t| t.is_integer() || *t == Type::Bool || matches!(t, Type::Generic {name, ..} if matches!(name.as_str(), "Seq" | "Map")))
                             || aggregate_argument(
                                 f,
                                 e,

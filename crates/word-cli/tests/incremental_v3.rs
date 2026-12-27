@@ -203,6 +203,28 @@ fn stable_summary_invalidates_only_the_leaf_and_contract_invalidates_its_reader(
 }
 
 #[test]
+fn changed_ghost_body_invalidates_transitive_postcondition() {
+    let case = Case::new("ghost");
+    let source = "ghost fn base() -> i64 { ret 1; }
+ghost fn read() -> i64 { ret base(); }
+fn main() -> i64 ens ret == read() { ret 1; }";
+    case.write("app.word", source);
+    let cold = case.run(VERIFY, &[], 0);
+    assert_eq!(count(&cold, "cache_hits"), 0);
+    let warm = case.run(VERIFY, &[], 0);
+    assert_eq!(count(&warm, "cache_hits"), 3);
+    case.write("app.word", &source.replacen("ret 1;", "ret 2;", 1));
+    let rejected = case.run(VERIFY, &[], 1);
+    assert!(rejected.contains("E_POSTCOND_FAIL"), "{rejected}");
+    assert_eq!(
+        semantic(&rejected),
+        semantic(&case.run(VERIFY, &["--no-cache"], 1))
+    );
+    case.write("app.word", source);
+    assert_eq!(count(&case.run(VERIFY, &[], 0), "cache_hits"), 3);
+}
+
+#[test]
 fn binary_diagnostics_and_proof_gate_survive_rescheduling() {
     let case = Case::new("gate");
     case.write("app.word", PROGRAM);
@@ -242,7 +264,7 @@ fn corrupt_records_are_misses_even_with_stale_success_markers() {
     let case = Case::new("damage");
     case.write("app.word", PROGRAM);
     let (original, bytes) = case.build(BUILD, &["--jobs=1"]);
-    let id = word_hash::record::build_id().as_bytes();
+    let mut producer = None;
     for (domain, metric) in [
         (PROOF, "cache_hits"),
         (LOWER, "lower_runs"),
@@ -255,7 +277,15 @@ fn corrupt_records_are_misses_even_with_stale_success_markers() {
         case.write(&format!(".wordcache/crates/root/{key}.ok"), "ok");
         let good = fs::read(path).unwrap();
         let mut foreign = good.clone();
-        let offset = foreign.windows(id.len()).position(|w| w == id).unwrap();
+        let mut header = b"WORD-CACHE\x03".to_vec();
+        header.push(u8::try_from(domain.len()).unwrap());
+        header.extend_from_slice(domain.as_bytes());
+        header.extend_from_slice(key.as_bytes());
+        let id =
+            &good.strip_prefix(header.as_slice()).unwrap()[..word_hash::record::build_id().len()];
+        assert!(id.iter().all(u8::is_ascii_hexdigit));
+        assert_eq!(producer.get_or_insert_with(|| id.to_vec()), id);
+        let offset = header.len();
         foreign[offset] = if foreign[offset] == b'a' { b'b' } else { b'a' };
         let (data, checksum) = foreign.split_at_mut(good.len() - 32);
         checksum.copy_from_slice(&word_hash::sha256_bytes(data));

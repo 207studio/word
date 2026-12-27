@@ -6,8 +6,8 @@ use word_ast::ast::{
 
 use crate::const_eval::ConstTable;
 use crate::hir::{
-    HirEnum, HirError, HirExternFn, HirIface, HirIfaceMethod, HirModel, HirResource, HirStruct,
-    HirVariant,
+    HirDrop, HirEnum, HirError, HirExternFn, HirFn, HirIface, HirIfaceMethod, HirModel,
+    HirResource, HirStruct, HirVariant,
 };
 use crate::ids::{builtin_thread_resource, DefId, DefKind, DefTable};
 use crate::ty::HirTy;
@@ -113,8 +113,12 @@ impl<'p> Env<'p> {
                         .models
                         .iter()
                         .map(|m| HirModel {
+                            is_ghost: m.is_ghost,
+                            is_key: m.is_key,
                             name: m.name.clone(),
-                            ty: self.declared_ty(&m.ty, &site, errors),
+                            ty: self
+                                .resolve_spec(&m.ty, site.crate_name, site.type_params)
+                                .unwrap_or_else(typeck::unknown),
                             expr: None,
                             span: m.span,
                         })
@@ -203,17 +207,21 @@ impl<'p> Env<'p> {
                 type_params: &f.type_params,
                 span: f.span,
             };
+            let resolve = |ty: &Type| {
+                if f.is_proof() {
+                    self.resolve_spec(ty, site.crate_name, site.type_params)
+                        .unwrap_or_else(typeck::unknown)
+                } else {
+                    self.declared_ty(ty, &site, &mut Vec::new())
+                }
+            };
             let sig = Sig {
                 source_params: &f.params,
                 effects: &f.effects,
                 decl: Some(f),
                 type_params: f.type_params.clone(),
-                params: f
-                    .params
-                    .iter()
-                    .map(|p| self.declared_ty(&p.ty, &site, &mut Vec::new()))
-                    .collect(),
-                ret: self.declared_ty(&f.ret_ty, &site, &mut Vec::new()),
+                params: f.params.iter().map(|p| resolve(&p.ty)).collect(),
+                ret: resolve(&f.ret_ty),
             };
             self.sigs.insert(id, sig);
             if let (Some(owner), Some(name)) = (&f.method_of, &f.method_name) {
@@ -262,7 +270,82 @@ impl<'p> Env<'p> {
         externs
     }
 
-    pub(super) fn lower_struct_specs(&mut self, errors: &mut Vec<HirError>) {
+    fn struct_spec_instances(
+        &self,
+        fns: &[HirFn],
+        ifaces: &[HirIface],
+        drops: &[HirDrop],
+    ) -> HashMap<DefId, Vec<typeck::Subst>> {
+        let mut instances: HashMap<_, Vec<_>> = self
+            .structs
+            .iter()
+            .zip(&self.program.structs)
+            .filter(|(decl, s)| {
+                !decl.type_params.is_empty() && (!s.invariants.is_empty() || !s.models.is_empty())
+            })
+            .map(|(decl, _)| (decl.def, Vec::new()))
+            .collect();
+        if instances.is_empty() {
+            return instances;
+        }
+        let mut record = |ty: &HirTy| {
+            let mut pending = vec![ty];
+            while let Some(ty) = pending.pop() {
+                match ty {
+                    HirTy::Struct(id, args) => {
+                        if let Some(found) = instances.get_mut(id) {
+                            let params = &self.struct_of(*id).unwrap().type_params;
+                            let subst = typeck::zip_subst(params, args);
+                            if !found.contains(&subst) {
+                                found.push(subst);
+                            }
+                        }
+                        pending.extend(args);
+                    }
+                    HirTy::Enum(_, args) => pending.extend(args),
+                    HirTy::Slice(t) | HirTy::Array(t, _) | HirTy::Seq(t) => pending.push(t),
+                    HirTy::Map(k, v) => pending.extend([k.as_ref(), v.as_ref()]),
+                    _ => {}
+                }
+            }
+        };
+        for sig in self.sigs.values() {
+            sig.params.iter().for_each(&mut record);
+            record(&sig.ret);
+        }
+        for s in &self.structs {
+            s.fields.iter().for_each(|(_, t)| record(t));
+            s.models.iter().for_each(|m| record(&m.ty));
+        }
+        for e in &self.enums {
+            e.variants
+                .iter()
+                .filter_map(|v| v.payload.as_ref())
+                .for_each(&mut record);
+        }
+        for method in ifaces.iter().flat_map(|i| &i.methods) {
+            method.params.iter().for_each(|p| record(&p.ty));
+            record(&method.ret_ty);
+        }
+        for f in fns {
+            f.locals.iter().for_each(|l| record(&l.ty));
+            f.visit_proof_expressions(|e| record(&e.ty));
+        }
+        for d in drops {
+            d.locals.iter().for_each(|l| record(&l.ty));
+            d.visit_proof_expressions(|e| record(&e.ty));
+        }
+        instances
+    }
+
+    pub(super) fn lower_struct_specs(
+        &mut self,
+        fns: &[HirFn],
+        ifaces: &[HirIface],
+        drops: &[HirDrop],
+        errors: &mut Vec<HirError>,
+    ) {
+        let instances = self.struct_spec_instances(fns, ifaces, drops);
         let program = self.program;
         for (index, s) in program.structs.iter().enumerate() {
             if s.invariants.is_empty()
@@ -289,6 +372,9 @@ impl<'p> Env<'p> {
                     bounds: &[],
                 },
             );
+            if let Some(found) = instances.get(&decl.def) {
+                b.privacy_instances = found;
+            }
             let field_ids: Vec<_> = decl
                 .fields
                 .iter()
@@ -307,12 +393,59 @@ impl<'p> Env<'p> {
                     field_ranges[i] = Some(b.refined(pred, super::Subject::Binding(id), ty));
                 }
             }
-            b.enter_contract();
-            let mut models = Vec::with_capacity(s.models.len());
-            for (m, hir) in s.models.iter().zip(&decl.models) {
-                models.push(b.expr(&m.expr, Some(&hir.ty)));
-                b.locals.declare(&m.name, hir.ty.clone(), m.span);
+            b.enter_proof();
+            let mut keys = decl.models.iter().filter(|m| m.is_key);
+            if let Some(key) = keys.next() {
+                if let Some(extra) = keys.next() {
+                    b.error("E_PROOF_TYPE", extra.span, "multiple key models".into());
+                } else if key.is_ghost
+                    || !matches!(&key.ty, HirTy::Seq(t) if typeck::is_integer(t) || **t == HirTy::Bool)
+                {
+                    b.error(
+                        "E_PROOF_TYPE",
+                        key.span,
+                        "key model must be a computed Seq of integers or bool".into(),
+                    );
+                } else if s.collection_kind() != Some(word_ast::CollectionKind::Vector) {
+                    b.error(
+                        "E_PROOF_TYPE",
+                        key.span,
+                        "key model must be the only collection model".into(),
+                    );
+                }
             }
+            let mut models = Vec::with_capacity(s.models.len());
+            let mut source = s.models.iter();
+            let computed = |m: &HirModel| !m.is_ghost && decl.type_params.is_empty();
+            for group in decl.models.chunk_by(|a, b| computed(a) && computed(b)) {
+                for hir in group {
+                    if b.locals.lookup(&hir.name).is_some() {
+                        b.error(
+                            "E_PROOF_TYPE",
+                            hir.span,
+                            format!("duplicate model or field {}", hir.name),
+                        );
+                    }
+                    if computed(hir) && s.mono_origin.is_some() {
+                        b.check_spec_type(&hir.ty, hir.span, &s.instance_args);
+                    } else {
+                        b.check_ghost_type(&hir.ty, hir.span);
+                    }
+                    if computed(hir) {
+                        b.locals.declare(&hir.name, hir.ty.clone(), hir.span);
+                    }
+                }
+                for (hir, m) in group.iter().zip(&mut source) {
+                    let value = b.expr(&m.expr, Some(&hir.ty));
+                    b.require_type(&value, &hir.ty);
+                    models.push(value);
+                    if !computed(hir) {
+                        b.locals.declare(&hir.name, hir.ty.clone(), hir.span);
+                    }
+                }
+            }
+            b.in_invariant = true;
+            b.instances = b.privacy_instances;
             let invariants = s.invariants.iter().map(|e| b.condition(e)).collect();
             errors.append(&mut b.errors);
             let locals = b.locals.finish();
@@ -345,6 +478,26 @@ impl<'p> Env<'p> {
                     type_params: &names,
                     bounds: &[],
                 };
+                let instances: Vec<_> = self
+                    .program
+                    .iface_impls
+                    .iter()
+                    .filter(|imp| {
+                        self.defs
+                            .lookup(DefKind::Iface, &imp.crate_name, &imp.iface_name)
+                            == Some(def)
+                    })
+                    .map(|imp| {
+                        let args: Vec<_> = std::iter::once(&imp.target_ty)
+                            .chain(&imp.iface_args)
+                            .map(|ty| {
+                                self.resolve(ty, &imp.crate_name, &imp.type_params)
+                                    .unwrap_or_else(typeck::unknown)
+                            })
+                            .collect();
+                        typeck::zip_subst(&names, &args)
+                    })
+                    .collect();
                 HirIface {
                     def,
                     name: i.name.clone(),
@@ -355,7 +508,7 @@ impl<'p> Env<'p> {
                         .iter()
                         .map(|m| {
                             let def = methods.next().expect("declared interface method");
-                            self.lower_iface_method(m, Owner { def, ..owner }, errors)
+                            self.lower_iface_method(m, Owner { def, ..owner }, &instances, errors)
                         })
                         .collect(),
                 }
@@ -367,9 +520,12 @@ impl<'p> Env<'p> {
         &self,
         m: &IfaceMethodDecl,
         owner: Owner<'_>,
+        instances: &[typeck::Subst],
         errors: &mut Vec<HirError>,
     ) -> HirIfaceMethod {
         let mut b = Builder::new(self, owner);
+        b.instances = instances;
+        b.privacy_instances = instances;
         let params = b.params(&m.params);
         b.ret_ty = b.ty(&m.ret_ty, m.span);
         let contracts = b.contracts(Contracts {

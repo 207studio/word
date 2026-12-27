@@ -25,7 +25,7 @@ fn is_simple_symbol_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || "~!@$%^&*_-+=<>.?/".contains(ch)
 }
 
-fn integer(value: i128) -> String {
+pub(crate) fn integer(value: i128) -> String {
     if value < 0 {
         format!("(- {})", value.unsigned_abs())
     } else {
@@ -121,13 +121,10 @@ pub struct Equation {
     pub rhs: LinExpr,
 }
 
-impl Equation {
-    fn assertion(&self) -> String {
-        let result = symbol(&self.name);
-        let a = term(&self.lhs);
-        let b = term(&self.rhs);
-        let (min, op, negative) = match self.op {
-            Arithmetic::Product => return format!("(= {result} (* {a} {b}))"),
+impl Arithmetic {
+    pub(crate) fn expression(&self, a: &str, b: &str, otherwise: &str) -> String {
+        let (min, op, negative) = match *self {
+            Arithmetic::Product => return format!("(* {a} {b})"),
             Arithmetic::Quotient { min } => (min, "div", "(xor (< a 0) (< b 0))"),
             Arithmetic::Remainder { min } => (min, "mod", "(< a 0)"),
         };
@@ -139,7 +136,17 @@ impl Equation {
         } else {
             "(distinct b 0)".into()
         };
-        format!("(let ((a {a}) (b {b})) (=> {guard} (let ((m ({op} (ite (< a 0) (- a) a) (ite (< b 0) (- b) b)))) (= {result} (ite {negative} (- m) m)))))")
+        format!("(let ((a {a}) (b {b})) (ite {guard} (let ((m ({op} (ite (< a 0) (- a) a) (ite (< b 0) (- b) b)))) (ite {negative} (- m) m)) {otherwise}))")
+    }
+}
+
+impl Equation {
+    fn assertion(&self) -> String {
+        let result = symbol(&self.name);
+        let value = self
+            .op
+            .expression(&term(&self.lhs), &term(&self.rhs), &result);
+        format!("(= {result} {value})")
     }
 }
 

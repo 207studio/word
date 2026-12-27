@@ -195,7 +195,9 @@ pub(super) fn collect_ident_names_expr(e: &Expr, out: &mut HashSet<String>) {
 fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
     for s in stmts {
         match &s.kind {
-            StmtKind::GhostLet { name, ty, value } => {
+            StmtKind::GhostLet {
+                name, ty, value, ..
+            } => {
                 out.insert(name.clone());
                 collect_ident_names_type(ty, out);
                 collect_ident_names_expr(value, out);
@@ -331,6 +333,7 @@ fn collect_ident_names_params(params: &[Param], out: &mut HashSet<String>) {
 pub(super) fn collect_ident_names_fn(f: &FnDecl, out: &mut HashSet<String>) {
     let FnDecl {
         is_lemma: _,
+        is_ghost: _,
         is_pub: _,
         crate_name: _,
         name,
@@ -444,6 +447,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         invariants,
         type_params,
         mono_origin: _,
+        instance_args: _,
         span: _,
     } in structs
     {
@@ -454,6 +458,8 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         }
         collect_ident_names_exprs(defaults.iter().chain(field_ranges).flatten(), out);
         for ModelField {
+            is_key: _,
+            is_ghost: _,
             name,
             ty,
             expr,

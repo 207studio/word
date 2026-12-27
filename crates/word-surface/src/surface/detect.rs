@@ -80,8 +80,9 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         sites.expr(&c.value, Forbidden("a constant"))?;
     }
     for s in &program.structs {
-        sites.needs_surface |=
-            tuple_arity(&s.name).is_some() || super::strip_qualifier(&s.name) == "String";
+        sites.needs_surface |= s.collection_kind().is_some()
+            || tuple_arity(&s.name).is_some()
+            || super::strip_qualifier(&s.name) == "String";
         for value in s.defaults.iter().flatten() {
             sites.expr(value, Forbidden("a struct default"))?;
         }
@@ -110,7 +111,8 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         )?;
     }
     for (i, f) in program.functions.iter().enumerate() {
-        sites.needs_surface |= f.method_of.is_some()
+        sites.needs_surface |= f.is_proof()
+            || f.method_of.is_some()
             || f.type_bounds
                 .iter()
                 .any(|(_, bs)| bs.iter().any(|b| b.callable().is_some()));
@@ -122,7 +124,9 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
                 .chain(&f.ret_refinement)
                 .chain(&f.decreases),
         )?;
-        let ctx = if matches!(f.ret_ownership, Ownership::View | Ownership::Inout) {
+        let ctx = if f.is_proof() {
+            Forbidden("a proof function")
+        } else if matches!(f.ret_ownership, Ownership::View | Ownership::Inout) {
             Forbidden("a borrowed projection")
         } else if let Some(plans) = plans {
             Context::Checked(plans.get(i))
@@ -135,6 +139,10 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         sites.block(&d.body, Forbidden("a drop body"))?;
     }
     Ok(sites)
+}
+
+pub(super) fn check_proof_argument(arg: &Expr) -> Result<(), String> {
+    Sites::default().expr(arg, Context::Forbidden("a proof argument"))
 }
 
 impl Sites {
@@ -166,7 +174,8 @@ impl Sites {
     fn block(&mut self, stmts: &[Stmt], ctx: Context<'_>) -> Result<(), String> {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::GhostLet { value, .. } => {
+                StmtKind::GhostLet { value, ty, .. } => {
+                    self.needs_surface |= matches!(ty, Type::Generic { name, .. } if name == "Seq");
                     self.expr(value, Context::Forbidden("a ghost binding"))?
                 }
                 StmtKind::Let {

@@ -61,17 +61,42 @@ impl<'a> UnitCx<'_, 'a> {
         goal: &Formula,
         reason: String,
     ) -> Result<(), ProveErr> {
+        self.external_proof(conds, goal, reason, None)
+    }
+
+    pub(crate) fn external_proof(
+        &self,
+        conds: &Facts,
+        goal: &Formula,
+        reason: String,
+        replay: Option<&dyn Fn(&crate::confirm::Model) -> bool>,
+    ) -> Result<(), ProveErr> {
+        use crate::options::SolverVerdict;
         if self.discovery.in_trial() {
             return Err(ProveErr::Unknown(reason));
         }
-        self.options.fallback(reason, &self.fresh_queries, || {
-            conds
-                .terms
-                .borrow()
-                .implication_script(conds, &self.definitions, goal)
-        })?;
-        self.used_z3.set(true);
-        Ok(())
+        match self.options.fallback(
+            reason,
+            &self.fresh_queries,
+            || {
+                conds.terms.borrow().implication_query(
+                    conds,
+                    &self.definitions,
+                    goal,
+                    &self.theory.borrow(),
+                )
+            },
+            replay,
+        ) {
+            SolverVerdict::Proved => {
+                self.used_z3.set(true);
+                Ok(())
+            }
+            SolverVerdict::ConfirmedCounterexample(witness) => {
+                Err(ProveErr::Counterexample(witness))
+            }
+            SolverVerdict::BudgetExceeded(detail) => Err(ProveErr::Unknown(detail)),
+        }
     }
 
     pub(crate) fn prove_internal(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
@@ -101,4 +126,60 @@ impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn mentions_float_atom(&self, conds: &Facts, goal: &Formula) -> bool {
         word_verify_logic::prove::mentions_float_atom(conds, &self.definitions, goal)
     }
+}
+
+#[test]
+fn quantified_fallback_records_only_unsat_as_a_proof() {
+    if !std::process::Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let mut options = crate::ProofOptions::default();
+    options.enable_z3();
+    let program = word_ast::ast::Program::default();
+    let verifier = crate::Verifier::new(&program).with_options(&options);
+    let cx = UnitCx::new(&verifier.frozen);
+    let facts = Facts::default();
+    let c = LinExpr::constant;
+    let goal = {
+        let mut t = cx.theory.borrow_mut();
+        let name = t.binder();
+        let i = LinExpr::var(&name);
+        let square = t.scalar();
+        facts.terms.borrow_mut().define(
+            &square,
+            Term::Binary {
+                op: word_ast::ast::BinOp::Mul,
+                lhs: i.clone(),
+                rhs: i.clone(),
+                ty: word_ast::ast::Type::I64,
+            },
+        );
+        let init = t.repeat(c(0));
+        let updated = t.store(&init, i.clone(), LinExpr::var(square));
+        let choice = t.ite(Formula::gt(i.clone(), c(0)), &updated, &init);
+        let read = t.select(&choice, i.clone());
+        t.quantify(
+            true,
+            name,
+            word_smt::bounded::Range {
+                lower: c(0),
+                upper: c(100),
+                inclusive: true,
+            },
+            Formula::ge(read, i),
+        )
+    };
+    assert!(matches!(
+        cx.prove(&facts, &Formula::negation(goal.clone())),
+        Err(ProveErr::Unknown(_))
+    ));
+    assert_eq!(options.solver_stats().unwrap().sat, 1);
+    assert!(!options.used_z3() && !cx.used_z3.get());
+    assert_eq!(cx.prove(&facts, &goal), Ok(()));
+    assert_eq!(options.solver_stats().unwrap().unsat, 1);
+    assert!(options.used_z3() && cx.used_z3.get());
 }

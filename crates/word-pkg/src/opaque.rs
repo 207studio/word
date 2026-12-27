@@ -536,7 +536,12 @@ impl<'a> Env<'a> {
                 return Type::Infer;
             }
             match &stmt.kind {
-                StmtKind::GhostLet { name, ty, value }
+                StmtKind::GhostLet {
+                    name,
+                    ty,
+                    value,
+                    update: false,
+                }
                 | StmtKind::Let {
                     name, ty, value, ..
                 } => {
@@ -648,6 +653,12 @@ impl<'a> Env<'a> {
                     let arg_mode = match sig.and_then(|s| s.params.get(i)) {
                         Some((_, Ownership::View)) => Mode::Read,
                         Some((_, Ownership::Inout)) => Mode::Inout,
+                        _ if sig.is_none()
+                            && !locals.contains_key(callee)
+                            && is_proof_collection_call(callee) =>
+                        {
+                            Mode::Read
+                        }
                         _ if matches!(callee.as_str(), "slice.from_array" | "mem.place")
                             && i == 0 =>
                         {
@@ -823,8 +834,16 @@ impl<'a> Env<'a> {
     fn stmts(&self, stmts: &[Stmt], ret_mode: Mode, locals: &mut Locals) -> Result<(), Violation> {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::GhostLet { name, ty, value } => {
+                StmtKind::GhostLet {
+                    name,
+                    ty,
+                    value,
+                    update,
+                } => {
                     self.expr(value, Mode::Read, locals)?;
+                    if *update {
+                        continue;
+                    }
                     locals.insert(
                         name.clone(),
                         if *ty == Type::Infer {

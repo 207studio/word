@@ -1,10 +1,13 @@
+mod bags;
+mod eval;
+mod ground;
+pub use eval::{cell_default_name, cell_name, Input};
+use ground::solve_ground;
+mod script;
 use crate::{Formula, LinExpr, ProveErr, SatResult, SolverConfig};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+pub use script::{Binding, QueryInput, SmtQuery};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-const MAX_INSTANCES: usize = 256;
-const MAX_READS: usize = 64;
-const MAX_LEMMAS: usize = 4096;
-const MAX_ROUNDS: usize = 48;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Debug)]
@@ -51,6 +54,7 @@ struct Store {
 #[derive(Clone, Debug, Default)]
 pub struct Theory {
     next: usize,
+    scalars: HashSet<String>,
     quantifiers: BTreeMap<String, Quantifier>,
     reads: BTreeMap<String, (String, LinExpr)>,
     names: HashMap<(String, LinExpr), String>,
@@ -58,12 +62,32 @@ pub struct Theory {
     versions: HashMap<(String, LinExpr, LinExpr), String>,
     vectors: BTreeMap<String, Vec<LinExpr>>,
     snapshots: HashMap<Vec<LinExpr>, String>,
+    sequence_keys: HashMap<Vec<i128>, i128>,
+    choices: BTreeMap<String, (Formula, String, String)>,
+    joins: HashMap<(Formula, String, String), String>,
+    constants: BTreeMap<String, LinExpr>,
+    repetitions: HashMap<LinExpr, String>,
+}
+
+fn known_condition(f: &Formula) -> bool {
+    match f {
+        Formula::Unknown(_) => false,
+        Formula::And(parts) | Formula::Or(parts) => parts.iter().all(known_condition),
+        Formula::Not(inner) => known_condition(inner),
+        _ => true,
+    }
 }
 
 impl Theory {
     fn fresh(&mut self, kind: &str) -> String {
         self.next += 1;
         format!("$smt_{kind}{}", self.next)
+    }
+
+    pub fn scalar(&mut self) -> String {
+        let name = self.fresh("scalar");
+        self.scalars.insert(name.clone());
+        name
     }
 
     pub fn binder(&mut self) -> String {
@@ -114,7 +138,79 @@ impl Theory {
         name
     }
 
+    pub fn vector_values(&self, id: &str) -> Option<&[LinExpr]> {
+        self.vectors.get(id).map(Vec::as_slice)
+    }
+
+    pub fn sequence_key(&mut self, array: &str, len: LinExpr) -> LinExpr {
+        let prefix = len
+            .as_const()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| {
+                if n == 0 {
+                    return Some(Vec::new());
+                }
+                self.vector_values(array)?
+                    .get(..n)?
+                    .iter()
+                    .map(LinExpr::as_const)
+                    .collect::<Option<Vec<_>>>()
+            });
+        if let Some(values) = prefix {
+            let fresh = self.sequence_keys.len() as i128;
+            return LinExpr::constant(*self.sequence_keys.entry(values).or_insert(fresh));
+        }
+        self.select(&format!("$seq_key:{array}"), len)
+    }
+
+    pub fn ite(&mut self, condition: Formula, yes: &str, no: &str) -> String {
+        if yes == no {
+            return yes.to_owned();
+        }
+        let key = (condition, yes.to_owned(), no.to_owned());
+        if let Some(name) = self.joins.get(&key) {
+            return name.clone();
+        }
+        let name = self.fresh("ite");
+        if known_condition(&key.0) {
+            self.joins.insert(key.clone(), name.clone());
+        }
+        self.choices.insert(name.clone(), key);
+        name
+    }
+
+    pub fn choice(&self, array: &str) -> Option<(Formula, String, String)> {
+        self.choices.get(array).cloned()
+    }
+
+    pub fn repeat(&mut self, value: LinExpr) -> String {
+        if let Some(name) = self.repetitions.get(&value) {
+            return name.clone();
+        }
+        let name = self.fresh("repeat");
+        self.constants.insert(name.clone(), value.clone());
+        self.repetitions.insert(value, name.clone());
+        name
+    }
+
     pub fn store(&mut self, base: &str, index: LinExpr, value: LinExpr) -> String {
+        if let Some(var) = single(&value) {
+            if self
+                .reads
+                .get(var)
+                .is_some_and(|(a, idx)| a == base && *idx == index)
+            {
+                return base.to_owned();
+            }
+        }
+        if let Some(k) = index.as_const().and_then(|k| usize::try_from(k).ok()) {
+            if self.vectors.get(base).and_then(|vs| vs.get(k)) == Some(&value) {
+                return base.to_owned();
+            }
+        }
+        if self.constants.get(base) == Some(&value) {
+            return base.to_owned();
+        }
         let key = (base.to_owned(), index.clone(), value.clone());
         if let Some(name) = self.versions.get(&key) {
             return name.clone();
@@ -145,47 +241,49 @@ impl Theory {
         self.quantifiers.is_empty() && self.reads.is_empty()
     }
 
-    fn check_array_constructors(&self) -> Checked<()> {
-        if self.quantifiers.is_empty() || self.vectors.is_empty() && self.writes.is_empty() {
-            return Ok(());
-        }
-        let binders: BTreeSet<_> = self.quantifiers.values().map(|q| &q.binder).collect();
-        let mut pending: Vec<_> = self
-            .vectors
-            .values()
-            .flatten()
-            .chain(self.writes.values().flat_map(|w| [&w.index, &w.value]))
-            .collect();
-        let mut seen = BTreeSet::new();
-        while let Some(term) = pending.pop() {
-            for name in term.coeffs.keys() {
-                if binders.contains(name) {
-                    return Err(ProveErr::Unknown(
-                        "binder-dependent array constructor".into(),
-                    ));
-                }
-                if let Some((_, index)) = self.reads.get(name) {
-                    if seen.insert(name) {
-                        pending.push(index);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn prove(
         &self,
         facts: &[Formula],
         goal: &Formula,
         config: SolverConfig,
     ) -> Result<(), ProveErr> {
-        self.check_array_constructors()?;
-        let mut query = Query {
-            theory: self.clone(),
-            ..Default::default()
+        self.prove_with(facts, goal, config, |_| None)
+    }
+
+    pub fn prove_with<'a>(
+        &'a self,
+        facts: &'a [Formula],
+        goal: &'a Formula,
+        config: SolverConfig,
+        resolve: impl Fn(&str) -> Option<Binding<'a>>,
+    ) -> Result<(), ProveErr> {
+        let Some(bindings) = self.ground_bindings(facts, goal, resolve) else {
+            return Err(ProveErr::Unknown(
+                "binder-dependent constructor or unsupported term".into(),
+            ));
         };
-        query.run(facts, goal, config)
+        let mut query = Query {
+            bindings: &bindings,
+            facts,
+            goal,
+            completed: Vec::new(),
+            source: self,
+            generated: Theory {
+                next: self.next,
+                ..Default::default()
+            },
+            work: config.fm_work_budget,
+            seen_reads: HashSet::new(),
+            ordered: Vec::new(),
+            universals: VecDeque::new(),
+            reads: Vec::new(),
+            triggers: Vec::new(),
+            lemmas: Vec::new(),
+            fixed: Vec::new(),
+            distinct: HashSet::new(),
+            equal: HashSet::new(),
+        };
+        query.run(config)
     }
 }
 
@@ -202,19 +300,28 @@ struct Universal {
     env: Env,
     negative: bool,
     disabled: Formula,
+    cursor: usize,
+    limit: Option<usize>,
 }
 
-#[derive(Clone, Default)]
-struct Query {
-    theory: Theory,
-    instances: usize,
-    universals: Vec<Universal>,
+#[derive(Clone)]
+struct Query<'a> {
+    bindings: &'a HashMap<&'a str, Binding<'a>>,
+    facts: &'a [Formula],
+    goal: &'a Formula,
+    completed: Vec<Universal>,
+    source: &'a Theory,
+    generated: Theory,
+    work: usize,
+    seen_reads: HashSet<String>,
+    ordered: Vec<(Universal, String)>,
+    universals: VecDeque<Universal>,
     reads: Vec<String>,
     triggers: Vec<LinExpr>,
     lemmas: Vec<Formula>,
     fixed: Vec<Formula>,
-    distinct: Vec<LinExpr>,
-    equal: Vec<LinExpr>,
+    distinct: HashSet<LinExpr>,
+    equal: HashSet<LinExpr>,
 }
 
 fn single(e: &LinExpr) -> Option<&str> {
@@ -226,49 +333,93 @@ fn single(e: &LinExpr) -> Option<&str> {
     None
 }
 
-fn candidate(out: &mut Vec<LinExpr>, value: LinExpr) {
-    if !out.contains(&value) {
-        out.push(value);
-    }
-}
-
-impl Query {
-    fn charge_instance(&mut self) -> Checked<()> {
-        if self.instances >= MAX_INSTANCES {
-            return Err(exhausted());
-        }
-        self.instances += 1;
+impl Query<'_> {
+    fn charge(&mut self) -> Checked<()> {
+        self.work = self.work.checked_sub(1).ok_or_else(exhausted)?;
         Ok(())
     }
 
-    fn linear(&mut self, e: &LinExpr, env: &Env, depth: usize) -> Checked<LinExpr> {
-        if depth > MAX_DEPTH {
-            return Err(exhausted());
+    fn select(&mut self, array: &str, index: LinExpr) -> LinExpr {
+        if let Some(name) = self.source.names.get(&(array.to_owned(), index.clone())) {
+            return LinExpr::var(name);
         }
-        let mut result = LinExpr::constant(e.constant);
-        for (name, k) in &e.coeffs {
-            let value = if let Some(arg) = env.get(name) {
-                arg.clone()
-            } else if let Some((array, index)) = self.theory.reads.get(name).cloned() {
-                let index = self.linear(&index, env, depth + 1)?;
-                let value = self.theory.select(&array, index);
-                let read = single(&value).ok_or_else(exhausted)?.to_owned();
-                if !self.reads.contains(&read) {
-                    if self.reads.len() >= MAX_READS {
-                        return Err(exhausted());
+        self.generated.select(array, index)
+    }
+
+    fn lookup(&self, name: &str) -> Option<&(String, LinExpr)> {
+        self.source
+            .reads
+            .get(name)
+            .or_else(|| self.generated.reads.get(name))
+    }
+
+    fn linear(&mut self, e: &LinExpr, env: &Env) -> Checked<LinExpr> {
+        fn rewrite(e: &LinExpr, substitutions: &Env) -> Checked<LinExpr> {
+            let mut result = LinExpr::constant(e.constant);
+            for (name, k) in &e.coeffs {
+                if let Some(value) = substitutions.get(name) {
+                    result = value
+                        .checked_scale(*k)
+                        .and_then(|term| result.checked_add(&term))
+                        .ok_or_else(exhausted)?;
+                } else {
+                    let sum = result
+                        .coeffs
+                        .get(name)
+                        .copied()
+                        .unwrap_or(0)
+                        .checked_add(*k)
+                        .ok_or_else(exhausted)?;
+                    if sum == 0 {
+                        result.coeffs.remove(name);
+                    } else {
+                        result.coeffs.insert(name.clone(), sum);
                     }
-                    self.reads.push(read);
                 }
-                value
-            } else {
-                LinExpr::var(name)
-            };
-            result = value
-                .checked_scale(*k)
-                .and_then(|term| result.checked_add(&term))
-                .ok_or_else(exhausted)?;
+            }
+            Ok(result)
         }
-        Ok(result)
+        let mut substitutions = env.clone();
+        let mut pending: Vec<_> = e.coeffs.keys().map(|n| (n.clone(), false)).collect();
+        let mut visiting = HashSet::new();
+        while let Some((name, done)) = pending.pop() {
+            if substitutions.contains_key(&name)
+                || (env.is_empty() && self.seen_reads.contains(&name))
+            {
+                continue;
+            }
+            if self.source.quantifiers.contains_key(&name) {
+                return Err(ProveErr::Unknown("quantifier used as an integer".into()));
+            }
+            let Some((array, index)) = self.lookup(&name) else {
+                continue;
+            };
+            if !done {
+                if !visiting.insert(name.clone()) {
+                    return Err(exhausted());
+                }
+                pending.push((name, true));
+                pending.extend(index.coeffs.keys().map(|n| (n.clone(), false)));
+                continue;
+            }
+            visiting.remove(&name);
+            let value = if env.is_empty() {
+                LinExpr::var(&name)
+            } else {
+                let array = array.clone();
+                self.select(&array, rewrite(index, &substitutions)?)
+            };
+            let read = single(&value).ok_or_else(exhausted)?.to_owned();
+            if self.seen_reads.insert(read.clone()) {
+                self.reads.push(read);
+            }
+            substitutions.insert(name, value);
+        }
+        if env.is_empty() {
+            Ok(e.clone())
+        } else {
+            rewrite(e, &substitutions)
+        }
     }
 
     fn ground(&mut self, f: &Formula, env: &Env, negative: bool, depth: usize) -> Checked<Formula> {
@@ -290,14 +441,19 @@ impl Query {
             }
             Formula::Le(e) => {
                 if let Some(mut quant) = single(e)
-                    .and_then(|n| self.theory.quantifiers.get(n))
+                    .and_then(|n| self.source.quantifiers.get(n))
                     .cloned()
                 {
-                    quant.range.lower = self.linear(&quant.range.lower, env, 0)?;
-                    quant.range.upper = self.linear(&quant.range.upper, env, 0)?;
+                    quant.range.lower = self.linear(&quant.range.lower, env)?;
+                    quant.range.upper = self.linear(&quant.range.upper, env)?;
                     if quant.forall != negative {
-                        let atom = Formula::Le(LinExpr::var(self.theory.fresh("guard")));
-                        self.universals.push(Universal {
+                        let atom = Formula::lt(
+                            LinExpr::var(self.generated.fresh("guard")),
+                            LinExpr::constant(0),
+                        );
+                        self.universals.push_back(Universal {
+                            cursor: 0,
+                            limit: None,
                             quant,
                             env: env.clone(),
                             negative,
@@ -305,9 +461,9 @@ impl Query {
                         });
                         return Ok(atom);
                     }
-                    self.charge_instance()?;
-                    let witness = LinExpr::var(self.theory.fresh("witness"));
-                    candidate(&mut self.triggers, witness.clone());
+                    self.charge()?;
+                    let witness = LinExpr::var(self.generated.fresh("witness"));
+                    self.triggers.push(witness.clone());
                     let mut inner = env.clone();
                     inner.insert(quant.binder, witness.clone());
                     return Ok(Formula::And(vec![
@@ -315,7 +471,7 @@ impl Query {
                         self.ground(&quant.body, &inner, negative, depth + 1)?,
                     ]));
                 }
-                let term = Formula::Le(self.linear(e, env, 0)?);
+                let term = Formula::Le(self.linear(e, env)?);
                 return Ok(if negative {
                     Formula::negation(term)
                 } else {
@@ -332,70 +488,186 @@ impl Query {
         })
     }
 
-    fn add(&mut self, lemma: Formula) -> Checked<()> {
-        if self.lemmas.len() >= MAX_LEMMAS {
-            return Err(exhausted());
-        }
-        self.lemmas.push(lemma);
-        Ok(())
+    fn read(&mut self, array: &str, index: LinExpr) -> Checked<LinExpr> {
+        let read = self.select(array, index);
+        self.linear(&read, &Env::new())
     }
 
     fn frames(&mut self, start: usize) -> Checked<()> {
         let mut at = start;
+        let env = Env::new();
         while at < self.reads.len() {
-            let name = self.reads[at].clone();
-            let (array, index) = self.theory.reads[&name].clone();
+            let name = &self.reads[at];
+            let (original, index) = self.lookup(name).ok_or_else(exhausted)?.clone();
+            let mut array = original.clone();
             let value = LinExpr::var(name);
-            if let Some(write) = self.theory.writes.get(&array).cloned() {
-                let prev = self.theory.select(&write.base, index.clone());
-                let prev = self.linear(&prev, &Env::new(), 0)?;
-                let stored = self.linear(&write.value, &Env::new(), 0)?;
-                let key = self.linear(&write.index, &Env::new(), 0)?;
-                let diff = index.checked_sub(&key).ok_or_else(exhausted)?;
-                if diff.as_const() == Some(0) || self.equal.contains(&diff) {
-                    self.fixed.push(Formula::eq(value.clone(), stored));
-                } else if diff.as_const().is_some() || self.distinct.contains(&diff) {
-                    self.fixed.push(Formula::eq(value.clone(), prev));
-                } else {
-                    self.add(Formula::Or(vec![
-                        Formula::ne(index.clone(), key.clone()),
-                        Formula::eq(value.clone(), stored),
-                    ]))?;
-                    self.add(Formula::Or(vec![
-                        Formula::eq(index.clone(), key),
-                        Formula::eq(value.clone(), prev),
-                    ]))?;
-                }
-            }
-            if let Some(values) = self.theory.vectors.get(&array).cloned() {
-                for (k, cell) in values.into_iter().enumerate() {
-                    if let Some(at) = index.as_const() {
-                        if at == k as i128 {
-                            let cell = self.linear(&cell, &Env::new(), 0)?;
-                            self.fixed.push(Formula::eq(value.clone(), cell));
-                        }
-                        continue;
-                    }
-                    let cell = self.linear(&cell, &Env::new(), 0)?;
-                    self.add(Formula::Or(vec![
-                        Formula::ne(index.clone(), LinExpr::constant(k as i128)),
-                        Formula::eq(value.clone(), cell),
-                    ]))?;
-                }
-            }
-            for j in 0..at {
-                let other = &self.reads[j];
-                let (base, key) = &self.theory.reads[other];
-                if *base == array {
-                    self.add(Formula::Or(vec![
-                        Formula::ne(index.clone(), key.clone()),
-                        Formula::eq(value.clone(), LinExpr::var(other)),
-                    ]))?;
-                }
-            }
             at += 1;
+            while let Some(write) = self.source.writes.get(&array).cloned() {
+                let diff = index.checked_sub(&write.index).ok_or_else(exhausted)?;
+                if diff.as_const() == Some(0) || self.equal.contains(&diff) {
+                    let stored = self.linear(&write.value, &env)?;
+                    self.fixed.push(Formula::eq(value.clone(), stored));
+                    break;
+                }
+                if diff.as_const().is_some() || self.distinct.contains(&diff) {
+                    array = write.base;
+                    continue;
+                }
+                let prev = self.read(&write.base, index.clone())?;
+                let stored = self.linear(&write.value, &env)?;
+                let key = self.linear(&write.index, &env)?;
+                self.lemmas.push(Formula::Or(vec![
+                    Formula::ne(index.clone(), key.clone()),
+                    Formula::eq(value.clone(), stored),
+                ]));
+                self.lemmas.push(Formula::Or(vec![
+                    Formula::eq(index.clone(), key),
+                    Formula::eq(value.clone(), prev),
+                ]));
+                break;
+            }
+            if self.source.writes.contains_key(&array) {
+                continue;
+            }
+            if array != original {
+                let prev = self.read(&array, index)?;
+                self.fixed.push(Formula::eq(value, prev));
+            } else if let Some(cell) = self.source.constants.get(&array).cloned() {
+                let cell = self.linear(&cell, &env)?;
+                self.fixed.push(Formula::eq(value, cell));
+            } else if let Some((condition, yes, no)) = self.source.choice(&array) {
+                for (branch, negative) in [(yes, true), (no, false)] {
+                    let disabled = self.ground(&condition, &env, negative, 0)?;
+                    let selected = self.read(&branch, index.clone())?;
+                    self.lemmas.push(Formula::Or(vec![
+                        disabled,
+                        Formula::eq(value.clone(), selected),
+                    ]));
+                }
+            } else if let Some(elems) = self.source.vectors.get(&array) {
+                if let Some(cell) = index
+                    .as_const()
+                    .and_then(|k| usize::try_from(k).ok())
+                    .and_then(|k| elems.get(k))
+                    .cloned()
+                {
+                    let cell = self.linear(&cell, &env)?;
+                    self.fixed.push(Formula::eq(value, cell));
+                } else if !elems.is_empty() {
+                    let mut hull: Option<(i128, i128)> = None;
+                    let mut all_const = true;
+                    for elem in elems {
+                        let Some(c) = elem.as_const() else {
+                            all_const = false;
+                            break;
+                        };
+                        hull = Some(hull.map_or((c, c), |(lo, hi)| (lo.min(c), hi.max(c))));
+                    }
+                    if all_const {
+                        if let Some((lo, hi)) = hull {
+                            let zero = LinExpr::constant(0);
+                            let len = LinExpr::constant(elems.len() as i128);
+                            self.lemmas.push(Formula::Or(vec![
+                                Formula::lt(index.clone(), zero.clone()),
+                                Formula::ge(index.clone(), len.clone()),
+                                Formula::ge(value.clone(), LinExpr::constant(lo)),
+                            ]));
+                            self.lemmas.push(Formula::Or(vec![
+                                Formula::lt(index.clone(), zero),
+                                Formula::ge(index, len),
+                                Formula::le(value, LinExpr::constant(hi)),
+                            ]));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    fn conflict(&mut self, model: &BTreeMap<String, i128>) -> Checked<Option<Formula>> {
+        let mut observed = HashMap::new();
+        for name in &self.reads {
+            let (array, index) = self.lookup(name).ok_or_else(exhausted)?;
+            let k = index.checked_eval(model).ok_or_else(exhausted)?;
+            let value = LinExpr::var(name);
+            let actual = value.checked_eval(model);
+            if let Some(other) = observed.insert((array, k), name) {
+                if LinExpr::var(other).checked_eval(model) != actual {
+                    return Ok(Some(Formula::Or(vec![
+                        Formula::eq(value, LinExpr::var(other)),
+                        Formula::ne(
+                            index.clone(),
+                            self.lookup(other).ok_or_else(exhausted)?.1.clone(),
+                        ),
+                    ])));
+                }
+            }
+            if index.as_const().is_none() {
+                if let Some(cell) = usize::try_from(k)
+                    .ok()
+                    .and_then(|k| self.source.vectors.get(array)?.get(k))
+                {
+                    if cell.checked_eval(model) != actual || !self.active(cell) {
+                        let cell = cell.clone();
+                        let index = index.clone();
+                        let before = self.reads.len();
+                        let cell = self.linear(&cell, &Env::new())?;
+                        self.frames(before)?;
+                        return Ok(Some(Formula::Or(vec![
+                            Formula::ne(index, LinExpr::constant(k)),
+                            Formula::eq(value, cell),
+                        ])));
+                    }
+                }
+            }
+        }
+        for (u, array) in &self.ordered {
+            if u.disabled.eval(model) == Some(true) {
+                continue;
+            }
+            let lo = u
+                .quant
+                .range
+                .lower
+                .checked_eval(model)
+                .ok_or_else(exhausted)?;
+            let end = u.quant.range.last().ok_or_else(exhausted)?;
+            let hi = end.checked_eval(model).ok_or_else(exhausted)?;
+            let mut points = Vec::new();
+            for name in &self.reads {
+                let (base, index) = self.lookup(name).ok_or_else(exhausted)?;
+                if base == array {
+                    let k = index.checked_eval(model).ok_or_else(exhausted)?;
+                    if k >= lo && k.checked_sub(1).is_none_or(|last| last <= hi) {
+                        points.push((k, name, index));
+                    }
+                }
+            }
+            points.sort_unstable_by_key(|p| p.0);
+            for pair in points.windows(2) {
+                let (_, x, i) = pair[0];
+                let (_, y, j) = pair[1];
+                let ordered = Formula::le(LinExpr::var(x), LinExpr::var(y));
+                if ordered.eval(model) != Some(true) {
+                    let last = j.checked_sub(&LinExpr::constant(1)).ok_or_else(exhausted)?;
+                    return Ok(Some(Formula::Or(vec![
+                        u.disabled.clone(),
+                        Formula::lt(i.clone(), u.quant.range.lower.clone()),
+                        Formula::gt(i.clone(), j.clone()),
+                        Formula::gt(last, end),
+                        ordered,
+                    ])));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn active(&self, cell: &LinExpr) -> bool {
+        cell.coeffs
+            .keys()
+            .all(|n| !self.source.reads.contains_key(n) || self.seen_reads.contains(n))
     }
 
     fn adjacency(&self, u: &Universal) -> Option<String> {
@@ -406,7 +678,7 @@ impl Query {
             return None;
         }
         let operand = |sign| {
-            self.theory
+            self.source
                 .reads
                 .get(e.coeffs.iter().find(|(_, k)| **k == sign)?.0)
         };
@@ -418,96 +690,120 @@ impl Query {
         .then(|| a.clone())
     }
 
-    fn order(&mut self, u: &Universal, array: &str) -> Checked<()> {
-        let reads: Vec<_> = self
-            .reads
+    fn prepare(&mut self, constraints: &[Formula]) -> Checked<()> {
+        self.frames(0)?;
+        if self.universals.is_empty() {
+            return Ok(());
+        }
+        let mut seen: HashSet<_> = self.triggers.iter().cloned().collect();
+        for at in 0..self.reads.len() {
+            let (array, index) = self.lookup(&self.reads[at]).ok_or_else(exhausted)?;
+            if array.starts_with("$bag:") {
+                continue;
+            }
+            let index = index.clone();
+            if seen.insert(index.clone()) {
+                self.triggers.push(index);
+            }
+        }
+        if !self
+            .universals
             .iter()
-            .filter(|n| self.theory.reads[*n].0 == array)
-            .cloned()
-            .collect();
-        for x in &reads {
-            for y in &reads {
-                if x == y {
-                    continue;
+            .any(|u| u.negative || !u.quant.body.vars().iter().any(|n| self.source.is_atom(n)))
+        {
+            return Ok(());
+        }
+        for name in constraints.iter().flat_map(Formula::vars) {
+            if !name.starts_with("$smt_") {
+                let term = LinExpr::var(name);
+                if seen.insert(term.clone()) {
+                    self.triggers.push(term);
                 }
-                let i = self.theory.reads[x].1.clone();
-                let j = self.theory.reads[y].1.clone();
-                let end = j.checked_sub(&LinExpr::constant(1)).ok_or_else(exhausted)?;
-                self.add(Formula::Or(vec![
-                    u.disabled.clone(),
-                    Formula::lt(i.clone(), u.quant.range.lower.clone()),
-                    Formula::gt(i, j),
-                    Formula::gt(end, u.quant.range.last().ok_or_else(exhausted)?),
-                    Formula::le(LinExpr::var(x), LinExpr::var(y)),
-                ]))?;
             }
         }
         Ok(())
     }
 
-    fn instantiate(&mut self, names: &[LinExpr]) -> Checked<()> {
-        self.frames(0)?;
-        for name in &self.reads {
-            candidate(&mut self.triggers, self.theory.reads[name].1.clone());
-        }
-        let framed = self.reads.len();
-        let mut sorted = Vec::new();
-        let mut next = 0;
-        while next < self.universals.len() {
-            let u = self.universals[next].clone();
-            next += 1;
-            if let Some(array) = self.adjacency(&u) {
-                sorted.push((u, array));
-                continue;
-            }
-            let mut indices = self.triggers.clone();
-            let r = &u.quant.range;
-            candidate(&mut indices, r.lower.clone());
-            candidate(&mut indices, r.last().ok_or_else(exhausted)?);
-            let vars = u.quant.body.vars();
-            let has_read = vars.iter().any(|v| self.theory.reads.contains_key(v));
-            if !has_read || u.negative || indices.len() <= 2 {
-                for name in names {
-                    candidate(&mut indices, name.clone());
-                }
-            }
-            if let (Some(lo), Some(last)) =
-                (r.lower.as_const(), r.last().and_then(|x| x.as_const()))
-            {
-                if last.checked_sub(lo).is_some_and(|d| d < 16) {
-                    for k in lo..=last {
-                        candidate(&mut indices, LinExpr::constant(k));
-                    }
-                }
-            }
-            for index in indices {
-                self.charge_instance()?;
-                let mut env = u.env.clone();
-                env.insert(u.quant.binder.clone(), index.clone());
-                let body = self.ground(&u.quant.body, &env, u.negative, 0)?;
-                self.add(Formula::Or(vec![
-                    u.disabled.clone(),
-                    Formula::negation(r.contains(index)),
-                    body,
-                ]))?;
-            }
-        }
-        for (u, array) in sorted {
-            for index in self.triggers.clone() {
-                let read = self.theory.select(&array, index);
-                self.linear(&read, &Env::new(), 0)?;
-            }
-            self.order(&u, &array)?;
-        }
-        self.frames(framed)
+    fn instance(&mut self, u: &Universal, index: LinExpr) -> Checked<Formula> {
+        self.charge()?;
+        let mut env = u.env.clone();
+        env.insert(u.quant.binder.clone(), index.clone());
+        let body = self.ground(&u.quant.body, &env, u.negative, 0)?;
+        Ok(Formula::Or(vec![
+            u.disabled.clone(),
+            Formula::negation(u.quant.range.contains(index)),
+            body,
+        ]))
     }
 
-    fn run(&mut self, facts: &[Formula], goal: &Formula, config: SolverConfig) -> Checked<()> {
+    fn instantiate(&mut self, model: &BTreeMap<String, i128>) -> Checked<Option<Formula>> {
+        let mut checked = 0;
+        let mut skipped = 0;
+        while skipped < self.universals.len() {
+            let mut u = self.universals.pop_front().ok_or_else(exhausted)?;
+            if u.disabled.eval(model) == Some(true) {
+                skipped += 1;
+                self.universals.push_back(u);
+                continue;
+            }
+            skipped = 0;
+            let framed = self.reads.len();
+            let limit = *u.limit.get_or_insert(self.triggers.len());
+            if let Some(array) = self.adjacency(&u) {
+                self.ordered.push((u, array));
+            } else {
+                let range = &u.quant.range;
+                let last = range.last().ok_or_else(exhausted)?;
+                let index = if u.cursor < limit {
+                    self.triggers[u.cursor].clone()
+                } else if u.cursor == limit {
+                    range.lower.clone()
+                } else {
+                    last
+                };
+                let instance = self.instance(&u, index)?;
+                self.lemmas.push(instance);
+                u.cursor += 1;
+                if u.cursor <= limit + 1 {
+                    self.universals.push_back(u);
+                } else {
+                    self.completed.push(u);
+                }
+            }
+            self.frames(framed)?;
+            if !self.fixed.is_empty() {
+                return Ok(Some(Formula::And(std::mem::take(&mut self.fixed))));
+            }
+            if let Some(at) = self.lemmas[checked..]
+                .iter()
+                .position(|l| l.eval(model) != Some(true))
+            {
+                return Ok(Some(self.lemmas.remove(checked + at)));
+            }
+            checked = self.lemmas.len();
+        }
+        Ok(None)
+    }
+
+    fn run(&mut self, config: SolverConfig) -> Checked<()> {
+        let env = Env::new();
+        let mut constraints = vec![self.ground(self.goal, &env, true, 0)?.to_nnf()];
+        for fact in self.facts {
+            constraints.push(self.ground(fact, &env, false, 0)?.to_nnf());
+        }
         let mut flat = Vec::new();
-        for f in facts {
+        for f in &constraints {
             super::flatten_top_and_refs(f, &mut flat);
         }
+        let mut bounds = HashSet::new();
         for f in flat {
+            if let Formula::Le(a) = f {
+                let b = a.checked_scale(-1).ok_or_else(exhausted)?;
+                if bounds.contains(&b) {
+                    self.equal.extend([a.clone(), b]);
+                }
+                bounds.insert(a.clone());
+            }
             if let Formula::Or(parts) = f {
                 if let [Formula::Le(a), Formula::Le(b)] = parts.as_slice() {
                     let one = LinExpr::constant(1);
@@ -519,175 +815,157 @@ impl Query {
                 }
             }
         }
-        let env = Env::new();
-        let mut constraints = vec![self.ground(goal, &env, true, 0)?];
-        for fact in facts {
-            constraints.push(self.ground(fact, &env, false, 0)?);
-        }
-        let cuts = self.write_boundaries();
-        if (2..=5).contains(&cuts.len()) {
-            let mut lower = None;
-            for split in &cuts {
-                let mut gap = constraints.clone();
-                if let Some(previous) = lower {
-                    gap.push(Formula::gt(previous, LinExpr::constant(0)));
-                }
-                gap.push(Formula::lt(split.clone(), LinExpr::constant(0)));
-                let mut rest = self.clone();
-                rest.distinct.extend(cuts.iter().cloned());
-                rest.solve(gap, config)?;
-                let mut point = self.clone();
-                point.equal.push(split.clone());
-                point
-                    .distinct
-                    .extend(cuts.iter().filter(|d| *d != split).cloned());
-                let mut hit = constraints.clone();
-                hit.push(Formula::eq(split.clone(), LinExpr::constant(0)));
-                point.solve(hit, config)?;
-                lower = Some(split.clone());
-            }
-            constraints.push(Formula::gt(
-                lower.ok_or_else(exhausted)?,
-                LinExpr::constant(0),
-            ));
-            self.distinct.extend(cuts);
-        }
-        self.solve(constraints, config)
-    }
-
-    fn write_boundaries(&self) -> Vec<LinExpr> {
-        let mut cuts: Vec<LinExpr> = Vec::new();
+        let mut cuts = Vec::new();
+        let mut seen = HashSet::new();
         for name in &self.reads {
-            let (array, index) = &self.theory.reads[name];
-            if !index.coeffs.keys().any(|k| k.starts_with("$smt_witness")) {
+            let (array, index) = self.lookup(name).ok_or_else(exhausted)?;
+            if !index.coeffs.keys().any(|n| n.starts_with("$smt_witness")) {
                 continue;
             }
             let mut cursor = array;
-            while let Some(write) = self.theory.writes.get(cursor) {
-                if let Some(diff) = index.checked_sub(&write.index) {
-                    if cuts.first().is_none_or(|d| d.coeffs == diff.coeffs) {
-                        candidate(&mut cuts, diff);
-                    }
+            while let Some(write) = self.source.writes.get(cursor) {
+                let diff = index.checked_sub(&write.index).ok_or_else(exhausted)?;
+                if diff.as_const().is_none()
+                    && !self.equal.contains(&diff)
+                    && !self.distinct.contains(&diff)
+                    && seen.insert(diff.clone())
+                {
+                    cuts.push(diff);
                 }
                 cursor = &write.base;
             }
         }
-        cuts.sort_by_key(|d| std::cmp::Reverse(d.constant));
-        cuts
+        if cuts.is_empty() {
+            return self.solve(constraints, config);
+        }
+        let mut pending = vec![Vec::new()];
+        let mut remaining = config.dpll_budget;
+        while let Some(path) = pending.pop() {
+            let mut branch = self.clone();
+            let mut terms = constraints.clone();
+            for (delta, side) in cuts.iter().zip(&path) {
+                let zero = LinExpr::constant(0);
+                if *side == 0 {
+                    branch.equal.insert(delta.clone());
+                    terms.push(Formula::eq(delta.clone(), zero));
+                } else {
+                    branch.distinct.insert(delta.clone());
+                    let cmp = if *side < 0 { Formula::lt } else { Formula::gt };
+                    terms.push(cmp(delta.clone(), zero));
+                }
+            }
+            match branch.solve(terms, config) {
+                Ok(()) => (),
+                Err(ProveErr::Unknown(_)) if path.len() < cuts.len() && remaining > 0 => {
+                    remaining -= 1;
+                    for side in [-1, 1, 0] {
+                        let mut next = path.clone();
+                        next.push(side);
+                        pending.push(next);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn replay(&mut self, mut model: BTreeMap<String, i128>, fuel: &mut usize) -> Checked<Formula> {
+        let mut bags = BTreeMap::new();
+        for read in &self.reads {
+            let (array, index) = self.lookup(read).ok_or_else(exhausted)?;
+            if array.starts_with("$bag:") {
+                bags.insert(read.clone(), model.remove(read).unwrap_or_default());
+                continue;
+            }
+            let k = index.checked_eval(&model).ok_or_else(exhausted)?;
+            if let Some(&value) = model.get(read) {
+                model.insert(cell_name(array, k), value);
+            }
+        }
+        self.complete_bags(&bags, &mut model);
+        let checks = self
+            .facts
+            .iter()
+            .map(|f| (f, true))
+            .chain([(self.goal, false)]);
+        let insufficient = || ProveErr::Unknown("bounded instances insufficient".into());
+        for (formula, expected) in checks {
+            let result = self
+                .source
+                .evaluate_model(formula, &model, self.bindings, fuel, None)
+                .ok_or_else(insufficient)?;
+            if result == expected {
+                continue;
+            }
+            let mut failures = eval::Instances::new();
+            self.source
+                .evaluate_model(formula, &model, self.bindings, fuel, Some(&mut failures))
+                .ok_or_else(insufficient)?;
+            let framed = self.reads.len();
+            let completed = std::mem::take(&mut self.completed);
+            let mut instances = Vec::new();
+            let mut indices = std::collections::BTreeSet::new();
+            for u in &completed {
+                let Some(failed) = failures.get(u.quant.binder.as_str()) else {
+                    continue;
+                };
+                for &i in failed {
+                    let index = LinExpr::constant(i);
+                    if !self.triggers.contains(&index) {
+                        instances.push(self.instance(u, index)?);
+                        indices.insert(i);
+                    }
+                }
+            }
+            self.completed = completed;
+            if instances.is_empty() {
+                return self.refine_bags(bags, &model)?.ok_or_else(insufficient);
+            }
+            self.triggers
+                .extend(indices.into_iter().map(LinExpr::constant));
+            self.frames(framed)?;
+            return Ok(Formula::And(instances));
+        }
+        Err(ProveErr::Counterexample(model))
     }
 
     fn solve(&mut self, mut constraints: Vec<Formula>, config: SolverConfig) -> Checked<()> {
-        let names: Vec<_> = constraints
-            .iter()
-            .flat_map(Formula::vars)
-            .filter(|name| !name.starts_with("$smt_"))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(24)
-            .map(LinExpr::var)
-            .collect();
-        self.instantiate(&names)?;
+        self.prepare(&constraints)?;
         constraints.append(&mut self.fixed);
+        let mut fuel = config.fm_work_budget;
         let mut query = Formula::And(constraints);
-        for _ in 0..MAX_ROUNDS {
+        loop {
             let model = match solve_ground(&query, config) {
                 SatResult::Unsat => return Ok(()),
                 SatResult::Unknown(reason) => return Err(ProveErr::Unknown(reason)),
                 SatResult::Sat(model) => model,
             };
-            let Some(at) = self
+            let next = if let Some(at) = self
                 .lemmas
                 .iter()
                 .position(|lemma| lemma.eval(&model) != Some(true))
-            else {
-                if self.theory.quantifiers.is_empty() {
-                    if self
-                        .reads
-                        .iter()
-                        .any(|read| self.theory.reads[read].0.starts_with("$bag:"))
-                    {
-                        return Err(ProveErr::Unknown(
-                            "multiset equivalence not established".into(),
-                        ));
-                    }
-                    return Err(ProveErr::Counterexample(model));
-                }
-                return Err(ProveErr::Unknown("bounded instances insufficient".into()));
+            {
+                self.lemmas.remove(at)
+            } else if let Some(instance) = self.instantiate(&model)? {
+                instance
+            } else if let Some(conflict) = self.conflict(&model)? {
+                conflict
+            } else {
+                self.replay(model, &mut fuel)?
             };
+            self.charge()?;
             if let Formula::And(parts) = &mut query {
-                parts.push(self.lemmas.remove(at));
+                parts.append(&mut self.fixed);
+                parts.push(next);
             }
         }
-        Err(exhausted())
-    }
-}
-
-fn substitute(f: &mut Formula, substitutions: &[(String, LinExpr)]) -> Option<()> {
-    match f {
-        Formula::Le(e) => {
-            for (name, value) in substitutions {
-                if e.coeffs.contains_key(name) {
-                    *e = super::checked_substitute_var(e, name, value)?;
-                }
-            }
-            if let Some(n) = e.as_const() {
-                *f = if n <= 0 {
-                    Formula::True
-                } else {
-                    Formula::False
-                };
-            }
-        }
-        Formula::Or(fs) | Formula::And(fs) => {
-            for child in fs {
-                substitute(child, substitutions)?;
-            }
-        }
-        Formula::Not(_) | Formula::Unknown(_) => return None,
-        _ => {}
-    }
-    Some(())
-}
-
-fn solve_ground(query: &Formula, config: SolverConfig) -> SatResult {
-    use super::{EqElimRes, FlattenRes, SolveBudget};
-    let mut budget = SolveBudget::new(config);
-    let mut inequalities = Vec::new();
-    let mut splits = Vec::new();
-    match super::flatten_conj(&query.to_nnf(), &mut inequalities, &mut splits) {
-        FlattenRes::Contradiction => return SatResult::Unsat,
-        FlattenRes::Unknown(r) => return SatResult::Unknown(r),
-        FlattenRes::Ok => {}
-    }
-    let mut unique = std::collections::HashSet::new();
-    inequalities.retain(|i| unique.insert(i.clone()));
-    let (active, substitutions) = match super::eliminate_exact_equalities(inequalities, &mut budget)
-    {
-        EqElimRes::Ok {
-            active,
-            substitutions,
-            ..
-        } => (active, substitutions),
-        EqElimRes::Unsat => return SatResult::Unsat,
-        EqElimRes::Unknown(r) => return SatResult::Unknown(r),
-        EqElimRes::Overflow(r) => return SatResult::Unknown(r.into()),
-    };
-    for branch in splits.iter_mut().flatten() {
-        if substitute(branch, &substitutions).is_none() {
-            return SatResult::Unknown("ground substitution overflow".into());
-        }
-    }
-    match super::solve_with_splits(active, splits, 0, &mut budget) {
-        SatResult::Sat(model) => match super::reconstruct_model(model, &[], &substitutions, &[]) {
-            Ok(model) if query.eval(&model) == Some(true) => SatResult::Sat(model),
-            _ => SatResult::Unknown("could not reconstruct ground model".into()),
-        },
-        outcome => outcome,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    mod arrays;
     use super::*;
 
     fn interval(n: LinExpr) -> Range {
@@ -720,24 +998,25 @@ mod tests {
     }
 
     #[test]
-    fn witnesses_and_universal_instances_share_one_budget() {
+    fn many_ground_reads_and_witnesses_do_not_block_index_reasoning() {
         let mut t = Theory::default();
         let i = t.binder();
-        let r = interval(LinExpr::constant(1));
-        let exists = t.quantify(false, i, r.clone(), Formula::True);
-        let at_limit = vec![exists.clone(); MAX_INSTANCES];
+        let r = interval(LinExpr::var("n"));
+        let body = Formula::Le(t.select("a", LinExpr::var(&i)));
+        let all = t.quantify(true, i, r.clone(), body);
+        let mut facts: Vec<_> = (0..300)
+            .map(|i| Formula::Le(t.select("a", LinExpr::constant(i))))
+            .collect();
+        let k = LinExpr::var("k");
+        facts.extend([all, r.contains(k.clone())]);
+        let goal = Formula::Le(t.select("a", k));
+        assert_eq!(t.prove(&facts, &goal, Default::default()), Ok(()));
+        let j = t.binder();
+        let exists = t.quantify(false, j, r, Formula::True);
         assert_eq!(
-            t.prove(&at_limit, &Formula::True, Default::default()),
+            t.prove(&vec![exists; 300], &Formula::True, Default::default()),
             Ok(())
         );
-        let j = t.binder();
-        for forall in [false, true] {
-            let nested = t.quantify(forall, j.clone(), r.clone(), Formula::And(at_limit.clone()));
-            assert!(matches!(
-                t.prove(&[nested], &Formula::True, Default::default()),
-                Err(ProveErr::Unknown(reason)) if reason.contains("budget")
-            ));
-        }
     }
 
     #[test]
@@ -769,13 +1048,6 @@ mod tests {
                 Err(ProveErr::Unknown(_))
             ));
         }
-        let many: Vec<_> = (0..=MAX_READS)
-            .map(|i| Formula::Le(t.select("a", LinExpr::constant(i as i128))))
-            .collect();
-        assert!(matches!(
-            t.prove(&many, &Formula::False, Default::default()),
-            Err(ProveErr::Unknown(_))
-        ));
     }
 
     #[test]

@@ -632,6 +632,7 @@ impl Mono<'_> {
             method_of: None,
             method_name: None,
             is_lemma: false,
+            is_ghost: false,
             is_extern_c: false,
             span: c.origin,
         }

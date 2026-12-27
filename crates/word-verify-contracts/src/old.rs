@@ -1,5 +1,4 @@
 use crate::field_path;
-use std::collections::HashMap;
 use word_ast::ast::*;
 const PREFIX: &str = "old:";
 
@@ -25,6 +24,16 @@ fn replace(root: &mut Expr, paths: &mut Vec<String>) {
             continue;
         }
         match &mut e.kind {
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                for arm in arms.iter_mut().rev() {
+                    for stmt in arm.body.iter_mut().rev() {
+                        if let StmtKind::Expr(value) = &mut stmt.kind {
+                            stack.push(value);
+                        }
+                    }
+                }
+                stack.push(scrutinee);
+            }
             ExprKind::Quantifier {
                 lower, upper, body, ..
             } => stack.extend([body.as_mut(), upper.as_mut(), lower.as_mut()]),
@@ -38,9 +47,12 @@ fn replace(root: &mut Expr, paths: &mut Vec<String>) {
                 stack.push(r.as_mut());
                 stack.push(l.as_mut());
             }
-            ExprKind::UnOp(_, x) | ExprKind::Cast(x, _) | ExprKind::FieldAccess(x, _) => {
-                stack.push(x.as_mut());
-            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::EnumVariant {
+                payload: Some(x), ..
+            } => stack.push(x.as_mut()),
             _ => {}
         }
     }
@@ -50,8 +62,8 @@ pub fn old_path(name: &str) -> Option<&str> {
     name.strip_prefix(PREFIX)
 }
 
-pub fn bind_old<T>(subst: &mut HashMap<String, T>, path: &str, value: T) {
-    subst.insert(format!("{}{}", PREFIX, path), value);
+pub fn bind_old<T>(subst: &mut impl Extend<(String, T)>, path: &str, value: T) {
+    subst.extend([(format!("{}{}", PREFIX, path), value)]);
 }
 
 pub fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
@@ -61,7 +73,7 @@ pub fn find_old<'e>(root: &'e Expr, out: &mut Vec<&'e Expr>) {
             out.push(e);
             continue;
         }
-        if matches!(e.kind, ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. }) {
+        if matches!(e.kind, ExprKind::IfExpr { .. }) {
             continue;
         }
         let mut kids = Vec::new();

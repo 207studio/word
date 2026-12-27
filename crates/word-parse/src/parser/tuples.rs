@@ -121,6 +121,7 @@ impl Parser {
                 models: Vec::new(),
                 invariants: Vec::new(),
                 mono_origin: None,
+                instance_args: Vec::new(),
                 span,
             }
         })

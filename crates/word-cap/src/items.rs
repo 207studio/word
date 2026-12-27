@@ -78,6 +78,7 @@ fn synthetic(
         method_of: None,
         method_name: None,
         is_lemma: false,
+        is_ghost: false,
         is_extern_c: false,
         span,
     }
@@ -475,7 +476,8 @@ impl<'t, 'a> TypeWalker<'t, 'a> {
                 if let Type::Struct(n) | Type::Generic { name: n, .. } = ty {
                     let decl = self.table.struct_decl(crate_name, n);
                     if decl.is_some_and(|s| {
-                        (s.is_opaque && !s.invariants.is_empty())
+                        !s.invariants.is_empty()
+                            || !s.models.is_empty()
                             || s.field_ranges.iter().any(Option::is_some)
                     }) {
                         return Err(Found);
@@ -918,7 +920,7 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
         for key in &implied {
             calls.push(call_stmt(drop_node_name(key), Vec::new(), f.span));
         }
-        if !f.is_lemma {
+        if !f.is_proof() {
             spawn_calls(&f.body, &table, &f.crate_name, &mut calls);
         }
         own.insert(crate::fn_canonical_key(f), report);

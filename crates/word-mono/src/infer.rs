@@ -114,6 +114,18 @@ impl Mono<'_> {
             (Type::Array(p, _) | Type::NamedArray(p, _), Type::Array(a, _))
             | (Type::Array(p, _) | Type::NamedArray(p, _), Type::NamedArray(a, _))
             | (Type::Slice(p), Type::Slice(a)) => self.unify(p, a, crate_name, b, false),
+            (
+                Type::Generic { name, args },
+                Type::Generic {
+                    name: other,
+                    args: actual,
+                },
+            ) if name == other && args.len() == actual.len() => {
+                for (p, a) in args.iter().zip(actual) {
+                    self.unify(p, a, crate_name, b, false)?;
+                }
+                Ok(())
+            }
             (Type::Generic { name, args }, Type::Struct(n) | Type::Enum(n)) => {
                 let Some(inst) = self.instance(n) else {
                     return Ok(());

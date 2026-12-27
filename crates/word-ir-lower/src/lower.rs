@@ -98,7 +98,7 @@ pub(crate) fn assemble(
         .functions
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| (!f.is_lemma).then_some(i))
+        .filter_map(|(i, f)| (!f.is_proof()).then_some(i))
         .collect();
     let mut fn_index = BTreeMap::new();
     for (idx, &i) in ordinary.iter().enumerate() {
@@ -311,7 +311,7 @@ fn export_roots(
             .functions
             .iter()
             .filter(|f| {
-                !f.is_lemma && selected.contains(&word_hir::canonical_key(&f.crate_name, &f.name))
+                !f.is_proof() && selected.contains(&word_hir::canonical_key(&f.crate_name, &f.name))
             })
             .map(|f| f.name.clone())
             .collect());
@@ -326,7 +326,7 @@ fn export_roots(
         .functions
         .iter()
         .filter(|f| {
-            !f.is_lemma
+            !f.is_proof()
                 && !contract_only.contains(&f.name)
                 && !f
                     .mono_origin

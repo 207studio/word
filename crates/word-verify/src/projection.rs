@@ -596,6 +596,10 @@ impl<'a> UnitCx<'_, 'a> {
             _ => Allow::View,
         };
         for s in stmts {
+            if matches!(&s.kind, StmtKind::Expr(Expr {kind:ExprKind::Call {callee,..},..}) if callee=="assert" || self.view.sig_named(&f.crate_name,callee).is_some_and(|sig|sig.is_proof()))
+            {
+                continue;
+            }
             let allow = match &s.kind {
                 StmtKind::Return(_) => returns,
                 StmtKind::Let {
@@ -615,16 +619,6 @@ impl<'a> UnitCx<'_, 'a> {
                 self.check_use(f, e, allow, out);
                 self.check_call_aliasing(f, e, out);
             });
-            if let StmtKind::While {
-                invariants,
-                decreases,
-                ..
-            } = &s.kind
-            {
-                for e in invariants.iter().chain(decreases) {
-                    self.check_use(f, e, Allow::No, out);
-                }
-            }
             for block in child_blocks(s) {
                 self.check_block_uses(f, block, out);
             }
@@ -651,9 +645,6 @@ impl<'a> UnitCx<'_, 'a> {
             self.check_definition(f, &f.body, Default::default(), &mut found);
         }
         self.check_block_uses(f, &f.body, &mut found);
-        for e in f.requires.iter().chain(&f.ensures).chain(&f.decreases) {
-            self.check_use(f, e, Allow::No, &mut found);
-        }
         found.dedup();
         for (code, span, message) in found {
             self.emit_fn_diag(

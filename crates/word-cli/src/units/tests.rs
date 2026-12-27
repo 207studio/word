@@ -49,6 +49,48 @@ fn merging_identical_sides_reproduces_every_byte() {
 }
 
 #[test]
+fn disjoint_spec_edits_preserve_compact_units() {
+    let base = concat!(
+        "struct S { n:i64, ghost xs:Seq<i64> }\r\n",
+        "model key value:i64 = n\r\n",
+        "ghost model version:i64 = 1\r\n",
+        "impl S {}\r\n",
+        "impl S {pub ghost fn size(view self) -> i64 {ret self.n;}}",
+        "lemma fn check() {assert(true);}",
+    );
+    let a = base.replace("version:i64 = 1", "version:i64 = 2");
+    let b = base.replace("ret self.n;", "ret self.n + 1;");
+    let merged = three_way_merge_word_source(base, &a, &b);
+    assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+    assert_eq!(merged.merged, a.replace("ret self.n;", "ret self.n + 1;"));
+    let units = declarations(&merged.merged);
+    assert!(units["struct:S"].ends_with("ghost model version:i64 = 2"));
+    assert!(units["fn:check"].starts_with("lemma fn"));
+}
+
+#[test]
+fn only_line_comments_require_a_newline_before_the_next_function() {
+    let base = "fn f() {}";
+    let b = "fn f() {}fn g() {}";
+    for (a, separator) in [("fn f() {let s = \"//\";}", ""), ("fn f() {} // end", "\n")] {
+        let merged = three_way_merge_word_source(base, a, b);
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+        assert_eq!(merged.merged, format!("{a}{separator}fn g() {{}}"));
+    }
+}
+
+#[test]
+fn proof_declarations_merge_separately_from_their_owners() {
+    let base = "struct Size { n:i64 }\ninv n >= 0\nghost fn valid(x:i64) -> bool { ret x >= 0; }\nfn next() -> i64 { ret 1; }\n";
+    let a = base.replace("n >= 0", "n >= 1");
+    let b = base.replace("x >= 0", "x >= 1");
+    let joined = three_way_merge_word_source(base, &a, &b);
+    assert!(joined.conflicts.is_empty(), "{:?}", joined.conflicts);
+    assert_eq!(joined.merged, base.replace(">= 0", ">= 1"));
+    assert!(declarations(base)["fn:valid"].starts_with("ghost fn"));
+}
+
+#[test]
 fn contextual_keywords_in_clauses_do_not_split_declarations() {
     let src = "struct Bounds { impl: i64, drop: i64 }
                opaque struct S { b: Bounds }

@@ -171,7 +171,7 @@ impl ArtifactKind {
     }
 
     fn root(self, f: &ast::FnDecl, owner: Option<&str>) -> bool {
-        if f.is_lemma {
+        if f.is_proof() {
             return false;
         }
         match self {

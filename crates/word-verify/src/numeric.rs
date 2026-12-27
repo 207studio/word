@@ -1,4 +1,4 @@
-use crate::array_ssa::{element_of, MAX_TRACKED_LEN};
+use crate::array_ssa::element_of;
 use crate::bitwise::ShiftSyntax;
 use crate::smt_bridge::Obligation;
 use std::collections::HashMap;
@@ -467,15 +467,10 @@ impl<'a> UnitCx<'_, 'a> {
             any_freed |= info.is_freed_slice;
             buf_origins.extend(info.buf_origins.iter().cloned());
             self.check_flow(f, st, elem, &info, v, &v.span);
-            if len <= MAX_TRACKED_LEN {
-                held.push(element_of(&info));
-            }
-        }
-        if let [repeat] = held.as_slice() {
-            held = vec![repeat.clone(); len];
+            held.push(element_of(&info));
         }
         ExprInfo {
-            elements: (held.len() == len).then(|| std::rc::Rc::new(held)),
+            elements: Some(std::rc::Rc::new(held)),
             ty: Some(Type::Array(elem.clone(), len)),
             is_view: any_view,
             buf_origins,

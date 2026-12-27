@@ -412,11 +412,17 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let mut subst = HashMap::new();
         if fn_ret_ty.is_float() {
-            let value = ret_info.float_value.as_ref();
-            if let Some(bound) = value.and_then(|v| st.float_input("ret", fn_ret_ty, v)) {
-                subst.insert("ret".to_string(), bound.clone());
-                subst.insert("v".to_string(), bound);
-            }
+            let bound = ret_info
+                .float_value
+                .as_ref()
+                .and_then(|v| st.float_input("ret", fn_ret_ty, v))
+                .unwrap_or_else(|| {
+                    let name = st.fresh("ret");
+                    st.declare_float(&name, fn_ret_ty);
+                    LinExpr::var(name)
+                });
+            subst.insert("ret".to_string(), bound.clone());
+            subst.insert("v".to_string(), bound);
         } else if let Some(ref ret_e) = ret_info.lin {
             subst.insert("ret".to_string(), ret_e.clone());
             subst.insert("v".to_string(), ret_e.clone());
@@ -543,6 +549,9 @@ impl<'a> UnitCx<'_, 'a> {
                 .map(|(k, v)| (k.clone(), LinExpr::var(v)))
                 .collect();
             for ens in &f.ensures {
+                if crate::content::trusted_clause(ens).is_some() {
+                    continue;
+                }
                 let mut old_paths = Vec::new();
                 let rewritten = rewrite_old(ens, &mut old_paths);
                 let mut ens_subst = subst.clone();

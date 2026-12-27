@@ -11,7 +11,7 @@ pub(crate) enum TypeUse {
 
 #[derive(Default)]
 pub(crate) struct Refs<'a> {
-    pub runtime: Option<&'a word_ast::Program>,
+    pub runtime: Option<&'a crate::mono::Mono<'a>>,
     pub constants: Vec<String>,
     pub threads: Vec<String>,
     pub literals: Vec<String>,
@@ -28,6 +28,9 @@ impl Refs<'_> {
     pub(crate) fn type_use(&mut self, ty: &Type, usage: TypeUse) {
         match ty {
             Type::Struct(n) | Type::Enum(n) => self.types.push((n.clone(), usage)),
+            Type::Generic { args, .. } if self.runtime.is_none() => {
+                args.iter().for_each(|t| self.type_use(t, usage));
+            }
             Type::NamedArray(e, n) => {
                 self.constants.push(n.clone());
                 self.type_use(e, usage);
@@ -88,10 +91,10 @@ impl Refs<'_> {
                 args,
                 type_args,
             } => {
-                if self.runtime.is_some_and(|p| {
-                    callee == "assert"
-                        || p.functions.iter().any(|f| f.is_lemma && f.name == *callee)
-                }) {
+                if self
+                    .runtime
+                    .is_some_and(|mono| callee == "assert" || mono.proof_function(callee))
+                {
                     return;
                 }
                 if callee == "thread.spawn" {

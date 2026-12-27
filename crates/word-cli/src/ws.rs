@@ -473,6 +473,7 @@ fn verify_single_crate(
     };
     policy.crate_budgets = all_budgets.clone();
     policy.sealed = load::sealed_sets(ws);
+    policy.model_sources = ws.graph.model_sources.clone();
     policy.pal_constructors = load::pal_constructors(ws);
 
     let mut proof_context = rc.dep_abi_hashes.clone();

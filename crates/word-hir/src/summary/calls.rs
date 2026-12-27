@@ -7,6 +7,7 @@ pub(super) struct Invocation {
 }
 
 pub(super) struct CallScope<'a> {
+    pub(super) proof: bool,
     crate_name: &'a str,
     sigs: &'a Signatures<'a>,
     pub(super) locals: Vec<(&'a str, Invocation)>,
@@ -15,6 +16,7 @@ pub(super) struct CallScope<'a> {
 impl<'a> CallScope<'a> {
     pub(super) fn new(crate_name: &'a str, sigs: &'a Signatures<'a>) -> Self {
         Self {
+            proof: false,
             crate_name,
             sigs,
             locals: Vec::new(),
@@ -142,6 +144,12 @@ impl<'a> CallScope<'a> {
         match &e.kind {
             ExprKind::Closure(c) => self.closure(c, callees, effects),
             ExprKind::Call { callee, args, .. } => {
+                if self.proof && matches!(callee.as_str(), "vec_at" | "map_get") {
+                    for arg in args {
+                        self.expr(arg, callees, effects);
+                    }
+                    return;
+                }
                 if let Some(local) = self.local(callee) {
                     callees.extend(local.callees.iter().cloned());
                     effects.extend(local.effects.iter().cloned());
@@ -166,6 +174,8 @@ impl<'a> CallScope<'a> {
                         callees.insert(k);
                     }
                 }
+                let proof = self.proof;
+                self.proof |= callee == "assert";
                 for a in args {
                     if let ExprKind::Var(name) = &a.kind {
                         if let Some(local) = self.local(name) {
@@ -175,6 +185,7 @@ impl<'a> CallScope<'a> {
                     }
                     self.expr(a, callees, effects);
                 }
+                self.proof = proof;
             }
             ExprKind::MethodCall {
                 receiver,

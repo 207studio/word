@@ -11,6 +11,15 @@ use word_hir::{HirExpr, LoopVersion, Place, Projection};
 use word_smt::{Formula, LinExpr};
 use word_verify_logic::affine::Affine;
 
+mod cfg;
+mod domain;
+mod suffix;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+use domain::{Interval, State};
+
 type Value = Affine<Place>;
 pub(crate) const RANKS: usize = 4;
 pub(crate) const REMOVALS: usize = 8;
@@ -22,6 +31,7 @@ pub(crate) const FUNCTION_QUERIES: usize = 1024;
 pub(crate) struct Discovery {
     used: Rc<Cell<usize>>,
     limit: Option<usize>,
+    probe: Option<suffix::Probe>,
     selected: BTreeMap<word_own::HirPath, Plan>,
 }
 
@@ -30,10 +40,18 @@ impl Discovery {
         self.limit.is_some()
     }
 
-    pub(crate) fn selected(&self, path: &word_own::HirPath, st: &VerifyState) -> Option<Plan> {
+    pub(crate) fn selected(
+        &self,
+        cx: &UnitCx<'_, '_>,
+        path: &word_own::HirPath,
+        st: &VerifyState,
+    ) -> Option<Plan> {
         let mut plan = self.selected.get(path)?.clone();
         for (key, entry) in plan.bindings.values_mut() {
             *entry = st.current_ssa(key);
+        }
+        for (expr, initial) in plan.sequences.values_mut() {
+            *initial = cx.sequence_model(expr, st, &HashMap::new())?.1;
         }
         Some(plan)
     }
@@ -69,17 +87,28 @@ pub(crate) struct Frame {
 enum Clause {
     Le(Value),
     Eq(Value),
+    Head(Value),
+    Exit(Value),
+    Residue(Place, i128, i128, Option<i128>),
+    After(Value, Value),
     WhenZero(Value, Value),
+    Growth(Place, i128, Value),
+    Suffix(Place, i128, Value),
 }
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Plan {
     bindings: BTreeMap<Place, (String, String)>,
+    sequences: BTreeMap<Place, (Expr, LinExpr)>,
+    strides: BTreeMap<Place, i128>,
     clauses: Vec<Clause>,
     pub(crate) ranks: Vec<Expr>,
 }
 
 impl Plan {
+    pub(crate) fn discard_clauses(&mut self) {
+        self.clauses.clear();
+    }
     pub(crate) fn has_clauses(&self) -> bool {
         !self.clauses.is_empty()
     }
@@ -106,8 +135,34 @@ impl Plan {
         let mut h = word_hash::DomainHasher::new("WORD_PLAN_3");
         h.write_u64(self.clauses.len() as u64);
         for clause in &self.clauses {
+            let sequence;
             let (kind, first, second) = match clause {
+                Clause::Growth(p, k, v) | Clause::Suffix(p, k, v) => {
+                    h.write_tag("sequence");
+                    h.write_bytes(&k.to_le_bytes());
+                    sequence = Value::var(p.clone());
+                    let kind = if matches!(clause, Clause::Growth(..)) {
+                        "growth"
+                    } else {
+                        "suffix"
+                    };
+                    (kind, &sequence, Some(v))
+                }
+                Clause::Residue(p, stride, residue, exit) => {
+                    h.write_bytes(&stride.to_le_bytes());
+                    h.write_bytes(&residue.to_le_bytes());
+                    sequence = Value::var(p.clone());
+                    if let Some(point) = exit {
+                        h.write_bytes(&point.to_le_bytes());
+                        ("residue_or_exit", &sequence, None)
+                    } else {
+                        ("residue", &sequence, None)
+                    }
+                }
+                Clause::Head(a) => ("head", a, None),
                 Clause::Le(a) => ("le", a, None),
+                Clause::After(a, b) => ("after", a, Some(b)),
+                Clause::Exit(a) => ("exit", a, None),
                 Clause::Eq(a) => ("eq", a, None),
                 Clause::WhenZero(a, b) => ("zero", a, Some(b)),
             };
@@ -155,11 +210,61 @@ impl Plan {
         })
     }
 
-    fn formula(&self, c: &Clause, st: &VerifyState) -> Option<Formula> {
+    fn formula(&self, cx: &UnitCx<'_, '_>, c: &Clause, st: &mut VerifyState) -> Option<Formula> {
         let zero = LinExpr::constant(0);
         Some(match c {
-            Clause::Le(v) => Formula::Le(self.encode(v, st)?),
+            Clause::Growth(p, k, v) | Clause::Suffix(p, k, v) => {
+                let (expr, initial) = self.sequences.get(p)?;
+                let (array, len) = cx.sequence_model(expr, st, &HashMap::new())?;
+                let growth = len.checked_sub(initial)?;
+                let value = self.encode(v, st)?;
+                if matches!(c, Clause::Growth(..)) {
+                    Formula::eq(growth.checked_scale(*k)?, value)
+                } else {
+                    let distance = LinExpr::constant(*k);
+                    let index = len.checked_sub(&distance)?;
+                    Formula::Or(vec![
+                        Formula::lt(growth, distance),
+                        Formula::lt(index.clone(), zero),
+                        Formula::eq(cx.select(&array, index), value),
+                    ])
+                }
+            }
+            Clause::Residue(p, stride, residue, exit) => {
+                let key = &self.bindings.get(p)?.0;
+                let ty = cx.resolve_ssa_key_type(st, key)?;
+                let value = LinExpr::var(st.current_ssa(key));
+                let rem = cx.quotient_value(
+                    st,
+                    &ty,
+                    BinOp::Mod,
+                    value.clone(),
+                    LinExpr::constant(*stride),
+                );
+                let eq = Formula::eq(rem.clone(), LinExpr::constant(*residue));
+                let congruent = if *residue == 0 || ty.int_bounds()?.0 >= 0 {
+                    eq
+                } else {
+                    Formula::Or(vec![
+                        eq,
+                        Formula::eq(rem, LinExpr::constant(residue.checked_sub(*stride)?)),
+                    ])
+                };
+                if let Some(point) = exit {
+                    Formula::Or(vec![
+                        congruent,
+                        Formula::eq(value, LinExpr::constant(*point)),
+                    ])
+                } else {
+                    congruent
+                }
+            }
+            Clause::Le(v) | Clause::Head(v) | Clause::Exit(v) => Formula::Le(self.encode(v, st)?),
             Clause::Eq(v) => Formula::eq(self.encode(v, st)?, zero),
+            Clause::After(test, v) => Formula::Or(vec![
+                Formula::eq(self.encode(test, st)?, zero),
+                Formula::Le(self.encode(v, st)?),
+            ]),
             Clause::WhenZero(test, v) => Formula::Or(vec![
                 Formula::ne(self.encode(test, st)?, zero.clone()),
                 Formula::eq(self.encode(v, st)?, zero),
@@ -168,7 +273,10 @@ impl Plan {
     }
 
     fn add(&mut self, c: Clause) {
-        if self.clauses.len() < ATOMS && !self.clauses.contains(&c) {
+        if !matches!(&c, Clause::Le(v) | Clause::Eq(v) if v.terms().is_empty())
+            && self.clauses.len() < ATOMS
+            && !self.clauses.contains(&c)
+        {
             self.clauses.push(c);
         }
     }
@@ -179,9 +287,12 @@ impl Plan {
         }
     }
 
-    pub(crate) fn assume(&self, st: &mut VerifyState) {
+    pub(crate) fn assume(&self, cx: &UnitCx<'_, '_>, st: &mut VerifyState) {
         let mut initial = BTreeMap::<_, Vec<_>>::new();
         for c in &self.clauses {
+            if matches!(c, Clause::Head(_) | Clause::Exit(_)) {
+                continue;
+            }
             if let Clause::WhenZero(delta, change) = c {
                 if let Some(value) = self.encode(change, st) {
                     initial
@@ -189,7 +300,7 @@ impl Plan {
                         .or_default()
                         .push(Formula::eq(value, LinExpr::constant(0)));
                 }
-            } else if let Some(form) = self.formula(c, st) {
+            } else if let Some(form) = self.formula(cx, c, st) {
                 st.path_conds.push(form);
             }
         }
@@ -212,12 +323,25 @@ impl Plan {
     }
 
     pub(crate) fn filter_entry(&mut self, cx: &UnitCx<'_, '_>, st: &VerifyState) {
+        let st = &mut st.clone();
         let pool = std::mem::take(&mut self.clauses);
         self.clauses = pool
             .into_iter()
-            .filter(|c| {
-                self.formula(c, st)
-                    .is_some_and(|goal| cx.prove(&st.path_conds, &goal).is_ok())
+            .filter_map(|c| {
+                if let Clause::After(_, bound) = &c {
+                    let plain = Clause::Le(bound.clone());
+                    if self
+                        .formula(cx, &plain, st)
+                        .is_some_and(|goal| cx.prove(&st.path_conds, &goal).is_ok())
+                    {
+                        return Some(plain);
+                    }
+                }
+                (matches!(c, Clause::Exit(_) | Clause::After(..))
+                    || self
+                        .formula(cx, &c, st)
+                        .is_some_and(|goal| cx.prove(&st.path_conds, &goal).is_ok()))
+                .then_some(c)
             })
             .collect();
     }
@@ -253,6 +377,7 @@ impl UnitCx<'_, '_> {
         cx.discovery = Discovery {
             used: self.discovery.used.clone(),
             limit: Some(limit),
+            probe: None,
             selected: BTreeMap::new(),
         };
         cx
@@ -282,10 +407,32 @@ impl UnitCx<'_, '_> {
         span: &Span,
         code: &'static str,
     ) {
+        let breaking = code == "E_LOOP_INV_BREAK";
+        let mut premises = Vec::new();
+        if code != "E_LOOP_INV_ENTRY" && plan.clauses.iter().any(|c| matches!(c, Clause::Head(_))) {
+            if let Some(frame) = st.active_loop_invs.last() {
+                let mut header = st.clone();
+                header.ssa_map = frame.header.clone();
+                for c in &plan.clauses {
+                    if let Clause::Head(v) = c {
+                        if let Some(bound) = plan.encode(v, &header) {
+                            premises.push(Formula::Le(bound));
+                        }
+                    }
+                }
+            }
+        }
         for (i, c) in plan.clauses.iter().enumerate() {
+            if (matches!(c, Clause::Exit(_)) && !breaking)
+                || (matches!(c, Clause::Head(_)) && breaking)
+            {
+                continue;
+            }
             let goal = plan
-                .formula(c, st)
+                .formula(self, c, st)
                 .unwrap_or_else(|| Formula::Unknown("unrepresentable loop candidate".into()));
+            let base = st.path_conds.len();
+            st.path_conds.extend(premises.iter().cloned());
             if !self.check_obligation(
                 f,
                 st,
@@ -300,6 +447,7 @@ impl UnitCx<'_, '_> {
             ) {
                 self.rejected.insert(i);
             }
+            st.path_conds.truncate(base);
         }
     }
 }
@@ -308,6 +456,8 @@ struct Generator<'a, 's, 'p> {
     cx: &'a UnitCx<'s, 'p>,
     st: &'a VerifyState,
     writes: &'a BTreeSet<String>,
+    f: &'a FnDecl,
+    translations: Vec<BTreeMap<Place, Value>>,
     span: Span,
     plan: Plan,
 }
@@ -328,74 +478,6 @@ fn literal(e: &Expr) -> Option<i128> {
         ExprKind::Int(v) => Some(i128::from(*v)),
         ExprKind::UnOp(UnOp::Neg, x) => literal(x)?.checked_neg(),
         _ => None,
-    }
-}
-
-fn step_term<'a>(name: &str, expr: &'a Expr) -> Option<(&'a Expr, usize, bool)> {
-    let ExprKind::BinOp(op, a, b) = &expr.kind else {
-        return None;
-    };
-    if field_path(a).as_deref() == Some(name) {
-        match op {
-            BinOp::Add => Some((b, 1, false)),
-            BinOp::Sub => Some((b, 1, true)),
-            _ => None,
-        }
-    } else if *op == BinOp::Add && field_path(b).as_deref() == Some(name) {
-        Some((a, 0, false))
-    } else {
-        None
-    }
-}
-
-fn step(name: &str, expr: &Expr, value: impl Fn(&Expr, usize) -> Option<i128>) -> Option<i128> {
-    let (term, side, negative) = step_term(name, expr)?;
-    let k = value(term, side)?;
-    if negative {
-        k.checked_neg()
-    } else {
-        Some(k)
-    }
-}
-
-type Update<'a> = (String, &'a Expr, Option<&'a HirExpr>);
-
-fn updates<'a>(
-    facts: &crate::hir_view::FnFacts<'a>,
-    parent: &word_own::HirPath,
-    body: &'a [Stmt],
-    out: &mut Vec<Update<'a>>,
-) {
-    for (i, stmt) in body.iter().enumerate() {
-        let path = parent.child(i);
-        match &stmt.kind {
-            StmtKind::Assign { name, value } => {
-                out.push((name.clone(), value, facts.root_expr(&path)))
-            }
-            StmtKind::FieldAssign {
-                target,
-                fields,
-                value,
-            } => out.push((
-                format!("{}.{}", target, fields.join(".")),
-                value,
-                facts.root_expr(&path),
-            )),
-            StmtKind::If {
-                then_body,
-                else_body,
-                ..
-            } => {
-                updates(facts, &path.child(0), then_body, out);
-                updates(facts, &path.child(1), else_body, out);
-            }
-            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
-                for (j, arm) in arms.iter().enumerate() {
-                    updates(facts, &path.child(j), &arm.body, out);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -436,8 +518,12 @@ impl Generator<'_, '_, '_> {
                             .cx
                             .resolve_model_path(self.st, None, &prefix, self.span)?;
                         ty = model_ty;
-                        key = field_path(&expanded)?;
                         p = p.project(Projection::Model(def)).project(projection);
+                        if ty.collection_kind() == Some(CollectionKind::Vector) {
+                            self.sequence(path, p, &ty);
+                            return None;
+                        }
+                        key = field_path(&expanded)?;
                         continue;
                     }
                     if decl.crate_name != self.st.crate_name && decl.is_opaque {
@@ -453,15 +539,20 @@ impl Generator<'_, '_, '_> {
             p = p.project(projection);
         }
         if !ty.is_integer() {
+            self.sequence(path, p, &ty);
             return None;
         }
-        for _ in 0..8 {
-            let Some((_, e)) = self.cx.resolve_model_path(self.st, None, &key, self.span) else {
-                break;
-            };
-            key = field_path(&e)?;
-        }
-        if !self.cx.resolve_ssa_key_type(self.st, &key)?.is_integer() {
+        key = self.key(&key);
+        if !self
+            .cx
+            .resolve_ssa_key_type(self.st, &key)
+            .or_else(|| {
+                self.cx
+                    .resolve_model_path(self.st, None, &key, self.span)
+                    .map(|(ty, _)| ty)
+            })?
+            .is_integer()
+        {
             return None;
         }
         let binding = (key.clone(), self.st.current_ssa(&key));
@@ -488,7 +579,9 @@ impl Generator<'_, '_, '_> {
                 };
                 Some(Value::constant(n))
             }
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) => self.place(&field_path(e)?),
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) => self
+                .place(&field_path(e)?)
+                .or_else(|| self.place(&field_path(&self.public_model(e)?)?)),
             ExprKind::UnOp(UnOp::Neg, x) => self.value_at(depth + 1, x)?.checked_neg(),
             ExprKind::BinOp(BinOp::Add, a, b) => self
                 .value_at(depth + 1, a)?
@@ -510,92 +603,10 @@ impl Generator<'_, '_, '_> {
                 depth + 1,
                 &self
                     .cx
-                    .definition_of(&self.st.crate_name, callee, args, depth)?,
+                    .definition_of(self.st, &HashMap::new(), callee, args, depth)?,
             ),
             _ => None,
         }
-    }
-
-    fn is_written(&self, key: &str) -> bool {
-        self.writes.contains(key)
-            || key
-                .match_indices('.')
-                .any(|(i, _)| self.writes.contains(&key[..i]))
-    }
-
-    fn bounds(&self, e: &Expr, node: Option<&HirExpr>) -> Option<(i128, i128)> {
-        if let Some(key) = field_path(e) {
-            if !self.is_written(&key) && self.st.var_types.contains_key(key.split('.').next()?) {
-                if let Some(range) = extract_lin_bounds(
-                    &self.st.path_conds,
-                    &LinExpr::var(self.st.current_ssa(&key)),
-                ) {
-                    return Some(range);
-                }
-            }
-        }
-        let ty = self
-            .cx
-            .backend_type(&self.st.crate_name, None, node.map(|n| &n.ty))?;
-        ty.int_bounds()
-    }
-
-    fn constant(&self, e: &Expr, node: Option<&HirExpr>) -> Option<i128> {
-        literal(e).or_else(|| {
-            let (low, high) = self.bounds(e, node)?;
-            (low == high).then_some(low)
-        })
-    }
-
-    fn accumulator(
-        &mut self,
-        name: &str,
-        x: &Expr,
-        node: Option<&HirExpr>,
-        delta: &Value,
-        counter: &Value,
-        upper: &Value,
-    ) -> Option<()> {
-        let v = self.place(name)?;
-        let change = v.checked_sub(&entry(&v)?)?;
-        let ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), a, b) = &x.kind else {
-            return None;
-        };
-        let (term, side) = if field_path(a).as_deref() == Some(name) {
-            (b, 1)
-        } else if *op == BinOp::Add && field_path(b).as_deref() == Some(name) {
-            (a, 0)
-        } else {
-            return None;
-        };
-        let (mut lo, mut hi) = if let Some(k) = literal(term) {
-            (k, k)
-        } else if self.value(term).as_ref() == Some(counter) {
-            let low = self.plan.encode(counter, self.st)?;
-            let high = self.plan.encode(upper, self.st)?;
-            (
-                extract_lin_bounds(&self.st.path_conds, &low)?.0,
-                extract_lin_bounds(&self.st.path_conds, &high)?.1,
-            )
-        } else {
-            self.bounds(term, crate::hir_view::child(node, side))?
-        };
-        if lo != hi {
-            let (min, max) = self.cx.resolve_ssa_key_type(self.st, name)?.int_bounds()?;
-            if lo <= min && hi >= max {
-                return None;
-            }
-        }
-        if *op == BinOp::Sub {
-            (lo, hi) = (hi.checked_neg()?, lo.checked_neg()?);
-        }
-        self.plan.le(&delta.checked_mul(lo.min(0))?, &change);
-        self.plan.le(&change, &delta.checked_mul(hi.max(0))?);
-        if lo == hi {
-            self.plan
-                .add(Clause::Eq(change.checked_sub(&delta.checked_mul(lo)?)?));
-        }
-        Some(())
     }
 
     fn lift_relation(&mut self, fact: &Formula, names: &BTreeMap<String, Place>) {
@@ -632,8 +643,8 @@ impl Generator<'_, '_, '_> {
         }
     }
 
-    fn fields(&mut self, delta: &Value) {
-        let mut fields = BTreeSet::new();
+    fn fields(&mut self) {
+        let mut fields = self.writes.clone();
         for key in self.writes {
             let mut path = key.as_str();
             loop {
@@ -654,19 +665,7 @@ impl Generator<'_, '_, '_> {
             }
         }
         for field in fields {
-            if self.plan.clauses.len() >= ATOMS {
-                break;
-            }
-            let Some(value) = self.place(&field) else {
-                continue;
-            };
-            let Some(diff) = entry(&value).and_then(|initial| value.checked_sub(&initial)) else {
-                continue;
-            };
-            self.plan.add(Clause::Eq(diff.clone()));
-            if let Some(growth) = diff.checked_sub(delta) {
-                self.plan.add(Clause::Eq(growth));
-            }
+            self.place(&field);
         }
     }
 
@@ -715,212 +714,382 @@ impl Generator<'_, '_, '_> {
         None
     }
 
+    fn movement(&self, value: &Value, changes: &BTreeMap<String, Interval>) -> Interval {
+        value
+            .terms()
+            .iter()
+            .fold(Interval::point(0), |sum, (p, &k)| {
+                let key = &self.plan.bindings[p].0;
+                if transfer::affected(self.writes, key) {
+                    sum.add(changes.get(key).copied().unwrap_or(Interval::TOP).scale(k))
+                } else {
+                    sum
+                }
+            })
+    }
+
+    fn guard(
+        &mut self,
+        expr: &Expr,
+        taken: bool,
+        branch: bool,
+        changes: &BTreeMap<String, Interval>,
+    ) {
+        let ExprKind::BinOp(op, a, b) = &expr.kind else {
+            return;
+        };
+        let (lo, hi, strict) = match (*op, taken) {
+            (BinOp::And, true) | (BinOp::Or, false) => {
+                self.guard(a, taken, branch, changes);
+                self.guard(b, taken, branch, changes);
+                return;
+            }
+            (BinOp::Lt, true) | (BinOp::Ge, false) => (a, b, true),
+            (BinOp::Le, true) | (BinOp::Gt, false) => (a, b, false),
+            (BinOp::Gt, true) | (BinOp::Le, false) => (b, a, true),
+            (BinOp::Ge, true) | (BinOp::Lt, false) => (b, a, false),
+            (BinOp::Ne, true) | (BinOp::Eq, false) => {
+                let Some(d) = self.value(a).and_then(|x| x.checked_sub(&self.value(b)?)) else {
+                    return;
+                };
+                if self.movement(&d, changes).1 < 0 {
+                    (b, a, true)
+                } else {
+                    (a, b, true)
+                }
+            }
+            _ => return,
+        };
+        self.comparison(lo, hi, strict, branch, changes);
+    }
+
     fn comparison(
         &mut self,
-        op: BinOp,
-        left: &Expr,
-        right: &Expr,
-        assignments: &[Update<'_>],
+        lo: &Expr,
+        hi: &Expr,
+        strict: bool,
+        branch: bool,
+        changes: &BTreeMap<String, Interval>,
     ) -> Option<()> {
-        let (lo, hi) = match op {
-            BinOp::Lt | BinOp::Le => (left, right),
-            BinOp::Gt | BinOp::Ge => (right, left),
-            _ => return None,
-        };
         let low_model = self.public_model(lo);
         let high_model = self.public_model(hi);
         let lo = low_model.as_ref().unwrap_or(lo);
         let hi = high_model.as_ref().unwrap_or(hi);
         let lower = self.value(lo)?;
-        let Some(upper) = self.value(hi) else {
-            if let ExprKind::Call { callee, args, .. } = &hi.kind {
-                if op == BinOp::Lt
-                    && self.plan.ranks.len() < RANKS
-                    && self
-                        .cx
-                        .definition_of(&self.st.crate_name, callee, args, 0)
-                        .is_some()
-                {
-                    self.plan.le(&Value::constant(0), &lower);
-                    self.plan.le(&entry(&lower)?, &lower);
-                    self.plan.ranks.push(binary(BinOp::Sub, hi, lo));
-                }
-            }
-            return None;
-        };
-        let zero = Value::constant(0);
-        let mut stride = 1;
-        for (key, x, node) in assignments {
-            if let Some(k) = step(key, x, |term, side| {
-                self.constant(term, crate::hir_view::child(*node, side))
-            }) {
-                if field_path(lo).as_ref() == Some(key) {
-                    stride = stride.max(k);
-                }
-                if field_path(hi).as_ref() == Some(key) {
-                    stride = stride.max(k.checked_neg()?);
-                }
-            }
-        }
-        let inclusive = matches!(op, BinOp::Le | BinOp::Ge);
-        let pad = stride.checked_sub(i128::from(!inclusive))?;
-        let limit = upper.checked_add(&Value::constant(pad))?;
-        let lo0 = entry(&lower)?;
-        let hi0 = entry(&upper)?;
-        let distance = binary(BinOp::Sub, hi, lo);
-        for (key, update, _) in assignments {
-            let Some((term, _, negative)) = step_term(key, update) else {
-                continue;
-            };
-            if field_path(if negative { hi } else { lo }).as_ref() != Some(key)
-                || self.plan.ranks.len() >= RANKS - 2
-                || literal(term).is_some()
-            {
-                continue;
-            }
-            let Some(stride) = self.value(term) else {
-                continue;
-            };
-            let Some(bound) = upper
-                .checked_add(&stride)
-                .and_then(|v| v.checked_sub(&Value::constant(i128::from(!inclusive))))
-            else {
-                continue;
-            };
-            self.plan.le(&lower, &bound);
-            self.plan.ranks.push(binary(BinOp::Add, &distance, term));
-        }
-        self.plan.le(&zero, &lower);
-        self.plan.le(&lower, &limit);
-        self.plan.le(&lo0, &lower);
-        self.plan.le(&upper, &hi0);
-        self.plan.le(&zero, &upper);
-        for offset in [pad, 0] {
-            if self.plan.ranks.len() == RANKS {
-                break;
-            }
-            if offset == 0 {
-                self.plan.ranks.push(distance.clone());
-                break;
-            }
-            let constant = Expr {
-                kind: ExprKind::Int(i64::try_from(offset).ok()?),
-                span: self.span,
-            };
-            self.plan
-                .ranks
-                .push(binary(BinOp::Add, &distance, &constant));
-        }
-        let down = field_path(hi).is_some_and(|key| self.is_written(&key))
-            && !field_path(lo).is_some_and(|key| self.is_written(&key));
-        let delta = if down {
-            hi0.checked_sub(&upper)?
+        let upper = self.value(hi)?;
+        let difference = lower.checked_sub(&upper)?;
+        let motion = self.movement(&difference, changes);
+        let mut rank = binary(BinOp::Sub, hi, lo);
+        let gap = i128::from(strict);
+        let pad = if motion.1 > 0 && motion.1 <= i128::from(i64::MAX) {
+            motion.1 - gap
         } else {
-            lower.checked_sub(&lo0)?
+            0
         };
-        for (name, x, node) in assignments {
-            if field_path(lo).as_ref() == Some(name) || field_path(hi).as_ref() == Some(name) {
-                continue;
-            }
-            let Some(v) = self.place(name) else { continue };
-            let init = entry(&v)?;
-            self.accumulator(name, x, *node, &delta, &lower, &limit);
-            if let ExprKind::BinOp(BinOp::BitAnd, left, right) = &x.kind {
-                for operand in [right, left] {
-                    if let Some(mask) = self.value(operand) {
-                        self.plan.le(&v, &mask);
-                    }
-                }
-            }
-            self.plan.le(&zero, &v);
-            self.plan.le(&v, &zero);
-            self.plan.le(&init, &v);
-            if inclusive {
-                self.plan.le(&v, &upper);
-            }
-            self.plan.le(&v, &upper.checked_sub(&Value::constant(1))?);
-            self.plan
-                .add(Clause::WhenZero(delta.clone(), v.checked_sub(&init)?));
+        if branch && pad > 0 {
+            rank = binary(
+                BinOp::Add,
+                &rank,
+                &Expr {
+                    kind: ExprKind::Int(i64::try_from(pad).ok()?),
+                    span: self.span,
+                },
+            );
         }
-        self.fields(&delta);
+        if self.plan.ranks.len() < RANKS {
+            self.plan.ranks.push(rank);
+        }
+        let initial = entry(&difference)?;
+        let delta = difference.checked_sub(&initial)?;
+        self.plan.add(Clause::After(
+            delta.clone(),
+            difference.checked_sub(&Value::constant(pad))?,
+        ));
+        self.plan.le(&entry(&lower)?, &lower);
+        self.plan.le(&upper, &entry(&upper)?);
+        self.plan.le(&Value::constant(0), &lower);
+        self.plan.le(&Value::constant(0), &upper);
+        if branch {
+            self.plan.add(Clause::Exit(
+                difference
+                    .checked_neg()?
+                    .checked_add(&Value::constant(1 - gap))?,
+            ));
+        }
+        if motion.exact().is_none() && pad > 0 {
+            self.plan
+                .add(Clause::After(delta.clone(), difference.clone()));
+        }
+        let mut overshoot = pad > 0;
+        for edge in &self.translations {
+            if let Some(step) =
+                difference
+                    .terms()
+                    .iter()
+                    .try_fold(Value::constant(-gap), |sum, (p, &k)| {
+                        if !transfer::affected(self.writes, &self.plan.bindings[p].0) {
+                            return Some(sum);
+                        }
+                        sum.checked_add(&edge.get(p)?.checked_mul(k)?)
+                    })
+            {
+                if step.terms().is_empty() && step.constant_term() <= pad {
+                    continue;
+                }
+                overshoot = true;
+                self.plan
+                    .add(Clause::After(delta.clone(), difference.checked_sub(&step)?));
+            }
+        }
+        if !branch && overshoot {
+            self.plan.add(Clause::After(
+                delta,
+                initial.checked_add(&Value::constant(gap))?,
+            ));
+        }
         Some(())
     }
 
-    fn guard(&mut self, e: &Expr, assignments: &[Update<'_>]) {
-        if let ExprKind::BinOp(op, l, r) = &e.kind {
-            if *op == BinOp::And {
-                self.guard(l, assignments);
-                self.guard(r, assignments);
-            } else if *op == BinOp::Ne {
-                for (counter, bound) in [(l, r), (r, l)] {
-                    let Some(path) = field_path(counter) else {
-                        continue;
+    fn infer(&mut self, graph: &cfg::Graph<'_>) -> Option<()> {
+        self.fields();
+        graph.bind(self);
+        let places: BTreeMap<_, _> = self
+            .plan
+            .bindings
+            .iter()
+            .filter(|(p, (key, _))| {
+                p.version == LoopVersion::Head && transfer::affected(self.writes, key)
+            })
+            .map(|(p, (key, _))| (key.clone(), Value::var(p.clone())))
+            .collect();
+        let symbols: BTreeMap<_, _> = self
+            .plan
+            .bindings
+            .iter()
+            .filter(|(p, _)| p.version == LoopVersion::Head)
+            .map(|(p, (key, _))| (key.clone(), p.clone()))
+            .collect();
+        let initial: State = symbols
+            .keys()
+            .map(|key| (key.clone(), self.initial(key)))
+            .collect();
+        let mut fuel = 32768;
+        let flow = graph.solve(self, &initial, &mut fuel)?;
+        let changes = flow.changes();
+        let lift = |lin: &domain::Form| {
+            lin.terms()
+                .iter()
+                .try_fold(Value::constant(lin.constant_term()), |sum, (axis, &k)| {
+                    let domain::Axis::Head(name) = axis else {
+                        return None;
                     };
-                    if let Some(stride) = assignments.iter().find_map(|(key, value, node)| {
-                        (key == &path)
-                            .then(|| {
-                                step(key, value, |term, side| {
-                                    self.constant(term, crate::hir_view::child(*node, side))
-                                })
-                            })
-                            .flatten()
-                    }) {
-                        let direction = if stride > 0 { BinOp::Lt } else { BinOp::Gt };
-                        self.comparison(direction, counter, bound, assignments);
-                    }
+                    sum.checked_add(&Value::var(symbols.get(name)?.clone()).checked_mul(k)?)
+                })
+        };
+        self.translations = flow
+            .steps
+            .iter()
+            .map(|edge| {
+                edge.iter()
+                    .filter_map(|(key, step)| Some((symbols.get(key)?.clone(), lift(step)?)))
+                    .collect()
+            })
+            .collect();
+        if let Some(back) = &flow.back {
+            for (key, v) in &places {
+                let Some(after) = back.get(key) else { continue };
+                if let Some(bound) = after.upper.as_ref().and_then(lift) {
+                    self.plan.le(v, &bound);
                 }
-            } else {
-                self.comparison(*op, l, r, assignments);
             }
         }
+        for (index, (guard, taken)) in graph.guards().enumerate() {
+            self.guard(guard, taken, index != 0, &changes);
+        }
+        let mut basis = domain::Basis::default();
+        let mut translations = Vec::new();
+        for (name, v) in &places {
+            let diff = v.checked_sub(&entry(v)?)?;
+            let exact = changes.get(name).and_then(|d| d.exact());
+            let motion = exact.map(domain::Form::constant).or_else(|| {
+                flow.back
+                    .as_ref()?
+                    .get(name)?
+                    .exact_form()?
+                    .checked_sub(&domain::origin(name))
+            });
+            if let Some(step) = motion {
+                if let Some(eq) = basis.insert(step, diff.clone()) {
+                    self.plan.add(Clause::Eq(eq));
+                }
+            }
+            if let Some(k) = exact.filter(|&k| k != 0) {
+                translations.push((k, diff));
+            }
+        }
+        if !self.plan.sequences.is_empty() {
+            for (key, p) in &symbols {
+                if let Some(step) = changes.get(key).and_then(|d| d.exact()) {
+                    self.plan.strides.insert(p.clone(), step);
+                }
+            }
+        }
+        if let Some((k, anchor)) = translations.iter().min_by_key(|(k, _)| k.unsigned_abs()) {
+            let distance = anchor.checked_mul(k.signum())?;
+            let stride = k.checked_abs()?;
+            for (name, v) in &places {
+                let diff = v.checked_sub(&entry(v)?)?;
+                if &diff == anchor {
+                    continue;
+                }
+                let delta = changes.get(name).copied().unwrap_or(Interval::TOP);
+                if let Some(point) = flow
+                    .back
+                    .as_ref()
+                    .and_then(|s| s.get(name))
+                    .and_then(|x| x.range.exact())
+                {
+                    let offset = v.checked_sub(&Value::constant(point))?;
+                    self.plan
+                        .add(Clause::After(distance.clone(), offset.checked_neg()?));
+                    self.plan.add(Clause::After(distance.clone(), offset));
+                }
+                if delta.exact().is_none() {
+                    let (lo, hi) = self
+                        .cx
+                        .resolve_ssa_key_type(self.st, name)
+                        .and_then(|ty| ty.int_bounds())
+                        .unwrap_or((i128::MIN, i128::MAX));
+                    let scaled = diff.checked_mul(stride)?;
+                    if let Some(bound) = distance.checked_mul(delta.0).filter(|_| delta.0 > lo) {
+                        self.plan.le(&bound, &scaled);
+                    }
+                    if let Some(bound) = distance.checked_mul(delta.1).filter(|_| delta.1 < hi) {
+                        self.plan.le(&scaled, &bound);
+                    }
+                    if delta.0 <= lo || delta.1 >= hi {
+                        self.plan.add(Clause::WhenZero(distance.clone(), diff));
+                    }
+                }
+            }
+        }
+        for (name, v) in places {
+            if !changes.contains_key(&name)
+                && flow
+                    .back
+                    .as_ref()
+                    .and_then(|s| s.get(&name))
+                    .is_some_and(|x| x.range.exact().is_some())
+            {
+                continue;
+            }
+            let head = flow.head[&name].range;
+            let exit = flow
+                .exit
+                .as_ref()
+                .and_then(|s| s.get(&name))
+                .map(|v| v.range);
+            let range = exit.map_or(head, |out| head.join(out));
+            let bounds = self
+                .cx
+                .resolve_ssa_key_type(self.st, &name)
+                .and_then(|ty| ty.int_bounds())
+                .unwrap_or((i128::MIN, i128::MAX));
+            if let (Some(step), Some(start)) = (
+                changes
+                    .get(&name)
+                    .and_then(|d| d.exact())
+                    .and_then(i128::checked_abs),
+                initial[&name].range.exact(),
+            ) {
+                if step > 1 && step <= bounds.1 {
+                    let residue = start.rem_euclid(step);
+                    let clause =
+                        |point| Clause::Residue(symbols[&name].clone(), step, residue, point);
+                    self.plan.add(clause(None));
+                    if let Some(point) = exit.and_then(Interval::exact) {
+                        if point.rem_euclid(step) != residue {
+                            self.plan.add(clause(Some(point)));
+                        }
+                    }
+                }
+            }
+            if head.0 > range.0 {
+                self.plan
+                    .add(Clause::Head(Value::constant(head.0).checked_sub(&v)?));
+            }
+            if head.1 < range.1 {
+                self.plan
+                    .add(Clause::Head(v.checked_sub(&Value::constant(head.1))?));
+            }
+            if range.0 > bounds.0 {
+                self.plan.le(&Value::constant(range.0), &v);
+            }
+            if range.1 < bounds.1 {
+                self.plan.le(&v, &Value::constant(range.1));
+            }
+        }
+        self.relations();
+        Some(())
     }
-}
-
-pub(crate) fn counting_baseline(
-    cx: &UnitCx<'_, '_>,
-    st: &VerifyState,
-    cond: &Expr,
-    writes: &BTreeSet<String>,
-) -> Plan {
-    let ExprKind::BinOp(BinOp::Lt, left, right) = &cond.kind else {
-        return Plan::default();
-    };
-    if !matches!(left.kind, ExprKind::Var(_)) {
-        return Plan::default();
-    }
-    let mut generator = Generator {
-        cx,
-        st,
-        writes,
-        span: cond.span,
-        plan: Plan::default(),
-    };
-    let (Some(i), Some(bound)) = (generator.value(left), generator.value(right)) else {
-        return Plan::default();
-    };
-    generator.plan.le(&Value::constant(0), &i);
-    generator.plan.le(&i, &bound);
-    generator.plan.ranks.push(binary(BinOp::Sub, right, left));
-    generator.plan
 }
 
 pub(crate) fn generate(
     cx: &UnitCx<'_, '_>,
+    f: &FnDecl,
     st: &VerifyState,
     cond: &Expr,
     body: &[Stmt],
     writes: &BTreeSet<String>,
 ) -> Plan {
-    let mut generator = Generator {
+    let mut g = Generator {
         cx,
+        f,
+        translations: Vec::new(),
         st,
         writes,
         span: cond.span,
         plan: Plan::default(),
     };
-    let mut assignments = Vec::new();
-    updates(&cx.facts, &cx.facts.path.child(1), body, &mut assignments);
-    generator.guard(cond, &assignments);
-    generator.relations();
-    generator.plan
+    let graph = cfg::Graph::new(&g, cond, body, &cx.facts.path);
+    g.infer(&graph);
+    g.plan
+}
+
+impl UnitCx<'_, '_> {
+    pub(crate) fn check_exit_candidates(
+        &mut self,
+        f: &FnDecl,
+        plan: &Plan,
+        edge: &mut VerifyState,
+        joined: &mut VerifyState,
+        span: &Span,
+    ) {
+        for (i, c) in plan.clauses.iter().enumerate() {
+            if !matches!(c, Clause::Exit(_)) {
+                continue;
+            }
+            let goal = plan
+                .formula(self, c, edge)
+                .unwrap_or_else(|| Formula::Unknown("unrepresentable exit".into()));
+            if self.check_obligation(
+                f,
+                edge,
+                &goal,
+                Obligation {
+                    code: "E_LOOP_INV_BREAK",
+                    msg: "inferred exit condition does not hold",
+                    violated: Some(format!("{goal:?}")),
+                    span,
+                    hint: "prove the condition on every loop exit",
+                },
+            ) {
+                if let Some(form) = plan.formula(self, c, joined) {
+                    joined.path_conds.push(form);
+                }
+            } else {
+                self.rejected.insert(i);
+            }
+        }
+    }
 }

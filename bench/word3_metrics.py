@@ -2187,7 +2187,7 @@ BAREMETAL = "baremetal-x64"
 NEW_LIBRARIES = ("std-fmt", "std-json", "std-path")
 SEALED_ALLOCATOR = {
     "Word.toml": "16c2a397350875d5268abb4722a3dfa2de40f4cca9bafb8c7e91d090eb2d858d",
-    "src/lib.word": "1cf8be6dd2503e90097433297630986975cc9b3e0e206cd9b00f50ce19f6b9b2",
+    "src/lib.word": "f5ddb5489105b3d608be7d115f6710e042d1dffea05720384f51f99c3904a700",
 }
 LIBRARY_EXAMPLES = ("alloc", "collections", "fmt", "intro_sort", "json", "path", "pipeline", "rng")
 

@@ -1,7 +1,9 @@
+use crate::array_ssa::flat_element;
 use crate::own::children;
+use crate::quantified::cells;
 use crate::shapes::type_key;
 use crate::smt_bridge::Obligation;
-use crate::state::VerifyState;
+use crate::state::{single_var, VerifyState};
 use crate::struct_ssa::RetFields;
 use crate::struct_ssa::StructTy;
 use crate::summary::{field_path, field_root};
@@ -10,7 +12,12 @@ use std::collections::{BTreeMap, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-const DEFINITION_LIMIT: usize = 8;
+type InvariantValue<'a> = dyn Fn(&VerifyState, &str) -> Option<LinExpr> + 'a;
+
+mod spec;
+
+#[cfg(test)]
+mod tests;
 
 fn join(prefix: &str, field: &str) -> String {
     if prefix.is_empty() {
@@ -20,134 +27,7 @@ fn join(prefix: &str, field: &str) -> String {
     }
 }
 
-fn returned_definition(e: &Expr) -> Option<&Expr> {
-    let is_ret = |x: &Expr| matches!(&x.kind, ExprKind::Var(n) if n == "ret");
-    match &e.kind {
-        ExprKind::BinOp(BinOp::And, l, r) => {
-            returned_definition(l).or_else(|| returned_definition(r))
-        }
-        ExprKind::BinOp(BinOp::Eq, l, r) if is_ret(l) => Some(r),
-        ExprKind::BinOp(BinOp::Eq, l, r) if is_ret(r) => Some(l),
-        _ => None,
-    }
-}
-
 impl<'a> UnitCx<'_, 'a> {
-    /// The call-free expression a pure, unconditional `ens ret == ..` function denotes in a contract.
-    pub(crate) fn definition_of(
-        &self,
-        crate_name: &str,
-        callee: &str,
-        args: &[Expr],
-        depth: usize,
-    ) -> Option<Expr> {
-        if depth > DEFINITION_LIMIT {
-            return None;
-        }
-        let sig = self.view.sig_named(crate_name, callee)?;
-        let pure = sig.ret_ownership == Ownership::Copy
-            && !sig.is_extern_c
-            && sig.effects.is_empty()
-            && sig.requires.is_empty()
-            && (sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
-            && sig.params.len() == args.len()
-            && sig.params.iter().all(|p| {
-                p.refinement.is_none()
-                    && match p.ownership {
-                        Ownership::View => true,
-                        Ownership::Inout => false,
-                        _ => p.ty.is_integer() || p.ty == Type::Bool,
-                    }
-            });
-        if !pure {
-            return None;
-        }
-        let body = sig.ensures.iter().find_map(returned_definition)?;
-        self.instantiate(body, &sig, crate_name, args, depth)
-    }
-
-    fn instantiate(
-        &self,
-        e: &Expr,
-        sig: &FnDecl,
-        caller: &str,
-        args: &[Expr],
-        depth: usize,
-    ) -> Option<Expr> {
-        if depth > DEFINITION_LIMIT {
-            return None;
-        }
-        let kind = match &e.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) => e.kind.clone(),
-            ExprKind::UnOp(op, x) => ExprKind::UnOp(
-                *op,
-                Box::new(self.instantiate(x, sig, caller, args, depth + 1)?),
-            ),
-            ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub | BinOp::Mul), l, r) => ExprKind::BinOp(
-                *op,
-                Box::new(self.instantiate(l, sig, caller, args, depth + 1)?),
-                Box::new(self.instantiate(r, sig, caller, args, depth + 1)?),
-            ),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
-                let path = field_path(e)?;
-                let mut segments = path.split('.');
-                let root = segments.next()?;
-                match sig.params.iter().position(|p| p.name == root) {
-                    Some(i) => {
-                        let mut out = self.expand_calls(args.get(i)?, caller, depth + 1)?;
-                        let fields: Vec<&str> = segments.collect();
-                        if !fields.is_empty() {
-                            field_path(&out)?;
-                        }
-                        for field in fields {
-                            out = Expr {
-                                kind: ExprKind::FieldAccess(Box::new(out), field.to_string()),
-                                span: e.span,
-                            };
-                        }
-                        return Some(out);
-                    }
-                    None => match self.const_value(&sig.crate_name, &path)? {
-                        crate::state::ConstVal::Int(v) => ExprKind::Int(i64::try_from(v).ok()?),
-                        crate::state::ConstVal::Bool(b) => ExprKind::Bool(b),
-                        crate::state::ConstVal::Float(_) => return None,
-                    },
-                }
-            }
-            ExprKind::Call {
-                callee,
-                args: inner,
-                ..
-            } => {
-                let inner: Option<Vec<Expr>> = inner
-                    .iter()
-                    .map(|a| self.instantiate(a, sig, caller, args, depth + 1))
-                    .collect();
-                return self.definition_of(&sig.crate_name, callee, &inner?, depth + 1);
-            }
-            _ => return None,
-        };
-        Some(Expr { kind, span: e.span })
-    }
-
-    fn expand_calls(&self, e: &Expr, crate_name: &str, depth: usize) -> Option<Expr> {
-        let kind = match &e.kind {
-            ExprKind::Call { callee, args, .. } if callee != "slice.len" && callee != "str.len" => {
-                return self.definition_of(crate_name, callee, args, depth + 1);
-            }
-            ExprKind::UnOp(op, x) => {
-                ExprKind::UnOp(*op, Box::new(self.expand_calls(x, crate_name, depth)?))
-            }
-            ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
-                *op,
-                Box::new(self.expand_calls(l, crate_name, depth)?),
-                Box::new(self.expand_calls(r, crate_name, depth)?),
-            ),
-            _ => e.kind.clone(),
-        };
-        Some(Expr { kind, span: e.span })
-    }
-
     pub(crate) fn contracts(&self) -> word_verify_contracts::Contracts<'_, 'a> {
         self.view.contracts()
     }
@@ -190,6 +70,14 @@ impl<'a> UnitCx<'_, 'a> {
             word_verify_contracts::privacy::Queries {
                 typed: &|e| self.place_type(st, e),
                 comparison: &|op, l, r| {
+                    if crate::content::model_comparison(op, l.1, r.1)
+                        || (matches!(op, BinOp::Eq | BinOp::Ne)
+                            && l.0 == r.0
+                            && l.0
+                                .is_some_and(|ty| self.key_model(&f.crate_name, ty).is_some()))
+                    {
+                        return None;
+                    }
                     if let Some(Err(why)) = self.struct_comparison(&f.crate_name, op, l.0, r.0) {
                         return Some((why.into(), "compare supported fields explicitly"));
                     }
@@ -209,93 +97,170 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn bind_invariant_paths(
+    fn bind_invariant_paths<'e>(
         &self,
-        decl: &StructDecl,
-        e: &Expr,
-        value: &dyn Fn(&str) -> Option<LinExpr>,
-        subst: &mut HashMap<String, LinExpr>,
+        st: &VerifyState,
+        e: &'e Expr,
+        paths: &mut BTreeMap<String, Type>,
+        bound: &mut Vec<&'e str>,
     ) -> Option<()> {
         if let Some(path) = field_path(e) {
-            let segments: Vec<String> = path.split('.').map(String::from).collect();
-            if decl.fields.iter().any(|(n, _)| Some(n) == segments.first()) {
-                let ty =
-                    self.resolve_field_chain_type(&Type::Struct(decl.name.clone()), &segments)?;
-                if !(ty.is_integer() || ty == Type::Bool) {
+            if bound.contains(&field_root(e)?) {
+                return matches!(e.kind, ExprKind::Var(_)).then_some(());
+            }
+            if let Some(base) = path.strip_suffix(".len") {
+                if matches!(self.resolve_ssa_key_type(st, base), Some(Type::Array(..))) {
+                    return Some(());
+                }
+            }
+            if let Some(ty) = self.resolve_ssa_key_type(st, &path) {
+                if !flat_element(&ty) {
                     return None;
                 }
-                subst.insert(path.clone(), value(&path)?);
+                paths.insert(path, ty);
                 return Some(());
             }
-            let constant =
-                field_root(e) == Some(path.as_str()) && self.const_env.contains_key(&path);
-            return constant.then_some(());
+            return (matches!(e.kind, ExprKind::Var(_))
+                && self.const_value(&st.crate_name, &path).is_some())
+            .then_some(());
         }
-        if matches!(e.kind, ExprKind::Call { .. }) {
-            return None;
-        }
-        children(e)
-            .into_iter()
-            .try_for_each(|c| self.bind_invariant_paths(decl, c, value, subst))
-    }
-
-    fn invariant_formula(
-        &self,
-        e: &Expr,
-        st: &VerifyState,
-        subst: &HashMap<String, LinExpr>,
-    ) -> Option<Formula> {
         match &e.kind {
-            ExprKind::UnOp(UnOp::Not, x) => {
-                Some(Formula::negation(self.invariant_formula(x, st, subst)?))
+            ExprKind::Quantifier {
+                binder,
+                lower,
+                upper,
+                body,
+                ..
+            } => {
+                self.bind_invariant_paths(st, lower, paths, bound)?;
+                self.bind_invariant_paths(st, upper, paths, bound)?;
+                bound.push(binder);
+                self.bind_invariant_paths(st, body, paths, bound)?;
+                bound.pop();
+                Some(())
             }
-            ExprKind::BinOp(BinOp::And, l, r) => Some(Formula::And(vec![
-                self.invariant_formula(l, st, subst)?,
-                self.invariant_formula(r, st, subst)?,
-            ])),
-            ExprKind::BinOp(BinOp::Or, l, r) => Some(Formula::Or(vec![
-                self.invariant_formula(l, st, subst)?,
-                self.invariant_formula(r, st, subst)?,
-            ])),
-            ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
-                match field_path(e).and_then(|p| subst.get(&p)) {
-                    Some(v) => Some(Formula::eq(v.clone(), LinExpr::constant(1))),
-                    None => self.expr_to_formula(e, st, subst),
+            ExprKind::Index(base, index) => {
+                let path = field_path(base)?;
+                let ty = self.resolve_ssa_key_type(st, &path)?;
+                if bound.contains(&field_root(base)?)
+                    || !matches!(&ty, Type::Array(t, _) if flat_element(t))
+                {
+                    return None;
                 }
+                paths.insert(cells(&path), ty);
+                self.bind_invariant_paths(st, index, paths, bound)
             }
-            _ => self.expr_to_formula(e, st, subst),
+            ExprKind::Call { callee, args, .. } => {
+                let (base, rest) = args.split_first()?;
+                let path = field_path(base)?;
+                let ty = self.resolve_ssa_key_type(st, &path)?;
+                if bound.contains(&field_root(base)?) {
+                    return None;
+                }
+                match (callee.as_str(), rest) {
+                    ("seq_len", []) if ty.collection_kind() == Some(CollectionKind::Vector) => {}
+                    ("map_len_spec", []) if ty.collection_kind() == Some(CollectionKind::Map) => {}
+                    (_, [key]) => {
+                        let read = SpecRead::parse(callee)?;
+                        if SpecRead::model_only(callee)
+                            || !flat_element(&read.result(Some(ty.clone()))?)
+                        {
+                            return None;
+                        }
+                        self.bind_invariant_paths(st, key, paths, bound)?;
+                    }
+                    _ => return None,
+                }
+                paths.insert(path, ty);
+                Some(())
+            }
+            ExprKind::BinOp(..)
+            | ExprKind::UnOp(..)
+            | ExprKind::Cast(..)
+            | ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::Bool(_) => children(e)
+                .into_iter()
+                .try_for_each(|c| self.bind_invariant_paths(st, c, paths, bound)),
+            _ => None,
         }
     }
 
-    pub(crate) fn invariant_formulas(
+    fn invariant_formulas(
         &self,
+        st: &mut VerifyState,
         decl: &StructDecl,
-        value: &dyn Fn(&str) -> Option<LinExpr>,
+        value: Option<&InvariantValue<'_>>,
     ) -> Option<Vec<(Expr, Formula)>> {
-        let mut blank = VerifyState::new();
-        blank.crate_name = decl.crate_name.clone();
+        let mut view = st.clone();
+        view.crate_name = decl.crate_name.clone();
+        view.var_types = Default::default();
+        view.ssa_map = Default::default();
+        view.var_types.extend(decl.fields.iter().cloned());
+        view.var_types.extend(
+            decl.models
+                .iter()
+                .filter(|m| m.is_ghost)
+                .map(|m| (m.name.clone(), m.ty.clone())),
+        );
         decl.invariants
             .iter()
             .map(|inv| {
                 let with_models = self.contracts().expand_decl_models(decl, inv, 0)?;
-                let expanded = self.expand_calls(&with_models, &decl.crate_name, 0)?;
+                let without_calls = self.expand_calls(&with_models, &decl.crate_name, 0)?;
+                let expanded = self
+                    .contracts()
+                    .expand_decl_models(decl, &without_calls, 0)?;
+                let mut paths = BTreeMap::new();
+                self.bind_invariant_paths(&view, &expanded, &mut paths, &mut Vec::new())?;
                 let mut subst = HashMap::new();
-                self.bind_invariant_paths(decl, &expanded, value, &mut subst)?;
-                let formula = self.invariant_formula(&expanded, &blank, &subst)?;
+                let mut collection = false;
+                for (path, ty) in paths {
+                    let term = if let Some(value) = value {
+                        value(st, &path)?
+                    } else {
+                        self.assume_range_for_type(st, &ty, &path);
+                        LinExpr::var(&path)
+                    };
+                    if ty == Type::Bool {
+                        view.bool_ssas.insert(single_var(&term)?.to_owned());
+                    }
+                    collection |= matches!(ty, Type::Array(..)) || ty.collection_kind().is_some();
+                    subst.insert(path, term);
+                }
+                view.path_conds = st.path_conds.clone();
+                let formula = if collection {
+                    self.contract_formula_in(&expanded, st, &mut view, &subst)?
+                } else {
+                    self.expr_to_formula(&expanded, &view, &subst)?
+                };
                 Some((inv.clone(), formula))
             })
             .collect()
     }
 
-    fn push_path_invariants(&self, st: &mut VerifyState, prefix: &str, sname: &str) {
-        let crate_name = st.crate_name.clone();
-        self.assume_field_ranges(st, sname, prefix, None);
-        let Some(decl) = self.contracts().invariant_decl(&crate_name, sname) else {
+    fn push_path_invariants(
+        &self,
+        st: &mut VerifyState,
+        prefix: &str,
+        sname: &str,
+        ssas: Option<&BTreeMap<String, String>>,
+    ) {
+        self.assume_field_ranges(st, sname, prefix, ssas);
+        let Some(decl) = self.contracts().invariant_decl(&st.crate_name, sname) else {
             return;
         };
-        let facts = self.invariant_formulas(decl, &|rel| {
-            Some(LinExpr::var(st.current_ssa(&join(prefix, rel))))
-        });
+        let facts = self.invariant_formulas(
+            st,
+            decl,
+            Some(&|st, rel| {
+                let path = join(prefix, rel);
+                match ssas {
+                    Some(map) => map.get(&path).map(LinExpr::var),
+                    None => Some(LinExpr::var(st.current_ssa(&path))),
+                }
+            }),
+        );
         if facts.is_none() {
             st.terms.borrow_mut().lose_assumption();
         }
@@ -379,7 +344,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        self.push_path_invariants(st, prefix, sname);
+        self.push_path_invariants(st, prefix, sname, None);
         visiting.pop();
     }
 
@@ -422,17 +387,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        let crate_name = st.crate_name.clone();
-        self.assume_field_ranges(st, sname, prefix, Some(ssas));
-        if let Some(decl) = self.contracts().invariant_decl(&crate_name, sname) {
-            let facts = self
-                .invariant_formulas(decl, &|rel| ssas.get(&join(prefix, rel)).map(LinExpr::var));
-            if facts.is_none() {
-                st.terms.borrow_mut().lose_assumption();
-            }
-            st.path_conds
-                .extend(facts.into_iter().flatten().map(|(_, f)| f));
-        }
+        self.push_path_invariants(st, prefix, sname, Some(ssas));
         visiting.pop();
     }
 
@@ -488,7 +443,7 @@ impl<'a> UnitCx<'_, 'a> {
             let prefix = segments[..end].join(".");
             match self.resolve_ssa_key_type(st, &prefix) {
                 Some(Type::Struct(sname)) | Some(Type::Generic { name: sname, .. }) => {
-                    self.push_path_invariants(st, &prefix, &sname);
+                    self.push_path_invariants(st, &prefix, &sname, None);
                 }
                 _ => {}
             }
@@ -514,7 +469,7 @@ impl<'a> UnitCx<'_, 'a> {
         let Some(decl) = self.contracts().invariant_decl(&f.crate_name, sname) else {
             return;
         };
-        let Some(goals) = self.invariant_formulas(decl, &|rel| value(st, rel)) else {
+        let Some(goals) = self.invariant_formulas(st, decl, Some(value)) else {
             self.emit_fn_diag(
                 f,
                 "E_TYPE_INV",
@@ -574,16 +529,28 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    pub(crate) fn has_invariants(&self) -> bool {
-        self.program
-            .structs
-            .iter()
-            .any(|s| s.is_opaque && !s.invariants.is_empty())
+    pub(crate) fn invariant_owner(&self, st: &VerifyState, place: &Expr) -> Option<String> {
+        let mut part = place;
+        while let ExprKind::FieldAccess(parent, _) | ExprKind::Index(parent, _) = &part.kind {
+            if let Some(Type::Struct(name) | Type::Generic { name, .. }) =
+                self.place_type(st, parent)
+            {
+                if self
+                    .contracts()
+                    .invariant_decl(&st.crate_name, &name)
+                    .is_some()
+                {
+                    return Some(name);
+                }
+            }
+            part = parent;
+        }
+        None
     }
 
     pub(crate) fn invariant_item_errors(&self) -> Vec<word_verify_contracts::ItemIssue> {
         self.contracts().invariant_item_errors(|s| {
-            self.invariant_formulas(s, &|rel| Some(LinExpr::var(rel)))
+            self.invariant_formulas(&mut VerifyState::new(), s, None)
                 .is_some()
         })
     }

@@ -15,7 +15,20 @@ pub(crate) fn hash_stmt(
     refs: &mut SymbolRefs,
 ) {
     match &stmt.kind {
-        StmtKind::GhostLet { name, ty, value } => {
+        StmtKind::GhostLet {
+            name,
+            ty,
+            value,
+            update,
+        } => {
+            if *update {
+                h.write_tag("stmt:ghost_update");
+                let (base, path) = name.split_once('.').unwrap_or((name, ""));
+                hash_var_ref(h, base, env);
+                h.write_str(path);
+                walk_expr(h, value, env, refs);
+                return;
+            }
             h.write_tag("stmt:ghost_let");
             hash_type(h, ty);
             collect_type_refs(ty, refs);

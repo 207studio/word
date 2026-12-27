@@ -1,0 +1,431 @@
+use super::*;
+use crate::state::ConstVal;
+
+const DEFINITION_LIMIT: usize = 8;
+const EXPANSION_BUDGET: usize = 4096;
+
+fn returned_definition(e: &Expr) -> Option<&Expr> {
+    let is_ret = |x: &Expr| matches!(&x.kind, ExprKind::Var(n) if n == "ret");
+    match &e.kind {
+        ExprKind::BinOp(BinOp::And, l, r) => {
+            returned_definition(l).or_else(|| returned_definition(r))
+        }
+        ExprKind::BinOp(BinOp::Eq, l, r) if is_ret(l) => Some(r),
+        ExprKind::BinOp(BinOp::Eq, l, r) if is_ret(r) => Some(l),
+        _ => None,
+    }
+}
+
+struct Bindings<'a> {
+    sig: &'a FnDecl,
+    values: HashMap<&'a str, Expr>,
+}
+
+fn mathematical_signature(f: &FnDecl) -> bool {
+    f.is_ghost
+        && f.ensures.is_empty()
+        && f.requires.is_empty()
+        && f.ret_refinement.is_none()
+        && f.decreases.is_none()
+        && f.type_params.is_empty()
+        && matches!(f.ret_ty, Type::I64 | Type::Bool)
+        && f.params.iter().all(|p| {
+            matches!(p.ty, Type::I64 | Type::Bool)
+                && p.refinement.is_none()
+                && matches!(p.ownership, Ownership::Copy | Ownership::View)
+        })
+}
+
+enum Purpose<'a> {
+    Definition,
+    Invariant,
+    Congruence(&'a dyn Fn(&Expr) -> bool),
+    Totality(&'a dyn Fn(&Expr) -> bool),
+}
+
+struct Expansion<'s, 'v, 'p> {
+    cx: &'s UnitCx<'v, 'p>,
+    inputs: Option<(&'s VerifyState, &'s HashMap<String, LinExpr>)>,
+    active: Vec<(String, String)>,
+    remaining: usize,
+    ghost: bool,
+    purpose: Purpose<'s>,
+}
+
+impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
+    fn new(cx: &'s UnitCx<'v, 'p>) -> Self {
+        Self {
+            cx,
+            inputs: None,
+            active: Vec::new(),
+            remaining: EXPANSION_BUDGET,
+            ghost: false,
+            purpose: Purpose::Definition,
+        }
+    }
+
+    fn charge(&mut self, expr: &Expr) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        for child in children(expr) {
+            self.charge(child)?;
+        }
+        Some(())
+    }
+
+    fn call(
+        &mut self,
+        owner: &str,
+        callee: &str,
+        args: &[Expr],
+        caller: Option<&Bindings<'_>>,
+        depth: usize,
+    ) -> Option<Expr> {
+        if depth > DEFINITION_LIMIT {
+            return None;
+        }
+        let sig = self.cx.view.sig_named(owner, callee)?;
+        if matches!(self.purpose, Purpose::Totality(_)) && !mathematical_signature(&sig) {
+            return None;
+        }
+        if sig.ret_ownership != Ownership::Copy
+            || sig.is_extern_c
+            || sig.is_lemma
+            || !sig.effects.is_empty()
+            || !sig.requires.is_empty()
+            || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
+            || sig.params.len() != args.len()
+            || sig.params.iter().any(|p| {
+                p.refinement.is_some()
+                    || match p.ownership {
+                        Ownership::View => false,
+                        Ownership::Inout => true,
+                        Ownership::Own if sig.is_ghost => true,
+                        Ownership::Copy
+                            if sig.is_ghost
+                                && matches!(p.ty, Type::Struct(_) | Type::Generic { .. }) =>
+                        {
+                            self.cx.drop_info.is_move_only(&p.ty)
+                        }
+                        _ => !p.ty.is_integer() && p.ty != Type::Bool,
+                    }
+            })
+        {
+            return None;
+        }
+        let key = (sig.crate_name.clone(), sig.name.clone());
+        if self.active.contains(&key) {
+            return None;
+        }
+        let outer = self.ghost;
+        self.ghost |= sig.is_ghost;
+        let mut values = HashMap::new();
+        for (p, arg) in sig.params.iter().zip(args) {
+            let actual = self.expr(arg, owner, caller, depth + 1)?;
+            values.insert(p.name.as_str(), actual);
+        }
+        self.active.push(key);
+        let mut bindings = Bindings { sig: &sig, values };
+        let body = if sig.is_ghost {
+            let (tail, lets) = sig.body.split_last()?;
+            for stmt in lets {
+                let (name, ty, value) = match &stmt.kind {
+                    StmtKind::Let {
+                        name,
+                        ty,
+                        value,
+                        ownership: Ownership::Copy,
+                        refinement: None,
+                    }
+                    | StmtKind::GhostLet {
+                        name,
+                        ty,
+                        value,
+                        update: false,
+                    } => (name, ty, value),
+                    _ => return None,
+                };
+                if matches!(self.purpose, Purpose::Totality(_))
+                    && !matches!(ty, Type::I64 | Type::Bool | Type::Infer)
+                {
+                    return None;
+                }
+                let value = self.expr(value, &sig.crate_name, Some(&bindings), depth + 1)?;
+                bindings.values.insert(name, value);
+            }
+            let StmtKind::Return(value) = &tail.kind else {
+                return None;
+            };
+            value
+        } else {
+            sig.ensures.iter().find_map(returned_definition)?
+        };
+        let result = self.expr(body, &sig.crate_name, Some(&bindings), depth + 1);
+        self.active.pop();
+        self.ghost = outer;
+        result
+    }
+
+    fn expr(
+        &mut self,
+        e: &Expr,
+        owner: &str,
+        scope: Option<&Bindings<'_>>,
+        depth: usize,
+    ) -> Option<Expr> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        if scope.is_none()
+            && self.ghost
+            && (matches!(e.kind, ExprKind::Index(..)) || crate::content::access(e).is_some())
+            && !matches!(self.purpose, Purpose::Invariant)
+        {
+            let (st, subst) = self.inputs?;
+            self.cx.proof_arithmetic(e, st, subst)?;
+            self.cx.expr_to_lin(e, st, subst)?;
+            self.charge(e)?;
+            return Some(e.clone());
+        }
+        let kind = match &e.kind {
+            ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::Bool(_) => e.kind.clone(),
+            ExprKind::UnOp(op, x) => {
+                ExprKind::UnOp(*op, Box::new(self.expr(x, owner, scope, depth)?))
+            }
+            ExprKind::BinOp(op, l, r)
+                if scope.is_none() && !self.ghost
+                    || matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    || scope.is_none_or(|b| b.sig.is_ghost)
+                        && matches!(
+                            op,
+                            BinOp::Div
+                                | BinOp::Mod
+                                | BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge
+                                | BinOp::And
+                                | BinOp::Or
+                        ) =>
+            {
+                let left = self.expr(l, owner, scope, depth)?;
+                let right = self.expr(r, owner, scope, depth)?;
+                if self.ghost && matches!(op, BinOp::Div | BinOp::Mod) {
+                    match right.pattern_integer() {
+                        Some(0) => return None,
+                        Some(_) => {}
+                        None => match self.purpose {
+                            Purpose::Congruence(check) | Purpose::Totality(check)
+                                if check(&right) => {}
+                            _ => return None,
+                        },
+                    }
+                }
+                ExprKind::BinOp(*op, Box::new(left), Box::new(right))
+            }
+            ExprKind::Var(name) if scope.is_some() => {
+                if let Some(value) = scope?.values.get(name.as_str()) {
+                    self.charge(value)?;
+                    return Some(value.clone());
+                }
+                if name == "ret" {
+                    return None;
+                }
+                if matches!(self.purpose, Purpose::Totality(_))
+                    && !matches!(
+                        self.cx.const_types.get(&self.cx.const_slot(owner, name)),
+                        Some(Type::Bool | Type::I64)
+                    )
+                {
+                    return None;
+                }
+                match self.cx.const_value(owner, name)? {
+                    ConstVal::Int(v) => ExprKind::Int(i64::try_from(v).ok()?),
+                    ConstVal::Bool(b) => ExprKind::Bool(b),
+                    ConstVal::Float(_) => return None,
+                }
+            }
+            ExprKind::FieldAccess(base, field) => {
+                let base = self.expr(base, owner, scope, depth)?;
+                field_path(&base)?;
+                ExprKind::FieldAccess(Box::new(base), field.clone())
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } if matches!(self.purpose, Purpose::Invariant) && is_spec_collection_call(callee) => {
+                ExprKind::Call {
+                    callee: callee.clone(),
+                    args: args
+                        .iter()
+                        .map(|arg| self.expr(arg, owner, scope, depth))
+                        .collect::<Option<_>>()?,
+                    type_args: type_args.clone(),
+                }
+            }
+            ExprKind::Index(base, index) if matches!(self.purpose, Purpose::Invariant) => {
+                ExprKind::Index(
+                    Box::new(self.expr(base, owner, scope, depth)?),
+                    Box::new(self.expr(index, owner, scope, depth)?),
+                )
+            }
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } if matches!(self.purpose, Purpose::Invariant) && scope.is_none() => {
+                ExprKind::Quantifier {
+                    forall: *forall,
+                    binder: binder.clone(),
+                    lower: Box::new(self.expr(lower, owner, scope, depth)?),
+                    upper: Box::new(self.expr(upper, owner, scope, depth)?),
+                    inclusive: *inclusive,
+                    body: Box::new(self.expr(body, owner, scope, depth)?),
+                }
+            }
+            ExprKind::Call { callee, args, .. }
+                if scope.is_some() || !matches!(callee.as_str(), "slice.len" | "str.len") =>
+            {
+                return self.call(owner, callee, args, scope, depth);
+            }
+            ExprKind::Var(_) => e.kind.clone(),
+            _ if scope.is_none() && !self.ghost => e.kind.clone(),
+            _ => return None,
+        };
+        Some(Expr { kind, span: e.span })
+    }
+}
+
+impl UnitCx<'_, '_> {
+    fn nonzero_divisor(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> bool {
+        self.expr_to_lin(e, st, subst).is_some_and(|v| {
+            self.prove(&st.path_conds, &Formula::ne(v, LinExpr::constant(0)))
+                .is_ok()
+        })
+    }
+
+    pub(crate) fn is_total_ghost(&self, f: &FnDecl, st: &VerifyState) -> bool {
+        if !mathematical_signature(f) {
+            return false;
+        }
+        let args: Vec<_> = f
+            .params
+            .iter()
+            .map(|p| Expr {
+                kind: ExprKind::Var(p.name.clone()),
+                span: p.span,
+            })
+            .collect();
+        let subst = HashMap::new();
+        let check = |e: &Expr| self.nonzero_divisor(e, st, &subst);
+        let mut expansion = Expansion::new(self);
+        expansion.purpose = Purpose::Totality(&check);
+        expansion
+            .call(&f.crate_name, &f.name, &args, None, 0)
+            .is_some()
+    }
+
+    pub(crate) fn definition_of(
+        &self,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        callee: &str,
+        args: &[Expr],
+        depth: usize,
+    ) -> Option<Expr> {
+        let mut expansion = Expansion::new(self);
+        expansion.inputs = Some((st, subst));
+        expansion.call(&st.crate_name, callee, args, None, depth)
+    }
+
+    pub(super) fn expand_calls(&self, e: &Expr, owner: &str, depth: usize) -> Option<Expr> {
+        let mut expansion = Expansion::new(self);
+        expansion.purpose = Purpose::Invariant;
+        expansion.expr(e, owner, None, depth)
+    }
+
+    pub(crate) fn spec_call_bool(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<(Formula, Formula)> {
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return None;
+        };
+        let sig = self.view.sig_named(&st.crate_name, callee)?;
+        if !sig.is_ghost || sig.ret_ty != Type::Bool {
+            return None;
+        }
+        let body = self.definition_of(st, subst, callee, args, 0)?;
+        self.bool_meaning_of(&body, st, subst)
+    }
+
+    pub(crate) fn spec_congruence(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<(Formula, Formula)> {
+        let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) = &e.kind else {
+            return None;
+        };
+        let (
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            },
+            ExprKind::Call {
+                callee: other,
+                args: rhs,
+                type_args: other_types,
+            },
+        ) = (&l.kind, &r.kind)
+        else {
+            return None;
+        };
+        if callee != other || type_args != other_types {
+            return None;
+        }
+        let sig = self.view.sig_named(&st.crate_name, callee)?;
+        if !sig.is_ghost
+            || sig
+                .params
+                .iter()
+                .any(|p| !p.ty.is_integer() && p.ty != Type::Bool)
+        {
+            return None;
+        }
+        let check = |e: &Expr| self.nonzero_divisor(e, st, subst);
+        let mut expansion = Expansion::new(self);
+        expansion.inputs = Some((st, subst));
+        expansion.purpose = Purpose::Congruence(&check);
+        for actuals in [args, rhs] {
+            expansion.call(&st.crate_name, callee, actuals, None, 0)?;
+        }
+        for (a, b) in args.iter().zip(rhs) {
+            self.proof_arithmetic(a, st, subst)?;
+            self.proof_arithmetic(b, st, subst)?;
+            let eq = Expr {
+                kind: ExprKind::BinOp(BinOp::Eq, Box::new(a.clone()), Box::new(b.clone())),
+                span: e.span,
+            };
+            let goal = self.expr_to_formula(&eq, st, subst)?;
+            self.prove(&st.path_conds, &goal).ok()?;
+        }
+        Some(if *op == BinOp::Eq {
+            (Formula::True, Formula::False)
+        } else {
+            (Formula::False, Formula::True)
+        })
+    }
+}

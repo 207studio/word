@@ -137,7 +137,7 @@ impl<'a> ProofCalls<'a> {
         if !program
             .functions
             .iter()
-            .any(|f| f.is_lemma || f.name == "assert")
+            .any(|f| f.is_proof() || f.name == "assert")
             && !program.extern_fns.iter().any(|f| f.name == "assert")
         {
             return calls;
@@ -147,12 +147,12 @@ impl<'a> ProofCalls<'a> {
             calls.unique.insert(&f.name, false);
         }
         for f in &program.functions {
-            calls.local.insert((&f.crate_name, &f.name), f.is_lemma);
+            calls.local.insert((&f.crate_name, &f.name), f.is_proof());
             calls
                 .unique
                 .entry(&f.name)
                 .and_modify(|v| *v = false)
-                .or_insert(f.is_lemma);
+                .or_insert(f.is_proof());
         }
         calls
     }
@@ -2539,7 +2539,7 @@ fn analyze_bindings(
     self_name: Option<&str>,
     excluded_instance: Option<&Type>,
 ) -> OwnReport {
-    if f.is_lemma {
+    if f.is_proof() {
         return OwnReport::default();
     }
     let copy_params: BTreeSet<String> = f

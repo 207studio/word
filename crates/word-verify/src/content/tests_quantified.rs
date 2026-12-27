@@ -79,85 +79,27 @@ fn typed_collections_preserve_booleans() {
 }
 
 #[test]
-fn vector_reads_depend_on_the_actual_storage_offset() {
-    let source = "pub opaque struct RawBuf__i64 { ptr: i64, init: i64, cap: i64 }
-        pub opaque struct Vec__i64 { buf: RawBuf__i64 }
-        fn fetch(view b: RawBuf__i64, i: i64) -> i64 eff { mem, raw_mem } {
-            ret mem.copy::<i64>(b.ptr, i * mem.size_of::<i64>());
-        }
-        fn renamed(view xs: Vec__i64, i: i64) -> i64 eff { mem } {
-            ret fetch(xs.buf, i);
-        }
-        impl Vec__i64 {
-            fn get(view self, index: i64) -> i64 eff { mem } { ret renamed(self, index); }
-        }";
-    let read = |src: &str| {
-        let mut ast = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
-        ast.structs[0].crate_name = "std-alloc".into();
-        ast.structs[0].mono_origin = Some("RawBuf".into());
-        ast.structs[1].crate_name = "std-collections".into();
-        ast.structs[1].mono_origin = Some("Vec".into());
-        ast.functions[0].crate_name = "std-alloc".into();
-        ast.functions[1].crate_name = "std-collections".into();
-        ast.functions[2].crate_name = "std-collections".into();
-        let verifier = Verifier::new(&ast);
-        let cx = crate::UnitCx::new(&verifier.frozen);
-        matches!(
-            cx.collection_operation(&ast.functions[2]),
-            Some(super::Operation::Get)
-        )
-    };
-    assert!(read(source));
-    assert!(!read(
-        &source.replace("renamed(self, index)", "renamed(self, 0)")
-    ));
-    assert!(!read(&source.replace("renamed(self, index)", "0")));
-    assert!(!read(&source.replace("i * mem.size_of", "0 * mem.size_of")));
-    assert!(!read(
-        &source.replace("fetch(xs.buf, i)", "fetch(xs.buf, 0)")
-    ));
-    assert!(!read(
-        &source
-            .replace("renamed", "std_collections__vec_get")
-            .replace("ret fetch(xs.buf, i);", "ret 9;")
-    ));
+fn ghost_reassignments_are_checked_at_the_point_of_use() {
+    let src = "fn f(x:i64) {
+        ghost let n: i64 = 0;
+        ghost let values: Seq<i64> = seq_empty();
+        ghost let table: Map<i64,i64> = map_empty();
+        ghost values = seq_push(values, x);
+        ghost n = n + 1;
+        ghost table = map_put(table, n, seq_get(values, 0));
+        assert(seq_len(values) == n && map_get(table, 1) == x);
+    }";
+    proves(src);
+    rejects(&src.replace("n + 1", "n + 2"));
+    rejects(&src.replace("seq_push(values, x)", "seq_push(values, 0)"));
 }
 
 #[test]
-fn resizing_keeps_the_allocated_prefix() {
-    let source = "struct Pairs { pairs: i64, slots: i64, cap: i64 }
-    fn resize(inout b: Pairs, capacity: i64) -> bool {
-        let row = 16;
-        let size = capacity * row;
-        if size > 268435456 { ret false; }
-        if b.cap > 0 {
-            mem.free(b.slots, b.cap * 5);
-            if capacity > b.cap {
-                b.pairs = mem.realloc(b.pairs, b.cap * row, size);
-            }
-        } else { b.pairs = mem.alloc(size); }
-        b.slots = mem.alloc(capacity * 5);
-        b.cap = capacity;
-        ret true;
-    }";
-    let recognizes = |source: &str| {
-        let mut ast = Parser::new(tokenize(source).unwrap())
-            .parse_program()
-            .unwrap();
-        ast.functions[0].crate_name = "std-alloc".into();
-        super::table::preserves_pairs_on_resize(&ast.functions[0]).is_some()
-    };
-    assert!(recognizes(source));
-    for invalid in [
-        source.replace("b.cap * row, size", "b.cap * row, 8"),
-        source.replace("b.cap * row, size", "8, size"),
-        source.replace("capacity > b.cap", "capacity < b.cap"),
-        source.replace("capacity * row", "capacity * 8"),
-        source.replace(
-            "b.pairs = mem.realloc",
-            "b.pairs = mem.realloc(b.pairs, b.cap * row, 8); b.pairs = mem.realloc",
-        ),
-    ] {
-        assert!(!recognizes(&invalid), "{invalid}");
-    }
+fn unsealed_storage_and_unsupported_assumptions_do_not_grant_facts() {
+    rejects(
+        "opaque struct Box { n:i64 } model values: Seq<i64> = trusted_model(n)
+        fn read(view b: Box) -> i64 ens trusted_model(ret == seq_get(b.values, 0)) { ret 0; }",
+    );
+    rejects("fn lie() -> bool ens trusted_model(ret) { ret false; }");
+    rejects("fn f() { assert(trusted_model(false)); }");
 }

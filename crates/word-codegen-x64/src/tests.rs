@@ -186,6 +186,7 @@ fn test_x64_linux_rejects_hw_port_io_and_baremetal_accepts_it() {
             method_of: None,
             method_name: None,
             is_lemma: false,
+            is_ghost: false,
             is_extern_c: false,
             is_pub: true,
             crate_name: "main".to_string(),

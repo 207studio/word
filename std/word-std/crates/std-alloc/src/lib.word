@@ -12,6 +12,7 @@ pub opaque struct RawBuf<T> {
 }
 model len: i64 = init
 model capacity: i64 = cap
+model items: Seq<T> = trusted_model(init)
 inv len >= 0 && len <= capacity && capacity <= 268435456
 
 // Drops elements last to first, then frees the allocation.
@@ -35,6 +36,35 @@ pub fn rawbuf_new<T>() -> RawBuf<T>
     ret RawBuf { ptr: 0, cap: 0, init: 0 };
 }
 
+pub fn rawbuf_from_bytes(view data: Slice<u8>) -> RawBuf<u8>
+    ens ret.len == data.len
+    ens trusted_model(ret.items == seq_view(old(data)))
+    eff { mem, raw_mem }
+{
+    let n = data.len;
+    let b: RawBuf<u8> = rawbuf_new();
+    rawbuf_reserve(b, n);
+    for i in 0..n {
+        mem.store_u8(b.ptr, i, slice.load_u8(data, i));
+    }
+    b.init = n;
+    ret b;
+}
+
+pub fn rawbuf_clone_bytes(view b: RawBuf<u8>) -> RawBuf<u8>
+    ens ret.len == b.len
+    ens trusted_model(ret.items == b.items)
+    eff { mem, raw_mem }
+{
+    let copy: RawBuf<u8> = rawbuf_new();
+    if b.init > 0 {
+        rawbuf_reserve(copy, b.init);
+        mem.move_bytes(copy.ptr, 0, b.ptr, 0, b.init);
+        copy.init = b.init;
+    }
+    ret copy;
+}
+
 fn grown_capacity(cap: i64, bytes: i64) -> i64
     req cap >= 0 && cap <= 268435456
     ens ret >= cap * 2
@@ -47,6 +77,7 @@ fn grown_capacity(cap: i64, bytes: i64) -> i64
 
 pub fn rawbuf_reserve<T>(inout b: RawBuf<T>, need: i64)
     ens b.cap >= need && b.init == old(b.init) && b.cap >= old(b.cap)
+    ens trusted_model(b.items == old(b.items))
     eff { mem, raw_mem }
 {
     if need <= b.cap {
@@ -76,6 +107,7 @@ pub fn rawbuf_try_reserve<T>(inout b: RawBuf<T>, need: i64) -> Result<(), AllocE
     ens b.init == old(b.init) && b.cap >= old(b.cap)
     ens ret != Result::Ok(()) || b.cap >= need
     ens ret == Result::Ok(()) || b.cap == old(b.cap)
+    ens trusted_model(b.items == old(b.items))
     eff { mem, raw_mem }
 {
     let width = mem.size_of::<T>();
@@ -119,6 +151,7 @@ pub fn rawbuf_try_push<T>(inout b: RawBuf<T>, own v: T) -> Result<(), AllocError
 
 pub fn rawbuf_push<T>(inout b: RawBuf<T>, own v: T)
     ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
+    ens trusted_model(b.items == seq_push(old(b.items), old(v)))
     eff { mem, raw_mem }
 {
     let i = b.init;
@@ -132,6 +165,8 @@ pub fn rawbuf_push<T>(inout b: RawBuf<T>, own v: T)
 pub fn rawbuf_pop<T>(inout b: RawBuf<T>) -> T
     req b.init > 0
     ens b.init == old(b.init) - 1 && b.cap == old(b.cap)
+    ens trusted_model(b.items == seq_pop(old(b.items)))
+    ens trusted_model(same_value(ret, seq_get(old(b.items), b.len)))
     eff { mem, raw_mem }
 {
     b.init = b.init - 1;
@@ -140,6 +175,7 @@ pub fn rawbuf_pop<T>(inout b: RawBuf<T>) -> T
 
 pub fn rawbuf_get<T>(view b: RawBuf<T>, i: i64) -> T
     req i >= 0 && i < b.init
+    ens trusted_model(same_value(ret, seq_get(b.items, i)))
     eff { mem, raw_mem }
 {
     ret mem.copy::<T>(b.ptr, i * mem.size_of::<T>());
@@ -147,6 +183,7 @@ pub fn rawbuf_get<T>(view b: RawBuf<T>, i: i64) -> T
 
 pub fn rawbuf_at<T>(view b: RawBuf<T>, i: i64) -> view T
     req i >= 0 && i < b.init
+    ens trusted_model(same_value(ret, seq_get(b.items, i)))
     eff { mem, raw_mem }
 {
     ret mem.place::<T>(b.ptr, i * mem.size_of::<T>());
@@ -162,6 +199,8 @@ pub fn rawbuf_at_mut<T>(inout b: RawBuf<T>, i: i64) -> inout T
 pub fn rawbuf_replace<T>(inout b: RawBuf<T>, i: i64, own v: T) -> T
     req i >= 0 && i < b.init
     ens b.init == old(b.init) && b.cap == old(b.cap)
+    ens trusted_model(b.items == seq_set(old(b.items), i, old(v)))
+    ens trusted_model(same_value(ret, seq_get(old(b.items), i)))
     eff { mem, raw_mem }
 {
     let offset = i * mem.size_of::<T>();
@@ -173,6 +212,7 @@ pub fn rawbuf_replace<T>(inout b: RawBuf<T>, i: i64, own v: T) -> T
 pub fn rawbuf_swap<T>(inout b: RawBuf<T>, i: i64, j: i64)
     req 0 <= i && i < j && j < b.init
     ens b.init == old(b.init) && b.cap == old(b.cap)
+    ens trusted_model(b.items == seq_swap(old(b.items), i, j))
     eff { mem, raw_mem }
 {
     let ptr = b.ptr;

@@ -1,4 +1,5 @@
 use crate::borrow;
+use crate::quantified::SliceLoan;
 use crate::smt_bridge::Obligation;
 use crate::state::{ConstVal, ResourceStatus, VerifyState};
 use crate::stmt_branch::{arm_guards, joined_value, merge_buf_cap};
@@ -151,9 +152,13 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             ownership
         };
-        if eff_own == Ownership::Inout && place_root_var(value).is_some() {
+        let loan = if eff_own == Ownership::Inout && place_root_var(value).is_some() {
+            let loan = SliceLoan::capture(st, value);
             self.forget_loan_source(f, st, value);
-        }
+            loan
+        } else {
+            None
+        };
         let ssa = st.fresh(name);
         st.var_types.insert(name.to_string(), eff_ty.clone());
         st.var_ownership.insert(name.to_string(), eff_own);
@@ -188,6 +193,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         self.bind_cells(st, name, &eff_ty, value, &val_info);
+        if let Some(loan) = loan {
+            loan.bind(st, name);
+        }
         let mut bound_len_ssa: Option<String> = None;
         if matches!(eff_ty, Type::Slice(_)) {
             let len_key = format!("{}.len", name);

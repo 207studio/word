@@ -1,11 +1,14 @@
 use crate::unit::UnitId;
-use crate::{cap_policy_hash, fn_canonical_key, loop_plan, CallGraph, Frozen, RULES_VERSION};
+use crate::{
+    cap_policy_hash, fn_canonical_key, loop_plan, CallGraph, Frozen, UnitCx, RULES_VERSION,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::{FnDecl, NodeKey};
 use word_hash::{
     record, target_data_model, DependencyKind, DomainHasher, ProofBody, DOMAIN_PROOF,
     SCHEMA_VERSION,
 };
+use word_hir::{DefId, HirCallTarget, HirExprKind};
 
 #[derive(Clone)]
 pub(crate) struct ProofKey {
@@ -14,6 +17,18 @@ pub(crate) struct ProofKey {
     pub digest: String,
     pub dependencies: String,
     pub reusable: bool,
+}
+
+#[derive(Default)]
+struct ProofReads {
+    summaries: BTreeMap<String, String>,
+    projections: BTreeMap<DefId, Projection>,
+}
+
+enum Projection {
+    Unused,
+    Body(String),
+    Incomplete,
 }
 
 struct Member {
@@ -68,6 +83,91 @@ fn optional(h: &mut DomainHasher, value: Option<&String>) {
     }
 }
 
+impl UnitCx<'_, '_> {
+    fn projection_digest(&self, id: DefId) -> Projection {
+        let hir = &self.view.program;
+        let Ok(i) = hir.fns.binary_search_by_key(&id, |f| f.def_id) else {
+            return if hir.extern_by_def(id).is_some() {
+                Projection::Unused
+            } else {
+                Projection::Incomplete
+            };
+        };
+        let getter = &hir.fns[i];
+        if !self.owned_projection(getter) {
+            return Projection::Unused;
+        }
+        let Some(f) = self.program.functions.get(i) else {
+            return Projection::Incomplete;
+        };
+        let mut input = ProofBody::new(f, f.mono_origin.as_deref(), &hir.defs);
+        if f.name != getter.name
+            || f.crate_name != getter.crate_name
+            || self.typed_body(UnitId::Function(i), &mut input).is_none()
+        {
+            return Projection::Incomplete;
+        }
+        let inputs = self.program_index.proof_inputs(input, &BTreeSet::new());
+        if inputs.complete {
+            Projection::Body(record::digest(
+                "WORD_PROJECTION_3",
+                &[inputs.body.as_bytes(), inputs.dependencies.as_bytes()],
+            ))
+        } else {
+            Projection::Incomplete
+        }
+    }
+
+    fn descent_dependencies(
+        &self,
+        unit: UnitId,
+        name: &str,
+        deps: &mut DomainHasher,
+        reads: &mut ProofReads,
+    ) -> bool {
+        let f = unit.declaration(self);
+        match unit {
+            UnitId::Drop { .. } => {
+                deps.write_bool(self.has_structural_drop(f, name));
+                true
+            }
+            UnitId::Function(i) | UnitId::Modular(i) => {
+                if !self.structural_measure(f) {
+                    return true;
+                }
+                let hir = &self.view.program;
+                let Some(caller) = hir.fns.get(i) else {
+                    return false;
+                };
+                let mut complete = true;
+                caller.visit_proof_expressions(|expr| {
+                    let target = match &expr.kind {
+                        HirExprKind::Call { target, .. }
+                        | HirExprKind::MethodCall { target, .. } => target,
+                        _ => return,
+                    };
+                    let HirCallTarget::Direct(id, _) = target else {
+                        return;
+                    };
+                    match reads
+                        .projections
+                        .entry(*id)
+                        .or_insert_with(|| self.projection_digest(*id))
+                    {
+                        Projection::Unused => {}
+                        Projection::Incomplete => complete = false,
+                        Projection::Body(body) => {
+                            deps.write_tag("Projection");
+                            deps.write_str(body);
+                        }
+                    }
+                });
+                complete
+            }
+        }
+    }
+}
+
 impl Frozen<'_> {
     fn environment(&self) -> String {
         let mut env = DomainHasher::new("WORD_ENV_3");
@@ -75,10 +175,10 @@ impl Frozen<'_> {
             record::build_id(),
             SCHEMA_VERSION,
             RULES_VERSION,
-            "solver:bounded-v1",
+            "solver:bounded-v2",
             self.options.solver_identity().unwrap_or("z3-unavailable"),
-            "synthesis:affine-v1",
-            "intrinsics:checked-v2",
+            "synthesis:cfg-v3",
+            "intrinsics:checked-v3",
             "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
@@ -102,6 +202,8 @@ impl Frozen<'_> {
             max_fm_ineqs,
             max_bb_depth,
             coi_dead_branch_limit,
+            crate::array_ssa::MAX_PER_KEY_LEN,
+            crate::array_ssa::MAX_ELEMENT_JOINS,
             loop_plan::ATOMS,
             loop_plan::RANKS,
             loop_plan::REMOVALS,
@@ -109,33 +211,6 @@ impl Frozen<'_> {
             loop_plan::FUNCTION_QUERIES,
         ] {
             env.write_u64(limit as u64);
-        }
-        let functions = (0..self.program.functions.len()).map(UnitId::Function);
-        let drops = (0..self.items.units.len()).map(|index| UnitId::Drop {
-            index,
-            instance: false,
-        });
-        let mut storage = Vec::new();
-        for unit in functions.chain(drops) {
-            let f = unit.declaration(self);
-            if matches!(
-                f.crate_name.as_str(),
-                "std-alloc" | "std-collections" | "std-core"
-            ) {
-                let mut input =
-                    ProofBody::new(f, f.mono_origin.as_deref(), &self.view.program.defs);
-                let typed = self.typed_body(unit, &mut input).is_some();
-                let inputs = self.program_index.proof_inputs(input, &BTreeSet::new());
-                storage.push((inputs.body, inputs.dependencies, typed));
-            }
-        }
-        storage.sort_unstable();
-        env.write_tag("StorageImplementations");
-        env.write_u64(storage.len() as u64);
-        for (body, deps, typed) in storage {
-            env.write_str(&body);
-            env.write_str(&deps);
-            env.write_bool(typed);
         }
         env.write_bool(self.options.runtime_checks);
         env.write_bool(crate::loop_replay::enabled());
@@ -145,6 +220,14 @@ impl Frozen<'_> {
             self.program
                 .functions
                 .iter()
+                .filter(|f| {
+                    !f.is_extern_c
+                        && (!f.body.is_empty()
+                            || self.cap_policy.crate_name.is_empty()
+                            || f.crate_name.is_empty()
+                            || f.crate_name == self.cap_policy.crate_name)
+                })
+                .chain(self.items.units.iter().map(|unit| &unit.function))
                 .any(|f| f.effects.iter().any(|e| e == "raw_mem")),
         );
         env.write_dependency(DependencyKind::EffectPolicy);
@@ -155,11 +238,6 @@ impl Frozen<'_> {
                 env.write_str(key);
                 env.write_str(op.effect());
             }
-        }
-        env.write_u64(self.cap_policy.sealed.len() as u64);
-        for (name, effects) in &self.cap_policy.sealed {
-            env.write_str(name);
-            env.write_str(&cap_policy_hash(Some(effects)));
         }
         env.finish_hex()
     }
@@ -192,6 +270,17 @@ impl Frozen<'_> {
             for (source, via) in effects {
                 h.write_str(&source.effect);
                 h.write_str(&source.origin);
+                let origin = if source.origin.is_empty() {
+                    &self.cap_policy.crate_name
+                } else {
+                    &source.origin
+                };
+                h.write_bool(
+                    self.cap_policy
+                        .sealed
+                        .get(origin)
+                        .is_some_and(|set| set.contains(&source.effect)),
+                );
                 optional(&mut h, source.via_type.as_ref());
                 optional(&mut h, via.as_ref());
             }
@@ -201,7 +290,7 @@ impl Frozen<'_> {
         h.finish_hex()
     }
 
-    fn member(&self, unit: UnitId, base: &str, summaries: &mut BTreeMap<String, String>) -> Member {
+    fn member(&self, unit: UnitId, base: &str, reads: &mut ProofReads) -> Member {
         let f = unit.declaration(self);
         let name = fn_canonical_key(f);
         let owner = if f.crate_name.is_empty() {
@@ -241,7 +330,11 @@ impl Frozen<'_> {
             .unwrap_or_default();
         let mut deps = DomainHasher::new("WORD_READS_3");
         deps.write_tag("Termination");
-        deps.write_bool(self.call_graph.is_recursive(&name));
+        let recursive = self.call_graph.is_recursive(&name);
+        deps.write_bool(recursive);
+        let descent_complete =
+            !recursive || UnitCx::new(self).descent_dependencies(unit, &name, &mut deps, reads);
+        deps.write_tag("Edges");
         deps.write_u64(edges.len() as u64);
         for target in &edges {
             deps.write_str(target);
@@ -261,6 +354,24 @@ impl Frozen<'_> {
             edges.extend(sum.scc_members.iter().cloned());
         }
         let inputs = self.program_index.proof_inputs(input, &edges);
+        deps.write_dependency(DependencyKind::EffectPolicy);
+        let seals = self.cap_policy.sealed.iter().filter(|(key, _)| {
+            *key == owner
+                || inputs.owners.contains(*key)
+                || (inputs.owners.contains("") && *key == &self.cap_policy.crate_name)
+        });
+        deps.write_u64(seals.clone().count() as u64);
+        for (key, effects) in seals {
+            deps.write_str(key);
+            deps.write_str(&cap_policy_hash(Some(effects)));
+        }
+        for (key, sources) in &self.cap_policy.model_sources {
+            if key == owner || inputs.owners.contains(key) {
+                deps.write_tag("ModelSources");
+                deps.write_str(key);
+                deps.write_str(&cap_policy_hash(Some(sources)));
+            }
+        }
         let selected = self.dep_abi_hashes.iter().filter(|(owner, _)| {
             owner.starts_with("target-source:")
                 || inputs.owners.contains(*owner)
@@ -292,7 +403,8 @@ impl Frozen<'_> {
             exits(&mut body, f, &own.exits);
         }
         let mut leaf = |key: &str| {
-            summaries
+            reads
+                .summaries
                 .entry(key.to_owned())
                 .or_insert_with(|| self.summary(key))
                 .clone()
@@ -316,16 +428,16 @@ impl Frozen<'_> {
             env,
             dependencies: deps.finish_hex(),
             calls: inputs.calls,
-            reusable: typed && inputs.complete && valid_ownership,
+            reusable: typed && descent_complete && inputs.complete && valid_ownership,
         }
     }
 
     pub(crate) fn proof_groups(&self, units: Vec<UnitId>) -> Vec<Vec<ProofKey>> {
         let base = self.environment();
-        let mut summaries = BTreeMap::new();
+        let mut reads = ProofReads::default();
         let members: Vec<_> = units
             .into_iter()
-            .map(|unit| self.member(unit, &base, &mut summaries))
+            .map(|unit| self.member(unit, &base, &mut reads))
             .collect();
         let graph: BTreeMap<_, _> = members
             .iter()
@@ -380,3 +492,6 @@ impl Frozen<'_> {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

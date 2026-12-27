@@ -134,6 +134,24 @@ fn insertion_sort_proves_adjacent_order() {
 }
 
 #[test]
+fn imported_buffers_do_not_grant_model_authority_to_consumers() {
+    let case = Case::new("model_owner");
+    let source = "use std_alloc::*;
+        opaque struct Bag { buf: RawBuf<i64> }
+        model data: Seq<i64> = trusted_model(buf.len)
+        fn count(view b:Bag) -> i64
+            ens trusted_model(seq_len(b.data) == ret)
+        { ret 0; }
+        fn main() -> i64 eff { mem } {
+            let b = Bag { buf: rawbuf_new::<i64>() };
+            ret count(b);
+        }";
+    let output = case.wordc(source, &["verify", "--format=agent"], 1);
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("E_MODEL_AUTHORITY"), "{report}");
+}
+
+#[test]
 fn collection_operations_preserve_other_entries() {
     let case = Case::new("collections");
     case.wasm(COLLECTIONS, 0);

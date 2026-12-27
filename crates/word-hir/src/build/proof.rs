@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use word_ast::{BinOp, Expr, ExprKind, FnDecl, Ownership, Span, Type, UnOp};
+use word_ast::{BinOp, Expr, ExprKind, FnDecl, Ownership, Span, SpecRead, Type, UnOp};
 
 use super::{call::Goal, Builder, Env};
 use crate::visit::{self, Node};
@@ -18,6 +18,19 @@ pub(super) enum Site {
 
 fn writable(mode: Ownership) -> bool {
     matches!(mode, Ownership::Inout | Ownership::Own)
+}
+
+pub(super) fn returns_value(body: &[crate::HirStmt]) -> bool {
+    body.iter().any(|s| match &s.kind {
+        S::Return(_) => true,
+        S::If {
+            then_body,
+            else_body,
+            ..
+        } => returns_value(then_body) && returns_value(else_body),
+        S::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| returns_value(&a.body)),
+        _ => false,
+    })
 }
 
 fn mutates(stmt: &S) -> bool {
@@ -45,11 +58,59 @@ fn pure_builtin(kind: K, name: &str) -> bool {
             | K::SqrtF64
             | K::BitCount
     ) || kind == K::Other
-        && (word_ast::is_spec_collection_call(name)
-            || matches!(
-                name,
-                "bits_i64_to_u64" | "bits_u64_to_i64" | "assert" | "vec_at" | "map_value"
-            ))
+        && (is_proof_builtin(name) || matches!(name, "bits_i64_to_u64" | "bits_u64_to_i64"))
+}
+
+pub(super) enum ProofType {
+    Value,
+    Identity,
+    Invalid,
+}
+
+impl Env<'_> {
+    pub(super) fn proof_value(&self, ty: &Ty) -> bool {
+        matches!(self.proof_type(ty), ProofType::Value)
+    }
+
+    pub(super) fn proof_type(&self, ty: &Ty) -> ProofType {
+        let mut kind = ProofType::Value;
+        let mut pending = vec![ty];
+        let mut expanded = HashSet::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Ty::Resource { .. } => kind = ProofType::Identity,
+                Ty::Unknown(_) => return ProofType::Invalid,
+                Ty::Seq(t) | Ty::Slice(t) | Ty::Array(t, _) => pending.push(t),
+                Ty::Map(k, v) => pending.extend([k.as_ref(), v.as_ref()]),
+                Ty::Struct(id, args) => {
+                    let Some(decl) = self.struct_of(*id) else {
+                        return ProofType::Invalid;
+                    };
+                    if args.len() != decl.type_params.len() {
+                        return ProofType::Invalid;
+                    }
+                    pending.extend(args);
+                    if expanded.insert(*id) {
+                        pending.extend(decl.fields.iter().map(|(_, t)| t));
+                    }
+                }
+                Ty::Enum(id, args) => {
+                    let Some(decl) = self.enum_of(*id) else {
+                        return ProofType::Invalid;
+                    };
+                    if args.len() != decl.type_params.len() {
+                        return ProofType::Invalid;
+                    }
+                    pending.extend(args);
+                    if expanded.insert(*id) {
+                        pending.extend(decl.variants.iter().filter_map(|v| v.payload.as_ref()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        kind
+    }
 }
 
 impl Builder<'_, '_> {
@@ -66,9 +127,9 @@ impl Builder<'_, '_> {
     }
 
     pub(super) fn check_declaration(&mut self, f: &FnDecl) {
-        if f.is_lemma {
+        if f.is_proof() {
             self.enter_proof();
-            if f.ret_ty != Type::Unit
+            if f.is_lemma && f.ret_ty != Type::Unit
                 || f.ret_ownership != Ownership::Copy
                 || f.is_extern_c
                 || f.name == "main"
@@ -76,14 +137,20 @@ impl Builder<'_, '_> {
                 self.error(
                     "E_PROOF_TYPE",
                     f.span,
-                    "a lemma must be a unit-returning proof function".into(),
+                    "invalid proof function signature".into(),
                 );
             }
-            if !f.effects.is_empty() || f.params.iter().any(|p| writable(p.ownership)) {
+            if !f.effects.is_empty()
+                || f.params.iter().any(|p| writable(p.ownership))
+                || self.env.sigs.get(&self.def).is_none_or(|sig| {
+                    !self.env.proof_value(&sig.ret)
+                        || sig.params.iter().any(|ty| !self.env.proof_value(ty))
+                })
+            {
                 self.error(
                     "E_PROOF_PURITY",
                     f.span,
-                    "lemmas cannot have effects or owning or inout parameters".into(),
+                    "proof functions cannot use effects, resources or writable parameters".into(),
                 );
             }
         }
@@ -161,28 +228,114 @@ impl Builder<'_, '_> {
         }
     }
 
-    pub(super) fn proof_term(&self, e: &HirExpr) -> bool {
-        match &e.kind {
-            E::Quantifier { .. } => true,
-            E::Call {
-                target: Target::Intrinsic(K::Other, name, _),
-                ..
-            } => !matches!(name.as_str(), "bits_i64_to_u64" | "bits_u64_to_i64"),
-            E::Call {
-                target: Target::Intrinsic(K::Old, _, _),
-                args,
-            } => args
-                .first()
-                .is_some_and(|a| matches!(a.kind, E::ElemLoad { .. }) || self.proof_term(a)),
-            E::Var {
-                res: HirVarRef::Local(id),
-                ..
-            } => self.ghosts.contains(id),
-            _ => false,
+    pub(super) fn check_model_access(&mut self, base: &Ty, field: &str, span: Span) {
+        if self.site == Site::Runtime {
+            if self.env.model(base, field).is_some() {
+                self.error(
+                    "E_PROOF_ESCAPE",
+                    span,
+                    format!("model {field} is only available in specifications"),
+                );
+            }
+            return;
+        }
+        if self.crate_name.is_empty() {
+            return;
+        }
+        let private_field = |ty: &Ty| {
+            let Ty::Struct(id, _) = ty else {
+                return None;
+            };
+            let index = self.env.structs.binary_search_by_key(id, |s| s.def).ok()?;
+            let decl = &self.env.program.structs[index];
+            (decl.is_opaque
+                && !decl.crate_name.is_empty()
+                && decl.crate_name != self.crate_name
+                && decl.fields.iter().any(|(name, _)| name == field))
+            .then_some(decl)
+        };
+        let private = match base {
+            Ty::TypeParam(name) => self
+                .privacy_instances
+                .iter()
+                .filter_map(|subst| subst.get(name))
+                .filter_map(private_field)
+                .min_by_key(|decl| (&decl.crate_name, &decl.name)),
+            _ => private_field(base),
+        };
+        if let Some(decl) = private {
+            self.error(
+                "E_OPAQUE_FIELD_IN_CONTRACT",
+                span,
+                format!(
+                    "contract in '{}' accesses private field `{field}` of opaque struct `{}` from crate `{}`",
+                    self.function, decl.name, decl.crate_name
+                ),
+            );
         }
     }
 
+    fn writable_model(&self, mut base: Ty, path: &str) -> Option<Ty> {
+        let mut fields = path.split('.').peekable();
+        while let Some(field) = fields.next() {
+            let Ty::Struct(id, args) = &base else {
+                return None;
+            };
+            let decl = self.env.struct_of(*id)?;
+            if decl.crate_name != self.crate_name
+                || args.len() != decl.type_params.len()
+                || decl.view_fields.iter().any(|n| n == field)
+            {
+                return None;
+            }
+            let ty = self.env.field_ty(&base, field)?;
+            if let Some(model) = self.env.model(&base, field) {
+                return (model.is_ghost && fields.peek().is_none()).then_some(ty);
+            }
+            base = ty;
+        }
+        None
+    }
+
+    pub(super) fn ghost_target(&mut self, name: &str, span: Span) -> (crate::LocalId, Ty) {
+        let (root, path) = name
+            .split_once('.')
+            .map_or((name, None), |(root, path)| (root, Some(path)));
+        if let Some(binding) = self.locals.lookup(root).filter(|b| {
+            self.writable.contains(&b.id)
+                && !self.planning.as_ref().is_some_and(|p| p.captures(b.id))
+        }) {
+            let ghost = self.ghosts.contains(&binding.id);
+            match path {
+                None if ghost => return (binding.id, binding.ty.clone()),
+                Some(path) if !ghost && self.site == Site::Runtime => {
+                    if let Some(ty) = self.writable_model(binding.ty.clone(), path) {
+                        return (binding.id, ty);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.error(
+            "E_PROOF_ESCAPE",
+            span,
+            format!("expected a writable ghost binding or field, found {name}"),
+        );
+        (self.locals.reserve(root, span), typeck::unknown(name))
+    }
+
     pub(super) fn check_statement(&mut self, stmt: &S, span: Span) {
+        if let S::Let {
+            local, ownership, ..
+        }
+        | S::LetMatch {
+            local, ownership, ..
+        } = stmt
+        {
+            if *ownership != Ownership::View {
+                self.writable.insert(*local);
+            }
+        }
         if let S::LetMatch { arms, .. } = stmt {
             for arm in arms {
                 self.check_value_tail(&arm.body);
@@ -214,7 +367,7 @@ impl Builder<'_, '_> {
             self.error(
                 "E_PROOF_ESCAPE",
                 span,
-                "proof bindings are immutable".into(),
+                "proof bindings require a ghost update".into(),
             );
         }
         if self.site != Site::Proof {
@@ -228,37 +381,118 @@ impl Builder<'_, '_> {
             );
         }
         match stmt {
-            S::Return(e) => self.require_type(e, &Ty::Unit),
+            S::Return(e) => self.require_type(e, &self.ret_ty.clone()),
+            S::Match { scrutinee, arms } => self.check_proof_patterns(scrutinee, arms),
+            S::LetMatch {
+                scrutinee,
+                arms,
+                ty,
+                ..
+            } => {
+                self.check_proof_patterns(scrutinee, arms);
+                for arm in arms {
+                    match arm.body.last().map(|s| &s.kind) {
+                        Some(S::Expr(e)) => self.require_type(e, ty),
+                        _ if returns_value(&arm.body) => {}
+                        _ => self.error("E_PROOF_TYPE", span, "missing proof match value".into()),
+                    }
+                }
+            }
             S::Let { ty, value, .. } => self.require_type(value, ty),
             _ => {}
         }
     }
 
     pub(super) fn check_operands(&mut self, op: BinOp, l: &HirExpr, r: &HirExpr, span: Span) {
-        if self.site == Site::Runtime
-            || (self.site == Site::Contract && !self.proof_term(l) && !self.proof_term(r))
+        if self.site == Site::Runtime {
+            return;
+        }
+        let valid = |l: &Ty, r: &Ty| {
+            let compatible = typeck::can_widen(l, r) || typeck::can_widen(r, l);
+            match op {
+                BinOp::And | BinOp::Or => *l == Ty::Bool && *r == Ty::Bool,
+                BinOp::Eq | BinOp::Ne => compatible,
+                BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+                | BinOp::Mod => {
+                    typeck::is_integer(l)
+                        && typeck::is_integer(r)
+                        && (compatible || matches!(op, BinOp::Shl | BinOp::Shr))
+                }
+                _ => compatible && typeck::is_numeric(l) && typeck::is_numeric(r),
+            }
+        };
+        if valid(&l.ty, &r.ty)
+            || !self.instances.is_empty()
+                && self.instances.iter().all(|subst| {
+                    valid(
+                        &typeck::substitute(&l.ty, subst),
+                        &typeck::substitute(&r.ty, subst),
+                    )
+                })
         {
             return;
         }
-        let compatible = typeck::can_widen(&l.ty, &r.ty) || typeck::can_widen(&r.ty, &l.ty);
-        let valid = match op {
-            BinOp::And | BinOp::Or => l.ty == Ty::Bool && r.ty == Ty::Bool,
-            BinOp::Eq | BinOp::Ne => compatible,
-            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::Mod => {
-                typeck::is_integer(&l.ty) && typeck::is_integer(&r.ty)
-            }
-            _ => compatible && typeck::is_numeric(&l.ty) && typeck::is_numeric(&r.ty),
+        let entry = |expr: &HirExpr| {
+            matches!(
+                expr.kind,
+                E::Call {
+                    target: Target::Intrinsic(K::Old, ..),
+                    ..
+                }
+            )
         };
-        if !valid {
-            self.error(
-                "E_PROOF_TYPE",
-                span,
-                format!("invalid proof operands {:?} {} {:?}", l.ty, op.sym(), r.ty),
-            );
-        }
+        let code = if entry(l) || entry(r) {
+            "E_OLD_POSITION"
+        } else if self.site == Site::Contract
+            && matches!(op, BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge)
+            && l.ty == r.ty
+        {
+            "E_TYPE_MISMATCH"
+        } else {
+            "E_PROOF_TYPE"
+        };
+        self.error(
+            code,
+            span,
+            format!("invalid proof operands {:?} {} {:?}", l.ty, op.sym(), r.ty),
+        );
+    }
+
+    fn parameter_identity(&self, e: &HirExpr) -> bool {
+        self.ret_visible
+            && matches!(
+                &e.kind,
+                E::Var {
+                    res: HirVarRef::Local(_),
+                    ..
+                } | E::Call {
+                    target: Target::Intrinsic(K::Old, ..),
+                    ..
+                }
+            )
+            && self.env.sigs.get(&self.def).is_some_and(|sig| {
+                sig.params.contains(&e.ty)
+                    && sig
+                        .decl
+                        .is_some_and(|f| f.mono_origin.is_some() && !f.is_proof())
+            })
     }
 
     pub(super) fn check_position(&mut self, e: &HirExpr, standalone: bool) {
+        if self.site == Site::Proof
+            && matches!(e.ty, Ty::Resource { .. })
+            && !self.parameter_identity(e)
+        {
+            self.error(
+                "E_PROOF_PURITY",
+                e.span,
+                "resources are forbidden in proofs".into(),
+            );
+        }
         match &e.kind {
             E::Var {
                 res: HirVarRef::Unresolved,
@@ -275,6 +509,23 @@ impl Builder<'_, '_> {
                 );
             }
             E::Var {
+                res: HirVarRef::Unresolved,
+                name,
+            } if self.site != Site::Runtime => {
+                let code = if self.in_invariant {
+                    "E_CONTRACT_UNDECIDABLE"
+                } else if self.ret_visible {
+                    "E_POSTCOND_UNPROVEN"
+                } else {
+                    "E_PROOF_TYPE"
+                };
+                self.error(
+                    code,
+                    e.span,
+                    format!("undefined name `{name}` in proof expression"),
+                );
+            }
+            E::Var {
                 res: HirVarRef::Local(id),
                 ..
             } if self.site == Site::Runtime && self.ghosts.contains(id) => {
@@ -287,11 +538,14 @@ impl Builder<'_, '_> {
             E::Var {
                 res: HirVarRef::Const(id),
                 ..
-            } if self.lemma(*id) => {
+            } if self.env.sigs.get(id).is_some_and(|sig| {
+                self.site != Site::Runtime || sig.decl.is_some_and(FnDecl::is_proof)
+            }) =>
+            {
                 self.error(
                     "E_PROOF_ESCAPE",
                     e.span,
-                    "a lemma is not a runtime value".into(),
+                    "function values cannot cross the proof boundary".into(),
                 );
             }
             E::Call { target, args } | E::MethodCall { target, args, .. } => {
@@ -302,7 +556,15 @@ impl Builder<'_, '_> {
                         "assertions and lemma calls must be standalone statements".into(),
                     );
                 }
-                if self.site != Site::Proof {
+                if self.site == Site::Runtime {
+                    if matches!(target, Target::Direct(id,_) if self.env.sigs.get(id).and_then(|s|s.decl).is_some_and(FnDecl::is_proof))
+                    {
+                        self.error(
+                            "E_PROOF_ESCAPE",
+                            e.span,
+                            "proof call in runtime expression".into(),
+                        );
+                    }
                     return;
                 }
                 match target {
@@ -316,7 +578,9 @@ impl Builder<'_, '_> {
                             E::MethodCall { receiver, .. } => Some(receiver.as_ref()),
                             _ => None,
                         };
-                        if sig.params.len() != args.len() + usize::from(receiver.is_some())
+                        if types.len() != sig.type_params.len()
+                            || types.iter().any(|t| !self.env.proof_value(t))
+                            || sig.params.len() != args.len() + usize::from(receiver.is_some())
                             || receiver
                                 .into_iter()
                                 .chain(args)
@@ -352,7 +616,61 @@ impl Builder<'_, '_> {
                     ),
                 }
             }
-            _ if self.site != Site::Proof => {}
+            _ if self.site == Site::Runtime => {}
+            E::Cast(from, to)
+                if !(typeck::is_numeric(&from.ty) && typeck::is_numeric(to)
+                    || from.ty == Ty::Bool && typeck::is_integer(to)) =>
+            {
+                self.error("E_PROOF_TYPE", e.span, "invalid proof cast".into());
+            }
+            E::StructLit {
+                fields,
+                def: Some(id),
+                ..
+            } => {
+                if self
+                    .env
+                    .struct_of(*id)
+                    .is_none_or(|decl| decl.fields.len() != fields.len())
+                {
+                    self.error(
+                        "E_PROOF_TYPE",
+                        e.span,
+                        "incomplete proof struct literal".into(),
+                    );
+                }
+                let mut seen = HashSet::new();
+                for (name, value) in fields {
+                    if !seen.insert(name)
+                        || !self
+                            .env
+                            .field_ty(&e.ty, name)
+                            .is_some_and(|ty| typeck::flows_into(value, &ty))
+                    {
+                        self.error(
+                            "E_PROOF_TYPE",
+                            value.span,
+                            format!("invalid value for field {name}"),
+                        );
+                    }
+                }
+            }
+            E::EnumVariant {
+                variant, payload, ..
+            } => {
+                let valid = match (self.env.payload_ty(&e.ty, variant), payload) {
+                    (None, None) => true,
+                    (Some(ty), Some(value)) => typeck::flows_into(value, &ty),
+                    _ => false,
+                };
+                if !valid {
+                    self.error(
+                        "E_PROOF_TYPE",
+                        e.span,
+                        "invalid proof variant payload".into(),
+                    );
+                }
+            }
             E::UnOp(UnOp::Not, v) => self.require_type(v, &Ty::Bool),
             E::UnOp(UnOp::Neg, v) if !typeck::is_numeric(&v.ty) => self.error(
                 "E_PROOF_TYPE",
@@ -360,20 +678,41 @@ impl Builder<'_, '_> {
                 "expected numeric proof operand".into(),
             ),
             E::ElemLoad { index, .. } => self.require_type(index, &Ty::I64),
-            E::NewResource { .. }
-            | E::Closure { .. }
-            | E::Opaque
-            | E::Try(_)
-            | E::If { .. }
-            | E::Match { .. } => self.error(
-                "E_PROOF_PURITY",
-                e.span,
-                "unsupported control flow, resource or closure in a proof expression".into(),
-            ),
+            E::NewResource { .. } | E::Closure { .. } | E::Opaque | E::Try(_) | E::If { .. } => {
+                self.error(
+                    "E_PROOF_PURITY",
+                    e.span,
+                    "unsupported control flow, resource or closure in a proof expression".into(),
+                )
+            }
             _ if typeck::is_unknown(&e.ty) => {
                 self.error("E_PROOF_TYPE", e.span, "unresolved proof expression".into())
             }
             _ => {}
+        }
+    }
+
+    fn runtime_collection_function(&self, id: DefId, read: SpecRead) -> bool {
+        let Some(sig) = self.env.sigs.get(&id) else {
+            return false;
+        };
+        let Some(decl) = sig.decl else { return false };
+        let [base, key] = sig.params.as_slice() else {
+            return false;
+        };
+        if decl.is_proof() || decl.params[0].ownership != Ownership::View {
+            return false;
+        }
+        match read {
+            SpecRead::Sequence => self
+                .collection_types(base, SpecRead::LEGACY_SEQUENCE)
+                .is_some_and(|(index, item)| {
+                    *key == index && sig.ret == item && decl.ret_ownership == Ownership::View
+                }),
+            SpecRead::CheckedValue => self
+                .collection_types(base, SpecRead::Value.name())
+                .is_some_and(|(k, _)| *key == k),
+            _ => false,
         }
     }
 
@@ -383,36 +722,30 @@ impl Builder<'_, '_> {
         callee: &str,
         args: &[&Expr],
     ) -> Option<(Target, Vec<HirExpr>, Ty)> {
-        let name = match callee {
-            "assert" | "map_value" => callee,
-            "map_get"
-                if self.site == Site::Runtime
-                    && self.env.defs.lookup_fn(self.crate_name, callee).is_some() =>
-            {
-                return None
+        let function = self.env.defs.lookup_fn(self.crate_name, callee);
+        let local = self.locals.lookup(callee).is_some();
+        if self.site != Site::Runtime && callee == "old" && (function.is_some() || local) {
+            self.error(
+                "E_PROOF_PURITY",
+                goal.span,
+                "shadowed proof operation old".into(),
+            );
+        }
+        let alias = SpecRead::runtime_alias(callee);
+        if self.site == Site::Runtime && alias.is_some() && (function.is_some() || local) {
+            return None;
+        }
+        if !is_proof_builtin(callee) {
+            if self.site != Site::Runtime && callee.split("__").any(is_proof_builtin) {
+                self.error(
+                    "E_PROOF_PURITY",
+                    goal.span,
+                    format!("noncanonical proof operation {callee}"),
+                );
             }
-            "std_collections__map_get" if self.site != Site::Runtime => "map_get",
-            name if word_ast::is_spec_collection_call(name) => name,
-            "vec_at" | "std_collections__vec_at" if self.site != Site::Runtime => "vec_at",
-            _ if self.site != Site::Runtime && callee.starts_with("std_collections__vec_at__") => {
-                let source = self
-                    .env
-                    .defs
-                    .lookup_fn(self.crate_name, callee)
-                    .and_then(|id| self.env.sigs.get(&id))
-                    .and_then(|sig| sig.decl)
-                    .and_then(|decl| decl.mono_origin.as_deref());
-                if !matches!(source, Some("vec_at" | "std_collections__vec_at")) {
-                    self.error(
-                        "E_PROOF_PURITY",
-                        goal.span,
-                        "unrecognized vector projection in proof".into(),
-                    );
-                }
-                "vec_at"
-            }
-            _ => return None,
-        };
+            return None;
+        }
+        let name = callee;
         if self.site == Site::Runtime {
             self.error(
                 "E_PROOF_ESCAPE",
@@ -420,19 +753,15 @@ impl Builder<'_, '_> {
                 format!("{name} requires a specification position"),
             );
         }
-        if self.locals.lookup(callee).is_some()
+        if local
             || self
                 .env
                 .defs
-                .lookup_fn(self.crate_name, callee)
-                .is_some_and(|id| {
-                    let decl = self.env.defs.get(id);
-                    !matches!(name, "vec_at" | "map_get")
-                        || !matches!(
-                            decl.crate_name.as_str(),
-                            "std-collections" | "std_collections"
-                        )
-                })
+                .lookup(crate::DefKind::Const, self.crate_name, callee)
+                .is_some()
+            || function.is_some_and(|id| {
+                alias.is_none_or(|read| !self.runtime_collection_function(id, read))
+            })
         {
             self.error(
                 "E_PROOF_PURITY",
@@ -443,6 +772,17 @@ impl Builder<'_, '_> {
         let saved = self.enter_proof();
         let mut values = Vec::new();
         let ty = match (name, args) {
+            ("trusted_model", [predicate]) if goal.type_args.is_empty() => {
+                if let Some(ty @ (Ty::Seq(_) | Ty::Map(..))) = goal.want {
+                    let len = self.expr(predicate, Some(&Ty::I64));
+                    self.require_type(&len, &Ty::I64);
+                    values.push(len);
+                    ty.clone()
+                } else {
+                    values.push(self.condition(predicate));
+                    Ty::Bool
+                }
+            }
             ("assert", [predicate]) if goal.type_args.is_empty() => {
                 let value = self.condition(predicate);
                 values.push(value);
@@ -453,7 +793,7 @@ impl Builder<'_, '_> {
                 values = args;
                 result
             }
-            ("vec_at" | "map_value", [base, index]) if goal.type_args.is_empty() => {
+            (_, [base, index]) if SpecRead::model_only(name) && goal.type_args.is_empty() => {
                 let base = self.expr(base, None);
                 let (key, result) = self.collection_types(&base.ty, name).unwrap_or_else(|| {
                     self.error(
@@ -464,7 +804,7 @@ impl Builder<'_, '_> {
                     (Ty::I64, typeck::unknown(name))
                 });
                 let index = self.expr(index, Some(&key));
-                self.require_type(&index, &key);
+                self.require_key(&index, &key);
                 values.extend([base, index]);
                 result
             }
@@ -479,70 +819,17 @@ impl Builder<'_, '_> {
             }
         };
         self.site = saved;
+        let name = SpecRead::parse(name).map_or(name, |read| read.name());
         Some((
             Target::Intrinsic(K::Other, name.into(), Vec::new()),
             values,
             ty,
         ))
     }
+}
 
-    pub(super) fn collection_types(&self, ty: &Ty, name: &str) -> Option<(Ty, Ty)> {
-        let Ty::Struct(id, args) = ty else {
-            return None;
-        };
-        let def = self.env.defs.get(*id);
-        if self.env.defs.lookup_type(&def.crate_name, &def.name) != Some(*id) {
-            return None;
-        }
-        let decl = self
-            .env
-            .program
-            .structs
-            .iter()
-            .find(|s| s.name == def.name && s.crate_name == def.crate_name)?;
-        let kind = if name == "vec_at" {
-            word_ast::CollectionKind::Vector
-        } else {
-            word_ast::CollectionKind::Map
-        };
-        if decl.collection_kind() != Some(kind) {
-            return None;
-        }
-        let scalar = |ty: &Ty| ty.is_scalar() && ty != &Ty::Unit;
-        let concrete = |s| {
-            let ty = match s {
-                "i64" => Type::I64,
-                "bool" => Type::Bool,
-                "u8" => Type::U8,
-                other => Type::from_contextual_numeric(other)?,
-            };
-            self.env.resolve(&ty, &decl.crate_name, &[]).ok()
-        };
-        if decl.mono_origin.is_some() {
-            let suffix = decl.instance_suffix()?;
-            if name == "vec_at" {
-                return Some((Ty::I64, concrete(suffix)?));
-            }
-            let (key, value) = suffix.split_once("__")?;
-            let result = if name == "map_has" {
-                Ty::Bool
-            } else {
-                concrete(value)?
-            };
-            return Some((concrete(key)?, result));
-        }
-        if args.len() != decl.type_params.len() {
-            return None;
-        }
-        match (name, args.as_slice()) {
-            ("vec_at", [value]) if scalar(value) => Some((Ty::I64, value.clone())),
-            ("map_has", [key, _]) if scalar(key) => Some((key.clone(), Ty::Bool)),
-            ("map_value", [key, value]) if scalar(key) && scalar(value) => {
-                Some((key.clone(), value.clone()))
-            }
-            _ => None,
-        }
-    }
+fn is_proof_builtin(name: &str) -> bool {
+    word_ast::is_proof_collection_call(name) || name == "assert"
 }
 
 fn valid_intrinsic(kind: K, args: &[HirExpr]) -> bool {
@@ -566,7 +853,7 @@ pub(super) fn validate_calls(
     errors: &mut Vec<HirError>,
 ) {
     let calls = env.proof_calls.borrow();
-    if calls.is_empty() && !fns.iter().any(|f| f.is_lemma) {
+    if calls.is_empty() && !fns.iter().any(HirFn::is_proof) {
         return;
     }
     let mut impure = HashSet::new();
@@ -575,6 +862,8 @@ pub(super) fn validate_calls(
         if sig.decl.is_none_or(|f| f.is_extern_c)
             || !sig.effects.is_empty()
             || sig.source_params.iter().any(|p| writable(p.ownership))
+            || !env.proof_value(&sig.ret)
+            || sig.params.iter().any(|ty| !env.proof_value(ty))
         {
             impure.insert(id);
         }
@@ -615,11 +904,11 @@ pub(super) fn validate_calls(
             }
         }
     }
-    let lemmas = fns
+    let proofs = fns
         .iter()
-        .filter(|f| f.is_lemma)
+        .filter(|f| f.is_proof())
         .map(|f| (f.def_id, f.def_id, f.span));
-    for (owner, id, span) in calls.iter().copied().chain(lemmas) {
+    for (owner, id, span) in calls.iter().copied().chain(proofs) {
         if impure.contains(&id) {
             let decl = env.defs.get(owner);
             errors.push(HirError {
@@ -630,5 +919,98 @@ pub(super) fn validate_calls(
                 message: format!("proof depends on impure function {}", env.defs.get(id).name),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use crate::build_hir;
+    use std::collections::BTreeSet;
+    use word_parse::{lexer::tokenize, Parser};
+
+    fn check(source: &str, expected: &[&str]) {
+        let mut program = Parser::new(tokenize(source).unwrap())
+            .parse_program()
+            .unwrap();
+        program.structs[0].crate_name = "library".into();
+        for s in &mut program.structs[1..] {
+            s.crate_name = "client".into();
+        }
+        for f in &mut program.functions {
+            f.crate_name = "client".into();
+        }
+        for i in &mut program.ifaces {
+            i.crate_name = "client".into();
+        }
+        for i in &mut program.iface_impls {
+            i.crate_name = "client".into();
+        }
+        let hir = build_hir(&program);
+        assert_eq!(
+            hir.errors.iter().map(|e| e.code).collect::<BTreeSet<_>>(),
+            expected.iter().copied().collect(),
+            "{source}\n{:?}",
+            hir.errors
+        );
+        assert_eq!(
+            hir.validate_complete().is_ok(),
+            expected.is_empty(),
+            "{source}"
+        );
+    }
+
+    #[test]
+    fn proof_privacy_uses_the_receiver_declaration() {
+        let declarations = "pub opaque struct Cell<T> { inner: T }
+            model value: T = inner
+            opaque struct Local { inner: i64 }
+            fn read(view c: Cell<i64>, view other: Local) -> i64";
+        check(
+            &format!("{declarations} req c.value == other.inner {{ ret 0; }}"),
+            &[],
+        );
+        for (expr, expected) in [
+            (
+                "c.inner",
+                &["E_OPAQUE_FIELD_IN_CONTRACT", "E_PROOF_PURITY"][..],
+            ),
+            ("c.value", &["E_PROOF_PURITY"][..]),
+            ("other.inner", &["E_PROOF_PURITY"][..]),
+        ] {
+            check(
+                &format!(
+                    "{declarations} req if true {{ {expr} >= 0 }} else {{ false }} {{ ret 0; }}"
+                ),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn proof_privacy_checks_all_receiver_instances() {
+        let declarations = "pub opaque struct Hidden { n: i64 }
+            struct Visible { n: i64 }
+            iface Read { fn read(view self) -> i64 req if true { self.n >= 0 } else { false }; }
+            impl Read for Visible { fn read(view s: Visible) -> i64 { ret 0; } }";
+        check(declarations, &["E_PROOF_PURITY"]);
+        let hidden = "impl Read for Hidden { fn read(view s: Hidden) -> i64 { ret 0; } }";
+        check(
+            &format!("{declarations} {hidden}"),
+            &["E_OPAQUE_FIELD_IN_CONTRACT", "E_PROOF_PURITY"],
+        );
+    }
+
+    #[test]
+    fn model_privacy_does_not_enable_unbounded_projections() {
+        let declarations = "pub opaque struct Hidden { n: i64 }
+            struct Visible { n: i64 }
+            struct Wrapper<T> { item: T }
+            model projected: i64 = item.n
+            fn visible(view w: Wrapper<Visible>) {}";
+        check(declarations, &["E_HIR_FIELD", "E_PROOF_TYPE"]);
+        check(
+            &format!("{declarations} fn hidden(view w: Wrapper<Hidden>) {{}}"),
+            &["E_OPAQUE_FIELD_IN_CONTRACT", "E_HIR_FIELD", "E_PROOF_TYPE"],
+        );
     }
 }

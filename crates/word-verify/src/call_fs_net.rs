@@ -6,12 +6,19 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
 pub(crate) struct HandleUse<'a> {
-    pub(crate) expected: &'a [&'a str],
+    pub(crate) expected: &'a [BuiltinResource],
     pub(crate) consume: bool,
     pub(crate) callee: &'a str,
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    fn os_result(&self, st: &mut VerifyState, input: &str, kind: BuiltinResource) -> ExprInfo {
+        let r = st.fresh_input(input);
+        let name = kind.result_name();
+        self.assume_enum_range(st, &r, name);
+        ExprInfo::with_lin(LinExpr::var(r), Type::Enum(name.into()))
+    }
+
     pub(crate) fn judge_fs_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,
@@ -60,9 +67,7 @@ impl<'a> UnitCx<'_, 'a> {
                         );
                     }
                 }
-                let r = st.fresh_input("fs_open");
-                self.assume_enum_range(st, &r, "FileResult");
-                ExprInfo::with_lin(LinExpr::var(r), Type::Enum("FileResult".to_string()))
+                self.os_result(st, "fs_open", BuiltinResource::File)
             }
             "fs.write" => {
                 let mut data_len: Option<LinExpr> = None;
@@ -73,8 +78,10 @@ impl<'a> UnitCx<'_, 'a> {
                         &expr.span,
                         format!("`fs.write` expects 2 args (file, data), got {}", args.len()),
                         None,
-                        "call `fs.write(file, data)` with a live `File@Open` and a `Slice<u8>`"
-                            .to_string(),
+                        format!(
+                            "call `fs.write(file, data)` with a live `{}` and a `Slice<u8>`",
+                            BuiltinResource::File.ty().display()
+                        ),
                     );
                 } else {
                     self.check_os_handle_arg(
@@ -83,7 +90,7 @@ impl<'a> UnitCx<'_, 'a> {
                         &args[0],
                         &arg_infos[0],
                         HandleUse {
-                            expected: &["File"],
+                            expected: &[BuiltinResource::File],
                             consume: false,
                             callee,
                         },
@@ -131,7 +138,10 @@ impl<'a> UnitCx<'_, 'a> {
                         &expr.span,
                         format!("`fs.close` expects 1 arg (file), got {}", args.len()),
                         None,
-                        "call `fs.close(file)` with an owned `File@Open` handle".to_string(),
+                        format!(
+                            "call `fs.close(file)` with an owned `{}` handle",
+                            BuiltinResource::File.ty().display()
+                        ),
                     );
                 } else {
                     self.check_os_handle_arg(
@@ -140,7 +150,7 @@ impl<'a> UnitCx<'_, 'a> {
                         &args[0],
                         &arg_infos[0],
                         HandleUse {
-                            expected: &["File"],
+                            expected: &[BuiltinResource::File],
                             consume: true,
                             callee,
                         },
@@ -220,9 +230,7 @@ impl<'a> UnitCx<'_, 'a> {
                         "pass a statically bounded port in [0, 65535]".to_string(),
                     );
                 }
-                let r = st.fresh_input("net_listen");
-                self.assume_enum_range(st, &r, "TcpListenerResult");
-                ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpListenerResult".to_string()))
+                self.os_result(st, "net_listen", BuiltinResource::TcpListener)
             }
             "net.tcp_accept" => {
                 if args.len() != 1 {
@@ -235,8 +243,10 @@ impl<'a> UnitCx<'_, 'a> {
                             args.len()
                         ),
                         None,
-                        "call `net.tcp_accept(listener)` with a live `TcpListener@Open`"
-                            .to_string(),
+                        format!(
+                            "call `net.tcp_accept(listener)` with a live `{}`",
+                            BuiltinResource::TcpListener.ty().display()
+                        ),
                     );
                 } else {
                     self.check_os_handle_arg(
@@ -245,15 +255,13 @@ impl<'a> UnitCx<'_, 'a> {
                         &args[0],
                         &arg_infos[0],
                         HandleUse {
-                            expected: &["TcpListener"],
+                            expected: &[BuiltinResource::TcpListener],
                             consume: false,
                             callee,
                         },
                     );
                 }
-                let r = st.fresh_input("net_accept");
-                self.assume_enum_range(st, &r, "TcpStreamResult");
-                ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpStreamResult".to_string()))
+                self.os_result(st, "net_accept", BuiltinResource::TcpStream)
             }
             "net.tcp_connect" => {
                 if args.len() != 2 {
@@ -303,9 +311,7 @@ impl<'a> UnitCx<'_, 'a> {
                         "pass a statically bounded port in [1, 65535]".to_string(),
                     );
                 }
-                let r = st.fresh_input("net_connect");
-                self.assume_enum_range(st, &r, "TcpStreamResult");
-                ExprInfo::with_lin(LinExpr::var(r), Type::Enum("TcpStreamResult".to_string()))
+                self.os_result(st, "net_connect", BuiltinResource::TcpStream)
             }
             "net.send" => {
                 let mut data_len: Option<LinExpr> = None;
@@ -314,9 +320,15 @@ impl<'a> UnitCx<'_, 'a> {
                         f,
                         "E_ARITY_MISMATCH",
                         &expr.span,
-                        format!("`net.send` expects 2 args (stream, data), got {}", args.len()),
+                        format!(
+                            "`net.send` expects 2 args (stream, data), got {}",
+                            args.len()
+                        ),
                         None,
-                        "call `net.send(stream, data)` with a live `TcpStream@Open` and `Slice<u8>`".to_string(),
+                        format!(
+                            "call `net.send(stream, data)` with a live `{}` and `Slice<u8>`",
+                            BuiltinResource::TcpStream.ty().display()
+                        ),
                     );
                 } else {
                     self.check_os_handle_arg(
@@ -325,7 +337,7 @@ impl<'a> UnitCx<'_, 'a> {
                         &args[0],
                         &arg_infos[0],
                         HandleUse {
-                            expected: &["TcpStream"],
+                            expected: &[BuiltinResource::TcpStream],
                             consume: false,
                             callee,
                         },
@@ -373,7 +385,11 @@ impl<'a> UnitCx<'_, 'a> {
                         &expr.span,
                         format!("`net.close` expects 1 arg (handle), got {}", args.len()),
                         None,
-                        "call `net.close(handle)` with an owned `TcpStream@Open` or `TcpListener@Open`".to_string(),
+                        format!(
+                            "call `net.close(handle)` with an owned `{}` or `{}`",
+                            BuiltinResource::TcpStream.ty().display(),
+                            BuiltinResource::TcpListener.ty().display()
+                        ),
                     );
                 } else {
                     self.check_os_handle_arg(
@@ -382,7 +398,7 @@ impl<'a> UnitCx<'_, 'a> {
                         &args[0],
                         &arg_infos[0],
                         HandleUse {
-                            expected: &["TcpStream", "TcpListener"],
+                            expected: &[BuiltinResource::TcpStream, BuiltinResource::TcpListener],
                             consume: true,
                             callee,
                         },
@@ -419,47 +435,37 @@ impl<'a> UnitCx<'_, 'a> {
             consume,
             callee,
         } = usage;
-        let expected_display = expected_resources
-            .iter()
-            .map(|r| format!("{}@Open", r))
-            .collect::<Vec<_>>()
-            .join(" or ");
-        let Some(ty @ Type::Resource { name, state }) = arg_info.ty.as_ref() else {
-            let got = arg_info
-                .ty
-                .as_ref()
-                .map(|t| t.display())
-                .unwrap_or_else(|| "unknown".to_string());
+        let ty = arg_info.ty.as_ref();
+        let Some(ty) = ty.filter(|ty| {
+            BuiltinResource::from_type(ty).is_some_and(|kind| expected_resources.contains(&kind))
+        }) else {
+            let expected = expected_resources
+                .iter()
+                .map(|kind| kind.ty().display())
+                .collect::<Vec<_>>()
+                .join(" or ");
+            let got = ty.map(Type::display).unwrap_or_else(|| "unknown".into());
+            let (message, hint) = if matches!(ty, Some(Type::Resource { .. })) {
+                (
+                    format!("`{callee}` expects {expected}, got `{got}`"),
+                    format!("pass a live {expected} handle to `{callee}`"),
+                )
+            } else {
+                (
+                    format!("`{callee}` expects a linear OS handle ({expected}), got `{got}`"),
+                    format!("pass a live {expected} handle obtained by matching the Result enum"),
+                )
+            };
             self.emit_fn_diag(
                 f,
                 "E_TYPE_MISMATCH",
                 &arg.span,
-                format!(
-                    "`{}` expects a linear OS handle ({}), got `{}`",
-                    callee, expected_display, got
-                ),
-                Some(format!("handle: {}", expected_display)),
-                format!(
-                    "pass a live {} handle obtained by matching the Result enum",
-                    expected_display
-                ),
+                message,
+                Some(format!("handle: {expected}")),
+                hint,
             );
             return;
         };
-        if !expected_resources.contains(&name.as_str()) || state != "Open" {
-            self.emit_fn_diag(
-                f,
-                "E_TYPE_MISMATCH",
-                &arg.span,
-                format!(
-                    "`{}` expects {}, got `{}@{}`",
-                    callee, expected_display, name, state
-                ),
-                Some(format!("handle: {}", expected_display)),
-                format!("pass a live {} handle to `{}`", expected_display, callee),
-            );
-            return;
-        }
         if !consume {
             self.check_linear_borrow(f, callee, arg, ty);
             return;
@@ -472,8 +478,8 @@ impl<'a> UnitCx<'_, 'a> {
                         "E_VIEW_MOVE",
                         &arg.span,
                         format!("cannot close borrowed handle '{}' via `{}`", vname, callee),
-                        Some(format!("own {}@Open", rname)),
-                        format!("pass an `own {}@Open` handle to `{}`", rname, callee),
+                        Some(format!("own {}", ty.display())),
+                        format!("pass an `own {}` handle to `{}`", ty.display(), callee),
                     );
                 } else if let ResourceStatus::Live(_) = status {
                     st.linear_state.insert(
@@ -482,6 +488,101 @@ impl<'a> UnitCx<'_, 'a> {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Diagnostic, Verifier};
+    use word_parse::{lexer::tokenize, parser::Parser};
+
+    fn diagnostics(source: &str, target: &str) -> Vec<Diagnostic> {
+        let program = Parser::new(tokenize(source).unwrap())
+            .parse_program()
+            .unwrap();
+        Verifier::new_for_target(&program, target)
+            .verify_uncached()
+            .diagnostics
+    }
+
+    #[test]
+    fn handles_keep_their_kind_across_calls() {
+        let source = r#"
+            fn pass(own s: TcpStream@Open) -> TcpStream@Open { ret s; }
+            fn send(view s: TcpStream@Open) -> i64 eff { net } {
+                let ready = net.poll_readable(s, 0);
+                ret net.send(s, "abc");
+            }
+            fn finish(own s: TcpStream@Open, own f: File@Open) -> i64 eff { net, fs } {
+                let live = pass(s);
+                let sent = send(live);
+                let closed = net.close(live);
+                let pos = fs.seek(f, 0, 0);
+                let wrote = fs.write(f, "abc");
+                ret fs.close(f);
+            }
+        "#;
+        for target in [
+            "linux-x64",
+            "linux-arm64",
+            "android-arm64",
+            "macos-arm64",
+            "ios-arm64",
+            "windows-x64",
+        ] {
+            let errors = diagnostics(source, target);
+            assert!(errors.is_empty(), "{target}: {errors:#?}");
+        }
+        for target in ["wasm32", "baremetal-x64"] {
+            let errors = diagnostics(source, target);
+            for call in ["fs.seek", "net.poll_readable", "fs.close", "net.close"] {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|d| d.code == "E_TARGET_UNSUPPORTED" && d.message.contains(call)),
+                    "{target}: {errors:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_handle_kinds_are_rejected() {
+        for (ty, call, result) in [
+            ("TcpStream@Open", "fs.seek(h, 0, 0)", "i64"),
+            ("TcpListener@Open", "net.send(h, \"abc\")", "i64"),
+            ("File@Open", "net.poll_readable(h, 0)", "i64"),
+            ("TcpStream@Open", "net.tcp_accept(h)", "TcpStreamResult"),
+        ] {
+            let source =
+                format!("fn bad(view h: {ty}) -> {result} eff {{ fs, net }} {{ ret {call}; }}");
+            let errors = diagnostics(&source, "linux-x64");
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.code == "E_TYPE_MISMATCH" && d.message.contains(ty)),
+                "{source}: {errors:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrong_close_preserves_ownership_for_the_matching_close() {
+        for (ty, wrong, correct) in [
+            ("File@Open", "net.close", "fs.close"),
+            ("TcpListener@Open", "fs.close", "net.close"),
+        ] {
+            let source = format!(
+                "fn bad(own h: {ty}) -> i64 eff {{ fs, net }} {{
+                    let bad = {wrong}(h);
+                    ret {correct}(h);
+                }}"
+            );
+            let errors = diagnostics(&source, "linux-x64");
+            assert_eq!(errors.len(), 1, "{source}: {errors:#?}");
+            assert_eq!(errors[0].code, "E_TYPE_MISMATCH");
+            assert!(errors[0].message.contains(wrong));
         }
     }
 }

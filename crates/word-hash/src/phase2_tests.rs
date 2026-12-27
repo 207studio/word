@@ -930,6 +930,87 @@ fn proof_hashes_bind_names_and_distinguish_evidence() {
 }
 
 #[test]
+fn ghost_definitions_invalidate_transitive_proofs_and_exports() {
+    let source = |value| {
+        format!(
+            "ghost fn base() -> i64 {{ ret {value}; }}
+         pub ghost fn read() -> i64 {{ ret base(); }}
+         pub fn main() ens read() == 1 {{}}"
+        )
+    };
+    let inputs = |text: &str| {
+        let program = parse(text);
+        let hir = word_hir::build_hir(&program);
+        ProgramIndex::with_hir(&program, &hir).proof_inputs(
+            ProofBody::new(&program.functions[2], None, &hir.defs),
+            &BTreeSet::new(),
+        )
+    };
+    let one = source(1);
+    let two = source(2);
+    let old = inputs(&one);
+    let new = inputs(&two);
+    assert_eq!(old.body, new.body);
+    assert_eq!(old.contract, new.contract);
+    assert!(old.calls.contains("base"));
+    assert_ne!(old.dependencies, new.dependencies);
+    assert_ne!(unit(&one), unit(&two));
+    assert_ne!(abi(&one), abi(&two));
+    let legacy = |src: &str| {
+        let p = parse(src);
+        let contracts = BTreeMap::from([("base".to_owned(), contract_hash(&p.functions[0]))]);
+        proof_unit_hash(&p.functions[1], &contracts)
+    };
+    assert_ne!(legacy(&one), legacy(&two));
+    assert_all_distinct(&[
+        contract("ghost fn f() {}"),
+        contract("lemma fn f() {}"),
+        contract("fn f() {}"),
+    ]);
+    let runtime = |value| format!("fn f() -> i64 {{ ret {value}; }} fn main() {{ f(); }}");
+    assert_eq!(unit(&runtime(1)), unit(&runtime(2)));
+}
+
+#[test]
+fn ghost_updates_reference_existing_bindings_and_model_paths() {
+    let source = |param, name, target| {
+        unit(&format!(
+            "struct S {{ ghost a: i64, ghost b: i64 }}
+         fn main(inout {param}: S) {{
+             ghost let {name}: i64 = 1;
+             ghost {target} = {name} + 1;
+             assert({name} == 1);
+         }}"
+        ))
+    };
+    let local = source("s", "x", "x");
+    let field = source("s", "x", "s.a");
+    assert_eq!(local, source("p", "y", "y"));
+    assert_eq!(field, source("p", "y", "p.a"));
+    assert_all_distinct(&[local, field, source("s", "x", "s.b")]);
+    let model = "pub struct S {} model a: i64 = 1 fn main(s: S) {}";
+    let ghost = model.replace("model", "ghost model");
+    assert_ne!(unit(model), unit(&ghost));
+    assert_ne!(abi(model), abi(&ghost));
+    assert_ne!(unit(&ghost), unit(&ghost.replace("= 1", "= 2")));
+    let checks = |value| {
+        unit(&format!(
+            "fn main() {{ ghost let x: i64 = 0; ghost x = 1; assert(x == {value}); }}"
+        ))
+    };
+    assert_ne!(checks(0), checks(1));
+}
+
+#[test]
+fn key_projection_changes_proof_and_abi_hashes() {
+    let plain =
+        "pub struct K { data:Slice<u8> } model units:Seq<u8> = seq_view(data) fn main(k:K) {}";
+    let keyed = plain.replace("model units", "model key units");
+    assert_ne!(unit(plain), unit(&keyed));
+    assert_ne!(abi(plain), abi(&keyed));
+}
+
+#[test]
 fn collection_intrinsics_keep_runtime_map_get_and_hash_ghost_evidence() {
     for name in [
         "seq_empty",
@@ -944,6 +1025,10 @@ fn collection_intrinsics_keep_runtime_map_get_and_hash_ghost_evidence() {
         "map_has",
         "map_put",
         "map_del",
+        "map_len_spec",
+        "map_put_if_absent",
+        "map_update_at",
+        "trusted_model",
         "perm",
     ] {
         assert!(is_builtin_callee(name), "{name}");

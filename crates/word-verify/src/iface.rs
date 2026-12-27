@@ -7,6 +7,39 @@ use word_verify_contracts::iface::impl_bindings;
 
 mod liskov;
 
+#[test]
+fn copy_bound_excludes_only_concrete_move_only_targets() {
+    use word_parse::{lexer::tokenize, parser::Parser};
+
+    let blanket = "impl<T: Copy> Kind for T { fn kind(view self) -> i64 { ret 1; } }";
+    let explicit = "impl Kind for Item { fn kind(view self) -> i64 { ret 2; } }";
+    for (a, b) in [(blanket, explicit), (explicit, blanket)] {
+        for (drop_decl, overlaps) in [("drop Inner(self) {}", false), ("", true)] {
+            let src = format!(
+                "struct Inner {{ n: i64 }}
+                 struct Item {{ value: Inner }}
+                 {drop_decl}
+                 iface Kind {{ fn kind(view self) -> i64; }}
+                 {a} {b}
+                 fn which<T: Kind>(view x: T) -> i64 {{ ret x.kind(); }}
+                 fn probe(view x: Item) -> i64 {{ ret which(x); }}"
+            );
+            let parsed = Parser::new(tokenize(&src).unwrap())
+                .parse_program()
+                .unwrap();
+            let program = word_mono::elaborate_program(&parsed).unwrap();
+            let report = crate::Verifier::new(&program).verify_uncached();
+            let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
+            let expected: &[_] = if overlaps {
+                &["E_IFACE_DUPLICATE_IMPL"]
+            } else {
+                &[]
+            };
+            assert_eq!(codes, expected, "{src}");
+        }
+    }
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_iface_decls_and_bounds(&mut self, crate_filter: &str) {
         let ifaces = self.frozen.program.ifaces.iter().filter(|i| {
@@ -16,6 +49,7 @@ impl<'a> UnitCx<'_, 'a> {
             for m in &iface.methods {
                 let synth_fn = FnDecl {
                     is_lemma: false,
+                    is_ghost: false,
                     is_pub: iface.is_pub,
                     crate_name: iface.crate_name.clone(),
                     name: format!("{}::{}", iface.name, m.name),
@@ -111,6 +145,21 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn excludes_by_copy(&self, imp: &IfaceImplDecl, other: &IfaceImplDecl) -> bool {
+        let Type::TypeParam(target) = &imp.target_ty else {
+            return false;
+        };
+        other.type_params.is_empty()
+            && imp.type_bounds.iter().any(|(tp, bounds)| {
+                tp == target
+                    && bounds
+                        .iter()
+                        .filter_map(Bound::interface)
+                        .any(|b| b.iface == "Copy")
+            })
+            && self.drop_info.is_move_only(&other.target_ty)
+    }
+
     pub(crate) fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {
         let mut seen_impls: Vec<(String, &IfaceImplDecl)> = Vec::new();
         let impls = &self.frozen.program.iface_impls;
@@ -145,7 +194,10 @@ impl<'a> UnitCx<'_, 'a> {
             };
 
             let overlaps = seen_impls.iter().any(|(prev_iface, prev_imp)| {
-                prev_iface == &iface_key && self.contracts().impls_overlap(prev_imp, imp)
+                prev_iface == &iface_key
+                    && self.contracts().impls_overlap(prev_imp, imp)
+                    && !self.excludes_by_copy(prev_imp, imp)
+                    && !self.excludes_by_copy(imp, prev_imp)
             });
             if overlaps {
                 let diag_crate = if is_local || only_crate.is_empty() {

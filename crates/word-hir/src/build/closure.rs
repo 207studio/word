@@ -40,6 +40,12 @@ struct Frame {
 }
 
 impl<'a> Planning<'a> {
+    pub(super) fn captures(&self, id: LocalId) -> bool {
+        self.frames
+            .last()
+            .is_some_and(|frame| id < frame.first_local)
+    }
+
     pub(super) fn source(
         f: &word_ast::FnDecl,
         out: &'a mut Elaboration,

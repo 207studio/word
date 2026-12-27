@@ -513,10 +513,17 @@ impl<'a> DceState<'a> {
     fn visit_stmts(&mut self, stmts: &[Stmt], locals: &mut BTreeSet<String>) {
         for stmt in stmts {
             match &stmt.kind {
-                StmtKind::GhostLet { name, ty, value } => {
+                StmtKind::GhostLet {
+                    name,
+                    ty,
+                    value,
+                    update,
+                } => {
                     self.visit_type(ty);
                     self.visit_expr(value, locals);
-                    locals.insert(name.clone());
+                    if !update {
+                        locals.insert(name.clone());
+                    }
                 }
                 StmtKind::Let {
                     name,

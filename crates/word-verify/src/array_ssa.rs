@@ -1,20 +1,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use word_ast::ast::{Expr, ExprKind, Ownership, Type};
+use word_ast::ast::Type;
 use word_smt::{Formula, LinExpr};
 
-use crate::confirm::Term;
 use crate::interval::extract_lin_bounds;
 use crate::numeric::pinned;
 use crate::prove::formula_vars;
+use crate::quantified::cells;
 use crate::state::{single_var, ExprInfo, VerifyState};
 use crate::UnitCx;
 
-pub(crate) const MAX_TRACKED_LEN: usize = 64;
 pub(crate) const MAX_PER_KEY_LEN: usize = 16;
 pub(crate) const MAX_ELEMENT_JOINS: usize = 4;
-const MAX_STORE_LOG: usize = 4;
-
 const ELEMENT_MARK: &str = ".[";
 
 pub(crate) type Element = (Option<LinExpr>, Option<Type>);
@@ -23,14 +20,6 @@ pub(crate) type Element = (Option<LinExpr>, Option<Type>);
 pub(crate) struct ArrayState {
     len: usize,
     elem: Type,
-    log: Option<StoreLog>,
-}
-
-#[derive(Debug, Clone)]
-struct StoreLog {
-    before: Option<Vec<String>>,
-    writes: Vec<(LinExpr, LinExpr)>,
-    after: Vec<String>,
 }
 
 pub(crate) fn element_key(array: &str, at: usize) -> String {
@@ -63,9 +52,7 @@ pub(crate) fn flat_element(ty: &Type) -> bool {
 
 fn tracked_shape(ty: &Type) -> Option<(&Type, usize)> {
     match ty {
-        Type::Array(elem, len) if *len <= MAX_TRACKED_LEN && flat_element(elem) => {
-            Some((elem, *len))
-        }
+        Type::Array(elem, len) if flat_element(elem) => Some((elem, *len)),
         _ => None,
     }
 }
@@ -75,7 +62,7 @@ pub(crate) fn element_of(info: &ExprInfo) -> Element {
 }
 
 pub(crate) fn repeated_element(element: Element, len: usize) -> Option<Rc<Vec<Element>>> {
-    (len <= MAX_TRACKED_LEN).then(|| Rc::new(vec![element; len]))
+    Some(Rc::new(vec![element; usize::from(len != 0)]))
 }
 
 pub(crate) fn repeated(info: &ExprInfo, len: usize) -> Option<Rc<Vec<Element>>> {
@@ -103,6 +90,9 @@ impl VerifyState {
 
     pub(crate) fn array_elements(&self, name: &str) -> Option<Rc<Vec<Element>>> {
         let info = self.tracked(name)?;
+        if info.len > MAX_PER_KEY_LEN || !self.ssa_map.contains_key(&element_key(name, 0)) {
+            return None;
+        }
         let keys = self.element_keys(name, info.len);
         Some(Rc::new(
             keys.into_iter()
@@ -116,7 +106,7 @@ impl VerifyState {
             return;
         };
         self.arrays.remove(name);
-        for k in 0..len {
+        for k in 0..len.min(MAX_PER_KEY_LEN) {
             self.ssa_map.remove(&element_key(name, k));
         }
     }
@@ -169,38 +159,16 @@ impl VerifyState {
         room
     }
 
-    pub(crate) fn contract_element(
-        &self,
-        base: &Expr,
-        at: i128,
-        subst: &HashMap<String, LinExpr>,
-    ) -> Option<LinExpr> {
-        let ExprKind::Var(name) = &base.kind else {
-            return None;
-        };
-        let key = element_key(name, usize::try_from(at).ok()?);
-        if let Some(value) = subst.get(&key) {
-            return Some(value.clone());
-        }
-        if subst.contains_key(name) || self.tracked(name).is_none() {
-            return None;
-        }
-        self.ssa_map.get(&key).map(LinExpr::var)
-    }
-
     pub(crate) fn entry_elements(
         &self,
         name: &str,
         entry: &HashMap<String, String>,
         subst: &mut HashMap<String, LinExpr>,
     ) {
-        let Some(len) = self.tracked(name).map(|info| info.len) else {
-            return;
-        };
-        for k in 0..len {
-            let key = element_key(name, k);
-            if let Some(ssa) = entry.get(&key) {
-                subst.insert(key, LinExpr::var(ssa));
+        let key = cells(name);
+        if self.tracked(name).is_some() {
+            if let Some(id) = entry.get(&key) {
+                subst.insert(key, LinExpr::var(id));
             }
         }
     }
@@ -230,27 +198,13 @@ impl<'a> UnitCx<'_, 'a> {
         if !st.may_track(name) {
             return;
         }
-        for k in 0..len {
-            let key = element_key(name, k);
-            st.bind_ssa(key.clone(), key.clone());
-            self.assume_range_for_type(st, elem, &key);
-            let input = if st.var_ownership.get(name) == Some(&Ownership::Inout) {
-                Term::Input
-            } else {
-                Term::Element {
-                    base: name.to_string(),
-                    index: LinExpr::constant(k as i128),
-                    len: LinExpr::constant(len as i128),
-                }
-            };
-            st.define(&key, input);
-        }
+        let key = cells(name);
+        st.bind_ssa(key.clone(), key);
         st.arrays.insert(
             name.to_string(),
             ArrayState {
                 len,
                 elem: elem.clone(),
-                log: None,
             },
         );
     }
@@ -262,6 +216,7 @@ impl<'a> UnitCx<'_, 'a> {
         ty: &Type,
         value: &ExprInfo,
     ) {
+        let cached = st.ssa_map.contains_key(&element_key(name, 0));
         st.forget_array(name);
         let Some((elem, len)) = tracked_shape(ty) else {
             return;
@@ -269,19 +224,29 @@ impl<'a> UnitCx<'_, 'a> {
         if !st.may_track(name) {
             return;
         }
-        let elements = value.elements.as_deref().filter(|e| e.len() == len);
-        let mut pool = BTreeMap::new();
-        for k in 0..len {
-            let key = element_key(name, k);
-            let ssa = self.element_ssa(st, &key, elem, elements.and_then(|e| e.get(k)), &mut pool);
-            st.bind_ssa(key, ssa);
+        let elements = value
+            .elements
+            .as_deref()
+            .filter(|es| es.len() == len || es.len() == 1);
+        if len <= MAX_PER_KEY_LEN && (cached || elements.is_some()) {
+            let mut pool = BTreeMap::new();
+            for k in 0..len {
+                let key = element_key(name, k);
+                let ssa = self.element_ssa(
+                    st,
+                    &key,
+                    elem,
+                    elements.and_then(|es| es.get(k).or_else(|| es.first())),
+                    &mut pool,
+                );
+                st.bind_ssa(key, ssa);
+            }
         }
         st.arrays.insert(
             name.to_string(),
             ArrayState {
                 len,
                 elem: elem.clone(),
-                log: None,
             },
         );
     }
@@ -342,13 +307,6 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn havoc_element(&self, st: &mut VerifyState, name: &str, at: usize, elem: &Type) {
-        let key = element_key(name, at);
-        let ssa = st.fresh(&key);
-        self.assume_range_for_type(st, elem, &ssa);
-        st.bind_ssa(key, ssa);
-    }
-
     pub(crate) fn havoc_aliases(&self, st: &mut VerifyState, name: &str) {
         let mut visited = std::collections::BTreeSet::new();
         let mut queue = vec![name.to_string()];
@@ -367,46 +325,30 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn havoc_array(&self, st: &mut VerifyState, name: &str) {
-        let Some((len, elem)) = st.tracked(name).map(|info| (info.len, info.elem.clone())) else {
+        if st.tracked(name).is_none() {
             return;
-        };
-        for k in 0..len {
-            self.havoc_element(st, name, k, &elem);
         }
+        let key = cells(name);
+        let next = st.fresh(&key);
+        st.bind_ssa(key, next);
+        self.clear_element_cache(st, name);
     }
 
-    fn valid_log(&self, st: &VerifyState, name: &str) -> Option<StoreLog> {
-        let info = st.tracked(name)?;
-        info.log
-            .clone()
-            .filter(|log| log.after == st.element_keys(name, info.len))
-    }
-
-    fn log_write(
-        &self,
-        st: &mut VerifyState,
-        name: &str,
-        earlier: (Option<StoreLog>, Vec<String>),
-        write: (LinExpr, LinExpr),
-    ) {
-        let Some(mut info) = st.arrays.get(name).cloned() else {
-            return;
-        };
-        let after = st.element_keys(name, info.len);
-        let (log, before) = earlier;
-        let mut log = log.unwrap_or_else(|| StoreLog {
-            before: Some(before),
-            writes: Vec::new(),
-            after: Vec::new(),
-        });
-        log.writes.push(write);
-        if log.writes.len() > MAX_STORE_LOG {
-            log.writes.remove(0);
-            log.before = None;
+    fn clear_element_cache(&self, st: &mut VerifyState, name: &str) {
+        if let Some(info) = st
+            .tracked(name)
+            .filter(|a| a.len <= MAX_PER_KEY_LEN)
+            .cloned()
+        {
+            for k in 0..info.len {
+                let key = element_key(name, k);
+                if st.ssa_map.contains_key(&key) {
+                    let next = st.fresh(&key);
+                    self.assume_range_for_type(st, &info.elem, &next);
+                    st.bind_ssa(key, next);
+                }
+            }
         }
-        log.after = after;
-        info.log = Some(log);
-        st.arrays.insert(name.to_string(), info);
     }
 
     pub(crate) fn read_element(
@@ -417,49 +359,13 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<LinExpr> {
         let info = st.tracked(name)?;
         let index = pinned(st, index.clone());
-        let const_idx = index
-            .as_const()
-            .and_then(|at| usize::try_from(at).ok())
-            .filter(|at| *at < info.len);
-        if index.as_const().is_some() && const_idx.is_none() {
-            return None;
+        if let Some(at) = index.as_const() {
+            let at = usize::try_from(at).ok().filter(|at| *at < info.len)?;
+            return st.ssa_map.get(&element_key(name, at)).map(LinExpr::var);
         }
-        let uniform = |keys: &[String]| {
-            let first = keys.first()?;
-            keys.iter().all(|k| k == first).then(|| LinExpr::var(first))
-        };
-        let current = const_idx
-            .map(|at| LinExpr::var(st.current_ssa(&element_key(name, at))))
-            .or_else(|| uniform(&st.element_keys(name, info.len)));
-        let Some(log) = self
-            .valid_log(st, name)
-            .filter(|_| const_idx.is_some() || current.is_none())
-        else {
-            return current;
-        };
-        for (at, value) in log.writes.iter().rev() {
-            if *at == index
-                || self
-                    .prove(&st.path_conds, &Formula::eq(index.clone(), at.clone()))
-                    .is_ok()
-            {
-                return Some(value.clone());
-            }
-            if self
-                .prove(&st.path_conds, &Formula::ne(index.clone(), at.clone()))
-                .is_err()
-            {
-                return current;
-            }
-        }
-        log.before
-            .as_deref()
-            .and_then(|before| {
-                const_idx
-                    .and_then(|at| before.get(at).cloned().map(LinExpr::var))
-                    .or_else(|| uniform(before))
-            })
-            .or(current)
+        let array = self.array_snapshot(st, name)?;
+        let (_, written, value) = self.theory.borrow().last_store(&array)?;
+        (written == index).then_some(value)
     }
 
     pub(crate) fn bound_by_elements(&self, st: &mut VerifyState, name: &str, loaded: &LinExpr) {
@@ -470,6 +376,9 @@ impl<'a> UnitCx<'_, 'a> {
         else {
             return;
         };
+        if !st.ssa_map.contains_key(&element_key(name, 0)) {
+            return;
+        }
         let mut hull: Option<(i128, i128)> = None;
         for key in st.element_keys(name, len) {
             let Some((lo, hi)) = extract_lin_bounds(&st.path_conds, &LinExpr::var(key)) else {
@@ -494,82 +403,36 @@ impl<'a> UnitCx<'_, 'a> {
         let Some((len, elem)) = st.tracked(name).map(|info| (info.len, info.elem.clone())) else {
             return;
         };
-        let Some(index) = index.map(|i| pinned(st, i.clone())) else {
-            self.havoc_array(st, name);
+        if len > MAX_PER_KEY_LEN || !st.ssa_map.contains_key(&element_key(name, 0)) {
+            return;
+        }
+        let Some(at) = index
+            .and_then(|i| pinned(st, i.clone()).as_const())
+            .and_then(|at| usize::try_from(at).ok())
+            .filter(|at| *at < len)
+        else {
+            self.clear_element_cache(st, name);
             return;
         };
-        let value = (value.lin.clone(), value.ty.clone());
-        let mut pool = BTreeMap::new();
-        let earlier = (self.valid_log(st, name), st.element_keys(name, len));
-        if let Some(at) = index.as_const() {
-            let Some(at) = usize::try_from(at).ok().filter(|at| *at < len) else {
-                return;
-            };
-            let key = element_key(name, at);
-            let ssa = self.element_ssa(st, &key, &elem, Some(&value), &mut pool);
-            st.bind_ssa(key, ssa.clone());
-            self.log_write(st, name, earlier, (index, LinExpr::var(ssa)));
-            return;
-        }
-        let stored_key = element_key(name, len);
-        let written = self.element_ssa(st, &stored_key, &elem, Some(&value), &mut pool);
-        let range = extract_lin_bounds(&st.path_conds, &index);
-        for k in 0..len {
-            let at = k as i128;
-            if len <= MAX_PER_KEY_LEN {
-                if range.is_some_and(|(lo, hi)| at < lo || at > hi)
-                    || self
-                        .prove(
-                            &st.path_conds,
-                            &Formula::ne(index.clone(), LinExpr::constant(at)),
-                        )
-                        .is_ok()
-                {
-                    continue;
-                }
-                if self
-                    .prove(
-                        &st.path_conds,
-                        &Formula::eq(index.clone(), LinExpr::constant(at)),
-                    )
-                    .is_ok()
-                {
-                    st.bind_ssa(element_key(name, k), written.clone());
-                    continue;
-                }
-            }
-            self.havoc_element(st, name, k, &elem);
-        }
-        self.log_write(st, name, earlier, (index, LinExpr::var(written)));
+        let key = element_key(name, at);
+        let ssa = self.element_ssa(
+            st,
+            &key,
+            &elem,
+            Some(&element_of(value)),
+            &mut BTreeMap::new(),
+        );
+        st.bind_ssa(key, ssa);
     }
-}
 
-impl UnitCx<'_, '_> {
     pub(crate) fn symbolic_write(&self, st: &VerifyState, name: &str) -> bool {
-        self.valid_log(st, name).is_some_and(|log| {
-            log.before.is_some() && log.writes.iter().any(|(i, _)| i.as_const().is_none())
-        })
+        self.array_snapshot(st, name).is_some()
     }
 
     pub(crate) fn array_snapshot(&self, st: &VerifyState, name: &str) -> Option<String> {
-        let len = st.tracked(name)?.len;
-        let mut theory = self.theory.borrow_mut();
-        if let Some(log) = self.valid_log(st, name) {
-            if let Some(before) = log.before {
-                let mut array = theory.vector(before.into_iter().map(LinExpr::var).collect());
-                for (index, value) in log.writes {
-                    array = theory.store(&array, index, value);
-                }
-                return Some(array);
-            }
+        if !name.contains('.') {
+            st.tracked(name)?;
         }
-        Some(
-            theory.vector(
-                st.element_keys(name, len)
-                    .into_iter()
-                    .map(LinExpr::var)
-                    .collect(),
-            ),
-        )
+        st.ssa_map.get(&cells(name)).cloned()
     }
 }

@@ -52,7 +52,11 @@ pub(crate) struct Builder<'e, 'p> {
     subject: Option<PredicateSubject>,
     locals: Locals,
     site: proof::Site,
+    instances: &'e [typeck::Subst],
+    privacy_instances: &'e [typeck::Subst],
+    in_invariant: bool,
     ghosts: std::collections::HashSet<LocalId>,
+    writable: std::collections::HashSet<LocalId>,
     planning: Option<Box<closure::Planning<'e>>>,
     errors: Vec<HirError>,
     try_plans: Vec<crate::TryPlan>,
@@ -72,7 +76,11 @@ impl<'e, 'p> Builder<'e, 'p> {
             subject: None,
             locals: Locals::default(),
             site: proof::Site::Runtime,
+            instances: &[],
+            privacy_instances: &[],
+            in_invariant: false,
             ghosts: Default::default(),
+            writable: Default::default(),
             planning: None,
             errors: Vec::new(),
             try_plans: Vec::new(),
@@ -90,12 +98,15 @@ impl<'e, 'p> Builder<'e, 'p> {
     }
 
     fn ty(&mut self, ty: &Type, span: Span) -> HirTy {
-        self.env
-            .resolve(ty, self.crate_name, self.type_params)
-            .unwrap_or_else(|message| {
-                self.error("E_HIR_TYPE", span, message);
-                typeck::unknown(ty.display())
-            })
+        if self.site == proof::Site::Proof {
+            self.env.resolve_spec(ty, self.crate_name, self.type_params)
+        } else {
+            self.env.resolve(ty, self.crate_name, self.type_params)
+        }
+        .unwrap_or_else(|message| {
+            self.error("E_HIR_TYPE", span, message);
+            typeck::unknown(ty.display())
+        })
     }
 
     fn params(&mut self, params: &[word_ast::ast::Param]) -> Vec<HirParam> {
@@ -114,6 +125,12 @@ impl<'e, 'p> Builder<'e, 'p> {
             })
             .collect();
         for (hir, p) in out.iter_mut().zip(params) {
+            if matches!(
+                p.ownership,
+                word_ast::Ownership::Inout | word_ast::Ownership::Own
+            ) {
+                self.writable.insert(hir.local);
+            }
             hir.refinement = p
                 .refinement
                 .as_ref()
@@ -190,9 +207,17 @@ fn lower_fn(
     });
     b.planning = closure::Planning::source(f, &mut plans, drops, summaries, env.program);
     let body = b.block(&f.body, None);
+    if f.is_ghost && b.ret_ty != HirTy::Unit && !proof::returns_value(&body) {
+        b.error(
+            "E_PROOF_TYPE",
+            f.span,
+            "missing proof function return value".into(),
+        );
+    }
     errors.append(&mut b.errors);
     HirFn {
         is_lemma: f.is_lemma,
+        is_ghost: f.is_ghost,
         def_id,
         owner_crate: env.defs.get(def_id).owner_crate,
         crate_name: f.crate_name.clone(),
@@ -263,7 +288,6 @@ pub fn build_hir(program: &Program) -> HirProgram {
     let mut env = Env::declare(program, defs, consts, &mut errors);
     env.lower_alias_ranges(&mut errors);
     let externs = env.declare_functions(&mut errors);
-    env.lower_struct_specs(&mut errors);
     let ifaces = env.lower_ifaces(&mut errors);
     let fns: Vec<_> = program
         .functions
@@ -271,12 +295,13 @@ pub fn build_hir(program: &Program) -> HirProgram {
         .zip(env.defs.ids_of_kind(DefKind::Fn))
         .map(|(f, id)| lower_fn(&env, f, id, &mut errors, &drop_info, &summaries))
         .collect();
-    let drops = program
+    let drops: Vec<_> = program
         .drops
         .iter()
         .zip(env.defs.ids_of_kind(DefKind::Drop))
         .map(|(d, id)| lower_drop(&env, d, id, &mut errors))
         .collect();
+    env.lower_struct_specs(&fns, &ifaces, &drops, &mut errors);
     proof::validate_calls(&env, &fns, summaries.get().unwrap(), &mut errors);
     HirProgram {
         refinements: env.refinements.into_inner(),

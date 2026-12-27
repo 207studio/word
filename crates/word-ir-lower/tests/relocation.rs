@@ -107,6 +107,80 @@ fn equivalent(module: &IrModule, cold: &IrModule) {
     assert_eq!(module.externs, cold.externs);
 }
 
+#[test]
+fn index_guards_track_the_declared_extent_across_cache_hits() {
+    let store = Store::default();
+    let source = r#"
+        struct Storage { limit: i64, used: i64, slots: [i64; 3] }
+        model extent: i64 = used
+        model data: Seq<i64> = seq_view(slots, used)
+        struct Shelf { spare: i64, backing: Storage }
+        model available: i64 = spare
+        model count: i64 = backing.extent
+        model entries: Seq<i64> = backing.data
+        impl Shelf {
+            pub fn read(view self, i: i64{0..self.count}) -> i64 {
+                ret self.backing.slots[i];
+            }
+        }
+        pub fn fetch(view s: Shelf, i: i64{0..s.count}) -> i64 {
+            ret s.backing.slots[i];
+        }
+        fn main() -> i64 {
+            let s = Shelf { spare: 9, backing: Storage { limit: 3, used: 1, slots: [7, 8, 9] } };
+            ret s.read(1);
+        }
+    "#;
+    let build = |src: &str| {
+        let (program, plans) = parsed(src, 0);
+        let hir = word_hir::build_hir(&program);
+        let (decl, f) = program
+            .functions
+            .iter()
+            .zip(&hir.fns)
+            .find(|(decl, _)| decl.name == "main")
+            .unwrap();
+        let index = HirNodeIndex::for_fn(decl, f).unwrap();
+        let id = index
+            .expressions()
+            .position(|(_, e)| matches!(e.kind, HirExprKind::Call { .. }))
+            .unwrap();
+        let skip = BTreeSet::new();
+        let mut opts = options(OptLevel::Release, false, &skip);
+        opts.runtime_checks
+            .insert((f.def_id, HirExprId(id), RuntimeCheck::VecIndex), None);
+        compile_cached(&hir, &program, &plans, opts, &store)
+    };
+    let wider = source
+        .replace("= used", "= limit")
+        .replace("slots, used", "slots, limit");
+    for (run, src) in [source, &wider, source].into_iter().enumerate() {
+        let (module, stats) = build(src).unwrap();
+        if run == 2 {
+            warm(stats, module.functions.len());
+        }
+        let result = interpret_entry(&module);
+        if src == source {
+            assert!(result.unwrap_err().contains("rt.trap"));
+        } else {
+            assert_eq!(result.unwrap().ret, InterpVal::Scalar(8));
+        }
+    }
+    for invalid in [
+        source.replace("= used", "= limit"),
+        source.replace("= used", "= used + 1"),
+        source.replace("slots, used", "slots, used + 1"),
+        source.replace("0..self.count", "0..=self.count"),
+        source.replace("0..self.count", "0..self.available"),
+        source.replace("pub fn read", "fn read"),
+        source.replace("s.read(1)", "fetch(s, 1)"),
+        source.replace("model entries: Seq<i64> = backing.data", ""),
+    ] {
+        let error = build(&invalid).unwrap_err();
+        assert!(error.contains("index guard"), "{error} {invalid}");
+    }
+}
+
 fn warm(stats: CacheStats, count: usize) {
     assert_eq!((stats.lower_runs, stats.opt_runs), (0, 0), "{stats:?}");
     assert_eq!((stats.lower_hits, stats.opt_hits), (count, count));

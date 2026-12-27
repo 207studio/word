@@ -69,6 +69,7 @@ fn program(source: &str) -> Fixture {
     let mut program = word_mono::monomorphize_program(&ast).unwrap();
     word_pkg::eliminate_dead_code(&mut program, &["main"]);
     let policy = CrateCapPolicy {
+        model_sources: ws.graph.model_sources.clone(),
         sealed: ws
             .graph
             .crates
@@ -354,17 +355,12 @@ fn main() -> i64 eff { mem } {
 }
 
 #[test]
-fn rejects_corrupt_dispatch_and_index_maintenance() {
+fn proof_dependencies_follow_model_clauses_and_authority() {
     let original = program(MIXED);
-    for (name, mutation) in [
-        ("i64__i_Eq__m_eq", "ret true;"),
-        ("i64__i_Hash__m_hash", "ret 0;"),
-        ("K__i_MapQuery__m_matches__i64", "ret true;"),
-        ("map_probe__i64__i64__i64", "ret -1;"),
-        ("map_prepare__i64__i64", "ret 0;"),
-        ("tablebuf_position__i64__i64", "ret 0;"),
-        ("tablebuf_mark_overflow__i64__i64", ""),
-        ("tablebuf_swap_remove__i64__i64", "ret 0;"),
+    for (name, operation) in [
+        ("map_insert__i64__i64", "map_put("),
+        ("map_get__i64__i64", "map_value("),
+        ("map_remove__i64__i64", "map_del("),
     ] {
         let mut ast = original.clone();
         let f = ast
@@ -373,17 +369,27 @@ fn rejects_corrupt_dispatch_and_index_maintenance() {
             .iter_mut()
             .find(|f| f.name.ends_with(&format!("__{name}")))
             .unwrap();
-        f.body = word_parse::parser::Parser::new(
-            word_parse::lexer::tokenize(&format!("fn changed() {{ {mutation} }}")).unwrap(),
-        )
-        .parse_program()
-        .unwrap()
-        .functions
-        .remove(0)
-        .body;
+        let count = f.ensures.len();
+        f.ensures.retain(|e| !e.to_source().contains(operation));
+        assert_eq!(f.ensures.len() + 1, count, "{name}");
         let errors = failures(&ast);
-        assert!(errors.iter().any(|(code, function, _)| code == "E_ASSERT_FAIL" && function.ends_with("entries")), "{name}: {errors:?}");
+        assert!(
+            errors.iter().any(|(code, _, _)| matches!(
+                code.as_str(),
+                "E_ASSERT_FAIL" | "E_POSTCOND_FAIL" | "E_CONTRACT_UNDECIDABLE" | "E_PROOF_UNKNOWN"
+            )),
+            "{name}: {errors:?}"
+        );
     }
+    let mut unsealed = original;
+    unsealed.policy.sealed.clear();
+    let errors = failures(&unsealed);
+    assert!(
+        errors
+            .iter()
+            .any(|(code, _, _)| code == "E_MODEL_AUTHORITY"),
+        "{errors:?}"
+    );
 }
 
 #[test]

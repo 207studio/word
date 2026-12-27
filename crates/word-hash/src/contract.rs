@@ -9,9 +9,6 @@ use crate::refs::SymbolRefs;
 use crate::stmt::hash_stmt;
 use crate::DOMAIN_ABI_V2;
 
-/// Computes the domain-separated SHA-256 contract-only Merkle hash of a function
-/// (visibility + crate + signature + req + ens + eff; excludes implementation body).
-/// Callers depend ONLY on the callee's contract hash, NOT its implementation body.
 pub(crate) fn hash_type_bounds(h: &mut DomainHasher, bounds: &[(String, Vec<Bound>)]) {
     h.write_tag("TYPE_BOUNDS");
     h.write_u64(bounds.len() as u64);
@@ -61,6 +58,8 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag(if f.is_lemma {
         "LEMMA_CONTRACT"
+    } else if f.is_ghost {
+        "GHOST_CONTRACT"
     } else {
         "CONTRACT"
     });
@@ -112,6 +111,9 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
         h.write_bool(false);
     }
 
+    if f.is_ghost {
+        h.write_str(&fn_body_hash(f, &mut SymbolRefs::default()));
+    }
     h.finish_hex()
 }
 

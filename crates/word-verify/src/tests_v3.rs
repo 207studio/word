@@ -842,7 +842,7 @@ fn for_exit_preserves_guarded_quantifiers() {
                 if i == 0 { break; } s[i] = i;
             }
         }",
-        "E_PROOF_UNKNOWN",
+        "E_POSTCOND_FAIL",
     );
 }
 

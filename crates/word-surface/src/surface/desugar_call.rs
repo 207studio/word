@@ -22,13 +22,10 @@ impl<'a> ControlDesugar<'a> {
                 .types
                 .fn_sigs
                 .get(&callee)
-                .is_some_and(|sig| sig.is_lemma)
+                .is_some_and(|sig| sig.is_proof)
         {
-            if args.iter().any(expr_has_control) {
-                return Err(format!(
-                    "line {}:{}: E_PROOF: control flow in a proof argument cannot be hoisted",
-                    span.line, span.col
-                ));
+            for arg in &args {
+                super::detect::check_proof_argument(arg)?;
             }
             return Ok(Expr {
                 kind: ExprKind::Call {

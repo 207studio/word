@@ -82,6 +82,45 @@ fn closure_errors_preserve_independent_diagnostics_and_block_emission() {
 }
 
 #[test]
+fn solver_fallback_checks_quantified_array_updates_and_replays_products() {
+    if !Command::new("z3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let case = Scratch::new();
+    let main = case.0.join("main.word");
+    let options = ["--solver=z3", "--no-cache"];
+    fs::write(
+        &main,
+        "fn property(inout a:[i64;128], b:bool)
+            req forall j in 0..128 => a[j] == j
+        {
+            if b { a[0] = 1; } else { a[1] = 2; }
+            assert(forall j in 0..128 => a[j] * a[j] >= j);
+        }
+        fn main() -> i64 { ret 0; }",
+    )
+    .unwrap();
+    let proven = verify(&case, &options, 0);
+    assert!(
+        proven.contains(r#""trust_assumptions": ["z3"]"#),
+        "{proven}"
+    );
+    assert!(proven.contains(r#""errors": 0"#), "{proven}");
+    fs::write(
+        &main,
+        "fn main() -> i64 { assert(forall j in 0..128 => j * j > j); ret 0; }",
+    )
+    .unwrap();
+    let rejected = verify(&case, &options, 1);
+    assert!(rejected.contains("real_counterexample"), "{rejected}");
+    assert!(rejected.contains(r#""sat": 1"#), "{rejected}");
+}
+
+#[test]
 fn cached_solver_proofs_keep_their_assumptions_and_mode() {
     let case = Scratch::new();
     let main = case.0.join("main.word");
@@ -137,7 +176,9 @@ fn cached_solver_proofs_keep_their_assumptions_and_mode() {
         fs::write(&main, hard(9)).unwrap();
         let rejected = verify(&case, &["--solver=z3"], 1);
         assert!(
-            rejected.contains(r#""sat": 1"#) && rejected.contains(r#""counterexample": null"#),
+            rejected.contains(r#""sat": 1"#)
+                && rejected.contains("real_counterexample")
+                && (0..10).all(|i| rejected.contains(&format!(r#""x{i}": 1"#))),
             "{rejected}"
         );
     }
@@ -189,6 +230,7 @@ fn malformed_solver_responses_cannot_prove_a_goal() {
         "echo unsat; exit 1",
         "echo unsat; echo sat",
         "echo unsat; echo failure >&2",
+        "echo sat; echo '((t0 0))'",
         "echo unknown",
     ] {
         fs::write(

@@ -29,7 +29,7 @@ pub fn constructors(kit: &Program) -> Constructors {
             if f.crate_name != "word-pal"
                 || !f.is_pub
                 || f.is_extern_c
-                || f.is_lemma
+                || f.is_proof()
                 || !f.type_params.is_empty()
             {
                 return None;
@@ -66,7 +66,7 @@ pub(super) fn system_call(name: &str) -> bool {
 
 fn signature(f: &FnDecl) -> bool {
     f.is_pub
-        && !f.is_lemma
+        && !f.is_proof()
         && f.type_params.is_empty()
         && f.requires.is_empty()
         && f.ret_ty == Type::I64

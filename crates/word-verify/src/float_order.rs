@@ -12,7 +12,22 @@ use word_verify_logic::float::{Numeral, Width};
 
 const MAX_MODEL_DEPTH: usize = 32;
 
+mod storage;
+pub(crate) use storage::storage_term;
+
 impl VerifyState {
+    fn bind_float(&mut self, ssa: &str, mut value: FloatValue) {
+        if let FloatValue::Constant(n, width) = value {
+            if n.is_nan() {
+                value = FloatValue::Symbol(ssa.to_owned(), Some(width));
+                if let Some(unordered) = compare(BinOp::Ne, &value, &value) {
+                    self.path_conds.push(unordered);
+                }
+            }
+        }
+        self.floats.insert(ssa.to_owned(), value);
+    }
+
     pub(crate) fn declare_float(&mut self, ssa: &str, ty: &Type) {
         self.floats.insert(
             ssa.to_string(),
@@ -25,7 +40,7 @@ impl VerifyState {
             return;
         };
         if let Some(bound) = value.and_then(|v| v.widen_to(width)) {
-            self.floats.insert(ssa.to_string(), bound);
+            self.bind_float(ssa, bound);
         }
     }
 
@@ -56,7 +71,7 @@ impl VerifyState {
     ) -> Option<LinExpr> {
         let bound = value.widen_to(Width::of(ty)?)?;
         let name = self.fresh(base);
-        self.floats.insert(name.clone(), bound);
+        self.bind_float(&name, bound);
         Some(LinExpr::var(name))
     }
 }
@@ -94,6 +109,25 @@ impl<'a> UnitCx<'_, 'a> {
                 Some(FloatValue::Literal(Numeral::Real(f64::from_bits(*bits))))
             }
             ExprKind::Int(n) => Some(FloatValue::Literal(Numeral::Int(*n))),
+            ExprKind::FieldAccess(..) if field_path(e).is_none() => {
+                let (ty, value) = self.record_field(e, st, subst)?;
+                Some(FloatValue::Symbol(
+                    single_var(&value)?.to_owned(),
+                    Some(Width::of(&ty)?),
+                ))
+            }
+            ExprKind::Call { .. } => {
+                let width = self.read_width(e, st, subst)?;
+                let value = self.content_lin(e, st, subst)?;
+                if let Some(bits) = value.as_const() {
+                    let number = f64::from_bits(bits.try_into().ok()?);
+                    return Some(FloatValue::Constant(number, width));
+                }
+                Some(FloatValue::Symbol(
+                    single_var(&value)?.to_owned(),
+                    Some(width),
+                ))
+            }
             ExprKind::Var(_) | ExprKind::FieldAccess(..) => self.float_place(e, st, subst, models),
             ExprKind::UnOp(UnOp::Neg, x) => self.float_value_at(x, st, subst, models)?.negated(),
             ExprKind::BinOp(op, l, r) if !crate::numeric::is_comparison(*op) => arithmetic(
@@ -124,6 +158,9 @@ impl<'a> UnitCx<'_, 'a> {
                 None => FloatValue::Symbol(format!("{lin:?}"), None),
             });
         }
+        if crate::old::old_path(&key).is_some() || subst.contains_key(crate::content::ENTRY_ONLY) {
+            return None;
+        }
         if matches!(e.kind, ExprKind::FieldAccess(..)) {
             if crate::shapes::hidden_by_truncation(subst, &key) {
                 return None;
@@ -146,6 +183,14 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         let ssa = st.current_ssa(&key);
+        if !st.ssa_map.contains_key(&key)
+            && ssa == key
+            && self
+                .resolve_ssa_key_type(st, &key)
+                .is_some_and(|t| t.is_float())
+        {
+            return None;
+        }
         Some(st.floats.get(&ssa).cloned().unwrap_or_else(|| {
             let width = self
                 .resolve_ssa_key_type(st, &key)
@@ -170,3 +215,6 @@ impl<'a> UnitCx<'_, 'a> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -22,6 +22,7 @@ Proven statically:
 Not proven, and therefore trusted:
 
 - code under the `raw_mem` and `ffi` effects
+- the correspondence between raw storage and a declared `trusted_model`
 - termination of code declared `diverge`
 - available stack space for recursive calls (`stack_bound`)
 - runtime traps (`rt.trap`)
@@ -31,7 +32,7 @@ Not proven, and therefore trusted:
 
 Functional correctness is only as strong as the contracts you write. Properties that no contract states, and everything behind the trusted boundary, still need testing. The compiler itself is covered by over 1,000 unit and integration tests (`cargo test --workspace`) and a differential fuzzer.
 
-A successful default `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `ffi`, `diverge`, `stack_bound`, `rt.trap` and `unverified_generic`. The optional proof settings can add `runtime_check` and `z3`. An empty array still assumes a correct compiler and host environment.
+A successful default `verify` prints `PROVEN OK` or lists the assumptions behind the proof. With `--format=agent`, the JSON field `trust_assumptions` can include `raw_mem`, `trusted_model`, `ffi`, `diverge`, `stack_bound`, `rt.trap` and `unverified_generic`. The optional proof settings can add `runtime_check` and `z3`. An empty array still assumes a correct compiler and host environment.
 
 The diagnostic field `cause` distinguishes a replayed input witness (`real_counterexample`) from a value permitted by a callee's contract (`contract_counterexample`). The latter can expose a missing postcondition even when the current implementation always returns a safe value. An `unconfirmed_counterexample` could not be validated.
 
@@ -41,7 +42,7 @@ Witness replay checks the active path, type ranges and invariants. For an `insuf
 
 By default, WORD requires static proof and uses only the built-in solver. The following options apply to `verify`, `build`, `run`, `ir` and the workspace commands `ws verify`, `ws build` and `ws run`. Checked and strict modes use separate proof records. Z3 records are specific to the installed solver version. A cached Z3 proof retains its trust assumption and adds no new solver queries.
 
-- `--solver=z3` tries the installed `z3` on `PATH` when the built-in solver returns unknown or exact replay cannot confirm a candidate counterexample. Queries include the original integer products, quotients and remainders when their arithmetic is defined. Only a successful `unsat` answer to the assumptions and negated goal proves the obligation. An unavailable solver, a timeout, malformed output, `unknown` or `sat` leaves it unproved. Agent JSON records the query counts in `solver_fallback` and includes `z3` in `trust_assumptions` when a proof used Z3.
+- `--solver=z3` tries the installed `z3` on `PATH` when the built-in solver returns unknown or exact replay cannot confirm a candidate counterexample. Supported queries preserve arrays, stores, branch choices, bounded quantifiers, integer products, quotients and remainders. An `unsat` answer to the assumptions and negated goal proves the obligation. A `sat` answer supplies a candidate that must pass exact replay before WORD confirms a counterexample. Missing solvers, timeouts, malformed replies and incomplete models leave the obligation unproved. Agent JSON records query counts in `solver_fallback` and includes `z3` in `trust_assumptions` when a proof used Z3.
 - `--runtime-checks` permits explicit traps for unproved executable integer addition, subtraction, multiplication, negation, division, remainder, shift counts, narrowing conversions and array, slice or `Vec` indexing, including in closures. A failed check stops execution before the operation. Hosted executables and the interpreter report the source file, line and check kind on stderr. WASM32 and bare metal trap without a stderr dependency. Verification reports `runtime_checked` and adds `runtime_check` to `trust_assumptions` when any checks are needed. The `runtime_checks` field counts check sites in the selected unit. For linked programs, `crate_runtime_checks` also reports sites from the separate crate checks, including code omitted by reachability analysis. Contracts, effects, ownership, ghost code and out-of-range literals still require static validation.
 
 When both options are present, the solver fallback runs first. For `run --format=agent` with proof options, the proof report goes to stderr so the program owns stdout.
@@ -66,9 +67,26 @@ Use `if let .Some(x) = item { io.println(x); }` for a single pattern. A guard su
 
 ### Ghost collections and permutation
 
+A `ghost fn` defines a pure expression for contracts and assertions. A struct can declare an `inv` on its representation. WORD checks the invariant when a value is constructed or changed and assumes it for incoming parameters. A `ghost` field records state that only proofs can observe. Neither the field nor its updates occupy runtime storage.
+
+```word
+ghost fn valid(n: i64) -> bool { ret n >= 0; }
+
+struct History { n: i64, ghost log: Seq<i64> = seq_empty() }
+inv valid(n)
+
+fn main() -> i64 {
+    let h = History { n: 0 };
+    h.n = 7;
+    ghost h.log = seq_push(h.log, h.n);
+    assert(valid(seq_get(h.log, 0)));
+    ret h.n;
+}
+```
+
 Use `ghost let before: Seq<i64> = seq_view(xs)` to snapshot the current contents of an array, slice, vector or raw buffer. Pass a second argument to `seq_view` to snapshot only the first `n` elements. In a postcondition, `old(xs[i])` reads the element using both the collection and the index at function entry. The index must be valid at entry.
 
-Ghost models support integer and Boolean elements and keys. They disappear during lowering. Each update produces a new value, so earlier snapshots stay available.
+Each model update produces a new value, so earlier snapshots stay available. A sequence or map can hold scalar values and structs. For example, `seq_get(points, i).x` projects a field from a stored point. Use `same_value(a, b)` for storage identity, including when a stored floating-point value may be NaN.
 
 - `seq_empty()`, `seq_push(s, v)` and `seq_pop(s)` construct sequences. Popping requires a nonempty sequence and returns the shortened sequence. Use `seq_len(s)` for the length. The verifier checks the indices in `seq_get(s, i)`, `seq_set(s, i, v)` and `seq_swap(s, i, j)`.
 - Start with `ghost let m: Map<i64, i64> = map_empty()`. Use `map_put(m, k, v)` to insert or replace one binding and `map_del(m, k)` to remove it. Prove membership with `map_has(m, k)` before reading `map_get(m, k)`.
@@ -145,7 +163,7 @@ An untagged parameter of a copyable array, struct or enum type holds a local cop
 
 Use `let view name = place` to share a value and `let inout name = place` to borrow it exclusively. A call that returns a projection can supply the mode, as in `let path = argv.at(1)`. A shared borrow allows other reads, while an exclusive borrow directs both reads and writes through the new name. A local borrow can end after its [last use](crates/word-cli/tests/last_use.rs). Reborrows, stored slices, closure captures and another loop iteration can keep it live.
 
-`xs[i]` reads a copyable vector element. Use `xs.at(i)` to borrow a move-only element. Indexed writes and compound updates such as `xs[i] += 2` evaluate the index once before the right-hand side. The same bounds, overflow and range checks apply to `+=` and `-=` as to the expanded arithmetic.
+`xs[i]` calls `xs.index(i)` and requires a copyable vector element. Use `xs.at(i)` to borrow a move-only element. For `Vec<String>`, `xs.get(i)` returns an independent copy of the string. Indexed writes and compound updates such as `xs[i] += 2` evaluate the index once before the right-hand side. The same bounds, overflow and range checks apply to `+=` and `-=` as to the expanded arithmetic.
 
 `==` and `!=` compare fields of the same transparent, copyable struct, including nested structs with comparable fields. An `ens` clause can compare an updated struct with its entry value using `state == old(state)`. Numeric, Boolean and payload-free enum fields use their ordinary equality rules. Floating-point fields retain IEEE-754 behavior for NaNs and signed zero.
 
@@ -261,6 +279,8 @@ The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and c
 
 The [Wave A measurements](bench/BENCHMARK_WAVE_A.md) compare public map operations, buffered I/O, sorting, matrix multiplication, proof latency and four kernels against commit `2001660`.
 
+The [Wave B1 measurements](bench/BENCHMARK_WAVE_B1.md) cover five map key distributions, array proofs through 256 elements, and contract verification after changing the standard library implementation.
+
 The [Stage 9.9 measurements](bench/BENCHMARK_STAGE99.md) include 400³ matrix multiplication with owned and borrowed vectors, both integer sorting paths on three million elements and the four original kernels.
 
 The [Stage 9.5 measurements](bench/BENCHMARK_STAGE95.md) add a signed i32 array count to those four kernels and compare two WORD compilers, Apple clang and Blood. The release optimizer hoists loop invariants, reduces induction products and selects two or four iterations per batch from the trip count and body cost. Eligible contiguous loops use 128-bit NEON on AArch64 or SSE2 on hosted x86-64. The scalar loop handles the remainder and cases where the address, overlap or accumulator checks fail. Floating-point sums keep their original addition order.
@@ -336,7 +356,9 @@ For a standalone compiler, pass `--std=DIR` or set `WORD_STD` to the `word-std` 
 
 In `std_collections`, a `HashMap` has no stable iteration order. Removing a key moves the final dense entry into the vacated index and updates its slot. Reacquire indices for `map_key_at` and `map_val_at` after deletion. The operation takes expected constant time for fixed-size keys with well-distributed hashes. Long collision chains can take linear time, and hashing a string costs time proportional to its length.
 
-The generic methods `m.insert(k, v)`, `m.get(k)` and `m.remove(k)` use the same hash table as their `_i64` and `_u64` helpers. For `i64` or `u64` keys with integer or Boolean values, the verifier checks the table implementation before applying the shared `map_has` and `map_value` model. You can mix the methods and corresponding free functions in one proof. Vector methods `push`, `get` and `pop` share the sequence model of the corresponding free functions.
+The [collection declarations](std/word-std/crates/std-collections/src/lib.word) expose `Vec.items` as a `Seq<T>` and `HashMap.entries` as a `Map<K, V>`. Methods and free functions share these contracts. Use `map_has(m, k)` to test membership and `map_value(m, k)` to describe a present binding. `get_or_insert` keeps the existing value if present. `update` guarantees membership and preserves unrelated keys. A string key uses its byte sequence. Reading a value by copy requires the appropriate `Clone` implementation.
+
+The raw buffer and hash table use explicit `trusted_model` declarations to connect the storage implementation to these contracts. The compiler lists this assumption in `trust_assumptions`. The [network library](std/word-std/crates/std-net/src/lib.word) uses a payload postcondition for `stream_read_into`, so callers can use `0 <= n && n <= buf.len` in the `Result::Ok(n)` arm.
 
 For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. Equal keys must produce the same hash. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
 

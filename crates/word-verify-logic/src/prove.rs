@@ -189,5 +189,10 @@ pub fn bounded(
         return None;
     }
     let linked = link_payload_equalities(&facts, goal);
-    Some(theory.prove(linked.as_deref().unwrap_or(&facts), goal, config))
+    let terms = conds.terms.borrow();
+    Some(
+        theory.prove_with(linked.as_deref().unwrap_or(&facts), goal, config, |name| {
+            terms.binding(name)
+        }),
+    )
 }

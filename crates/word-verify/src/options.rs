@@ -1,9 +1,18 @@
-use std::io::{self, Write};
+use crate::confirm::Model;
+use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use word_smt::ProveErr;
+use word_smt::bounded::SmtQuery;
+
+mod model;
+
+pub(crate) enum SolverVerdict {
+    Proved,
+    ConfirmedCounterexample(Model),
+    BudgetExceeded(String),
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct ProofOptions {
@@ -80,26 +89,33 @@ impl ProofOptions {
         &self,
         reason: String,
         fresh_queries: &std::cell::Cell<usize>,
-        script: impl FnOnce() -> Option<String>,
-    ) -> Result<(), ProveErr> {
+        script: impl FnOnce() -> Option<SmtQuery>,
+        replay: Option<&dyn Fn(&Model) -> bool>,
+    ) -> SolverVerdict {
         let Some(z3) = &self.z3 else {
-            return Err(ProveErr::Unknown(reason));
+            return SolverVerdict::BudgetExceeded(reason);
         };
         let Some(query) = script() else {
-            return Err(ProveErr::Unknown(format!(
+            return SolverVerdict::BudgetExceeded(format!(
                 "{reason}, unsupported SMT-LIB expression"
-            )));
+            ));
         };
         fresh_queries.set(fresh_queries.get() + 1);
-        let response = solve(query);
+        let response = solve(query.script.clone());
         let mut stats = z3.stats.lock().unwrap();
         let detail = match response {
             Ok(Answer::Unsat) => {
                 stats.unsat += 1;
-                return Ok(());
+                return SolverVerdict::Proved;
             }
             Ok(Answer::Sat) => {
                 stats.sat += 1;
+                drop(stats);
+                if let Some(confirm) = replay {
+                    if let Some(witness) = model::candidate(&query).filter(confirm) {
+                        return SolverVerdict::ConfirmedCounterexample(witness);
+                    }
+                }
                 "sat, counterexample unconfirmed".to_owned()
             }
             Ok(Answer::Unknown) => {
@@ -111,9 +127,7 @@ impl ProofOptions {
                 error.to_string()
             }
         };
-        Err(ProveErr::Unknown(format!(
-            "{reason}, z3 fallback: {detail}"
-        )))
+        SolverVerdict::BudgetExceeded(format!("{reason}, z3 fallback: {detail}"))
     }
 }
 
@@ -124,6 +138,7 @@ enum Answer {
 }
 
 fn run_z3(args: &[&str], query: Option<String>) -> io::Result<Vec<u8>> {
+    const MAX_REPLY: u64 = 4 * 1024 * 1024;
     let mut child = Command::new("z3")
         .args(args)
         .stdin(if query.is_some() {
@@ -134,6 +149,15 @@ fn run_z3(args: &[&str], query: Option<String>) -> io::Result<Vec<u8>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let reader = std::thread::Builder::new().spawn(move || {
+        let mut result = Vec::new();
+        stdout.take(MAX_REPLY + 1).read_to_end(&mut result)?;
+        if result.len() as u64 > MAX_REPLY {
+            return Err(io::Error::other("oversize z3 response"));
+        }
+        Ok(result)
+    });
     let writer = query
         .map(|query| {
             let mut input = child.stdin.take().unwrap();
@@ -142,7 +166,7 @@ fn run_z3(args: &[&str], query: Option<String>) -> io::Result<Vec<u8>> {
         .transpose();
     let start = Instant::now();
     while child.try_wait()?.is_none() {
-        if writer.is_err() || start.elapsed() >= Duration::from_secs(6) {
+        if writer.is_err() || reader.is_err() || start.elapsed() >= Duration::from_secs(6) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::ErrorKind::TimedOut.into());
@@ -158,7 +182,9 @@ fn run_z3(args: &[&str], query: Option<String>) -> io::Result<Vec<u8>> {
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(io::Error::other("z3 process failed"));
     }
-    Ok(output.stdout)
+    reader?
+        .join()
+        .map_err(|_| io::Error::other("z3 output failed"))?
 }
 
 fn solve(query: String) -> io::Result<Answer> {

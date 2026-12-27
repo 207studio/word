@@ -19,6 +19,7 @@ pub struct CrateCapPolicy {
     pub allowed_effects: Option<BTreeSet<String>>,
     pub crate_budgets: BTreeMap<String, BTreeSet<String>>,
     pub sealed: BTreeMap<String, BTreeSet<String>>,
+    pub model_sources: BTreeMap<String, BTreeSet<String>>,
     pub pal_constructors: pal::Constructors,
 }
 
@@ -50,6 +51,7 @@ impl CrateCapPolicy {
             allowed_effects: Some(allowed_effects),
             crate_budgets: BTreeMap::new(),
             sealed: BTreeMap::new(),
+            model_sources: BTreeMap::new(),
             pal_constructors: Default::default(),
         }
     }
@@ -60,6 +62,7 @@ impl CrateCapPolicy {
             allowed_effects: None,
             crate_budgets,
             sealed: BTreeMap::new(),
+            model_sources: BTreeMap::new(),
             pal_constructors: Default::default(),
         }
     }
@@ -1138,7 +1141,7 @@ fn effects_of<'p>(
 
     for (f, implicit) in functions.clone() {
         let key = fn_canonical_key(f);
-        if f.is_lemma {
+        if f.is_proof() {
             direct_effs.insert(key.clone(), BTreeSet::new());
             direct_callees.insert(key, BTreeSet::new());
             continue;

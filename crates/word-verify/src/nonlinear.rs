@@ -24,10 +24,25 @@ pub(crate) struct Wanted {
 use word_verify_logic::integer::{bounds_of, isqrt, product_delta, product_range};
 pub(crate) use word_verify_logic::integer::{product_facts, Sign};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProductUse {
+    Equality,
+    Checked,
+}
+
 #[derive(Debug, PartialEq)]
 enum OperandTy {
     Literal,
     Typed(Type),
+}
+
+impl OperandTy {
+    fn integer(self) -> Type {
+        match self {
+            Self::Typed(ty) => ty,
+            Self::Literal => Type::I64,
+        }
+    }
 }
 
 pub(crate) fn find_product<'s>(
@@ -95,8 +110,6 @@ impl<'a> UnitCx<'_, 'a> {
         }
         st.path_conds.extend(signs.facts);
 
-        // Product monotonicity instantiation against previously seen products sharing a
-        // non-negative factor (closes 2D indexing `y * w + x < w * h`).
         let existing = st.mul_terms.clone();
         for (a2, b2, tmp2) in existing.into_inner() {
             if tmp2 == tmp {
@@ -229,7 +242,7 @@ impl<'a> UnitCx<'_, 'a> {
         if bounded(&a) && bounded(&b) {
             st.path_conds
                 .push(Formula::ge(tv.clone(), LinExpr::constant(0)));
-        } else if !self.product_fits(st, &tv, ty)
+        } else if !self.in_type_range(st, &tv, ty)
             && !self.defer_check(crate::hir_view::CheckAt::Arithmetic, &expr.span)
         {
             let fits = if *ty == Type::I64 {
@@ -256,19 +269,6 @@ impl<'a> UnitCx<'_, 'a> {
         tv
     }
 
-    fn product_fits(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
-        if !self.options.z3_enabled() {
-            return false;
-        }
-        let (lo, hi) = bounds_of(ty);
-        let range = Formula::And(vec![
-            Formula::ge(value.clone(), LinExpr::constant(lo)),
-            Formula::le(value.clone(), LinExpr::constant(hi)),
-        ]);
-        self.fallback(&st.path_conds, &range, "nonlinear product range".into())
-            .is_ok()
-    }
-
     fn contract_product(&self, st: &mut VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
         if let Some(tmp) = find_product(st, a, b).cloned() {
             let mut changed = false;
@@ -282,7 +282,7 @@ impl<'a> UnitCx<'_, 'a> {
         if st.mul_terms.len() >= MAX_PRODUCTS {
             return false;
         }
-        let tmp = st.fresh("mul");
+        let tmp = self.theory.borrow_mut().scalar();
         st.define(
             &tmp,
             Term::Binary {
@@ -292,11 +292,7 @@ impl<'a> UnitCx<'_, 'a> {
                 ty: ty.clone(),
             },
         );
-        if Self::bounded_product(st, ty, a, b) {
-            self.instantiate_product(st, ty, a, b, &tmp);
-        } else {
-            st.mul_terms.push((a.clone(), b.clone(), tmp));
-        }
+        self.instantiate_product(st, ty, a, b, &tmp);
         true
     }
 
@@ -406,7 +402,7 @@ impl<'a> UnitCx<'_, 'a> {
                     return;
                 };
                 if c > 0 && c <= MAX_MODELLED_DIVISOR {
-                    let quotient = st.fresh("mod_q");
+                    let quotient = self.theory.borrow_mut().scalar();
                     st.define(
                         &quotient,
                         Term::Binary {
@@ -513,7 +509,7 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn in_type_range(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
-        self.check_type_range(st, value, ty, false)
+        self.check_type_range(st, value, ty, true)
     }
 
     fn check_type_range(
@@ -538,7 +534,7 @@ impl<'a> UnitCx<'_, 'a> {
             Err(word_smt::ProveErr::Counterexample(_))
                 if recheck && self.options.z3_enabled() && value.as_const().is_none() =>
             {
-                self.fallback(&st.path_conds, &range, "division operand range".into())
+                self.fallback(&st.path_conds, &range, "arithmetic operand range".into())
                     .is_ok()
             }
             _ => false,
@@ -558,7 +554,10 @@ impl<'a> UnitCx<'_, 'a> {
             return self.resolve_ssa_key_type(st, path);
         }
         if let Some((root, "len")) = name.rsplit_once('.') {
-            if matches!(self.resolve_ssa_key_type(st, root), Some(Type::Slice(_))) {
+            if matches!(
+                self.resolve_ssa_key_type(st, root),
+                Some(Type::Slice(_) | Type::Array(..))
+            ) {
                 return Some(Type::I64);
             }
         }
@@ -586,6 +585,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let typed = |ty: Type| ty.is_integer().then_some(OperandTy::Typed(ty));
         match &e.kind {
+            ExprKind::SpecInt(BoundLit(n)) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => {
+                typed(Type::U64)
+            }
             ExprKind::Var(name) => {
                 if let Some(ty) = self.named_ty(name, st, subst) {
                     return typed(ty);
@@ -608,23 +610,26 @@ impl<'a> UnitCx<'_, 'a> {
                 let (ty, _) = self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)?;
                 typed(ty)
             }
-            ExprKind::Index(base, _) => {
-                let ExprKind::Var(name) = &base.kind else {
-                    return None;
-                };
-                match st.var_types.get(name)? {
-                    Type::Array(elem, _) | Type::Slice(elem) => typed((**elem).clone()),
-                    _ => None,
-                }
-            }
+            ExprKind::Index(base, _) => match self.resolve_ssa_key_type(st, &field_path(base)?)? {
+                Type::Array(elem, _) | Type::Slice(elem) => typed(*elem),
+                _ => None,
+            },
             ExprKind::Cast(_, to) => typed(to.clone()),
-            ExprKind::UnOp(UnOp::Neg, x) => self.operand_ty(x, st, subst, depth + 1),
+            ExprKind::UnOp(UnOp::Neg, x) => match self.operand_ty(x, st, subst, depth + 1)? {
+                OperandTy::Typed(Type::U8) => typed(Type::I64),
+                other => Some(other),
+            },
             ExprKind::Call { callee, args, .. } => {
                 if (callee == "slice.len" || callee == "str.len") && args.len() == 1 {
                     return typed(Type::I64);
                 }
-                let definition = self.definition_of(&st.crate_name, callee, args, 0)?;
-                self.operand_ty(&definition, st, subst, depth + 1)
+                if let ("old", [inner]) = (callee.as_str(), args.as_slice()) {
+                    return self.operand_ty(inner, st, subst, depth + 1);
+                }
+                typed(
+                    self.content_type(e, st, subst)
+                        .or_else(|| self.place_type(st, e))?,
+                )
             }
             ExprKind::BinOp(op @ (BinOp::Shl | BinOp::Shr), l, _) => {
                 let left = self.operand_ty(l, st, subst, depth + 1)?;
@@ -687,6 +692,15 @@ impl<'a> UnitCx<'_, 'a> {
                 .is_some_and(|c| c >= lo && c <= hi)
     }
 
+    pub(crate) fn contract_integer_ty(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Type> {
+        self.operand_ty(e, st, subst, 0).map(OperandTy::integer)
+    }
+
     pub(crate) fn contract_op_ty(
         &self,
         op: BinOp,
@@ -701,10 +715,71 @@ impl<'a> UnitCx<'_, 'a> {
                 _ => Type::I64,
             });
         }
-        Some(match self.joined_ty((l, r), st, subst, 0)? {
-            OperandTy::Typed(ty) => ty,
-            OperandTy::Literal => Type::I64,
-        })
+        self.joined_ty((l, r), st, subst, 0).map(OperandTy::integer)
+    }
+
+    pub(crate) fn comparison_operand(
+        &self,
+        op: BinOp,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<LinExpr> {
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            self.equality_operand(e, st, subst, 0)
+        } else {
+            self.expr_to_lin(e, st, subst)
+        }
+    }
+
+    fn equality_operand(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        depth: usize,
+    ) -> Option<LinExpr> {
+        if depth >= MAX_TYPE_DEPTH {
+            return self.expr_to_lin(e, st, subst);
+        }
+        let operand = |x| self.equality_operand(x, st, subst, depth + 1);
+        match &e.kind {
+            ExprKind::Cast(x, to) if to.is_integer() => {
+                self.expr_to_lin(e, st, subst).or_else(|| {
+                    let from = self.place_type(st, x)?;
+                    let value = self.expr_to_lin(x, st, subst)?;
+                    (from.can_widen_to(to) && self.in_type_range(st, &value, &from))
+                        .then_some(value)
+                })
+            }
+            ExprKind::Call { callee, args, .. }
+                if self
+                    .view
+                    .sig_named(&st.crate_name, callee)
+                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::I64) =>
+            {
+                for arg in args {
+                    self.proof_arithmetic(arg, st, subst)?;
+                }
+                let body = self.definition_of(st, subst, callee, args, 0)?;
+                self.equality_operand(&body, st, subst, depth + 1)
+            }
+            ExprKind::UnOp(UnOp::Neg, x) => operand(x)?.checked_scale(-1),
+            ExprKind::BinOp(BinOp::Add, l, r) => operand(l)?.checked_add(&operand(r)?),
+            ExprKind::BinOp(BinOp::Sub, l, r) => operand(l)?.checked_sub(&operand(r)?),
+            ExprKind::BinOp(BinOp::Mul, l, r) => {
+                let (a, b) = (operand(l)?, operand(r)?);
+                if is_numeric_literal(l) {
+                    return b.checked_scale(a.as_const()?);
+                }
+                if is_numeric_literal(r) {
+                    return a.checked_scale(b.as_const()?);
+                }
+                let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
+                self.product_value(st, ty, a, b, ProductUse::Equality)
+            }
+            _ => self.expr_to_lin(e, st, subst),
+        }
     }
 
     pub(crate) fn contract_mul_lin(
@@ -714,12 +789,24 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
         (a, b): (LinExpr, LinExpr),
     ) -> Option<LinExpr> {
+        let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
+        self.product_value(st, ty, a, b, ProductUse::Checked)
+    }
+
+    fn product_value(
+        &self,
+        st: &VerifyState,
+        ty: Type,
+        a: LinExpr,
+        b: LinExpr,
+        usage: ProductUse,
+    ) -> Option<LinExpr> {
+        let mathematical = usage == ProductUse::Equality && ty == Type::I64;
         let (a, b) = if find_product(st, &a, &b).is_some() {
             (a, b)
         } else {
             (crate::numeric::pinned(st, a), crate::numeric::pinned(st, b))
         };
-        let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
         if let Some((factor, operand)) = a
             .as_const()
             .map(|c| (c, &b))
@@ -736,10 +823,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let known = find_product(st, &a, &b).map(LinExpr::var);
         if let Some(value) = &known {
-            if !Self::bounded_product(st, &ty, &a, &b)
+            if !mathematical
+                && !Self::bounded_product(st, &ty, &a, &b)
                 && !(self.in_type_range(st, &a, &ty)
                     && self.in_type_range(st, &b, &ty)
-                    && (self.in_type_range(st, value, &ty) || self.product_fits(st, value, &ty)))
+                    && self.in_type_range(st, value, &ty))
             {
                 return None;
             }
@@ -785,7 +873,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if self.division_defined(st, &ty, &a, &b, false) {
                     self.quotient_value(st, &ty, op, a, b);
                 } else {
-                    let name = st.fresh("div");
+                    let name = self.theory.borrow_mut().scalar();
                     st.define(
                         &name,
                         Term::Binary {
@@ -803,23 +891,25 @@ impl<'a> UnitCx<'_, 'a> {
         st.op_terms.len() > before
     }
 
-    fn materialise(
+    fn materialise<T>(
         &self,
         st: &mut VerifyState,
         mut view: Option<&mut VerifyState>,
-        e: &Expr,
-        subst: &HashMap<String, LinExpr>,
-    ) -> Option<Formula> {
-        for _ in 0..MAX_CONTRACT_PASSES {
-            *self.wanted.borrow_mut() = Some(Vec::new());
-            let formula = self.expr_to_formula(e, view.as_deref().unwrap_or(st), subst);
-            let wanted = self.wanted.borrow_mut().take().unwrap_or_default();
+        translate: impl Fn(&VerifyState) -> Option<T>,
+    ) -> Option<T> {
+        for pass in 0..=MAX_CONTRACT_PASSES {
+            let outer = self.wanted.replace(Some(Vec::new()));
+            let result = translate(view.as_deref().unwrap_or(st));
+            let wanted = self.wanted.replace(outer).unwrap_or_default();
+            if pass == MAX_CONTRACT_PASSES {
+                return result;
+            }
             let mut progressed = false;
             for item in wanted {
                 progressed |= self.materialise_one(st, item);
             }
             if !progressed {
-                return formula;
+                return result;
             }
             if let Some(view) = view.as_deref_mut() {
                 view.mul_terms = st.mul_terms.clone();
@@ -827,7 +917,27 @@ impl<'a> UnitCx<'_, 'a> {
                 view.path_conds = st.path_conds.clone();
             }
         }
-        self.expr_to_formula(e, view.as_deref().unwrap_or(st), subst)
+        None
+    }
+
+    pub(crate) fn checked_proof_arguments(
+        &self,
+        e: &Expr,
+        st: &mut VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<()> {
+        self.materialise(st, None, |scope| self.proof_arithmetic(e, scope, subst))
+    }
+
+    pub(crate) fn scoped_formula(
+        &self,
+        e: &Expr,
+        st: &mut VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Formula> {
+        let formula = self.materialise(st, None, |scope| self.expr_to_formula(e, scope, subst))?;
+        self.checked_proof_arguments(e, st, subst)?;
+        Some(formula)
     }
 
     pub(crate) fn contract_measure_on(
@@ -836,8 +946,7 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<LinExpr> {
-        self.materialise(st, None, &nonnegative(e), subst);
-        self.expr_to_lin(e, st, subst)
+        self.materialise(st, None, |scope| self.expr_to_lin(e, scope, subst))
     }
 
     pub(crate) fn contract_measure(
@@ -847,8 +956,7 @@ impl<'a> UnitCx<'_, 'a> {
         view: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<LinExpr> {
-        self.materialise(st, Some(view), &nonnegative(e), subst);
-        self.expr_to_lin(e, view, subst)
+        self.materialise(st, Some(view), |scope| self.expr_to_lin(e, scope, subst))
     }
 
     pub(crate) fn contract_formula(
@@ -857,11 +965,10 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        let formula = self.materialise(st, None, e, subst)?;
         if self.lemma {
-            self.proof_arithmetic(e, st, subst)?;
+            return self.scoped_formula(e, st, subst);
         }
-        Some(formula)
+        self.materialise(st, None, |scope| self.expr_to_formula(e, scope, subst))
     }
 
     pub(crate) fn contract_formula_in(
@@ -871,7 +978,9 @@ impl<'a> UnitCx<'_, 'a> {
         view: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
-        let formula = self.materialise(st, Some(view), e, subst)?;
+        let formula = self.materialise(st, Some(view), |scope| {
+            self.expr_to_formula(e, scope, subst)
+        })?;
         if self.lemma {
             self.proof_arithmetic(e, view, subst)?;
         }
@@ -879,13 +988,5 @@ impl<'a> UnitCx<'_, 'a> {
     }
 }
 
-fn nonnegative(e: &Expr) -> Expr {
-    let zero = Expr {
-        kind: ExprKind::Int(0),
-        span: e.span,
-    };
-    Expr {
-        kind: ExprKind::BinOp(BinOp::Ge, Box::new(e.clone()), Box::new(zero)),
-        span: e.span,
-    }
-}
+#[cfg(test)]
+mod tests;

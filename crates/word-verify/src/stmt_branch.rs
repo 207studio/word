@@ -332,7 +332,7 @@ impl<'a> UnitCx<'_, 'a> {
         stmt: &Stmt,
         st: &mut VerifyState,
         fn_ret_ty: &Type,
-        range_guard: bool,
+        _range_guard: bool,
     ) -> bool {
         let StmtKind::If {
             cond,
@@ -492,6 +492,11 @@ impl<'a> UnitCx<'_, 'a> {
                     modified.insert(k.clone());
                 }
             }
+            for key in st.ssa_map.keys().filter(|key| key.ends_with(".$cells")) {
+                if !then_st.ssa_map.contains_key(key) || !else_st.ssa_map.contains_key(key) {
+                    modified.insert(key.clone());
+                }
+            }
             st.ssa_counter = then_st.ssa_counter.max(else_st.ssa_counter);
             let pre_path_len = st.path_conds.len();
             let then_new = then_st.join_weight(pre_path_len);
@@ -503,11 +508,6 @@ impl<'a> UnitCx<'_, 'a> {
                 .map(|_| (start, self.facts.path.ordinals()));
             let linear = st.linear_join(&arms, &modified, narrowed, condition);
 
-            let maps: Vec<_> = modified
-                .iter()
-                .filter(|key| key.ends_with(".table.init"))
-                .map(|key| (key, st.current_ssa(key)))
-                .collect();
             let guards = cond_form.as_ref().zip(else_form.as_ref()).map(|(yes, no)| {
                 [yes, no].map(|condition| {
                     Rc::new(Guard {
@@ -524,19 +524,6 @@ impl<'a> UnitCx<'_, 'a> {
                     );
                 }
             };
-            let arrays: BTreeSet<_> = modified
-                .iter()
-                .filter_map(|key| {
-                    key.strip_suffix(".$cells")
-                        .or_else(|| key.split_once(".[").map(|(name, _)| name))
-                })
-                .map(|name| {
-                    (
-                        name,
-                        st.ssa_map.get(&crate::quantified::cells(name)).cloned(),
-                    )
-                })
-                .collect();
             let mut merged_pairs: Vec<(String, String, String)> =
                 Vec::with_capacity(modified.len());
             for (index, var) in modified.iter().enumerate() {
@@ -579,23 +566,16 @@ impl<'a> UnitCx<'_, 'a> {
                 st.common_differences(&pairs, &arms);
             }
             let mut branches = [Vec::new(), Vec::new()];
-            for (name, before) in arrays {
-                self.join_contents(st, arms, name, before, &mut branches);
-            }
+            let selector = cond_form.clone().unwrap_or_else(|| {
+                let condition =
+                    Formula::eq(LinExpr::var(st.fresh("$branch")), LinExpr::constant(1));
+                branches[0].push(condition.clone());
+                branches[1].push(Formula::negation(condition.clone()));
+                condition
+            });
+            self.join_cells(st, arms, &modified, &selector);
+            self.join_ghost_models(st, arms, &modified, &selector);
             if joined {
-                for (field, before) in maps {
-                    self.join_map_insert(st, arms, field, &before, |st, values| {
-                        let phi = st.fresh("$map_phi");
-                        define_branch(st, &phi, values.clone());
-                        for (branch, value) in branches.iter_mut().zip(values) {
-                            branch.push(Formula::eq(LinExpr::var(&phi), value));
-                        }
-                        LinExpr::var(phi)
-                    });
-                }
-                if range_guard {
-                    self.join_range_sequences(f, st, arms, &modified, &mut branches);
-                }
                 let [mut then_branch, mut else_branch] = branches;
                 for (merged, t_ssa, _) in &merged_pairs {
                     then_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(t_ssa)));

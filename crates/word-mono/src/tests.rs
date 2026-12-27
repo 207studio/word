@@ -177,6 +177,10 @@ fn struct_literals_infer_and_nest() {
     let outer = &out.structs[0];
     assert_eq!(outer.fields[0].1, Type::Struct("Pair__i64__u8".into()));
     assert_eq!(outer.mono_origin.as_deref(), Some("Pair"));
+    assert_eq!(
+        outer.instance_args,
+        [Type::Struct("Pair__i64__u8".into()), Type::U8]
+    );
     assert!(dump(&out).contains("ty: Struct(\"Pair__u8__f64\")"));
 }
 
@@ -600,6 +604,9 @@ fn opaque_instances_keep_invariants_and_borrow_returns() {
          fn f(b: Buf<u16>, p: Plain) { peek(b); }",
     );
     assert_eq!(struct_names(&out), ["Buf__u16", "Buf__u8", "Plain"]);
+    assert_eq!(out.structs[0].instance_args, [Type::U16]);
+    assert_eq!(out.structs[1].instance_args, [Type::U8]);
+    assert!(out.structs[2].instance_args.is_empty());
     for s in &out.structs {
         assert!(s.is_opaque, "{}", s.name);
     }
@@ -915,6 +922,31 @@ fn shared_bounds_still_report_a_missing_leaf_impl() {
             "E_IFACE_NOT_IMPLEMENTED",
         );
     });
+}
+
+#[test]
+fn copy_bounded_impl_skips_move_only_instances_in_either_order() {
+    let base = "struct Owned { n: i64 }
+        drop Owned(self) {}
+        struct Pair { x: i64, y: bool }
+        iface Replicate { fn duplicate(view self) -> Self; }
+        fn dup<T: Replicate>(view v: T) -> T { ret v.duplicate(); }
+        fn run(view a: Owned, view b: Pair, n: i64) -> Owned {
+            let p = dup(b);
+            let i = dup(n);
+            ret dup(a);
+        }";
+    let blanket = "impl<T: Copy> Replicate for T { fn duplicate(view self) -> T { ret self; } }";
+    let specific = "impl Replicate for Owned {
+        fn duplicate(view self) -> Owned { ret Owned { n: self.n }; }
+    }";
+    fail(&format!("{base} {blanket}"), "E_IFACE_NOT_IMPLEMENTED");
+    for (first, second) in [(blanket, specific), (specific, blanket)] {
+        let p = mono(&format!("{base} {first} {second}"));
+        assert_eq!(func(&p, "dup__Owned").ret_ty, Type::Struct("Owned".into()));
+        assert_eq!(func(&p, "dup__Pair").ret_ty, Type::Struct("Pair".into()));
+        assert_eq!(func(&p, "dup__i64").ret_ty, Type::I64);
+    }
 }
 
 #[test]
@@ -1534,37 +1566,32 @@ fn proof_specializations_keep_scopes_and_dependencies() {
 
 #[test]
 fn collection_proofs_preserve_logical_calls_and_specialize_runtime_reads() {
-    let mut p = parse(
-        "struct Vec<T> { value: T }
-         struct HashMap<K,V> { key: K, value: V }
-         fn std_collections__vec_at<T>(view xs: Vec<T>, i: i64) -> T { ret xs.value; }
+    let p = mono(
+        "struct Buffer<T> { value: T, ghost entries: Seq<T> = seq_empty() }
+         struct Table<V,K> { key: K, value: V, ghost entries: Map<K,V> = map_empty() }
+         fn vec_at<T>(view xs: Buffer<T>, i: i64) -> view T { ret xs.value; }
          fn same<T>(v: T) -> bool { ret v == v; }
          lemma fn witness(b: bool) {}
-         fn f(view xs: Vec<bool>, view m: HashMap<i64, u8>) -> bool
-             ens same(old(std_collections__vec_at(xs, 0)))
+         fn f(view xs: Buffer<bool>, view m: Table<u8, i64>) -> bool
+             ens same(old(xs[0]))
          {
              ghost let present: bool = same(map_has(m, 0));
              assert(same(map_value(m, 0)));
-             witness(std_collections__vec_at(xs, 0));
-             if std_collections__vec_at(xs, 0) { ret true; }
+             witness(vec_at(xs, 0));
+             if vec_at(xs, 0) { ret true; }
              ret false;
          }",
     );
-    p.functions[0].crate_name = "std-collections".into();
-    let p = check(&p);
     let f = func(&p, "f");
-    assert_eq!(
-        f.ensures[0].to_source(),
-        "same__bool(old(std_collections__vec_at(xs, 0)))"
-    );
+    assert_eq!(f.ensures[0].to_source(), "same__bool(old(vec_at(xs, 0)))");
     let StmtKind::Expr(call) = &f.body[2].kind else {
         panic!("missing lemma call")
     };
-    assert_eq!(call.to_source(), "witness(std_collections__vec_at(xs, 0))");
+    assert_eq!(call.to_source(), "witness(vec_at(xs, 0))");
     let StmtKind::If { cond, .. } = &f.body[3].kind else {
         panic!("missing condition")
     };
-    assert_eq!(cond.to_source(), "std_collections__vec_at__bool(xs, 0)");
+    assert_eq!(cond.to_source(), "vec_at__bool(xs, 0)");
     func(&p, "same__u8");
     func(&p, "same__bool");
 }
@@ -1771,8 +1798,8 @@ fn proof_collection_calls_do_not_root_runtime_instances() {
 
 #[test]
 fn ghost_collections_specialize_scalars_and_keep_runtime_map_get() {
-    let mut p = parse(
-        "struct HashMap<K,V> { key: K, value: V }
+    let p = mono(
+        "struct HashMap<K,V> { key: K, value: V, ghost values: Map<K,V> = map_empty() }
          fn map_get<K,V>(view m: HashMap<K,V>, key: K) -> V { ret m.value; }
          fn same<T>(x: T) -> bool { ret x == x; }
          fn snapshots<T>(x: T, view xs: Slice<T>)
@@ -1791,8 +1818,6 @@ fn ghost_collections_specialize_scalars_and_keep_runtime_map_get() {
              ret map_get(h, 0);
          }",
     );
-    p.functions[0].crate_name = "std-collections".into();
-    let p = check(&p);
     let f = func(&p, "snapshots__bool");
     assert_eq!(f.ensures[1].to_source(), "same__bool(old(xs[0]))");
     let StmtKind::GhostLet { ty, .. } = &f.body[1].kind else {
@@ -1818,28 +1843,279 @@ fn ghost_collections_specialize_scalars_and_keep_runtime_map_get() {
 
 #[test]
 fn structural_measures_and_imported_map_get_survive_specialization() {
-    let mut p = parse(
+    let p = mono(
         "enum Tree<T> { Leaf(T) }
-         fn std_collections__map_get<T>(x: T, k: i64) -> T { ret x; }
+         fn library__map_get<T>(x: T, k: i64) -> T { ret x; }
          fn measure<T>(t: Tree<T>) dec t {
              ghost let m: Map<i64, bool> = map_put(map_empty(), 1, true);
-             assert(std_collections__map_get(m, 1));
+             assert(map_get(m, 1));
          }
          fn f(t: Tree<bool>) -> bool {
              measure(t);
-             ret std_collections__map_get(true, 1);
+             ret library__map_get(true, 1);
          }",
     );
-    p.functions[0].crate_name = "std-collections".into();
-    let p = check(&p);
     let f = func(&p, "measure__bool");
     assert_eq!(f.decreases.as_ref().unwrap().to_source(), "t");
     let StmtKind::Expr(e) = &f.body[1].kind else {
         panic!()
     };
     assert_eq!(e.to_source(), "assert(map_get(m, 1))");
-    func(&p, "std_collections__map_get__bool");
+    func(&p, "library__map_get__bool");
     let hir = word_hir::build_hir(&p);
     hir.validate_structure(&p).unwrap();
     hir.validate_complete().unwrap();
+}
+
+fn validate_proof_hir(p: &Program) {
+    let hir = word_hir::build_hir(p);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_structure(p).unwrap();
+    hir.validate_complete().unwrap();
+}
+
+#[test]
+fn proof_models_specialize_without_runtime_dependencies() {
+    let src = "
+        struct Row<T> { data: [T; 2] }
+        struct Storage<T> { count: i64 }
+            model items: Seq<Row<T>> = trusted_model(count)
+        struct Window<T> { buf: Storage<T> }
+            model contents: Seq<Row<T>> = buf.items
+            model len: i64 = seq_len(contents)
+            inv valid(len)
+        ghost fn valid<T>(v: T) -> bool { ret v == v; }
+        ghost fn head<T>(s: Seq<T>) -> T { ret seq_get(s, 0); }
+        impl<T> Window<T> {
+            ghost fn first(view self) -> T { ret self[0].data[0]; }
+        }
+        fn inspect<T>(view w: Window<T>)
+            req valid(w.len)
+            ens valid(old(w)[0].data[0])
+            ens valid(head(w.contents).data[0])
+            ens valid(w[0].data.len)
+        {
+            assert(valid(w.first()));
+            assert(valid(seq_get(seq_view(w), 0).data[0]));
+        }
+        fn run(view w: Window<bool>) { inspect(w); }";
+    let p = mono(src);
+    let window = p.structs.iter().find(|s| s.name == "Window__bool").unwrap();
+    assert_eq!(window.fields.len(), 1);
+    assert_eq!(window.models[0].ty.display(), "Seq<Row__bool>");
+    assert!(!window.models[0].is_ghost);
+    assert_eq!(window.invariants[0].to_source(), "valid__i64(len)");
+    assert!(struct_names(&p).contains(&"Row__bool"));
+    for name in ["valid__i64", "valid__bool", "head__Row__bool"] {
+        let f = func(&p, name);
+        assert!(f.is_ghost && !f.is_lemma);
+    }
+    validate_proof_hir(&p);
+    let runtime = emit(src, &["run"]).program;
+    assert_eq!(fn_names(&runtime), ["inspect__bool", "run"]);
+    assert!(!struct_names(&runtime).contains(&"Row__bool"));
+}
+
+#[test]
+fn ghost_assignments_use_target_types_and_keep_logical_calls() {
+    let src = "
+        enum Entry<T> { Vacant, Full(T) }
+        struct String { n: i64 }
+        struct Cell<T> { value: T }
+        struct Registry<T> { n: i64 }
+            ghost model items: Map<String, Cell<T>> = map_empty()
+        ghost fn same<T>(value: T) -> bool { ret value == value; }
+        impl<T> Registry<T> {
+            fn put(inout self, view key: String, value: Cell<T>)
+                ens trusted_model(map_len_spec(self.items) >= 0)
+            {
+                ghost let status: Entry<T> = Entry::Vacant;
+                ghost status = .Full(value.value);
+                ghost let history: Seq<Entry<T>> = seq_empty();
+                ghost history = seq_push(history, .Vacant);
+                ghost self.items = map_put_if_absent(self.items, key, value);
+                ghost self.items = map_update_at(self.items, key, value);
+                assert(same(map_get(self.items, key).value));
+                assert(same(map_value(self, key).value));
+                assert(same(map_len_spec(self.items)));
+                assert(self.items == self.items);
+                ghost let choice: Entry<T> = map_get(map_put_if_absent(map_empty(), key, .Vacant), key);
+                ghost let n: i64 = 0;
+                ghost n = n + 1;
+            }
+        }
+        fn run(inout r: Registry<bool>, view k: String, v: Cell<bool>) { r.put(k, v); }";
+    let p = mono(src);
+    let reg = p
+        .structs
+        .iter()
+        .find(|s| s.name == "Registry__bool")
+        .unwrap();
+    assert_eq!(reg.models[0].ty.display(), "Map<String, Cell__bool>");
+    assert!(reg.models[0].is_ghost);
+    let put = p
+        .functions
+        .iter()
+        .find(|f| f.method_name.as_deref() == Some("put"))
+        .unwrap();
+    for (index, target) in [
+        (1, "status"),
+        (3, "history"),
+        (4, "self.items"),
+        (5, "self.items"),
+    ] {
+        let StmtKind::GhostLet {
+            name,
+            update: true,
+            ty: Type::Infer,
+            value,
+        } = &put.body[index].kind
+        else {
+            panic!("missing update")
+        };
+        assert_eq!(name, target);
+        if index < 4 {
+            assert!(
+                value.to_source().contains("Entry__bool::"),
+                "{}",
+                value.to_source()
+            );
+        }
+    }
+    func(&p, "same__bool");
+    func(&p, "same__i64");
+    validate_proof_hir(&p);
+}
+
+#[test]
+fn contract_match_preserves_the_specialized_payload_and_false_arm() {
+    let p = mono(
+        "
+        enum Outcome<T,E> { Ok(T), Err(E) }
+        ghost fn valid<T>(n: T) -> bool { ret n == n; }
+        fn copy<T>(x: Outcome<T, i64>) -> Outcome<T, i64>
+            ens match ret { Outcome::Ok(n) => valid(n), Outcome::Err(_) => false }
+        { ret x; }
+        fn run(x: Outcome<bool, i64>) { copy(x); }",
+    );
+    let ExprKind::MatchExpr { arms, .. } = &func(&p, "copy__bool").ensures[0].kind else {
+        panic!()
+    };
+    validate_proof_hir(&p);
+    assert_eq!(arms.len(), 2);
+    assert!(
+        matches!(&arms[0].pattern.as_ref().unwrap().kind, ExprKind::EnumVariant { enum_name, .. } if enum_name == "Outcome__bool__i64")
+    );
+    assert!(
+        matches!(&arms[0].body[0].kind, StmtKind::Expr(e) if e.to_source() == "valid__bool(n)")
+    );
+    assert!(
+        matches!(&arms[1].body[0].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Bool(false)))
+    );
+}
+
+#[test]
+fn specialized_proof_statements_do_not_emit_their_arguments() {
+    let src = "
+        fn identity<T>(v: T) -> T { ret v; }
+        pub ghost fn observe<T>(v: T) -> bool { ret v == v; }
+        lemma fn justify<T>(v: T) { assert(observe(v)); }
+        fn main() { justify(identity(true)); }";
+    assert_eq!(
+        fn_names(&mono(src)),
+        ["identity__bool", "observe__bool", "justify__bool", "main"]
+    );
+    assert_eq!(fn_names(&emit(src, &["main"]).program), ["main"]);
+    assert!(crate::public_instances(&mono(src)).unwrap().is_empty());
+}
+
+#[test]
+fn projections_require_one_declared_collection() {
+    for models in [
+        "",
+        ", ghost left: Seq<T> = seq_empty(), ghost right: Seq<T> = seq_empty()",
+    ] {
+        fail(
+            &format!(
+                "struct Vec<T> {{ x: T{models} }} fn read(view v: Vec<bool>) req vec_at(v, 0) {{}}"
+            ),
+            "E_PROOF_TYPE",
+        );
+    }
+}
+
+#[test]
+fn plain_proof_reads_and_matches_stay_in_their_original_context() {
+    let src = "
+        struct Block { data: [bool; 2] }
+        struct Tape { n: i64, ghost rows: Seq<Block> = seq_empty() }
+        enum Flag { Value(bool), Empty }
+        ghost fn first(view tape: Tape) -> bool { ret tape[0].data[0]; }
+        fn test(view tape: Tape, flag: Flag)
+            req tape[0].data[0]
+        {
+            ghost let ok: bool = tape[0].data[0];
+            ghost ok = first(tape);
+            assert(match flag { Flag::Value(b) => b == ok, Flag::Empty => false });
+        }";
+    let p = mono(src);
+    let f = func(&p, "test");
+    assert_eq!(f.requires[0].to_source(), "vec_at(tape, 0).data[0]");
+    assert_eq!(f.body.len(), 3);
+    assert!(matches!(
+        &f.body[1].kind,
+        StmtKind::GhostLet {
+            update: true,
+            ty: Type::Infer,
+            ..
+        }
+    ));
+    let StmtKind::Expr(expr) = &f.body[2].kind else {
+        panic!()
+    };
+    assert!(
+        matches!(&expr.kind, ExprKind::Call { args, .. } if matches!(args[0].kind, ExprKind::MatchExpr { .. }))
+    );
+    assert_eq!(fn_names(&emit(src, &["test"]).program), ["test"]);
+    validate_proof_hir(&p);
+}
+
+#[test]
+fn invalid_runtime_accessors_cannot_shadow_proof_operations() {
+    fail(
+        "fn map_get<T>(x: T, i: i64) -> T { ret x; }
+          fn check() { ghost let m: Map<i64, bool> = map_empty(); assert(map_get(m, 0)); }",
+        "E_PROOF_PURITY",
+    );
+    fail(
+        "struct Buffer<T> { ghost items: Seq<T> = seq_empty() }
+          fn vec_at<T>(view xs: Buffer<T>, i: i64) -> bool { ret true; }
+          fn check(view xs: Buffer<bool>) req xs[0] {}",
+        "E_PROOF_PURITY",
+    );
+}
+
+#[test]
+fn concrete_wrapper_runtime_and_proof_indexing_are_distinct() {
+    let p = mono(
+        "
+        struct Tape { flag: bool, ghost data: Seq<bool> = seq_empty() }
+        impl Tape {
+            pub fn get(view self, i: i64) -> bool { ret self.flag; }
+        }
+        fn test(view tape: Tape) -> bool
+            ens ret == tape[0]
+        { ret tape[0]; }",
+    );
+    let test = func(&p, "test");
+    assert_eq!(test.ensures[0].to_source(), "(ret == vec_at(tape, 0))");
+    let get = p
+        .functions
+        .iter()
+        .find(|f| f.method_name.as_deref() == Some("get"))
+        .unwrap();
+    assert!(
+        matches!(&test.body[0].kind, StmtKind::Return(e) if matches!(&e.kind, ExprKind::Call {callee, ..} if callee == &get.name))
+    );
+    validate_proof_hir(&p);
 }

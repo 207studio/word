@@ -159,20 +159,6 @@ impl<'a> UnitCx<'_, 'a> {
         ty
     }
 
-    pub(crate) fn reject_opaque_element_mutation(&mut self, f: &FnDecl, arg: &Expr) {
-        if matches!(arg.kind, ExprKind::FieldAccess(..)) && self.has_invariants() {
-            self.intrinsic_error(
-                f,
-                "E_TYPE_INV",
-                &arg.span,
-                format!(
-                    "cannot track type invariants through `inout {}`",
-                    arg.to_source()
-                ),
-            );
-        }
-    }
-
     fn prove_arg(
         &mut self,
         f: &FnDecl,

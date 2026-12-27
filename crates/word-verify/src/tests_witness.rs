@@ -601,7 +601,7 @@ fn loop_exit_models_do_not_blame_callee_contracts() {
         ret i;
     }";
     assert!(verify(counted).is_empty());
-    let weak = "fn count() -> i64 ens ret == 1 {
+    let assigned = "fn count() -> i64 ens ret == 1 {
         let i = 0;
         let j = 0;
         while j < 1 inv 0 <= j && j <= 1 && j <= i inv 0 <= i && i <= 2 dec 1 - j {
@@ -610,7 +610,9 @@ fn loop_exit_models_do_not_blame_callee_contracts() {
         }
         ret i;
     }";
-    let errors = verify(weak);
+    assert!(verify(assigned).is_empty());
+    let weak = assigned.replace("i = 1;", "i = 1 + j % 2;");
+    let errors = verify(&weak);
     assert_eq!(errors.len(), 1, "{errors:?}");
     let d = &errors[0];
     assert_eq!(d.code, "E_POSTCOND_FAIL");

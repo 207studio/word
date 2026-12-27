@@ -208,7 +208,7 @@ fn checked_div_floor(a: i128, b: i128) -> Option<i128> {
 }
 
 /// Propositional formula over QF_LIA (Quantifier-Free Linear Integer Arithmetic)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Formula {
     True,
     False,

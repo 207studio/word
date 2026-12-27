@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::LinExpr;
 
-use crate::array_ssa::{element_key, flat_element, written_marker};
+use crate::array_ssa::{flat_element, written_marker};
 use crate::call::CallCx;
 use crate::call_user::UserCall;
 use crate::cap::fn_canonical_key;
 use crate::hir_view::Callee;
+use crate::quantified::cells;
 use crate::state::VerifyState;
 use crate::summary::{field_path, paths_overlap, place_root_var};
 use crate::UnitCx;
@@ -18,6 +19,13 @@ pub(crate) struct ParamWrites {
 }
 
 pub(crate) type WriteTable = BTreeMap<String, ParamWrites>;
+
+pub(crate) struct CellWriteback<'a> {
+    key: String,
+    before: String,
+    index: LinExpr,
+    param: &'a str,
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Touch {
@@ -505,6 +513,27 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn bind_argument_cells(
+        &self,
+        st: &VerifyState,
+        param: &Param,
+        arg: &Expr,
+        subst: &mut HashMap<String, LinExpr>,
+    ) {
+        let Some(path) = field_path(arg) else {
+            return;
+        };
+        let prefix = format!("{path}.");
+        for (key, version) in &st.ssa_map {
+            if let Some(suffix) = key
+                .strip_prefix(&prefix)
+                .filter(|_| key.ends_with(".$cells"))
+            {
+                subst.insert(format!("{}.{suffix}", param.name), LinExpr::var(version));
+            }
+        }
+    }
+
     pub(crate) fn pass_array_args(
         &self,
         call: &UserCall<'_>,
@@ -512,32 +541,78 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &mut HashMap<String, LinExpr>,
     ) {
         let CallCx {
-            args, arg_infos, ..
+            f, args, arg_infos, ..
         } = *call.cx;
-        for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
-            if matches!(param.ty, Type::Slice(_)) {
-                if let ExprKind::Var(name) = &arg.kind {
-                    if let Some(cells) = st.ssa_map.get(&crate::quantified::cells(name)) {
-                        subst.insert(crate::quantified::cells(&param.name), LinExpr::var(cells));
+        for (at, ((param, arg), info)) in
+            call.sig.params.iter().zip(args).zip(arg_infos).enumerate()
+        {
+            if scalar(&param.ty) {
+                continue;
+            }
+            if self.copies_aggregate(param.ownership, &param.ty) {
+                if let Some(root) = place_root_var(arg) {
+                    let mut later = BTreeSet::new();
+                    for value in &args[at + 1..] {
+                        self.collect_expr_mutated_structs(f, value, None, &mut later);
+                    }
+                    if later.iter().any(|key| paths_overlap(root, key)) {
+                        continue;
                     }
                 }
             }
-            let elements = match &arg.kind {
-                ExprKind::Var(name) => st.array_elements(name),
-                ExprKind::ArrayLit(_)
-                | ExprKind::ArrayRepeat(..)
-                | ExprKind::ArrayRepeatConst(..) => {
-                    arg_infos.get(at).and_then(|info| info.elements.clone())
+            self.bind_argument_cells(st, param, arg, subst);
+            if matches!(&param.ty,Type::Slice(t) if **t==Type::U8) {
+                if let Some(id) = self.byte_cells(arg) {
+                    subst.insert(cells(&param.name), LinExpr::var(id));
                 }
-                _ => None,
-            };
-            let Some(elements) = elements else { continue };
-            for (k, (lin, _)) in elements.iter().enumerate() {
-                if let Some(lin) = lin {
-                    subst.insert(element_key(&param.name, k), lin.clone());
+            }
+            if matches!(
+                arg.kind,
+                ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat(..) | ExprKind::ArrayRepeatConst(..)
+            ) {
+                if let Some(id) = self.literal_cells(info) {
+                    subst.insert(cells(&param.name), LinExpr::var(id));
                 }
             }
         }
+    }
+
+    fn may_write_argument(&self, call: &UserCall<'_>, at: usize, p: &Param) -> bool {
+        p.ownership == Ownership::Inout
+            || (!scalar(&p.ty)
+                && self.writes_position(&self.param_writes, call.cx.target, call.sig, at))
+    }
+
+    pub(crate) fn cell_writeback<'call>(
+        &self,
+        call: &UserCall<'call>,
+        st: &VerifyState,
+    ) -> Option<CellWriteback<'call>> {
+        if call.sig.ret_ownership != Ownership::Copy || call.sig.effects.iter().any(|e| e == "mem")
+        {
+            return None;
+        }
+        let mut writes = call
+            .sig
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| self.may_write_argument(call, *i, p));
+        let (at, p) = writes.next()?;
+        if writes.next().is_some() || p.ownership != Ownership::Inout || !flat_element(&p.ty) {
+            return None;
+        }
+        let ExprKind::Index(base, _) = &call.cx.args.get(at)?.kind else {
+            return None;
+        };
+        let path = field_path(base)?;
+        let index = call.cx.arg_infos.get(at)?.index_value.clone()?;
+        Some(CellWriteback {
+            key: cells(&path),
+            before: self.array_snapshot(st, &path)?,
+            index,
+            param: &p.name,
+        })
     }
 
     pub(crate) fn havoc_written_arrays(
@@ -545,52 +620,40 @@ impl<'a> UnitCx<'_, 'a> {
         call: &UserCall<'_>,
         st: &mut VerifyState,
         subst: &mut HashMap<String, LinExpr>,
+        cell: Option<CellWriteback<'_>>,
     ) {
-        let CallCx { args, target, .. } = *call.cx;
-        let table = &self.param_writes;
-        if call.sig.params.iter().enumerate().any(|(at, p)| {
-            p.ownership == Ownership::Inout
-                || (!scalar(&p.ty) && self.writes_position(table, target, call.sig, at))
-        }) || call.sig.effects.iter().any(|e| e == "mem")
+        let CallCx { args, .. } = *call.cx;
+        let writes = |at, p: &Param| self.may_write_argument(call, at, p);
+        if !call
+            .sig
+            .params
+            .iter()
+            .enumerate()
+            .any(|(at, p)| writes(at, p))
+            && !call.sig.effects.iter().any(|e| e == "mem")
         {
-            self.invalidate_cells(st);
-            for (p, arg) in call.sig.params.iter().zip(args) {
-                let key = crate::quantified::cells(&p.name);
-                subst.remove(&key);
-                if let (Type::Slice(_), ExprKind::Var(name)) = (&p.ty, &arg.kind) {
-                    if let Some(array) = st.ssa_map.get(&crate::quantified::cells(name)) {
-                        subst.insert(key, LinExpr::var(array));
-                    }
-                }
+            return;
+        }
+        self.invalidate_cells(st);
+        for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
+            if let Some(root) = place_root_var(arg).filter(|_| writes(at, param)) {
+                self.havoc_aliases(st, root);
+                self.havoc_array(st, root);
             }
         }
-        for (at, (param, arg)) in call.sig.params.iter().zip(args).enumerate() {
-            let inout = param.ownership == Ownership::Inout;
-            let writes =
-                inout || (!scalar(&param.ty) && self.writes_position(table, target, call.sig, at));
-            let Some(root) = place_root_var(arg).filter(|_| writes) else {
-                continue;
-            };
-            if st.array_slice_aliases.contains_key(root) {
-                self.havoc_aliases(st, root);
+        if let Some(cell) = cell {
+            if let Some(value) = subst.get(cell.param) {
+                let next = self.store(&cell.before, cell.index, value.clone());
+                st.bind_ssa(cell.key, next);
             }
-            if st.tracked(root).is_none() {
+        }
+        for (param, arg) in call.sig.params.iter().zip(args) {
+            if scalar(&param.ty) || self.copies_aggregate(param.ownership, &param.ty) {
                 continue;
             }
-            self.havoc_array(st, root);
-            if !inout || !matches!(arg.kind, ExprKind::Var(_)) {
-                continue;
-            }
-            for (k, (lin, _)) in st
-                .array_elements(root)
-                .iter()
-                .flat_map(|e| e.iter())
-                .enumerate()
-            {
-                if let Some(lin) = lin {
-                    subst.insert(element_key(&param.name, k), lin.clone());
-                }
-            }
+            let prefix = format!("{}.", param.name);
+            subst.retain(|key, _| !(key.starts_with(&prefix) && key.ends_with(".$cells")));
+            self.bind_argument_cells(st, param, arg, subst);
         }
     }
 

@@ -204,7 +204,18 @@ impl<'a> UnitCx<'_, 'a> {
             _ => None,
         } {
             let writable = param.ownership != Ownership::View;
-            let writes_back = writable && !self.copies_aggregate(param.ownership, p_ty);
+            let readonly_value = param.ownership == Ownership::Own
+                && matches!(call.cx.target, crate::hir_view::Callee::Direct(_))
+                && self.equality_fields(&f.crate_name, p_ty).is_some()
+                && self
+                    .view
+                    .program
+                    .summaries
+                    .by_key
+                    .get(call.callee_key)
+                    .is_some_and(|summary| !summary.mutates_params.contains(&i));
+            let writes_back =
+                writable && !self.copies_aggregate(param.ownership, p_ty) && !readonly_value;
             let decl = self.types.struct_decl(&f.crate_name, &sname);
             let arg_has_view = arg_infos[i].is_view
                 || arg_infos[i].ro_struct_fields.iter().any(|field| {
@@ -281,18 +292,21 @@ impl<'a> UnitCx<'_, 'a> {
                     lit_fields,
                     &mut fx.subst,
                 );
+                for (path, ssa) in &arg_infos[i].struct_field_ssas {
+                    fx.subst
+                        .insert(format!("{}.{path}", param.name), LinExpr::var(ssa));
+                }
                 st.bind_float_fields(&param.name, &arg_infos[i].struct_field_ssas, &mut fx.subst);
                 if writes_back {
                     fx.mutated_container_args
                         .push((None, i, p_ty.clone(), arg.span, false));
                 }
-            } else if writes_back {
-                let key = place_root_var(arg).map(str::to_string);
-                fx.mutated_container_args
-                    .push((key, i, p_ty.clone(), arg.span, true));
-            } else if !arg_infos[i].struct_field_ssas.is_empty()
-                && self.equality_fields(&f.crate_name, p_ty).is_some()
-            {
+            } else {
+                if writes_back {
+                    let key = place_root_var(arg).map(str::to_string);
+                    fx.mutated_container_args
+                        .push((key, i, p_ty.clone(), arg.span, true));
+                }
                 for (path, ssa) in &arg_infos[i].struct_field_ssas {
                     fx.subst
                         .insert(format!("{}.{path}", param.name), LinExpr::var(ssa));

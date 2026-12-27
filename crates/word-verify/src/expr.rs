@@ -225,11 +225,11 @@ impl<'a> UnitCx<'_, 'a> {
                 ) {
                     let subst = HashMap::new();
                     if is_spec_collection_call(callee) || crate::content::access(expr).is_some() {
-                        if self.proof_arithmetic(expr, st, &subst).is_none() {
+                        if self.checked_proof_arguments(expr, st, &subst).is_none() {
                             self.push_undecidable(f, expr);
                             return ExprInfo::none();
                         }
-                        if callee == "perm"
+                        if matches!(callee.as_str(), "perm" | "same_value")
                             || crate::content::is_membership(expr)
                             || self.boolean_content(expr, st, &subst)
                         {
@@ -312,6 +312,11 @@ impl<'a> UnitCx<'_, 'a> {
                         Some(format!("{} live", root)),
                         format!("do not reference '{}' after consuming/moving it", root),
                     );
+                }
+            }
+            if field == "len" {
+                if let Some(Type::Array(_, n)) = self.place_type(st, base) {
+                    return ExprInfo::with_lin(LinExpr::constant(n as i128), Type::I64);
                 }
             }
             let root_is_view = field_root(expr)
@@ -878,7 +883,10 @@ impl<'a> UnitCx<'_, 'a> {
                     if tracked.is_some_and(|(n, _)| self.symbolic_write(st, n)) {
                         self.link_read(st, arr_expr, index.as_ref(), &loaded);
                     }
-                    return loaded;
+                    return ExprInfo {
+                        index_value: index,
+                        ..loaded
+                    };
                 }
                 if let (ExprKind::Var(name), Some(at)) = (
                     &arr_expr.kind,
@@ -904,7 +912,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                 }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "elem");
-                if tracked.is_some() {
+                if in_bounds {
                     self.link_read(st, arr_expr, index.as_ref(), &loaded);
                 }
                 if let (Some((name, _)), Some(lin)) = (tracked, &loaded.lin) {
@@ -914,11 +922,14 @@ impl<'a> UnitCx<'_, 'a> {
                     f,
                     st,
                     arr_expr,
-                    index,
+                    index.clone(),
                     LinExpr::constant(n as i128),
                     &loaded,
                 );
-                loaded
+                ExprInfo {
+                    index_value: index,
+                    ..loaded
+                }
             }
             Some(Type::Slice(elem_ty)) => {
                 if arr_info.is_freed_slice {

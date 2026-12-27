@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use word_ast::ast::{ConstDecl, Program};
@@ -28,6 +28,7 @@ use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::PkgError;
 
 pub(super) struct Globals {
+    lemmas: BTreeSet<String>,
     pub(super) const_values: BTreeMap<String, i128>,
     pub(super) type_vis: TypeVis,
     pub(super) const_vis: SymVis,
@@ -52,6 +53,8 @@ impl<'a> CrateScope<'a> {
         'a: 'b,
     {
         ResolveCtx {
+            proof: false,
+            lemmas: &self.globals.lemmas,
             spec: self.spec,
             scope: &self.file_scopes[file_idx],
             file_scopes: self.file_scopes,
@@ -185,6 +188,13 @@ impl<'g> Workspace<'g> {
         })?;
         let (decls, mut local_symbols) =
             collect_declarations(spec, self.graph, &self.source_map, parsed_files)?;
+        self.globals.lemmas.extend(
+            decls
+                .fns
+                .iter()
+                .filter(|(_, f)| f.is_lemma)
+                .map(|(_, f)| local_symbols.symbol_name(spec, &f.name)),
+        );
 
         let type_arity: BTreeMap<String, usize> = decls
             .structs
@@ -403,6 +413,7 @@ fn seed_global_visibility(
         }
     }
     Ok(Globals {
+        lemmas: BTreeSet::new(),
         const_values: BTreeMap::new(),
         type_vis: global_type_vis,
         const_vis: global_const_vis,

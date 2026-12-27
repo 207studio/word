@@ -30,7 +30,7 @@ pub fn public_instances(program: &Program) -> Result<std::collections::BTreeSet<
         functions: program
             .functions
             .iter()
-            .filter(|f| !f.is_lemma && f.mono_origin.is_none() && f.type_params.is_empty())
+            .filter(|f| !f.is_proof() && f.mono_origin.is_none() && f.type_params.is_empty())
             .map(|f| word_hir::canonical_key(&f.crate_name, &f.name))
             .collect(),
         ..Default::default()
@@ -40,7 +40,7 @@ pub fn public_instances(program: &Program) -> Result<std::collections::BTreeSet<
         .program
         .functions
         .into_iter()
-        .filter(|f| f.is_pub && f.mono_origin.is_some() && !f.is_lemma)
+        .filter(|f| f.is_pub && f.mono_origin.is_some() && !f.is_proof())
         .map(|f| word_hir::canonical_key(&f.crate_name, &f.name))
         .collect())
 }

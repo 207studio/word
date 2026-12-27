@@ -1254,10 +1254,18 @@ pub fn hash_bytes(view s: Slice<u8>) -> i64
     ret h;
 }
 
+fn mix_u64(x: u64) -> u64 {
+    let mix1: u64 = 13787848793156543929;
+    let mix2: u64 = 10723151780598845931;
+    let z = wrapping_mul(x ^ (x >> 30), mix1);
+    z = wrapping_mul(z ^ (z >> 27), mix2);
+    ret z ^ (z >> 31);
+}
+
 pub fn hash_i64(x: i64) -> i64
 {
-    let h = wrapping_mul(x, -7046029254386353131);
-    ret wrapping_add(h, h >> 32);
+    let h = bits_i64_to_u64(x);
+    ret bits_u64_to_i64(mix_u64(h));
 }
 
 pub opaque struct Rng {
@@ -1270,13 +1278,8 @@ pub fn rng_new(seed: u64) -> Rng {
 
 pub fn rng_next_u64(inout rng: Rng) -> u64 {
     let gamma: u64 = 11400714819323198485;
-    let mix1: u64 = 13787848793156543929;
-    let mix2: u64 = 10723151780598845931;
     rng.state = wrapping_add(rng.state, gamma);
-    let z = rng.state;
-    z = wrapping_mul(z ^ (z >> 30), mix1);
-    z = wrapping_mul(z ^ (z >> 27), mix2);
-    ret z ^ (z >> 31);
+    ret mix_u64(rng.state);
 }
 
 impl Rng {

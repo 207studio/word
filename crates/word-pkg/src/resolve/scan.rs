@@ -66,6 +66,8 @@ pub(super) fn scan_top_level_symbols(tokens: &[Token], catalog: &mut RawCatalog)
 
         if matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "opaque")
             && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::Struct)
+            || matches!(&tokens[i].kind, TokenKind::Ident(s) if s == "lemma" || s == "ghost")
+                && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::Fn)
         {
             i += 1;
         }

@@ -479,7 +479,8 @@ impl<'a> Solver<'a> {
     pub(crate) fn solved(&self, pattern: &HirTy) -> bool {
         match pattern {
             HirTy::TypeParam(p) => !self.params.contains(p) || self.found.contains_key(p),
-            HirTy::Array(e, _) | HirTy::Slice(e) => self.solved(e),
+            HirTy::Array(e, _) | HirTy::Slice(e) | HirTy::Seq(e) => self.solved(e),
+            HirTy::Map(k, v) => self.solved(k) && self.solved(v),
             HirTy::Struct(_, args) | HirTy::Enum(_, args) => args.iter().all(|a| self.solved(a)),
             _ => true,
         }
@@ -501,9 +502,13 @@ impl<'a> Solver<'a> {
                     self.found.insert(p.clone(), actual.clone());
                 }
             },
-            (HirTy::Array(p, _), HirTy::Array(a, _)) | (HirTy::Slice(p), HirTy::Slice(a)) => {
-                self.unify(p, a)
+            (HirTy::Map(k, v), HirTy::Map(key, value)) => {
+                self.unify(k, key);
+                self.unify(v, value);
             }
+            (HirTy::Array(p, _), HirTy::Array(a, _))
+            | (HirTy::Slice(p), HirTy::Slice(a))
+            | (HirTy::Seq(p), HirTy::Seq(a)) => self.unify(p, a),
             (HirTy::Struct(p, pa), HirTy::Struct(a, aa))
             | (HirTy::Enum(p, pa), HirTy::Enum(a, aa))
                 if p == a =>

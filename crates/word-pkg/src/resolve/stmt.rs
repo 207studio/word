@@ -19,17 +19,17 @@ impl<'a> ResolveCtx<'a> {
         for stmt in stmts {
             let span = stmt.span;
             match &mut stmt.kind {
-                StmtKind::GhostLet { name, ty, value } => {
-                    match ty {
-                        Type::Generic { name, args } if matches!(name.as_str(), "Seq" | "Map") => {
-                            for arg in args {
-                                self.resolve_type(arg, span)?;
-                            }
-                        }
-                        _ => self.resolve_type(ty, span)?,
+                StmtKind::GhostLet {
+                    name,
+                    ty,
+                    value,
+                    update,
+                } => {
+                    self.in_proof().resolve_type(ty, span)?;
+                    self.in_proof().resolve_expr(value, bound_locals)?;
+                    if !*update {
+                        bound_locals.insert(name.clone());
                     }
-                    self.resolve_expr(value, bound_locals)?;
-                    bound_locals.insert(name.clone());
                 }
                 StmtKind::Let {
                     name,
@@ -113,10 +113,10 @@ impl<'a> ResolveCtx<'a> {
                     body,
                 } => {
                     for inv in invariants {
-                        self.resolve_expr(inv, bound_locals)?;
+                        self.in_proof().resolve_expr(inv, bound_locals)?;
                     }
                     if let Some(ref mut dec) = decreases {
-                        self.resolve_expr(dec, bound_locals)?;
+                        self.in_proof().resolve_expr(dec, bound_locals)?;
                     }
                     let mut test_locals = bound_locals.clone();
                     self.resolve_stmts(test_prefix, &mut test_locals)?;
@@ -179,7 +179,7 @@ impl<'a> ResolveCtx<'a> {
                 RefinementKind::Range => bound_locals,
                 RefinementKind::Predicate => &predicate_locals,
             };
-            self.resolve_expr_inner(term, locals, true)
+            self.in_proof().resolve_expr_inner(term, locals, true)
         })?;
         Ok(predicate_locals)
     }
@@ -402,9 +402,6 @@ impl<'a> ResolveCtx<'a> {
             }
         }
 
-        if callee == "map_get" {
-            return Ok(());
-        }
         Err(span_error(
             PkgErrorCode::UnresolvedSymbol,
             format!("unresolved function '{}'", callee),

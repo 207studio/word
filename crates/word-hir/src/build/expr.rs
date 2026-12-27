@@ -161,7 +161,7 @@ impl Builder<'_, '_> {
 
     pub(crate) fn condition(&mut self, e: &Expr) -> HirExpr {
         let value = self.expr(e, Some(&HirTy::Bool));
-        if self.site == super::proof::Site::Proof || self.proof_term(&value) {
+        if self.site != super::proof::Site::Runtime {
             self.require_type(&value, &HirTy::Bool);
         }
         value
@@ -169,7 +169,9 @@ impl Builder<'_, '_> {
 
     fn var(&mut self, name: &str, e: &Expr) -> Typed {
         let (res, ty) = self.resolve_var(name).unwrap_or_else(|| {
-            self.error("E_HIR_NAME", e.span, format!("undefined name `{}`", name));
+            if self.site == super::proof::Site::Runtime {
+                self.error("E_HIR_NAME", e.span, format!("undefined name `{}`", name));
+            }
             (HirVarRef::Unresolved, typeck::unknown(name))
         });
         (
@@ -278,6 +280,14 @@ impl Builder<'_, '_> {
         want: Option<&HirTy>,
     ) -> (HirExpr, Option<HirExpr>) {
         match link {
+            Some(link)
+                if self.site != super::proof::Site::Runtime
+                    && matches!(link.op, BinOp::Eq | BinOp::Ne)
+                    && super::collections::open_empty(leaf) =>
+            {
+                let rhs = self.expr(link.rhs, None);
+                (self.expr(leaf, Some(&rhs.ty)), Some(rhs))
+            }
             Some(link) if is_contextual_variant(leaf) && !is_contextual_variant(link.rhs) => {
                 let rhs = self.expr(link.rhs, None);
                 (self.expr(leaf, Some(&rhs.ty)), Some(rhs))
@@ -308,12 +318,26 @@ impl Builder<'_, '_> {
 
     fn field_access(&mut self, base: &Expr, field: &str, e: &Expr) -> Typed {
         let value = self.boxed(base, None);
-        let ty = self.env.field_ty(&value.ty, field).unwrap_or_else(|| {
-            if !typeck::is_unknown(&value.ty) {
-                self.error("E_HIR_FIELD", e.span, format!("unknown field `{}`", field));
-            }
-            typeck::unknown(field)
-        });
+        self.check_model_access(&value.ty, field, e.span);
+        let ty = self
+            .env
+            .field_ty(&value.ty, field)
+            .or_else(|| {
+                let mut fields = self.instances.iter().map(|subst| {
+                    self.env
+                        .field_ty(&typeck::substitute(&value.ty, subst), field)
+                });
+                let first = fields.next()??;
+                fields
+                    .all(|ty| ty.as_ref() == Some(&first))
+                    .then_some(first)
+            })
+            .unwrap_or_else(|| {
+                if !typeck::is_unknown(&value.ty) {
+                    self.error("E_HIR_FIELD", e.span, format!("unknown field `{}`", field));
+                }
+                typeck::unknown(field)
+            });
         (HirExprKind::FieldAccess(value, field.to_string()), ty)
     }
 

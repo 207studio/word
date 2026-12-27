@@ -113,12 +113,14 @@ impl Parser {
                 false
             };
 
-            if self.peek_contextual("lemma") {
+            let is_ghost = self.peek_contextual("ghost");
+            if is_ghost || self.peek_contextual("lemma") {
                 let span = self.advance().span;
-                let mut lemma = self.parse_fn(is_pub)?;
-                lemma.span = span;
-                lemma.is_lemma = true;
-                functions.push(lemma);
+                let mut proof = self.parse_fn(is_pub, true)?;
+                proof.span = span;
+                proof.is_lemma = !is_ghost;
+                proof.is_ghost = is_ghost;
+                functions.push(proof);
                 continue;
             }
             if self.peek_contextual("extern") {
@@ -209,7 +211,7 @@ impl Parser {
                     }
                     type_aliases.push(alias);
                 }
-                TokenKind::Fn => functions.push(self.parse_fn(is_pub)?),
+                TokenKind::Fn => functions.push(self.parse_fn(is_pub, false)?),
                 _ => {
                     let t = self.peek();
                     if is_pub {
@@ -310,6 +312,59 @@ impl Parser {
         })
     }
 
+    fn parse_model_field(&mut self, is_ghost: bool) -> Result<ModelField, String> {
+        let is_key = !is_ghost
+            && self.peek_contextual("key")
+            && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Ident(_)));
+        if is_key {
+            self.advance();
+        }
+        let (name, span) = self.expect_ident()?;
+        reject_reserved_ident(&name, span)?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_proof_type("struct model field")?;
+        let expr = if !is_ghost || self.peek().kind == TokenKind::Eq {
+            self.expect(TokenKind::Eq)?;
+            self.parse_expr_no_struct()?
+        } else {
+            let kind = match &ty {
+                Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map") => {
+                    ExprKind::Call {
+                        callee: if name == "Seq" {
+                            "seq_empty"
+                        } else {
+                            "map_empty"
+                        }
+                        .into(),
+                        args: Vec::new(),
+                        type_args: Vec::new(),
+                    }
+                }
+                Type::Bool => ExprKind::Bool(false),
+                t if t.is_integer() => ExprKind::Int(0),
+                t if t.is_float() => ExprKind::Float(0),
+                _ => {
+                    self.record_failure(span);
+                    return Err(format!(
+                        "line {}:{}: ghost field '{name}' of type {} requires an initializer",
+                        span.line,
+                        span.col,
+                        ty.display()
+                    ));
+                }
+            };
+            Expr { kind, span }
+        };
+        Ok(ModelField {
+            is_ghost,
+            is_key,
+            name,
+            ty,
+            expr,
+            span,
+        })
+    }
+
     fn parse_struct(&mut self, is_pub: bool, is_opaque: bool) -> Result<StructDecl, String> {
         let tok = self.expect(TokenKind::Struct)?;
         let (name, nspan) = self.expect_ident()?;
@@ -321,7 +376,21 @@ impl Parser {
         let mut defaults = Vec::new();
         let mut field_ranges = Vec::new();
         let mut view_fields = Vec::new();
+        let mut models = Vec::new();
+        let mut invariants = Vec::new();
         while self.peek().kind != TokenKind::RBrace {
+            if (self.peek_contextual("ghost") || self.peek_contextual("model"))
+                && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Ident(_)))
+            {
+                let is_ghost = self.peek_contextual("ghost");
+                self.advance();
+                models.push(self.parse_model_field(is_ghost)?);
+                if matches!(self.peek().kind, TokenKind::Comma | TokenKind::Semi) {
+                    self.advance();
+                    continue;
+                }
+                break;
+            }
             let (fname, fspan) = self.expect_ident()?;
             reject_reserved_ident(&fname, fspan)?;
             self.expect(TokenKind::Colon)?;
@@ -353,43 +422,24 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
-        let mut models = Vec::new();
-        let mut invariants = Vec::new();
         loop {
             if self.peek().kind == TokenKind::Inv {
-                let inv = self.advance();
-                if !is_opaque {
-                    self.record_failure(inv.span);
-                    return Err(format!(
-                        "line {}:{}: `inv` requires an `opaque struct`, '{}' is not opaque",
-                        inv.span.line, inv.span.col, name
-                    ));
-                }
+                self.advance();
                 invariants.push(self.parse_expr_no_struct()?);
-            } else if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "model") {
-                let mtok = self.advance();
-                if !is_opaque {
-                    self.record_failure(mtok.span);
-                    return Err(format!(
-                        "line {}:{}: `model` requires an `opaque struct`, '{}' is not opaque",
-                        mtok.span.line, mtok.span.col, name
-                    ));
+            } else if self.peek_contextual("model")
+                || (self.peek_contextual("ghost")
+                    && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Ident(s)) if s == "model"))
+            {
+                let is_ghost = self.peek_contextual("ghost");
+                if is_ghost {
+                    self.advance();
                 }
-                let (mname, mspan) = self.expect_ident()?;
-                reject_reserved_ident(&mname, mspan)?;
-                self.expect(TokenKind::Colon)?;
-                let mty = self.parse_unrefined_type("struct model field")?;
-                self.expect(TokenKind::Eq)?;
-                let mexpr = self.parse_expr_no_struct()?;
-                models.push(ModelField {
-                    name: mname,
-                    ty: mty,
-                    expr: mexpr,
-                    span: mspan,
-                });
+                self.advance();
+                models.push(self.parse_model_field(is_ghost)?);
             } else {
                 break;
             }
+            self.eat_optional_semi();
         }
         self.type_params.clear();
         Ok(StructDecl {
@@ -405,6 +455,7 @@ impl Parser {
             invariants,
             type_params,
             mono_origin: None,
+            instance_args: Vec::new(),
             span: tok.span,
         })
     }

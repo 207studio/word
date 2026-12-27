@@ -139,7 +139,7 @@ impl<'a> UnitCx<'_, 'a> {
             guard_writes,
         };
         let diverges = f.effects.iter().any(|e| e == "diverge");
-        let plan = if let Some(selected) = self.discovery.selected(&self.facts.path, st) {
+        let plan = if let Some(selected) = self.discovery.selected(self, &self.facts.path, st) {
             selected
         } else if crate::loop_replay::written_only() || guard_writes {
             Plan::default()
@@ -166,20 +166,15 @@ impl<'a> UnitCx<'_, 'a> {
         pinned: bool,
     ) -> Plan {
         let limit = self.discovery_limit();
-        let baseline = || {
-            if pinned {
-                Plan::default()
-            } else {
-                crate::loop_plan::counting_baseline(self, st, cond, &context.assigned)
-            }
-        };
-        if self.exhausted(limit) {
-            return baseline();
-        }
         let entry = st.isolated();
-        let mut plan = crate::loop_plan::generate(self, &entry, cond, body, &context.assigned);
-        if !pinned && plan.ranks.is_empty() {
-            return Plan::default();
+        let mut plan =
+            crate::loop_plan::generate(self, context.f, &entry, cond, body, &context.assigned);
+        if self.exhausted(limit) {
+            plan.discard_clauses();
+            if pinned {
+                plan.ranks.clear();
+            }
+            return plan;
         }
         plan.filter_entry(&self.discovery_context(limit), &entry);
         if pinned {
@@ -194,19 +189,47 @@ impl<'a> UnitCx<'_, 'a> {
             plan.ranks = ranks.get(rank).cloned().into_iter().collect();
             loop {
                 if self.exhausted(limit) {
-                    return baseline();
-                }
-                let mut trial = self.discovery_context(limit);
-                trial.check_loop(context, &mut st.isolated(), Rc::new(plan.clone()));
-                if trial.diagnostics.is_empty() && trial.rejected.is_empty() {
-                    self.discovery.accept_nested(trial.discovery);
+                    plan.discard_clauses();
                     return plan;
                 }
+                let mut trial = self.discovery_context(limit);
+                let candidate = Rc::new(plan.clone());
+                trial.discovery.observe(&candidate);
+                trial.check_loop(context, &mut st.isolated(), candidate);
                 if trial.rejected.is_empty() {
+                    if let Some(mut extended) = trial.discovery.extend_plan(&plan, &trial, &entry) {
+                        while !self.exhausted(limit) {
+                            let mut check = self.discovery_context(limit);
+                            check.discovery.reuse_nested(&trial.discovery);
+                            check.check_loop(
+                                context,
+                                &mut st.isolated(),
+                                Rc::new(extended.clone()),
+                            );
+                            if check.rejected.is_empty() {
+                                if check.diagnostics.is_empty() {
+                                    self.discovery.accept_nested(check.discovery);
+                                    return extended;
+                                }
+                                break;
+                            }
+                            if removals == crate::loop_plan::REMOVALS
+                                || !extended.prune_extension(&plan, &check.rejected)
+                            {
+                                break;
+                            }
+                            removals += 1;
+                        }
+                    }
+                    if trial.diagnostics.is_empty() {
+                        self.discovery.accept_nested(trial.discovery);
+                        return plan;
+                    }
                     break;
                 }
                 if removals == crate::loop_plan::REMOVALS {
-                    return baseline();
+                    plan.discard_clauses();
+                    return plan;
                 }
                 plan.prune(&trial.rejected);
                 removals += 1;
@@ -424,7 +447,7 @@ impl<'a> UnitCx<'_, 'a> {
             self.prescan_while_body_taint(f, [test_prefix, body], st, &resized, &mut body_st);
         }
 
-        plan.assume(&mut body_st);
+        plan.assume(self, &mut body_st);
         self.assume_loop_invariants(f, &mut body_st, invariants);
         let dec_before = decreases.and_then(|d| {
             let value = self.contract_measure_on(d, &mut body_st, &HashMap::new());
@@ -561,7 +584,9 @@ impl<'a> UnitCx<'_, 'a> {
                     );
                 }
                 self.unmodeled_assumption = true;
-                header
+                let mut joined = header;
+                self.check_exit_candidates(f, &plan, &mut false_exit, &mut joined, &stmt.span);
+                joined
             } else {
                 false_exit
             };
@@ -792,6 +817,7 @@ impl<'a> UnitCx<'_, 'a> {
             self.check_stored_range(f, st, name, span);
         }
         self.loop_audit_edge(f, &frame.audit, st, &frame.roots);
+        self.observe_sequences(&frame, st);
         self.check_candidates(f, st, &frame.plan, span, "E_LOOP_INV_PRESERVE");
         let measure = frame.measure.as_ref().map(|(expr, before)| {
             if !frame.guard_checked {
@@ -859,12 +885,7 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn havoc_assigned_set(&self, st: &mut VerifyState, assigned: &BTreeSet<String>) {
-        if assigned.iter().any(|v| {
-            marked_array(v).is_some()
-                || matches!(st.var_types.get(v), Some(Type::Array(..) | Type::Slice(_)))
-        }) {
-            self.invalidate_cells(st);
-        }
+        self.invalidate_assigned_cells(st, assigned);
         for v in assigned {
             if let Some(root) = marked_array(v) {
                 self.havoc_array(st, root);

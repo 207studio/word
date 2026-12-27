@@ -99,6 +99,30 @@ impl<'a> UnitCx<'_, 'a> {
         })
     }
 
+    fn masked_remainder(
+        &self,
+        st: &VerifyState,
+        ty: &Type,
+        operands: &[LinExpr],
+    ) -> Option<(LinExpr, LinExpr)> {
+        let [a, b] = operands else { return None };
+        let (x, mask) = a
+            .as_const()
+            .map(|m| (b, m))
+            .or_else(|| b.as_const().map(|m| (a, m)))?;
+        if !is_low_mask(mask) || mask >= ty.int_bounds()?.1 {
+            return None;
+        }
+        if ty.is_signed_int() {
+            self.prove(
+                &st.path_conds,
+                &Formula::ge(x.clone(), LinExpr::constant(0)),
+            )
+            .ok()?;
+        }
+        Some((x.clone(), LinExpr::constant(mask.checked_add(1)?)))
+    }
+
     fn simplify_bits(
         &self,
         st: &VerifyState,
@@ -194,10 +218,13 @@ impl<'a> UnitCx<'_, 'a> {
         ty: &Type,
         term: Option<Term>,
     ) -> String {
-        let name = st.fresh(base);
-        if let Some(term) = term {
+        let name = if let Some(term) = term {
+            let name = self.theory.borrow_mut().scalar();
             st.define(&name, term);
-        }
+            name
+        } else {
+            st.fresh(base)
+        };
         self.assume_range_for_type(st, ty, &name);
         name
     }
@@ -215,6 +242,14 @@ impl<'a> UnitCx<'_, 'a> {
             Some(Simplified::Operands(operands)) => Some(operands),
             None => None,
         };
+        if op == BinOp::BitAnd {
+            if let Some((n, d)) = operands
+                .as_deref()
+                .and_then(|o| self.masked_remainder(st, ty, o))
+            {
+                return self.quotient_value(st, ty, BinOp::Mod, n, d);
+            }
+        }
         let defined = match operands.as_deref() {
             Some([a, b]) => Some((a.clone(), b.clone())),
             _ => le.clone().zip(re.clone()),
@@ -442,7 +477,14 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 match self.simplify_bits(st, op, ty, Some(&a), Some(&b))? {
                     Simplified::Value(value) => return Some(value),
-                    Simplified::Operands(operands) => (operands, (a, b)),
+                    Simplified::Operands(operands) => {
+                        if op == BinOp::BitAnd {
+                            if let Some((n, d)) = self.masked_remainder(st, ty, &operands) {
+                                return self.theory_lin(st, ty, BinOp::Mod, n, d);
+                            }
+                        }
+                        (operands, (a, b))
+                    }
                 }
             }
             BinOp::Shl | BinOp::Shr => {

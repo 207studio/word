@@ -46,26 +46,36 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
+        if let Some(decl_fields) = self.ssa_fields(sname, type_args) {
             for (fname, fty, _) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
                 match &fty {
                     Type::Struct(sub) => {
                         self.havoc_struct_fields_generic_inner(st, &key, sub, &[], visiting);
                     }
-                    Type::Generic { name: sub, args } => {
+                    Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
                         self.havoc_struct_fields_generic_inner(st, &key, sub, args, visiting);
                     }
                     Type::Slice(_) => {
                         let len_key = format!("{}.len", key);
                         let lssa = st.fresh(&len_key);
+                        st.bind_ssa(
+                            crate::quantified::cells(&key),
+                            crate::quantified::cells(&lssa),
+                        );
                         st.bind_ssa(len_key.clone(), lssa.clone());
                         st.slice_len_keys.insert(len_key);
                         st.assume_slice_len_range(&lssa);
                     }
                     _ => {
                         let fssa = st.fresh(&key);
-                        st.bind_ssa(key, fssa.clone());
+                        st.bind_ssa(key.clone(), fssa.clone());
+                        if matches!(fty, Type::Array(..)) {
+                            st.bind_ssa(
+                                crate::quantified::cells(&key),
+                                crate::quantified::cells(&fssa),
+                            );
+                        }
                         self.assume_range_for_type(st, &fty, &fssa);
                     }
                 }
@@ -103,7 +113,7 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
+        if let Some(decl_fields) = self.ssa_fields(sname, type_args) {
             for (fname, fty, _) in decl_fields {
                 let key = format!("{}.{}", prefix, fname);
                 out.insert(key.clone());
@@ -111,7 +121,7 @@ impl<'a> UnitCx<'_, 'a> {
                     Type::Struct(sub) => {
                         self.collect_struct_field_keys_generic_inner(&key, sub, &[], out, visiting);
                     }
-                    Type::Generic { name: sub, args } => {
+                    Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
                         self.collect_struct_field_keys_generic_inner(
                             &key, sub, args, out, visiting,
                         );
@@ -173,7 +183,7 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         visiting.push(tkey);
-        if let Some(decl_fields) = self.struct_fields_substituted(sname, type_args) {
+        if let Some(decl_fields) = self.ssa_fields(sname, type_args) {
             for (fname, fty, _) in decl_fields {
                 let akey = format!("{}.{}", arg_prefix, fname);
                 let pkey = format!("{}.{}", param_prefix, fname);
@@ -191,7 +201,7 @@ impl<'a> UnitCx<'_, 'a> {
                             visiting,
                         );
                     }
-                    Type::Generic { name: sub, args } => {
+                    Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
                         self.havoc_struct_fields_with_subst_inner(
                             st,
                             &akey,
@@ -205,6 +215,9 @@ impl<'a> UnitCx<'_, 'a> {
                         let alen = format!("{}.len", akey);
                         let plen = format!("{}.len", pkey);
                         let lssa = st.fresh(&alen);
+                        let array = crate::quantified::cells(&lssa);
+                        st.bind_ssa(crate::quantified::cells(&akey), array.clone());
+                        ens_subst.insert(crate::quantified::cells(&pkey), LinExpr::var(array));
                         st.bind_ssa(alen.clone(), lssa.clone());
                         st.slice_len_keys.insert(alen);
                         st.assume_slice_len_range(&lssa);
@@ -212,7 +225,12 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                     _ => {
                         let fssa = st.fresh(&akey);
-                        st.bind_ssa(akey, fssa.clone());
+                        st.bind_ssa(akey.clone(), fssa.clone());
+                        if matches!(fty, Type::Array(..)) {
+                            let array = crate::quantified::cells(&fssa);
+                            st.bind_ssa(crate::quantified::cells(&akey), array.clone());
+                            ens_subst.insert(crate::quantified::cells(&pkey), LinExpr::var(array));
+                        }
                         self.assume_range_for_type(st, &fty, &fssa);
                         ens_subst.insert(pkey, LinExpr::var(&fssa));
                     }
@@ -278,7 +296,7 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         visiting.push(tkey);
-        if let Some(fields) = self.struct_fields_substituted(sname, type_args) {
+        if let Some(fields) = self.ssa_fields(sname, type_args) {
             for (fname, fty, _) in fields {
                 let from_key = format!("{}.{}", arg_prefix, fname);
                 let to_key = format!("{}.{}", param_prefix, fname);
@@ -296,7 +314,7 @@ impl<'a> UnitCx<'_, 'a> {
                             visiting,
                         );
                     }
-                    Type::Generic { name: sub, args } => {
+                    Type::Generic { name: sub, args } if self.structs.contains_key(sub) => {
                         self.bind_struct_arg_subst_inner(
                             st,
                             &from_key,
@@ -307,11 +325,21 @@ impl<'a> UnitCx<'_, 'a> {
                         );
                     }
                     Type::Slice(_) => {
+                        if let Some(array) = st.ssa_map.get(&crate::quantified::cells(&from_key)) {
+                            subst.insert(crate::quantified::cells(&to_key), LinExpr::var(array));
+                        }
                         let flen = format!("{}.len", from_key);
                         let tlen = format!("{}.len", to_key);
                         subst.insert(tlen, LinExpr::var(st.current_ssa(&flen)));
                     }
                     _ => {
+                        if matches!(fty, Type::Array(..)) {
+                            let key = crate::quantified::cells(&from_key);
+                            if let Some(array) = st.ssa_map.get(&key) {
+                                subst
+                                    .insert(crate::quantified::cells(&to_key), LinExpr::var(array));
+                            }
+                        }
                         subst.insert(to_key, LinExpr::var(st.current_ssa(&from_key)));
                     }
                 }

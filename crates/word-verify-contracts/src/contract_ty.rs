@@ -1,6 +1,42 @@
 use crate::{privacy::Privacy, subst_inv_ty, unify_inv_ty, Bindings, Contracts};
 use std::collections::HashMap;
 use word_ast::ast::*;
+
+impl Contracts<'_, '_> {
+    fn collection_ty(&self, owner: &str, ty: Type, kind: CollectionKind) -> Option<Type> {
+        if ty.collection_kind() == Some(kind) {
+            return Some(ty);
+        }
+        let (decl, map) = self.struct_instance(owner, &ty)?;
+        if decl.collection_kind()? != kind {
+            return None;
+        }
+        let model = decl
+            .models
+            .iter()
+            .find(|m| m.ty.collection_kind() == Some(kind))?;
+        Some(subst_inv_ty(&model.ty, &map))
+    }
+
+    fn read_ty<'e>(
+        &self,
+        owner: &str,
+        read: SpecRead,
+        args: &'e [Expr],
+        type_args: &[Type],
+        infer: impl FnOnce(&'e Expr) -> Option<Type>,
+    ) -> Option<Type> {
+        let ([], [base, _]) = (type_args, args) else {
+            return None;
+        };
+        let Some(ty) = infer(base) else {
+            return read.result(None);
+        };
+        let source = self.collection_ty(owner, ty, read.collection_kind())?;
+        read.result(Some(source))
+    }
+}
+
 impl Privacy<'_, '_> {
     pub(super) fn infer_contract_expr_ty(
         &self,
@@ -134,36 +170,29 @@ impl Privacy<'_, '_> {
                 type_args,
             } => {
                 let infer = |arg| self.infer_contract_expr_ty(f, st, ret_ty, v_ty, arg);
+                if let Some(read) = SpecRead::parse(callee) {
+                    return self.read_ty(&f.crate_name, read, args, type_args, infer);
+                }
                 match (callee.as_str(), args.as_slice()) {
-                    ("map_has" | "perm", [_, _]) => return Some(Type::Bool),
-                    ("seq_len", [_]) => return Some(Type::I64),
+                    ("perm" | "same_value", [_, _]) => return Some(Type::Bool),
+                    ("trusted_model", [_]) => return Some(Type::Bool),
+                    ("seq_len" | "map_len_spec", [_]) => return Some(Type::I64),
                     ("seq_view", [base] | [base, _]) => {
-                        let item = match infer(base)? {
-                            Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) => *t,
-                            Type::Generic { args, .. } if args.len() == 1 => {
-                                args.into_iter().next()?
+                        return match infer(base)? {
+                            Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) => {
+                                Some(Type::Generic {
+                                    name: "Seq".into(),
+                                    args: vec![*t],
+                                })
                             }
-                            _ => return None,
+                            ty => self.collection_ty(&f.crate_name, ty, CollectionKind::Vector),
                         };
-                        return Some(Type::Generic {
-                            name: "Seq".into(),
-                            args: vec![item],
-                        });
                     }
                     (
-                        "seq_push" | "seq_set" | "seq_swap" | "seq_pop" | "map_put" | "map_del",
+                        "seq_push" | "seq_set" | "seq_swap" | "seq_pop" | "map_put" | "map_del"
+                        | "map_put_if_absent" | "map_update_at",
                         [base, ..],
                     ) => return infer(base),
-                    ("map_get" | "map_value" | "seq_get", [base, _]) => {
-                        if let Some(Type::Generic { name, args }) = infer(base) {
-                            if callee == "map_value"
-                                || (callee == "map_get" && name == "Map")
-                                || (callee == "seq_get" && name == "Seq")
-                            {
-                                return args.last().cloned();
-                            }
-                        }
-                    }
                     _ => {}
                 }
                 if callee == "old" {
@@ -216,14 +245,7 @@ impl Privacy<'_, '_> {
             }
             ExprKind::FieldAccess(base, seg) => {
                 let bty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, base)?;
-                let (sname, targs) = match bty {
-                    Type::Struct(n) => (n, Vec::new()),
-                    Type::Generic { name, args } => (name, args),
-                    _ => return None,
-                };
-                let decl = self.struct_decl(&f.crate_name, &sname)?;
-                let map: HashMap<String, Type> =
-                    decl.type_params.iter().cloned().zip(targs).collect();
+                let (decl, map) = self.struct_instance(&f.crate_name, &bty)?;
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
                 }
@@ -351,6 +373,13 @@ impl Contracts<'_, '_> {
                     .iter()
                     .find(|(f, _)| f == root)
                     .map(|(_, t)| t.clone())
+                    .or_else(|| {
+                        owner
+                            .models
+                            .iter()
+                            .find(|m| m.name == *root)
+                            .map(|m| m.ty.clone())
+                    })
             }),
             ExprKind::Index(arr, _) => match self.infer_struct_expr_ty(owner, locals, arr)? {
                 Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e) => Some(*e),
@@ -453,6 +482,11 @@ impl Contracts<'_, '_> {
                 args,
                 type_args,
             } => {
+                if let Some(read) = SpecRead::parse(callee) {
+                    return self.read_ty(&owner.crate_name, read, args, type_args, |arg| {
+                        self.infer_struct_expr_ty(owner, locals, arg)
+                    });
+                }
                 if callee == "old" {
                     return args
                         .first()
@@ -505,14 +539,7 @@ impl Contracts<'_, '_> {
             }
             ExprKind::FieldAccess(base, seg) => {
                 let bty = self.infer_struct_expr_ty(owner, locals, base)?;
-                let (sname, targs) = match bty {
-                    Type::Struct(n) => (n, Vec::new()),
-                    Type::Generic { name, args } => (name, args),
-                    _ => return None,
-                };
-                let decl = self.struct_decl(&owner.crate_name, &sname)?;
-                let map: HashMap<String, Type> =
-                    decl.type_params.iter().cloned().zip(targs).collect();
+                let (decl, map) = self.struct_instance(&owner.crate_name, &bty)?;
                 if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
                     return Some(subst_inv_ty(&m.ty, &map));
                 }

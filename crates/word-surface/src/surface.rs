@@ -88,7 +88,7 @@ struct SurfaceResolver {
 
 #[derive(Clone)]
 struct FnSigInfo {
-    is_lemma: bool,
+    is_proof: bool,
     type_params: Vec<String>,
     param_tys: Vec<Type>,
     type_bounds: Vec<(String, Vec<Bound>)>,
@@ -141,7 +141,7 @@ pub fn program_has_control_exprs(program: &Program) -> bool {
     program
         .functions
         .iter()
-        .any(|f| stmts_have_control(&f.body))
+        .any(|f| !f.is_proof() && stmts_have_control(&f.body))
         || program.drops.iter().any(|d| stmts_have_control(&d.body))
         || program.structs.iter().any(|s| {
             s.defaults
@@ -174,7 +174,7 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
     let place_map = ParamPlaceMap::from_program(program);
     let items = collect_ident_names_items(program);
     for (ordinal, f) in program.functions.iter_mut().enumerate() {
-        if stmts_have_control(&f.body) {
+        if !f.is_proof() && stmts_have_control(&f.body) {
             let mut used = HashSet::new();
             collect_ident_names_fn(f, &mut used);
             let mut var_tys = LocalTypes::default();

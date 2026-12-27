@@ -24,6 +24,186 @@ mod tests {
     }
 
     #[test]
+    fn ghost_fields_are_erased_from_layout_and_have_typed_defaults() {
+        let p = parse(
+            "struct Buffer { len: i64, ghost items: Seq<i64>, ghost n: i64, ghost ready: bool }
+             model count: i64 = seq_len(items)
+             inv count == len
+             struct Table { model size: i64 = 0 }
+             ghost model entries: Map<i64, bool>
+             ghost model version: i64 = 3
+             ghost fn copy(xs: Seq<i64>) -> Seq<i64> { ret xs; }
+             lemma fn check(t: Map<i64, bool>) { assert(map_len_spec(t) >= 0); }
+             fn ordinary() {}",
+        )
+        .unwrap();
+        let buf = &p.structs[0];
+        assert_eq!(buf.fields, [("len".into(), Type::I64)]);
+        assert_eq!(buf.defaults.len(), 1);
+        assert_eq!(buf.field_ranges.len(), 1);
+        assert_eq!(buf.collection_kind(), Some(CollectionKind::Vector));
+        assert_eq!(buf.invariants[0].to_source(), "(count == len)");
+        let models = |s: &StructDecl| {
+            s.models
+                .iter()
+                .map(|m| (m.is_ghost, m.expr.to_source()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            models(buf),
+            [
+                (true, "seq_empty()".into()),
+                (true, "0".into()),
+                (true, "false".into()),
+                (false, "seq_len(items)".into())
+            ]
+        );
+        let table = &p.structs[1];
+        assert!(table.fields.is_empty());
+        assert_eq!(table.collection_kind(), Some(CollectionKind::Map));
+        assert_eq!(
+            models(table),
+            [
+                (false, "0".into()),
+                (true, "map_empty()".into()),
+                (true, "3".into())
+            ]
+        );
+        assert!(!p.has_generics());
+        let ghost = &p.functions[0];
+        assert!(ghost.is_ghost && ghost.is_proof() && !ghost.is_lemma);
+        assert_eq!(ghost.ret_ty.display(), "Seq<i64>");
+        let lemma = &p.functions[1];
+        assert!(lemma.is_lemma && lemma.is_proof() && !lemma.is_ghost);
+        assert!(!p.functions[2].is_proof());
+        let generic = parse("struct Box<T> { ghost xs: Seq<T> = seq_empty() }").unwrap();
+        assert!(generic.has_generics());
+        assert!(generic.structs[0].models[0].is_ghost);
+    }
+
+    #[test]
+    fn key_is_contextual_before_a_computed_model_name() {
+        let p = parse(
+            "struct Bytes { ghost items: Seq<u8> }
+             struct K { bytes: Bytes, field: i64 }
+             model key units: Seq<u8> = bytes.items
+             model key: i64 = field
+             fn f(key: i64) -> i64 { ret key; }",
+        )
+        .unwrap();
+        let models = &p.structs[1].models;
+        assert!(models[0].is_key && !models[0].is_ghost);
+        assert_eq!(models[0].name, "units");
+        assert_eq!(models[0].expr.to_source(), "bytes.items");
+        assert!(!models[1].is_key);
+        assert_eq!(models[1].name, "key");
+        assert!(parse("struct K {} ghost model key units: Seq<u8>").is_err());
+        assert!(parse("struct K { ghost key units: Seq<u8> }").is_err());
+    }
+
+    #[test]
+    fn model_discovery_requires_a_unique_collection() {
+        let p = parse(
+            "struct Vec { ghost: i64, model: bool }
+             struct State { ghost first: Seq<i64>, ghost second: Seq<i64> }
+             struct View { buf: State } model contents: Seq<i64> = buf.first",
+        )
+        .unwrap();
+        assert_eq!(p.structs[0].fields.len(), 2);
+        assert_eq!(p.structs[0].collection_kind(), None);
+        assert_eq!(p.structs[1].collection_kind(), None);
+        assert_eq!(p.structs[2].collection_kind(), Some(CollectionKind::Vector));
+        assert!(!p.structs[2].models[0].is_ghost);
+    }
+
+    #[test]
+    fn ghost_updates_keep_their_place_and_declaration_distinct() {
+        let p = parse(
+            "struct Buffer { ghost items: Seq<i64> }
+             impl Buffer {
+                 ghost fn count(self) -> i64 { ret seq_len(self.items); }
+                 fn push(inout self, x: i64) {
+                     ghost let n: i64 = 0;
+                     ghost n = n + 1;
+                     ghost self.items = seq_push(self.items, x);
+                     assert(n == 1);
+                     assert(n == 0);
+                 }
+             }",
+        )
+        .unwrap();
+        assert!(p.functions[0].is_ghost);
+        let body = &p.functions[1].body;
+        assert!(matches!(
+            &body[0].kind,
+            StmtKind::GhostLet {
+                update: false,
+                ty: Type::I64,
+                ..
+            }
+        ));
+        for (s, target, expr) in [
+            (&body[1], "n", "(n + 1)"),
+            (&body[2], "self.items", "seq_push(self.items, x)"),
+        ] {
+            let StmtKind::GhostLet {
+                update: true,
+                name,
+                ty: Type::Infer,
+                value,
+            } = &s.kind
+            else {
+                panic!()
+            };
+            assert_eq!(name, target);
+            assert_eq!(value.to_source(), expr);
+        }
+        for src in [
+            "fn f() { ghost let n = 0; }",
+            "fn f() { ghost n: i64 = 0; }",
+            "fn f() { ghost self. = 1; }",
+            "fn f() { ghost let self.n: i64 = 1; }",
+            "struct S { ghost xs: Seq<i64, i64> }",
+            "struct S {} ghost model m: Map<i64>",
+            "struct S { ghost value: [i64; 2] }",
+            "struct S {} model missing: bool",
+            "fn f() -> Map<i64, bool> { ret map_empty(); }",
+        ] {
+            assert!(parse(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn postcondition_match_binds_payloads_in_expression_arms() {
+        let p = parse(
+            "struct Buffer { len: i64 }
+             enum Result { Ok(i64), Err(i64) }
+             fn f(buf: Buffer) -> Result
+             ens match ret { Result::Ok(n) => n >= 0 && n <= buf.len, Result::Err(_) => true }
+             { ret Result::Ok(0); }",
+        )
+        .unwrap();
+        let ExprKind::MatchExpr { scrutinee, arms } = &p.functions[0].ensures[0].kind else {
+            panic!()
+        };
+        assert_eq!(scrutinee.to_source(), "ret");
+        assert_eq!(arms.len(), 2);
+        assert_eq!(arms[0].binding.as_deref(), Some("n"));
+        assert!(arms[1].binding.is_none());
+        for (arm, expected) in arms.iter().zip(["((n >= 0) && (n <= buf.len))", "true"]) {
+            let [Stmt {
+                kind: StmtKind::Expr(e),
+                ..
+            }] = arm.body.as_slice()
+            else {
+                panic!()
+            };
+            assert_eq!(e.to_source(), expected);
+        }
+        assert!(parse("fn f() -> i64 ens match ret { _ => } { ret 0; }").is_err());
+    }
+
+    #[test]
     fn collection_ghosts_entry_indices_and_structural_measures_keep_their_syntax() {
         let p = parse(
             "enum Tree { Leaf(i64) }
@@ -2645,9 +2825,10 @@ mod phase3_tests {
     }
 
     #[test]
-    fn invariants_require_opaque() {
-        let e = err("struct S { a: i64 } inv a >= 0");
-        assert!(e.contains("requires an `opaque struct`"), "{e}");
+    fn plain_struct_invariants_preserve_visibility() {
+        let p = parse("struct S { a: i64 } inv a >= 0").unwrap();
+        assert!(!p.structs[0].is_opaque);
+        assert_eq!(p.structs[0].invariants[0].to_source(), "(a >= 0)");
         assert!(parse("opaque fn f() {}").is_err());
     }
 

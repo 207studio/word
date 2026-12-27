@@ -13,16 +13,67 @@ use word_ast::ast::*;
 use word_hir::{DefId, DefKind, HirProgram};
 
 pub fn requirements(clauses: &[Expr]) -> impl Iterator<Item = &Expr> {
-    let mut stack: Vec<_> = clauses.iter().rev().collect();
-    std::iter::from_fn(move || loop {
-        let expr = stack.pop()?;
-        if let ExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
-            stack.push(right);
-            stack.push(left);
-        } else {
-            return Some(expr);
+    let mut stack = Vec::new();
+    let mut ordered = Vec::new();
+    let mut equations = Vec::new();
+    let mut products = Vec::new();
+    let mut guarded = Vec::new();
+    let mut pending = Vec::new();
+    for clause in clauses {
+        stack.push(clause);
+        let mut sequential = false;
+        while let Some(expr) = stack.pop() {
+            if let ExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
+                stack.push(right);
+                stack.push(left);
+                continue;
+            }
+            if sequential {
+                guarded.push(expr);
+                continue;
+            }
+            let mut product = false;
+            pending.push(expr);
+            while let Some(part) = pending.pop() {
+                match part.kind {
+                    ExprKind::BinOp(BinOp::Mul, ..) => product = true,
+                    ExprKind::Index(..)
+                    | ExprKind::Call { .. }
+                    | ExprKind::Quantifier { .. }
+                    | ExprKind::BinOp(
+                        BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Shl
+                        | BinOp::Shr
+                        | BinOp::BitAnd
+                        | BinOp::BitOr
+                        | BinOp::BitXor,
+                        ..,
+                    ) => {
+                        sequential = true;
+                        pending.clear();
+                        break;
+                    }
+                    _ => {}
+                }
+                contract_child_exprs(part, &mut pending);
+            }
+            if sequential {
+                guarded.push(expr);
+            } else if !product {
+                ordered.push(expr);
+            } else if matches!(expr.kind, ExprKind::BinOp(BinOp::Eq, ..)) {
+                equations.push(expr);
+            } else {
+                products.push(expr);
+            }
         }
-    })
+    }
+    ordered
+        .into_iter()
+        .chain(equations)
+        .chain(products)
+        .chain(guarded)
 }
 
 pub fn free_predicates(expr: &Expr) -> Vec<&Expr> {

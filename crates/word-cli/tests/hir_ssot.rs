@@ -274,6 +274,7 @@ fn std_single_file_build_reuses_verified_hir_without_fallbacks() {
     let root = mono("root", &ws.crates["root"].verify_program);
     let policy = word_verify::CrateCapPolicy {
         crate_name: "root".into(),
+        model_sources: ws.graph.model_sources.clone(),
         sealed: ws
             .graph
             .crates

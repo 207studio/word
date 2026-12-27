@@ -838,6 +838,31 @@ fn main() -> i64
 }
 
 #[test]
+fn lemma_arguments_resolve_proof_reads_before_runtime_homonyms() {
+    let td = TempDir::new("lemma_reads");
+    crate::test_support::two_crate_ws(
+        &td,
+        "pub lemma fn witness(x:i64) {}
+         pub fn vec_at(x:i64, i:i64) -> i64 { ret x; }",
+        "use dep::{vec_at, witness};
+         struct Rows { ghost items:Seq<i64> = seq_empty() }
+         lemma fn local(x:i64) {}
+         fn check(view v:Rows) -> i64 {
+             local(vec_at(v,0));
+             witness(vec_at(v,0));
+             dep::witness(seq_get(v.items,0));
+             ret vec_at(1,0);
+         }
+         fn main() -> i64 { ret 0; }",
+    );
+    let ws = ResolvedWorkspace::load(td.path()).unwrap();
+    let program = ws.linked_program("app", "linux-x64").unwrap();
+    let hir = word_hir::build_hir(&program);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_complete().unwrap();
+}
+
+#[test]
 fn closure_resolution_preserves_local_calls_and_package_dependencies() {
     let td = TempDir::new("closure_dependencies");
     crate::test_support::two_crate_ws(

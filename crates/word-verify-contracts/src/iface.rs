@@ -182,11 +182,24 @@ fn rename_block(
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
         let kind = match &s.kind {
-            StmtKind::GhostLet { name, ty, value } => {
+            StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            } => {
                 let value = rename_vars_in_expr(value, &cur);
-                cur.remove(name);
+                let target = if *update {
+                    let root = name.split('.').next().unwrap_or(name);
+                    let renamed = cur.get(root).map(String::as_str).unwrap_or(root);
+                    format!("{}{}", renamed, &name[root.len()..])
+                } else {
+                    cur.remove(name);
+                    name.clone()
+                };
                 StmtKind::GhostLet {
-                    name: name.clone(),
+                    update: *update,
+                    name: target,
                     ty: ty.clone(),
                     value,
                 }
@@ -613,6 +626,7 @@ impl<'a> Contracts<'_, 'a> {
 
         Some(Arc::new(FnDecl {
             is_lemma: false,
+            is_ghost: false,
             is_pub: true,
             crate_name: iface.crate_name.clone(),
             name: callee.to_string(),

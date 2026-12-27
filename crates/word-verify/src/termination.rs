@@ -12,7 +12,7 @@ pub fn has_recursive_calls(program: &Program) -> bool {
     let (items, _) = word_cap::items::build(program);
     let graph = CallGraph::build(&items);
     let mut functions = items.functions();
-    functions.any(|(f, _)| !f.is_lemma && graph.is_recursive(&fn_canonical_key(f)))
+    functions.any(|(f, _)| !f.is_proof() && graph.is_recursive(&fn_canonical_key(f)))
 }
 
 #[derive(Debug, Clone, Default)]

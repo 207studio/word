@@ -80,6 +80,7 @@ pub fn stream_connect(ip: i64, port: i64) -> Result<TcpStream, i64>
 }
 
 fn stream_status(raw: i64) -> Result<i64, i64>
+    ens match ret { Result::Ok(n) => n >= 0 && n == raw, Result::Err(_) => true }
 {
     if raw < 0 {
         ret Result::Err(errno_of(raw));
@@ -88,6 +89,7 @@ fn stream_status(raw: i64) -> Result<i64, i64>
 }
 
 pub fn stream_read_into(inout s: TcpStream, inout buf: Slice<u8>) -> Result<i64, i64>
+    ens match ret { Result::Ok(n) => n >= 0 && n <= buf.len, Result::Err(_) => true }
     eff { net, mem }
 {
     if buf.len == 0 {

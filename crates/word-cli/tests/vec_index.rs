@@ -110,6 +110,43 @@ fn read(view xs: Vec<String>) -> String req xs.len > 0 eff { mem } {
 }
 
 #[test]
+fn explicit_get_returns_an_independent_string() {
+    let source = r#"use std_collections::*;
+fn main() eff { mem, io } {
+    let xs: Vec<String> = vec_new();
+    xs.push(string_from_str("ab"));
+    let saved = xs.get(0);
+    string_clear(saved);
+    io.println(string_len(saved));
+    io.println(string_len(xs.at(0)));
+}
+"#;
+    assert_eq!(check(source, "run", 0).0, b"0\n2\n");
+}
+
+#[test]
+fn bracket_access_only_uses_methods_declared_on_the_receiver() {
+    let source = r#"pub struct Row<T> { first: T, second: T }
+model items: Seq<T> = seq_push(seq_empty(), first)
+impl<T: Copy> Row<T> {
+    pub fn get(view self, i: i64) -> T
+        ens same_value(ret, self.first)
+    { ret self.first; }
+}
+pub fn index<T: Copy>(view x: Row<T>, i: i64) -> T
+    ens same_value(ret, x.second)
+{ ret x.second; }
+fn read<T: Copy>(view x: Row<T>) -> T
+    ens same_value(ret, x.first)
+{ ret x[0]; }
+fn call(view x: Row<i64>) -> i64 { ret read(x); }
+"#;
+    check(source, "verify", 0);
+    let wrong = source.replace("ret, x.first", "ret, x.second");
+    assert!(check(&wrong, "verify", 1).1.contains("E_POSTCOND_FAIL"));
+}
+
+#[test]
 fn unrelated_vec_with_matching_methods_is_not_indexable() {
     let source = r#"struct Vec<T> { x: T }
 impl<T> Vec<T> {

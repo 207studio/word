@@ -1,4 +1,4 @@
-use crate::array_ssa::{element_of, repeated, repeated_element, MAX_TRACKED_LEN};
+use crate::array_ssa::{element_of, repeated, repeated_element};
 use crate::state::{ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::{UnitCx, MAX_SLICE_LEN};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -173,10 +173,23 @@ impl<'a> UnitCx<'_, 'a> {
                     } else {
                         pty.clone()
                     };
-                    let value = if self.is_comparable_payload(&resolved) {
+                    let record = if self.record_type(&resolved) {
+                        self.record_payload(st, pexpr, &pinfo, &resolved)
+                    } else {
+                        None
+                    };
+                    let value = if self.is_comparable_payload(&resolved) || record.is_some() {
                         let handle = st.fresh("en");
                         st.equate(&handle, disc);
-                        if let Some(ref lin) = pinfo.lin {
+                        let float =
+                            word_verify_logic::float::Width::of(&resolved).and_then(|width| {
+                                crate::float_order::storage_term(
+                                    pinfo.float_value.as_ref()?,
+                                    Some(width),
+                                )
+                            });
+                        if let Some(lin) = float.as_ref().or(record.as_ref()).or(pinfo.lin.as_ref())
+                        {
                             st.bind_value(&format!("{}!p", handle), lin);
                         }
                         LinExpr::var(handle)
@@ -487,6 +500,7 @@ impl<'a> UnitCx<'_, 'a> {
             } else {
                 buf_origins.extend(raw_fields);
             }
+            self.init_ghost_fields(f, st, sname, &mut field_ssas);
             let what = "this struct literal".to_string();
             let value = |_: &VerifyState, rel: &str| field_ssas.get(rel).map(LinExpr::var);
             self.prove_invariants(f, st, sname, &value, &what, &expr.span);
@@ -563,9 +577,8 @@ impl<'a> UnitCx<'_, 'a> {
         for (el, info) in elems.iter().zip(&infos).filter(|_| !disjoint) {
             self.check_element(f, st, &elem_ty, info, el);
         }
-        let held = (elems.len() <= MAX_TRACKED_LEN).then(|| infos.iter().map(element_of).collect());
         ExprInfo {
-            elements: held.map(Rc::new),
+            elements: Some(Rc::new(infos.iter().map(element_of).collect())),
             ty: Some(Type::Array(Box::new(elem_ty), elems.len())),
             is_view: any_view,
             buf_origins,

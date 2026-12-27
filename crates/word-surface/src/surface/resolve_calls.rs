@@ -49,7 +49,7 @@ impl SurfaceResolver {
                     span.line, span.col, span.file_id
                 )
             };
-            if item.is_lemma {
+            if item.is_proof {
                 return Err(error("E_PROOF_PURITY: runtime callback required"));
             }
             if item.crate_name != site.crate_name && !item.is_pub {
@@ -407,6 +407,11 @@ impl SurfaceResolver {
             })?;
         let mut subst = self.callee_param_subst(&callee, recv_ty.as_ref(), type_args);
         let sig = self.fn_sigs.get(&callee);
+        let proof = (!env.proof && sig.is_some_and(|s| s.is_proof)).then(|| env.in_proof());
+        let site = &CallSite {
+            env: proof.as_ref().unwrap_or(env),
+            ..*site
+        };
         let r = std::mem::replace(
             receiver.as_mut(),
             Expr {
@@ -419,10 +424,11 @@ impl SurfaceResolver {
         call_args.append(args);
         if let Some(s) = sig.filter(|s| {
             !s.type_bounds.is_empty()
-                || (!s.type_params.is_empty() && call_args.iter().any(tuple_argument))
+                || (!s.type_params.is_empty()
+                    && (site.env.proof || call_args.iter().any(tuple_argument)))
         }) {
             self.lower_function_items(s, &mut call_args, site)?;
-            self.infer_call_params(s, &call_args, expected, env, &mut subst);
+            self.infer_call_params(s, &call_args, expected, site.env, &mut subst);
         }
         for (i, a) in call_args.iter_mut().enumerate().skip(1) {
             self.resolve_argument(a, sig, i, &subst, site)?;
@@ -481,6 +487,18 @@ impl SurfaceResolver {
                     super::LocalType::Value(_) => None,
                 };
                 self.resolve_expr(arg, ty, fn_ret_ty, env, bounds, crate_name)?;
+            }
+            return Ok(());
+        }
+        if env.proof && crate::proof::builtin(callee) {
+            let args_len = args.len();
+            let mut source = crate::proof::hint(callee, expected);
+            for (index, arg) in args.iter_mut().enumerate() {
+                let want = crate::proof::argument(callee, index, source.as_ref());
+                self.resolve_expr(arg, want, fn_ret_ty, env, bounds, crate_name)?;
+                if index == 0 && args_len > 1 {
+                    source = self.proof_source(callee, arg, env).or(source);
+                }
             }
             return Ok(());
         }
@@ -543,7 +561,7 @@ impl SurfaceResolver {
             }
             if (!s.type_bounds.is_empty()
                 && args.iter().any(|a| matches!(a.kind, ExprKind::Closure(_))))
-                || (!s.type_params.is_empty() && args.iter().any(tuple_argument))
+                || (!s.type_params.is_empty() && (env.proof || args.iter().any(tuple_argument)))
             {
                 self.infer_call_params(s, args, expected, env, &mut subst);
             }

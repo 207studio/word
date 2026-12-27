@@ -68,7 +68,7 @@ impl UnitCx<'_, '_> {
                     .program
                     .fns
                     .iter()
-                    .any(|f| f.def_id == *id && f.is_lemma),
+                    .any(|f| f.def_id == *id && f.is_proof()),
                 _ => false,
             };
             if proof {
@@ -262,7 +262,7 @@ impl<'a> HirView<'a> {
         let typed = self.program.fns.get(at)?;
         let index = HirNodeIndex::for_fn(f, typed).ok()?;
         Some(FnFacts {
-            checks: (runtime && !f.is_lemma).then(|| {
+            checks: (runtime && !f.is_proof()).then(|| {
                 std::rc::Rc::new(CheckSites {
                     owner: typed.def_id,
                     files: index
@@ -354,8 +354,8 @@ impl<'a> UnitCx<'_, 'a> {
             self.fallbacks += 1;
         }
         self.facts = facts.unwrap_or_default();
-        self.facts.exits =
-            (!f.is_lemma).then(|| std::rc::Rc::new(word_own::ExitIndex::for_body(f.span, walked)));
+        self.facts.exits = (!f.is_proof())
+            .then(|| std::rc::Rc::new(word_own::ExitIndex::for_body(f.span, walked)));
     }
 
     pub(crate) fn callee_of(&self, f: &FnDecl, node: Option<&HirExpr>, callee: &str) -> Callee {

@@ -59,6 +59,7 @@ fn struct_drop_dag_reuses_queries() {
             invariants: vec![],
             type_params: vec![],
             mono_origin: None,
+            instance_args: Vec::new(),
             span: Span::new(1, 1),
         });
         ty = Type::Struct(name);

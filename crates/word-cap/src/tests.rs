@@ -89,6 +89,7 @@ fn structure(owner: &str, name: &str, params: &[&str], fields: Vec<(&str, Type)>
         invariants: Vec::new(),
         type_params: strings(params),
         mono_origin: None,
+        instance_args: Vec::new(),
         span: at(),
     }
 }
@@ -164,6 +165,7 @@ fn function(
         method_of: None,
         method_name: None,
         is_lemma: false,
+        is_ghost: false,
         is_extern_c: false,
         span: at(),
     }
@@ -1121,8 +1123,11 @@ fn proof_calls_and_bodies_have_no_runtime_capabilities() {
         vec![stmt(StmtKind::Expr(read()))],
     );
     lemma.is_lemma = true;
+    let mut ghost = function("app", "sample_value", vec![], Type::I64, vec![ret(read())]);
+    ghost.is_ghost = true;
     let body = vec![
         stmt(StmtKind::GhostLet {
+            update: false,
             name: "sample".into(),
             ty: Type::I64,
             value: read(),
@@ -1136,11 +1141,18 @@ fn proof_calls_and_bodies_have_no_runtime_capabilities() {
             ))],
             vec![],
         ))),
+        stmt(StmtKind::GhostLet {
+            update: true,
+            name: "sample".into(),
+            ty: Type::Infer,
+            value: call("sample_value", vec![], vec![]),
+        }),
         stmt(StmtKind::Expr(call("witness", vec![read()], vec![]))),
     ];
     let program = Program {
         functions: vec![
             lemma,
+            ghost,
             function("app", "f", vec![], Type::Unit, body),
             function(
                 "lib",
@@ -1161,7 +1173,7 @@ fn proof_calls_and_bodies_have_no_runtime_capabilities() {
     };
     let (items, _) = crate::items::build(&program);
     let (direct, effects) = items.effects(&BTreeMap::new(), "");
-    for key in ["app::f", "app::witness"] {
+    for key in ["app::f", "app::witness", "app::sample_value"] {
         assert!(direct[key].is_empty());
         assert!(effects[key].is_empty());
     }

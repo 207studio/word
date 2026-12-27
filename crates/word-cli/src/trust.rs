@@ -39,6 +39,7 @@ pub fn solver_field(options: &ProofOptions) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
     raw_mem: bool,
+    trusted_model: bool,
     ffi: bool,
     diverge: bool,
     stack_bound: bool,
@@ -68,6 +69,15 @@ impl Trust {
                     .flat_map(|m| &m.effects),
             );
         let mut trust = Trust {
+            trusted_model: program
+                .structs
+                .iter()
+                .flat_map(|s| &s.models)
+                .map(|m| &m.expr)
+                .chain(program.functions.iter().flat_map(|f| &f.ensures))
+                .any(
+                    |e| matches!(&e.kind, ExprKind::Call {callee,..} if callee == "trusted_model"),
+                ),
             ffi: !program.extern_fns.is_empty(),
             stack_bound: has_recursive_calls(program),
             traps: TrapSites::scan(program, None),
@@ -138,6 +148,7 @@ impl Trust {
         other.traps.0.extend(self.traps.0.iter().cloned());
         Trust {
             raw_mem: self.raw_mem || other.raw_mem,
+            trusted_model: self.trusted_model || other.trusted_model,
             ffi: self.ffi || other.ffi,
             diverge: self.diverge || other.diverge,
             stack_bound: self.stack_bound || other.stack_bound,
@@ -186,6 +197,7 @@ impl Trust {
     pub fn assumptions(&self) -> Vec<&'static str> {
         [
             (self.raw_mem, "raw_mem"),
+            (self.trusted_model, "trusted_model"),
             (self.ffi, "ffi"),
             (self.diverge, "diverge"),
             (self.stack_bound, "stack_bound"),
@@ -569,6 +581,23 @@ mod tests {
         assert_eq!(trust.verdict(), "PROVEN OK");
         assert_eq!(trust.proven(), "PROVEN");
         assert_eq!(trust.json_field(), "\"trust_assumptions\": []");
+    }
+
+    #[test]
+    fn storage_models_and_clauses_are_reported_in_every_summary() {
+        let owner = Trust::of_program(&parse(
+            "opaque struct Region { n:i64 } model data: Seq<i64> = trusted_model(n)",
+        ));
+        let clause = Trust::of_program(&parse(
+            "fn f() -> bool ens trusted_model(ret) { ret true; }",
+        ));
+        assert_eq!(owner.assumptions(), ["trusted_model"]);
+        assert_eq!(clause.assumptions(), ["trusted_model"]);
+        assert_eq!(
+            owner.union(clause).json_field(),
+            "\"trust_assumptions\": [\"trusted_model\"]"
+        );
+        assert!(names("struct S { n:i64, ghost xs: Seq<i64> = seq_empty() }").is_empty());
     }
 
     #[test]

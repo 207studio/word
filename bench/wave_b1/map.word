@@ -1,0 +1,61 @@
+use std_core::*;
+use std_collections::*;
+
+fn signed(x: u64) -> i64 {
+    if x <= 9223372036854775807 { ret x as i64; }
+    ret ((x - 9223372036854775807 - 1) as i64) + (-9223372036854775807 - 1);
+}
+
+fn measure(kind: i64, n: i64{1..=80000}) -> i64 eff { io, mem, clock } {
+    let keys: [i64; 80000] = [0; 80000];
+    let previous: [Option<i64>; 80000] = [Option::None; 80000];
+    let values: [Option<i64>; 80000] = [Option::None; 80000];
+    let rng = rng_new(42);
+    let fingerprint = 0;
+    for i in 0..n {
+        let x = i as u64;
+        if kind == 1 { x = rng.next_u64(); }
+        if kind == 2 { x = x << 16; }
+        if kind == 3 { x = x << 32; }
+        if kind == 4 { x = x << 46; }
+        keys[i] = signed(x);
+        fingerprint = wrapping_add(wrapping_mul(fingerprint, 31), keys[i]);
+    }
+    let m: HashMap<i64, i64> = map_new();
+    let start = clock.now_ns();
+    for i in 0..n { previous[i] = m.insert(keys[i], i + 1); }
+    let middle = clock.now_ns();
+    for i in 0..n { values[i] = m.get(keys[i]); }
+    let end = clock.now_ns();
+    let sum = 0;
+    let occupied: [u8; 65536] = [0; 65536];
+    let distinct = 0;
+    for i in 0..n {
+        if previous[i] != Option::None { ret 2; }
+        let v = option_unwrap_or(values[i], 0);
+        if v != i + 1 { ret 3; }
+        sum = wrapping_add(sum, v);
+        let home = hash_i64(keys[i]) & 65535;
+        if occupied[home] == 0 {
+            occupied[home] = 1;
+            distinct += 1;
+        }
+    }
+    io.println(m.len());
+    io.println(fingerprint);
+    io.println(sum);
+    io.println(wrapping_sub(middle, start));
+    io.println(wrapping_sub(end, middle));
+    io.println(distinct);
+    ret 0;
+}
+
+fn main() -> i64 eff { io, mem, clock } {
+    let data: [u8; 1] = [0; 1];
+    if io.read(slice.from_array(data, 0, 1)) != 1 { ret 1; }
+    let id = data[0] as i64;
+    if id >= 15 { ret 1; }
+    if id < 5 { ret measure(id, 16000); }
+    if id < 10 { ret measure(id - 5, 40000); }
+    ret measure(id - 10, 80000);
+}

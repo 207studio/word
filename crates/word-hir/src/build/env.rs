@@ -59,6 +59,22 @@ fn mark_params(ty: &Type, params: &[String]) -> Type {
 }
 
 impl Env<'_> {
+    pub(super) fn resolve_spec(
+        &self,
+        ty: &Type,
+        owner: &str,
+        params: &[String],
+    ) -> Result<HirTy, String> {
+        HirTy::from_ast(&mark_params(ty, params), owner, &self.defs, &self.consts)
+    }
+
+    pub(super) fn model(&self, base: &HirTy, field: &str) -> Option<&crate::hir::HirModel> {
+        let HirTy::Struct(id, _) = base else {
+            return None;
+        };
+        self.struct_of(*id)?.models.iter().find(|m| m.name == field)
+    }
+
     pub(crate) fn resolve(
         &self,
         ty: &Type,

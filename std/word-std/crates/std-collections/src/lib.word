@@ -6,6 +6,7 @@ pub opaque struct Vec<T> {
 }
 model len: i64 = buf.len
 model cap: i64 = buf.capacity
+model items: Seq<T> = buf.items
 
 pub fn vec_new<T>() -> Vec<T>
     ens ret.len == 0 && ret.cap == 0
@@ -42,6 +43,7 @@ pub fn vec_is_empty<T>(view xs: Vec<T>) -> bool
 
 pub fn vec_push<T>(inout xs: Vec<T>, own x: T)
     ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
+    ens xs.items == seq_push(old(xs.items), old(x))
     eff { mem }
 {
     rawbuf_push(xs.buf, x);
@@ -51,6 +53,7 @@ pub fn vec_try_reserve<T>(inout xs: Vec<T>, need: i64) -> Result<(), AllocError>
     ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
     ens ret != Result::Ok(()) || xs.cap >= need
     ens ret == Result::Ok(()) || xs.cap == old(xs.cap)
+    ens xs.items == old(xs.items)
     eff { mem }
 {
     ret rawbuf_try_reserve(xs.buf, need);
@@ -68,6 +71,9 @@ pub fn vec_try_push<T>(inout xs: Vec<T>, own x: T) -> Result<(), AllocError>
 pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
     ens (old(xs.len) == 0 && xs.len == 0) || (old(xs.len) > 0 && xs.len == old(xs.len) - 1)
     ens xs.cap == old(xs.cap)
+    ens xs.items == seq_view(old(xs), xs.len)
+    ens old(xs.len) != 0 || ret == Option::None
+    ens old(xs.len) == 0 || same_value(ret, Option::Some(seq_get(old(xs.items), xs.len)))
     eff { mem }
 {
     if xs.buf.init == 0 {
@@ -77,24 +83,73 @@ pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
     ret Option::Some(x);
 }
 
-pub fn vec_get<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> T
+iface Clone<B> {
+    fn value_copy(view self) -> Self eff { mem };
+    fn copy_at(view self, view buf: B, i: i64) -> Self eff { mem };
+}
+
+impl<T: Copy> Clone<RawBuf<T>> for T {
+    fn value_copy(view self) -> T {
+        ret self;
+    }
+
+    fn copy_at(view self, view buf: RawBuf<T>, i: i64) -> T
+        ens i < 0 || i >= buf.len || same_value(ret, seq_get(buf.items, i))
+        eff { mem }
+    {
+        if i < 0 || i >= buf.init { rt.trap(); }
+        ret rawbuf_get(buf, i);
+    }
+}
+
+impl Clone<RawBuf<String>> for String {
+    fn value_copy(view self) -> String eff { mem } {
+        ret string_clone(self);
+    }
+
+    fn copy_at(view self, view buf: RawBuf<String>, i: i64) -> String
+        ens i < 0 || i >= buf.len || same_value(ret, seq_get(buf.items, i))
+        eff { mem }
+    {
+        if i < 0 || i >= buf.init { rt.trap(); }
+        ret string_clone(rawbuf_at(buf, i));
+    }
+}
+
+fn value_copy<T: Clone<RawBuf<T>>>(view x: T) -> T eff { mem } {
+    ret x.value_copy();
+}
+
+fn copy_element<T: Clone<RawBuf<T>>>(view buf: RawBuf<T>, i: i64) -> T
+    req i >= 0 && i < buf.len
+    ens same_value(ret, seq_get(buf.items, i))
     eff { mem }
 {
-    ret rawbuf_get(xs.buf, i);
+    ret rawbuf_at(buf, i).copy_at(buf, i);
+}
+
+pub fn vec_get<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> T
+    ens same_value(ret, seq_get(xs.items, i))
+    eff { mem }
+{
+    ret copy_element(xs.buf, i);
 }
 
 pub fn vec_try_get<T>(view xs: Vec<T>, i: i64) -> Option<T>
+    ens (i >= 0 && i < xs.len) || ret == Option::None
+    ens i < 0 || i >= xs.len || same_value(ret, Option::Some(seq_get(xs.items, i)))
     eff { mem }
 {
     if i < 0 || i >= xs.buf.init {
         ret Option::None;
     }
-    let x: T = rawbuf_get(xs.buf, i);
+    let x: T = copy_element(xs.buf, i);
     ret Option::Some(x);
 }
 
 pub fn vec_set<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T)
     ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
+    ens xs.items == seq_set(old(xs.items), i, old(x))
     eff { mem }
 {
     let previous: T = rawbuf_replace(xs.buf, i, x);
@@ -102,6 +157,8 @@ pub fn vec_set<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T)
 
 pub fn vec_replace<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T) -> T
     ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
+    ens xs.items == seq_set(old(xs.items), i, old(x))
+    ens same_value(ret, seq_get(old(xs.items), i))
     eff { mem }
 {
     ret rawbuf_replace(xs.buf, i, x);
@@ -122,6 +179,7 @@ pub fn vec_remove<T>(inout xs: Vec<T>, i: i64{0..xs.len}) -> T
 }
 
 pub fn vec_at<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> view T
+    ens same_value(ret, seq_get(xs.items, i))
     eff { mem }
 {
     ret rawbuf_at(xs.buf, i);
@@ -159,6 +217,7 @@ pub fn vec_clear<T>(inout xs: Vec<T>)
 
 pub fn vec_reserve<T>(inout xs: Vec<T>, need: i64)
     ens xs.cap >= need && xs.cap >= old(xs.cap) && xs.len == old(xs.len)
+    ens xs.items == old(xs.items)
     eff { mem }
 {
     rawbuf_reserve(xs.buf, need);
@@ -186,6 +245,7 @@ pub opaque struct String {
     bytes: Vec<u8>
 }
 model len: i64 = bytes.len
+model key units: Seq<u8> = bytes.items
 
 pub fn string_new() -> String
     ens ret.len == 0
@@ -197,10 +257,10 @@ pub fn string_new() -> String
 
 pub fn string_from_str(view data: Slice<u8>) -> String
     ens ret.len == slice.len(data)
+    ens ret.units == seq_view(old(data))
     eff { mem }
 {
-    let bytes: Vec<u8> = vec_new();
-    vec_extend_bytes(bytes, data);
+    let bytes: Vec<u8> = Vec { buf: rawbuf_from_bytes(data) };
     ret String { bytes: bytes };
 }
 
@@ -213,6 +273,7 @@ pub fn string_push_str(inout s: String, view data: Slice<u8>)
 
 pub fn string_push_byte(inout s: String, b: u8)
     ens s.len == old(s.len) + 1
+    ens s.units == seq_push(old(s.units), b)
     eff { mem }
 {
     vec_push(s.bytes, b);
@@ -276,9 +337,11 @@ pub fn string_eq_bytes(view s: String, view data: Slice<u8>) -> bool
 
 pub fn string_clone(view s: String) -> String
     ens ret.len == s.len
+    ens ret.units == s.units
     eff { mem }
 {
-    ret string_from_str(string_as_slice(s));
+    let bytes: Vec<u8> = Vec { buf: rawbuf_clone_bytes(s.bytes.buf) };
+    ret String { bytes: bytes };
 }
 
 pub fn string_concat_bytes(view a: String, view b: Slice<u8>) -> String
@@ -544,6 +607,7 @@ pub opaque struct HashMap<K, V> {
     used: i64
 }
 model len: i64 = table.len
+model entries: Map<K, V> = trusted_model(table.len)
 inv used >= 0 && used <= 16777216
 
 pub fn map_new<K: Hash + Eq, V>() -> HashMap<K, V>
@@ -743,6 +807,9 @@ pub fn map_find<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.
 
 pub fn map_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens trusted_model(m.entries == map_put(old(m.entries), old(k), old(val)))
+    ens trusted_model(old(map_has(m.entries, k)) || ret == Option::None)
+    ens trusted_model(!old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k)))))
     eff { mem }
 {
     let h = k.hash();
@@ -777,18 +844,21 @@ fn map_grow_and_append<K: Hash + Eq, V>(inout m: HashMap<K, V>, h: i64, own k: K
 }
 
 pub fn map_get<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
+    ens trusted_model(map_has(m.entries, k) || ret == Option::None)
+    ens trusted_model(!map_has(m.entries, k) || same_value(ret, Option::Some(map_value(m, k))))
     eff { mem }
 {
     let i = map_find(m, k);
     if i < 0 {
         ret Option::None;
     }
-    let value: V = tablebuf_get(m.table, i);
+    let value: V = value_copy(tablebuf_val(m.table, i));
     ret Option::Some(value);
 }
 
 pub fn map_contains<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> bool
     ens ret == false || m.len > 0
+    ens trusted_model(ret == map_has(m.entries, k))
     eff { mem }
 {
     let i = map_find(m, k);
@@ -835,6 +905,9 @@ fn map_erase<K, V>(inout m: HashMap<K, V>, i: i64{0..m.len}, slot: i64, last_slo
 
 pub fn map_remove<K: Hash + Eq, V>(inout m: HashMap<K, V>, view k: K) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
+    ens trusted_model(m.entries == map_del(old(m.entries), k))
+    ens trusted_model(old(map_has(m.entries, k)) || ret == Option::None)
+    ens trusted_model(!old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k)))))
     eff { mem }
 {
     let slot = map_probe(m, k, k.hash(), true);
@@ -866,6 +939,7 @@ pub fn map_get_or_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own 
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     ens ret >= 0 && ret < m.len
     ens m.len == old(m.len) || ret == m.len - 1
+    ens trusted_model(m.entries == map_put_if_absent(old(m.entries), old(k), old(fallback)))
     eff { mem }
 {
     let h = k.hash();
@@ -876,6 +950,7 @@ pub fn map_get_or_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own 
 }
 
 pub fn map_update<K: Hash + Eq, V, F: FnMut(inout V) -> () eff { mem }>(inout m: HashMap<K, V>, own k: K, own fallback: V, update: F)
+    ens trusted_model(m.entries == map_put(old(m.entries), old(k), map_value(m, old(k))))
     eff { mem }
 {
     let i = map_get_or_insert(m, k, fallback);
@@ -890,12 +965,17 @@ pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64{-1..m.len}
 
 pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens m.entries == map_put(old(m.entries), old(k), old(val))
+    ens old(map_has(m.entries, k)) || ret == Option::None
+    ens !old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k))))
     eff { mem }
 {
     ret map_insert(m, k, val);
 }
 
 pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
+    ens map_has(m.entries, k) || ret == Option::None
+    ens !map_has(m.entries, k) || same_value(ret, Option::Some(map_value(m, k)))
     eff { mem }
 {
     ret map_get(m, k);
@@ -903,6 +983,7 @@ pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
 
 pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
     ens ret == false || m.len > 0
+    ens ret == map_has(m.entries, k)
     eff { mem }
 {
     ret map_contains(m, k);
@@ -910,6 +991,9 @@ pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
 
 pub fn map_remove_i64<V>(inout m: HashMap<i64, V>, k: i64) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
+    ens m.entries == map_del(old(m.entries), k)
+    ens old(map_has(m.entries, k)) || ret == Option::None
+    ens !old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k))))
     eff { mem }
 {
     ret map_remove(m, k);
@@ -923,12 +1007,17 @@ pub fn map_find_u64<V>(view m: HashMap<u64, V>, k: u64) -> i64{-1..m.len}
 
 pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens m.entries == map_put(old(m.entries), old(k), old(val))
+    ens old(map_has(m.entries, k)) || ret == Option::None
+    ens !old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k))))
     eff { mem }
 {
     ret map_insert(m, k, val);
 }
 
 pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
+    ens map_has(m.entries, k) || ret == Option::None
+    ens !map_has(m.entries, k) || same_value(ret, Option::Some(map_value(m, k)))
     eff { mem }
 {
     ret map_get(m, k);
@@ -936,6 +1025,7 @@ pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
 
 pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
     ens ret == false || m.len > 0
+    ens ret == map_has(m.entries, k)
     eff { mem }
 {
     ret map_contains(m, k);
@@ -943,6 +1033,9 @@ pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
 
 pub fn map_remove_u64<V>(inout m: HashMap<u64, V>, k: u64) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
+    ens m.entries == map_del(old(m.entries), k)
+    ens old(map_has(m.entries, k)) || ret == Option::None
+    ens !old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k))))
     eff { mem }
 {
     ret map_remove(m, k);
@@ -956,24 +1049,30 @@ pub fn map_find_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> i64{-1.
 
 pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens m.entries == map_put(old(m.entries), old(k), old(val))
+    ens old(map_has(m.entries, k)) || ret == Option::None
+    ens !old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k))))
     eff { mem }
 {
     ret map_insert(m, k, val);
 }
 
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
+    ens trusted_model(old(map_has(m.entries, k)) || ret == Option::None)
+    ens trusted_model(!old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k)))))
     eff { mem }
 {
     let i = map_find_str(m, k);
     if i < 0 {
         ret Option::None;
     }
-    let value: V = tablebuf_get(m.table, i);
+    let value: V = value_copy(tablebuf_val(m.table, i));
     ret Option::Some(value);
 }
 
 pub fn map_contains_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> bool
     ens ret == false || m.len > 0
+    ens trusted_model(ret == old(map_has(m.entries, k)))
     eff { mem }
 {
     let i = map_find_str(m, k);
@@ -985,6 +1084,9 @@ pub fn map_contains_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> boo
 
 pub fn map_remove_str<V>(inout m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) - 1
+    ens trusted_model(m.entries == map_del(old(m.entries), old(k)))
+    ens trusted_model(old(map_has(m.entries, k)) || ret == Option::None)
+    ens trusted_model(!old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k)))))
     eff { mem }
 {
     let slot = map_probe(m, k, hash_bytes(k), true);
@@ -1000,6 +1102,13 @@ fn vec_swap<T>(inout xs: Vec<T>, a: i64, b: i64)
 }
 
 impl<T: Copy> Vec<T> {
+    pub fn index(view self, i: i64{0..self.len}) -> T
+        ens same_value(ret, seq_get(self.items, i))
+        eff { mem }
+    {
+        ret rawbuf_get(self.buf, i);
+    }
+
     pub fn filter<F: Fn(view T) -> bool eff { mem }>(view self, f: F) -> Vec<T>
         ens ret.len >= 0 && ret.len <= self.len
         eff { mem }
@@ -1010,7 +1119,7 @@ impl<T: Copy> Vec<T> {
         while i < n
             inv i >= 0 && i <= n && n == self.len && out.len >= 0 && out.len <= i
         {
-            if f(vec_at(self, i)) { vec_push(out, vec_get(self, i)); }
+            if f(vec_at(self, i)) { vec_push(out, self.index(i)); }
             i = i + 1;
         }
         ret out;
@@ -1576,6 +1685,7 @@ impl<T> Vec<T> {
 
     pub fn push(inout self, own x: T)
         ens self.len == old(self.len) + 1 && self.cap >= old(self.cap)
+        ens self.items == seq_push(old(self.items), old(x))
         eff { mem }
     {
         vec_push(self, x);
@@ -1584,18 +1694,24 @@ impl<T> Vec<T> {
     pub fn pop(inout self) -> Option<T>
         ens (old(self.len) == 0 && self.len == 0) || (old(self.len) > 0 && self.len == old(self.len) - 1)
         ens self.cap == old(self.cap)
+        ens self.items == seq_view(old(self), self.len)
+        ens old(self.len) != 0 || ret == Option::None
+        ens old(self.len) == 0 || same_value(ret, Option::Some(seq_get(old(self.items), self.len)))
         eff { mem }
     {
         ret vec_pop(self);
     }
 
     pub fn get(view self, i: i64{0..self.len}) -> T
+        ens same_value(ret, seq_get(self.items, i))
         eff { mem }
     {
         ret vec_get(self, i);
     }
 
     pub fn try_get(view self, i: i64) -> Option<T>
+        ens (i >= 0 && i < self.len) || ret == Option::None
+        ens i < 0 || i >= self.len || same_value(ret, Option::Some(seq_get(self.items, i)))
         eff { mem }
     {
         ret vec_try_get(self, i);
@@ -1603,6 +1719,7 @@ impl<T> Vec<T> {
 
     pub fn set(inout self, i: i64{0..self.len}, own x: T)
         ens self.len == old(self.len) && self.cap == old(self.cap)
+        ens self.items == seq_set(old(self.items), i, old(x))
         eff { mem }
     {
         vec_set(self, i, x);
@@ -1610,6 +1727,8 @@ impl<T> Vec<T> {
 
     pub fn replace(inout self, i: i64{0..self.len}, own x: T) -> T
         ens self.len == old(self.len) && self.cap == old(self.cap)
+        ens self.items == seq_set(old(self.items), i, old(x))
+        ens same_value(ret, seq_get(old(self.items), i))
         eff { mem }
     {
         ret vec_replace(self, i, x);
@@ -1659,6 +1778,7 @@ impl<T> Vec<T> {
         ens self.len == old(self.len) && self.cap >= old(self.cap)
         ens ret != Result::Ok(()) || self.cap >= need
         ens ret == Result::Ok(()) || self.cap == old(self.cap)
+        ens self.items == old(self.items)
         eff { mem }
     {
         ret vec_try_reserve(self, need);
@@ -1675,6 +1795,7 @@ impl<T> Vec<T> {
 
     pub fn reserve(inout self, need: i64)
         ens self.cap >= need && self.cap >= old(self.cap) && self.len == old(self.len)
+        ens self.items == old(self.items)
         eff { mem }
     {
         vec_reserve(self, need);
@@ -1722,6 +1843,7 @@ impl String {
 
     pub fn push_byte(inout self, b: u8)
         ens self.len == old(self.len) + 1
+        ens self.units == seq_push(old(self.units), b)
         eff { mem }
     {
         string_push_byte(self, b);
@@ -1751,6 +1873,7 @@ impl String {
 
     pub fn clone(view self) -> String
         ens ret.len == self.len
+        ens ret.units == self.units
         eff { mem }
     {
         ret string_clone(self);
@@ -1782,6 +1905,9 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     pub fn insert(inout self, own k: K, own val: V) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens self.entries == map_put(old(self.entries), old(k), old(val))
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_insert(self, k, val);
@@ -1791,12 +1917,14 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         ens ret >= 0 && ret < self.len
         ens self.len == old(self.len) || ret == self.len - 1
+        ens self.entries == map_put_if_absent(old(self.entries), old(k), old(fallback))
         eff { mem }
     {
         ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn update<F: FnMut(inout V) -> () eff { mem }>(inout self, own k: K, own fallback: V, update: F)
+        ens self.entries == map_put(old(self.entries), old(k), map_value(self, old(k)))
         eff { mem }
     {
         map_update(self, k, fallback, update);
@@ -1809,6 +1937,8 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     }
 
     pub fn get(view self, view k: K) -> Option<V>
+        ens map_has(self.entries, k) || ret == Option::None
+        ens !map_has(self.entries, k) || same_value(ret, Option::Some(map_value(self, k)))
         eff { mem }
     {
         ret map_get(self, k);
@@ -1816,6 +1946,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     pub fn contains(view self, view k: K) -> bool
         ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
         eff { mem }
     {
         ret map_contains(self, k);
@@ -1823,6 +1954,9 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 
     pub fn remove(inout self, view k: K) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
+        ens self.entries == map_del(old(self.entries), k)
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_remove(self, k);
@@ -1832,6 +1966,9 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
 impl<V> HashMap<i64, V> {
     pub fn insert_i64(inout self, k: i64, own val: V) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens self.entries == map_put(old(self.entries), old(k), old(val))
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_insert_i64(self, k, val);
@@ -1841,12 +1978,15 @@ impl<V> HashMap<i64, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         ens ret >= 0 && ret < self.len
         ens self.len == old(self.len) || ret == self.len - 1
+        ens self.entries == map_put_if_absent(old(self.entries), old(k), old(fallback))
         eff { mem }
     {
         ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_i64(view self, k: i64) -> Option<V>
+        ens map_has(self.entries, k) || ret == Option::None
+        ens !map_has(self.entries, k) || same_value(ret, Option::Some(map_value(self, k)))
         eff { mem }
     {
         ret map_get_i64(self, k);
@@ -1854,6 +1994,7 @@ impl<V> HashMap<i64, V> {
 
     pub fn contains_i64(view self, k: i64) -> bool
         ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
         eff { mem }
     {
         ret map_contains_i64(self, k);
@@ -1861,6 +2002,9 @@ impl<V> HashMap<i64, V> {
 
     pub fn remove_i64(inout self, k: i64) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
+        ens self.entries == map_del(old(self.entries), k)
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_remove_i64(self, k);
@@ -1870,6 +2014,9 @@ impl<V> HashMap<i64, V> {
 impl<V> HashMap<u64, V> {
     pub fn insert_u64(inout self, k: u64, own val: V) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens self.entries == map_put(old(self.entries), old(k), old(val))
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_insert_u64(self, k, val);
@@ -1879,12 +2026,15 @@ impl<V> HashMap<u64, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         ens ret >= 0 && ret < self.len
         ens self.len == old(self.len) || ret == self.len - 1
+        ens self.entries == map_put_if_absent(old(self.entries), old(k), old(fallback))
         eff { mem }
     {
         ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_u64(view self, k: u64) -> Option<V>
+        ens map_has(self.entries, k) || ret == Option::None
+        ens !map_has(self.entries, k) || same_value(ret, Option::Some(map_value(self, k)))
         eff { mem }
     {
         ret map_get_u64(self, k);
@@ -1892,6 +2042,7 @@ impl<V> HashMap<u64, V> {
 
     pub fn contains_u64(view self, k: u64) -> bool
         ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
         eff { mem }
     {
         ret map_contains_u64(self, k);
@@ -1899,6 +2050,9 @@ impl<V> HashMap<u64, V> {
 
     pub fn remove_u64(inout self, k: u64) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
+        ens self.entries == map_del(old(self.entries), k)
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_remove_u64(self, k);
@@ -1908,6 +2062,9 @@ impl<V> HashMap<u64, V> {
 impl<V> HashMap<String, V> {
     pub fn insert_str(inout self, own k: String, own val: V) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) + 1
+        ens self.entries == map_put(old(self.entries), old(k), old(val))
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_insert_str(self, k, val);
@@ -1917,12 +2074,15 @@ impl<V> HashMap<String, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         ens ret >= 0 && ret < self.len
         ens self.len == old(self.len) || ret == self.len - 1
+        ens self.entries == map_put_if_absent(old(self.entries), old(k), old(fallback))
         eff { mem }
     {
         ret map_get_or_insert(self, k, fallback);
     }
 
     pub fn get_str(view self, view k: Slice<u8>) -> Option<V>
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_get_str(self, k);
@@ -1930,6 +2090,7 @@ impl<V> HashMap<String, V> {
 
     pub fn contains_str(view self, view k: Slice<u8>) -> bool
         ens ret == false || self.len > 0
+        ens ret == old(map_has(self.entries, k))
         eff { mem }
     {
         ret map_contains_str(self, k);
@@ -1937,6 +2098,9 @@ impl<V> HashMap<String, V> {
 
     pub fn remove_str(inout self, view k: Slice<u8>) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
+        ens self.entries == map_del(old(self.entries), old(k))
+        ens old(map_has(self.entries, k)) || ret == Option::None
+        ens !old(map_has(self.entries, k)) || same_value(ret, Option::Some(old(map_value(self, k))))
         eff { mem }
     {
         ret map_remove_str(self, k);
@@ -2101,6 +2265,7 @@ fn old_row_new() -> Vec<i64>
 
 pub fn vec_push_i64(inout xs: Vec<i64>, x: i64)
     ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
+    ens xs.items == seq_push(old(xs.items), old(x))
     ens vec_at(xs, old(xs.len)) == x
     ens forall i in 0..old(xs.len) => vec_at(xs, i) == old(vec_at(xs, i))
     eff { mem }
@@ -2117,6 +2282,7 @@ pub fn vec_get_i64(view xs: Vec<i64>, i: i64{0..xs.len}) -> i64
 
 pub fn vec_set_i64(inout xs: Vec<i64>, i: i64{0..xs.len}, x: i64)
     ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
+    ens xs.items == seq_set(old(xs.items), i, old(x))
     ens vec_at(xs, i) == x
     ens forall j in 0..xs.len => j == i || vec_at(xs, j) == old(vec_at(xs, j))
     eff { mem }
@@ -2136,6 +2302,7 @@ pub fn vec_pop_i64(inout xs: Vec<i64>) -> Option<i64>
 
 pub fn map_insert_entry_i64(inout m: HashMap<i64, i64>, k: i64, value: i64) -> Option<i64>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens m.entries == map_put(old(m.entries), old(k), old(value))
     ens map_has(m, k) && map_value(m, k) == value
     ens old(map_has(m, k)) || ret == Option::None
     ens old(map_has(m, k)) == false || ret == Option::Some(old(map_value(m, k)))

@@ -1,9 +1,11 @@
-use super::{call::Goal, Builder};
+use super::{call::Goal, proof::ProofType, Builder};
 use crate::{typeck, HirExpr, HirTy as Ty};
 use word_ast::{Expr, ExprKind, Span, Type};
 
-fn scalar(ty: &Ty) -> bool {
-    (ty.is_scalar() && *ty != Ty::Unit) || matches!(ty, Ty::TypeParam(_))
+fn element(ty: &Ty) -> bool {
+    (ty.is_scalar() && *ty != Ty::Unit)
+        || matches!(ty, Ty::TypeParam(_) | Ty::Struct(..) | Ty::Enum(..))
+        || matches!(ty, Ty::Slice(t) if **t == Ty::U8)
 }
 
 fn sequence(element: Ty) -> Ty {
@@ -14,7 +16,7 @@ fn map(key: Ty, value: Ty) -> Ty {
     Ty::Map(Box::new(key), Box::new(value))
 }
 
-fn open_empty(mut expr: &Expr) -> bool {
+pub(super) fn open_empty(mut expr: &Expr) -> bool {
     while let ExprKind::Call { callee, args, .. } = &expr.kind {
         match (callee.as_str(), args.as_slice()) {
             ("seq_empty" | "map_empty", []) => return true,
@@ -26,62 +28,79 @@ fn open_empty(mut expr: &Expr) -> bool {
 }
 
 impl Builder<'_, '_> {
-    pub(super) fn ghost_type(&mut self, ty: &Type, span: Span) -> Ty {
-        let result = match ty {
-            Type::Generic { name, args } => match (name.as_str(), args.as_slice()) {
-                ("Seq", [t]) => sequence(self.ty(t, span)),
-                ("Map", [k, v]) => map(self.ty(k, span), self.ty(v, span)),
-                _ => typeck::unknown(ty.display()),
-            },
-            _ => self.ty(ty, span),
-        };
-        self.check_ghost_type(&result, span);
-        result
+    pub(super) fn check_ghost_type(&mut self, ty: &Ty, span: Span) {
+        self.check_spec_type(ty, span, &[]);
     }
 
-    fn check_ghost_type(&mut self, ty: &Ty, span: Span) {
+    pub(super) fn check_spec_type(&mut self, ty: &Ty, span: Span, instance_args: &[Type]) {
+        let valid_element = |t: &Ty| match self.env.proof_type(t) {
+            ProofType::Value => element(t),
+            ProofType::Identity => {
+                (element(t) || matches!(t, Ty::Resource { .. }))
+                    && instance_args
+                        .iter()
+                        .any(|arg| self.env.resolve(arg, self.crate_name, &[]).as_ref() == Ok(t))
+            }
+            ProofType::Invalid => false,
+        };
         let valid = match ty {
-            Ty::Seq(t) => scalar(t),
-            Ty::Map(k, v) => scalar(k) && scalar(v),
-            _ => scalar(ty),
+            Ty::Seq(t) => valid_element(t),
+            Ty::Map(k, v) => valid_element(k) && valid_element(v),
+            _ => element(ty) && self.env.proof_value(ty),
         };
         if !valid {
-            self.error(
-                "E_PROOF_TYPE",
-                span,
-                format!("expected a scalar, Seq<T> or Map<K,V> of scalars, found {ty:?}"),
-            );
+            self.error("E_PROOF_TYPE", span, format!("invalid ghost type {ty:?}"));
+        }
+    }
+
+    fn collection_model(&self, ty: &Ty) -> Option<&crate::hir::HirModel> {
+        let Ty::Struct(id, args) = ty else {
+            return None;
+        };
+        let decl = self.env.struct_of(*id)?;
+        if args.len() != decl.type_params.len() {
+            return None;
+        }
+        let mut models = decl
+            .models
+            .iter()
+            .filter(|m| matches!(m.ty, Ty::Seq(_) | Ty::Map(..)));
+        let model = models.next()?;
+        if models.next().is_some() {
+            return None;
+        }
+        Some(model)
+    }
+
+    pub(super) fn require_key(&mut self, key: &HirExpr, expected: &Ty) {
+        if let Ty::Slice(elem) = &key.ty {
+            if self.collection_model(expected).is_some_and(|model| {
+                model.is_key
+                    && !model.is_ghost
+                    && self.env.proof_value(expected)
+                    && matches!(self.env.field_ty(expected, &model.name), Some(Ty::Seq(t)) if t == *elem)
+            }) {
+                return;
+            }
+        }
+        self.require_type(key, expected);
+    }
+
+    pub(super) fn collection_types(&self, ty: &Ty, name: &str) -> Option<(Ty, Ty)> {
+        let model = self.collection_model(ty)?;
+        let ty = self.env.field_ty(ty, &model.name)?;
+        match (name, ty) {
+            ("vec_at", Ty::Seq(t)) if element(&t) => Some((Ty::I64, *t)),
+            ("map_has" | "map_value", Ty::Map(k, v)) if element(&k) && element(&v) => {
+                Some((*k, *v))
+            }
+            _ => None,
         }
     }
 
     fn projection_element(&self, ty: &Ty) -> Option<Ty> {
         match ty {
-            Ty::Slice(t) | Ty::Array(t, _) if scalar(t) => Some((**t).clone()),
-            Ty::Struct(id, args) if self.env.defs.get(*id).crate_name == "std-alloc" => {
-                let definition = self.env.defs.get(*id);
-                let decl =
-                    self.env.program.structs.iter().find(|s| {
-                        s.name == definition.name && s.crate_name == definition.crate_name
-                    })?;
-                let origin = decl.mono_origin.as_ref().unwrap_or(&decl.name);
-                if !decl.is_opaque || !matches!(origin.as_str(), "RawBuf" | "std_alloc__RawBuf") {
-                    return None;
-                }
-                match args.as_slice() {
-                    [t] if scalar(t) => Some(t.clone()),
-                    [] => {
-                        let suffix = decl.name.strip_prefix(origin)?.strip_prefix("__")?;
-                        let item = match suffix {
-                            "i64" => Type::I64,
-                            "u8" => Type::U8,
-                            "bool" => Type::Bool,
-                            _ => Type::from_contextual_numeric(suffix)?,
-                        };
-                        self.env.resolve(&item, &definition.crate_name, &[]).ok()
-                    }
-                    _ => None,
-                }
-            }
+            Ty::Slice(t) | Ty::Array(t, _) if element(t) => Some((**t).clone()),
             _ => self.collection_types(ty, "vec_at").map(|(_, t)| t),
         }
     }
@@ -125,6 +144,11 @@ impl Builder<'_, '_> {
                 self.check_ghost_type(&ty, goal.span);
                 (vec![], ty)
             }
+            ("same_value", [a, b]) => {
+                let left = self.expr(a, None);
+                let right = self.checked_argument(b, &left.ty);
+                (vec![left, right], Ty::Bool)
+            }
             ("perm", [a, b]) => {
                 let reverse = open_empty(a);
                 let (first, second) = if reverse { (b, a) } else { (a, b) };
@@ -159,7 +183,7 @@ impl Builder<'_, '_> {
             | ("seq_set" | "seq_swap", [base, _, _]) => {
                 let mut item = None;
                 let hint = match (name, goal.want) {
-                    ("seq_get", Some(t)) if scalar(t) => Some(sequence(t.clone())),
+                    ("seq_get", Some(t)) if element(t) => Some(sequence(t.clone())),
                     (_, Some(ty @ Ty::Seq(_))) => Some(ty.clone()),
                     ("seq_push" | "seq_set", _) if open_empty(base) => {
                         let value = self.expr(args.last().unwrap(), None);
@@ -191,11 +215,19 @@ impl Builder<'_, '_> {
                 }
                 (values, ty)
             }
-            ("map_has" | "map_get" | "map_del", [base, key]) | ("map_put", [base, key, _]) => {
+            ("map_len_spec", [base]) => {
+                let source = self.expr(base, None);
+                if !matches!(source.ty, Ty::Map(..)) {
+                    invalid(self);
+                }
+                (vec![source], Ty::I64)
+            }
+            ("map_has" | "map_get" | "map_del", [base, key])
+            | ("map_put" | "map_put_if_absent" | "map_update_at", [base, key, _]) => {
                 let mut entry = None;
                 let projected = match goal.want {
                     Some(Ty::Map(k, v)) if typeck::is_unknown(k) => Some(v.as_ref()),
-                    Some(t) if name == "map_get" && scalar(t) => Some(t),
+                    Some(t) if name == "map_get" && element(t) => Some(t),
                     _ => None,
                 };
                 let hint = match goal.want {
@@ -212,7 +244,7 @@ impl Builder<'_, '_> {
                         entry = Some((key, value));
                         Some(hint)
                     }
-                    _ if matches!(&base.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "map_put" | "map_del")) => {
+                    _ if matches!(&base.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "map_put" | "map_put_if_absent" | "map_update_at" | "map_del")) => {
                         projected.map(|v| map(typeck::unknown("map key"), v.clone()))
                     }
                     _ => None,
@@ -236,7 +268,11 @@ impl Builder<'_, '_> {
                         args.get(2).map(|v| self.expr(v, Some(&value_ty))),
                     )
                 });
-                self.require_type(&key, &key_ty);
+                if value.is_some() {
+                    self.require_type(&key, &key_ty);
+                } else {
+                    self.require_key(&key, &key_ty);
+                }
                 let mut values = vec![source, key];
                 if let Some(value) = value {
                     self.require_type(&value, &value_ty);

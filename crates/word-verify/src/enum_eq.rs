@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
-use crate::state::VerifyState;
+use crate::state::{single_var, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
 
@@ -35,7 +35,7 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn is_comparable_payload(&self, ty: &Type) -> bool {
-        ty.is_integer()
+        ty.is_numeric()
             || matches!(ty, Type::Bool | Type::Unit)
             || matches!(ty, Type::Enum(n) if self.enums.contains_key(n) && !self.is_payload_enum(n))
     }
@@ -109,7 +109,7 @@ impl<'a> UnitCx<'_, 'a> {
                 Type::TypeParam(_) if own_args.is_empty() && other_args.is_none() => Type::I64,
                 t => t,
             };
-            if !self.is_comparable_payload(&ty) {
+            if ty.is_float() || !self.is_comparable_payload(&ty) {
                 return Some((
                     format!("payload of type `{}` cannot be compared", ty.display()),
                     "use `match` and compare the payload itself",
@@ -148,7 +148,7 @@ impl<'a> UnitCx<'_, 'a> {
             .collect()
     }
 
-    fn opaque_value(&self) -> LinExpr {
+    pub(crate) fn opaque_value(&self) -> LinExpr {
         self.opaque_counter.set(self.opaque_counter.get() + 1);
         LinExpr::var(format!("?payload{}", self.opaque_counter.get()))
     }
@@ -198,6 +198,140 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn bind_predicate_payload(
+        &self,
+        inner: &mut VerifyState,
+        scoped: &mut HashMap<String, LinExpr>,
+        binding: &str,
+        ty: Type,
+        tag: &LinExpr,
+        literal: Option<&Expr>,
+    ) -> Option<()> {
+        if !self.is_comparable_payload(&ty) {
+            return None;
+        }
+        let value = match literal {
+            Some(arg) if ty.is_float() => {
+                let float = self.float_value(arg, inner, scoped)?;
+                inner.float_input(binding, &ty, &float)?
+            }
+            Some(arg) if ty == Type::Bool => {
+                let value = self.opaque_value();
+                let meaning = self.bool_meaning_of(arg, inner, scoped)?;
+                inner
+                    .bool_defs
+                    .insert(single_var(&value)?.to_owned(), meaning.into());
+                value
+            }
+            Some(arg) => self.expr_to_lin(arg, inner, scoped)?,
+            None => payload_var(tag).unwrap_or_else(|| self.opaque_value()),
+        };
+        if let Some(ssa) = single_var(&value) {
+            if !ty.is_float() || literal.is_none() {
+                self.assume_range_for_type(inner, &ty, ssa);
+            }
+            inner.bind_ssa(binding.to_owned(), ssa.to_owned());
+        }
+        inner.var_types.insert(binding.to_owned(), ty);
+        scoped.insert(binding.to_owned(), value);
+        scoped.insert(format!("$binder:{binding}"), LinExpr::constant(1));
+        Some(())
+    }
+
+    pub(crate) fn payload_predicate(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<(Formula, Formula)> {
+        let ExprKind::MatchExpr { scrutinee, arms } = &e.kind else {
+            return None;
+        };
+        let ty = self.static_type_of(scrutinee, st);
+        let (name, args, literal) = match &scrutinee.kind {
+            ExprKind::EnumVariant {
+                enum_name,
+                type_args,
+                payload,
+                ..
+            } => {
+                self.proof_arithmetic(scrutinee, st, subst)?;
+                (enum_name.as_str(), type_args.as_slice(), payload.as_deref())
+            }
+            ExprKind::Var(_) | ExprKind::FieldAccess(..) => {
+                let (name, args) = enum_name_of(ty.as_ref()?)?;
+                (name, args, None)
+            }
+            _ => return None,
+        };
+        let variants = self.enums.get(name)?;
+        let mut remaining: BTreeSet<_> = variants.values().map(|v| v.discriminant).collect();
+        if remaining.is_empty() || remaining.len() != variants.len() {
+            return None;
+        }
+        let tag = self.expr_to_lin(scrutinee, st, subst)?;
+        let selected = |disc: i64| Formula::eq(tag.clone(), LinExpr::constant(disc.into()));
+        let mut cases = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let [Stmt {
+                kind: StmtKind::Expr(body),
+                ..
+            }] = arm.body.as_slice()
+            else {
+                return None;
+            };
+            if arm.inout || remaining.is_empty() {
+                return None;
+            }
+            let (guard, variant) = match arm.pattern.as_ref().map(|p| &p.kind) {
+                Some(ExprKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    payload: None,
+                    type_args,
+                }) if (enum_name.is_empty() || enum_name == name)
+                    && (type_args.is_empty() || type_args == args) =>
+                {
+                    let decl = variants.get(variant)?;
+                    if !remaining.remove(&decl.discriminant) {
+                        return None;
+                    }
+                    (selected(decl.discriminant), Some(decl))
+                }
+                None => (
+                    Formula::Or(
+                        std::mem::take(&mut remaining)
+                            .into_iter()
+                            .map(selected)
+                            .collect(),
+                    ),
+                    None,
+                ),
+                _ => return None,
+            };
+            let mut inner = st.clone();
+            let mut scoped = subst.clone();
+            inner.path_conds.push(guard.clone());
+            if let Some(binding) = &arm.binding {
+                let variant = variant?;
+                let ty =
+                    self.subst_enum_payload(&st.crate_name, name, args, variant.payload.as_ref()?);
+                let arg = match tag.as_const() {
+                    Some(disc) if disc == i128::from(variant.discriminant) => Some(literal?),
+                    _ => None,
+                };
+                self.bind_predicate_payload(&mut inner, &mut scoped, binding, ty, &tag, arg)?;
+            }
+            let holds = self.scoped_formula(body, &mut inner, &scoped)?;
+            cases.push(Formula::And(vec![guard, holds]));
+        }
+        if !remaining.is_empty() {
+            return None;
+        }
+        let yes = Formula::Or(cases);
+        Some((yes.clone(), Formula::negation(yes)))
+    }
+
     pub(crate) fn enum_comparison_meaning(
         &self,
         op: BinOp,
@@ -205,6 +339,84 @@ impl<'a> UnitCx<'_, 'a> {
         r: &Expr,
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
+    ) -> Option<Option<(Formula, Formula)>> {
+        self.enum_relation(op, l, r, st, subst, false)
+    }
+
+    pub(crate) fn enum_identity(
+        &self,
+        l: &Expr,
+        r: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Option<(Formula, Formula)>> {
+        self.enum_relation(BinOp::Eq, l, r, st, subst, true)
+    }
+
+    fn payload_type(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Type> {
+        self.content_type(e, st, subst)
+            .or_else(|| {
+                let path = field_path(e)?;
+                self.resolve_ssa_key_type(st, crate::old::old_path(&path).unwrap_or(&path))
+            })
+            .filter(|t| self.is_payload_enum_ty(t))
+    }
+
+    pub(crate) fn stored_enum(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<LinExpr> {
+        let tag = self.expr_to_lin(e, st, subst)?;
+        let value = match self.payload_enum_ctor(e) {
+            Some((_, _, Some(arg), _)) if !matches!(arg.kind, ExprKind::Unit) => {
+                self.model_value(arg, st, subst, None)?
+            }
+            Some(_) => LinExpr::constant(0),
+            None => payload_var(&tag).unwrap_or_else(|| self.opaque_value()),
+        };
+        let id = self.theory.borrow_mut().vector(vec![tag, value]);
+        Some(LinExpr::var(format!("$enum:{id}")))
+    }
+
+    fn enum_parts(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<(LinExpr, LinExpr)> {
+        if let Some(token) = self.content_lin(e, st, subst) {
+            if let Some(id) = single_var(&token).and_then(|key| key.strip_prefix("$enum:")) {
+                let theory = self.theory.borrow();
+                let [tag, value] = theory.vector_values(id)? else {
+                    return None;
+                };
+                return Some((tag.clone(), value.clone()));
+            }
+            return Some((
+                self.select("$enum_tag", token.clone()),
+                self.select("$enum_payload", token),
+            ));
+        }
+        let tag = self.expr_to_lin(e, st, subst)?;
+        let value = payload_var(&tag).unwrap_or_else(|| self.opaque_value());
+        Some((tag, value))
+    }
+
+    fn enum_relation(
+        &self,
+        op: BinOp,
+        l: &Expr,
+        r: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        storage: bool,
     ) -> Option<Option<(Formula, Formula)>> {
         if !matches!(
             op,
@@ -214,11 +426,29 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let (lc, rc) = (self.payload_enum_ctor(l), self.payload_enum_ctor(r));
         if lc.is_none() && rc.is_none() {
-            let payload = |e| {
-                self.static_type_of(e, st)
-                    .is_some_and(|t| self.is_payload_enum_ty(&t))
+            let ty = self
+                .payload_type(l, st, subst)
+                .or_else(|| self.payload_type(r, st, subst))?;
+            if !storage {
+                return Some(None);
+            }
+            let identity = || {
+                let (name, _) = enum_name_of(&ty)?;
+                let (a, x) = self.enum_parts(l, st, subst)?;
+                let (b, y) = self.enum_parts(r, st, subst)?;
+                let mut active = vec![Formula::eq(x, y)];
+                for variant in self.enums.get(name)?.values() {
+                    if matches!(variant.payload, None | Some(Type::Unit)) {
+                        active.push(Formula::eq(
+                            a.clone(),
+                            LinExpr::constant(variant.discriminant.into()),
+                        ));
+                    }
+                }
+                let same = Formula::And(vec![Formula::eq(a, b), Formula::Or(active)]);
+                Some((same.clone(), Formula::negation(same)))
             };
-            return (payload(l) || payload(r)).then_some(None);
+            return Some(identity());
         }
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return Some(None);
@@ -227,11 +457,28 @@ impl<'a> UnitCx<'_, 'a> {
             |c| matches!(c, Some((_, _, Some(arg), _)) if !matches!(arg.kind, ExprKind::Unit)),
         );
         let side = |e: &Expr| -> Option<(LinExpr, PayloadValue)> {
+            if self.payload_enum_ctor(e).is_none() && self.content_type(e, st, subst).is_some() {
+                let (tag, value) = self.enum_parts(e, st, subst)?;
+                return Some((
+                    tag,
+                    if has_args {
+                        PayloadValue::Int(value)
+                    } else {
+                        PayloadValue::Unused
+                    },
+                ));
+            }
             let tag = self.expr_to_lin(e, st, subst)?;
             if !has_args {
                 return Some((tag, PayloadValue::Unused));
             }
             let value = match self.payload_enum_ctor(e) {
+                Some((_, _, Some(arg), _)) if self.float_operand(arg, st, subst) => {
+                    if !storage {
+                        return None;
+                    }
+                    PayloadValue::Int(self.float_storage(arg, st, subst, None)?)
+                }
                 Some((_, _, Some(arg), _)) => match self.bool_meaning_of(arg, st, subst) {
                     Some((y, n)) => PayloadValue::Bool(y, n),
                     None => self
@@ -247,3 +494,6 @@ impl<'a> UnitCx<'_, 'a> {
         Some(meaning.map(|(y, n)| if op == BinOp::Eq { (y, n) } else { (n, y) }))
     }
 }
+
+#[cfg(test)]
+mod tests;

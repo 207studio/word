@@ -1,5 +1,5 @@
-use super::{entry_bindings, previous, Column, Subst, ENTRY_ONLY};
-use crate::array_ssa::{element_key, flat_element};
+use super::{entry_bindings, previous, storage_extent, Column, Subst, ENTRY_ONLY};
+use crate::array_ssa::flat_element;
 use crate::old::old_path;
 use crate::quantified::cells;
 use crate::state::{single_var, VerifyState};
@@ -8,16 +8,21 @@ use crate::UnitCx;
 use word_ast::{Expr, ExprKind, Ownership, Type};
 use word_smt::{bounded::Range, Formula, LinExpr};
 
-struct Map {
-    domain: String,
-    values: String,
+#[derive(Clone, Debug)]
+pub(super) struct Map {
+    pub(super) domain: String,
+    pub(super) values: String,
+    pub(super) len: LinExpr,
 }
 
-fn lookup(st: &VerifyState, subst: &Subst, path: &str) -> Option<LinExpr> {
+pub(super) fn lookup(st: &VerifyState, subst: &Subst, path: &str) -> Option<LinExpr> {
     if let Some(value) = subst.get(path) {
         return Some(value.clone());
     }
-    if subst.contains_key(ENTRY_ONLY) || old_path(path).is_some() {
+    if subst.contains_key(ENTRY_ONLY)
+        || old_path(path).is_some()
+        || crate::shapes::hidden_by_truncation(subst, path)
+    {
         return None;
     }
     st.ssa_map.get(path).map(LinExpr::var)
@@ -27,39 +32,69 @@ fn version(st: &VerifyState, subst: &Subst, path: &str) -> Option<String> {
     single_var(&lookup(st, subst, path)?).map(str::to_owned)
 }
 
+#[derive(Clone)]
+pub(super) struct Location {
+    pub(super) ty: Type,
+    pub(super) id: String,
+}
+
 impl UnitCx<'_, '_> {
     pub(crate) fn bind_ghost_collection(
-        &self,
+        &mut self,
         st: &mut VerifyState,
         name: &str,
         ty: &Type,
         value: &Expr,
     ) -> Option<()> {
-        let Type::Generic { name: kind, args } = ty else {
-            return None;
-        };
-        let subst = Subst::new();
-        self.proof_arithmetic(value, st, &subst)?;
-        let ssa = st.fresh(name);
-        match (kind.as_str(), args.as_slice()) {
-            ("Seq", [t]) if flat_element(t) => {
-                let sequence = self.sequence_model(value, st, &subst)?;
-                st.sequences.insert(ssa.clone(), sequence);
-            }
-            ("Map", [k, v]) if flat_element(k) && flat_element(v) => {
-                let map = self.map_model(value, st, &subst)?;
-                st.content.insert(Column::Present.key(&ssa), map.domain);
-                st.content.insert(Column::Values.key(&ssa), map.values);
-            }
-            _ => return None,
-        }
+        let id = st.fresh(name);
+        self.init_ghost(st, &id, ty, value, &Subst::new())?;
         st.var_types.insert(name.into(), ty.clone());
         st.var_ownership.insert(name.into(), Ownership::Copy);
-        st.bind_ssa(name.into(), ssa);
+        st.bind_ssa(name.into(), id);
         Some(())
     }
 
-    fn position(
+    fn declared_model(&self, st: &VerifyState, e: &Expr) -> Option<(Type, Expr)> {
+        let path = field_path(e)?;
+        let path = old_path(&path).unwrap_or(&path);
+        let ty = self.resolve_ssa_key_type(st, path);
+        let ret = st.var_types.get("ret");
+        let model = |p: &str| self.resolve_model_path(st, ret, p, e.span);
+        match ty {
+            Some(ty @ (Type::Array(..) | Type::Slice(..))) => Some((ty, e.clone())),
+            Some(Type::Generic { name, args }) if matches!(name.as_str(), "Seq" | "Map") => {
+                Some((Type::Generic { name, args }, e.clone()))
+            }
+            Some(Type::Struct(name) | Type::Generic { name, .. }) => {
+                let decl = self.types.struct_decl(&st.crate_name, &name)?;
+                decl.collection_kind()?;
+                let field = decl.models.iter().find(|m| matches!(&m.ty,Type::Generic{name,..} if matches!(name.as_str(),"Seq"|"Map")))?;
+                model(&format!("{path}.{}", field.name))
+            }
+            _ => model(path),
+        }
+    }
+
+    pub(super) fn model_type(&self, st: &VerifyState, e: &Expr) -> Option<Type> {
+        self.declared_model(st, e).map(|(ty, _)| ty)
+    }
+
+    pub(super) fn location(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<Location> {
+        let (ty, expanded) = self.declared_model(st, e)?;
+        let path = field_path(storage_extent(&expanded).unwrap_or(&expanded))?;
+        let root = old_path(&path).unwrap_or(&path);
+        let entry;
+        let binds = if field_path(e).as_deref().and_then(old_path).is_some() {
+            entry = entry_bindings(subst)?;
+            &entry
+        } else {
+            subst
+        };
+        let id = version(st, binds, root)?;
+        Some(Location { ty, id })
+    }
+
+    pub(super) fn position(
         &self,
         e: &Expr,
         len: &LinExpr,
@@ -84,17 +119,32 @@ impl UnitCx<'_, '_> {
         st: &VerifyState,
         subst: &Subst,
     ) -> Option<(String, LinExpr)> {
+        let args = self.model_arguments(e, st, subst);
+        self.typed_sequence(e, st, subst, args.last())
+    }
+
+    pub(super) fn typed_sequence(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &Subst,
+        element: Option<&Type>,
+    ) -> Option<(String, LinExpr)> {
         if let Some(inner) = previous(e) {
-            return self.sequence_model(inner, st, &entry_bindings(subst)?);
+            return self.typed_sequence(inner, st, &entry_bindings(subst)?, element);
+        }
+        if let Some(id) = self.byte_cells(e) {
+            let n = self.theory.borrow().vector_values(&id)?.len();
+            return Some((id, LinExpr::constant(n as i128)));
         }
         if let ExprKind::Call { callee, args, .. } = &e.kind {
             if callee == "seq_empty" && args.is_empty() {
                 return Some(("$empty_sequence".into(), LinExpr::constant(0)));
             }
             let (base, args) = args.split_first()?;
-            let (array, len) = self.sequence_model(base, st, subst)?;
+            let (array, len) = self.typed_sequence(base, st, subst, element)?;
             let pos = |i| self.position(i, &len, false, st, subst);
-            let lin = |v| self.expr_to_lin(v, st, subst);
+            let lin = |v| self.model_value(v, st, subst, element);
             let one = LinExpr::constant(1);
             return Some(match (callee.as_str(), args) {
                 ("seq_view", []) => (array, len),
@@ -129,148 +179,171 @@ impl UnitCx<'_, '_> {
         }
         let path = field_path(e)?;
         let root = old_path(&path).unwrap_or(&path);
-        match self.resolve_ssa_key_type(st, root)? {
-            Type::Generic { name, .. } if name == "Seq" => {
-                let id = version(st, subst, &path)?;
-                st.sequences.get(&id).cloned()
-            }
-            ty @ (Type::Struct(_) | Type::Generic { .. }) => {
-                let key = if self.buffer_element(&st.crate_name, &ty).is_some() {
-                    format!("{path}.init")
-                } else {
-                    self.vector_element(&st.crate_name, &ty)?;
-                    Column::Items.field(&path)
-                };
-                let id = version(st, subst, &key)?;
-                Some((Column::Items.array(st, &id), LinExpr::var(id)))
-            }
+        let entry;
+        let subst = if root != path {
+            entry = entry_bindings(subst)?;
+            &entry
+        } else {
+            subst
+        };
+        let (ty, expanded) = self.declared_model(st, e)?;
+        if storage_extent(&expanded).is_none() && matches!(&expanded.kind, ExprKind::Call { .. }) {
+            return self.typed_sequence(&expanded, st, subst, element);
+        }
+        match ty {
             Type::Slice(t) if flat_element(&t) && !st.is_slice_freed(root) => {
-                let id = version(st, subst, &cells(&path))?;
-                let len = lookup(st, subst, &format!("{path}.len"))?;
+                let id = version(st, subst, &cells(root))?;
+                let len = lookup(st, subst, &format!("{root}.len"))?;
                 Some((id, len))
             }
             Type::Array(t, n) if flat_element(&t) => {
-                let array = if let Some(id) = subst.get(&cells(&path)) {
-                    single_var(id)?.to_owned()
-                } else if subst.contains_key(&element_key(&path, 0)) {
-                    let values = (0..n)
-                        .map(|i| subst.get(&element_key(&path, i)).cloned())
-                        .collect::<Option<Vec<_>>>()?;
-                    self.theory.borrow_mut().vector(values)
-                } else if subst.contains_key(ENTRY_ONLY)
-                    || subst.contains_key(&path)
-                    || path != root
-                {
-                    return None;
+                let source = subst
+                    .get(&cells(root))
+                    .and_then(single_var)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (!subst.contains_key(ENTRY_ONLY) && !subst.contains_key(root))
+                            .then(|| self.array_snapshot(st, root))
+                            .flatten()
+                    })?;
+                Some((source, LinExpr::constant(n as i128)))
+            }
+            Type::Generic { name, .. } if name == "Seq" => {
+                let model = if path == root {
+                    e.clone()
                 } else {
-                    self.array_snapshot(st, &path)?
+                    Expr {
+                        kind: ExprKind::Var(root.into()),
+                        span: e.span,
+                    }
                 };
-                Some((array, LinExpr::constant(n as i128)))
+                let id = self.location(&model, st, subst)?.id;
+                Some(st.sequence_at(&id))
             }
             _ => None,
         }
     }
 
-    fn map_model(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<Map> {
+    fn choose_value(&self, guard: Formula, yes: LinExpr, no: LinExpr) -> LinExpr {
+        if yes == no {
+            return yes;
+        }
+        match guard {
+            Formula::True => yes,
+            Formula::False => no,
+            condition => {
+                let mut theory = self.theory.borrow_mut();
+                let left = theory.repeat(yes);
+                let right = theory.repeat(no);
+                let array = theory.ite(condition, &left, &right);
+                theory.select(&array, LinExpr::constant(0))
+            }
+        }
+    }
+
+    pub(super) fn map_key(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &Subst,
+        expected: Option<&Type>,
+    ) -> Option<LinExpr> {
+        let ty = field_path(e)
+            .and_then(|path| self.resolve_ssa_key_type(st, old_path(&path).unwrap_or(&path)));
+        let ty = ty.as_ref().or(expected);
+        let projected = match ty {
+            Some(ty @ (Type::Struct(_) | Type::Generic { .. })) => {
+                self.key_model(&st.crate_name, ty).is_some()
+            }
+            Some(Type::Slice(_)) => true,
+            _ => matches!(e.kind, ExprKind::Str(_)),
+        };
+        if projected {
+            let (array, len) = self.sequence_model(e, st, subst)?;
+            return Some(self.sequence_atom(st, &array, len));
+        }
+        let value = self.model_value(e, st, subst, expected)?;
+        if let Some(ty @ (Type::Struct(_) | Type::Enum(_) | Type::Generic { .. })) = ty {
+            return Some(self.select(&format!("$key:{}", ty.display()), value));
+        }
+        Some(value)
+    }
+
+    pub(super) fn map_model(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<Map> {
+        let types = self.model_arguments(e, st, subst);
+        self.typed_map(e, st, subst, &types)
+    }
+
+    pub(super) fn typed_map(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &Subst,
+        types: &[Type],
+    ) -> Option<Map> {
+        if let Some(inner) = previous(e) {
+            return self.typed_map(inner, st, &entry_bindings(subst)?, types);
+        }
         if let ExprKind::Call { callee, args, .. } = &e.kind {
             if callee == "map_empty" && args.is_empty() {
                 return Some(Map {
                     domain: "$empty_domain".into(),
                     values: "$empty_values".into(),
+                    len: LinExpr::constant(0),
                 });
             }
             let [base, key, rest @ ..] = args.as_slice() else {
                 return None;
             };
-            let mut map = self.map_model(base, st, subst)?;
-            let k = self.expr_to_lin(key, st, subst)?;
-            let present = match (callee.as_str(), rest) {
-                ("map_put", [value]) => {
-                    map.values =
-                        self.store(&map.values, k.clone(), self.expr_to_lin(value, st, subst)?);
+            let mut map = self.typed_map(base, st, subst, types)?;
+            let key = self.map_key(key, st, subst, types.first())?;
+            let exists = self.map_read(st, map.domain.clone(), key.clone());
+            let guard = match exists.as_const() {
+                Some(1) => Formula::True,
+                Some(_) => Formula::False,
+                None => Formula::eq(exists, LinExpr::constant(1)),
+            };
+            let bit = match (callee.as_str(), rest) {
+                ("map_put" | "map_put_if_absent" | "map_update_at", [v]) => {
+                    let mut value = self.model_value(v, st, subst, types.get(1))?;
+                    if callee == "map_update_at" {
+                        map.values = self.store(&map.values, key, value);
+                        return Some(map);
+                    }
+                    if callee == "map_put_if_absent" {
+                        let old = self.map_read(st, map.values.clone(), key.clone());
+                        value = self.choose_value(guard.clone(), old, value);
+                    }
+                    map.values = self.store(&map.values, key.clone(), value);
                     1
                 }
-                ("map_del", []) => 0,
+                ("map_del", []) => {
+                    map.values = self.store(
+                        &map.values,
+                        key.clone(),
+                        self.select("$empty_values", key.clone()),
+                    );
+                    0
+                }
                 _ => return None,
             };
-            map.domain = self.store(&map.domain, k, LinExpr::constant(present));
-            return Some(map);
-        }
-        let path = field_path(e)?;
-        let id = version(st, subst, &path)?;
-        Some(Map {
-            domain: st.content.get(&Column::Present.key(&id))?.clone(),
-            values: st.content.get(&Column::Values.key(&id))?.clone(),
-        })
-    }
-
-    pub(super) fn ghost_read(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<LinExpr> {
-        let ExprKind::Call { callee, args, .. } = &e.kind else {
-            return None;
-        };
-        match (callee.as_str(), args.as_slice()) {
-            ("seq_len", [base]) => Some(self.sequence_model(base, st, subst)?.1),
-            ("seq_get", [base, i]) => {
-                let (array, len) = self.sequence_model(base, st, subst)?;
-                Some(self.select(&array, self.position(i, &len, false, st, subst)?))
+            let delta =
+                self.choose_value(guard, LinExpr::constant(bit - 1), LinExpr::constant(bit));
+            map.len = map.len.checked_add(&delta)?;
+            map.domain = self.store(&map.domain, key, LinExpr::constant(bit));
+            Some(map)
+        } else {
+            let Location { ty, id } = self.location(e, st, subst)?;
+            if !matches!(ty, Type::Generic{name,..} if name=="Map") {
+                return None;
             }
-            ("map_has" | "map_get", [base, key]) => {
-                let map = self.map_model(base, st, subst)?;
-                let k = self.expr_to_lin(key, st, subst)?;
-                let has = self.select(&map.domain, k.clone());
-                if callee == "map_has" {
-                    return Some(has);
-                }
-                self.prove(&st.path_conds, &Formula::eq(has, LinExpr::constant(1)))
-                    .ok()?;
-                Some(self.select(&map.values, k))
-            }
-            _ => None,
-        }
-    }
-}
-
-impl UnitCx<'_, '_> {
-    pub(crate) fn boolean_content(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> bool {
-        let ExprKind::Call { callee, args, .. } = &previous(e).unwrap_or(e).kind else {
-            return false;
-        };
-        let position = match callee.as_str() {
-            "seq_get" | "vec_at" | "std_collections__vec_at" => 0,
-            "map_get" | "map_value" => 1,
-            _ => return false,
-        };
-        let Some(mut base) = args.first() else {
-            return false;
-        };
-        while let ExprKind::Call { callee, args, .. } = &base.kind {
-            match (callee.as_str(), args.as_slice()) {
-                ("seq_push", [_, v]) | ("map_put" | "seq_set", [_, _, v]) => {
-                    return self.is_bool_expr(v, st, subst)
-                }
-                ("seq_view" | "seq_pop" | "seq_swap" | "map_del" | "old", [next, ..]) => {
-                    base = next
-                }
-                _ => return false,
-            }
-        }
-        let Some(root) = field_path(base) else {
-            return false;
-        };
-        match self.resolve_ssa_key_type(st, old_path(&root).unwrap_or(&root)) {
-            Some(Type::Slice(t) | Type::Array(t, _)) => *t == Type::Bool,
-            Some(Type::Generic { args, .. }) => args.get(position) == Some(&Type::Bool),
-            Some(ty @ Type::Struct(_)) if position == 0 => {
-                self.vector_element(&st.crate_name, &ty)
-                    .or_else(|| self.buffer_element(&st.crate_name, &ty))
-                    == Some(Type::Bool)
-            }
-            Some(Type::Struct(name)) if position == 1 => self
-                .types
-                .struct_decl(&st.crate_name, &name)
-                .and_then(super::table::map_arguments)
-                .is_some_and(|(_, value)| value == "bool"),
-            _ => false,
+            let len = LinExpr::var(&id);
+            let domain = Column::Present.array(st, &id);
+            Some(Map {
+                domain,
+                values: Column::Values.array(st, &id),
+                len,
+            })
         }
     }
 }

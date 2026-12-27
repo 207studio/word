@@ -269,18 +269,18 @@ pub fn validate_program_ast(program: &Program) -> Result<(), String> {
             }
         }
     }
-    let lemmas: BTreeSet<_> = program
+    let proofs: BTreeSet<_> = program
         .functions
         .iter()
-        .filter(|f| f.is_lemma)
+        .filter(|f| f.is_proof())
         .map(|f| f.name.as_str())
         .collect();
-    for f in program.functions.iter().filter(|f| !f.is_lemma) {
+    for f in program.functions.iter().filter(|f| !f.is_proof()) {
         for p in &f.params {
             validate_type(&p.ty)?;
         }
         validate_type(&f.ret_ty)?;
-        validate_stmts(&f.body, &lemmas)?;
+        validate_stmts(&f.body, &proofs)?;
     }
     for f in &program.extern_fns {
         for p in &f.params {
@@ -289,7 +289,7 @@ pub fn validate_program_ast(program: &Program) -> Result<(), String> {
         validate_type(&f.ret_ty)?;
     }
     for d in &program.drops {
-        validate_stmts(&d.body, &lemmas)?;
+        validate_stmts(&d.body, &proofs)?;
     }
     Ok(())
 }
@@ -309,7 +309,7 @@ fn validate_type(ty: &Type) -> Result<(), String> {
     }
 }
 
-fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String> {
+fn validate_stmts(stmts: &[Stmt], proofs: &BTreeSet<&str>) -> Result<(), String> {
     for s in stmts {
         match &s.kind {
             StmtKind::Let { ty, value, .. } => {
@@ -328,7 +328,7 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
                     if let Some(p) = &a.pattern {
                         validate_expr(p)?;
                     }
-                    validate_stmts(&a.body, lemmas)?;
+                    validate_stmts(&a.body, proofs)?;
                 }
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
@@ -348,8 +348,8 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
                 else_body,
             } => {
                 validate_expr(cond)?;
-                validate_stmts(then_body, lemmas)?;
-                validate_stmts(else_body, lemmas)?;
+                validate_stmts(then_body, proofs)?;
+                validate_stmts(else_body, proofs)?;
             }
             StmtKind::Match { scrutinee, arms } => {
                 validate_expr(scrutinee)?;
@@ -357,7 +357,7 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
                     if let Some(p) = &a.pattern {
                         validate_expr(p)?;
                     }
-                    validate_stmts(&a.body, lemmas)?;
+                    validate_stmts(&a.body, proofs)?;
                 }
             }
             StmtKind::While {
@@ -366,14 +366,14 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
                 body,
                 ..
             } => {
-                validate_stmts(test_prefix, lemmas)?;
+                validate_stmts(test_prefix, proofs)?;
                 validate_expr(cond)?;
-                validate_stmts(body, lemmas)?;
+                validate_stmts(body, proofs)?;
             }
             StmtKind::Expr(Expr {
                 kind: ExprKind::Call { callee, .. },
                 ..
-            }) if callee == "assert" || lemmas.contains(callee.as_str()) => {}
+            }) if callee == "assert" || proofs.contains(callee.as_str()) => {}
             StmtKind::Return(e) | StmtKind::Expr(e) => validate_expr(e)?,
             StmtKind::GhostLet { .. }
             | StmtKind::Break
@@ -1561,6 +1561,7 @@ mod tests {
             },
             type_params: Vec::new(),
             mono_origin: None,
+            instance_args: Vec::new(),
             span: Span::new(1, 1),
         }
     }

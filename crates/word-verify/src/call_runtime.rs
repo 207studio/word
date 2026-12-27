@@ -3,7 +3,7 @@ use crate::call_fs_net::HandleUse;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
 use crate::UnitCx;
-use word_ast::{ExprKind, Type};
+use word_ast::{BuiltinResource, ExprKind, Type};
 use word_smt::{Formula, LinExpr};
 
 #[derive(Clone, Copy)]
@@ -11,7 +11,7 @@ enum Argument {
     Path,
     Output,
     Metadata,
-    Handle(&'static str),
+    Handle(BuiltinResource),
     Word,
     Bounded(i64),
 }
@@ -38,14 +38,14 @@ impl UnitCx<'_, '_> {
             "io.read" | "io.read_line" if args.len() == 2 => &[Bounded(0), Output],
             "io.read" | "io.read_line" | "os.cwd" => &[Output],
             "time.sleep_ms" => &[MILLIS],
-            "fs.read" => &[Handle("File"), Output],
-            "fs.seek" => &[Handle("File"), Word, Bounded(2)],
+            "fs.read" => &[Handle(BuiltinResource::File), Output],
+            "fs.seek" => &[Handle(BuiltinResource::File), Word, Bounded(2)],
             "fs.remove_file" => &[Path],
             "fs.stat" => &[Path, Metadata],
             "fs.read_dir" => &[Path, Output],
-            "net.recv" => &[Handle("TcpStream"), Output],
+            "net.recv" => &[Handle(BuiltinResource::TcpStream), Output],
             "net.set_read_timeout" | "net.set_write_timeout" | "net.poll_readable" => {
-                &[Handle("TcpStream"), MILLIS]
+                &[Handle(BuiltinResource::TcpStream), MILLIS]
             }
             _ => return None,
         };
@@ -72,13 +72,13 @@ impl UnitCx<'_, '_> {
         let mut limit = None;
         for ((arg, info), &kind) in args.iter().zip(arg_infos).zip(signature) {
             match kind {
-                Handle(name) => self.check_os_handle_arg(
+                Handle(resource) => self.check_os_handle_arg(
                     f,
                     st,
                     arg,
                     info,
                     HandleUse {
-                        expected: &[name],
+                        expected: &[resource],
                         consume: false,
                         callee,
                     },

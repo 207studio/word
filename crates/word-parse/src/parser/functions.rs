@@ -27,14 +27,14 @@ impl Parser {
         Ok(expr)
     }
 
-    pub(super) fn parse_fn(&mut self, is_pub: bool) -> Result<FnDecl, String> {
+    pub(super) fn parse_fn(&mut self, is_pub: bool, proof: bool) -> Result<FnDecl, String> {
         let fn_tok = self.expect(TokenKind::Fn)?;
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
         let mut generics = self.parse_type_params_with_bounds()?;
-        let params = self.parse_params(Some(&mut generics))?;
+        let params = self.parse_params(Some(&mut generics), proof)?;
         let (type_params, type_bounds) = generics;
-        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true, proof)?;
         let mut f = self.parse_fn_tail(FnHead {
             is_pub,
             span: fn_tok.span,
@@ -52,6 +52,7 @@ impl Parser {
     fn parse_params(
         &mut self,
         mut generics: Option<&mut BoundedTypeParams>,
+        proof: bool,
     ) -> Result<Vec<Param>, String> {
         if let Some((names, _)) = &generics {
             self.type_params.clone_from(names);
@@ -84,6 +85,8 @@ impl Parser {
                     names.push(name.clone());
                     bounds.push((name.clone(), vec![bound]));
                     (Type::TypeParam(name), None)
+                } else if proof && self.peek_proof_collection() {
+                    (self.parse_proof_type("proof parameter")?, None)
                 } else {
                     self.parse_type_with_opt_refinement(Subject::Param(()))?
                 }
@@ -114,6 +117,7 @@ impl Parser {
     fn parse_return_type(
         &mut self,
         may_have_body: bool,
+        proof: bool,
     ) -> Result<(Ownership, Type, Option<Expr>), String> {
         let mut ownership = Ownership::Copy;
         let (ret_ty, ret_refinement) = if self.peek().kind == TokenKind::Arrow {
@@ -136,7 +140,11 @@ impl Parser {
                 self.advance();
                 ownership = Ownership::Inout;
             }
-            let (ty, mut refinement) = self.parse_type_with_refinement()?;
+            let (ty, mut refinement) = if proof && self.peek_proof_collection() {
+                (self.parse_proof_type("proof result")?, None)
+            } else {
+                self.parse_type_with_refinement()?
+            };
             if self.peek().kind == TokenKind::LBrace
                 && (!may_have_body || self.looks_like_refinement_brace())
             {
@@ -202,6 +210,7 @@ impl Parser {
         self.type_params.clear();
         Ok(FnDecl {
             is_lemma: false,
+            is_ghost: false,
             is_pub,
             crate_name: String::new(),
             name,
@@ -239,8 +248,8 @@ impl Parser {
             let mspan = self.expect(TokenKind::Fn)?.span;
             let (mname, mnspan) = self.expect_member_ident()?;
             reject_reserved_ident(&mname, mnspan)?;
-            let params = self.parse_params(None)?;
-            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(false)?;
+            let params = self.parse_params(None, false)?;
+            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(false, false)?;
             let mut effects = Vec::new();
             let mut requires = Vec::new();
             let mut ensures = Vec::new();
@@ -330,6 +339,10 @@ impl Parser {
             } else {
                 iface_header.is_some()
             };
+            let proof = iface_header.is_none() && self.peek_contextual("ghost");
+            if proof {
+                self.advance();
+            }
             let fn_tok = self.expect(TokenKind::Fn)?;
             let (mname, mspan) = self.expect_member_ident()?;
             reject_reserved_ident(&mname, mspan)?;
@@ -348,9 +361,9 @@ impl Parser {
             let mut combined_bounds = impl_type_bounds.clone();
             combined_bounds.extend(fn_type_bounds);
             let mut generics = (combined_tps, combined_bounds);
-            let params = self.parse_params(Some(&mut generics))?;
+            let params = self.parse_params(Some(&mut generics), proof)?;
             let (combined_tps, combined_bounds) = generics;
-            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
+            let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true, proof)?;
             let target_mangle = mangle_impl_target(&target_ty, &target_base, &impl_type_params);
             let mangled = if let Some((ref iname, ref iargs)) = iface_header {
                 let iface_mangle = mangle_impl_iface(iname, iargs, &impl_type_params);
@@ -368,6 +381,7 @@ impl Parser {
                 ret_refinement,
             })?;
             f.ret_ownership = ret_ownership;
+            f.is_ghost = proof;
             f.type_bounds = combined_bounds;
             let specialized_target = matches!(&target_ty, Type::Generic { args, .. } if !args.is_empty() && !args_are_distinct_tps(args, &impl_type_params));
             f.method_of = Some(if specialized_target {
@@ -475,8 +489,8 @@ impl Parser {
                 span.line, span.col, name
             ));
         }
-        let params = self.parse_params(None)?;
-        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(allow_body)?;
+        let params = self.parse_params(None, false)?;
+        let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(allow_body, false)?;
         if ret_ownership != Ownership::Copy {
             self.record_failure(span);
             return Err(format!(

@@ -1,6 +1,8 @@
 pub mod ast;
 mod edits;
+pub mod index_guard;
 pub mod sourcemap;
+mod spec_read;
 
 pub use ast::*;
 pub use edits::{edits_json, json_escape, Applicability, EditCandidate};

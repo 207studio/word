@@ -23,7 +23,7 @@ impl Parser {
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
                 let parsed = self.parse_stmts()?;
                 self.move_bound |= parsed.iter().any(|s| {
-                    matches!(&s.kind, StmtKind::GhostLet { name, .. } | StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
+                    matches!(&s.kind, StmtKind::GhostLet { name, update: false, .. } | StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
                 });
                 stmts.extend(parsed);
                 while self.peek().kind == TokenKind::Semi {
@@ -227,7 +227,10 @@ impl Parser {
         let parse: fn(&mut Self, Span) -> Result<Vec<Stmt>, String> = match self.peek().kind {
             TokenKind::Ident(ref name)
                 if name == "ghost"
-                    && self.peek_next().is_some_and(|t| t.kind == TokenKind::Let) =>
+                    && matches!(
+                        self.peek_next().map(|t| &t.kind),
+                        Some(TokenKind::Let | TokenKind::Ident(_))
+                    ) =>
             {
                 Self::parse_ghost
             }
@@ -274,24 +277,34 @@ impl Parser {
 
     fn parse_ghost(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
-        self.expect(TokenKind::Let)?;
-        let (name, nspan) = self.expect_ident()?;
+        let update = self.peek().kind != TokenKind::Let;
+        if !update {
+            self.advance();
+        }
+        let (mut name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
-        self.expect(TokenKind::Colon)?;
-        let ty = match self.peek().kind.clone() {
-            TokenKind::Ident(name) if matches!(name.as_str(), "Seq" | "Map") => {
+        let ty = if update {
+            while self.peek().kind == TokenKind::Dot {
                 self.advance();
-                Type::Generic {
-                    name,
-                    args: self.parse_type_args()?,
-                }
+                let (field, at) = self.expect_ident()?;
+                reject_reserved_ident(&field, at)?;
+                name.push('.');
+                name.push_str(&field);
             }
-            _ => self.parse_unrefined_type("ghost binding")?,
+            Type::Infer
+        } else {
+            self.expect(TokenKind::Colon)?;
+            self.parse_proof_type("ghost binding")?
         };
         self.expect(TokenKind::Eq)?;
         let value = self.parse_expr()?;
         Ok(vec![Stmt {
-            kind: StmtKind::GhostLet { name, ty, value },
+            kind: StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            },
             span,
         }])
     }

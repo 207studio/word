@@ -91,8 +91,9 @@ fn contract_indices_outside_the_model_stay_undecidable() {
         "fn f(a: [i64; 4], i: i64) req i >= 0 && i <= 4 && a[i] == 1 {}",
         "E_CONTRACT_UNDECIDABLE",
     );
+    ok("fn f(a: [i64; 65]) req a[0] == 1 {}");
     rejects(
-        "fn f(a: [i64; 65]) req a[0] == 1 {}",
+        "fn f(a: [i64; 65]) req a[65] == 1 {}",
         "E_CONTRACT_UNDECIDABLE",
     );
 }
@@ -440,8 +441,9 @@ fn narrow_index_types_and_out_of_bounds_writes() {
 }
 
 #[test]
-fn untracked_array_shapes_stay_unknown() {
-    postfail("fn f() -> i64 ens ret == 5 { let a: [i64; 65] = [5; 65]; ret a[0] }");
+fn repetitions_preserve_values_across_lengths() {
+    ok("fn f() -> i64 ens ret == 5 { let a: [i64; 65] = [5; 65]; ret a[0] }");
+    postfail("fn f() -> i64 ens ret == 6 { let a: [i64; 65] = [5; 65]; ret a[0] }");
     ok("fn f() -> i64 ens ret == 5 { let a: [i64; 64] = [5; 64]; ret a[63] }");
 }
 
@@ -527,11 +529,11 @@ fn a_struct_holding_a_slice_cannot_alias_an_array_copy() {
 }
 
 #[test]
-fn arrays_stored_in_structs_stay_unknown() {
+fn arrays_stored_in_structs_keep_their_elements() {
     for body in ["ret s.v[0]", "let c: [i64; 2] = s.v; ret c[0]"] {
-        postfail(&format!(
-            "struct S {{ v: [i64; 2] }} fn f() -> i64 ens ret == 1 {{ let s: S = S {{ v: [1, 2] }}; {body} }}"
-        ));
+        let source = format!("struct S {{ v: [i64; 2] }} fn f() -> i64 ens ret == 1 {{ let s: S = S {{ v: [1, 2] }}; {body} }}");
+        ok(&source);
+        postfail(&source.replace("ret == 1", "ret == 2"));
     }
 }
 

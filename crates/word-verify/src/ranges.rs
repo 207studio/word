@@ -569,7 +569,7 @@ impl UnitCx<'_, '_> {
                 if !self.check_range_bounds(f, st, &range, &arg.span) {
                     continue;
                 }
-                if i == 1 && self.vec_index_range(call, &view) {
+                if i == 1 && self.model_index_range(call, &view) {
                     let site = crate::hir_view::CheckAt::VecIndex;
                     let span = &call.cx.expr.span;
                     if let Some(value) = actuals.get(&p.name) {
@@ -581,9 +581,9 @@ impl UnitCx<'_, '_> {
                             Obligation {
                                 code: "E_PRECOND_FAIL",
                                 span,
-                                msg: "Vec index may be outside its bounds",
+                                msg: "index may be outside its declared bounds",
                                 violated: Some(range.source.clone()),
-                                hint: "prove the index is nonnegative and below the Vec length",
+                                hint: "prove 0 <= index < sequence length",
                             },
                         );
                         continue;

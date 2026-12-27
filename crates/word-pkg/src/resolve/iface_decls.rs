@@ -129,7 +129,7 @@ pub(super) fn resolve_ifaces(
                 }
             }
             for req in &mut m.requires {
-                ctx.resolve_expr(req, &m_locals)?;
+                ctx.in_proof().resolve_expr(req, &m_locals)?;
                 if iface.is_pub {
                     scope
                         .pub_item(&orig_name, "iface")
@@ -139,7 +139,7 @@ pub(super) fn resolve_ifaces(
             let mut ens_locals = m_locals.clone();
             ens_locals.insert("ret".to_string());
             for ens in &mut m.ensures {
-                ctx.resolve_expr(ens, &ens_locals)?;
+                ctx.in_proof().resolve_expr(ens, &ens_locals)?;
                 if iface.is_pub {
                     scope
                         .pub_item(&orig_name, "iface")
@@ -147,7 +147,7 @@ pub(super) fn resolve_ifaces(
                 }
             }
             if let Some(ref mut dec) = m.decreases {
-                ctx.resolve_expr(dec, &m_locals)?;
+                ctx.in_proof().resolve_expr(dec, &m_locals)?;
                 if iface.is_pub {
                     scope
                         .pub_item(&orig_name, "iface")

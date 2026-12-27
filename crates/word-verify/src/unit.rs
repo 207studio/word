@@ -360,27 +360,48 @@ impl Verifier<'_> {
         modular: bool,
         scheduler: &impl UnitScheduler,
     ) -> (Vec<String>, VerifyReport) {
-        if let Err(error) = &self.frozen.view.contracts {
+        let view = &self.frozen.view;
+        let mut errors = view
+            .program
+            .errors
+            .iter()
+            .filter(|e| e.code == "E_OPAQUE_FIELD_IN_CONTRACT")
+            .chain(view.contracts.as_ref().err())
+            .peekable();
+        if errors.peek().is_some() {
             let mut cx = UnitCx::new(&self.frozen);
-            let owner = Owner {
-                function: &error.function,
-                crate_hint: &error.owner_crate,
-            };
-            if error.code.starts_with("E_RANGE_") || error.code.starts_with("E_PROOF") {
+            for error in errors {
+                let owner = Owner {
+                    function: &error.function,
+                    crate_hint: &error.owner_crate,
+                };
+                let hint = match error.code {
+                    "E_OPAQUE_FIELD_IN_CONTRACT" => {
+                        "expose a `model` property on the opaque struct instead of accessing private fields"
+                    }
+                    "E_OLD_POSITION" => "use old on a parameter value in a postcondition",
+                    "E_CONTRACT_UNDECIDABLE" => "use a defined, well-typed specification expression",
+                    "E_POSTCOND_UNPROVEN" => "use ret and the function's parameters in postconditions",
+                    "E_TYPE_MISMATCH" => "use operands of compatible types",
+                    code if code.starts_with("E_PROOF") => {
+                        "keep proof expressions pure and separate from runtime code"
+                    }
+                    code if code.starts_with("E_RANGE_") => {
+                        "use a fixed-width integer and bounds visible before the binding"
+                    }
+                    _ => {
+                        cx.report_hir_disagreement(owner, &error.span, error.message.clone());
+                        continue;
+                    }
+                };
                 cx.emit_diag(
                     error.code,
                     owner,
                     &error.span,
                     error.message.clone(),
                     None,
-                    if error.code.starts_with("E_PROOF") {
-                        "keep proof expressions pure and separate from runtime code".into()
-                    } else {
-                        "use a fixed-width integer and bounds visible before the binding".into()
-                    },
+                    hint.into(),
                 );
-            } else {
-                cx.report_hir_disagreement(owner, &error.span, error.message.clone());
             }
             return (
                 Vec::new(),

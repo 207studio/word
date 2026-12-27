@@ -59,6 +59,7 @@ pub(crate) fn analyze(program: &Program) -> ExitPlans {
             method_of: None,
             method_name: None,
             is_lemma: false,
+            is_ghost: false,
             is_extern_c: false,
             span: d.span,
         };

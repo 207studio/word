@@ -29,6 +29,7 @@ pub(super) fn resolve_functions(
         let mangled = local_symbols.symbol_name(spec, &orig_name);
         let active_tps = f.type_params.clone();
         let ctx = scope.ctx(file_idx, &active_tps);
+        let ctx = if f.is_proof() { ctx.in_proof() } else { ctx };
         let check_pub_vis = f.is_pub;
 
         ctx.resolve_type_bounds(&mut f.type_bounds, f.span, check_pub_vis, &orig_name, "fn")?;
@@ -67,7 +68,7 @@ pub(super) fn resolve_functions(
         }
 
         for req in &mut f.requires {
-            ctx.resolve_expr(req, &bound_locals)?;
+            ctx.in_proof().resolve_expr(req, &bound_locals)?;
             if check_pub_vis {
                 scope
                     .pub_item(&orig_name, "fn")
@@ -78,7 +79,7 @@ pub(super) fn resolve_functions(
         let mut ens_locals = bound_locals.clone();
         ens_locals.insert("ret".to_string());
         for ens in &mut f.ensures {
-            ctx.resolve_expr(ens, &ens_locals)?;
+            ctx.in_proof().resolve_expr(ens, &ens_locals)?;
             if check_pub_vis {
                 scope
                     .pub_item(&orig_name, "fn")
@@ -87,7 +88,7 @@ pub(super) fn resolve_functions(
         }
 
         if let Some(ref mut dec) = f.decreases {
-            ctx.resolve_expr(dec, &bound_locals)?;
+            ctx.in_proof().resolve_expr(dec, &bound_locals)?;
             if check_pub_vis {
                 scope
                     .pub_item(&orig_name, "fn")

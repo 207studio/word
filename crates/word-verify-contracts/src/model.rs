@@ -1,7 +1,31 @@
-use crate::{field_path, Bindings, Contracts, ItemIssue};
+use crate::{field_path, subst_inv_ty, Bindings, Contracts, ItemIssue};
+use std::collections::HashSet;
 use word_ast::ast::*;
+
+type Visiting<'a> = HashSet<(&'a str, &'a str, &'a str)>;
+
 const DEFINITION_LIMIT: usize = 8;
 impl<'a> Contracts<'_, 'a> {
+    pub(super) fn struct_instance(
+        &self,
+        owner: &str,
+        ty: &Type,
+    ) -> Option<(&'a StructDecl, Bindings)> {
+        let (name, args) = match ty {
+            Type::Struct(name) => (name, &[][..]),
+            Type::Generic { name, args } => (name, args.as_slice()),
+            _ => return None,
+        };
+        let decl = self.struct_decl(owner, name)?;
+        let map = decl
+            .type_params
+            .iter()
+            .cloned()
+            .zip(args.iter().cloned())
+            .collect();
+        Some((decl, map))
+    }
+
     fn prefix_struct_expr(e: &Expr, prefix: &Expr, decl: &StructDecl) -> Expr {
         let is_member = |n: &str| {
             decl.fields.iter().any(|(f, _)| f == n) || decl.models.iter().any(|m| m.name == n)
@@ -51,7 +75,7 @@ impl<'a> Contracts<'_, 'a> {
         segs: &[&str],
         depth: usize,
     ) -> Option<(Type, Expr)> {
-        let mut visiting = std::collections::HashSet::new();
+        let mut visiting = HashSet::new();
         self.expand_model_chain_inner(crate_name, root_ty, root_expr, segs, depth, &mut visiting)
     }
 
@@ -62,26 +86,36 @@ impl<'a> Contracts<'_, 'a> {
         root_expr: &Expr,
         segs: &[&str],
         depth: usize,
-        visiting: &mut std::collections::HashSet<(String, String)>,
+        visiting: &mut Visiting<'a>,
     ) -> Option<(Type, Expr)> {
         if depth > DEFINITION_LIMIT || segs.is_empty() {
             return None;
         }
+        let mut owner = crate_name;
         let mut cur_ty = root_ty.clone();
         let mut cur_expr = root_expr.clone();
         for (idx, seg) in segs.iter().enumerate() {
-            let Type::Struct(sname) = &cur_ty else {
-                return None;
-            };
-            let decl = self.struct_decl(crate_name, sname)?;
+            let (decl, map) = self.struct_instance(owner, &cur_ty)?;
             if let Some(m) = decl.models.iter().find(|m| m.name == *seg) {
-                let cycle_key = (decl.name.clone(), m.name.clone());
-                if !visiting.insert(cycle_key.clone()) {
+                let ty = subst_inv_ty(&m.ty, &map);
+                if m.is_ghost {
+                    let path = Expr {
+                        kind: ExprKind::FieldAccess(Box::new(cur_expr), m.name.clone()),
+                        span: root_expr.span,
+                    };
+                    return (idx + 1 == segs.len()).then_some((ty, path));
+                }
+                let cycle_key = (
+                    decl.crate_name.as_str(),
+                    decl.name.as_str(),
+                    m.name.as_str(),
+                );
+                if !visiting.insert(cycle_key) {
                     return None;
                 }
                 let prefixed = Self::prefix_struct_expr(&m.expr, &cur_expr, decl);
                 let expanded = self.expand_models_in_expr_inner(
-                    &decl.crate_name,
+                    crate_name,
                     root_ty,
                     root_expr,
                     &prefixed,
@@ -89,10 +123,10 @@ impl<'a> Contracts<'_, 'a> {
                     visiting,
                 );
                 let result = match expanded {
-                    Some(exp) if idx + 1 == segs.len() => Some((m.ty.clone(), exp)),
+                    Some(exp) if idx + 1 == segs.len() => Some((ty, exp)),
                     Some(exp) => self.expand_model_chain_inner(
                         &decl.crate_name,
-                        &m.ty,
+                        &ty,
                         &exp,
                         &segs[idx + 1..],
                         depth + 1,
@@ -108,7 +142,8 @@ impl<'a> Contracts<'_, 'a> {
                 kind: ExprKind::FieldAccess(Box::new(cur_expr), (*seg).to_string()),
                 span: root_expr.span,
             };
-            cur_ty = fty.clone();
+            owner = &decl.crate_name;
+            cur_ty = subst_inv_ty(fty, &map);
         }
         None
     }
@@ -120,7 +155,7 @@ impl<'a> Contracts<'_, 'a> {
         root_expr: &Expr,
         e: &Expr,
         depth: usize,
-        visiting: &mut std::collections::HashSet<(String, String)>,
+        visiting: &mut Visiting<'a>,
     ) -> Option<Expr> {
         if depth > DEFINITION_LIMIT {
             return None;
@@ -313,12 +348,10 @@ impl<'a> Contracts<'_, 'a> {
     }
 
     fn path_hits_model(&self, crate_name: &str, root_ty: &Type, segs: &[&str]) -> bool {
+        let mut owner = crate_name;
         let mut cur_ty = root_ty.clone();
         for seg in segs {
-            let Type::Struct(sname) = &cur_ty else {
-                return false;
-            };
-            let Some(decl) = self.struct_decl(crate_name, sname) else {
+            let Some((decl, map)) = self.struct_instance(owner, &cur_ty) else {
                 return false;
             };
             if decl.models.iter().any(|m| m.name == *seg) {
@@ -327,7 +360,8 @@ impl<'a> Contracts<'_, 'a> {
             let Some((_, fty)) = decl.fields.iter().find(|(n, _)| n == seg) else {
                 return false;
             };
-            cur_ty = fty.clone();
+            owner = &decl.crate_name;
+            cur_ty = subst_inv_ty(fty, &map);
         }
         false
     }
@@ -366,6 +400,9 @@ impl<'a> Contracts<'_, 'a> {
             let segs: Vec<&str> = path.split('.').collect();
             if let Some(first) = segs.first() {
                 if let Some(m) = decl.models.iter().find(|m| m.name == *first) {
+                    if m.is_ghost {
+                        return (segs.len() == 1).then(|| e.clone());
+                    }
                     if segs.len() == 1 {
                         return self.expand_decl_models(decl, &m.expr, depth + 1);
                     }
@@ -430,7 +467,7 @@ impl<'a> Contracts<'_, 'a> {
 
     pub fn invariant_decl(&self, crate_name: &str, sname: &str) -> Option<&'a StructDecl> {
         self.struct_decl(crate_name, sname)
-            .filter(|s| s.is_opaque && !s.invariants.is_empty())
+            .filter(|s| !s.invariants.is_empty())
     }
 
     pub fn invariant_item_errors(&self, linear: impl Fn(&StructDecl) -> bool) -> Vec<ItemIssue> {
@@ -445,7 +482,7 @@ impl<'a> Contracts<'_, 'a> {
                 }
                 continue;
             }
-            let mut seen_models = std::collections::HashSet::new();
+            let mut seen_models = HashSet::new();
             for m in &s.models {
                 if !seen_models.insert(m.name.as_str()) {
                     errs.push((
@@ -498,7 +535,7 @@ impl<'a> Contracts<'_, 'a> {
                 }
                 self.check_struct_expr_opaque_privacy(s, &m.expr, &mut errs);
             }
-            if s.is_opaque && !s.invariants.is_empty() {
+            if !s.invariants.is_empty() {
                 for inv in &s.invariants {
                     self.check_struct_expr_opaque_privacy(s, inv, &mut errs);
                 }

@@ -334,13 +334,22 @@ impl<'a> ResolveCtx<'a> {
                 }
             }
         }
+        let local = bound_locals.contains(callee.as_str());
+        if !local
+            && !word_hash::is_builtin_callee(callee)
+            && !(self.proof && word_ast::SpecRead::runtime_alias(callee).is_some())
+        {
+            self.resolve_callee(callee, span, allow_expanded_mangled)?;
+        }
+        let ctx = if !local && (callee == "assert" || self.lemmas.contains(callee)) {
+            self.in_proof()
+        } else {
+            *self
+        };
         for a in args.iter_mut().skip(skip) {
-            self.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
+            ctx.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
         }
-        if bound_locals.contains(callee.as_str()) || word_hash::is_builtin_callee(callee) {
-            return Ok(());
-        }
-        self.resolve_callee(callee, span, allow_expanded_mangled)
+        Ok(())
     }
 
     fn resolve_struct_lit(

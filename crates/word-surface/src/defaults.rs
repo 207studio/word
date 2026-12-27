@@ -673,7 +673,12 @@ impl<'a> Defaults<'a> {
                 | StmtKind::Break
                 | StmtKind::Continue => {}
             }
-            if let StmtKind::GhostLet { name, .. } = &stmt.kind {
+            if let StmtKind::GhostLet {
+                name,
+                update: false,
+                ..
+            } = &stmt.kind
+            {
                 if let Some(s) = &mut scope {
                     s.insert(name.clone());
                 }

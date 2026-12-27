@@ -101,6 +101,7 @@ fn function(
         method_of: None,
         method_name: None,
         is_lemma: false,
+        is_ghost: false,
         is_extern_c: false,
         span: template.span,
     }
@@ -129,6 +130,7 @@ fn instantiation(
             invariants: Vec::new(),
             type_params: Vec::new(),
             mono_origin: None,
+            instance_args: Vec::new(),
             span: template.span,
         });
     }
@@ -288,6 +290,7 @@ pub fn workspace_policy(
 ) -> CrateCapPolicy {
     let mut policy = CrateCapPolicy::from_budgets(budgets);
     policy.sealed = crate::load::sealed_sets(ws);
+    policy.model_sources = ws.graph.model_sources.clone();
     policy.pal_constructors = crate::load::pal_constructors(ws);
     policy
 }
@@ -355,7 +358,23 @@ pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<EffectAuditReport, String> {
-    let declared = declarations(ws, &ws.graph.topo_order);
+    let mut declared = declarations(ws, &ws.graph.topo_order);
+    for function in &mut declared.functions {
+        if ws
+            .graph
+            .crates
+            .get(&function.crate_name)
+            .is_some_and(|spec| !spec.supports_target(&ws.graph.target))
+        {
+            function.requires.clear();
+            function.ensures.clear();
+            function.decreases = None;
+            function.ret_refinement = None;
+            for param in &mut function.params {
+                param.refinement = None;
+            }
+        }
+    }
     let policy = workspace_policy(ws, budgets.clone());
     let program = audited(&declared, &policy)?;
     let mut report = word_cap::audit_program_effects_with_policy(&program, &policy);

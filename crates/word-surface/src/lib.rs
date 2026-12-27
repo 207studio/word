@@ -1,4 +1,5 @@
 mod defaults;
+pub mod proof;
 pub mod surface;
 
 pub use surface::{

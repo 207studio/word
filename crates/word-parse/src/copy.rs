@@ -215,7 +215,13 @@ pub(crate) fn copy_block(stmts: &[Stmt]) -> Vec<Stmt> {
 
 fn copy_stmt(kind: &StmtKind) -> StmtKind {
     match kind {
-        StmtKind::GhostLet { name, ty, value } => StmtKind::GhostLet {
+        StmtKind::GhostLet {
+            name,
+            ty,
+            value,
+            update,
+        } => StmtKind::GhostLet {
+            update: *update,
             name: name.clone(),
             ty: copy_type(ty),
             value: copy_expr(value),

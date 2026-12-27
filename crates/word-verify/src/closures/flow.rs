@@ -291,10 +291,15 @@ impl Check<'_, '_> {
         let span = stmt.span;
         match &stmt.kind {
             StmtKind::GhostLet {
-                name, ty, value, ..
+                name,
+                ty,
+                value,
+                update,
             } => {
                 self.expr(state, value)?;
-                state.locals.push(Local::new(name, Ownership::Copy, ty));
+                if !update {
+                    state.locals.push(Local::new(name, Ownership::Copy, ty));
+                }
             }
             StmtKind::Let {
                 name,

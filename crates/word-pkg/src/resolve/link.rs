@@ -256,7 +256,7 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. } => {}
         }
-        if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::GhostLet{name,..} | StmtKind::LetMatch{name,..} if name == old_name)
+        if matches!(&stmt.kind,StmtKind::Let{name,..} | StmtKind::GhostLet{name,update:false,..} | StmtKind::LetMatch{name,..} if name == old_name)
         {
             break;
         }

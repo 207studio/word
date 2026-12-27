@@ -301,8 +301,14 @@ fn push_operands_mut<'a>(e: &'a mut Expr, out: &mut Vec<NodeMut<'a>>, substituti
 }
 
 fn retarget(place: &mut String, name: &str, to: &Expr) {
-    if let (true, ExprKind::Var(new)) = (place == name, &to.kind) {
-        place.clone_from(new);
+    if let ExprKind::Var(new) = &to.kind {
+        if place == name
+            || place
+                .strip_prefix(name)
+                .is_some_and(|path| path.starts_with('.'))
+        {
+            place.replace_range(..name.len(), new);
+        }
     }
 }
 
@@ -381,7 +387,17 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 }
             };
             match &mut s.kind {
-                StmtKind::GhostLet { value, .. } => stack.push(NodeMut::Expr(value)),
+                StmtKind::GhostLet {
+                    name: place,
+                    value,
+                    update,
+                    ..
+                } => {
+                    if *update {
+                        retarget(place, name, to);
+                    }
+                    stack.push(NodeMut::Expr(value));
+                }
                 StmtKind::Let {
                     value, refinement, ..
                 } => {
@@ -463,7 +479,7 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
 }
 
 fn binds(s: &Stmt, name: &str) -> bool {
-    matches!(&s.kind, StmtKind::GhostLet { name: bound, .. } | StmtKind::Let { name: bound, .. } | StmtKind::LetMatch { name: bound, .. } if bound == name)
+    matches!(&s.kind, StmtKind::GhostLet { name: bound, update: false, .. } | StmtKind::Let { name: bound, .. } | StmtKind::LetMatch { name: bound, .. } if bound == name)
 }
 
 fn separate_shadows(body: &mut [Stmt], name: &str, span: Span) {

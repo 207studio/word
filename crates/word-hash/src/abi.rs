@@ -123,7 +123,7 @@ fn hash_index(
                     h.write_bytes(&summary.access_bytes());
                 }
             }
-            if !f.type_params.is_empty() {
+            if f.is_ghost || !f.type_params.is_empty() {
                 h.write_str(&fn_body_hash(f, &mut abi_refs));
             }
         }

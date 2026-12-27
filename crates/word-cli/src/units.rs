@@ -118,10 +118,21 @@ impl<'a> Source<'a> {
         found
     }
 
+    fn proof_modifier(&self, at: usize) -> bool {
+        matches!(&self.tokens[at].kind, TokenKind::Ident(name) if matches!(name.as_str(), "ghost" | "lemma"))
+            && self
+                .tokens
+                .get(at + 1)
+                .is_some_and(|t| t.kind == TokenKind::Fn)
+    }
+
     fn item_starts(&self) -> Vec<usize> {
         let candidates: Vec<usize> = (0..self.tokens.len())
             .filter(|&i| {
-                self.depths[i] == 0 && (i == 0 || self.tokens[i - 1].kind != TokenKind::Pub)
+                self.depths[i] == 0
+                    && (i == 0
+                        || (self.tokens[i - 1].kind != TokenKind::Pub
+                            && !self.proof_modifier(i - 1)))
             })
             .filter(|&i| match &self.tokens[i].kind {
                 TokenKind::Import
@@ -133,10 +144,13 @@ impl<'a> Source<'a> {
                 | TokenKind::Fn
                 | TokenKind::Type
                 | TokenKind::Resource => true,
-                TokenKind::Ident(word) => matches!(
-                    word.as_str(),
-                    "opaque" | "extern" | "drop" | "iface" | "impl"
-                ),
+                TokenKind::Ident(word) => {
+                    self.proof_modifier(i)
+                        || matches!(
+                            word.as_str(),
+                            "opaque" | "extern" | "drop" | "iface" | "impl"
+                        )
+                }
                 _ => false,
             })
             .collect();
@@ -200,15 +214,18 @@ impl<'a> Source<'a> {
     }
 }
 
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
 fn tight(tokens: &[Token], text: &str, spans: &[Range<usize>]) -> String {
     let mut out = String::new();
     for (token, span) in tokens.iter().zip(spans) {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
         let joined = matches!(
             token.kind,
             TokenKind::Lt | TokenKind::Gt | TokenKind::Comma | TokenKind::ColonColon
         );
-        if !joined && out.ends_with(|c| word(c) || matches!(c, '>' | ',')) {
+        if !joined && out.ends_with(|c| word_char(c) || matches!(c, '>' | ',')) {
             out.push(' ');
         }
         out.push_str(&text[span.clone()]);
@@ -305,6 +322,7 @@ impl Document {
         let (begin, code, end) = span;
         let mut at = token;
         while source.tokens[at].kind == TokenKind::Pub
+            || source.proof_modifier(at)
             || matches!(&source.tokens[at].kind, TokenKind::Ident(w) if w == "opaque")
         {
             at += 1;
@@ -366,7 +384,10 @@ impl Document {
             .filter(|&i| source.depths[i] == 1)
             .filter(|&i| match source.tokens[i].kind {
                 TokenKind::Pub => true,
-                TokenKind::Fn => source.tokens[i - 1].kind != TokenKind::Pub,
+                TokenKind::Fn => {
+                    source.tokens[i - 1].kind != TokenKind::Pub && !source.proof_modifier(i - 1)
+                }
+                _ if source.proof_modifier(i) => source.tokens[i - 1].kind != TokenKind::Pub,
                 _ => false,
             })
             .collect();
@@ -379,11 +400,14 @@ impl Document {
         self.order.push(Slot::Shell(shell.clone()));
         self.members.entry(shell.clone()).or_default();
         for (index, &token) in starts.iter().enumerate() {
-            let fn_token = if source.tokens[token].kind == TokenKind::Pub {
+            let mut fn_token = if source.tokens[token].kind == TokenKind::Pub {
                 token + 1
             } else {
                 token
             };
+            if source.proof_modifier(fn_token) {
+                fn_token += 1;
+            }
             let method = source.name_after(fn_token);
             let key = match &header {
                 Some(header) => format!("{}::{}", header, method),
@@ -752,10 +776,11 @@ impl Writer {
             self.out.push('\n');
             self.separate = false;
         }
-        let glued = |c: char| !c.is_whitespace();
         let last_line = self.out.rsplit('\n').next().unwrap_or_default();
-        let touching = last_line.ends_with(glued) && text.starts_with(glued);
-        if touching || last_line.contains("//") {
+        let touching = last_line.ends_with(word_char) && text.starts_with(word_char);
+        let trailing_comment = last_line.contains("//")
+            && Scan::new(last_line).is_ok_and(|scan| !scan.comments.is_empty());
+        if touching || trailing_comment {
             self.out.push('\n');
         }
         self.out.push_str(text);
@@ -817,6 +842,12 @@ pub fn three_way_merge_word_source(
     a_src: &str,
     b_src: &str,
 ) -> WordSourceMergeResult {
+    if a_src == b_src {
+        return WordSourceMergeResult {
+            merged: a_src.to_owned(),
+            conflicts: Vec::new(),
+        };
+    }
     let parsed = (
         Document::parse(base_src),
         Document::parse(a_src),

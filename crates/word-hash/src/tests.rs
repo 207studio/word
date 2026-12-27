@@ -54,6 +54,7 @@ fn empty_program() -> Program {
 fn sample_fn(crate_name: &str, is_pub: bool, name: &str, body: Vec<Stmt>) -> FnDecl {
     FnDecl {
         is_lemma: false,
+        is_ghost: false,
         ret_ownership: Ownership::Copy,
         is_pub,
         crate_name: crate_name.to_string(),
@@ -191,6 +192,7 @@ fn crate_abi_hash_invariance_and_invalidation() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
     prog.enums.push(EnumDecl {
         is_pub: true,
@@ -373,6 +375,7 @@ fn proof_unit_hash_covers_referenced_defs_new_ast_and_fail_closed_callees() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
 
     let helper = sample_fn(
@@ -386,6 +389,7 @@ fn proof_unit_hash_covers_referenced_defs_new_ast_and_fail_closed_callees() {
     );
     let main_fn = FnDecl {
         is_lemma: false,
+        is_ghost: false,
         ret_ownership: Ownership::Copy,
         is_pub: true,
         crate_name: "app".to_string(),
@@ -660,6 +664,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
     prog.structs.push(StructDecl {
         view_fields: Vec::new(),
@@ -675,6 +680,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
 
     let mut f1 = sample_fn(
@@ -881,6 +887,7 @@ fn struct_default_callee_collected_before_callees_section() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
 
     let mut user = sample_fn(
@@ -983,6 +990,7 @@ fn crate_abi_hash_transitively_hashes_referenced_consts_enums_defaults_and_contr
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
     let mut pub_fn = sample_fn(
         "lib",
@@ -1059,6 +1067,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
         span: sp(),
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
     });
     prog.enums.push(EnumDecl {
         is_pub: true,

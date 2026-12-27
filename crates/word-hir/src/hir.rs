@@ -245,6 +245,7 @@ pub struct HirStmt {
 #[derive(Debug, Clone)]
 pub enum HirStmtKind {
     GhostLet {
+        update: bool,
         name: String,
         local: LocalId,
         ty: HirTy,
@@ -340,6 +341,8 @@ pub struct HirStruct {
 
 #[derive(Debug, Clone)]
 pub struct HirModel {
+    pub is_ghost: bool,
+    pub is_key: bool,
     pub name: String,
     pub ty: HirTy,
     pub expr: Option<HirExpr>,
@@ -439,6 +442,7 @@ pub struct HirLocal {
 #[derive(Debug, Clone)]
 pub struct HirFn {
     pub is_lemma: bool,
+    pub is_ghost: bool,
     pub def_id: DefId,
     pub owner_crate: CrateId,
     pub crate_name: String,
@@ -455,6 +459,12 @@ pub struct HirFn {
     pub locals: Vec<HirLocal>,
     pub body: Vec<HirStmt>,
     pub span: Span,
+}
+
+impl HirFn {
+    pub fn is_proof(&self) -> bool {
+        self.is_lemma || self.is_ghost
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -161,13 +161,13 @@ pub(super) fn resolve_structs(
             field_locals.insert(name.clone());
         }
         for m in &mut s.models {
-            ctx.resolve_type(&mut m.ty, m.span)?;
+            ctx.in_proof().resolve_type(&mut m.ty, m.span)?;
             if s.is_pub {
                 scope
                     .pub_item(&orig_name, "struct")
                     .check_type(&m.ty, m.span)?;
             }
-            ctx.resolve_expr(&mut m.expr, &field_locals)?;
+            ctx.in_proof().resolve_expr(&mut m.expr, &field_locals)?;
             if s.is_pub {
                 scope
                     .pub_item(&orig_name, "struct")
@@ -176,7 +176,7 @@ pub(super) fn resolve_structs(
             field_locals.insert(m.name.clone());
         }
         for inv in &mut s.invariants {
-            ctx.resolve_expr(inv, &field_locals)?;
+            ctx.in_proof().resolve_expr(inv, &field_locals)?;
             if s.is_pub {
                 scope
                     .pub_item(&orig_name, "struct")

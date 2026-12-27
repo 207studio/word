@@ -500,6 +500,7 @@ impl SummaryStore {
             let mut callees = BTreeSet::new();
             let mut body_effects = BTreeSet::new();
             let mut scope = CallScope::new(&f.crate_name, &sigs);
+            scope.proof = f.is_proof();
             for p in &f.params {
                 if let Type::TypeParam(name) = &p.ty {
                     let mut invocation = Invocation::default();

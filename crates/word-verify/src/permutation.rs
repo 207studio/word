@@ -1,18 +1,20 @@
-use crate::state::{single_var, VerifyState};
+use crate::numeric::pinned;
+use crate::state::VerifyState;
 use crate::UnitCx;
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use word_ast::Expr;
 use word_smt::{bounded::Range, Formula, LinExpr};
-
-const MAX_SYMBOLIC_STORES: usize = 32;
-const MAX_PROOFS_PER_BASE: usize = 16;
-const MAX_SEQUENCE_STORES: usize = 65_536;
 
 #[derive(Default)]
 struct Changes {
     added: Vec<LinExpr>,
     removed: Vec<LinExpr>,
+}
+
+struct Reduction {
+    canonical: String,
+    base: String,
+    changes: Changes,
 }
 
 impl Changes {
@@ -34,96 +36,225 @@ impl Changes {
     }
 
     fn replace(&mut self, from: LinExpr, to: LinExpr, equal: &impl Fn(&LinExpr, &LinExpr) -> bool) {
+        if from == to {
+            return;
+        }
         Self::insert(&mut self.removed, &mut self.added, from, equal);
         Self::insert(&mut self.added, &mut self.removed, to, equal);
     }
 }
 
 impl UnitCx<'_, '_> {
-    fn swap_base(&self, array: &str) -> Option<(String, LinExpr, LinExpr)> {
-        let mut theory = self.theory.borrow_mut();
-        let (first, j, a) = theory.last_store(array)?;
-        let (base, i, b) = theory.last_store(&first)?;
-        if !single_var(&a)?.starts_with("$smt_read") || !single_var(&b)?.starts_with("$smt_read") {
-            return None;
-        }
-        (a == theory.select(&base, i.clone()) && b == theory.select(&base, j.clone()))
-            .then_some((base, i, j))
+    fn shared_version(&self, left: &str, right: &str) -> Option<String> {
+        let theory = self.theory.borrow();
+        let previous = |id: &String| theory.last_store(id).map(|(base, ..)| base);
+        let history = |version: &str| std::iter::successors(Some(version.to_owned()), previous);
+        let versions: HashSet<_> = history(left).collect();
+        history(right).find(|id| versions.contains(id))
     }
 
-    pub(crate) fn multiset_base(&self, st: &VerifyState, array: &str, len: &LinExpr) -> String {
+    fn visible_writes(&self, array: &str, base: &str) -> Option<Vec<(LinExpr, LinExpr)>> {
+        let theory = self.theory.borrow();
+        let mut cursor = array.to_owned();
+        let mut seen = HashSet::new();
+        let mut writes = Vec::new();
+        while cursor != base {
+            let (parent, index, value) = theory.last_store(&cursor)?;
+            if seen.insert(index.clone()) {
+                writes.push((index, value));
+            }
+            cursor = parent;
+        }
+        Some(writes)
+    }
+
+    fn transposition(
+        &self,
+        array: &str,
+        stop: Option<&str>,
+        equal: &impl Fn(&LinExpr, &LinExpr) -> bool,
+    ) -> Option<(String, LinExpr, LinExpr)> {
+        let (base, i, j, a, b) = {
+            let theory = self.theory.borrow();
+            let (first, j, a) = theory.last_store(array)?;
+            if stop == Some(first.as_str()) {
+                return None;
+            }
+            let (base, i, b) = theory.last_store(&first)?;
+            (base, i, j, a, b)
+        };
+        let x = self.select(&base, i.clone());
+        let y = self.select(&base, j.clone());
+        (equal(&a, &x) && equal(&b, &y)).then_some((base, i, j))
+    }
+
+    fn reduce_writes(
+        &self,
+        st: &VerifyState,
+        array: &str,
+        len: &LinExpr,
+        stop: Option<&str>,
+    ) -> Reduction {
         let range = Range {
             lower: LinExpr::constant(0),
             upper: len.clone(),
             inclusive: false,
         };
-        let remaining = Cell::new(MAX_PROOFS_PER_BASE);
-        let prove = |goal: Formula| {
-            let Some(next) = remaining.get().checked_sub(1) else {
-                return false;
-            };
-            remaining.set(next);
-            self.prove_internal(&st.path_conds, &goal).is_ok()
+        let prove = |goal: Formula| self.prove_internal(&st.path_conds, &goal).is_ok();
+        let equal = |a: &LinExpr, b: &LinExpr| a == b || prove(Formula::eq(a.clone(), b.clone()));
+        let inside = |index: &LinExpr| {
+            if let (Some(i), Some(n)) = (index.as_const(), len.as_const()) {
+                i >= 0 && i < n
+            } else {
+                prove(range.contains(index.clone()))
+            }
         };
-        let equal = |a: &LinExpr, b: &LinExpr| prove(Formula::eq(a.clone(), b.clone()));
         let mut changes = Changes::default();
         let mut canonical = array.to_owned();
-        while let Some((base, i, j)) = self.swap_base(&canonical) {
-            if !prove(Formula::And(vec![range.contains(i), range.contains(j)])) {
-                break;
-            }
-            canonical = base;
-        }
         let mut cursor = canonical.clone();
-        let mut writes = Vec::new();
-        while let Some((base, index, value)) = self.theory.borrow().last_store(&cursor) {
-            if st.content.contains_key(&format!("$append:{cursor}"))
-                || single_var(&value).is_some_and(|v| v.starts_with("$cell_phi#"))
+        while stop != Some(cursor.as_str()) {
+            if st.content.contains_key(&format!("$append:{cursor}")) {
+                break;
+            }
+            if let Some((base, _, _)) = self
+                .transposition(&cursor, stop, &equal)
+                .filter(|(_, i, j)| inside(i) && inside(j))
             {
-                break;
-            }
-            if writes.len() == MAX_SYMBOLIC_STORES {
-                return canonical;
-            }
-            cursor.clone_from(&base);
-            writes.push((base, index, value));
-        }
-        for (base, index, value) in writes {
-            if remaining.get() == 0 {
-                break;
-            }
-            if prove(range.contains(index.clone())) {
-                changes.replace(self.select(&base, index), value, &equal);
-            } else if !prove(Formula::ge(index, len.clone())) {
-                break;
+                cursor = base;
+            } else {
+                let write = self.theory.borrow().last_store(&cursor);
+                let Some((base, index, value)) = write else {
+                    break;
+                };
+                if inside(&index) {
+                    changes.replace(self.select(&base, index), value, &equal);
+                } else if !prove(Formula::Or(vec![
+                    Formula::lt(index.clone(), LinExpr::constant(0)),
+                    Formula::ge(index, len.clone()),
+                ])) {
+                    break;
+                }
+                cursor = base;
             }
             if changes.added.is_empty() && changes.removed.is_empty() {
-                canonical = base;
+                canonical.clone_from(&cursor);
             }
         }
-        canonical
+        Reduction {
+            canonical,
+            base: cursor,
+            changes,
+        }
+    }
+
+    fn join_origin(
+        &self,
+        st: &VerifyState,
+        base: &str,
+        stop: &str,
+        len: &LinExpr,
+    ) -> Option<String> {
+        let mut pending = vec![base.to_owned()];
+        let mut visited = HashSet::new();
+        let mut origin = None;
+        while let Some(version) = pending.pop() {
+            if !visited.insert(version.clone()) {
+                continue;
+            }
+            if version != stop {
+                let choice = self.theory.borrow().choice(&version);
+                if let Some((_, yes, no)) = choice {
+                    for arm in [yes, no] {
+                        pending.push(self.reduce_writes(st, &arm, len, Some(stop)).canonical);
+                    }
+                    continue;
+                }
+            }
+            if origin.replace(version).is_some() {
+                return None;
+            }
+        }
+        origin
+    }
+
+    fn conditional(condition: Formula, yes: Formula, no: Formula) -> Formula {
+        if crate::prove::same_formula(&yes, &no) {
+            return yes;
+        }
+        Formula::Or(vec![
+            Formula::And(vec![condition.clone(), yes]),
+            Formula::And(vec![Formula::negation(condition), no]),
+        ])
+    }
+
+    fn joined_writes(
+        &self,
+        st: &VerifyState,
+        array: &str,
+        base: &str,
+        other: &str,
+        len: &LinExpr,
+    ) -> Option<Formula> {
+        if array == base {
+            return None;
+        }
+        let (condition, yes, no) = self.theory.borrow().choice(base)?;
+        let writes = self.visible_writes(array, base)?;
+        let compare = |arm: String| {
+            let common = self.shared_version(&arm, other)?;
+            let version = writes.iter().rev().fold(arm, |id, (index, value)| {
+                self.store(&id, index.clone(), value.clone())
+            });
+            let x = self.reduce_writes(st, &version, len, Some(&common));
+            let y = self.reduce_writes(st, other, len, Some(&common));
+            (x.base == y.base).then(|| self.compare_changes(st, x.changes, y.changes))
+        };
+        Some(Self::conditional(condition, compare(yes)?, compare(no)?))
+    }
+
+    fn compare_changes(&self, st: &VerifyState, mut left: Changes, right: Changes) -> Formula {
+        let equal = |a: &LinExpr, b: &LinExpr| {
+            self.prove_internal(&st.path_conds, &Formula::eq(a.clone(), b.clone()))
+                .is_ok()
+        };
+        for (added, removed) in right.added.into_iter().zip(right.removed) {
+            left.replace(added, removed, &equal);
+        }
+        match (left.added.as_slice(), left.removed.as_slice()) {
+            ([], []) => Formula::True,
+            ([a], [b]) => Formula::eq(a.clone(), b.clone()),
+            _ => {
+                let len = LinExpr::constant(left.added.len() as i128);
+                let a = self.theory.borrow_mut().vector(left.added);
+                let b = self.theory.borrow_mut().vector(left.removed);
+                self.bag_equality(&a, &b, &len)
+            }
+        }
     }
 
     fn sequence_values(&self, st: &VerifyState, array: &str, count: usize) -> Option<Vec<LinExpr>> {
-        if count > MAX_SEQUENCE_STORES {
-            return None;
-        }
-        let mut values = vec![None; count];
-        let mut missing = count;
+        let mut values = HashMap::new();
         let mut cursor = array.to_owned();
-        for _ in 0..MAX_SEQUENCE_STORES {
-            if missing == 0 {
-                break;
+        let theory = self.theory.borrow();
+        while values.len() < count {
+            if let Some(vector) = theory.vector_values(&cursor) {
+                return Some(
+                    vector
+                        .get(..count)?
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| values.remove(&i).unwrap_or_else(|| v.clone()))
+                        .collect(),
+                );
             }
-            let (base, index, value) = self.theory.borrow().last_store(&cursor)?;
-            let at = usize::try_from(crate::numeric::pinned(st, index).as_const()?).ok()?;
-            if let Some(slot @ None) = values.get_mut(at) {
-                *slot = Some(value);
-                missing -= 1;
+            let (base, index, value) = theory.last_store(&cursor)?;
+            let at = usize::try_from(pinned(st, index).as_const()?).ok()?;
+            if at < count {
+                values.entry(at).or_insert(value);
             }
             cursor = base;
         }
-        values.into_iter().collect()
+        Some(values.into_values().collect())
     }
 
     fn compare_sequences(
@@ -133,11 +264,16 @@ impl UnitCx<'_, '_> {
         right: &str,
         count: usize,
     ) -> Option<Formula> {
-        let mut counts = HashMap::new();
+        let mut raw = HashMap::new();
         for (array, delta) in [(left, 1), (right, -1)] {
             for value in self.sequence_values(st, array, count)? {
-                let value = crate::numeric::pinned(st, value);
-                *counts.entry(value).or_insert(0_i64) += delta;
+                *raw.entry(value).or_insert(0_i64) += delta;
+            }
+        }
+        let mut counts = HashMap::new();
+        for (value, delta) in raw {
+            if delta != 0 {
+                *counts.entry(pinned(st, value)).or_insert(0_i64) += delta;
             }
         }
         counts.retain(|_, n| *n != 0);
@@ -157,7 +293,39 @@ impl UnitCx<'_, '_> {
                 Formula::eq(b, a)
             });
         }
-        None
+        if counts
+            .keys()
+            .any(|value| value.coeffs.keys().any(|key| key.starts_with("$smt_read")))
+        {
+            return None;
+        }
+        Some(self.bag_equality(left, right, &LinExpr::constant(count as i128)))
+    }
+
+    fn bag_equality(&self, left: &str, right: &str, len: &LinExpr) -> Formula {
+        let mut theory = self.theory.borrow_mut();
+        let x = theory.multiset(left, len.clone());
+        let y = theory.multiset(right, len.clone());
+        Formula::eq(x, y)
+    }
+
+    fn equal_prefix(&self, st: &VerifyState, left: &str, right: &str, n: &LinExpr) -> bool {
+        if ![left, right]
+            .iter()
+            .all(|id| self.theory.borrow().has_element_data(id))
+        {
+            return false;
+        }
+        let binder = self.theory.borrow_mut().binder();
+        let index = LinExpr::var(&binder);
+        let body = Formula::eq(self.select(left, index.clone()), self.select(right, index));
+        let range = Range {
+            lower: LinExpr::constant(0),
+            upper: n.clone(),
+            inclusive: false,
+        };
+        let equal = self.theory.borrow_mut().quantify(true, binder, range, body);
+        self.prove_internal(&st.path_conds, &equal).is_ok()
     }
 
     pub(crate) fn permutation_formula(
@@ -176,45 +344,97 @@ impl UnitCx<'_, '_> {
         if left == right || n.as_const() == Some(0) || m.as_const() == Some(0) {
             return Some(lengths);
         }
-        if let (Some(a), Some(b)) = (
-            crate::numeric::pinned(st, n.clone()).as_const(),
-            crate::numeric::pinned(st, m.clone()).as_const(),
-        ) {
-            if a != b {
-                return Some(Formula::False);
-            }
-            if let Some(result) =
-                self.compare_sequences(st, &left, &right, usize::try_from(a).ok()?)
+        let left_len = pinned(st, n.clone());
+        let right_len = pinned(st, m.clone());
+        let count = match (left_len.as_const(), right_len.as_const()) {
+            (Some(x), Some(y)) if x != y => return Some(Formula::False),
+            (Some(x), Some(_)) => usize::try_from(x).ok(),
+            _ => None,
+        };
+        let equal = self.same_multiset(st, &left, &right, &n, &m, count);
+        Some(Formula::And(vec![lengths, equal]))
+    }
+
+    fn same_multiset(
+        &self,
+        st: &VerifyState,
+        left: &str,
+        right: &str,
+        n: &LinExpr,
+        m: &LinExpr,
+        count: Option<usize>,
+    ) -> Formula {
+        if left == right {
+            return Formula::True;
+        }
+        if let Some(result) = count.and_then(|k| self.compare_sequences(st, left, right, k)) {
+            return result;
+        }
+        let shared = self.shared_version(left, right);
+        if let Some(base) = shared.as_deref().filter(|&s| s != left && s != right) {
+            if self
+                .visible_writes(left, base)
+                .zip(self.visible_writes(right, base))
+                .is_some_and(|(a, b)| a == b)
             {
-                return Some(result);
+                return Formula::True;
             }
         }
-        let left = self.multiset_base(st, &left, &n);
-        let right = self.multiset_base(st, &right, &m);
+        let x = self.reduce_writes(st, left, n, shared.as_deref());
+        let y = self.reduce_writes(st, right, m, shared.as_deref());
+        let (left, right) = (x.canonical, y.canonical);
         if left == right {
-            return Some(lengths);
+            return Formula::True;
+        }
+        if x.base == y.base {
+            return self.compare_changes(st, x.changes, y.changes);
+        }
+        if left != x.base || right != y.base {
+            let a = self.join_origin(st, &x.base, &right, n);
+            if a.as_ref() == Some(&right) {
+                return self.compare_changes(st, x.changes, Changes::default());
+            }
+            let b = self.join_origin(st, &y.base, &left, m);
+            if b.as_ref() == Some(&left) {
+                return self.compare_changes(st, Changes::default(), y.changes);
+            }
+            if a.is_some() && a == b {
+                return self.compare_changes(st, x.changes, y.changes);
+            }
+            if let Some(equal) = self
+                .joined_writes(st, &left, &x.base, &right, n)
+                .or_else(|| self.joined_writes(st, &right, &y.base, &left, m))
+            {
+                return equal;
+            }
         }
         for (after, before) in [(&left, &right), (&right, &left)] {
-            let Some((base, index, value)) = self.theory.borrow().last_store(after) else {
-                continue;
-            };
-            if base == *before {
+            let choice = self.theory.borrow().choice(after);
+            if let Some((condition, yes, no)) = choice {
+                let [yes, no] = [yes, no]
+                    .map(|version| self.reduce_writes(st, &version, n, Some(before)).canonical);
+                if yes == no {
+                    return self.same_multiset(st, &yes, before, n, m, count);
+                }
+                let [yes, no] =
+                    [yes, no].map(|version| self.same_multiset(st, &version, before, n, m, count));
+                return Self::conditional(condition, yes, no);
+            }
+            let write = self.theory.borrow().last_store(after);
+            if let Some((base, index, value)) = write.filter(|(base, ..)| base == before) {
                 let inside = Range {
                     lower: LinExpr::constant(0),
                     upper: n.clone(),
                     inclusive: false,
                 }
                 .contains(index.clone());
-                let unchanged = Formula::eq(self.select(before, index), value);
-                return Some(Formula::And(vec![
-                    lengths,
-                    Formula::Or(vec![Formula::negation(inside), unchanged]),
-                ]));
+                let unchanged = Formula::eq(self.select(&base, index), value);
+                return Formula::Or(vec![Formula::negation(inside), unchanged]);
             }
         }
-        let mut theory = self.theory.borrow_mut();
-        let x = theory.multiset(&left, m.clone());
-        let y = theory.multiset(&right, m);
-        Some(Formula::And(vec![lengths, Formula::eq(x, y)]))
+        if self.equal_prefix(st, &left, &right, n) {
+            return Formula::True;
+        }
+        self.bag_equality(&left, &right, m)
     }
 }

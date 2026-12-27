@@ -35,6 +35,7 @@ fn proof_erasure_preserves_code_data_and_debug_lines() {
 fn main() -> i64 eff { io } {
     let x: i64 = 42;
     ghost let saved: i64 = x;
+    ghost saved = measure(saved);
     if x > 0 {
         assert(forall i in 0..=saved => i <= saved);
         witness(slice.len("dead argument"));
@@ -46,6 +47,9 @@ fn main() -> i64 eff { io } {
 pub lemma fn witness(x: i64) {
     ghost let hidden: i64 = slice.len("dead body");
     assert(x == x);
+}
+pub ghost fn measure(x: i64) -> i64 {
+    ret x + slice.len("dead ghost body");
 }"#;
     let plain = source
         .lines()
@@ -81,6 +85,23 @@ pub lemma fn witness(x: i64) {
             }
         }
     }
+}
+
+#[test]
+fn ghost_state_preserves_runtime_layout_and_writes() {
+    let plain = "struct State { n: i64 }
+        fn main() -> i64 { let s = State { n: 3 }; s.n = 7; ret s.n; }";
+    let tracked = "struct State { n: i64, ghost history: Seq<i64> }
+        fn main() -> i64 {
+            let s = State { n: 3 };
+            ghost s.history = seq_push(s.history, s.n);
+            s.n = 7;
+            ret s.n;
+        }";
+    let expected = compile(plain, OptLevel::Fast, false);
+    let actual = compile(tracked, OptLevel::Fast, false);
+    assert_eq!(format_module(&actual), format_module(&expected));
+    assert_eq!(interpret_entry(&actual).unwrap().ret, InterpVal::Scalar(7));
 }
 
 #[test]
@@ -125,6 +146,7 @@ fn proof_values_cannot_cross_into_runtime() {
         "fn main() -> i64 { let g = 3; if true { ghost let g: i64 = 7; ret g; } ret g; }",
         "fn main() -> i64 { ghost let g: bool = true; if g { ret 1; } ret 0; }",
         "lemma fn witness() {} fn f() { let value = witness(); }",
+        "ghost fn read() -> i64 { ret 7; } fn main() -> i64 { ret read(); }",
         "fn f() -> bool { ret exists i in 0..1 => i == 0; }",
     ] {
         let err = lower_program(&parse(src), LowerOptions::default()).expect_err(src);

@@ -24,7 +24,7 @@ pub(crate) fn validate_pal_source(program: &Program) -> Result<(), String> {
             continue;
         }
         if !f.is_pub
-            || f.is_lemma
+            || f.is_proof()
             || !f.type_params.is_empty()
             || f.ret_ty != Type::I64
             || !f.requires.is_empty()

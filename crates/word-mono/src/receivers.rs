@@ -4,6 +4,7 @@ use word_ast::{DropInfo, Expr, ExprKind, Ownership, Program, Stmt, StmtKind, Typ
 
 #[derive(Default)]
 struct Receivers {
+    proofs: HashSet<String>,
     owners: HashMap<String, Type>,
     views: HashMap<String, usize>,
     next: usize,
@@ -17,6 +18,12 @@ pub(crate) fn bind(program: &mut Program) {
     for f in &program.functions {
         if !names.insert(f.name.as_str()) {
             ambiguous.insert(f.name.clone());
+        }
+        if f.is_proof() {
+            pass.proofs.insert(f.name.clone());
+            pass.proofs
+                .insert(word_hir::canonical_key(&f.crate_name, &f.name));
+            continue;
         }
         let owner = !matches!(f.ret_ownership, Ownership::Inout | Ownership::View)
             && drops.needs_drop(&f.ret_ty);
@@ -65,7 +72,7 @@ pub(crate) fn bind(program: &mut Program) {
         return;
     }
     for f in &mut program.functions {
-        if !f.is_lemma {
+        if !f.is_proof() {
             pass.block(&mut f.body);
         }
     }
@@ -133,6 +140,9 @@ impl Receivers {
                 _ => return,
             }
         };
+        if callee == "assert" || self.proofs.contains(callee) {
+            return;
+        }
         let views = self.views.get(callee).copied().unwrap_or(0);
         for (i, arg) in args.iter_mut().take(views.max(1)).enumerate() {
             self.expr(arg, out);

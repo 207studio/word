@@ -222,6 +222,7 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
     let mut in_range = false;
     let mut out = String::with_capacity(src.len() + 16);
     let mut indent = 0usize;
+    let mut match_clause = None;
     let mut end = 0;
     let mut rest = pieces;
     while let Some(first) = rest.first() {
@@ -242,11 +243,11 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
                 _
             )
         ) || (indent > 0 && matches!(first, Piece::Token(TokenKind::Inv, _)));
-        let level =
-            indent.saturating_sub(line.iter().take_while(is_close).count()) + usize::from(clause);
+        let level = indent.saturating_sub(line.iter().take_while(is_close).count())
+            + usize::from(clause || match_clause.is_some());
         out.push_str(&"    ".repeat(level));
         end = first.span().start;
-        let (mut opens, mut closes) = (0usize, 0usize);
+        let mut pending_match = false;
         for piece in line {
             let span = piece.span();
             if matches!(piece, Piece::Token(TokenKind::LBrace, _)) {
@@ -262,14 +263,24 @@ fn layout(src: &str, pieces: &[Piece]) -> String {
                 in_range = false;
             }
             match piece {
-                Piece::Token(TokenKind::LBrace, _) => opens += 1,
-                Piece::Token(TokenKind::RBrace, _) if opens > 0 => opens -= 1,
-                Piece::Token(TokenKind::RBrace, _) => closes += 1,
+                Piece::Token(TokenKind::Match, _) if clause => pending_match = true,
+                Piece::Token(TokenKind::LBrace, _) => {
+                    if pending_match {
+                        match_clause.get_or_insert(indent);
+                        pending_match = false;
+                    }
+                    indent += 1;
+                }
+                Piece::Token(TokenKind::RBrace, _) => {
+                    indent = indent.saturating_sub(1);
+                    if match_clause == Some(indent) {
+                        match_clause = None;
+                    }
+                }
                 _ => {}
             }
         }
         out.push('\n');
-        indent = indent.saturating_sub(closes) + opens;
         rest = following;
     }
     out
@@ -334,6 +345,25 @@ mod tests {
         let src = "lemma  fn  check(n: i64)\nreq  forall i in 0..n => i < n\n{\nghost  let saved: i64 = n\nassert(exists j in 0..=saved => j == n)\n}\n";
         let out = format_source(src).unwrap();
         assert_eq!(out, "lemma fn check(n: i64)\n    req forall i in 0..n => i < n\n{\n    ghost let saved: i64 = n\n    assert(exists j in 0..=saved => j == n)\n}\n");
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
+    fn key_model_keeps_its_modifier_and_top_level_indent() {
+        let src = "struct K { bytes: Bytes }\n  model  key  units: Seq<u8> = bytes.items\n";
+        let formatted = format_source(src).unwrap();
+        assert_eq!(
+            formatted,
+            "struct K { bytes: Bytes }\nmodel key units: Seq<u8> = bytes.items\n"
+        );
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn ghost_models_and_contract_match_arms_keep_their_scopes() {
+        let src = "struct S {\nghost  xs: Seq<i64>,\n}\nghost  model n: i64\nghost  fn f(x: S) -> Result\nens  match ret {\nResult::Ok(n) => n >= 0,\nResult::Err(_) => true\n}\n{\nghost  x.n = 1\nret Result::Ok(1)\n}\n";
+        let out = format_source(src).unwrap();
+        assert_eq!(out, "struct S {\n    ghost xs: Seq<i64>,\n}\nghost model n: i64\nghost fn f(x: S) -> Result\n    ens match ret {\n        Result::Ok(n) => n >= 0,\n        Result::Err(_) => true\n    }\n{\n    ghost x.n = 1\n    ret Result::Ok(1)\n}\n");
         assert_eq!(format_source(&out).unwrap(), out);
     }
 

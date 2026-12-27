@@ -1,9 +1,33 @@
+use crate::cap::fn_canonical_key;
 use crate::UnitCx;
 use std::collections::BTreeSet;
-use word_ast::ast::*;
+use word_ast::{FnDecl, Ownership, Type};
+use word_hir::{canonical_key, DefId, HirFn, HirNodeIndex, HirProgram, HirTy};
 use word_own::{ExitIndex, ExitKind};
 
-const ALLOC: &str = "std-alloc";
+mod evidence;
+
+fn element_def(hir: &HirProgram, args: &[Type], ty: &HirTy) -> Option<DefId> {
+    let (name, target) = match (args, ty) {
+        ([Type::Struct(name)], HirTy::Struct(id, params))
+        | ([Type::Enum(name)], HirTy::Enum(id, params))
+            if params.is_empty() =>
+        {
+            (name, *id)
+        }
+        _ => return None,
+    };
+    let mut declarations = hir
+        .structs
+        .iter()
+        .map(|s| s.def)
+        .chain(hir.user_enums().iter().map(|e| e.def))
+        .filter(|id| {
+            let def = hir.defs.get(*id);
+            name == &def.name || *name == canonical_key(&def.crate_name, &def.name)
+        });
+    (declarations.next()? == target && declarations.next().is_none()).then_some(target)
+}
 
 impl UnitCx<'_, '_> {
     pub(crate) fn needs_recursion_measure(&self, f: &FnDecl, key: &str) -> bool {
@@ -13,201 +37,194 @@ impl UnitCx<'_, '_> {
     }
 
     pub(crate) fn has_structural_drop(&self, f: &FnDecl, key: &str) -> bool {
-        self.call_graph
-            .implicit_drops
-            .get(key)
-            .is_some_and(|targets| self.structural_drop(f, key, targets))
-    }
-
-    fn structural_drop(&self, f: &FnDecl, key: &str, targets: &BTreeSet<String>) -> bool {
-        let [receiver] = f.params.as_slice() else {
+        let Some(targets) = self.call_graph.implicit_drops.get(key) else {
             return false;
         };
+        let Some(id) = self.drop_receiver(f, key) else {
+            return false;
+        };
+        let hir = &self.view.program;
+        if hir.drop_for_type(id).is_some_and(|d| !d.body.is_empty()) {
+            return self.owned_element(id, f, key, targets).is_some();
+        }
+        let matches = |ty: &HirTy, target: &str| {
+            let (HirTy::Struct(id, _) | HirTy::Enum(id, _)) = ty else {
+                return false;
+            };
+            let def = hir.defs.get(*id);
+            canonical_key(&def.crate_name, &def.name) == target
+        };
+        targets.iter().all(|target| {
+            hir.struct_by_def(id).is_some_and(|s| {
+                s.fields
+                    .iter()
+                    .any(|(field, ty)| !s.view_fields.contains(field) && matches(ty, target))
+            }) || hir.enum_by_def(id).is_some_and(|e| {
+                e.variants
+                    .iter()
+                    .filter_map(|v| v.payload.as_ref())
+                    .any(|ty| matches(ty, target))
+            })
+        })
+    }
+
+    fn drop_receiver(&self, f: &FnDecl, key: &str) -> Option<DefId> {
+        let [receiver] = f.params.as_slice() else {
+            return None;
+        };
+        let hir = &self.view.program;
+        let ty = HirTy::from_ast(&receiver.ty, &f.crate_name, &hir.defs, &hir.consts).ok()?;
+        let (HirTy::Struct(id, args) | HirTy::Enum(id, args)) = ty else {
+            return None;
+        };
+        let def = hir.defs.get(id);
+        let type_key = self.items.generics.drop_types.get(key)?;
         if receiver.ownership != Ownership::Own
+            || !args.is_empty()
+            || def.crate_name != f.crate_name
+            || canonical_key(&def.crate_name, &def.name) != *type_key
+        {
+            return None;
+        }
+        match (self.drop_info.decl(type_key), hir.drop_for_type(id)) {
+            (Some(decl), Some(drop)) => {
+                HirNodeIndex::for_drop(decl, drop).ok()?;
+            }
+            (None, None) => {}
+            _ => return None,
+        }
+        Some(id)
+    }
+
+    fn owned_element(
+        &self,
+        id: DefId,
+        f: &FnDecl,
+        key: &str,
+        targets: &BTreeSet<String>,
+    ) -> Option<evidence::Element> {
+        let hir = &self.view.program;
+        let typed = hir.struct_by_def(id)?;
+        let drop = hir.drop_for_type(id)?;
+        let owner = self.types.struct_decl(&f.crate_name, &typed.name)?;
+        let decl = self
+            .drop_info
+            .decl(self.items.generics.drop_types.get(key)?)?;
+        if owner.crate_name != f.crate_name
+            || owner.name != typed.name
+            || !owner.is_opaque
+            || !owner.view_fields.is_empty()
+            || owner.mono_origin.is_none()
+            || !owner.type_params.is_empty()
+            || decl.crate_name != owner.crate_name
+            || decl.mono_origin != owner.mono_origin
+            || decl.type_name != typed.name
             || !self
                 .cap_policy
                 .sealed
-                .get(ALLOC)
+                .get(&owner.crate_name)
                 .is_some_and(|s| s.contains("raw_mem"))
-        {
-            return false;
-        }
-        if f.body.is_empty() {
-            let members = self
-                .types
-                .members(&f.crate_name, &receiver.ty)
-                .into_iter()
-                .filter_map(|ty| match ty {
-                    Type::Struct(n) | Type::Enum(n) => Some(self.types.type_key(&f.crate_name, &n)),
-                    _ => None,
-                })
-                .collect();
-            return targets.is_subset(&members);
-        }
-        f.crate_name == ALLOC
-            && targets.len() == 1
-            && self
-                .owned_element(f, key, receiver)
-                .is_some_and(|element| targets.contains(&element))
-    }
-
-    fn owned_element(&self, f: &FnDecl, key: &str, receiver: &Param) -> Option<String> {
-        let Type::Struct(name) = &receiver.ty else {
-            return None;
-        };
-        let owner = self.types.struct_decl(ALLOC, name)?;
-        let drop = self
-            .drop_info
-            .decl(self.items.generics.drop_types.get(key)?)?;
-        let origin = owner.mono_origin.as_deref()?;
-        if owner.crate_name != ALLOC
-            || !owner.is_pub
-            || !owner.is_opaque
-            || owner.fields.iter().any(|(_, ty)| *ty != Type::I64)
-            || drop.crate_name != ALLOC
-            || drop.mono_origin != owner.mono_origin
-            || drop.type_name != *name
+            || !decl.effects.iter().any(|e| e == "raw_mem")
         {
             return None;
         }
-        let (stmt, index, path) = match origin {
-            "std_alloc__Box" | "Box" => {
-                let (take, path) = box_take(&f.body, &receiver.name)?;
-                (take, None, path)
-            }
-            "std_alloc__RawBuf" | "RawBuf" => {
-                let (take, index) = buffer_take(&f.body, &receiver.name)?;
-                (
-                    take,
-                    Some(index),
-                    word_own::HirPath::default().child(1).child(1).child(1),
-                )
-            }
-            _ => return None,
-        };
-        let StmtKind::Let {
-            value,
-            ownership: Ownership::Own | Ownership::Copy,
-            ..
-        } = &stmt.kind
-        else {
+        if typed.drop != Some(drop.def) || !typed.fields.iter().all(|(_, ty)| ty.is_scalar()) {
             return None;
-        };
-        let ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } = &value.kind
-        else {
-            return None;
-        };
-        let ([ptr, offset], [ty @ (Type::Struct(element) | Type::Enum(element))]) =
-            (args.as_slice(), type_args.as_slice())
-        else {
-            return None;
-        };
-        if callee != "mem.take"
-            || !field(ptr, &receiver.name, "ptr")
-            || *name != format!("{origin}__{}", element.replace("::", "__"))
-            || !element_offset(offset, index, ty)
-        {
+        }
+        let element = evidence::cleanup(typed, drop)?;
+        let target = hir
+            .defs
+            .get(element_def(hir, &owner.instance_args, &element.ty)?);
+        let target_key = canonical_key(&target.crate_name, &target.name);
+        if targets.len() != 1 || !targets.contains(&target_key) {
             return None;
         }
         let report = self.items.own.get(key)?;
-        let binding = ExitIndex::new(f).at(&path);
-        let plan = report.exits.get(&(binding.clone(), ExitKind::Scope))?;
-        let [action] = plan.cleanup_lifo.as_slice() else {
-            return None;
+        let binding = ExitIndex::new(f).at(&element.binding);
+        let mut actions = report
+            .exits
+            .values()
+            .filter(|plan| plan.kind == ExitKind::Scope)
+            .flat_map(|plan| &plan.cleanup_lifo);
+        let action = actions.next()?;
+        (report.diags.is_empty()
+            && report.effect_drops().len() == 1
+            && actions.next().is_none()
+            && action.binding == binding
+            && action.type_key == target_key)
+            .then_some(element)
+    }
+
+    pub(crate) fn owned_projection(&self, getter: &HirFn) -> bool {
+        let [param] = getter.params.as_slice() else {
+            return false;
         };
-        let target = self.types.type_key(ALLOC, element);
-        (action.binding == binding && action.type_key == target && report.drops().len() == 1)
-            .then_some(target)
-    }
-}
-
-fn var(e: &Expr, name: &str) -> bool {
-    matches!(&e.kind, ExprKind::Var(n) if n == name)
-}
-
-fn field(e: &Expr, receiver: &str, field: &str) -> bool {
-    matches!(&e.kind, ExprKind::FieldAccess(base, n) if n == field && var(base, receiver))
-}
-
-fn box_take<'a>(body: &'a [Stmt], receiver: &str) -> Option<(&'a Stmt, word_own::HirPath)> {
-    let StmtKind::If {
-        cond, then_body, ..
-    } = &body.first()?.kind
-    else {
-        return None;
-    };
-    let ExprKind::BinOp(BinOp::Ne, ptr, zero) = &cond.kind else {
-        return None;
-    };
-    if !field(ptr, receiver, "ptr") || !matches!(zero.kind, ExprKind::Int(0)) {
-        return None;
-    }
-    let first = then_body.first()?;
-    let path = word_own::HirPath::default().child(0).child(0).child(0);
-    match &first.kind {
-        StmtKind::If {
-            cond, then_body, ..
-        } if matches!(cond.kind, ExprKind::Bool(true)) => {
-            Some((then_body.first()?, path.child(0).child(0)))
+        let HirTy::Struct(id, args) = &param.ty else {
+            return false;
+        };
+        let Some(owner) = self.view.program.struct_by_def(*id) else {
+            return false;
+        };
+        if !args.is_empty()
+            || getter.is_proof()
+            || getter.crate_name != owner.crate_name
+            || !matches!(param.ownership, Ownership::View | Ownership::Inout)
+            || getter.ret_ownership != param.ownership
+        {
+            return false;
         }
-        _ => Some((first, path)),
+        let Some(unit) = self
+            .items
+            .units
+            .iter()
+            .find(|u| u.type_name == owner.name && u.function.crate_name == owner.crate_name)
+        else {
+            return false;
+        };
+        let key = fn_canonical_key(&unit.function);
+        if self.drop_receiver(&unit.function, &key) != Some(*id) {
+            return false;
+        }
+        self.call_graph
+            .implicit_drops
+            .get(&key)
+            .and_then(|targets| self.owned_element(*id, &unit.function, &key, targets))
+            .is_some_and(|element| element.projects(owner, param.local, getter))
     }
 }
 
-fn buffer_take<'a>(body: &'a [Stmt], receiver: &str) -> Option<(&'a Stmt, &'a str)> {
-    let [init, test, ..] = body else { return None };
-    let StmtKind::Let { name, value, .. } = &init.kind else {
-        return None;
-    };
-    let StmtKind::While {
-        test_prefix,
-        cond,
-        decreases: Some(rank),
-        body,
-        ..
-    } = &test.kind
-    else {
-        return None;
-    };
-    let ExprKind::BinOp(BinOp::Gt, index, zero) = &cond.kind else {
-        return None;
-    };
-    let [step, take] = body.as_slice() else {
-        return None;
-    };
-    let StmtKind::Assign {
-        name: dest,
-        value: next,
-    } = &step.kind
-    else {
-        return None;
-    };
-    let ExprKind::BinOp(BinOp::Sub, prev, one) = &next.kind else {
-        return None;
-    };
-    (field(value, receiver, "init")
-        && test_prefix.is_empty()
-        && var(index, name)
-        && matches!(zero.kind, ExprKind::Int(0))
-        && var(rank, name)
-        && dest == name
-        && var(prev, name)
-        && matches!(one.kind, ExprKind::Int(1)))
-    .then_some((take, name))
-}
+#[test]
+fn element_identity_requires_one_unambiguous_nominal_argument() {
+    use word_parse::{lexer::tokenize, parser::Parser};
 
-fn element_offset(offset: &Expr, index: Option<&str>, ty: &Type) -> bool {
-    let Some(index) = index else {
-        return matches!(offset.kind, ExprKind::Int(0));
-    };
-    let ExprKind::BinOp(BinOp::Mul, i, size) = &offset.kind else {
-        return false;
-    };
-    var(i, index)
-        && matches!(&size.kind, ExprKind::Call { callee, type_args, args }
-        if callee == "mem.size_of" && type_args == std::slice::from_ref(ty) && args.is_empty())
+    let tokens = tokenize("struct slice_i64 { n: i64 }").unwrap();
+    let mut program = Parser::new(tokens).parse_program().unwrap();
+    program.structs[0].crate_name = "one".into();
+    let hir = word_hir::build_hir(&program);
+    let id = hir.structs[0].def;
+    let ty = HirTy::Struct(id, Vec::new());
+    let nominal = Type::Struct("slice_i64".into());
+    assert_eq!(
+        element_def(&hir, std::slice::from_ref(&nominal), &ty),
+        Some(id)
+    );
+    for args in [
+        vec![],
+        vec![Type::Enum("slice_i64".into())],
+        vec![Type::Slice(Box::new(Type::I64))],
+        vec![nominal.clone(), nominal.clone()],
+    ] {
+        assert_eq!(element_def(&hir, &args, &ty), None);
+    }
+
+    let mut other = program.structs[0].clone();
+    other.crate_name = "two".into();
+    program.structs.push(other);
+    let hir = word_hir::build_hir(&program);
+    let id = hir.structs[0].def;
+    let ty = HirTy::Struct(id, Vec::new());
+    let resolve = |name: &str| element_def(&hir, &[Type::Struct(name.into())], &ty);
+    assert_eq!(resolve("slice_i64"), None);
+    assert_eq!(resolve("one::slice_i64"), Some(id));
+    assert_eq!(resolve("two::slice_i64"), None);
 }

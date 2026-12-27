@@ -15,6 +15,7 @@ pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     h.write_str(&s.name);
     hash_strs(h, &s.type_params);
     hash_opt_str(h, s.mono_origin.as_deref());
+    hash_types(h, &s.instance_args);
     h.write_u64(s.fields.len() as u64);
     for (fname, fty) in &s.fields {
         h.write_str(fname);
@@ -51,6 +52,8 @@ pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     let inv_env = field_env(s);
     h.write_u64(s.models.len() as u64);
     for m in &s.models {
+        h.write_bool(m.is_ghost);
+        h.write_bool(m.is_key);
         h.write_str(&m.name);
         hash_type(h, &m.ty);
         hash_expr(h, &m.expr, &inv_env);
@@ -183,4 +186,20 @@ pub(crate) fn hash_iface_impl_decl(h: &mut DomainHasher, imp: &IfaceImplDecl) {
         h.write_str(m);
         h.write_str(f);
     }
+}
+
+#[test]
+fn struct_abi_distinguishes_instance_arguments_with_the_same_spelling() {
+    use word_parse::{lexer::tokenize, parser::Parser};
+
+    let tokens = tokenize("pub opaque struct Cell__slice_i64 { ptr: i64 }").unwrap();
+    let mut program = Parser::new(tokens).parse_program().unwrap();
+    let abi = |p: &Program| crate::crate_abi_hash("", p, &Default::default(), None);
+    program.structs[0].mono_origin = Some("Cell".into());
+    let original = abi(&program);
+    program.structs[0].instance_args = vec![Type::Struct("slice_i64".into())];
+    let nominal = abi(&program);
+    assert_ne!(original, nominal);
+    program.structs[0].instance_args = vec![Type::Slice(Box::new(Type::I64))];
+    assert_ne!(nominal, abi(&program));
 }

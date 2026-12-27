@@ -223,6 +223,38 @@ fn imported_consts_reach_local_alias_refinements() {
 }
 
 #[test]
+fn audit_keeps_effects_when_the_target_omits_a_contract_definition() {
+    let sandbox = Sandbox::new();
+    let manifest = "kind = \"lib\"\ntargets = [\"macos-arm64\"]\nallowed_effects = []\n[target.macos-arm64]\nentry = \"src/platform.word\"\n";
+    let source = "pub fn status() -> i64 ens ret == CODE { ret CODE; }\n";
+    sandbox.workspace(
+        "ws",
+        &[
+            ("native", manifest, source),
+            ("common", "kind = \"lib\"\nallowed_effects = []\n",
+             "pub fn apply<F: Fn(i64) -> i64>(f: F) -> i64 { ret f(0); }\npub fn zero() -> i64 { ret apply(|x| x); }\n"),
+        ],
+    );
+    sandbox.write(
+        "ws/crates/native/src/platform.word",
+        "pub const CODE: i64 = 7;\n",
+    );
+    let audit = |target| sandbox.run(&["ws", "audit", "ws", target]);
+    expect(&audit("--target=macos-arm64"), 0, "CLEAN");
+    expect(&audit("--target=wasm32"), 0, "native");
+    sandbox.write(
+        "ws/crates/native/src/lib.word",
+        &format!("{source}pub fn notify() eff {{io}} {{io.println(7);}}\n"),
+    );
+    expect(&audit("--target=wasm32"), 3, "io");
+    sandbox.write(
+        "ws/crates/native/src/lib.word",
+        &source.replace("== CODE", "== OTHER"),
+    );
+    expect(&audit("--target=macos-arm64"), 2, "OTHER");
+}
+
+#[test]
 fn audit_follows_each_crates_own_dispatch() {
     let sandbox = Sandbox::new();
     sandbox.workspace(

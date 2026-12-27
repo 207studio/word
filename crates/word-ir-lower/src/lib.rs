@@ -158,6 +158,27 @@ mod tests {
     }
 
     #[test]
+    fn array_lengths_preserve_receiver_evaluation() {
+        let (_, _, result) = run_e2e(
+            r#"
+            struct Row { slots: [i64; 3], len: i64 }
+            fn count(view r: Row) -> i64 { ret r.slots.len + r.len; }
+            fn row() -> Row eff { io } {
+                io.print("row");
+                ret Row { slots: [8, 9, 10], len: 7 };
+            }
+            fn main() -> i64 eff { io } {
+                let r = Row { slots: [1, 2, 4], len: 5 };
+                let a: [i64; 2] = [6, 7];
+                ret count(r) + a.len + row().slots.len;
+            }
+            "#,
+        );
+        assert_eq!(result.ret, InterpVal::Scalar(13));
+        assert_eq!(result.stdout, b"row");
+    }
+
+    #[test]
     fn test_ir_e2e_structs_arrays_slices_enums_and_loops() {
         let src = r#"
             const N: i64 = 6;

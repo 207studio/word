@@ -172,6 +172,12 @@ impl Mutations<'_> {
                 StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self
                     .out
                     .extend(sources.get(var.as_str()).into_iter().flatten()),
+                StmtKind::GhostLet {
+                    name, update: true, ..
+                } => {
+                    let root = name.split('.').next().unwrap_or(name);
+                    self.out.extend(sources.get(root).into_iter().flatten());
+                }
                 StmtKind::GhostLet { .. } | StmtKind::Break | StmtKind::Continue => {}
             }
         }

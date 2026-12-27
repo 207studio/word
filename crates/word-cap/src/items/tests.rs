@@ -24,6 +24,7 @@ fn structure(name: String, fields: Vec<(String, Type)>, invariant: bool) -> Stru
         invariants,
         type_params: Vec::new(),
         mono_origin: None,
+        instance_args: Vec::new(),
         span: Span::new(1, 1),
     }
 }
@@ -123,6 +124,24 @@ fn invariant_walk_over_shared_fields_reports_opaque_leaf() {
         vec![import("f", Ownership::View, "S0")],
     );
     assert_eq!(found, vec![diag("E_TYPE_INV", "f")]);
+}
+
+#[test]
+fn plain_struct_proofs_cannot_cross_foreign_boundaries() {
+    let mut s = structure("S".into(), vec![("a".into(), Type::I64)], true);
+    s.is_opaque = false;
+    let check = |s| rejected(vec![s], vec![import("f", Ownership::View, "S")]);
+    assert_eq!(check(s.clone()), [diag("E_TYPE_INV", "f")]);
+    let expr = s.invariants.pop().unwrap();
+    s.models.push(word_ast::ModelField {
+        is_key: false,
+        is_ghost: true,
+        name: "flag".into(),
+        ty: Type::Bool,
+        expr,
+        span: s.span,
+    });
+    assert_eq!(check(s), [diag("E_TYPE_INV", "f")]);
 }
 
 #[test]

@@ -281,7 +281,7 @@ impl SurfaceResolver {
         Ok(Some((found.fname.clone(), targs)))
     }
 
-    pub(super) fn lookup_method(
+    pub(super) fn lookup_impl_method(
         &self,
         recv_ty: Option<&Type>,
         method: &str,
@@ -303,6 +303,19 @@ impl SurfaceResolver {
             if let Some(one) = matched.first() {
                 return Ok(Some(one.fname.clone()));
             }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn lookup_method(
+        &self,
+        recv_ty: Option<&Type>,
+        method: &str,
+        crate_name: &str,
+        span: Span,
+    ) -> Result<Option<String>, String> {
+        if let Some(callee) = self.lookup_impl_method(recv_ty, method, crate_name, span)? {
+            return Ok(Some(callee));
         }
         if !crate_name.is_empty() {
             let prefix = crate_name.replace('-', "_");
@@ -362,6 +375,31 @@ impl SurfaceResolver {
         })
     }
 
+    pub(super) fn collection_type(&self, base: &Type, kind: CollectionKind) -> Option<Type> {
+        let name = super::nominal_type_name(base)?;
+        let decl = self.structs.get(name)?;
+        let model = crate::proof::model(decl, kind)?;
+        self.lookup_field_ty(base, &model.name)
+    }
+
+    pub(super) fn proof_source(
+        &self,
+        callee: &str,
+        arg: &Expr,
+        env: &super::LocalTypes,
+    ) -> Option<Type> {
+        let ty = self.infer_expr_ty(arg, env)?;
+        match crate::proof::projection(callee) {
+            Some(kind)
+                if matches!(&ty, Type::Struct(_) | Type::Generic { .. })
+                    && !matches!(&ty, Type::Generic { name, .. } if name == "Seq" || name == "Map") =>
+            {
+                self.collection_type(&ty, kind)
+            }
+            _ => Some(ty),
+        }
+    }
+
     pub(super) fn lookup_field_chain_ty(
         &self,
         base: Option<&Type>,
@@ -375,7 +413,11 @@ impl SurfaceResolver {
     }
 
     pub(super) fn lookup_field_ty(&self, base: &Type, field: &str) -> Option<Type> {
-        if matches!(base, Type::Slice(_)) && field == "len" {
+        if matches!(
+            base,
+            Type::Slice(_) | Type::Array(..) | Type::NamedArray(..)
+        ) && field == "len"
+        {
             return Some(Type::I64);
         }
         let (sname, targs) = match base {

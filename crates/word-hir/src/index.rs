@@ -391,8 +391,14 @@ impl<'a> Mirror<'a> {
         let same = |ok: bool| ok.then_some(());
         match (&a.kind, &h.kind) {
             (
-                A::GhostLet { name, value, .. },
+                A::GhostLet {
+                    name,
+                    value,
+                    update,
+                    ..
+                },
                 H::GhostLet {
+                    update: hu,
                     name: hn,
                     local,
                     ty,
@@ -400,7 +406,12 @@ impl<'a> Mirror<'a> {
                 },
             ) => {
                 let bound = self.locals.get(local.0 as usize)?;
-                same(name == hn && name == &bound.name && ty == &bound.ty)?;
+                same(name == hn && update == hu && ty == &hv.ty)?;
+                if let Some((root, _)) = name.split_once('.') {
+                    same(*update && root == bound.name)?;
+                } else {
+                    same(name == &bound.name && ty == &bound.ty)?;
+                }
                 self.expr(value, hv)
             }
             (
@@ -604,7 +615,8 @@ impl<'a> HirNodeIndex<'a> {
         let headers = |walk: &mut Mirror<'a>| {
             (decl.name == hir.name
                 && decl.crate_name == hir.crate_name
-                && decl.is_lemma == hir.is_lemma)
+                && decl.is_lemma == hir.is_lemma
+                && decl.is_ghost == hir.is_ghost)
                 .then_some(())?;
             (decl.params.len() == hir.params.len()).then_some(())?;
             for (a, h) in decl.params.iter().zip(&hir.params) {
@@ -706,7 +718,13 @@ impl crate::HirProgram {
         if let Some(error) = self.errors.iter().find(|e| {
             e.code.starts_with("E_RANGE_")
                 || e.code.starts_with("E_PROOF")
-                || e.code == "E_OLD_POSITION"
+                || matches!(
+                    e.code,
+                    "E_OLD_POSITION"
+                        | "E_CONTRACT_UNDECIDABLE"
+                        | "E_POSTCOND_UNPROVEN"
+                        | "E_TYPE_MISMATCH"
+                )
         }) {
             return Err(error.clone());
         }
@@ -817,8 +835,8 @@ impl crate::HirProgram {
                 || !d
                     .models
                     .iter()
-                    .map(|m| &m.name)
-                    .eq(h.models.iter().map(|m| &m.name))
+                    .map(|m| (&m.name, m.is_ghost, m.is_key))
+                    .eq(h.models.iter().map(|m| (&m.name, m.is_ghost, m.is_key)))
             {
                 return Err(fail(d.span));
             }
@@ -949,7 +967,8 @@ impl HirNodeIndex<'_> {
         }
         fn valid(hir: &crate::HirProgram, ty: &HirTy) -> bool {
             match ty {
-                HirTy::Array(elem, _) | HirTy::Slice(elem) => valid(hir, elem),
+                HirTy::Array(elem, _) | HirTy::Slice(elem) | HirTy::Seq(elem) => valid(hir, elem),
+                HirTy::Map(k, v) => valid(hir, k) && valid(hir, v),
                 HirTy::Struct(id, args) => {
                     hir.struct_by_def(*id).is_some() && args.iter().all(|a| valid(hir, a))
                 }

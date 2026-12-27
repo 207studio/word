@@ -14,23 +14,15 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         };
         let path = field_path(value).unwrap_or_else(|| root.to_owned());
-        let mut base = value;
-        while let ExprKind::FieldAccess(parent, _) | ExprKind::Index(parent, _) = &base.kind {
-            if let Some(Type::Struct(n) | Type::Generic { name: n, .. }) =
-                self.place_type(st, parent)
-            {
-                if self.contracts().invariant_decl(&f.crate_name, &n).is_some() {
-                    self.emit_fn_diag(
-                        f,
-                        "E_TYPE_INV",
-                        &value.span,
-                        format!("cannot borrow part of invariant-bearing `{n}` for writing"),
-                        None,
-                        "borrow the complete value".into(),
-                    );
-                }
-            }
-            base = parent;
+        if let Some(n) = self.invariant_owner(st, value) {
+            self.emit_fn_diag(
+                f,
+                "E_TYPE_INV",
+                &value.span,
+                format!("cannot borrow part of invariant-bearing `{n}` for writing"),
+                None,
+                "borrow the complete value".into(),
+            );
         }
         self.invalidate_cells(st);
         self.havoc_aliases(st, root);
@@ -151,14 +143,11 @@ impl<'a> UnitCx<'_, 'a> {
             st.var_ownership.insert(name.clone(), Ownership::View);
         }
 
-        if let Some(ty) = &var_ty {
-            if matches!(ty, Type::Array(..)) {
-                self.invalidate_cells(st);
-            }
-            self.bind_cells(st, name, ty, value, &val_info);
-        }
         let ssa = st.fresh(name);
         st.bind_ssa(name.clone(), ssa.clone());
+        if let Some(ty) = &var_ty {
+            self.bind_cells(st, name, ty, value, &val_info);
+        }
         // SOUNDNESS FIX (Mythos v1.0.1): Reassigning a buffer var MUST invalidate its old tracked capacity!
         st.buf_caps.remove(name);
         st.freed_bufs.remove(name);
@@ -629,7 +618,8 @@ impl<'a> UnitCx<'_, 'a> {
                     st.stack_slices.remove(&full_path);
                 }
             }
-            Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+            Some(ty @ (Type::Array(_, _) | Type::NamedArray(_, _))) => {
+                self.bind_cells(st, &full_path, ty, value, &val_info);
                 if val_info.is_view {
                     st.view_fields.insert(full_path.clone());
                 } else {
@@ -680,6 +670,15 @@ impl<'a> UnitCx<'_, 'a> {
             _ => None,
         };
         let old = self.with_expr(node, |cx| cx.verify_expr_info(f, target, st));
+        let place_index = old
+            .index_value
+            .filter(|_| old.ty.as_ref().is_some_and(crate::array_ssa::flat_element));
+        let indexed_field = match &target.kind {
+            ExprKind::Index(base, _) if place_index.is_some() => {
+                field_path(base).filter(|p| p.contains('.'))
+            }
+            _ => None,
+        };
         let Some(root) = place_root_var(target).filter(|r| st.var_types.contains_key(*r)) else {
             self.type_mismatch(
                 f,
@@ -709,10 +708,11 @@ impl<'a> UnitCx<'_, 'a> {
                     if std::ptr::eq(current, target) {
                         range = self.field_range(&f.crate_name, &name, field);
                     }
-                    if self
-                        .contracts()
-                        .invariant_decl(&f.crate_name, &name)
-                        .is_some()
+                    if indexed_field.is_none()
+                        && self
+                            .contracts()
+                            .invariant_decl(&f.crate_name, &name)
+                            .is_some()
                     {
                         self.emit_fn_diag(
                             f,
@@ -754,7 +754,10 @@ impl<'a> UnitCx<'_, 'a> {
         }
         self.check_caller_store(f, root, StorePath::Inside, &v, &value.span);
         self.check_slice_element_store(f, root, &ty, &v, &value.span);
-        self.invalidate_cells(st);
+        self.write_place_cells(st, target, place_index, &v);
+        if let Some(path) = indexed_field {
+            self.prove_invariants_above(f, st, &path, "indexed assignment", &target.span);
+        }
         st.propagate_alias_taint(
             root,
             v.is_view || !v.ro_struct_fields.is_empty(),

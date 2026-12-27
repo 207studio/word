@@ -31,7 +31,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.enter_hir(unit, &body);
         st.array_escapes = Some(Rc::new(self.array_escapes(f, &body)));
         self.report_undefined_names(f);
-        self.lemma = f.is_lemma;
+        self.lemma = f.is_proof();
         self.report_seal_purity(f);
         let needs_measure = self.needs_recursion_measure(f, &fn_canonical_key(f));
         self.report_ownership(f, needs_measure);
@@ -152,7 +152,10 @@ impl<'a> UnitCx<'_, 'a> {
         for req in word_verify_contracts::requirements(&f.requires) {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, req);
             match self.contract_formula(req, &mut st, &empty_subst) {
-                Some(form) => st.path_conds.push(form),
+                Some(form) => {
+                    st.path_conds.push(form);
+                    self.assume_sequence_identity(&mut st, req);
+                }
                 None => self.push_undecidable(f, req),
             }
         }
@@ -191,7 +194,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if let Some(dec_expr) = f.decreases.as_ref().filter(|_| !self.structural_measure(f)) {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, dec_expr);
-            if f.is_lemma && self.proof_arithmetic(dec_expr, &st, &empty_subst).is_none() {
+            if f.is_proof() && self.proof_arithmetic(dec_expr, &st, &empty_subst).is_none() {
                 self.push_undecidable(f, dec_expr);
             } else if let Some(dec_lin) = self.expr_to_lin(dec_expr, &st, &empty_subst) {
                 let non_neg = Formula::ge(dec_lin.clone(), LinExpr::constant(0));
@@ -216,7 +219,8 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        let returned = self.verify_block(f, &body, &mut st, &fn_ret_ty, &Default::default());
+        let returned = self.is_total_ghost(f, &st)
+            || self.verify_block(f, &body, &mut st, &fn_ret_ty, &Default::default());
 
         if !returned {
             if fn_ret_ty != Type::Unit {
@@ -357,7 +361,19 @@ impl<'a> UnitCx<'_, 'a> {
         fn_ret_ty: &Type,
     ) -> bool {
         match &stmt.kind {
-            StmtKind::GhostLet { name, ty, value } => {
+            StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            } => {
+                if *update {
+                    self.assign_ghost(f, st, name, value, &stmt.span);
+                    return false;
+                }
+                if let Some((id, _)) = self.facts.binding() {
+                    st.locals.insert(name.clone(), id);
+                }
                 if matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
                 {
                     self.check_contract_opaque_privacy(f, st, fn_ret_ty, value);

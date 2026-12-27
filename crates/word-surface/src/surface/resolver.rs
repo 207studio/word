@@ -30,7 +30,7 @@ impl SurfaceResolver {
         let mut free_fns: HashMap<String, Vec<String>> = HashMap::new();
         for f in &program.functions {
             let sig = FnSigInfo {
-                is_lemma: f.is_lemma,
+                is_proof: f.is_proof(),
                 type_params: f.type_params.clone(),
                 type_bounds: f.type_bounds.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -64,7 +64,7 @@ impl SurfaceResolver {
             fn_sigs.insert(
                 e.name.clone(),
                 FnSigInfo {
-                    is_lemma: false,
+                    is_proof: false,
                     type_params: Vec::new(),
                     type_bounds: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
@@ -112,6 +112,9 @@ impl SurfaceResolver {
             let mut env = self.consts.in_proof();
             for (fname, fty) in &s.fields {
                 bind_ty(&mut env, fname, Some(fty.clone()));
+            }
+            for m in &s.models {
+                bind_ty(&mut env, &m.name, Some(m.ty.clone()));
             }
             for (i, def_opt) in s.defaults.iter_mut().enumerate() {
                 if let Some(def_expr) = def_opt {
@@ -299,7 +302,7 @@ impl SurfaceResolver {
             if let Some(ref mut dec) = f.decreases {
                 self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
             }
-            env.proof = f.is_lemma;
+            env.proof = f.is_proof();
             self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
         }
         for d in &mut program.drops {

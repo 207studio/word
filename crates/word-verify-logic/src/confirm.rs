@@ -1,11 +1,15 @@
 use crate::facts::Facts;
 use crate::payload::link_payload_equalities;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::{BinOp, Param, Type};
-use word_smt::{Formula, LinExpr};
+use word_smt::{
+    bounded::{cell_default_name, cell_name, Binding, Input, Theory},
+    smtlib2::Arithmetic,
+    Formula, LinExpr,
+};
 
 const MAX_TERM_DEPTH: usize = 128;
 
@@ -39,6 +43,15 @@ pub enum Term {
 #[derive(Debug, Clone)]
 enum Slot {
     Opaque,
+    LoopCells {
+        elem: Type,
+        len: LinExpr,
+    },
+    Load {
+        read: LinExpr,
+        len: LinExpr,
+        elem: Type,
+    },
     Known(Term),
     Unusable,
 }
@@ -83,13 +96,24 @@ impl Terms {
             }
             Entry::Occupied(mut occupied) => match (occupied.get(), term) {
                 (Slot::Known(_), Term::Input) => {}
-                (Slot::Opaque | Slot::Known(Term::Input | Term::Contract | Term::Loop), term) => {
+                (Slot::Load { .. }, term @ Term::Element { .. })
+                | (Slot::Opaque | Slot::Known(Term::Input | Term::Contract | Term::Loop), term) => {
                     occupied.insert(Slot::Known(term));
                 }
                 _ => {
                     occupied.insert(Slot::Unusable);
                 }
             },
+        }
+    }
+
+    pub fn record_load(&mut self, name: &str, read: &LinExpr, len: LinExpr, elem: &Type) {
+        if let Some(slot @ Slot::Opaque) = self.slots.get_mut(name) {
+            *slot = Slot::Load {
+                read: read.clone(),
+                len,
+                elem: elem.clone(),
+            };
         }
     }
 
@@ -101,6 +125,15 @@ impl Terms {
                 len,
             })
         });
+    }
+
+    pub fn record_loop_cells(&mut self, name: &str, elem: &Type, len: LinExpr) {
+        if let Some(slot @ Slot::Opaque) = self.slots.get_mut(name) {
+            *slot = Slot::LoopCells {
+                elem: elem.clone(),
+                len,
+            };
+        }
     }
 
     pub fn forget(&mut self, name: &str) {
@@ -123,81 +156,67 @@ impl Terms {
         }
     }
 
+    pub(crate) fn binding(&self, name: &str) -> Option<Binding<'_>> {
+        let Slot::Known(term) = self.slots.get(name)? else {
+            return None;
+        };
+        match term {
+            Term::Linear(rhs) if name.contains('#') => Some(Binding::Linear(rhs)),
+            Term::Branch(arms) => {
+                let [(yes, a), (no, b)] = arms.as_slice() else {
+                    return None;
+                };
+                (yes.facts.is_none() && no.facts.is_none()).then_some(Binding::Branch(
+                    &yes.condition,
+                    a,
+                    &no.condition,
+                    b,
+                ))
+            }
+            Term::Truth(pair) => Some(Binding::Truth(&pair.0, &pair.1)),
+            Term::Binary { op, lhs, rhs, ty } => {
+                let Some((min, _)) = ty.int_bounds() else {
+                    return Some(Binding::Unsupported(lhs, rhs));
+                };
+                let op = match op {
+                    BinOp::Mul => Arithmetic::Product,
+                    BinOp::Div => Arithmetic::Quotient { min },
+                    BinOp::Mod => Arithmetic::Remainder { min },
+                    _ => return Some(Binding::Unsupported(lhs, rhs)),
+                };
+                Some(Binding::Binary(op, lhs, rhs))
+            }
+            _ => None,
+        }
+    }
+
     pub fn implication_script(
         &self,
         facts: &Facts,
         definitions: &crate::Definitions,
         goal: &Formula,
+        theory: &Theory,
     ) -> Option<String> {
-        use word_smt::smtlib2::{arithmetic_implication_script, Arithmetic, Equation};
+        Some(
+            self.implication_query(facts, definitions, goal, theory)?
+                .script,
+        )
+    }
 
+    pub fn implication_query(
+        &self,
+        facts: &Facts,
+        definitions: &crate::Definitions,
+        goal: &Formula,
+        theory: &Theory,
+    ) -> Option<word_smt::bounded::SmtQuery> {
         let mut assumptions = facts.to_vec();
-        let mut pending = goal.vars();
-        for fact in &assumptions {
-            pending.extend(fact.vars());
-        }
-        let mut seen = HashSet::new();
-        let mut equations = Vec::new();
-        while let Some(name) = pending.pop_first() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let relation = if let Some(def) = definitions.get(&name) {
-                def.clone()
-            } else {
-                let Some(Slot::Known(term)) = self.slots.get(&name) else {
-                    continue;
-                };
-                let value = LinExpr::var(&name);
-                match term {
-                    Term::Linear(rhs) if name.contains('#') => Formula::eq(value, rhs.clone()),
-                    Term::Branch(arms) => {
-                        let [(yes, a), (no, b)] = arms.as_slice() else {
-                            continue;
-                        };
-                        if yes.facts.is_some() || no.facts.is_some() {
-                            continue;
-                        }
-                        Formula::Or(vec![
-                            Formula::And(vec![
-                                yes.condition.clone(),
-                                Formula::eq(value.clone(), a.clone()),
-                            ]),
-                            Formula::And(vec![no.condition.clone(), Formula::eq(value, b.clone())]),
-                            Formula::Not(Box::new(Formula::Or(vec![
-                                yes.condition.clone(),
-                                no.condition.clone(),
-                            ]))),
-                        ])
-                    }
-                    Term::Binary { op, lhs, rhs, ty } => {
-                        let op = match op {
-                            BinOp::Mul => Arithmetic::Product,
-                            BinOp::Div => Arithmetic::Quotient {
-                                min: ty.int_bounds()?.0,
-                            },
-                            BinOp::Mod => Arithmetic::Remainder {
-                                min: ty.int_bounds()?.0,
-                            },
-                            _ => continue,
-                        };
-                        pending.extend(lhs.coeffs.keys().cloned());
-                        pending.extend(rhs.coeffs.keys().cloned());
-                        equations.push(Equation {
-                            name,
-                            op,
-                            lhs: lhs.clone(),
-                            rhs: rhs.clone(),
-                        });
-                        continue;
-                    }
-                    _ => continue,
-                }
-            };
-            pending.extend(relation.vars());
-            assumptions.push(relation);
-        }
-        arithmetic_implication_script(&assumptions, goal, &equations)
+        assumptions.extend(crate::prove::referenced_definitions(
+            facts,
+            definitions,
+            goal,
+        ));
+        theory.implication_query(&assumptions, goal, |n| self.binding(n))
     }
 
     pub fn lose_assumption(&mut self) {
@@ -229,6 +248,8 @@ enum Replay {
 
 struct Exact<'a> {
     candidate: Candidate<'a>,
+    theory: &'a Theory,
+    fuel: Rc<Cell<usize>>,
     replay: Replay,
     read_contract: bool,
     read_loop: bool,
@@ -237,10 +258,12 @@ struct Exact<'a> {
 }
 
 impl<'a> Exact<'a> {
-    fn new(candidate: Candidate<'a>, replay: Replay) -> Self {
+    fn new(candidate: Candidate<'a>, replay: Replay, theory: &'a Theory) -> Self {
         Self {
             candidate,
             replay,
+            theory,
+            fuel: Rc::new(Cell::new(word_smt::SolverConfig::default().fm_work_budget)),
             read_contract: false,
             read_loop: false,
             values: HashMap::new(),
@@ -273,7 +296,14 @@ impl<'a> Exact<'a> {
         let terms = self.candidate.terms;
         let exact = match terms.slots.get(name) {
             Some(Slot::Known(term)) => self.term(name, term, depth + 1),
-            Some(Slot::Opaque | Slot::Unusable) => None,
+            Some(Slot::Load { read, len, elem }) => {
+                let at = self.lin(self.theory.read_index(read)?, depth + 1)?;
+                if at < 0 || at >= self.lin(len, depth + 1)? {
+                    return None;
+                }
+                checked_element(elem, self.lin(read, depth + 1)?)
+            }
+            Some(Slot::Opaque | Slot::Unusable | Slot::LoopCells { .. }) => None,
             None => self
                 .names_a_parameter(name)
                 .then(|| self.input(name))
@@ -311,11 +341,16 @@ impl<'a> Exact<'a> {
             Term::Element { base, index, len } => {
                 let at = self.lin(index, depth)?;
                 let len = self.lin(len, depth)?;
-                if at < 0 || at >= len || self.candidate.terms.disturbed.contains(base) {
+                if self.candidate.terms.disturbed.contains(base) {
                     return None;
                 }
-                let fresh = self.input(name)?;
-                Some(*self.elements.entry((base.clone(), at)).or_insert(fresh))
+                let array = format!("{base}.$cells");
+                self.entry_cell(
+                    &array,
+                    at,
+                    Some(len),
+                    self.candidate.model.get(name).copied(),
+                )
             }
             Term::Truth(meaning) => {
                 if self.formula(&meaning.0, depth) == Some(true) {
@@ -338,6 +373,13 @@ impl<'a> Exact<'a> {
     }
 
     fn lin(&mut self, lin: &LinExpr, depth: usize) -> Option<i128> {
+        if lin.coeffs.keys().any(|name| self.theory.is_atom(name)) {
+            return self
+                .theory
+                .evaluate_linear(lin, &self.fuel.clone(), |input| {
+                    self.theory_input(input, depth, false)
+                });
+        }
         lin.coeffs
             .iter()
             .try_fold(lin.constant, |sum, (name, coeff)| {
@@ -345,11 +387,77 @@ impl<'a> Exact<'a> {
             })
     }
 
+    fn theory_input(&mut self, input: Input<'_>, depth: usize, quantified: bool) -> Option<i128> {
+        match input {
+            Input::Scalar(n) => self.value(n, depth + 1),
+            Input::Cell(array, k) => {
+                if let Some(Slot::LoopCells { elem, len }) = self.candidate.terms.slots.get(array) {
+                    if self.replay != Replay::All || k < 0 || k >= self.lin(len, depth + 1)? {
+                        return None;
+                    }
+                    let value = checked_element(elem, self.cell_input(array, k)?)?;
+                    self.read_loop = true;
+                    return Some(value);
+                }
+                self.entry_cell(array, k, None, quantified.then_some(0))
+            }
+        }
+    }
+
+    fn cell_input(&self, array: &str, index: i128) -> Option<i128> {
+        let model = self.candidate.model;
+        model
+            .get(&cell_name(array, index))
+            .or_else(|| model.get(&cell_default_name(array)))
+            .copied()
+    }
+
+    fn entry_cell(
+        &mut self,
+        array: &str,
+        index: i128,
+        expected_len: Option<i128>,
+        fallback: Option<i128>,
+    ) -> Option<i128> {
+        let base = array.strip_suffix(".$cells")?;
+        let param = self.candidate.params.iter().find(|p| p.name == base)?;
+        let (elem, len) = match &param.ty {
+            Type::Array(elem, len) => (elem, *len as i128),
+            Type::Slice(elem) if !self.candidate.terms.disturbed.contains(base) => {
+                (elem, self.input(&format!("{base}.len"))?)
+            }
+            _ => return None,
+        };
+        if index < 0 || index >= len || expected_len.is_some_and(|n| n != len) {
+            return None;
+        }
+        let value = checked_element(elem, self.cell_input(array, index).or(fallback)?)?;
+        let actual = *self.elements.entry((base.into(), index)).or_insert(value);
+        (actual == value).then_some(actual)
+    }
+
     fn formula(&mut self, formula: &Formula, depth: usize) -> Option<bool> {
         match formula {
             Formula::True => Some(true),
             Formula::False => Some(false),
             Formula::Unknown(_) => None,
+            Formula::Le(lin) if lin.coeffs.keys().any(|n| self.theory.is_atom(n)) => {
+                let terms = self.candidate.terms;
+                let quantified = self.theory.is_quantifier(lin);
+                self.theory.evaluate_with(
+                    formula,
+                    &self.fuel.clone(),
+                    |input| self.theory_input(input, depth, quantified),
+                    |name| {
+                        let Slot::Known(Term::Binary { op, lhs, rhs, ty }) =
+                            terms.slots.get(name)?
+                        else {
+                            return None;
+                        };
+                        Some((lhs, rhs, move |a, b| apply(*op, a, b, ty)))
+                    },
+                )
+            }
             Formula::Le(lin) => self.lin(lin, depth).map(|v| v <= 0),
             Formula::Not(inner) => self.formula(inner, depth).map(|v| !v),
             Formula::And(parts) => self.junction(parts, false, depth),
@@ -373,6 +481,15 @@ impl<'a> Exact<'a> {
         }
         (!undecided).then_some(!decisive)
     }
+}
+
+fn checked_element(elem: &Type, value: i128) -> Option<i128> {
+    let (lo, hi) = if *elem == Type::Bool {
+        (0, 1)
+    } else {
+        elem.int_bounds()?
+    };
+    (lo..=hi).contains(&value).then_some(value)
 }
 
 fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
@@ -410,6 +527,10 @@ pub enum WitnessClass {
 }
 
 pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
+    replay_with_theory(candidate, &Theory::default())
+}
+
+pub fn replay_with_theory(candidate: Candidate<'_>, theory: &Theory) -> WitnessClass {
     if candidate.terms.lost_assumption {
         return WitnessClass::Unconfirmed;
     }
@@ -422,7 +543,7 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
     } = candidate;
     let facts = facts.to_vec();
     let assumptions = link_payload_equalities(&facts, goal).unwrap_or(facts);
-    let mut exact = Exact::new(candidate, Replay::All);
+    let mut exact = Exact::new(candidate, Replay::All, theory);
     let assumed = assumptions
         .iter()
         .all(|fact| exact.formula(fact, 0) == Some(true));
@@ -440,6 +561,9 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
             .into_iter()
             .filter_map(|(name, value)| Some((name, value?))),
     );
+    for ((base, index), value) in &exact.elements {
+        witness.insert(format!("{base}.[{index}]"), *value);
+    }
     if !exact.read_contract && !exact.read_loop {
         return WitnessClass::Real(witness);
     }
@@ -447,7 +571,7 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
         model: &witness,
         ..candidate
     };
-    let mut direct = Exact::new(projected, Replay::Inputs);
+    let mut direct = Exact::new(projected, Replay::Inputs, theory);
     direct.elements = exact.elements;
     if assumptions
         .iter()
@@ -459,7 +583,7 @@ pub fn replay(candidate: Candidate<'_>) -> WitnessClass {
         return WitnessClass::Real(witness);
     }
     if exact.read_loop {
-        let mut contracts = Exact::new(projected, Replay::Contracts);
+        let mut contracts = Exact::new(projected, Replay::Contracts, theory);
         contracts.elements = direct.elements;
         if !exact.read_contract || !contracts.falsifies(guards, goal) {
             return WitnessClass::Loop(witness);
@@ -496,3 +620,6 @@ fn shr_matches_floor_division_for_every_valid_count() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests_script;

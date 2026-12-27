@@ -277,9 +277,24 @@ impl<'a> UnitCx<'_, 'a> {
         for (i, p_ty) in inout_args {
             let param = &sig.params[i];
             self.havoc_inout(st, &args[i], &param.name, &p_ty, ens_subst);
-            match field_path(&args[i]) {
+            let arg = &args[i];
+            match field_path(arg).or_else(|| match &arg.kind {
+                ExprKind::Index(base, _) => field_path(base),
+                _ => None,
+            }) {
                 Some(path) => mutated_paths.push(path),
-                None => self.reject_opaque_element_mutation(f, &args[i]),
+                None if self.invariant_owner(st, arg).is_some() => self.emit_fn_diag(
+                    f,
+                    "E_TYPE_INV",
+                    &arg.span,
+                    format!(
+                        "cannot track type invariants through `inout {}`",
+                        arg.to_source()
+                    ),
+                    None,
+                    "pass a complete element with a verified invariant".into(),
+                ),
+                None => {}
             }
         }
 
@@ -424,7 +439,10 @@ impl<'a> UnitCx<'_, 'a> {
         callee_st_view.crate_name = sig.crate_name.clone();
         callee_st_view.ssa_map = Default::default();
         callee_st_view.var_types = sig_param_tys.into();
-        if let Some(refinement) = sig.ret_refinement.as_ref().filter(|_| !is_projection) {
+        let readable = !is_projection
+            || (sig.ret_ownership == Ownership::View
+                && sig.params.iter().all(|p| p.ownership != Ownership::Inout));
+        if let Some(refinement) = sig.ret_refinement.as_ref().filter(|_| readable) {
             let mut rr_st_view = callee_st_view.clone();
             rr_st_view.var_types = rr_param_tys.into();
             for rref in word_verify_contracts::free_predicates(refinement) {
@@ -434,7 +452,8 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        for ens in sig.ensures.iter().filter(|_| !is_projection) {
+        for ens in sig.ensures.iter().filter(|_| readable) {
+            let ens = crate::content::trusted_clause(ens).unwrap_or(ens);
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(ens, &mut old_paths);
             crate::old::bind_entry(ens, &pre_call, &mut ens_subst);
@@ -454,11 +473,19 @@ impl<'a> UnitCx<'_, 'a> {
                     .unwrap_or_else(|| LinExpr::var(st.fresh("old")));
                 bind_old(&mut ens_subst, path, before);
             }
-            match self.contract_formula_in(&rewritten, st, &mut callee_st_view, &ens_subst) {
+            self.observe_stored_records(&rewritten, st, &callee_st_view, &ens_subst);
+            callee_st_view.path_conds = st.path_conds.clone();
+            let fact = self
+                .assume_model_update(sig, &rewritten, st, &mut callee_st_view, &ens_subst)
+                .or_else(|| {
+                    self.contract_formula_in(&rewritten, st, &mut callee_st_view, &ens_subst)
+                });
+            match fact {
                 Some(fact) => st.path_conds.push(fact),
                 None => self.unmodeled_assumption = true,
             }
         }
+        self.restore_result_key(st, callee_ret_ty, &ret.ret_struct_field_ssas);
         if !is_projection {
             self.check_indexed_writebacks(call, st, &ens_subst);
         }
@@ -628,6 +655,7 @@ impl<'a> UnitCx<'_, 'a> {
             && (any_freed_arg || ret_buf_origins.iter().any(|b| st.freed_bufs.contains(b)));
 
         ExprInfo {
+            float_value: st.floats.get(&ret_var).cloned(),
             lin: Some(LinExpr::var(ret_var)),
             ty: Some(callee_ret_ty),
             slice_len: ret_slice_len,

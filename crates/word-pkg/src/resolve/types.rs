@@ -13,6 +13,8 @@ use crate::{PkgError, PkgErrorCode};
 
 #[derive(Clone, Copy)]
 pub(super) struct ResolveCtx<'a> {
+    pub(super) proof: bool,
+    pub(super) lemmas: &'a BTreeSet<String>,
     pub(super) spec: &'a CrateSpec,
     pub(super) scope: &'a FileScope,
     pub(super) file_scopes: &'a [FileScope],
@@ -29,6 +31,13 @@ pub(super) struct ResolveCtx<'a> {
 }
 
 impl<'a> ResolveCtx<'a> {
+    pub(super) fn in_proof(self) -> Self {
+        Self {
+            proof: true,
+            ..self
+        }
+    }
+
     pub(super) fn resolve_type(&self, ty: &mut Type, span: Span) -> Result<(), PkgError> {
         match ty {
             Type::I64
@@ -49,6 +58,9 @@ impl<'a> ResolveCtx<'a> {
             Type::Generic { name, args } => {
                 for a in args {
                     self.resolve_type(a, span)?;
+                }
+                if self.proof && matches!(name.as_str(), "Seq" | "Map") {
+                    return Ok(());
                 }
                 let is_enum = !self.local.has_type_name(name.as_str())
                     && matches!(

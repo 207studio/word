@@ -331,6 +331,17 @@ impl<'a> Mono<'a> {
                 }
             }
             Type::Slice(e) => Type::Slice(Box::new(self.concretize(e, subst, context)?)),
+            Type::Generic { name, args }
+                if self.in_proof && matches!(name.as_str(), "Seq" | "Map") =>
+            {
+                Type::Generic {
+                    name: name.clone(),
+                    args: args
+                        .iter()
+                        .map(|a| self.concretize(a, subst, context))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
             Type::Generic { name, args } => {
                 let Some(i) = self.types.find(name, context) else {
                     return self.fail(
@@ -384,12 +395,15 @@ impl<'a> Mono<'a> {
         template: usize,
         args: &[Type],
     ) -> Result<Instance, String> {
-        if args.iter().any(|mut ty| {
-            while let Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) = ty {
-                ty = t;
-            }
-            matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
-        }) {
+        let proof = is_fn && matches!(self.fns.items[template].decl, FnRef::Fn(f) if f.is_proof());
+        if !proof
+            && args.iter().any(|mut ty| {
+                while let Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) = ty {
+                    ty = t;
+                }
+                matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
+            })
+        {
             return self.fail(
                 "E_PROOF_ESCAPE",
                 "a ghost collection cannot specialize a runtime type or function",
@@ -530,11 +544,12 @@ impl<'a> Mono<'a> {
         Ok(name)
     }
 
-    fn refs(&self) -> Refs<'a> {
-        Refs {
-            runtime: (self.mode == PlanMode::Emit).then_some(self.program),
-            ..Refs::default()
-        }
+    pub(crate) fn proof_function(&self, name: &str) -> bool {
+        self.fn_instances
+            .get(name)
+            .map(|(inst, _)| inst.template)
+            .or_else(|| self.fns.find(name, &self.crate_name))
+            .is_some_and(|i| matches!(self.fns.items[i].decl, FnRef::Fn(f) if f.is_proof()))
     }
 
     fn key(&self, work: &Work) -> String {
@@ -576,11 +591,14 @@ impl<'a> Mono<'a> {
             .owners
             .get(name)
             .map_or(name, |(target, _)| target);
+        if self.mode == PlanMode::Emit && self.proof_function(name) {
+            return false;
+        }
         if let Some((inst, _)) = self.fn_instances.get(name) {
             self.enqueue(Work::Body(inst.template, name.to_owned()));
         } else if let Some(i) = self.fns.find(name, &self.crate_name) {
             match self.fns.items[i].decl {
-                FnRef::Fn(f) if f.type_params.is_empty() && !f.is_lemma => {
+                FnRef::Fn(f) if f.type_params.is_empty() => {
                     self.enqueue(Work::Body(i, f.name.clone()))
                 }
                 FnRef::Extern(_) => self.enqueue(Work::Extern(i - self.program.functions.len())),
@@ -603,11 +621,25 @@ impl<'a> Mono<'a> {
         }
     }
 
-    fn commit(&mut self, refs: Refs<'_>) -> Result<(), String> {
-        if let Some(span) = refs.closure {
+    fn commit(&mut self, collect: impl FnOnce(&mut Refs)) -> Result<(), String> {
+        let mut refs = Refs {
+            runtime: (self.mode == PlanMode::Emit).then_some(self),
+            ..Refs::default()
+        };
+        collect(&mut refs);
+        let Refs {
+            closure,
+            types,
+            fns,
+            constants,
+            threads,
+            literals,
+            ..
+        } = refs;
+        if let Some(span) = closure {
             return Self::escape(span);
         }
-        for (name, usage) in refs.types {
+        for (name, usage) in types {
             if let Some(inst) = self.instances.get(&name) {
                 self.enqueue_type(inst.template, name, usage);
             } else if let Some(i) = self.types.find(&name, &self.crate_name) {
@@ -618,16 +650,16 @@ impl<'a> Mono<'a> {
                 }
             }
         }
-        for name in refs.fns {
+        for name in fns {
             self.enqueue_fn(&name);
         }
         if self.mode == PlanMode::Emit {
-            for name in refs.constants {
+            for name in constants {
                 if let Some(i) = self.constants.find(&name, &self.crate_name) {
                     self.enqueue(Work::Constant(i));
                 }
             }
-            for name in refs.threads {
+            for name in threads {
                 let Some(i) = self.fns.find(&name, &self.crate_name) else {
                     return self.fail("E_MONO_UNKNOWN", &format!("missing thread target '{name}'"));
                 };
@@ -636,7 +668,7 @@ impl<'a> Mono<'a> {
                     &self.fns.items[i].name,
                 )));
             }
-            for value in refs.literals {
+            for value in literals {
                 self.enqueue(Work::Literal(value));
             }
         }
@@ -653,6 +685,7 @@ impl<'a> Mono<'a> {
     ) {
         self.closures.context = Default::default();
         self.instantiation_site = None;
+        self.in_proof = false;
         self.subst = subst;
         self.crate_name = crate_name.to_string();
         self.span = span;
@@ -695,6 +728,7 @@ impl<'a> Mono<'a> {
                 .filter_map(|p| self.subst.get(p).cloned())
                 .collect();
         }
+        self.in_proof = f.is_proof();
         let mut out = f.clone();
         out.params = self.params(&f.params)?;
         self.span = f.span;
@@ -715,7 +749,6 @@ impl<'a> Mono<'a> {
         if let Some(d) = &f.decreases {
             out.decreases = Some(self.proof_expr(d, None)?.expr);
         }
-        self.in_proof = f.is_lemma;
         out.body = self.block(&f.body, None)?;
         self.in_proof = false;
         out.type_params = Vec::new();
@@ -730,11 +763,16 @@ impl<'a> Mono<'a> {
             }
             self.declare(name, Some(ty.clone()));
         }
+        self.in_proof = true;
         for m in &mut s.models {
+            self.span = m.span;
             m.ty = self.concrete_here(&m.ty)?;
-            m.expr = self.proof_expr(&m.expr, Some(&m.ty))?.expr;
             self.declare(&m.name, Some(m.ty.clone()));
         }
+        for m in &mut s.models {
+            m.expr = self.rewrite(&m.expr, Some(&m.ty))?;
+        }
+        self.in_proof = false;
         for inv in &mut s.invariants {
             *inv = self.contract(inv)?;
         }
@@ -791,10 +829,9 @@ impl<'a> Mono<'a> {
                     out.name = name.to_string();
                     out.type_params.clear();
                     out.mono_origin = Some(origin.clone());
+                    out.instance_args = inst.args;
                 }
-                let mut refs = self.refs();
-                refs.struct_decl(&out, usage);
-                self.commit(refs)?;
+                self.commit(|refs| refs.struct_decl(&out, usage))?;
                 self.out_structs
                     .entry(i)
                     .or_default()
@@ -821,12 +858,12 @@ impl<'a> Mono<'a> {
                     out.type_params.clear();
                     out.mono_origin = Some(origin.clone());
                 }
-                let mut refs = self.refs();
-                out.variants
-                    .iter()
-                    .filter_map(|v| v.payload.as_ref())
-                    .for_each(|t| refs.type_use(t, usage));
-                self.commit(refs)?;
+                self.commit(|refs| {
+                    out.variants
+                        .iter()
+                        .filter_map(|v| v.payload.as_ref())
+                        .for_each(|t| refs.type_use(t, usage));
+                })?;
                 self.out_enums
                     .entry(i)
                     .or_default()
@@ -888,9 +925,7 @@ impl<'a> Mono<'a> {
             out.type_name = name.to_string();
             out.mono_origin = Some(d.type_name.clone());
         }
-        let mut refs = self.refs();
-        refs.drop_decl(&out);
-        self.commit(refs)?;
+        self.commit(|refs| refs.drop_decl(&out))?;
         self.out_drops
             .entry(slot)
             .or_default()
@@ -936,9 +971,7 @@ impl<'a> Mono<'a> {
             out.type_bounds.clear();
             out.mono_origin = Some(f.name.clone());
         }
-        let mut refs = self.refs();
-        refs.function(&out);
-        self.commit(refs)?;
+        self.commit(|refs| refs.function(&out))?;
         self.out_fns
             .entry(inst.template)
             .or_default()
@@ -1142,7 +1175,15 @@ impl<'a> Mono<'a> {
                         &mut bindings,
                     )
                 });
-            if args_ok {
+            if args_ok
+                && imp.type_bounds.iter().all(|(tp, bounds)| {
+                    !bounds
+                        .iter()
+                        .filter_map(Bound::interface)
+                        .any(|b| b.iface == "Copy")
+                        || bindings.get(tp).is_some_and(|ty| self.is_concrete_copy(ty))
+                })
+            {
                 return Some((imp, bindings));
             }
         }
@@ -1406,14 +1447,16 @@ impl<'a> Mono<'a> {
                 self.enter(&a.crate_name, a.span, 0, Vec::new(), Subst::new());
                 let mut alias = a.clone();
                 alias.base = self.concrete_here(&a.base)?;
-                let mut refs = self.refs();
-                refs.ty(&alias.base);
                 if let Some(r) = &mut alias.refinement {
                     self.declare("self", Some(alias.base.clone()));
                     self.refinement(r, Slot::concrete(&alias.base))?;
-                    refs.expr(r);
                 }
-                self.commit(refs)?;
+                self.commit(|refs| {
+                    refs.ty(&alias.base);
+                    if let Some(r) = &alias.refinement {
+                        refs.expr(r);
+                    }
+                })?;
                 out.type_aliases.push(alias);
             }
             for i in 0..program.structs.len() + program.enums.len() {
@@ -1490,9 +1533,7 @@ impl<'a> Mono<'a> {
                     self.bind(name, Slot::callback(binding.clone()));
                 }
                 let f = self.function(&body.decl)?;
-                let mut refs = self.refs();
-                refs.function(&f);
-                self.commit(refs)?;
+                self.commit(|refs| refs.function(&f))?;
                 bodies.push(f);
                 continue;
             }
@@ -1521,10 +1562,10 @@ impl<'a> Mono<'a> {
                         c.ty = self.concrete_here(&c.ty)?;
                         c.value = self.rewrite(&c.value, Some(&c.ty))?;
                     }
-                    let mut refs = self.refs();
-                    refs.ty(&c.ty);
-                    refs.expr(&c.value);
-                    self.commit(refs)?;
+                    self.commit(|refs| {
+                        refs.ty(&c.ty);
+                        refs.expr(&c.value);
+                    })?;
                     constants.insert(*i, c);
                 }
                 Work::Extern(i) => {
@@ -1534,10 +1575,10 @@ impl<'a> Mono<'a> {
                         f.params = self.params(&f.params)?;
                         f.ret_ty = self.concrete_here(&f.ret_ty)?;
                     }
-                    let mut refs = self.refs();
-                    refs.params(&f.params);
-                    refs.ty(&f.ret_ty);
-                    self.commit(refs)?;
+                    self.commit(|refs| {
+                        refs.params(&f.params);
+                        refs.ty(&f.ret_ty);
+                    })?;
                     externs.insert(*i, f);
                 }
                 Work::Trampoline(n) => {

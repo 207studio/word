@@ -29,7 +29,7 @@ fn z3_available() -> bool {
 }
 
 #[test]
-fn requirements_use_earlier_bounds_at_entry_and_calls() {
+fn requirement_order_preserves_bounds_at_entry_and_calls() {
     for sep in [" && ", " req "] {
         let source = format!(
             "fn need(x:i64,n:i64) req x >= 1 && x <= 20{sep}n == x*x {{}}
@@ -39,12 +39,15 @@ fn requirements_use_earlier_bounds_at_entry_and_calls() {
         let failed = verify(&source.replace("need(a, a*a)", "need(a, 0)"), false, 1);
         assert!(failed.contains("E_PRECOND_FAIL"), "{failed}");
     }
-    let reversed = verify(
-        "fn bad(x:i64) req x*x >= 0 && x >= 1 && x <= 20 {}",
-        false,
-        1,
-    );
-    assert!(reversed.contains("E_CONTRACT_UNDECIDABLE"), "{reversed}");
+    for req in [
+        "x*x >= 0 && x >= 1 && x <= 20",
+        "x >= 1 && x <= 20 && x*x >= 0",
+    ] {
+        let fn_source = format!("fn bounded(x:i64) req {req} ens x*x >= 1 {{}}");
+        verify(&fn_source, false, 0);
+        let failed = verify(&fn_source.replace("ens x*x >= 1", "ens x*x > 1"), false, 1);
+        assert!(failed.contains("E_POSTCOND_FAIL"), "{failed}");
+    }
 }
 
 #[test]
@@ -84,9 +87,75 @@ fn z3_rechecks_symbolic_arithmetic_without_replacing_real_witnesses() {
     }
     let failed = verify("fn bad(x:i64,y:i64) -> i64 req x >= 1 && x <= 1000 && y >= 1 && y <= 1000 ens ret <= 1000 { ret x*y; }", true, 1);
     assert!(
-        failed.contains(r#""sat": 1"#) && failed.contains(r#""counterexample": null"#),
+        failed.contains(r#""sat": 1"#) && failed.contains("real_counterexample"),
         "{failed}"
     );
+    let value = |name: &str| {
+        failed
+            .split_once(&format!("\"{name}\": "))
+            .unwrap()
+            .1
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse::<i64>()
+            .unwrap()
+    };
+    let (x, y) = (value("x"), value("y"));
+    assert!(
+        (1..=1000).contains(&x) && (1..=1000).contains(&y) && x * y > 1000,
+        "{failed}"
+    );
+}
+
+#[test]
+fn quantified_nonlinear_array_queries_confirm_only_validated_inputs() {
+    if !z3_available() {
+        return;
+    }
+    let failed = verify(
+        "fn free(view a:[i64;7]) ens forall i in 0..7 => a[i] <= i*i {}",
+        true,
+        1,
+    );
+    assert!(
+        failed.contains("real_counterexample")
+            && failed.contains(r#""sat": 1"#)
+            && failed.contains("\"a["),
+        "{failed}"
+    );
+    let proof=verify("fn ordered(view a:[i64;7]) req forall i in 0..7 => a[i] == i ens forall i in 0..7 => a[i] <= i*i {}",true,0);
+    assert!(proof.contains(r#""unsat": 1"#), "{proof}");
+}
+
+#[test]
+fn fallback_checks_arithmetic_under_guarded_sequence_reads() {
+    if !z3_available() {
+        return;
+    }
+    for source in [
+        "fn f(inout a:[i64;5], i:i64{0..5}, x:i64, y:i64, flag:bool)
+         req x >= -90 && x <= 90 && y >= -90 && y <= 90 {
+             if flag { a[i] = x; } else { a[i] = y; }
+             assert(forall j in 0..5 => i != j || a[j] * a[j] >= 0);
+         }",
+        "fn f(a:[i64;5], i:i64{0..5}, x:i64, y:i64)
+         req x >= -60 && x <= 60 && y >= -60 && y <= 60 {
+             ghost let s: Seq<i64> = seq_set(seq_view(a), i, x);
+             assert(forall j in 0..5 => i != j || seq_get(s,j) * seq_get(s,j) + y * y >= 2 * x * y);
+         }",
+    ] {
+        let proof = verify(source, true, 0);
+        assert!(proof.contains(r#""trust_assumptions": ["z3"]"#), "{proof}");
+        let (left, right) = source.rsplit_once(" >= ").unwrap();
+        let wrong = verify(&format!("{left} > {right}"), true, 1);
+        assert!(
+            wrong.contains("E_ASSERT_FAIL") || wrong.contains("E_PROOF_UNKNOWN"),
+            "{wrong}"
+        );
+        let unguarded = verify(&source.replace("i != j || ", ""), true, 1);
+        assert!(unguarded.contains("E_CONTRACT_UNDECIDABLE"), "{unguarded}");
+    }
 }
 
 #[test]

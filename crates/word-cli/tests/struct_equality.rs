@@ -110,10 +110,14 @@ fn unsupported_operands() {
         "struct A { x: [i64; 2] } fn f(a: A) -> bool { ret a != a; }",
         "struct A { x: Slice<u8> } fn f(a: A) -> bool { ret a == a; }",
         "opaque struct A { x: i64 } fn f(a: A) -> i64 req a == a { ret 0; }",
-        "struct A { x: i64 } struct B { x: i64 } fn f(a: A, b: B) -> i64 ens a != b { ret 0; }",
     ] {
         check(source, &["verify"], Some("[E_TYPE_MISMATCH]"));
     }
+    check(
+        "struct A { x: i64 } struct B { x: i64 } fn f(a: A, b: B) -> i64 ens a != b { ret 0; }",
+        &["verify"],
+        Some("[E_PROOF_TYPE]"),
+    );
 }
 
 #[test]
@@ -143,7 +147,7 @@ fn wrong_nested_literal_type_is_not_proved() {
         "struct P { x: i64 } struct Q { x: i64 } struct N { p: P }
          fn invalid() -> N ens ret == (N { p: Q { x: 1 } }) { ret N { p: P { x: 1 } }; }",
         &["verify"],
-        Some("[E_CONTRACT_UNDECIDABLE]"),
+        Some("[E_PROOF_TYPE]"),
     );
 }
 

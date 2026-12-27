@@ -1,6 +1,6 @@
-use crate::array_ssa::{element_key, source_name, written_marker};
+use crate::array_ssa::{source_name, written_marker};
 use crate::cap::fn_canonical_key;
-use crate::confirm::{replay, Candidate, Model, WitnessClass};
+use crate::confirm::{replay_with_theory, Candidate, Model, WitnessClass};
 use crate::content::ENTRY_ONLY;
 use crate::facts::Facts;
 use crate::state::{single_var, ConstVal, VerifyState};
@@ -71,6 +71,15 @@ fn source_model(
 ) -> Model {
     let mut clean = Model::new();
     for p in &f.params {
+        if matches!(p.ty, Type::Array(..) | Type::Slice(_)) {
+            let prefix = format!("{}.[", p.name);
+            for (name, &v) in model
+                .iter()
+                .filter(|(name, _)| name.starts_with(&prefix) && name.ends_with(']'))
+            {
+                clean.insert(source_name(name), v);
+            }
+        }
         for name in [p.name.clone(), format!("{}.len", p.name)] {
             if let Some(&v) = model.get(&name) {
                 clean.insert(name, v);
@@ -155,7 +164,7 @@ impl<'a> UnitCx<'_, 'a> {
         let witness = if self.unmodeled_assumption {
             WitnessClass::Unconfirmed
         } else {
-            replay(candidate)
+            replay_with_theory(candidate, &self.theory.borrow())
         };
         match witness {
             WitnessClass::Loop(model) => (crate::DiagCause::InsufficientInvariant, Some(model)),
@@ -225,6 +234,16 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint,
         } = obligation;
+        let replay = |candidate: &Model| {
+            matches!(
+                self.classify_model(f, st, goal, candidate.clone()),
+                (
+                    crate::DiagCause::RealCounterexample | crate::DiagCause::ContractCounterexample,
+                    Some(_)
+                )
+            )
+        };
+        let solve = |reason| self.external_proof(&st.path_conds, goal, reason, Some(&replay));
         let proof = if code.starts_with("E_LOOP_") && crate::loop_replay::force_unknown() {
             Err(ProveErr::Unknown(
                 "forced loop solver budget exhaustion".into(),
@@ -232,7 +251,10 @@ impl<'a> UnitCx<'_, 'a> {
         } else if !st.join_bounds.is_empty() && st.proved_by_join_bounds(goal) {
             Ok(())
         } else {
-            self.prove(&st.path_conds, goal)
+            match self.prove_internal(&st.path_conds, goal) {
+                Err(ProveErr::Unknown(reason)) => solve(reason),
+                other => other,
+            }
         };
         let outcome = match proof {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
@@ -250,15 +272,18 @@ impl<'a> UnitCx<'_, 'a> {
                 true
             }
             Err(ProveErr::Counterexample(raw_model)) => {
-                let (cause, model) = self.classify_model(f, st, goal, raw_model);
-                if model.is_none()
-                    && self.options.z3_enabled()
-                    && self
-                        .fallback(&st.path_conds, goal, UNCONFIRMED_REASON.into())
-                        .is_ok()
-                {
-                    st.proven_obligations += 1;
-                    return true;
+                let (mut cause, mut model) = self.classify_model(f, st, goal, raw_model);
+                if model.is_none() && self.options.z3_enabled() {
+                    match solve(UNCONFIRMED_REASON.into()) {
+                        Ok(()) => {
+                            st.proven_obligations += 1;
+                            return true;
+                        }
+                        Err(ProveErr::Counterexample(witness)) => {
+                            (cause, model) = self.classify_model(f, st, goal, witness);
+                        }
+                        Err(ProveErr::Unknown(_)) => {}
+                    }
                 }
                 if site.is_some_and(|at| self.defer_check(at, span)) {
                     return false;
@@ -377,7 +402,14 @@ impl<'a> UnitCx<'_, 'a> {
                 let tag = self.enums.get(enum_name)?.get(variant)?.discriminant;
                 Some(LinExpr::constant(tag as i128))
             }
-            ExprKind::FieldAccess(_, _) => {
+            ExprKind::FieldAccess(base, fld) => {
+                if fld == "len" {
+                    if let Some(Type::Array(_, len)) =
+                        field_path(base).and_then(|path| self.resolve_ssa_key_type(st, &path))
+                    {
+                        return Some(LinExpr::constant(len as i128));
+                    }
+                }
                 if let Some(key) = field_path(e) {
                     if self.is_float_expr(e, st, subst) {
                         return None;
@@ -391,12 +423,14 @@ impl<'a> UnitCx<'_, 'a> {
                     if let Some((_, expanded)) =
                         self.resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
                     {
-                        return self.expr_to_lin_depth(&expanded, st, subst, depth + 1);
+                        if field_path(&expanded).as_ref() != Some(&key) {
+                            return self.expr_to_lin_depth(&expanded, st, subst, depth + 1);
+                        }
                     }
                     return (!subst.contains_key(ENTRY_ONLY))
                         .then(|| LinExpr::var(st.current_ssa(&key)));
                 }
-                None
+                self.record_field(e, st, subst).map(|(_, v)| v)
             }
             ExprKind::Cast(x, to) => {
                 if !to.is_integer() {
@@ -418,12 +452,12 @@ impl<'a> UnitCx<'_, 'a> {
                         self.resolve_ssa_key_type(st, &key)?
                     }
                     ExprKind::Cast(_, t) => t.clone(),
-                    ExprKind::Index(base, _) => match &base.kind {
-                        ExprKind::Var(name) if !subst.contains_key(name) => {
-                            st.element_type(&element_key(name, 0))?
+                    ExprKind::Index(base, _) => {
+                        match self.resolve_ssa_key_type(st, &field_path(base)?)? {
+                            Type::Array(t, _) | Type::Slice(t) => *t,
+                            _ => return None,
                         }
-                        _ => return None,
-                    },
+                    }
                     _ => return None,
                 };
                 if from.can_widen_to(to) {
@@ -467,8 +501,7 @@ impl<'a> UnitCx<'_, 'a> {
                     if let ExprKind::Str(s) = &args[0].kind {
                         return Some(LinExpr::constant(s.len() as i128));
                     }
-                } else if let Some(definition) = self.definition_of(&st.crate_name, callee, args, 0)
-                {
+                } else if let Some(definition) = self.definition_of(st, subst, callee, args, 0) {
                     return self.expr_to_lin_depth(&definition, st, subst, depth + 1);
                 }
                 None
@@ -556,7 +589,10 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> bool {
         match &e.kind {
-            ExprKind::Quantifier { .. } | ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => true,
+            ExprKind::Quantifier { .. }
+            | ExprKind::Bool(_)
+            | ExprKind::UnOp(UnOp::Not, _)
+            | ExprKind::MatchExpr { .. } => true,
             ExprKind::BinOp(op, ..) => {
                 matches!(
                     op,
@@ -570,7 +606,30 @@ impl<'a> UnitCx<'_, 'a> {
                         | BinOp::Ge
                 )
             }
-            ExprKind::Call { callee, .. } if callee == "perm" => true,
+            ExprKind::Call { callee, .. } if matches!(callee.as_str(), "perm" | "same_value") => {
+                true
+            }
+            ExprKind::FieldAccess(..) if field_path(e).is_none() => self
+                .record_field(e, st, subst)
+                .is_some_and(|(t, _)| t == Type::Bool),
+            ExprKind::FieldAccess(..)
+                if field_path(e).is_some_and(|key| {
+                    self.resolve_ssa_key_type(st, &key) == Some(Type::Bool)
+                        || self
+                            .resolve_model_path(st, st.var_types.get("ret"), &key, e.span)
+                            .is_some_and(|(ty, _)| ty == Type::Bool)
+                }) =>
+            {
+                true
+            }
+            ExprKind::Call { callee, .. }
+                if self
+                    .view
+                    .sig_named(&st.crate_name, callee)
+                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::Bool) =>
+            {
+                true
+            }
             ExprKind::Call { .. }
                 if crate::content::is_membership(e) || self.boolean_content(e, st, subst) =>
             {
@@ -587,7 +646,7 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::Var(name) if !subst.contains_key(name) => {
                 st.var_types.get(name) == Some(&Type::Bool)
             }
-            ExprKind::Index(base, _) if matches!(&base.kind,ExprKind::Var(n) if matches!(st.var_types.get(n), Some(Type::Slice(t) | Type::Array(t,_)) if **t==Type::Bool)) => {
+            ExprKind::Index(base, _) if matches!(field_path(base).and_then(|n| self.resolve_ssa_key_type(st, &n)), Some(Type::Slice(t) | Type::Array(t,_)) if *t==Type::Bool) => {
                 true
             }
             ExprKind::Var(_)
@@ -609,11 +668,33 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<(Formula, Formula)> {
         let negated = |f: Formula| (f.clone(), Formula::negation(f));
         if let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) = &e.kind {
+            if let Some(pair) = self.spec_congruence(e, st, subst) {
+                return Some(pair);
+            }
+            if let Some(result) = self.model_equality(*op, l, r, st, subst) {
+                return result;
+            }
+            if let Some(result) = self.record_equality(*op, l, r, st, subst) {
+                return result;
+            }
             if let Some(result) = self.struct_comparison_meaning(*op, l, r, st, subst) {
                 return result;
             }
         }
         match &e.kind {
+            ExprKind::MatchExpr { .. } => self.payload_predicate(e, st, subst),
+            ExprKind::Call { callee, .. }
+                if self
+                    .view
+                    .sig_named(&st.crate_name, callee)
+                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::Bool) =>
+            {
+                self.spec_call_bool(e, st, subst)
+            }
+            ExprKind::Call { callee, args, .. } if callee == "same_value" => {
+                let [a, b] = args.as_slice() else { return None };
+                self.same_value(a, b, st, subst).map(negated)
+            }
             ExprKind::Call { callee, args, .. } if callee == "perm" => {
                 let [a, b] = args.as_slice() else { return None };
                 self.permutation_formula(a, b, st, subst).map(negated)
@@ -676,7 +757,7 @@ impl<'a> UnitCx<'_, 'a> {
                 self.enum_comparison_meaning(*op, l, r, st, subst).flatten()
             }
             ExprKind::BinOp(op, l, r)
-                if self.is_float_expr(l, st, subst) || self.is_float_expr(r, st, subst) =>
+                if self.float_operand(l, st, subst) || self.float_operand(r, st, subst) =>
             {
                 self.float_atom(*op, l, r, st, subst).map(negated)
             }
@@ -704,8 +785,8 @@ impl<'a> UnitCx<'_, 'a> {
                 Some(acc)
             }
             ExprKind::BinOp(op, l, r) => {
-                let a = self.expr_to_lin(l, st, subst)?;
-                let b = self.expr_to_lin(r, st, subst)?;
+                let a = self.comparison_operand(*op, l, st, subst)?;
+                let b = self.comparison_operand(*op, r, st, subst)?;
                 comparison(*op, a, b).map(negated)
             }
             _ => None,
@@ -783,6 +864,11 @@ impl<'a> UnitCx<'_, 'a> {
                 for (i, a) in arms.iter().enumerate() {
                     self.collect_assigned_vars_deep(f, &a.body, branch(i).as_ref(), out);
                 }
+            }
+            StmtKind::GhostLet {
+                update: true, name, ..
+            } => {
+                out.insert(name.clone());
             }
             StmtKind::Assign { name, value } => {
                 out.insert(name.clone());

@@ -121,15 +121,30 @@ impl Builder<'_, '_> {
 
     fn stmt(&mut self, s: &Stmt, tail: Option<&HirTy>) -> HirStmt {
         let kind = match &s.kind {
-            StmtKind::GhostLet { name, ty, value } => {
-                let ty = self.ghost_type(ty, s.span);
+            StmtKind::GhostLet {
+                name,
+                ty,
+                value,
+                update,
+            } => {
+                let target = update.then(|| self.ghost_target(name, s.span));
                 let saved = self.enter_proof();
+                let (local, ty) = match target {
+                    Some((local, ty)) => (Some(local), ty),
+                    None => (None, self.ty(ty, s.span)),
+                };
+                self.check_ghost_type(&ty, s.span);
                 let value = self.expr(value, Some(&ty));
                 self.site = saved;
                 self.require_type(&value, &ty);
-                let local = self.locals.declare(name, ty.clone(), s.span);
-                self.ghosts.insert(local);
+                let local = local.unwrap_or_else(|| {
+                    let local = self.locals.declare(name, ty.clone(), s.span);
+                    self.ghosts.insert(local);
+                    self.writable.insert(local);
+                    local
+                });
                 HirStmtKind::GhostLet {
+                    update: *update,
                     local,
                     name: name.clone(),
                     ty,
@@ -359,6 +374,7 @@ impl Builder<'_, '_> {
 
     fn project_fields(&mut self, s: &Stmt, mut ty: HirTy, fields: &[String]) -> HirTy {
         for field in fields {
+            self.check_model_access(&ty, field, s.span);
             ty = self.env.field_ty(&ty, field).unwrap_or_else(|| {
                 if !typeck::is_unknown(&ty) {
                     self.error("E_HIR_FIELD", s.span, format!("unknown field `{}`", field));
@@ -545,9 +561,92 @@ impl Builder<'_, '_> {
         for arm in &arms {
             self.check_value_tail(&arm.body);
         }
+        if self.site != super::proof::Site::Runtime {
+            self.check_proof_patterns(&scrutinee, &arms);
+            for arm in &arms {
+                if let [HirStmt {
+                    kind: HirStmtKind::Expr(value),
+                    ..
+                }] = arm.body.as_slice()
+                {
+                    self.require_type(value, &HirTy::Bool);
+                } else {
+                    self.error(
+                        "E_PROOF_TYPE",
+                        scrutinee.span,
+                        "proof match arms require one boolean expression".into(),
+                    );
+                }
+            }
+            return (HirExprKind::Match { scrutinee, arms }, HirTy::Bool);
+        }
         let bodies: Vec<&[HirStmt]> = arms.iter().map(|a| a.body.as_slice()).collect();
         let ty = branch_type(&bodies, want);
         unify_tails(arms.iter_mut().map(|a| &mut a.body), &ty);
         (HirExprKind::Match { scrutinee, arms }, ty)
+    }
+
+    pub(super) fn check_proof_patterns(&mut self, scrutinee: &HirExpr, arms: &[HirMatchArm]) {
+        let decl = match &scrutinee.ty {
+            HirTy::Enum(id, args) => self
+                .env
+                .enum_of(*id)
+                .filter(|d| d.type_params.len() == args.len()),
+            _ => None,
+        };
+        let Some(decl) = decl else {
+            self.error(
+                "E_PROOF_TYPE",
+                scrutinee.span,
+                "a proof match requires an enum".into(),
+            );
+            return;
+        };
+        let mut remaining: std::collections::HashSet<_> =
+            decl.variants.iter().map(|v| v.name.as_str()).collect();
+        for arm in arms {
+            let valid = match arm.pattern.as_ref() {
+                None if !remaining.is_empty() && arm.binding.is_none() => {
+                    remaining.clear();
+                    true
+                }
+                Some(HirExpr {
+                    kind:
+                        HirExprKind::EnumVariant {
+                            def,
+                            enum_name,
+                            variant,
+                            payload: None,
+                        },
+                    ty,
+                    ..
+                }) => {
+                    *def == Some(decl.def)
+                        && ty == &scrutinee.ty
+                        && (enum_name.is_empty()
+                            || self
+                                .env
+                                .defs
+                                .lookup(DefKind::Enum, self.crate_name, enum_name)
+                                == Some(decl.def))
+                        && remaining.remove(variant.as_str())
+                }
+                _ => false,
+            };
+            if !valid || arm.inout {
+                self.error(
+                    "E_PROOF_TYPE",
+                    scrutinee.span,
+                    "invalid proof match pattern".into(),
+                );
+            }
+        }
+        if arms.is_empty() || !remaining.is_empty() {
+            self.error(
+                "E_PROOF_TYPE",
+                scrutinee.span,
+                "non-exhaustive proof match".into(),
+            );
+        }
     }
 }

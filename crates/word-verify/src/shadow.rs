@@ -95,7 +95,10 @@ impl Renamer<'_> {
             }
             ExprKind::Try(x) => self.expr(x),
             ExprKind::IfExpr { cond, .. } => self.expr(cond),
-            ExprKind::MatchExpr { scrutinee, .. } => self.expr(scrutinee),
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr(scrutinee);
+                self.arms(arms, None);
+            }
         }
     }
 
@@ -153,9 +156,24 @@ impl Renamer<'_> {
 
     fn stmt(&mut self, s: &mut Stmt, path: Option<HirPath>) {
         match &mut s.kind {
-            StmtKind::GhostLet { name, value, .. } => {
+            StmtKind::GhostLet {
+                name,
+                value,
+                update,
+                ..
+            } => {
                 self.expr(value);
-                self.declare(name);
+                if *update {
+                    if let Some((base, rest)) = name.split_once('.') {
+                        let mut root = base.to_owned();
+                        self.resolve(&mut root);
+                        *name = format!("{root}.{rest}");
+                    } else {
+                        self.resolve(name);
+                    }
+                } else {
+                    self.declare(name);
+                }
             }
             StmtKind::Let {
                 name,

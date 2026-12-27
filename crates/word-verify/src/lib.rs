@@ -100,7 +100,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "astra-bounded-v18";
+const RULES_VERSION: &str = "word-spec-v19";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -521,7 +521,7 @@ impl<'a> UnitCx<'_, 'a> {
 
     fn emit_item_diags(&mut self, only_crate: &str) {
         let mut diags = Vec::new();
-        diags.extend(self.invariant_item_errors().into_iter().chain(self.field_range_errors()).map(|(code, item, crate_name, span, message)| {
+        diags.extend(self.invariant_item_errors().into_iter().chain(self.field_range_errors()).chain(self.model_item_errors()).map(|(code, item, crate_name, span, message)| {
             items::ItemDiag {
                 code,
                 item,

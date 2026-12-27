@@ -95,8 +95,15 @@ impl Builder<'_, '_> {
             })
             .cloned()
             .collect::<Vec<_>>();
+        if self.site != super::proof::Site::Runtime && seed.explicit.len() > open.len() {
+            let span = args
+                .first()
+                .map_or_else(|| self.env.defs.get(self.def).span, |a| a.span);
+            self.error("E_PROOF_TYPE", span, "too many proof type arguments".into());
+        }
         solver.found.extend(zip_subst(&open, &seed.explicit));
-        let nominal = matches!(sig.ret, HirTy::Struct(_, a) | HirTy::Enum(_, a) if !a.is_empty());
+        let nominal = matches!(sig.ret, HirTy::Struct(_, a) | HirTy::Enum(_, a) if !a.is_empty())
+            || matches!(sig.ret, HirTy::Seq(_) | HirTy::Map(..));
         if let Some(want) = want.filter(|_| nominal) {
             solver.unify(sig.ret, want);
         }
@@ -267,7 +274,12 @@ impl Builder<'_, '_> {
         let declared = decl.and_then(|d| d.variants.iter().find(|v| v.name == variant));
         if declared.is_none() {
             let message = format!("unknown variant `{}::{}`", enum_name, variant);
-            self.error("E_HIR_NAME", goal.span, message);
+            let code = if self.site == super::proof::Site::Runtime {
+                "E_HIR_NAME"
+            } else {
+                "E_PROOF_TYPE"
+            };
+            self.error(code, goal.span, message);
         }
         let type_params = decl.map_or(&[][..], |d| d.type_params.as_slice());
         let ret = def.map_or_else(
@@ -645,16 +657,14 @@ impl Builder<'_, '_> {
             ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
             ResultRule::Old => {
                 let site = self.site;
-                if matches!(args, [arg] if matches!(arg.kind, ExprKind::Index(..))) {
-                    if !self.ret_visible {
-                        self.error(
-                            "E_OLD_POSITION",
-                            goal.span,
-                            "indexed entry values require a postcondition".into(),
-                        );
-                    }
-                    self.enter_proof();
+                if !self.ret_visible || !types.is_empty() || args.len() != 1 {
+                    self.error(
+                        "E_OLD_POSITION",
+                        goal.span,
+                        "old requires one argument in a postcondition".into(),
+                    );
                 }
+                self.enter_proof();
                 let values: Vec<HirExpr> = args.iter().map(|a| self.expr(a, goal.want)).collect();
                 self.site = site;
                 let ty = first_type(&values);

@@ -155,6 +155,29 @@ impl Parser {
         }
     }
 
+    pub(super) fn peek_proof_collection(&self) -> bool {
+        (self.peek_contextual("Seq") || self.peek_contextual("Map"))
+            && self.peek_next().is_some_and(|t| t.kind == TokenKind::Lt)
+    }
+
+    pub(super) fn parse_proof_type(&mut self, ctx: &str) -> Result<Type, String> {
+        if self.peek_proof_collection() {
+            let (name, span) = self.expect_ident()?;
+            let args = self.parse_type_args()?;
+            let arity = if name == "Seq" { 1 } else { 2 };
+            if args.len() != arity {
+                self.record_failure(span);
+                return Err(format!(
+                    "line {}:{}: {name} expects {arity} type argument(s)",
+                    span.line, span.col
+                ));
+            }
+            Ok(Type::Generic { name, args })
+        } else {
+            self.parse_unrefined_type(ctx)
+        }
+    }
+
     pub(super) fn parse_unrefined_type(&mut self, ctx: &str) -> Result<Type, String> {
         let span = self.peek().span;
         let (ty, alias_ref) = self.parse_type_with_refinement()?;

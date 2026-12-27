@@ -50,6 +50,7 @@ pub struct WorkspaceGraph {
     /// Target whose per-target entries were selected.
     pub target: String,
     kit_names: BTreeSet<String>,
+    pub model_sources: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -535,6 +536,19 @@ impl WorkspaceGraph {
         }
 
         let topo_order = kahn_topological_sort(&crates)?;
+        let mut model_sources = BTreeMap::<String, BTreeSet<String>>::new();
+        for spec in crates.values().filter(|s| !kit_names.contains(&s.name)) {
+            for dep in &spec.deps {
+                if external.contains(&spec.name) == external.contains(dep)
+                    && crates[dep].sealed_effects.contains("raw_mem")
+                {
+                    model_sources
+                        .entry(spec.name.clone())
+                        .or_default()
+                        .insert(dep.clone());
+                }
+            }
+        }
 
         Ok(Self {
             root_dir: root_dir.to_path_buf(),
@@ -543,6 +557,7 @@ impl WorkspaceGraph {
             topo_order,
             target,
             kit_names,
+            model_sources,
         })
     }
 

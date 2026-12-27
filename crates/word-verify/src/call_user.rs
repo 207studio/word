@@ -159,45 +159,25 @@ impl<'a> UnitCx<'_, 'a> {
         true
     }
 
-    pub(crate) fn vec_index_range(&self, call: &UserCall<'_>, view: &VerifyState) -> bool {
+    pub(crate) fn model_index_range(&self, call: &UserCall<'_>, view: &VerifyState) -> bool {
         use crate::summary::field_path;
-        let sig = call.sig;
-        let [receiver, index, rest @ ..] = sig.params.as_slice() else {
-            return false;
-        };
+
         if !self.options.runtime_checks
             || !matches!(call.cx.target, crate::hir_view::Callee::Direct(_))
-            || sig.method_name.is_none()
-            || sig.ret_ownership != Ownership::Copy
-            || index.ty != Type::I64
-            || index.ownership != Ownership::Copy
-            || !matches!(
-                (receiver.ownership, rest, &sig.ret_ty),
-                (Ownership::View, [], _) | (Ownership::Inout, [_], Type::Unit)
-            )
         {
             return false;
         }
-        let Type::Struct(name) = &receiver.ty else {
+        let Some(guard) = word_ast::index_guard::resolve(call.sig, |owner, name| {
+            self.types.struct_decl(owner, name)
+        }) else {
             return false;
         };
-        let Some(decl) = self.types.struct_decl(&sig.crate_name, name) else {
+        let Some(bound) = field_path(guard.upper) else {
             return false;
         };
-        let Some(range) = index.refinement.as_ref().and_then(Expr::range_spec) else {
-            return false;
-        };
-        let path = format!("{}.len", receiver.name);
-        decl.crate_name == sig.crate_name
-            && decl.collection_kind() == Some(CollectionKind::Vector)
-            && !range.upper_closed
-            && matches!(range.lower.kind, ExprKind::Int(0))
-            && field_path(range.upper).as_ref() == Some(&path)
-            && self
-                .resolve_model_path(view, None, &path, range.upper.span)
-                .is_some_and(|(ty, e)| {
-                    ty == Type::I64 && field_path(&e) == Some(format!("{}.buf.init", receiver.name))
-                })
+        let expected = format!("{}.{}", guard.receiver, guard.fields.join("."));
+        self.resolve_model_path(view, None, &bound, guard.upper.span)
+            .is_some_and(|(ty, expr)| ty == Type::I64 && field_path(&expr) == Some(expected))
     }
 
     fn judge_resolved_call(&mut self, call: &UserCall<'_>, st: &mut VerifyState) -> ExprInfo {
@@ -240,12 +220,13 @@ impl<'a> UnitCx<'_, 'a> {
         // AND bind post-call `ens_subst` to the NEW post-call SSA!
         let pre_call = subst.clone();
         let mut ens_subst = subst;
+        let cell = self.cell_writeback(call, st);
         let is_projection = sig.ret_ownership != Ownership::Copy;
         st.terms.borrow_mut().set_havocking(!is_projection);
         if is_projection {
             if sig.ret_ownership == Ownership::Inout {
                 for (path, ..) in &mutated_struct_args {
-                    self.forget_projected_contents(st, path, call);
+                    self.forget_projected_contents(st, path, &sig.ret_ty);
                 }
             }
             if sig.ret_ownership != Ownership::Inout || !self.inline_projection(sig) {
@@ -273,7 +254,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.havoc_container_args(call, st, mutated_container_args, &prov);
 
         self.havoc_inout_args(call, st, inout_args, &mut ens_subst, &mut mutated_paths);
-        self.havoc_written_arrays(call, st, &mut ens_subst);
+        self.havoc_written_arrays(call, st, &mut ens_subst, cell);
 
         let (ret, rr_subst) = self.bind_call_result(call, st, &mut ens_subst);
 
@@ -295,7 +276,6 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        self.model_collection_call(call, st, &pre_call, &ens_subst);
         self.assume_call_postconditions(
             call,
             st,

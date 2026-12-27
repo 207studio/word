@@ -501,7 +501,7 @@ fn permutation_counts_large_repeated_sequences() {
         for bad in [wrong.clone(), symbolic(&wrong)] {
             let errors = diagnostics(&bad);
             assert_eq!(errors.len(), 1, "{errors:?}");
-            assert_eq!(errors[0].code, "E_ASSERT_FAIL");
+            assert_eq!(errors[0].code, "E_ASSERT_FAIL", "{errors:?}");
         }
     }
 }
