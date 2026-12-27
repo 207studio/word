@@ -9,6 +9,47 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn forget_loan_source(&mut self, f: &FnDecl, st: &mut VerifyState, value: &Expr) {
+        let Some(root) = place_root_var(value) else {
+            return;
+        };
+        let path = field_path(value).unwrap_or_else(|| root.to_owned());
+        let mut base = value;
+        while let ExprKind::FieldAccess(parent, _) | ExprKind::Index(parent, _) = &base.kind {
+            if let Some(Type::Struct(n) | Type::Generic { name: n, .. }) =
+                self.place_type(st, parent)
+            {
+                if self.contracts().invariant_decl(&f.crate_name, &n).is_some() {
+                    self.emit_fn_diag(
+                        f,
+                        "E_TYPE_INV",
+                        &value.span,
+                        format!("cannot borrow part of invariant-bearing `{n}` for writing"),
+                        None,
+                        "borrow the complete value".into(),
+                    );
+                }
+            }
+            base = parent;
+        }
+        self.invalidate_cells(st);
+        self.havoc_aliases(st, root);
+        self.havoc_array(st, root);
+        st.terms.borrow_mut().disturb(root);
+        let Some(ty) = self.resolve_ssa_key_type(st, &path) else {
+            return;
+        };
+        let fresh = st.fresh(&path);
+        st.bind_ssa(path.clone(), fresh.clone());
+        match ty {
+            Type::Struct(ref n) => self.havoc_struct_fields(st, &path, n, 0),
+            Type::Generic { ref name, ref args } if self.structs.contains_key(name) => {
+                self.havoc_struct_fields_generic(st, &path, name, args, 0)
+            }
+            _ => self.assume_range_for_type(st, &ty, &fresh),
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
         let StmtKind::Assign { name, value } = &stmt.kind else {
@@ -627,6 +668,104 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     #[inline(never)]
+    pub(crate) fn place_assign(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        target: &Expr,
+        value: &Expr,
+    ) -> bool {
+        let node = match self.facts.stmt(&self.facts.path) {
+            Some(word_hir::HirStmtKind::PlaceAssign { target, .. }) => Some(target),
+            _ => None,
+        };
+        let old = self.with_expr(node, |cx| cx.verify_expr_info(f, target, st));
+        let Some(root) = place_root_var(target).filter(|r| st.var_types.contains_key(*r)) else {
+            self.type_mismatch(
+                f,
+                &target.span,
+                "assignment requires a local mutable place".into(),
+            );
+            return false;
+        };
+        let mut readonly = old.is_view || st.var_ownership.get(root) == Some(&Ownership::View);
+        let mut current = target;
+        let mut range = None;
+        while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &current.kind {
+            if let Some(path) = field_path(base) {
+                readonly |= st.view_fields.contains(&path);
+                self.havoc_aliases(st, &path);
+                self.havoc_array(st, &path);
+                st.terms.borrow_mut().disturb(&path);
+            }
+            match (self.place_type(st, base), &current.kind) {
+                (Some(Type::Slice(_)), ExprKind::Index(..)) => {
+                    self.require_effect(f, "mem", "slice.store", &target.span)
+                }
+                (
+                    Some(Type::Struct(name) | Type::Generic { name, .. }),
+                    ExprKind::FieldAccess(_, field),
+                ) => {
+                    if std::ptr::eq(current, target) {
+                        range = self.field_range(&f.crate_name, &name, field);
+                    }
+                    if self
+                        .contracts()
+                        .invariant_decl(&f.crate_name, &name)
+                        .is_some()
+                    {
+                        self.emit_fn_diag(
+                            f,
+                            "E_TYPE_INV",
+                            &target.span,
+                            format!(
+                                "cannot prove invariants of indexed `{name}` after a field write"
+                            ),
+                            None,
+                            "replace the whole element".into(),
+                        );
+                    }
+                }
+                (_, ExprKind::FieldAccess(..)) => {
+                    self.type_mismatch(f, &target.span, "expected a writable struct field".into())
+                }
+                _ => {}
+            }
+            current = base;
+        }
+        if readonly {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MUTATE",
+                &target.span,
+                format!("cannot mutate read-only `{}`", target.to_source()),
+                None,
+                "use a mutable place".into(),
+            );
+        }
+        let ty = self
+            .place_type(st, target)
+            .or(old.ty)
+            .unwrap_or(Type::Infer);
+        let v = self.verify_value(f, value, &ty, st);
+        self.check_flow(f, st, &ty, &v, value, &value.span);
+        if let Some(range) = range {
+            self.check_range_assignment(f, st, &range, v.lin.as_ref(), &value.span, Some(value));
+        }
+        self.check_caller_store(f, root, StorePath::Inside, &v, &value.span);
+        self.check_slice_element_store(f, root, &ty, &v, &value.span);
+        self.invalidate_cells(st);
+        st.propagate_alias_taint(
+            root,
+            v.is_view || !v.ro_struct_fields.is_empty(),
+            v.is_stack_slice || !v.stack_struct_fields.is_empty(),
+            &v.buf_origins,
+            v.is_freed_slice,
+        );
+        false
+    }
+
+    #[inline(never)]
     pub(crate) fn index_assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
         let StmtKind::IndexAssign {
             array,
@@ -645,6 +784,20 @@ impl<'a> UnitCx<'_, 'a> {
         let idx_info = self.with_expr(node, |cx| cx.verify_expr_info(f, index, st));
         self.require_numeric(f, &idx_info, index);
         let arr_ty = st.var_types.get(array).cloned();
+        if arr_ty.is_none()
+            && self
+                .const_types
+                .contains_key(&self.const_slot(&f.crate_name, array))
+        {
+            self.emit_fn_diag(
+                f,
+                "E_VIEW_MUTATE",
+                &stmt.span,
+                format!("cannot mutate constant array `{array}`"),
+                None,
+                "copy the array into a local".into(),
+            );
+        }
         let mut range = None;
         let mut target_ty = match &arr_ty {
             Some(Type::Array(elem, _) | Type::Slice(elem)) => (**elem).clone(),

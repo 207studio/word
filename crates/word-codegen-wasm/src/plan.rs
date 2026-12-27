@@ -160,12 +160,12 @@ impl Recorder {
         base: usize,
         ids: &BTreeSet<u32>,
         addresses: &[i32],
-        strings: &[String],
+        strings: &[word_ir::IrLiteral],
     ) {
         if live::recording() {
             for &id in ids {
                 let start = base + (addresses[id as usize] - WASM_RODATA_BASE) as usize;
-                let end = start + strings[id as usize].len() + 1;
+                let end = start + strings[id as usize].as_bytes().len() + 1;
                 self.plan
                     .span("data", start, end, &format!("$str.{id}"), SpanKind::Data);
             }

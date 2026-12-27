@@ -934,6 +934,7 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            view_fields: Vec::new(),
             field_ranges: Vec::new(),
             type_params: Vec::new(),
             is_opaque: false,
@@ -949,6 +950,7 @@ mod tests {
         });
 
         prog.structs.push(StructDecl {
+            view_fields: Vec::new(),
             field_ranges: Vec::new(),
             type_params: Vec::new(),
             is_opaque: false,

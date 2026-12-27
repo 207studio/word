@@ -105,14 +105,22 @@ impl ExitIndex {
         &self.incomplete
     }
 
-    fn unpack(&mut self, temp: &str, tail: &[Stmt], span: Span, parent: &HirPath, offset: usize) {
+    fn unpack(
+        &mut self,
+        temp: &str,
+        ownership: Ownership,
+        tail: &[Stmt],
+        span: Span,
+        parent: &HirPath,
+        offset: usize,
+    ) {
         let Some(arity) = unpack_arity(temp) else {
             return;
         };
         let matches_projection = |(i, stmt): (usize, &Stmt)| {
             let StmtKind::Let {
                 value,
-                ownership: Ownership::Copy,
+                ownership: projection,
                 refinement: None,
                 ..
             } = &stmt.kind
@@ -122,7 +130,14 @@ impl ExitIndex {
             let ExprKind::FieldAccess(base, field) = &value.kind else {
                 return false;
             };
-            *field == i.to_string() && matches!(&base.kind, ExprKind::Var(n) if n == temp)
+            let expected = if matches!(ownership, Ownership::View | Ownership::Inout) {
+                ownership
+            } else {
+                Ownership::Copy
+            };
+            *projection == expected
+                && *field == i.to_string()
+                && matches!(&base.kind, ExprKind::Var(n) if n == temp)
         };
         let Some(prefix) = tail
             .get(..arity)
@@ -141,9 +156,12 @@ impl ExitIndex {
         for (i, stmt) in stmts.iter().enumerate() {
             let key = parent.child(i);
             match &stmt.kind {
-                StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } => {
-                    self.unpack(name, &stmts[i + 1..], stmt.span, parent, i + 1)
+                StmtKind::Let {
+                    name, ownership, ..
                 }
+                | StmtKind::LetMatch {
+                    name, ownership, ..
+                } => self.unpack(name, *ownership, &stmts[i + 1..], stmt.span, parent, i + 1),
                 _ => {}
             }
             match &stmt.kind {
@@ -165,7 +183,18 @@ impl ExitIndex {
                     for (i, arm) in arms.iter().enumerate() {
                         let key = key.child(i);
                         if let Some(name) = &arm.binding {
-                            self.unpack(name, &arm.body, stmt.span, &key, 0);
+                            self.unpack(
+                                name,
+                                if arm.inout {
+                                    Ownership::Inout
+                                } else {
+                                    Ownership::Copy
+                                },
+                                &arm.body,
+                                stmt.span,
+                                &key,
+                                0,
+                            );
                         }
                         self.block(&arm.body, &key);
                     }

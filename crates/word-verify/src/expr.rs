@@ -100,6 +100,9 @@ impl<'a> UnitCx<'_, 'a> {
 
     fn verify_expr_kind(&mut self, f: &FnDecl, expr: &Expr, st: &mut VerifyState) -> ExprInfo {
         match &expr.kind {
+            ExprKind::SpecInt(BoundLit(n)) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => {
+                ExprInfo::with_lin(LinExpr::constant(*n), Type::U64)
+            }
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 self.type_mismatch(
                     f,
@@ -305,7 +308,8 @@ impl<'a> UnitCx<'_, 'a> {
                 .and_then(|r| st.var_ownership.get(r))
                 .map(|o| *o == Ownership::View)
                 .unwrap_or(false)
-                || st.view_fields.contains(&full_path);
+                || st.view_fields.contains(&full_path)
+                || matches!(self.place_type(st,base),Some(Type::Struct(n) | Type::Generic{name:n,..}) if self.types.struct_decl(&f.crate_name,&n).is_some_and(|d| d.view_fields.iter().any(|k| k == field)));
             let fty = self.resolve_ssa_key_type(st, &full_path);
             if let Some(range) = self.range_at_path(st, &full_path) {
                 let value = LinExpr::var(st.current_ssa(&full_path));
@@ -678,6 +682,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
         // Check evaluated top-level constants!
         let slot = self.const_slot(&st.crate_name, name);
+        if let Some(ty @ Type::Array(..)) = self.const_types.get(&slot) {
+            return ExprInfo {
+                is_view: true,
+                ..ExprInfo::with_ty(ty.clone())
+            };
+        }
         if let Some(&cval) = self.const_env.get(&slot) {
             let cty = self.const_types.get(&slot).cloned().unwrap_or(Type::I64);
             let n = match cval {
@@ -858,6 +868,29 @@ impl<'a> UnitCx<'_, 'a> {
                         self.link_read(st, arr_expr, index.as_ref(), &loaded);
                     }
                     return loaded;
+                }
+                if let (ExprKind::Var(name), Some(at)) = (
+                    &arr_expr.kind,
+                    index
+                        .as_ref()
+                        .and_then(LinExpr::as_const)
+                        .and_then(|v| usize::try_from(v).ok()),
+                ) {
+                    if !st.var_types.contains_key(name) {
+                        let slot = self.const_slot(&st.crate_name, name);
+                        match self.const_arrays.get(&slot).and_then(|xs| xs.get(at)) {
+                            Some(ConstVal::Int(n)) => {
+                                return ExprInfo::with_lin(LinExpr::constant(*n), *elem_ty)
+                            }
+                            Some(ConstVal::Bool(v)) => {
+                                return ExprInfo::with_lin(
+                                    LinExpr::constant(i128::from(*v)),
+                                    *elem_ty,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let loaded = self.load_element_info(&arr_info, *elem_ty, st, "elem");
                 if tracked.is_some() {

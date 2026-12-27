@@ -220,9 +220,23 @@ impl Parser {
             .inspect_err(|_| self.record_failure(span))
     }
 
+    pub(super) fn check_literal_type(&mut self, value: &Expr, ty: &Type) -> Result<(), String> {
+        if let ExprKind::SpecInt(BoundLit(n)) = value.kind {
+            if *ty != Type::U64 && !matches!(ty, Type::Struct(name) if self.is_opaque_type(name)) {
+                self.record_failure(value.span);
+                return Err(format!(
+                    "line {}:{}: integer literal {n} exceeds i64 range and requires a u64 type",
+                    value.span.line, value.span.col
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn eval_const_expr_kind(&self, expr: &Expr, target_ty: &Type) -> Option<ExprKind> {
         let raw = self.eval_const_raw(expr, target_ty)?.value;
         Some(match (target_ty, raw) {
+            (ty, ExprKind::SpecInt(_)) if *ty != Type::U64 => return None,
             (ty, ExprKind::Int(n)) if ty.is_integer() => {
                 if *ty == Type::I64 {
                     ExprKind::Int(n)
@@ -259,7 +273,10 @@ impl Parser {
         while let Some(task) = tasks.pop() {
             let value = match task {
                 Task::Visit(e) => match &e.kind {
-                    ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Float(_) => Folded {
+                    ExprKind::Int(_)
+                    | ExprKind::SpecInt(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Float(_) => Folded {
                         value: e.kind.clone(),
                         float: None,
                     },
@@ -310,6 +327,7 @@ impl Parser {
                 }
                 Task::Cast(ty) => {
                     let value = match values.pop()?.value {
+                        v @ ExprKind::SpecInt(_) if *ty == Type::U64 => v,
                         ExprKind::Int(v) if ty.is_integer() => {
                             let (lo, hi) = ty.int_bounds()?;
                             (lo..=hi)

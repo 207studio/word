@@ -935,3 +935,67 @@ fn lexical_ids_survive_clones_with_identical_statement_and_expression_spans() {
         index.expr(word_hir::HirExprId(2)).unwrap().span
     );
 }
+
+#[test]
+fn projected_borrows_keep_the_exact_byte_type_and_mode() {
+    let p = parse(
+        "struct Byte { n: u8 }
+        fn read(view b: Byte) -> view u8 { ret b.n; }
+        fn edit(inout b: Byte) -> inout u8 { ret b.n; }
+        fn test(inout b: Byte) {
+            let x = read(b);
+            let y = edit(b);
+            let inout z = b.n;
+        }",
+    );
+    let hir = complete(&p);
+    hir.validate_structure(&p).unwrap();
+    let modes: Vec<_> = hir.fns[2]
+        .body
+        .iter()
+        .map(|s| {
+            let HirStmtKind::Let { ownership, ty, .. } = &s.kind else {
+                panic!()
+            };
+            assert_eq!(*ty, HirTy::U8);
+            *ownership
+        })
+        .collect();
+    use word_ast::Ownership::{Inout, View};
+    assert_eq!(modes, [View, Inout, Inout]);
+}
+
+#[test]
+fn bit_reinterpretation_checks_argument_width_and_preserves_the_wide_literal() {
+    let p = parse("fn f() -> u64 {ret bits_i64_to_u64(bits_u64_to_i64(18446744073709551615));}");
+    let hir = complete(&p);
+    hir.validate_structure(&p).unwrap();
+    let HirStmtKind::Return(e) = &hir.fns[0].body[0].kind else {
+        panic!()
+    };
+    assert_eq!(e.ty, HirTy::U64);
+    let HirExprKind::Call {
+        target: HirCallTarget::Intrinsic(IntrinsicKind::Other, _, _),
+        args,
+    } = &e.kind
+    else {
+        panic!()
+    };
+    assert_eq!(args[0].ty, HirTy::I64);
+    let HirExprKind::Call { args, .. } = &args[0].kind else {
+        panic!()
+    };
+    assert_eq!(args[0].ty, HirTy::U64);
+    assert!(
+        matches!(args[0].kind,HirExprKind::SpecInt(word_ast::BoundLit(n)) if n==i128::from(u64::MAX))
+    );
+    for call in [
+        "bits_i64_to_u64(true)",
+        "bits_u64_to_i64()",
+        "bits_u64_to_i64(1,2)",
+        "bits_i64_to_u64(18446744073709551615)",
+    ] {
+        let p = parse(&format!("fn f() {{ {call}; }}"));
+        assert!(build_hir(&p).validate_complete().is_err(), "{call}");
+    }
+}

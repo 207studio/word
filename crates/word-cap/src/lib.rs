@@ -453,7 +453,11 @@ fn collect_stmts_invalidated_allocs(stmts: &[Stmt], exits: &Exits<'_>, out: &mut
                 collect_expr_freed_allocs(value, out);
             }
             StmtKind::FieldAssign { value, .. } => collect_expr_freed_allocs(value, out),
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 collect_expr_freed_allocs(index, out);
                 collect_expr_freed_allocs(value, out);
             }
@@ -674,6 +678,17 @@ fn collect_stmt_direct_calls_and_effects(
             }
         }
         StmtKind::FieldAssign { value, .. } => {
+            collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
+        }
+        StmtKind::PlaceAssign { target, value } => {
+            let mut base = target;
+            while let ExprKind::FieldAccess(inner, _) | ExprKind::Index(inner, _) = &base.kind {
+                if matches!(base.kind, ExprKind::Index(..)) && ctx.is_slice_expr(inner) {
+                    intrinsic_effs.insert("mem".into());
+                }
+                base = inner;
+            }
+            collect_expr_direct_calls_and_effects(target, ctx, callees, intrinsic_effs);
             collect_expr_direct_calls_and_effects(value, ctx, callees, intrinsic_effs);
         }
         StmtKind::IndexAssign {

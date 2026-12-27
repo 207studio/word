@@ -1173,3 +1173,24 @@ fn finite_float_text_round_trips_through_exponent_boundaries() {
         );
     }
 }
+
+#[test]
+fn inout_payload_replacement_drops_each_owner_once() {
+    let (result, drops) = traced(
+        "enum E { Pair(T, T), Empty }
+         fn edit(inout e: E) eff { io } {
+             match inout e {
+                 E::Pair(a, b) => { a = mk(3); b.id = 4; }
+                 E::Empty => {}
+             }
+         }
+         fn main() -> i64 eff { io } {
+             let e = E::Pair(mk(1), mk(2));
+             edit(e);
+             io.println(9);
+             ret 0;
+         }",
+    );
+    assert_eq!(result, 0);
+    assert_eq!(drops, [1, 9, 3, 4]);
+}

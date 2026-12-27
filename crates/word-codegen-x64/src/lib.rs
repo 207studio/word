@@ -133,7 +133,11 @@ fn stmts_call_callee(stmts: &[Stmt], target: &str) -> bool {
                     return true;
                 }
             }
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::IndexAssign { index, value, .. }
+            | StmtKind::PlaceAssign {
+                target: index,
+                value,
+            } => {
                 if expr_calls_callee(index, target) || expr_calls_callee(value, target) {
                     return true;
                 }

@@ -1,220 +1,251 @@
 use super::*;
+use std::borrow::Cow;
+use word_ast::MatchArm;
+
+type Sources<'a> = HashMap<&'a str, BTreeSet<usize>>;
+
+struct Mutations<'a> {
+    crate_name: &'a str,
+    sigs: &'a Signatures<'a>,
+    summaries: &'a BTreeMap<String, FnSummary>,
+    out: BTreeSet<usize>,
+}
 
 pub(super) fn scan_param_mutations(
     f: &FnDecl,
-    name_to_key: &BTreeMap<String, String>,
+    sigs: &Signatures<'_>,
     summaries: &BTreeMap<String, FnSummary>,
 ) -> BTreeSet<usize> {
-    let mut out = BTreeSet::new();
-    let param_idx: HashMap<&str, usize> = f
+    if f.body.is_empty() {
+        return f
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.ownership != Ownership::View && !p.ty.is_numeric() && p.ty != Type::Bool
+            })
+            .map(|(i, _)| i)
+            .collect();
+    }
+    let params = f
         .params
         .iter()
         .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
+        .map(|(i, p)| (p.name.as_str(), BTreeSet::from([i])))
         .collect();
-    if f.body.is_empty() {
-        for (i, p) in f.params.iter().enumerate() {
-            if p.ownership != Ownership::View && !p.ty.is_numeric() && p.ty != Type::Bool {
-                out.insert(i);
-            }
-        }
-        return out;
-    }
-    scan_stmts_mut(
-        &f.body,
-        &f.crate_name,
-        &param_idx,
-        name_to_key,
+    let mut scan = Mutations {
+        crate_name: &f.crate_name,
+        sigs,
         summaries,
-        &mut out,
-    );
-    out
+        out: BTreeSet::new(),
+    };
+    scan.block(&f.body, &params);
+    scan.out
 }
 
-fn scan_stmts_mut(
-    stmts: &[Stmt],
-    crate_name: &str,
-    param_idx: &HashMap<&str, usize>,
-    name_to_key: &BTreeMap<String, String>,
-    summaries: &BTreeMap<String, FnSummary>,
-    out: &mut BTreeSet<usize>,
-) {
-    for s in stmts {
-        match &s.kind {
-            StmtKind::GhostLet { .. } => {}
-            StmtKind::Assign { name, value } => {
-                if let Some(&i) = param_idx.get(name.as_str()) {
-                    out.insert(i);
+impl Mutations<'_> {
+    fn callee(&self, name: &str) -> Option<&FnDecl> {
+        let key = resolve_callee_key(self.crate_name, name, self.sigs.name_to_key)?;
+        self.sigs.fns.get(&key)?.first().copied()
+    }
+
+    fn origins(&self, value: &Expr, sources: &Sources<'_>) -> BTreeSet<usize> {
+        if let Some(root) = root_var(value) {
+            return sources.get(root).cloned().unwrap_or_default();
+        }
+        crate::alias::storage_paths(value, &|name| {
+            let Some(f) = self.callee(name) else {
+                return Vec::new();
+            };
+            if f.ret_ownership != Ownership::Inout {
+                return Vec::new();
+            }
+            f.params
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| (p.ownership == Ownership::Inout).then_some(i))
+                .collect()
+        })
+        .into_iter()
+        .filter_map(|path| sources.get(path.split('.').next()?))
+        .flatten()
+        .copied()
+        .collect()
+    }
+
+    fn arms<'a>(&mut self, scrutinee: &'a Expr, arms: &'a [MatchArm], sources: &Sources<'a>) {
+        self.expr(scrutinee, sources);
+        for arm in arms {
+            let mut inner = Cow::Borrowed(sources);
+            if let Some(binding) = &arm.binding {
+                if arm.inout {
+                    inner
+                        .to_mut()
+                        .insert(binding, self.origins(scrutinee, sources));
+                } else if inner.contains_key(binding.as_str()) {
+                    inner.to_mut().remove(binding.as_str());
                 }
-                scan_expr_mut(value, crate_name, param_idx, name_to_key, summaries, out);
             }
-            StmtKind::FieldAssign { target, value, .. } => {
-                if let Some(&i) = param_idx.get(target.as_str()) {
-                    out.insert(i);
+            self.block(&arm.body, &inner);
+        }
+    }
+
+    fn block<'a>(&mut self, stmts: &'a [Stmt], outer: &Sources<'a>) {
+        let mut scope = Cow::Borrowed(outer);
+        for s in stmts {
+            let sources = scope.as_ref();
+            match &s.kind {
+                StmtKind::Let {
+                    name,
+                    value,
+                    ownership,
+                    ..
+                } => {
+                    self.expr(value, sources);
+                    let projected = *ownership == Ownership::Copy
+                        && matches!(&value.kind,ExprKind::Call {callee,..} if self.callee(callee).is_some_and(|f| f.ret_ownership==Ownership::Inout));
+                    if *ownership == Ownership::Inout || projected {
+                        let origins = self.origins(value, sources);
+                        scope.to_mut().insert(name, origins);
+                    } else if sources.contains_key(name.as_str()) {
+                        scope.to_mut().remove(name.as_str());
+                    }
                 }
-                scan_expr_mut(value, crate_name, param_idx, name_to_key, summaries, out);
-            }
-            StmtKind::IndexAssign {
-                array,
-                index,
-                value,
-                ..
-            } => {
-                if let Some(&i) = param_idx.get(array.as_str()) {
-                    out.insert(i);
+                StmtKind::Assign { name, value }
+                | StmtKind::FieldAssign {
+                    target: name,
+                    value,
+                    ..
+                } => {
+                    self.out
+                        .extend(sources.get(name.as_str()).into_iter().flatten());
+                    self.expr(value, sources);
                 }
-                scan_expr_mut(index, crate_name, param_idx, name_to_key, summaries, out);
-                scan_expr_mut(value, crate_name, param_idx, name_to_key, summaries, out);
+                StmtKind::PlaceAssign { target, value } => {
+                    self.out.extend(self.origins(target, sources));
+                    self.expr(target, sources);
+                    self.expr(value, sources);
+                }
+                StmtKind::IndexAssign {
+                    array,
+                    index,
+                    value,
+                    ..
+                } => {
+                    self.out
+                        .extend(sources.get(array.as_str()).into_iter().flatten());
+                    self.expr(index, sources);
+                    self.expr(value, sources);
+                }
+                StmtKind::Return(value) | StmtKind::Expr(value) => self.expr(value, sources),
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.expr(cond, sources);
+                    self.block(then_body, sources);
+                    self.block(else_body, sources);
+                }
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    self.block(test_prefix, sources);
+                    self.expr(cond, sources);
+                    self.block(body, sources);
+                }
+                StmtKind::Match { scrutinee, arms } => self.arms(scrutinee, arms, sources),
+                StmtKind::LetMatch {
+                    scrutinee,
+                    arms,
+                    name,
+                    ..
+                } => {
+                    self.arms(scrutinee, arms, sources);
+                    if sources.contains_key(name.as_str()) {
+                        scope.to_mut().remove(name.as_str());
+                    }
+                }
+                StmtKind::Transition { var, .. } | StmtKind::Consume { var } => self
+                    .out
+                    .extend(sources.get(var.as_str()).into_iter().flatten()),
+                StmtKind::GhostLet { .. } | StmtKind::Break | StmtKind::Continue => {}
             }
-            StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
-                scan_expr_mut(value, crate_name, param_idx, name_to_key, summaries, out);
+        }
+    }
+
+    fn expr<'a>(&mut self, e: &'a Expr, sources: &Sources<'a>) {
+        match &e.kind {
+            ExprKind::Call { callee, args, .. } => {
+                let key = resolve_callee_key(self.crate_name, callee, self.sigs.name_to_key);
+                let summary = key.as_ref().and_then(|k| self.summaries.get(k));
+                for (i, arg) in args.iter().enumerate() {
+                    if (i == 0
+                        && matches!(
+                            callee.as_str(),
+                            "slice.set" | "slice.store_u8" | "slice.store_i64"
+                        ))
+                        || summary.is_some_and(|s| s.mutates_params.contains(&i))
+                        || key.is_none() && callee.starts_with("__iface::")
+                    {
+                        self.out.extend(self.origins(arg, sources));
+                    }
+                    self.expr(arg, sources);
+                }
             }
-            StmtKind::If {
+            ExprKind::BinOp(..) => {
+                let mut pending = vec![e];
+                while let Some(node) = pending.pop() {
+                    if let ExprKind::BinOp(_, l, r) = &node.kind {
+                        pending.extend([r.as_ref(), l.as_ref()]);
+                    } else {
+                        self.expr(node, sources);
+                    }
+                }
+            }
+            ExprKind::Index(l, r) => {
+                self.expr(l, sources);
+                self.expr(r, sources);
+            }
+            ExprKind::UnOp(_, x)
+            | ExprKind::Cast(x, _)
+            | ExprKind::FieldAccess(x, _)
+            | ExprKind::Try(x)
+            | ExprKind::ArrayRepeat(x, _)
+            | ExprKind::ArrayRepeatConst(x, _)
+            | ExprKind::EnumVariant {
+                payload: Some(x), ..
+            } => self.expr(x, sources),
+            ExprKind::ArrayLit(xs) => {
+                for x in xs {
+                    self.expr(x, sources);
+                }
+            }
+            ExprKind::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.expr(v, sources);
+                }
+            }
+            ExprKind::IfExpr {
                 cond,
                 then_body,
                 else_body,
             } => {
-                scan_expr_mut(cond, crate_name, param_idx, name_to_key, summaries, out);
-                scan_stmts_mut(
-                    then_body,
-                    crate_name,
-                    param_idx,
-                    name_to_key,
-                    summaries,
-                    out,
-                );
-                scan_stmts_mut(
-                    else_body,
-                    crate_name,
-                    param_idx,
-                    name_to_key,
-                    summaries,
-                    out,
-                );
+                self.expr(cond, sources);
+                self.block(then_body, sources);
+                self.block(else_body, sources);
             }
-            StmtKind::While {
-                test_prefix,
-                cond,
-                body,
-                ..
-            } => {
-                scan_stmts_mut(
-                    test_prefix,
-                    crate_name,
-                    param_idx,
-                    name_to_key,
-                    summaries,
-                    out,
-                );
-                scan_expr_mut(cond, crate_name, param_idx, name_to_key, summaries, out);
-                scan_stmts_mut(body, crate_name, param_idx, name_to_key, summaries, out);
-            }
-            StmtKind::Match { scrutinee, arms }
-            | StmtKind::LetMatch {
-                scrutinee, arms, ..
-            } => {
-                scan_expr_mut(
-                    scrutinee,
-                    crate_name,
-                    param_idx,
-                    name_to_key,
-                    summaries,
-                    out,
-                );
-                for a in arms {
-                    scan_stmts_mut(&a.body, crate_name, param_idx, name_to_key, summaries, out);
-                }
-            }
-            StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
-                if let Some(&i) = param_idx.get(var.as_str()) {
-                    out.insert(i);
-                }
-            }
-            StmtKind::Break | StmtKind::Continue => {}
-        }
-    }
-}
-
-fn scan_expr_mut(
-    e: &Expr,
-    crate_name: &str,
-    param_idx: &HashMap<&str, usize>,
-    name_to_key: &BTreeMap<String, String>,
-    summaries: &BTreeMap<String, FnSummary>,
-    out: &mut BTreeSet<usize>,
-) {
-    match &e.kind {
-        ExprKind::Call { callee, args, .. } => {
-            if matches!(callee.as_str(), "slice.set" | "slice.store_u8") {
-                if let Some(root) = args.first().and_then(root_var) {
-                    if let Some(&i) = param_idx.get(root) {
-                        out.insert(i);
-                    }
-                }
-            } else if let Some(ck) = resolve_callee_key(crate_name, callee, name_to_key) {
-                if let Some(csum) = summaries.get(&ck) {
-                    for (ai, arg) in args.iter().enumerate() {
-                        if csum.mutates_params.contains(&ai) {
-                            if let Some(root) = root_var(arg) {
-                                if let Some(&pi) = param_idx.get(root) {
-                                    out.insert(pi);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if callee.starts_with("__iface::") {
+            ExprKind::MatchExpr { scrutinee, arms } => self.arms(scrutinee, arms, sources),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr(receiver, sources);
                 for arg in args {
-                    if let Some(root) = root_var(arg) {
-                        if let Some(&pi) = param_idx.get(root) {
-                            out.insert(pi);
-                        }
-                    }
+                    self.expr(arg, sources);
                 }
             }
-            for a in args {
-                scan_expr_mut(a, crate_name, param_idx, name_to_key, summaries, out);
-            }
+            _ => {}
         }
-        ExprKind::BinOp(_, _, _) => {
-            let mut cur = e;
-            let mut rights = Vec::new();
-            while let ExprKind::BinOp(_, l, r) = &cur.kind {
-                rights.push(r.as_ref());
-                cur = l;
-            }
-            scan_expr_mut(cur, crate_name, param_idx, name_to_key, summaries, out);
-            for r in rights.into_iter().rev() {
-                scan_expr_mut(r, crate_name, param_idx, name_to_key, summaries, out);
-            }
-        }
-        ExprKind::Index(l, r) => {
-            scan_expr_mut(l, crate_name, param_idx, name_to_key, summaries, out);
-            scan_expr_mut(r, crate_name, param_idx, name_to_key, summaries, out);
-        }
-        ExprKind::UnOp(_, x)
-        | ExprKind::Cast(x, _)
-        | ExprKind::FieldAccess(x, _)
-        | ExprKind::Try(x)
-        | ExprKind::ArrayRepeat(x, _)
-        | ExprKind::ArrayRepeatConst(x, _) => {
-            scan_expr_mut(x, crate_name, param_idx, name_to_key, summaries, out);
-        }
-        ExprKind::ArrayLit(xs) => {
-            for x in xs {
-                scan_expr_mut(x, crate_name, param_idx, name_to_key, summaries, out);
-            }
-        }
-        ExprKind::StructLit { fields, .. } => {
-            for (_, v) in fields {
-                scan_expr_mut(v, crate_name, param_idx, name_to_key, summaries, out);
-            }
-        }
-        ExprKind::EnumVariant {
-            payload: Some(p), ..
-        } => {
-            scan_expr_mut(p, crate_name, param_idx, name_to_key, summaries, out);
-        }
-        _ => {}
     }
 }

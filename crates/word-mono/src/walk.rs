@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use word_ast::ast::{
-    BinOp, Expr, ExprKind, MatchArm, RefinementKind, Span, Stmt, StmtKind, Type, UnOp,
+    BinOp, Expr, ExprKind, MatchArm, Ownership, RefinementKind, Span, Stmt, StmtKind, Type, UnOp,
 };
 
 use crate::closure::{self, Local};
@@ -480,6 +480,9 @@ impl Mono<'_> {
                 inclusive,
                 body,
             } => return self.quantifier(*forall, binder, lower, upper, *inclusive, body),
+            ExprKind::SpecInt(n) if n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() => {
+                strong(e.kind.clone(), Some(Type::U64))
+            }
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 return self.fail("E_MONO_UNKNOWN", "range operand outside a range refinement");
             }
@@ -729,6 +732,7 @@ impl Mono<'_> {
             } => {
                 let cond = self.scan(cond, Some(&Type::Bool))?;
                 let branches = [then_body, else_body].map(|body| MatchArm {
+                    inout: false,
                     pattern: None,
                     binding: None,
                     body: body.clone(),
@@ -1329,6 +1333,8 @@ impl Mono<'_> {
             values.extend(t.expr);
         }
         let (ty, template) = match operands.as_slice() {
+            [_] if callee == "bits_i64_to_u64" => (Some(Type::U64), None),
+            [_] if callee == "bits_u64_to_i64" => (Some(Type::I64), None),
             [l, r] if joins_operands(callee) => (arithmetic(l, r), joined_template(l, r)),
             [arg] if self.in_proof && callee == "old" => (arg.ty.clone(), arg.template.clone()),
             [_, _] if self.in_proof && callee == "map_has" => (Some(Type::Bool), None),
@@ -1607,6 +1613,24 @@ impl Mono<'_> {
         self.concrete_here(ty).map(Some)
     }
 
+    fn binding_ownership(&self, value: &Expr, written: Ownership) -> Ownership {
+        if written != Ownership::Copy {
+            return written;
+        }
+        let ExprKind::Call { callee, .. } = &value.kind else {
+            return written;
+        };
+        let Some(i) = self.fns.find(callee, &self.crate_name) else {
+            return written;
+        };
+        match self.fns.items[i].decl {
+            FnRef::Fn(f) if matches!(f.ret_ownership, Ownership::View | Ownership::Inout) => {
+                f.ret_ownership
+            }
+            _ => written,
+        }
+    }
+
     fn let_types(
         &self,
         written: &Type,
@@ -1716,11 +1740,17 @@ impl Mono<'_> {
                 refinement,
                 value,
             } => {
+                let mode = self.binding_ownership(value, *ownership);
                 let declared = self.annotation(ty)?;
                 let value = self.expr(value, declared.as_ref())?;
                 self.span = s.span;
-                let (ty, mut var) = self.let_types(ty, declared, value.slot())?;
-                var.local = Local::parameter(*ownership);
+                let (ty, mut var) =
+                    if *ty == Type::Infer && matches!(mode, Ownership::View | Ownership::Inout) {
+                        (Type::Infer, value.slot())
+                    } else {
+                        self.let_types(ty, declared, value.slot())?
+                    };
+                var.local = Local::parameter(mode);
                 let name = self.bind_value(name, var.clone());
                 let mut refinement = refinement.clone();
                 if let Some(r) = &mut refinement {
@@ -1801,6 +1831,13 @@ impl Mono<'_> {
                         fields,
                         value,
                     }
+                }
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                let target = self.expr(target, None)?;
+                StmtKind::PlaceAssign {
+                    target: target.expr,
+                    value: self.rewrite(value, target.ty.as_ref())?,
                 }
             }
             StmtKind::IndexAssign {
@@ -2005,7 +2042,7 @@ impl Mono<'_> {
             self.scopes = saved.clone();
             self.scopes.push(HashMap::new());
             let pattern = match &arm.pattern {
-                Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee)?),
+                Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee, arm.inout)?),
                 None => None,
             };
             let prefix_len = match arm.body.last().map(|s| &s.kind) {
@@ -2103,6 +2140,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
                     body: pass.prefix,
@@ -2125,6 +2163,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
                     body,
@@ -2150,6 +2189,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
                     body,
@@ -2168,7 +2208,7 @@ impl Mono<'_> {
     ) -> Result<MatchArm, String> {
         self.scopes.push(HashMap::new());
         let pattern = match &arm.pattern {
-            Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee)?),
+            Some(p) => Some(self.pattern(p, arm.binding.as_deref(), scrutinee, arm.inout)?),
             None => None,
         };
         let binding = arm
@@ -2182,6 +2222,7 @@ impl Mono<'_> {
         }
         self.scopes.pop();
         Ok(MatchArm {
+            inout: arm.inout,
             pattern,
             binding,
             body,
@@ -2193,6 +2234,7 @@ impl Mono<'_> {
         pattern: &Expr,
         binding: Option<&str>,
         scrutinee: &Slot,
+        inout: bool,
     ) -> Result<Expr, String> {
         self.span = pattern.span;
         let ExprKind::EnumVariant {
@@ -2278,7 +2320,11 @@ impl Mono<'_> {
                 Slot {
                     ty,
                     template,
-                    local: Local::Plain,
+                    local: if inout {
+                        Local::parameter(word_ast::Ownership::Inout)
+                    } else {
+                        Local::Plain
+                    },
                 },
             );
         }

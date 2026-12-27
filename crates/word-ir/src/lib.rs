@@ -12,8 +12,8 @@ pub mod verify;
 pub use fmt::format_module;
 pub use ir::{
     canonical_int, eval_cast, BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern,
-    IrFunc, IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId,
-    Terminator, ValueId,
+    IrFunc, IrLiteral, IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot,
+    StrId, Terminator, ValueId,
 };
 pub use layout::{
     align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,

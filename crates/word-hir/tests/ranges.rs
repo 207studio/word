@@ -233,7 +233,9 @@ fn malformed_runtime_and_type_placement_fail_at_the_validation_boundary() {
     let ExprKind::BinOp(_, subject, wide) = &hi.kind else {
         panic!()
     };
-    for node in [subject, wide] {
+    let mut invalid = wide.clone();
+    invalid.kind = ExprKind::SpecInt(BoundLit(i128::from(u64::MAX) + 1));
+    for node in [subject, &invalid] {
         let mut runtime = program.clone();
         let mut constant = parse("const N: u64 = 1;");
         constant.consts[0].value = *node.clone();

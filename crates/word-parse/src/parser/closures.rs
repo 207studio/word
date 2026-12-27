@@ -207,6 +207,12 @@ impl Parser {
             None
         };
         let saved = std::mem::take(&mut self.in_postcondition);
+        let integer_return = result_hint
+            .as_ref()
+            .map(|r| &r.ty)
+            .filter(|ty| ty.is_integer())
+            .cloned();
+        let outer_return = std::mem::replace(&mut self.integer_return, integer_return);
         let outer_move = self.move_bound;
         self.move_bound |= params.iter().any(|p| p.name == "move");
         let body = if self.peek().kind == TokenKind::LBrace {
@@ -218,6 +224,7 @@ impl Parser {
             self.parse_expr().map(ClosureBody::Expr)
         };
         self.in_postcondition = saved;
+        self.integer_return = outer_return;
         self.move_bound = outer_move;
         Ok(Expr {
             kind: ExprKind::Closure(Box::new(ClosureExpr {

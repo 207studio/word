@@ -612,3 +612,68 @@ fn typed_unpack_uses_the_declared_width_for_integer_literals() {
     assert_eq!(p.structs[0].name, *name);
     assert_eq!(p.structs[0].mono_origin.as_deref(), Some("__word_tuple2"));
 }
+
+#[test]
+fn chained_callbacks_infer_the_temporary_receiver_and_changed_element_type() {
+    let p = checked(
+        "struct Vec<T> { item: T }
+        impl<T> Vec<T> {
+            fn map<U, F: Fn(view T) -> U>(view self, f: F) -> Vec<U> {
+                ret Vec { item: f(self.item) };
+            }
+            fn filter<F: Fn(view T) -> bool>(view self, f: F) -> Vec<T> {
+                let keep = f(self.item);
+                ret Vec { item: self.item };
+            }
+        }
+        fn run(view xs: Vec<i64>) -> bool {
+            let ys = xs.map(|x| x > 1).filter(|x| x);
+            ret ys.item;
+        }",
+    );
+    let StmtKind::Let { value, .. } = &function(&p, "run").body[0].kind else {
+        panic!()
+    };
+    let (filter, args) = call(value);
+    let (map, _) = call(&args[0]);
+    let map = function(&p, map);
+    let filter = function(&p, filter);
+    assert_eq!(map.ret_ty, filter.params[0].ty);
+    assert_eq!(map.ret_ty, filter.ret_ty);
+    assert_ne!(map.params[0].ty, map.ret_ty);
+}
+
+#[test]
+fn droppable_method_receiver_is_bound_once_before_the_next_call() {
+    let p = checked(
+        "struct Vec<T> { item: T }
+        drop Vec<T>(self) {}
+        impl<T> Vec<T> {
+            fn map<U, F: Fn(view T) -> U>(view self, f: F) -> Vec<U> {
+                ret Vec { item: f(self.item) };
+            }
+            fn filter<F: Fn(view T) -> bool>(view self, f: F) -> Vec<T> {
+                let keep = f(self.item);
+                ret Vec { item: self.item };
+            }
+        }
+        fn run(view xs: Vec<i64>) -> Vec<i64> {
+            ret xs.map(|x| wrapping_sub(x, 1)).filter(|x| x < 120);
+        }",
+    );
+    let run = function(&p, "run");
+    assert_eq!(run.body.len(), 2);
+    let StmtKind::Let {
+        value,
+        name,
+        ownership: Ownership::Own,
+        ..
+    } = &run.body[0].kind
+    else {
+        panic!("{:?}", run.body)
+    };
+    let (map, _) = call(value);
+    let (filter, args) = call(returned(run));
+    assert_eq!(function(&p, map).ret_ty, function(&p, filter).params[0].ty);
+    assert!(matches!(&args[0].kind,ExprKind::Var(v) if v==name));
+}

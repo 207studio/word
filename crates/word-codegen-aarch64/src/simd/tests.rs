@@ -198,7 +198,7 @@ fn map_observes_overlapping_inputs_and_partial_vectors() {
         ("map8", "u8", "src[i] | k"),
         ("mapf", "f64", "src[i] * k"),
     ] {
-        source.push_str(&format!(r#"pub extern "C" fn {name}(view src: Slice<{ty}>, view dst: Slice<{ty}>, k: {ty}) -> i64 eff {{ mem }} {{
+        source.push_str(&format!(r#"pub fn {name}(view src: Slice<{ty}>, dst: Slice<{ty}>, k: {ty}) -> i64 eff {{ mem }} {{
         let i: i64 = 0
         while i < slice.len(src) inv i >= 0 dec slice.len(src) - i {{
             dst[i] = {expr}

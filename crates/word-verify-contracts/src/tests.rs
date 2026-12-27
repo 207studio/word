@@ -12,6 +12,7 @@ fn var(name: &str) -> Expr {
 
 fn property(owner: &str, field: &str) -> StructDecl {
     StructDecl {
+        view_fields: Vec::new(),
         is_pub: true,
         crate_name: owner.into(),
         name: "Box".into(),

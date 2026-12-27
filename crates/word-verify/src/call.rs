@@ -152,7 +152,7 @@ impl<'a> UnitCx<'_, 'a> {
             );
         }
 
-        if callee.contains('.') {
+        if callee.contains('.') || matches!(callee, "bits_i64_to_u64" | "bits_u64_to_i64") {
             let wasm_float_output = self.target == "wasm32"
                 && matches!(callee, "io.print" | "io.println")
                 && matches!(arg_infos, [info] if info.ty.as_ref().is_some_and(Type::is_float));

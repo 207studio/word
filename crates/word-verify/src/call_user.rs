@@ -207,10 +207,14 @@ impl<'a> UnitCx<'_, 'a> {
                     self.forget_projected_contents(st, path, call);
                 }
             }
-            mutated_struct_args.clear();
-            mutated_container_args.clear();
-            mutated_tp_args.clear();
-            inout_args.clear();
+            if sig.ret_ownership != Ownership::Inout || !self.inline_projection(sig) {
+                mutated_struct_args.clear();
+                mutated_container_args.clear();
+                mutated_tp_args.clear();
+                inout_args.clear();
+            } else {
+                self.invalidate_cells(st);
+            }
         }
         let mut mutated_scalars = Vec::new();
         for (av, param_name) in mutated_tp_args {

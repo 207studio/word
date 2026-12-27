@@ -174,8 +174,14 @@ impl Parser {
             }
         }
 
-        let body = self.parse_block()?;
+        let saved = std::mem::replace(
+            &mut self.integer_return,
+            ret_ty.is_integer().then(|| ret_ty.clone()),
+        );
+        let body = self.parse_block();
+        self.integer_return = saved;
         self.move_bound = outer_move;
+        let body = body?;
         self.type_params.clear();
         Ok(FnDecl {
             is_lemma: false,

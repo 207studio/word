@@ -48,13 +48,18 @@ impl Parser {
         subject: Subject,
     ) -> Result<Expr, String> {
         let Some(separator) = self.range_separator()? else {
-            if matches!(subject, Subject::Return(_)) {
-                return self.parse_postcondition();
-            }
-            self.expect(TokenKind::LBrace)?;
-            let pred = self.parse_expr()?;
-            self.expect(TokenKind::RBrace)?;
-            return Ok(pred);
+            let saved = std::mem::replace(&mut self.in_predicate, true);
+            let pred = if matches!(subject, Subject::Return(_)) {
+                self.parse_postcondition()
+            } else {
+                self.expect(TokenKind::LBrace)?;
+                self.parse_expr().and_then(|expr| {
+                    self.expect(TokenKind::RBrace)?;
+                    Ok(expr)
+                })
+            };
+            self.in_predicate = saved;
+            return pred;
         };
         let start = self.pos;
         let span = self.expect(TokenKind::LBrace)?.span;

@@ -91,7 +91,12 @@ fn stmt_exprs<'e>(stmts: &'e [Stmt], out: &mut Vec<&'e Expr>) {
                 arms.iter().for_each(|a| stmt_exprs(&a.body, out));
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(value),
-            StmtKind::IndexAssign { index, value, .. } => out.extend([index, value]),
+            StmtKind::PlaceAssign { target, value }
+            | StmtKind::IndexAssign {
+                index: target,
+                value,
+                ..
+            } => out.extend([target, value]),
             StmtKind::If {
                 cond,
                 then_body,

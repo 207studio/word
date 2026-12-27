@@ -159,7 +159,10 @@ fn align_up_usize(val: usize, align: usize) -> Result<usize, String> {
 }
 
 impl LinearMem {
-    fn new(strings: &[String], env: &BTreeMap<Vec<u8>, Vec<u8>>) -> Result<Self, String> {
+    fn new(
+        strings: &[word_ir::IrLiteral],
+        env: &BTreeMap<Vec<u8>, Vec<u8>>,
+    ) -> Result<Self, String> {
         let mut rodata = vec![0u8; GUARD_END as usize];
         let mut str_addrs = Vec::with_capacity(strings.len());
         for s in strings {
@@ -1700,7 +1703,7 @@ mod tests {
             functions,
             fn_index,
             entry,
-            strings,
+            strings: strings.iter().map(|s| s.as_str().into()).collect(),
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::new(),

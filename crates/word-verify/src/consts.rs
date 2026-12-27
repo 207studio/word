@@ -9,6 +9,7 @@ struct ConstEval<'s, 'a> {
     cx: UnitCx<'s, 'a>,
     const_env: BTreeMap<String, ConstVal>,
     const_types: BTreeMap<String, Type>,
+    const_arrays: BTreeMap<String, Vec<ConstVal>>,
 }
 
 impl<'a> ConstEval<'_, 'a> {
@@ -124,6 +125,48 @@ impl<'a> ConstEval<'_, 'a> {
         }
 
         marks.insert(key.clone(), ConstEvalMark::Visiting);
+        if let (Type::Array(elem, n), ExprKind::ArrayLit(items)) = (&c.ty, &c.value.kind) {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(v) = self.eval_const_expr(item, c, decl_map, marks) {
+                    let fits = match v {
+                        ConstVal::Int(x) => elem
+                            .int_bounds()
+                            .is_some_and(|(lo, hi)| (lo..=hi).contains(&x)),
+                        ConstVal::Bool(_) => **elem == Type::Bool,
+                        ConstVal::Float(_) => elem.is_float(),
+                    };
+                    if fits {
+                        values.push(v);
+                    }
+                }
+            }
+            if values.len() != *n
+                || items.len() != *n
+                || !(elem.is_integer() || elem.is_float() || **elem == Type::Bool)
+            {
+                self.cx.emit_diag(
+                    "E_TYPE_MISMATCH",
+                    Owner {
+                        function: &format!("const {}", c.name),
+                        crate_hint: &c.crate_name,
+                    },
+                    &c.span,
+                    format!(
+                        "array initializer for `{}` must have {n} elements of type `{}`",
+                        c.name,
+                        elem.display()
+                    ),
+                    None,
+                    "check the array length and element range".into(),
+                );
+            } else {
+                self.const_types.insert(key.clone(), c.ty.clone());
+                self.const_arrays.insert(key.clone(), values);
+            }
+            marks.insert(key, ConstEvalMark::Done);
+            return None;
+        }
         let val = self.eval_const_expr(&c.value, c, decl_map, marks);
         marks.insert(key.clone(), ConstEvalMark::Done);
 
@@ -230,6 +273,9 @@ impl<'a> ConstEval<'_, 'a> {
     ) -> Option<ConstVal> {
         let ctx_fn = format!("const {}", owner.name);
         match &expr.kind {
+            ExprKind::SpecInt(BoundLit(n)) if *n > i64::MAX as i128 && *n <= u64::MAX as i128 => {
+                Some(ConstVal::Int(*n))
+            }
             ExprKind::Int(n) => Some(ConstVal::Int(*n as i128)),
             ExprKind::Float(bits) => Some(ConstVal::Float(*bits)),
             ExprKind::Cast(inner, to) => {
@@ -340,6 +386,20 @@ impl<'a> ConstEval<'_, 'a> {
                 let slot = self.cx.const_slot(&owner.crate_name, name);
                 if let Some(&v) = self.const_env.get(&slot) {
                     return Some(v);
+                }
+                if matches!(self.const_types.get(&slot), Some(Type::Array(..))) {
+                    self.cx.emit_diag(
+                        "E_TYPE_MISMATCH",
+                        Owner {
+                            function: &ctx_fn,
+                            crate_hint: &owner.crate_name,
+                        },
+                        &expr.span,
+                        format!("array `{name}` cannot be used as a scalar constant"),
+                        None,
+                        "use a scalar constant".into(),
+                    );
+                    return None;
                 }
                 if let Some(&dep_decl) = decl_map.get(&slot) {
                     self.eval_const_decl(dep_decl, decl_map, marks)
@@ -776,16 +836,19 @@ impl crate::Frozen<'_> {
             cx: UnitCx::new(self),
             const_env: BTreeMap::new(),
             const_types: BTreeMap::new(),
+            const_arrays: BTreeMap::new(),
         };
         eval.evaluate();
         let ConstEval {
             cx,
             const_env,
             const_types,
+            const_arrays,
         } = eval;
         let mut diagnostics = cx.diagnostics;
         self.const_env = const_env;
         self.const_types = const_types;
+        self.const_arrays = const_arrays;
         let mut structs = std::mem::take(&mut self.structs);
         let mut cx = UnitCx::new(self);
         cx.check_const_agreement();

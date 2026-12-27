@@ -8,7 +8,7 @@ use word_ir::ir::{
 use word_ir::layout::{ir_type_of, mem_width_of, TypeLayouts};
 
 use crate::hir_types::BodyTypes;
-use crate::lower::{ir_ret_ty, FnLowerCtx, Helper, ModuleLowerCtx, Place};
+use crate::lower::{ir_ret_ty, BorrowOrigin, FnLowerCtx, Helper, ModuleLowerCtx};
 use crate::lower_call::scalar_by_ref;
 
 pub(crate) fn thread_fn_name(target: &str) -> String {
@@ -65,7 +65,7 @@ impl ModuleLowerCtx {
                 .is_some_and(|f| f.ret_ownership != Ownership::Copy)
     }
 
-    fn is_inout_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
+    pub(crate) fn is_inout_projection(&self, types: &BodyTypes, call: &Expr) -> bool {
         is_mem_place(call)
             || types
                 .callee(call)
@@ -144,9 +144,21 @@ pub(crate) fn check_projection_positions(
         match &stmt.kind {
             StmtKind::GhostLet { .. } => {}
             StmtKind::Expr(e) if types.proof_call(e) => {}
-            StmtKind::Let { value, .. }
-            | StmtKind::Assign { value, .. }
-            | StmtKind::FieldAssign { value, .. } => none(value)?,
+            StmtKind::Let {
+                value, ownership, ..
+            } => {
+                let mode = match ownership {
+                    Ownership::View => Allow::View,
+                    Ownership::Inout => Allow::Inout,
+                    _ => Allow::No,
+                };
+                check_expr(ctx, types, value, mode)?;
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                check_expr(ctx, types, target, Allow::Inout)?;
+                none(value)?;
+            }
+            StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => none(value)?,
             StmtKind::IndexAssign { index, value, .. } => {
                 none(index)?;
                 none(value)?;
@@ -164,7 +176,16 @@ pub(crate) fn check_projection_positions(
             | StmtKind::LetMatch {
                 scrutinee, arms, ..
             } => {
-                none(scrutinee)?;
+                let inout = arms.first().is_some_and(|a| a.inout);
+                if arms.iter().any(|arm| arm.inout != inout) {
+                    return Err("lower: E_HIR_MIRROR: inconsistent match ownership".into());
+                }
+                check_expr(
+                    ctx,
+                    types,
+                    scrutinee,
+                    if inout { Allow::Inout } else { Allow::No },
+                )?;
                 for arm in arms {
                     if let Some(pattern) = &arm.pattern {
                         none(pattern)?;
@@ -276,6 +297,9 @@ fn check_expr(
         }
         ExprKind::FieldAccess(_, _) => {
             let (root, fields) = flatten_field_access(expr);
+            if allow != Allow::No {
+                return check_expr(ctx, types, root, allow);
+            }
             let Some(root_ty) = projection_type(ctx, types, root) else {
                 return none(root);
             };
@@ -285,7 +309,11 @@ fn check_expr(
             }
             check_expr(ctx, types, root, Allow::View)
         }
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
+        ExprKind::Index(base, index) => {
+            check_expr(ctx, types, base, allow)?;
+            none(index)
+        }
+        ExprKind::BinOp(_, l, r) => {
             none(l)?;
             none(r)
         }
@@ -294,7 +322,20 @@ fn check_expr(
         | ExprKind::ArrayRepeat(e, _)
         | ExprKind::ArrayRepeatConst(e, _) => none(e),
         ExprKind::ArrayLit(elems) => elems.iter().try_for_each(none),
-        ExprKind::StructLit { fields, .. } => fields.iter().try_for_each(|(_, v)| none(v)),
+        ExprKind::StructLit { name, fields, .. } => {
+            let decl = types.struct_decl(name);
+            for (field, value) in fields {
+                let mode = if decl.is_some_and(|s| s.view_fields.contains(field))
+                    && matches!(types.ty(value), Some(Type::Slice(_)))
+                {
+                    Allow::View
+                } else {
+                    Allow::No
+                };
+                check_expr(ctx, types, value, mode)?;
+            }
+            Ok(())
+        }
         ExprKind::EnumVariant {
             payload: Some(p), ..
         } => none(p),
@@ -584,12 +625,12 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
-    fn is_param_rooted(&self, expr: &Expr) -> bool {
+    pub(crate) fn is_param_rooted(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::Var(name) => matches!(
-                self.vars.get(name).map(|b| b.place),
-                Some(Place::Ptr(p)) if self.borrow_roots.contains(&p)
-            ),
+            ExprKind::Var(name) => self
+                .vars
+                .get(name)
+                .is_some_and(|b| b.origin != BorrowOrigin::Local),
             ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) => self.is_param_rooted(base),
             ExprKind::Call { .. } => self.is_projection_expr(expr) && self.roots_outlive_call(expr),
             _ => false,
@@ -625,15 +666,26 @@ impl<'a> FnLowerCtx<'a> {
             }
             self.lower_projection_call(expr)?
         } else {
-            let (root, _) = flatten_field_access(expr);
-            if inout || !matches!(root.kind, ExprKind::Var(_)) || !self.is_param_rooted(root) {
+            let (root, fields) = flatten_field_access(expr);
+            let ExprKind::Var(name) = &root.kind else {
+                return Err(escape(expr));
+            };
+            if !self.is_param_rooted(root) {
+                return Err(escape(expr));
+            }
+            if inout
+                && (fields.is_empty()
+                    || !self.vars.get(name).is_some_and(|b| {
+                        b.origin == BorrowOrigin::Parameter
+                            && b.ownership == Ownership::Inout
+                            && self.writable_fields(&b.ty, &fields, true)
+                    }))
+            {
                 return Err(escape(expr));
             }
             self.lower_place(expr)?.ok_or_else(|| escape(expr))?
         };
-        if ir_type_of(&ty) != ir_type_of(&want)
-            || self.mod_ctx.layouts.type_size(&ty)? != self.mod_ctx.layouts.type_size(&want)?
-        {
+        if ty != want {
             return Err(format!(
                 "lower: E_TYPE_MISMATCH: projection of '{}' cannot return '{}'",
                 want.display(),
@@ -683,7 +735,7 @@ impl<'a> FnLowerCtx<'a> {
             ));
         }
         let borrowed = self.is_projection_expr(arg)
-            || matches!(&arg.kind, ExprKind::Var(n) if self.vars.get(n).is_some_and(|b| b.borrowed));
+            || matches!(&arg.kind, ExprKind::Var(n) if self.vars.get(n).is_some_and(|b| b.borrowed()));
         if borrowed || self.mod_ctx.contains_slice(&param) {
             return Err(format!(
                 "lower: E_THREAD_BORROW: '{}' would carry a borrow into another thread",

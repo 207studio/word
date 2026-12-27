@@ -109,6 +109,14 @@ The metrics gate matches the supplied compiler's release IR to each original Rus
 
 Code bytes measure the release WASM code section payload including its vector and size prefixes. Body sizes and stack allocations are measured separately for each function and compared as sorted lists. Frame bytes come from the stack pointer subtraction in the emitted prologue. They exclude VM locals and do not estimate peak call stack depth. Missing observations, extra exports, tables, allocations, mismatched results or any cost difference fail the gate.
 
+## Stage 6 checks
+
+```bash
+python3 bench/word3_metrics.py check libraries --wordc "$W" --out "$OUT"
+```
+
+The library check pins the SHA-256 digests of both the `std-alloc` manifest and its source. The Stage 9.7 source differs from `988c18707b6d073001c308bc934530b18a90ad07` only by `tablebuf_val_mut` and a call in `verify_instances`. The mutable projection uses the same index precondition, entry width and value offset as `tablebuf_val`. The manifest is unchanged. The workspace audit still requires `std-alloc` to be the sole owner of the `raw_mem` seal.
+
 ## Stage 7 checks
 
 ```bash

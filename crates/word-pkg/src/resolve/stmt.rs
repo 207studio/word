@@ -66,7 +66,11 @@ impl<'a> ResolveCtx<'a> {
                 StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
                     self.resolve_expr(value, bound_locals)?;
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.resolve_expr(index, bound_locals)?;
                     self.resolve_expr(value, bound_locals)?;
                 }

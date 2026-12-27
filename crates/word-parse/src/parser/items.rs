@@ -298,6 +298,7 @@ impl Parser {
         let ty = self.parse_unrefined_type("`const` declaration")?;
         self.expect(TokenKind::Eq)?;
         let value = self.parse_expr()?;
+        self.check_literal_type(&value, &ty)?;
         self.eat_optional_semi();
         Ok(ConstDecl {
             is_pub,
@@ -319,10 +320,15 @@ impl Parser {
         let mut fields = Vec::new();
         let mut defaults = Vec::new();
         let mut field_ranges = Vec::new();
+        let mut view_fields = Vec::new();
         while self.peek().kind != TokenKind::RBrace {
             let (fname, fspan) = self.expect_ident()?;
             reject_reserved_ident(&fname, fspan)?;
             self.expect(TokenKind::Colon)?;
+            if self.peek().kind == TokenKind::View {
+                self.advance();
+                view_fields.push(fname.clone());
+            }
             let (fty, range) = self.parse_type_with_opt_refinement(Subject::Binding(()))?;
             if range.as_ref().is_some_and(|r| r.range_spec().is_none()) {
                 self.record_failure(fspan);
@@ -387,6 +393,7 @@ impl Parser {
         }
         self.type_params.clear();
         Ok(StructDecl {
+            view_fields,
             is_pub,
             crate_name: String::new(),
             name,

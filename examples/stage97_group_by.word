@@ -1,0 +1,44 @@
+use std_core::*;
+use std_collections::*;
+
+fn group_key(n: i64) -> String eff { mem } {
+    let key = string_new();
+    key.push_i64(n);
+    ret key;
+}
+
+fn group_by(view values: Vec<i64>) -> HashMap<String, Vec<i64>> eff { mem } {
+    let groups = map_new::<String, Vec<i64>>();
+    for value in values {
+        let key = group_key(value % 40);
+        groups.update(key, vec_new::<i64>(), |inout row| { vec_push(row, value); });
+    }
+    ret groups;
+}
+
+fn main() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    for i in 1..122 { xs.push(i); }
+    let values: Vec<i64> = xs.map(|x| wrapping_sub(x, 1)).filter(|x| x < 120);
+    if xs.len() != 121 || values.len() != 120 { ret 7; }
+    let groups = group_by(values);
+    if groups.len() != 40 { ret 1; }
+    for k in 0..40 {
+        let fallback: Vec<i64> = vec_new();
+        fallback.push(-1);
+        let slot = groups.get_or_insert(group_key(k), fallback);
+        let inout bucket = map_val_at_mut(groups, slot);
+        if bucket.len() != 3 { ret 2; }
+        if bucket.get(0) != k || bucket.get(1) != k + 40 || bucket.get(2) != k + 80 { ret 3; }
+        bucket.push(k + 120);
+    }
+    if groups.len() != 40 { ret 4; }
+    for key in 0..40 {
+        let probe = group_key(key);
+        let index = groups.find(probe);
+        if index < 0 { ret 5; }
+        let row = map_val_at(groups, index);
+        if row.len() != 4 || row.get(3) != key + 120 { ret 6; }
+    }
+    ret 0;
+}

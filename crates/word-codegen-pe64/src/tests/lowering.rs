@@ -495,7 +495,7 @@ fn test_all_ir_insts_win64_abi_and_objdump_disassembly() {
         functions: vec![main_fn, sret_callee, slice_callee],
         fn_index,
         entry: Some(FuncId(0)),
-        strings: vec!["hello".to_string()],
+        strings: vec!["hello".into()],
         layouts: TypeLayouts::default(),
         consts: ConstEnv::default(),
         used_intrinsics: BTreeSet::from([

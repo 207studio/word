@@ -75,6 +75,7 @@ pub fn plan_with(
         let expansions = expansions(&resolved, &result.program, &origins)?;
         expand(&mut result.program, expansions)?;
     }
+    crate::receivers::bind(&mut result.program);
     Ok(result)
 }
 
@@ -90,6 +91,7 @@ fn expand_identity(mut program: Program) -> Result<Program, String> {
         let expansions = expansions(&program, &program, &origins)?;
         expand(&mut program, expansions)?;
     }
+    crate::receivers::bind(&mut program);
     Ok(program)
 }
 

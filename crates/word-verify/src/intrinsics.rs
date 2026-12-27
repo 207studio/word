@@ -32,6 +32,7 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
 
 fn arity_of(callee: &str) -> Option<(usize, usize)> {
     Some(match callee {
+        "bits_i64_to_u64" | "bits_u64_to_i64" => (1, 0),
         "fmt.float_byte" => (2, 0),
         "mem.size_of" => (0, 1),
         "mem.realloc" => (3, 0),
@@ -380,6 +381,47 @@ impl<'a> UnitCx<'_, 'a> {
                 ),
             );
             return Some(ExprInfo::none());
+        }
+        if matches!(callee, "bits_i64_to_u64" | "bits_u64_to_i64") {
+            let unsigned = callee == "bits_i64_to_u64";
+            let (src, dst) = if unsigned {
+                (Type::I64, Type::U64)
+            } else {
+                (Type::U64, Type::I64)
+            };
+            if infos[0].ty.as_ref() != Some(&src) {
+                self.type_mismatch(
+                    f,
+                    &args[0].span,
+                    format!("`{callee}` expects `{}`", src.display()),
+                );
+                return Some(ExprInfo::none());
+            }
+            if let Some(n) = lins[0].as_ref().and_then(LinExpr::as_const) {
+                let value = if unsigned {
+                    (n as u64) as i128
+                } else {
+                    (n as i64) as i128
+                };
+                return Some(ExprInfo::with_lin(LinExpr::constant(value), dst));
+            }
+            let fresh = st.fresh("bits");
+            self.assume_range_for_type(st, &dst, &fresh);
+            let result = LinExpr::var(fresh);
+            if let Some(input) = &lins[0] {
+                let offset = if unsigned {
+                    1i128 << 64
+                } else {
+                    -(1i128 << 64)
+                };
+                if let Some(wrapped) = input.checked_add(&LinExpr::constant(offset)) {
+                    st.path_conds.push(Formula::Or(vec![
+                        Formula::eq(result.clone(), input.clone()),
+                        Formula::eq(result.clone(), wrapped),
+                    ]));
+                }
+            }
+            return Some(ExprInfo::with_lin(result, dst));
         }
         if callee == "fmt.float_byte" {
             if !infos[0].ty.as_ref().is_some_and(Type::is_float) {

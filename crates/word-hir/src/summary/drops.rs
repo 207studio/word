@@ -41,7 +41,11 @@ pub(super) fn collect_stmt_drop_nodes(
             | StmtKind::Expr(value) => {
                 collect_expr_drop_nodes(value, crate_name, types, seen, out);
             }
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 collect_expr_drop_nodes(index, crate_name, types, seen, out);
                 collect_expr_drop_nodes(value, crate_name, types, seen, out);
             }
@@ -236,7 +240,11 @@ fn collect_stmt_drop_effects(
             | StmtKind::FieldAssign { value, .. }
             | StmtKind::Return(value)
             | StmtKind::Expr(value) => collect_expr_drop_effects(value, drop_info, out_effects),
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 collect_expr_drop_effects(index, drop_info, out_effects);
                 collect_expr_drop_effects(value, drop_info, out_effects);
             }

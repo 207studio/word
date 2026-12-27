@@ -191,6 +191,7 @@ impl UnitCx<'_, '_> {
                 .view
                 .sig_named(&st.crate_name, callee)
                 .map(|sig| sig.ret_ty.clone()),
+            ExprKind::SpecInt(_) => Some(Type::U64),
             ExprKind::Int(_) => Some(Type::I64),
             ExprKind::Cast(_, ty) => Some(ty.clone()),
             _ => None,

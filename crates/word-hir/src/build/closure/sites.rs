@@ -51,7 +51,7 @@ macro_rules! site_walk {
                                 arms(&mut stack, list);
                                 stack.push(Expression(scrutinee));
                             }
-                            StmtKind::IndexAssign { index, value, .. } => {
+                            StmtKind::PlaceAssign {target:index,value} | StmtKind::IndexAssign { index, value, .. } => {
                                 stack.extend([Expression(value), Expression(index)])
                             }
                             StmtKind::If {

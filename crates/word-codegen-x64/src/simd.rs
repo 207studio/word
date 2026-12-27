@@ -36,13 +36,13 @@ fn emits_packed_loops_with_scalar_fallback() {
             "copyadd",
             "i64",
             "i64",
-            "view dst: Slice<i64>, k: i64",
+            "dst: Slice<i64>, k: i64",
             "dst[i] = wrapping_add(s[i], k)",
         ),
     ] {
         let init = if ret == "f64" { "k" } else { "0" };
         src.push_str(&format!(
-            r#"pub extern "C" fn {name}(view s: Slice<{ty}>, {params}) -> {ret} eff {{ mem }} {{
+            r#"pub fn {name}(view s: Slice<{ty}>, {params}) -> {ret} eff {{ mem }} {{
          let acc: {ret} = {init}
          let i: i64 = 0
          while i < slice.len(s) inv i >= 0 dec slice.len(s)-i {{

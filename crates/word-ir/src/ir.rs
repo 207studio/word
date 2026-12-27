@@ -17,6 +17,33 @@ pub struct SlotId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StrId(pub u32);
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IrLiteral(pub std::sync::Arc<[u8]>);
+
+impl IrLiteral {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<&str> for IrLiteral {
+    fn from(value: &str) -> Self {
+        Self(value.as_bytes().into())
+    }
+}
+
+impl PartialEq<str> for IrLiteral {
+    fn eq(&self, other: &str) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl PartialEq<&str> for IrLiteral {
+    fn eq(&self, other: &&str) -> bool {
+        self == *other
+    }
+}
+
 /// Scalar SSA value type. All aggregates and slices live in explicit `StackSlot`s
 /// or pass as scalar pointer / `(ptr, len)` pairs across function boundaries.
 ///
@@ -639,7 +666,7 @@ pub struct IrModule {
     pub functions: Vec<IrFunc>,
     pub fn_index: BTreeMap<String, FuncId>,
     pub entry: Option<FuncId>,
-    pub strings: Vec<String>,
+    pub strings: Vec<IrLiteral>,
     pub layouts: TypeLayouts,
     pub consts: ConstEnv,
     pub used_intrinsics: BTreeSet<IntrinsicKind>,

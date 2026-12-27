@@ -414,6 +414,10 @@ impl<'a> UnitCx<'_, 'a> {
                                         value: scr_info.lin.as_ref(),
                                     },
                                 );
+                                if arm.inout {
+                                    arm_st.var_ownership.insert(bname.clone(), Ownership::Inout);
+                                    self.forget_loan_source(f, &mut arm_st, scrutinee);
+                                }
                             } else {
                                 self.emit_fn_diag(
                                     f,

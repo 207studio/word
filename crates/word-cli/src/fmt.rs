@@ -297,6 +297,19 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_places_and_collection_loops_keep_source_syntax() {
+        let src = "struct Lexer { src:  view Slice<u8>, pos: i64 }\nconst TABLE: [u64; 1] = [0xffff_ffff_ffff_ffff]\nfn scan(inout x: Lexer) {\nlet  view r = x.src\nlet  inout slot = x.pos\nfor ch in r {\nmatch  inout tree { .Pair(a, b) => { a.rows[i][j].n = ch }, _ => {} }\n}\n}\n";
+        let out = format_source(src).unwrap();
+        assert!(out.contains("src: view Slice<u8>"));
+        assert!(out.contains("0xffff_ffff_ffff_ffff"));
+        assert!(
+            out.contains("\n    let view r = x.src\n    let inout slot = x.pos\n    for ch in r {")
+        );
+        assert!(out.contains("\n        match inout tree { .Pair(a, b) => { a.rows[i][j].n = ch }"));
+        assert_eq!(format_source(&out).unwrap(), out);
+    }
+
+    #[test]
     fn tuples_ranges_and_indexed_writes_keep_source_syntax() {
         let src = "enum E { Pair(i64, bool) }\nstruct S { n: u8 { 0 ..= 7 } }\nfn f(a: Slice<S>, e: E, p: (i64, bool)) {\nlet (i, b) = p\nwhile b {\nmatch e { .Pair(x, y) => { a[i].n = (x, y).0 }, _ => { continue } }\n}\n}\n";
         let text = format_source(src).unwrap();

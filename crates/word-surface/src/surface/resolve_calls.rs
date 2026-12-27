@@ -166,6 +166,33 @@ impl SurfaceResolver {
         } = site;
         self.resolve_expr(receiver, None, fn_ret_ty, env, bounds, crate_name)?;
         let recv_ty = self.infer_expr_ty(receiver, env);
+        let method = match method {
+            "__for_items" if args.is_empty() => {
+                if matches!(&recv_ty, Some(Type::Generic { name, .. }) if super::strip_qualifier(name) == "Vec")
+                    && self
+                        .lookup_method(recv_ty.as_ref(), "at", crate_name, span)?
+                        .and_then(|name| self.fn_sigs.get(&name))
+                        .is_some_and(|sig| sig.ret_mode == Ownership::View)
+                {
+                    return Ok(std::mem::replace(&mut receiver.kind, ExprKind::Unit));
+                }
+                "as_slice"
+            }
+            "__for_item" if args.len() == 1 => {
+                if matches!(recv_ty, Some(Type::Slice(_))) {
+                    let base = std::mem::replace(
+                        receiver,
+                        Box::new(Expr {
+                            kind: ExprKind::Unit,
+                            span,
+                        }),
+                    );
+                    return Ok(ExprKind::Index(base, Box::new(args.remove(0))));
+                }
+                "at"
+            }
+            _ => method,
+        };
         if let Some(Type::TypeParam(ref tp_name)) = recv_ty {
             if let Some((iface_decl, iface_args, method_decl)) =
                 self.lookup_bound_method(tp_name, method, bounds, span)?
@@ -205,6 +232,44 @@ impl SurfaceResolver {
                     args: call_args,
                     type_args: call_targs,
                 });
+            }
+        }
+        if method == "as_slice" && args.is_empty() && type_args.is_empty() {
+            match recv_ty {
+                Some(Type::Slice(_)) => {
+                    return Ok(std::mem::replace(&mut receiver.kind, ExprKind::Unit))
+                }
+                Some(Type::Array(_, _) | Type::NamedArray(_, _)) => {
+                    let length = match recv_ty {
+                        Some(Type::Array(_, n)) => {
+                            ExprKind::Int(i64::try_from(n).map_err(|_| {
+                                format!("line {}:{}: array length exceeds i64", span.line, span.col)
+                            })?)
+                        }
+                        Some(Type::NamedArray(_, name)) => ExprKind::Var(name),
+                        _ => unreachable!(),
+                    };
+                    let source = std::mem::replace(
+                        receiver.as_mut(),
+                        Expr {
+                            kind: ExprKind::Unit,
+                            span,
+                        },
+                    );
+                    return Ok(ExprKind::Call {
+                        callee: "slice.from_array".into(),
+                        args: vec![
+                            source,
+                            Expr {
+                                kind: ExprKind::Int(0),
+                                span,
+                            },
+                            Expr { kind: length, span },
+                        ],
+                        type_args: Vec::new(),
+                    });
+                }
+                _ => {}
             }
         }
         if matches!(recv_ty, Some(Type::Slice(_))) && method == "len" && args.is_empty() {

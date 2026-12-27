@@ -333,8 +333,9 @@ fn contiguous_plans_leave_ir_scalar_and_reject_irregular_or_trapping_loops() {
         ],
         types,
     )]);
-    m.strings
-        .push(String::from_utf8((0i64..70).flat_map(i64::to_le_bytes).collect()).unwrap());
+    m.strings.push(word_ir::IrLiteral(
+        (0i64..70).flat_map(i64::to_le_bytes).collect(),
+    ));
     let opt = check(&m, &unary_args(&[-1, 0, 1, 2, 3, 15, 16, 17, 33, 69, 70]));
     assert_eq!(run(&opt, &[70]), scalar(2415));
     let plan = plans(&opt.functions[0])[1].unwrap();

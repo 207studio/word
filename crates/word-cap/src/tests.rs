@@ -74,6 +74,7 @@ fn set(items: &[&str]) -> BTreeSet<String> {
 
 fn structure(owner: &str, name: &str, params: &[&str], fields: Vec<(&str, Type)>) -> StructDecl {
     StructDecl {
+        view_fields: Vec::new(),
         is_pub: true,
         crate_name: owner.to_string(),
         name: name.to_string(),
@@ -706,6 +707,7 @@ fn variant(name: &str) -> Option<Expr> {
 
 fn arm(pattern: Option<Expr>, body: Vec<Stmt>) -> MatchArm {
     MatchArm {
+        inout: false,
         pattern,
         binding: None,
         body,

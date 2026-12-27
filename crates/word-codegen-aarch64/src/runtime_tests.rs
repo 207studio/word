@@ -244,13 +244,13 @@ impl F {
 
 #[derive(Default)]
 struct M {
-    strings: Vec<String>,
+    strings: Vec<word_ir::IrLiteral>,
 }
 
 impl M {
     fn str(&mut self, f: &mut F, s: &str) -> (ValueId, ValueId) {
         let id = StrId(self.strings.len() as u32);
-        self.strings.push(s.to_string());
+        self.strings.push(s.into());
         let ptr = f.value(IrType::Ptr);
         f.push(Inst::StrPtr {
             dst: ptr,

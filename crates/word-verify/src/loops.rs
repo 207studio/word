@@ -48,7 +48,11 @@ fn stmts_break(stmts: &[Stmt]) -> bool {
         | StmtKind::FieldAssign { value, .. }
         | StmtKind::Return(value)
         | StmtKind::Expr(value) => expr_breaks(value),
-        StmtKind::IndexAssign { index, value, .. } => expr_breaks(index) || expr_breaks(value),
+        StmtKind::PlaceAssign {
+            target: index,
+            value,
+        }
+        | StmtKind::IndexAssign { index, value, .. } => expr_breaks(index) || expr_breaks(value),
         StmtKind::Continue | StmtKind::Transition { .. } | StmtKind::Consume { .. } => false,
     })
 }

@@ -6,6 +6,7 @@ use word_ast::NodeKey;
 mod environment;
 pub use environment::{Environment, Loan};
 mod exits;
+mod loans;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
 
 const DEPTH_LIMIT: usize = 24;
@@ -438,6 +439,7 @@ impl<'a> TypeTable<'a> {
 
 #[derive(Clone)]
 struct Var {
+    loans: Vec<Loan>,
     binding: Option<NodeKey>,
     name: String,
     ty: Option<Type>,
@@ -452,6 +454,7 @@ struct Var {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Use {
+    Base,
     Read,
     Move,
     Discard,
@@ -717,11 +720,12 @@ impl<'t, 'a> Pass<'t, 'a> {
         let borrow = view || inout;
         let live = !borrow;
         let v = Var {
+            loans: Vec::new(),
             binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
             ty,
             view,
-            inout: inout && is_param,
+            inout,
             borrow,
             derived,
             outlives: borrow && is_param,
@@ -736,9 +740,9 @@ impl<'t, 'a> Pass<'t, 'a> {
     /// True when every borrow inside `e` is rooted in a `view`/`inout` parameter.
     fn borrows_from_params(&self, e: &Expr) -> bool {
         match &e.kind {
-            ExprKind::Var(n) => self
-                .var(n)
-                .is_none_or(|v| v.outlives || !v.derived && !self.needs_drop(v.ty.as_ref())),
+            ExprKind::Var(n) => self.var(n).is_none_or(|v| {
+                v.outlives || !v.derived && v.loans.is_empty() && !self.needs_drop(v.ty.as_ref())
+            }),
             ExprKind::Call { callee, args, .. } => match self.table.sig(&self.crate_name, callee) {
                 Some(sig) => sig.params.iter().zip(args).all(|(p, a)| {
                     let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);
@@ -754,7 +758,7 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn no_escape(&mut self, v: &Val, span: &Span) {
-        if v.derived && !self.returning_borrow {
+        if v.derived && (!self.returning_borrow || self.view_struct(v.ty.as_ref())) {
             self.diag(
                 "E_STACK_ESCAPE",
                 span,
@@ -799,6 +803,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         if !self.needs_drop(ty) && !is_noncopy_tp {
             return;
         }
+        self.check_access(&[name.to_owned()], true, *span);
         if self.self_name.as_deref() == Some(name) {
             self.diag(
                 "E_UNSUPPORTED_DROP",
@@ -845,6 +850,11 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn value(&mut self, e: &Expr, mode: Use) -> Val {
+        if mode != Use::Base {
+            if let Some(path) = place_path(e) {
+                self.check_access(&path, false, e.span);
+            }
+        }
         let val = self.value_inner(e, mode);
         if self.is_borrow_call(e) {
             return Val {
@@ -852,7 +862,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 ..val
             };
         }
-        if mode == Use::Read && !is_place(e) && self.needs_drop(val.ty.as_ref()) {
+        if matches!(mode, Use::Read | Use::Base) && !is_place(e) && self.needs_drop(val.ty.as_ref())
+        {
             self.diag(
                 "E_DROP_TEMP",
                 &e.span,
@@ -879,7 +890,9 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn value_inner(&mut self, e: &Expr, mode: Use) -> Val {
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::of(None),
+            ExprKind::Int(_) => Val::of(Some(Type::I64)),
+            ExprKind::SpecInt(_) => Val::of(Some(Type::U64)),
+            ExprKind::RefSubject(_) => Val::of(None),
             ExprKind::Float(_) => Val::of(Some(Type::F64)),
             ExprKind::Bool(_) | ExprKind::Quantifier { .. } => Val::of(Some(Type::Bool)),
             ExprKind::Str(_) | ExprKind::Unit => Val::of(None),
@@ -893,7 +906,28 @@ impl<'t, 'a> Pass<'t, 'a> {
                     return Val::of(self.table.consts.get(n).cloned());
                 };
                 let ty = v.ty.clone();
-                let var_derived = v.derived;
+                let var_derived = v.derived || self.view_struct(ty.as_ref());
+                if mode == Use::Move
+                    && v.borrow
+                    && !v.loans.is_empty()
+                    && !self.move_only(ty.as_ref())
+                    && matches!(
+                        ty,
+                        Some(
+                            Type::Struct(_)
+                                | Type::Enum(_)
+                                | Type::Array(..)
+                                | Type::Generic { .. }
+                        )
+                    )
+                {
+                    self.diag(
+                        "E_STACK_ESCAPE",
+                        &e.span,
+                        format!("cannot move scoped borrow `{n}`"),
+                        "pass by view or inout",
+                    );
+                }
                 let droppable = self.needs_drop(ty.as_ref());
                 let moving = mode == Use::Move;
                 if moving {
@@ -907,7 +941,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             ExprKind::FieldAccess(base, field) => {
-                let b = self.value(base, Use::Read);
+                let b = self.value(base, Use::Base);
                 let ty = match b.ty.as_ref() {
                     Some(Type::Struct(n)) => self
                         .table
@@ -948,7 +982,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             ExprKind::Index(a, i) => {
-                let av = self.value(a, Use::Read);
+                let av = self.value(a, Use::Base);
                 let mut lent = Vec::new();
                 if av.from_drop {
                     self.lend(a, &mut lent);
@@ -1028,9 +1062,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                     && name.rsplit("::").next().and_then(tuple_arity) == Some(fields.len());
                 let mut args = type_args.clone();
                 let mut from_drop = false;
-                for (_, fe) in fields {
-                    let v = self.value(fe, Use::Move);
-                    self.no_escape(&v, &fe.span);
+                let decl = self.table.struct_decl(&self.crate_name, name);
+                for (field, fe) in fields {
+                    let view = decl.is_some_and(|d| d.view_fields.contains(field));
+                    let v = self.value(fe, if view { Use::Read } else { Use::Move });
+                    if !view {
+                        self.no_escape(&v, &fe.span);
+                    }
                     from_drop |= v.from_drop;
                     if infer_tuple {
                         args.push(v.ty.unwrap_or(Type::I64));
@@ -1055,7 +1093,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Val {
                     ty: Some(ty),
                     from_drop,
-                    derived: false,
+                    derived: decl.is_some_and(|d| !d.view_fields.is_empty()),
                 }
             }
             ExprKind::EnumVariant {
@@ -1237,6 +1275,26 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Own | Ownership::Copy => Use::Read,
             };
             let v = self.value(arg, mode);
+            let scoped = mode != Use::Move
+                && place_path(arg).is_some_and(|path| {
+                    self.var(&path[0])
+                        .is_some_and(|v| v.borrow && !v.loans.is_empty())
+                })
+                && matches!(
+                    v.ty,
+                    Some(Type::Struct(_) | Type::Enum(_) | Type::Generic { .. } | Type::Array(..))
+                );
+            if matches!(p.ownership, Ownership::Copy | Ownership::Own)
+                && (scoped || v.derived || self.view_struct(v.ty.as_ref()))
+                && (p.ownership == Ownership::Own || !matches!(eff_param_ty, Type::Slice(_)))
+            {
+                self.diag(
+                    "E_STACK_ESCAPE",
+                    &arg.span,
+                    format!("cannot transfer a scoped borrow to `{callee}`"),
+                    "use a view parameter",
+                );
+            }
             if mode == Use::Read
                 && matches!(p.ownership, Ownership::Own | Ownership::Copy)
                 && is_place(arg)
@@ -1286,6 +1344,12 @@ impl<'t, 'a> Pass<'t, 'a> {
             let mut_tp =
                 p.ownership != Ownership::View && matches!(eff_param_ty, Type::TypeParam(_));
             let mutates = p.ownership == Ownership::Inout || mode == Use::Move || mut_tp;
+            if !scalar
+                && !matches!(p.ownership, Ownership::Inout | Ownership::View)
+                && !self.independent_copy(sig, p, &eff_param_ty)
+            {
+                self.check_write(arg);
+            }
             if mode == Use::Read && (v.derived || is_place(arg)) && (mutates || !scalar) {
                 self.lend(arg, &mut lent);
             }
@@ -1335,7 +1399,9 @@ impl<'t, 'a> Pass<'t, 'a> {
             None => sig.ret_ty.clone(),
         };
         let derived =
-            any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret));
+            (any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret)))
+                || self.slice_loan(e).is_some()
+                || self.view_struct(Some(&ret));
         Val {
             ty: Some(ret),
             from_drop: derived,
@@ -1345,6 +1411,14 @@ impl<'t, 'a> Pass<'t, 'a> {
 
     fn check_inout_arg(&mut self, arg: &Expr) {
         if self.is_borrow_call(arg) {
+            if self.projected(arg) == Some(Ownership::View) {
+                self.diag(
+                    "E_STACK_ESCAPE",
+                    &arg.span,
+                    "cannot pass a view projection as inout".into(),
+                    "use an inout projection",
+                );
+            }
             return;
         }
         let Some(root) = place_path(arg).and_then(|p| p.first().cloned()) else {
@@ -1359,6 +1433,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             );
             return;
         };
+        self.check_write(arg);
         match self.var(&root) {
             None => self.diag(
                 "E_TYPE_MISMATCH",
@@ -1384,6 +1459,45 @@ impl<'t, 'a> Pass<'t, 'a> {
         for (i, a) in args.iter().enumerate() {
             if callee == "thread.spawn" && i == 0 {
                 continue;
+            }
+            if i == 0
+                && matches!(
+                    callee,
+                    "mem.free"
+                        | "mem.realloc"
+                        | "mem.put"
+                        | "mem.take"
+                        | "mem.store_i64"
+                        | "mem.store_u64"
+                        | "mem.store_u8"
+                        | "mem.move_bytes"
+                        | "slice.set"
+                        | "slice.store_u8"
+                        | "slice.store_i64"
+                        | "fs.close"
+                        | "net.close"
+                )
+            {
+                self.check_write(a);
+                if let Some(v) = place_path(a).and_then(|p| self.var(&p[0])) {
+                    if v.view
+                        || !v.loans.is_empty()
+                            && matches!(
+                                callee,
+                                "mem.free" | "mem.realloc" | "fs.close" | "net.close"
+                            )
+                    {
+                        self.diag(
+                            "E_VIEW_MUTATE",
+                            &a.span,
+                            format!(
+                                "cannot release or mutate `{}` through `{callee}`",
+                                a.to_source()
+                            ),
+                            "use the owner after the loan ends",
+                        );
+                    }
+                }
             }
             let stored = (callee == "mem.put" || callee == "slice.set") && i == 2
                 || callee == "thread.spawn"
@@ -1439,7 +1553,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 name: "Thread".to_string(),
                 state: "Running".to_string(),
             }),
-            "fmt.float_byte" | "thread.join" => Some(Type::I64),
+            "bits_i64_to_u64" => Some(Type::U64),
+            "bits_u64_to_i64" | "fmt.float_byte" | "thread.join" => Some(Type::I64),
             "os.env" => Some(Type::Slice(Box::new(Type::U8))),
             "mem.alloc" | "mem.realloc" | "mem.size_of" => Some(Type::I64),
             _ => None,
@@ -1598,6 +1713,26 @@ impl<'t, 'a> Pass<'t, 'a> {
         parent: &HirPath,
     ) -> (bool, Option<Type>, bool) {
         self.check_inout_position(scrutinee, false);
+        let inout = arms.iter().any(|a| a.inout);
+        if inout {
+            self.check_inout_arg(scrutinee);
+            if self.projection {
+                self.diag(
+                    "E_VIEW_MUTATE",
+                    &scrutinee.span,
+                    "a projection cannot match a mutable alias".into(),
+                    "use a shared match",
+                );
+            }
+            if arms.iter().any(|a| !a.inout) || !is_place(scrutinee) {
+                self.diag(
+                    "E_TYPE_MISMATCH",
+                    &scrutinee.span,
+                    "match inout needs one mutable place and consistent arms".into(),
+                    "use a mutable variable",
+                );
+            }
+        }
         let on_self = matches!(&scrutinee.kind, ExprKind::Var(n) if self.self_name.as_deref() == Some(n.as_str()));
         let peek = self.value(
             scrutinee,
@@ -1636,7 +1771,8 @@ impl<'t, 'a> Pass<'t, 'a> {
             scrutinee.kind,
             ExprKind::FieldAccess(..) | ExprKind::Index(..)
         );
-        let borrowed_payload = on_self
+        let borrowed_payload = inout
+            || on_self
             || (droppable
                 && (custom_drop || borrowed_root || self.is_borrow_call(scrutinee) || partial));
         let match_view = droppable
@@ -1647,7 +1783,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     .iter()
                     .all(|v| !v.payload.as_ref().is_some_and(Type::is_linear))
             });
-        if droppable && !on_self && !match_view {
+        if !inout && droppable && !on_self && !match_view {
             if self.is_borrow_call(scrutinee) {
                 self.diag(
                     "E_STACK_ESCAPE",
@@ -1688,7 +1824,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 _ => {}
             }
-        } else if !droppable && is_place(scrutinee) && self.move_only(peek.ty.as_ref()) {
+        } else if !inout && !droppable && is_place(scrutinee) && self.move_only(peek.ty.as_ref()) {
             if matches!(
                 scrutinee.kind,
                 ExprKind::FieldAccess(..) | ExprKind::Index(..)
@@ -1737,7 +1873,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                     })
             });
             if let Some(b) = &arm.binding {
-                let own = if on_self || match_view {
+                let own = if inout {
+                    Ownership::Inout
+                } else if on_self || match_view {
                     Ownership::View
                 } else {
                     Ownership::Copy
@@ -1747,8 +1885,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.check_unpack(b, payload.as_ref(), &scrutinee.span);
+                let mut loans = Vec::new();
+                if inout || match_view {
+                    self.origins(scrutinee, inout, &mut loans);
+                }
                 self.declare(self.index.at(&arm_path), b, payload, own, false, derived);
-                if borrowed_payload && !on_self && !match_view {
+                self.attach_loans(loans);
+                if !inout && borrowed_payload && !on_self && !match_view {
                     let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
                     v.binding = None;
                     v.live = partial;
@@ -1949,8 +2092,39 @@ impl<'t, 'a> Pass<'t, 'a> {
             } => {
                 self.check_inout_position(value, false);
                 let ty = self.binding_type(ty);
-                let borrowing = *ownership == Ownership::View && self.needs_drop(Some(&ty));
-                let mut own = *ownership;
+                let projection = self.projected(value);
+                if self.projection
+                    && (*ownership == Ownership::Inout || projection == Some(Ownership::Inout))
+                {
+                    self.diag(
+                        "E_VIEW_MUTATE",
+                        &s.span,
+                        "a projection cannot retain a writable alias".into(),
+                        "return the projection directly",
+                    );
+                }
+                let mut own = if *ownership == Ownership::Copy {
+                    projection.unwrap_or(*ownership)
+                } else {
+                    *ownership
+                };
+                let borrowing = matches!(own, Ownership::View | Ownership::Inout);
+                if own == Ownership::Inout && self.slice_loan(value) != Some(Ownership::Inout) {
+                    self.check_inout_arg(value);
+                }
+                if borrowing
+                    && !is_place(value)
+                    && projection.is_none()
+                    && self.slice_loan(value).is_none()
+                    && !matches!(value.kind, ExprKind::Call {ref callee,..} if callee.starts_with("slice."))
+                {
+                    self.diag(
+                        "E_STACK_ESCAPE",
+                        &s.span,
+                        format!("cannot borrow temporary into `{name}`"),
+                        "borrow a local variable",
+                    );
+                }
                 let v = if let (Some(last), ExprKind::FieldAccess(base, _)) =
                     (self.index.projection(path), &value.kind)
                 {
@@ -1966,7 +2140,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                                 tuple.live = false;
                                 tuple.moved = true;
                             }
-                        } else if self.move_only(projected.ty.as_ref()) {
+                        } else if own != Ownership::Inout && self.move_only(projected.ty.as_ref()) {
                             own = Ownership::View;
                             projected.derived = false;
                         }
@@ -1975,27 +2149,35 @@ impl<'t, 'a> Pass<'t, 'a> {
                 } else {
                     self.value(value, if borrowing { Use::Read } else { Use::Move })
                 };
-                self.no_escape(&v, &s.span);
-                let inferred =
-                    ty == Type::Infer || (ty == Type::I64 && self.move_only(v.ty.as_ref()));
-                let ty = if inferred { v.ty.clone() } else { Some(ty) };
-                if *ownership == Ownership::View && self.needs_drop(ty.as_ref()) && is_place(value)
-                {
-                    self.diag(
-                        "E_STACK_ESCAPE",
-                        &s.span,
-                        format!(
-                            "cannot store a `view` borrow of a droppable value in `{}`",
-                            name
-                        ),
-                        "use the original variable",
-                    );
+                let inferred = ty == Type::Infer
+                    || (ty == Type::I64
+                        && (self.move_only(v.ty.as_ref()) || v.derived || borrowing));
+                let ty = if inferred {
+                    v.ty.clone().or_else(|| (ty != Type::Infer).then_some(ty))
+                } else {
+                    Some(ty)
+                };
+                let mut loans = Vec::new();
+                let slice_loan = self.slice_loan(value);
+                if borrowing || v.derived {
+                    let exclusive = own == Ownership::Inout
+                        || !borrowing && slice_loan == Some(Ownership::Inout);
+                    self.origins(value, exclusive, &mut loans);
+                    if *ownership == Ownership::Own
+                        || (!borrowing
+                            && !matches!(ty, Some(Type::Slice(_)))
+                            && !self.view_struct(ty.as_ref()))
+                    {
+                        self.no_escape(&v, &s.span);
+                    }
                 }
                 if let Some(t) = &ty {
                     self.check_supported(t, &s.span);
                 }
                 self.check_unpack(name, ty.as_ref(), &s.span);
-                self.declare(self.index.at(path), name, ty, own, false, v.derived);
+                let derived = v.derived || borrowing && matches!(ty, Some(Type::Slice(_)));
+                self.declare(self.index.at(path), name, ty, own, false, derived);
+                self.attach_loans(loans);
                 false
             }
             StmtKind::LetMatch {
@@ -2028,6 +2210,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let Some((i, j)) = self.find(name) else {
                     return false;
                 };
+                self.check_access(std::slice::from_ref(name), true, s.span);
                 let target = self.scopes[i][j].clone();
                 if self.self_name.as_deref() == Some(name.as_str()) {
                     self.diag(
@@ -2037,7 +2220,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                         "mutate individual fields",
                     );
                 }
-                if target.view && self.needs_drop(target.ty.as_ref()) {
+                if target.view {
                     self.diag(
                         "E_VIEW_MUTATE",
                         &s.span,
@@ -2073,6 +2256,18 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let Some(root) = self.var(target).cloned() else {
                     return false;
                 };
+                let path: Vec<_> = std::iter::once(target.clone())
+                    .chain(fields.iter().cloned())
+                    .collect();
+                self.check_access(&path, true, s.span);
+                if root.view {
+                    self.diag(
+                        "E_VIEW_MUTATE",
+                        &s.span,
+                        format!("cannot write through view `{target}`"),
+                        "use an inout parameter",
+                    );
+                }
                 let mut ty = root.ty.clone();
                 for f in fields {
                     ty = match ty {
@@ -2122,6 +2317,47 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.record_drop(ty.as_ref(), &s.span);
                 false
             }
+            StmtKind::PlaceAssign { target, value } => {
+                self.check_inout_position(target, false);
+                self.check_inout_position(value, false);
+                self.check_inout_arg(target);
+                let old = self.value(target, Use::Read);
+                let v = self.value(value, Use::Move);
+                self.no_escape(&v, &s.span);
+                if let Some(root) = place_path(target).and_then(|p| p.into_iter().next()) {
+                    self.check_moved(&root, &s.span);
+                    let mut calls = Vec::new();
+                    self.collect_inout_calls(target, &mut calls);
+                    self.collect_inout_calls(value, &mut calls);
+                    for (n, call) in calls {
+                        if n == root {
+                            self.diag(
+                                "E_ALIAS_CONFLICT",
+                                &call.span,
+                                format!("assignment also mutates `{root}`"),
+                                "bind the call result first",
+                            );
+                        }
+                    }
+                }
+                if old.ty.as_ref().is_some_and(Type::is_linear) || self.move_only(old.ty.as_ref()) {
+                    self.diag(
+                        "E_PARTIAL_MOVE",
+                        &s.span,
+                        "cannot overwrite a non-Copy indexed value".into(),
+                        "replace the owner",
+                    );
+                }
+                if self.contains_slice(old.ty.as_ref()) {
+                    self.diag(
+                        "E_STACK_ESCAPE",
+                        &s.span,
+                        "cannot replace a nested slice".into(),
+                        "write through the existing slice",
+                    );
+                }
+                false
+            }
             StmtKind::IndexAssign {
                 array,
                 index,
@@ -2151,6 +2387,27 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let v = self.value(value, Use::Move);
                 self.no_escape(&v, &s.span);
                 self.check_moved(array, &s.span);
+                if self.var(array).is_none() && self.table.consts.contains_key(array) {
+                    self.diag(
+                        "E_VIEW_MUTATE",
+                        &s.span,
+                        format!("cannot write to constant array `{array}`"),
+                        "copy the array into a local",
+                    );
+                }
+                let path: Vec<_> = [array.clone(), "[]".into()]
+                    .into_iter()
+                    .chain(fields.iter().cloned())
+                    .collect();
+                self.check_access(&path, true, s.span);
+                if self.var(array).is_some_and(|v| v.view) {
+                    self.diag(
+                        "E_VIEW_MUTATE",
+                        &s.span,
+                        format!("cannot write through view `{array}`"),
+                        "use an inout parameter",
+                    );
+                }
                 false
             }
             StmtKind::If {
@@ -2205,8 +2462,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                     self.value(e, Use::Read);
                 } else {
                     self.transfer = Some(Vec::new());
-                    self.returning_borrow = self.borrows_from_params(e);
                     let v = self.value(e, Use::Move);
+                    self.returning_borrow = self.borrows_from_params(e);
                     self.no_escape(&v, &s.span);
                     self.returning_borrow = false;
                 }

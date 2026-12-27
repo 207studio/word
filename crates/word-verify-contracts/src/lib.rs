@@ -244,10 +244,12 @@ fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
                 }
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => out.push(value),
-            StmtKind::IndexAssign { index, value, .. } => {
-                out.push(index);
-                out.push(value);
-            }
+            StmtKind::PlaceAssign { target, value }
+            | StmtKind::IndexAssign {
+                index: target,
+                value,
+                ..
+            } => out.extend([target, value]),
             StmtKind::If {
                 cond,
                 then_body,

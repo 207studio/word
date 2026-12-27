@@ -215,7 +215,7 @@ impl<'a> FnLowerCtx<'a> {
         match &expr.kind {
             ExprKind::Var(name) => {
                 if let Some(binding) = self.vars.get(name).cloned() {
-                    if binding.borrowed {
+                    if binding.borrowed() {
                         return Err(format!(
                             "lower: E_PARTIAL_MOVE: cannot move borrowed value '{}'",
                             name
@@ -261,9 +261,11 @@ impl<'a> FnLowerCtx<'a> {
             .as_ref()
             .filter(|t| self.mod_ctx.drops.needs_drop(t))
             .cloned();
-        let owned = droppable.is_some()
+        let inout = arms.first().is_some_and(|a| a.inout);
+        let owned = !inout
+            && droppable.is_some()
             && match &scrutinee.kind {
-                ExprKind::Var(n) => self.vars.get(n).is_some_and(|b| !b.borrowed),
+                ExprKind::Var(n) => self.vars.get(n).is_some_and(|b| !b.borrowed()),
                 ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => false,
                 _ => true,
             };
@@ -273,6 +275,19 @@ impl<'a> FnLowerCtx<'a> {
             .is_some_and(|n| self.mod_ctx.drops.decl(n).is_some());
 
         let (scrut_addr, scrut_tag) = match &droppable {
+            _ if inout => {
+                if !self.mutable_place(scrutinee) {
+                    return Err("lower: E_VIEW_MUTATE: match inout requires a mutable place".into());
+                }
+                let (addr, ty) = self
+                    .lower_place(scrutinee)?
+                    .ok_or("lower: match inout requires a place")?;
+                if is_payload || droppable.is_some() {
+                    (Some(addr), self.load_enum_tag(addr))
+                } else {
+                    (None, self.load_element(addr, &ty))
+                }
+            }
             Some(ty) if owned => {
                 let size = self.mod_ctx.layouts.type_size(ty)?;
                 let tmp = self.alloc_slot(size, 8);
@@ -581,9 +596,16 @@ impl<'a> FnLowerCtx<'a> {
                 bname
             )
         })?;
+        let payload = self.enum_payload_addr(scrut_addr, &layout);
+        if arm.inout {
+            return self.bind_named(
+                bname,
+                Binding::new(Place::Ptr(payload), bty, Ownership::Inout),
+                false,
+            );
+        }
         let slot = self.alloc_slot_for_type(&bty)?;
         let dst = self.emit_slot_addr(slot);
-        let payload = self.enum_payload_addr(scrut_addr, &layout);
         match &bty {
             Type::Slice(_) => {
                 let p = self.emit_load(payload, 0, MemWidth::I64, IrType::Ptr);
@@ -607,7 +629,15 @@ impl<'a> FnLowerCtx<'a> {
             }
         }
         let droppable = self.mod_ctx.drops.needs_drop(&bty);
-        let mut binding = Binding::new(Place::Slot(slot), bty.clone(), droppable && !splits);
+        let mut binding = Binding::new(
+            Place::Slot(slot),
+            bty.clone(),
+            if droppable && !splits {
+                Ownership::View
+            } else {
+                Ownership::Copy
+            },
+        );
         if droppable && splits {
             binding.drop = Some(self.register_owned(
                 Place::Slot(slot),
@@ -781,7 +811,7 @@ pub(crate) fn lower_drop_fn<'a>(
         ctx.epilogue = Some(epilogue);
         ctx.bind_named(
             self_name,
-            Binding::new(Place::Ptr(ptr), ty.clone(), true),
+            Binding::new(Place::Ptr(ptr), ty.clone(), Ownership::Inout),
             true,
         )?;
         ctx.set_exit_source(&decl.span, &types.body)?;

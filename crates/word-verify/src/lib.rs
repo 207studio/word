@@ -92,7 +92,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "astra-bounded-v15";
+const RULES_VERSION: &str = "astra-bounded-v16";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -160,6 +160,7 @@ pub(crate) struct Frozen<'a> {
     enum_discs: HashMap<String, Vec<i64>>,
     const_env: BTreeMap<String, ConstVal>,
     const_types: BTreeMap<String, Type>,
+    const_arrays: BTreeMap<String, Vec<ConstVal>>,
     types: TypeTable<'a>,
     layouts: Option<TypeLayouts>,
     placed: borrow::Placed,
@@ -348,6 +349,7 @@ impl<'a> Verifier<'a> {
                 enum_discs,
                 const_env: BTreeMap::new(),
                 const_types: BTreeMap::new(),
+                const_arrays: BTreeMap::new(),
                 types: TypeTable::new(program),
                 layouts: TypeLayouts::build(program).ok(),
                 placed: borrow::Placed::default(),
@@ -531,6 +533,24 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint: "store repeated data in a slice or array instead of duplicating nested struct fields",
         }));
+        for decl in &self.program.structs {
+            for field in &decl.view_fields {
+                if !decl
+                    .fields
+                    .iter()
+                    .any(|(name, ty)| name == field && matches!(ty, Type::Slice(_)))
+                {
+                    diags.push(items::ItemDiag {
+                        code: "E_TYPE_MISMATCH",
+                        item: decl.name.clone(),
+                        crate_name: decl.crate_name.clone(),
+                        span: decl.span,
+                        message: format!("view field `{}.{field}` must be a Slice", decl.name),
+                        hint: "use a scoped Slice field",
+                    });
+                }
+            }
+        }
         for v in &self.frozen.pal_violations {
             let via = v
                 .via_callee

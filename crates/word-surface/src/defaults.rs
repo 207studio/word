@@ -343,7 +343,11 @@ impl<'a> Defaults<'a> {
                 | StmtKind::Return(value)
                 | StmtKind::Assign { value, .. }
                 | StmtKind::FieldAssign { value, .. } => total.join(self.measure(value)),
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     total.join(self.operands([index, value]));
                 }
                 StmtKind::LetMatch {
@@ -602,6 +606,21 @@ impl<'a> Defaults<'a> {
         let mut scope = locals.cloned();
         for stmt in stmts {
             let locals = scope.as_ref();
+            let target = match &stmt.kind {
+                StmtKind::Assign { name, .. }
+                | StmtKind::FieldAssign { target: name, .. }
+                | StmtKind::IndexAssign { array: name, .. }
+                | StmtKind::Transition { var: name, .. }
+                | StmtKind::Consume { var: name } => Some(name.as_str()),
+                StmtKind::PlaceAssign { target, .. } => crate::surface::place_root_name(target),
+                _ => None,
+            };
+            if let Some(name) = target.filter(|n| locals.is_some_and(|s| !s.contains(*n))) {
+                return Err(format!(
+                    "line {}:{}: struct default cannot modify nonlocal `{name}`",
+                    stmt.span.line, stmt.span.col
+                ));
+            }
             match &mut stmt.kind {
                 StmtKind::GhostLet { value, .. }
                 | StmtKind::Let { value, .. }
@@ -637,28 +656,22 @@ impl<'a> Defaults<'a> {
                     }
                     self.stmts(body, locals)?;
                 }
-                StmtKind::Assign { name, .. }
-                | StmtKind::FieldAssign { target: name, .. }
-                | StmtKind::IndexAssign { array: name, .. }
-                | StmtKind::Transition { var: name, .. }
-                | StmtKind::Consume { var: name } => {
-                    if locals.is_some_and(|s| !s.contains(name)) {
-                        return Err(format!(
-                            "line {}:{}: struct default cannot modify nonlocal `{name}`",
-                            stmt.span.line, stmt.span.col
-                        ));
-                    }
-                    if let StmtKind::IndexAssign { index, .. } = &mut stmt.kind {
-                        self.expr(index, locals)?;
-                    }
-                    if let StmtKind::Assign { value, .. }
-                    | StmtKind::FieldAssign { value, .. }
-                    | StmtKind::IndexAssign { value, .. } = &mut stmt.kind
-                    {
-                        self.expr(value, locals)?;
-                    }
+                StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
+                    self.expr(value, locals)?
                 }
-                StmtKind::Break | StmtKind::Continue => {}
+                StmtKind::PlaceAssign { target, value }
+                | StmtKind::IndexAssign {
+                    index: target,
+                    value,
+                    ..
+                } => {
+                    self.expr(target, locals)?;
+                    self.expr(value, locals)?;
+                }
+                StmtKind::Transition { .. }
+                | StmtKind::Consume { .. }
+                | StmtKind::Break
+                | StmtKind::Continue => {}
             }
             if let StmtKind::GhostLet { name, .. } = &stmt.kind {
                 if let Some(s) = &mut scope {

@@ -1678,3 +1678,22 @@ fn wasm_abi_ledger_tracks_shifted_calls_and_heap() {
             .any(|e| e.target == global.owner));
     }
 }
+
+#[test]
+fn binary_constant_arrays_reach_every_data_section() {
+    let module = lower(
+        "const LUT: [u64; 2] = [9223372036854775808, 18446744073709551615];
+         fn main() -> i64 { ret bits_u64_to_i64(LUT[1]); }",
+    );
+    let data = [1u64 << 63, u64::MAX].map(u64::to_le_bytes).concat();
+    assert!(module.used_intrinsics.is_empty());
+    for binary in [
+        CodegenX64::compile_ir_to_elf_bytes(&module).unwrap(),
+        crate::aarch64::compile_ir_to_elf_arm64_bytes(&module).unwrap(),
+        crate::macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS).unwrap(),
+        crate::pe64::compile_ir_to_pe64_bytes(&module).unwrap(),
+        CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap(),
+    ] {
+        assert_eq!(binary.windows(data.len()).filter(|w| *w == data).count(), 1);
+    }
+}

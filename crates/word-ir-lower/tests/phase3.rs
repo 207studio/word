@@ -297,7 +297,8 @@ fn inout_projections_write_element_memory() {
 #[test]
 fn projections_outside_borrow_positions_are_rejected() {
     for stmt in [
-        "let x = first(h);",
+        "let own x = first(h);",
+        "let inout x = first(h);",
         "first(h);",
         "let y = take(first(h));",
         "let z = Wrap { p: first(h) };",
@@ -327,7 +328,9 @@ fn projections_of_local_storage_are_rejected() {
         "fn bad(view p: P) -> view P { let q = P { a: 1, b: 2 }; ret q; }",
         "fn bad(view p: P) -> view P { let q = Holder { p: P { a: 1, b: 2 }, n: 0, s: \"\" }; ret first(q); }",
         "fn bad(view s: Slice<u8>) -> view Slice<u8> { ret s; }",
-        "fn bad(inout p: P) -> inout i64 { ret p.a; }",
+        "fn bad(view p: P) -> inout i64 { ret p.a; }",
+        "fn bad(inout p: P) -> inout i64 { let q = P { a: 1, b: 2 }; ret q.a; }",
+        "fn bad(view p: P) -> view i64 { let q = P { a: 1, b: 2 }; let view a = q.a; ret a; }",
     ] {
         let e = lower_err(&format!("{HOLDER} pub {f}"));
         assert!(e.contains("E_STACK_ESCAPE"), "{f}: {e}");
@@ -781,4 +784,221 @@ fn branching_boxes_and_declared_drops_keep_their_cleanup() {
     "#,
         "3\n4\n5\n7\n7\n1\n2\n",
     );
+}
+
+#[test]
+fn scoped_scalar_and_aggregate_aliases_write_original_memory() {
+    let src = format!(
+        r#"{HOLDER}
+        fn pair(p: i64) -> inout P eff {{ mem, raw_mem }} {{ ret mem.place::<P>(p, 0); }}
+        fn main() -> i64 eff {{ mem, raw_mem }} {{
+            let p = mem.alloc(16);
+            mem.put::<P>(p, 0, P {{ a: 20, b: 19 }});
+            if true {{
+                let inout a = elem(p, 0);
+                bump(a);
+            }}
+            if true {{
+                let x = pair(p);
+                x.b = x.b + 2;
+            }}
+            let t = mem.take::<P>(p, 0);
+            mem.free(p, 16);
+            let h = Holder {{ p: t, n: 1, s: "" }};
+            let q = first(h);
+            ret q.a + q.b;
+        }}"#
+    );
+    assert_eq!(run(&src).0, 42);
+}
+
+#[test]
+fn match_inout_binds_scalar_and_tuple_payloads_in_place() {
+    let src = "struct P { x: i64 }
+        enum E { One(i64), Pair(P, i64), Empty }
+        fn edit(inout e: E) {
+            match inout e {
+                E::One(x) => { x = x + 1; }
+                E::Pair(p, y) => { p.x = p.x + 2; y = y + 3; }
+                E::Empty => { e = E::One(1); }
+            }
+        }
+        fn read(view e: E) -> i64 {
+            match e {
+                E::One(x) => { ret x; }
+                E::Pair(p, y) => { ret p.x + y; }
+                E::Empty => { ret 0; }
+            }
+        }
+        fn main() -> i64 {
+            let a = E::Empty;
+            edit(a);
+            edit(a);
+            let b = E::Pair(P { x: 30 }, 5);
+            edit(b);
+            ret read(a) + read(b);
+        }";
+    assert_eq!(run(src).0, 42);
+}
+
+#[test]
+fn nested_assignment_and_borrow_evaluate_each_index_once() {
+    let src = "struct Row { xs: [i64; 2] }
+        struct Grid { rows: [Row; 2] }
+        fn idx(inout calls: i64) -> i64 { calls = calls + 1; ret 1; }
+        fn main() -> i64 {
+            let g = Grid { rows: [Row { xs: [1, 2] }, Row { xs: [3, 4] }] };
+            let n = 0;
+            g.rows[idx(n)].xs[0] = 40;
+            if true {
+                let inout x = g.rows[1].xs[0];
+                x = x + 1;
+            }
+            ret g.rows[1].xs[0] + n;
+        }";
+    assert_eq!(run(src).0, 42);
+}
+
+#[test]
+fn wide_bits_round_trip_through_read_only_arrays() {
+    let src = "const MAX: u64 = 18446744073709551615;
+        const WORDS: [u64; 3] = [0, 9223372036854775808, MAX];
+        fn at(view xs: [u64; 3], i: i64) -> u64 { ret xs[i]; }
+        fn main() -> i64 {
+            let hi = bits_i64_to_u64(-9223372036854775808);
+            let top = bits_u64_to_i64(at(WORDS, 2));
+            if hi == WORDS[1] && 18446744073709551615 > hi { ret top + 43; }
+            ret 0;
+        }";
+    assert_eq!(run(src).0, 42);
+    let m = verified(src);
+    assert_eq!(m.strings.len(), 1);
+    assert_eq!(&m.strings[0].as_bytes()[16..], &[255; 8]);
+    assert!(m.used_intrinsics.is_empty());
+    assert!(!insts(&m, "main")
+        .iter()
+        .any(|i| matches!(i, Inst::MemCopy { .. })));
+}
+
+#[test]
+fn slice_field_keeps_the_borrowed_range() {
+    let src = r#"struct Lexer { src: view Slice<u8>, pos: i64 }
+        fn next(inout lex: Lexer) -> i64 {
+            let b = lex.src[lex.pos];
+            lex.pos = lex.pos + 1;
+            ret b;
+        }
+        fn main() -> i64 {
+            let text = "x*y";
+            let lex = Lexer { src: slice.subslice(text, 1, 2), pos: 0 };
+            ret next(lex);
+        }"#;
+    assert_eq!(run(src).0, 42);
+}
+
+#[test]
+fn scoped_aliases_and_named_lookup_tables() {
+    let src = "const N: i64 = 4;
+        const LUT: [i64; N] = [9, 11, 13, 17];
+        struct P { x: i64 }
+        fn main() -> i64 {
+            let total = 0;
+            for i in 0..4 {
+                let inout n = total;
+                n = wrapping_add(n, LUT[i]);
+            }
+            let p = P { x: total };
+            if true {
+                let inout x = p.x;
+                x = x - 8;
+            }
+            ret p.x;
+        }";
+    assert_eq!(run(src).0, 42);
+}
+
+#[test]
+fn in_place_box_tree_retains_owners_and_releases_every_node() {
+    check_box_drops(
+        r#"
+        enum Option<T> { Some(T), None }
+        struct Node { key: Trace, left: Option<Box<Node>>, right: Option<Box<Node>> }
+        fn box_at_mut<T>(inout b: Box<T>) -> inout T eff { mem, raw_mem } {
+            ret mem.place::<T>(b.ptr, 0);
+        }
+        fn insert(inout root: Option<Box<Node>>, key: i64) eff { mem, raw_mem, io } {
+            match inout root {
+                Option::Some(b) => {
+                    let node = box_at_mut(b);
+                    if key < node.key.id { insert(node.left, key); }
+                    else { insert(node.right, key); }
+                }
+                Option::None => {
+                    root = Option::Some(boxed(Node {
+                        key: Trace { id: key }, left: Option::None, right: Option::None
+                    }));
+                }
+            }
+        }
+        fn main() -> i64 eff { mem, raw_mem, io } {
+            let tree: Option<Box<Node>> = Option::None;
+            insert(tree, 8);
+            insert(tree, 4);
+            insert(tree, 12);
+            insert(tree, 2);
+            io.println(99);
+            ret 0;
+        }
+        "#,
+        "99\n8\n4\n2\n12\n",
+    );
+}
+
+#[test]
+fn field_projections_preserve_parameter_origin_and_mutability() {
+    let src = "struct P { x: i64, y: i64 }
+        fn read(view p: P) -> view i64 { let view y = p.y; ret y; }
+        fn write(inout p: P) -> inout i64 { ret p.y; }
+        fn main() -> i64 {
+            let p = P { x: 0, y: 1 };
+            if true { let a = write(p); a = 42; }
+            let b = read(p);
+            ret b;
+        }";
+    assert_eq!(run(src).0, 42);
+    let constrained = "struct P { x: i64{0..9} }
+        pub fn bad(inout p: P) -> inout i64 { ret p.x; }";
+    assert!(lower_err(constrained).contains("E_STACK_ESCAPE"));
+    let mismatched = "struct P { x: i64 }
+        pub fn bad(inout p: P) -> inout u64 { ret p.x; }";
+    assert!(lower_err(mismatched).contains("E_TYPE_MISMATCH"));
+}
+
+#[test]
+fn borrowed_bytes_keep_their_width_and_read_only_origin() {
+    let source = "fn main() -> i64 {
+        let a: [u8; 3] = [10, 11, 12];
+        if true {
+            let inout b = a[1];
+            b = 20;
+        }
+        let view x = a[0];
+        ret x + a[1] + a[2];
+    }";
+    assert_eq!(run(source).0, 42);
+    let bad = "fn main() -> i64 {
+        let a = [1, 2];
+        let view xs = a;
+        xs[0] = 4;
+        ret 0;
+    }";
+    assert!(lower_err(bad).contains("E_VIEW_MUTATE"));
+}
+
+#[test]
+fn array_constants_copy_into_writable_values() {
+    let src = "const LUT: [i64; 2] = [1, 2];
+        fn update(own a: [i64; 2]) -> i64 { a[0] = 41; ret a[0]; }
+        fn main() -> i64 { ret update(LUT) + LUT[0]; }";
+    assert_eq!(run(src).0, 42);
 }

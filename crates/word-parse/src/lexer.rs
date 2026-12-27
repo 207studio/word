@@ -457,12 +457,17 @@ fn lex(
                 i += 2;
                 col += 2;
                 let start = i;
-                while i < bytes.len() && (bytes[i] as char).is_ascii_hexdigit() {
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_hexdigit()
+                        || (i > start
+                            && bytes[i] == b'_'
+                            && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)))
+                {
                     i += 1;
                     col += 1;
                 }
                 let text = &src[start..i];
-                let raw = u64::from_str_radix(text, 16)
+                let raw = u64::from_str_radix(&text.replace('_', ""), 16)
                     .map_err(|_| invalid(i, &format!("invalid hex literal '0x{text}'")))?;
                 emit(&mut tokens, magnitude(raw), i);
                 continue;

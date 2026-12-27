@@ -181,16 +181,28 @@ impl Parser {
         Ok(Some(expr))
     }
 
+    fn match_inout(&mut self) -> bool {
+        if self.peek_contextual("inout")
+            && matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Ident(_)))
+        {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) fn parse_match_expr_arms(
         &mut self,
     ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
         let keyword = self.expect(TokenKind::Match)?;
+        let inout = self.match_inout();
         let scrutinee = self.parse_value_subject(keyword)?;
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
         let mut first_ty = None;
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let pattern = self.match_pattern()?;
+            let pattern = self.match_pattern(inout)?;
             self.expect(TokenKind::FatArrow)?;
             let body = self.with_move_binding(pattern.binds_move(), |parser| {
                 parser.parse_value_arm(&mut first_ty)
@@ -198,7 +210,7 @@ impl Parser {
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
-            arms.push(pattern.arm(body));
+            arms.push(pattern.arm(body, inout));
         }
         self.expect(TokenKind::RBrace)?;
         Ok((scrutinee, arms, first_ty))
@@ -293,17 +305,7 @@ impl Parser {
 
     fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
-        let ownership = match self.peek().kind {
-            TokenKind::Own => {
-                self.advance();
-                Ownership::Own
-            }
-            TokenKind::View => {
-                self.advance();
-                Ownership::View
-            }
-            _ => Ownership::Copy,
-        };
+        let ownership = self.parameter_mode(true);
         if self.peek().kind == TokenKind::LParen {
             return self.unpack_let(span, ownership);
         }
@@ -351,6 +353,7 @@ impl Parser {
             self.parse_expr()?
         };
         let ty = explicit_ty.unwrap_or_else(|| self.infer_expr_type(&value));
+        self.check_literal_type(&value, &ty)?;
         let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
             Ownership::Own
         } else {
@@ -398,11 +401,12 @@ impl Parser {
 
     fn parse_match_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
+        let inout = self.match_inout();
         let scrutinee = self.parse_expr_no_struct()?;
         self.expect(TokenKind::LBrace)?;
         let mut arms = Vec::new();
         while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
-            let pattern = self.match_pattern()?;
+            let pattern = self.match_pattern(inout)?;
             self.expect(TokenKind::FatArrow)?;
             let outer_move = self.move_bound;
             self.move_bound |= pattern.binds_move();
@@ -420,7 +424,7 @@ impl Parser {
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
-            arms.push(pattern.arm(body));
+            arms.push(pattern.arm(body, inout));
         }
         self.expect(TokenKind::RBrace)?;
         Ok(vec![Stmt {
@@ -472,25 +476,13 @@ impl Parser {
         let (var_name, var_span) = self.expect_ident()?;
         reject_reserved_ident(&var_name, var_span)?;
         self.expect(TokenKind::In)?;
-        let lo = self.parse_expr_no_struct()?;
-        let inclusive = match self.peek().kind {
-            TokenKind::DotDot => {
-                self.advance();
-                false
-            }
-            TokenKind::DotDotEq => {
-                self.advance();
-                true
-            }
-            _ => {
-                let t = self.peek();
-                return Err(format!(
-                    "line {}:{}: expected '..' or '..=' in for loop range, found {}",
-                    t.span.line, t.span.col, t.kind
-                ));
-            }
+        let start = self.parse_expr_no_struct()?;
+        let range = if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+            let inclusive = self.advance().kind == TokenKind::DotDotEq;
+            Some((self.parse_expr_no_struct()?, inclusive))
+        } else {
+            None
         };
-        let hi = self.parse_expr_no_struct()?;
         let mut invariants = Vec::new();
         while self.peek().kind == TokenKind::Inv {
             self.advance();
@@ -500,21 +492,20 @@ impl Parser {
         let id = self.desugar_counter;
         self.desugar_counter += 1;
         let body = self.with_move_binding(var_name == "move", Self::parse_block)?;
-        Ok(crate::for_loop::lower(
-            ForLoop {
-                var: var_name,
-                var_span,
-                lo,
-                hi,
-                inclusive,
-                invariants,
-                body,
-                id,
-                enclosing: self.stmt_depth + 2,
-                span,
-            },
-            self.tracking.as_deref_mut(),
-        ))
+        let f = ForLoop {
+            var: var_name,
+            var_span,
+            invariants,
+            body,
+            id,
+            enclosing: self.stmt_depth + 2,
+            span,
+        };
+        let tracking = self.tracking.as_deref_mut();
+        Ok(match range {
+            Some((end, inclusive)) => crate::for_loop::lower(f, start, end, inclusive, tracking),
+            None => crate::for_loop::lower_items(f, start, tracking),
+        })
     }
 
     fn parse_loop_exit(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -567,6 +558,9 @@ impl Parser {
         } else {
             self.parse_expr()?
         };
+        if let Some(ty) = self.integer_return.clone() {
+            self.check_literal_type(&val, &ty)?;
+        }
         Ok(vec![Stmt {
             kind: StmtKind::Return(val),
             span,
@@ -637,7 +631,31 @@ impl Parser {
             Some(TokenKind::LBracket) => return self.parse_index_stmt(name, span),
             _ => {}
         }
-        self.parse_expr_stmt(span)
+        let target = self.parse_expr()?;
+        let kind = self.finish_place_stmt(target)?;
+        Ok(vec![Stmt { kind, span }])
+    }
+
+    fn finish_place_stmt(&mut self, target: Expr) -> Result<StmtKind, String> {
+        if self.peek().kind != TokenKind::Eq {
+            return Ok(StmtKind::Expr(target));
+        }
+        let mut root = &target;
+        while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &root.kind {
+            root = base;
+        }
+        if !matches!(root.kind, ExprKind::Var(_)) {
+            self.record_failure(root.span);
+            return Err(format!(
+                "line {}:{}: invalid assignment target",
+                root.span.line, root.span.col
+            ));
+        }
+        self.advance();
+        Ok(StmtKind::PlaceAssign {
+            target,
+            value: self.parse_expr()?,
+        })
     }
 
     fn parse_expr_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -682,7 +700,8 @@ impl Parser {
             let place = self.parse_postfix_tail(place, 1)?;
             let left = self.parse_cast_tail(place)?;
             let left = self.parse_binop_tail(left, origin)?;
-            StmtKind::Expr(self.parse_implies_tail(left)?)
+            let target = self.parse_implies_tail(left)?;
+            self.finish_place_stmt(target)?
         };
         self.expr_height.merge(siblings);
         Ok(vec![Stmt { kind, span }])

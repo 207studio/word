@@ -560,7 +560,11 @@ impl<'a> DceState<'a> {
                 StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
                     self.visit_expr(value, locals);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.visit_expr(index, locals);
                     self.visit_expr(value, locals);
                 }

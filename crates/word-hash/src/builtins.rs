@@ -13,7 +13,14 @@ pub fn is_builtin_callee(callee: &str) -> bool {
         || callee.starts_with("net.")
         || matches!(
             callee,
-            "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            "bits_i64_to_u64"
+                | "bits_u64_to_i64"
+                | "min"
+                | "max"
+                | "sat_sub"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
         )
         || matches!(
             callee,

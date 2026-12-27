@@ -139,6 +139,11 @@ impl<'a> UnitCx<'_, 'a> {
         let projected_borrow = matches!(&value.kind, ExprKind::FieldAccess(base, _)
             if matches!(&base.kind, ExprKind::Var(temp) if unpack_arity(temp).is_some() && st.var_ownership.get(temp) == Some(&Ownership::View)))
             && self.drop_info.is_move_only(&eff_ty);
+        let ownership = if ownership == Ownership::Copy {
+            self.projection_kind(f, value).unwrap_or(ownership)
+        } else {
+            ownership
+        };
         let eff_own = if eff_ty.is_linear() && ownership == Ownership::Copy {
             Ownership::Own
         } else if projected_borrow || matches!(eff_ty, Type::Slice(_)) && val_info.is_view {
@@ -146,6 +151,9 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             ownership
         };
+        if eff_own == Ownership::Inout && place_root_var(value).is_some() {
+            self.forget_loan_source(f, st, value);
+        }
         let ssa = st.fresh(name);
         st.var_types.insert(name.to_string(), eff_ty.clone());
         st.var_ownership.insert(name.to_string(), eff_own);
@@ -155,7 +163,24 @@ impl<'a> UnitCx<'_, 'a> {
             st.bind_value(&ssa, lin);
         }
         self.declare_value(st, &eff_ty, &ssa, &val_info);
-        if let Some(range) = verified {
+        let inherited = if eff_own == Ownership::Inout {
+            if let ExprKind::FieldAccess(base, field) = &value.kind {
+                match self.place_type(st, base) {
+                    Some(Type::Struct(n) | Type::Generic { name: n, .. }) => {
+                        self.field_range(&f.crate_name, &n, field)
+                    }
+                    _ => None,
+                }
+            } else {
+                field_path(value).and_then(|p| st.persistent.get(&p).cloned())
+            }
+        } else {
+            None
+        };
+        if inherited.is_some() && verified.is_some() {
+            self.type_mismatch(f, span, "cannot replace a borrowed place's range".into());
+        }
+        if let Some(range) = inherited.as_ref().or(verified) {
             st.persistent.insert(name.to_string(), range.clone());
             st.path_conds.push(range.contains(&LinExpr::var(&ssa)));
         } else if !st.persistent.is_empty() {
@@ -649,6 +674,10 @@ impl<'a> UnitCx<'_, 'a> {
                                         value: scr_info.lin.as_ref(),
                                     },
                                 );
+                                if arm.inout {
+                                    arm_st.var_ownership.insert(bname.clone(), Ownership::Inout);
+                                    self.forget_loan_source(f, &mut arm_st, scrutinee);
+                                }
                             } else {
                                 self.emit_fn_diag(
                                     f,

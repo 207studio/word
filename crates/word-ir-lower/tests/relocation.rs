@@ -561,3 +561,22 @@ fn cached_copy_parameters_and_shifts_keep_value_semantics() {
         InterpVal::Scalar(115)
     );
 }
+
+#[test]
+fn binary_array_fragments_relocate_and_invalidate_on_byte_changes() {
+    let store = Store::default();
+    for byte in [255, 128] {
+        let source = format!(
+            "const DATA: [u8; 3] = [0, {byte}, 1];
+             fn main() -> i64 {{ ret DATA[1]; }}"
+        );
+        let (_, cold) = check(&store, &source, 1, OptLevel::Release);
+        assert_eq!(cold.lower_runs, 1);
+        let (module, stats) = check(&store, &source, 2, OptLevel::Release);
+        warm(stats, 1);
+        assert_eq!(
+            interpret_entry(&module).unwrap().ret,
+            InterpVal::Scalar(byte)
+        );
+    }
+}

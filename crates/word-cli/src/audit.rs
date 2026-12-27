@@ -117,6 +117,7 @@ fn instantiation(
         let name = format!("{}{}_{}", PLACEHOLDER, index, at);
         subst.insert(param.clone(), Type::Struct(name.clone()));
         out.structs.push(ast::StructDecl {
+            view_fields: Vec::new(),
             is_pub: true,
             crate_name: template.crate_name.clone(),
             name,

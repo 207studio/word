@@ -18,6 +18,7 @@ pub(crate) struct TypeTables {
     pub drop_info: DropInfo,
     const_types: HashMap<String, Type>,
     pub struct_fields: StructFields,
+    pub view_fields: HashMap<String, BTreeSet<String>>,
     pub enum_payloads: EnumPayloads,
     struct_params: HashMap<String, Vec<String>>,
     tuple_arities: HashMap<String, usize>,
@@ -80,6 +81,7 @@ impl TypeTables {
             drop_info: DropInfo::new(program),
             const_types: HashMap::new(),
             struct_fields: HashMap::new(),
+            view_fields: HashMap::new(),
             enum_payloads: HashMap::new(),
             struct_params: HashMap::new(),
             tuple_arities: HashMap::new(),
@@ -120,6 +122,10 @@ impl TypeTables {
             for key in names(&s.crate_name, &s.name) {
                 if let Some(n) = arity {
                     t.tuple_arities.insert(key.clone(), n);
+                }
+                if !s.view_fields.is_empty() {
+                    t.view_fields
+                        .insert(key.clone(), s.view_fields.iter().cloned().collect());
                 }
                 t.struct_fields.insert(key.clone(), fs.clone());
                 t.struct_params.insert(key, s.type_params.clone());

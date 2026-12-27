@@ -34,6 +34,7 @@ pub(crate) struct Stmt<'a> {
 }
 
 pub(crate) struct MatchArm<'a> {
+    pub inout: bool,
     pub path: HirPath,
     pub pattern: Option<Expr<'a>>,
     pub binding: Option<String>,
@@ -42,6 +43,7 @@ pub(crate) struct MatchArm<'a> {
 
 pub(crate) enum ExprKind<'a> {
     Int(i64),
+    U64(u64),
     Float(u64),
     Bool(bool),
     Str(String),
@@ -99,6 +101,10 @@ pub(crate) enum StmtKind<'a> {
     },
     Assign {
         name: String,
+        value: Expr<'a>,
+    },
+    PlaceAssign {
+        target: Expr<'a>,
         value: Expr<'a>,
     },
     FieldAssign {
@@ -282,6 +288,9 @@ where
                 name: name.clone(),
                 state: state.clone(),
             },
+            H::SpecInt(n) if hir.ty == word_hir::HirTy::U64 && n.0 > i128::from(i64::MAX) => {
+                U64(u64::try_from(n.0).map_err(|_| "lower: literal out of range for u64")?)
+            }
             H::SpecInt(_) | H::RefSubject(_) => Proof,
             H::Quantifier { .. } => {
                 self.expr()?;
@@ -345,6 +354,7 @@ where
             .map(|(i, a)| {
                 let path = parent.child(i);
                 Ok(MatchArm {
+                    inout: a.inout,
                     pattern: a.pattern.as_ref().map(|_| self.expr()).transpose()?,
                     binding: a.binding.as_ref().map(|(name, _, _)| name.clone()),
                     body: self.block(&a.body, &path)?,
@@ -418,6 +428,10 @@ where
             H::FieldAssign { target, fields, .. } => FieldAssign {
                 target: target.clone(),
                 fields: fields.clone(),
+                value: self.expr()?,
+            },
+            H::PlaceAssign { .. } => PlaceAssign {
+                target: self.expr()?,
                 value: self.expr()?,
             },
             H::ElemStore {

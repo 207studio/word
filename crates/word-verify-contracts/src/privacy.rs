@@ -309,6 +309,10 @@ impl Privacy<'_, '_> {
                 StmtKind::Assign { value, .. } => {
                     self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
                 }
+                StmtKind::PlaceAssign { target, value } => {
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, target);
+                    self.check_contract_opaque_privacy_with_v(f, &local_st, ret_ty, v_ty, value);
+                }
                 StmtKind::FieldAssign {
                     target,
                     fields,
@@ -615,6 +619,10 @@ impl Contracts<'_, '_> {
                     }
                 }
                 StmtKind::Assign { value, .. } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
+                }
+                StmtKind::PlaceAssign { target, value } => {
+                    self.check_struct_expr_opaque_privacy_with_locals(owner, &local, target, errs);
                     self.check_struct_expr_opaque_privacy_with_locals(owner, &local, value, errs);
                 }
                 StmtKind::FieldAssign {

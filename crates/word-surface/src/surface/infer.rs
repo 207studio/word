@@ -50,6 +50,7 @@ impl SurfaceResolver {
     pub(super) fn infer_expr_ty(&self, expr: &Expr, env: &super::LocalTypes) -> Option<Type> {
         match &expr.kind {
             ExprKind::Int(_) => Some(Type::I64),
+            ExprKind::SpecInt(BoundLit(n)) if u64::try_from(*n).is_ok() => Some(Type::U64),
             ExprKind::Float(_) => Some(Type::F64),
             ExprKind::Bool(_) => Some(Type::Bool),
             ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
@@ -244,7 +245,24 @@ impl SurfaceResolver {
                     return Some(Type::Slice(Box::new(Type::U8)));
                 }
                 match callee.as_str() {
-                    "fmt.float_byte" | "slice.len" | "slice.load_i64" => return Some(Type::I64),
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "sat_sub" | "min"
+                    | "max"
+                        if !self.fn_sigs.contains_key(callee) =>
+                    {
+                        let [lhs, rhs] = args.as_slice() else {
+                            return None;
+                        };
+                        let first = if matches!(lhs.kind, ExprKind::Int(_)) {
+                            rhs
+                        } else {
+                            lhs
+                        };
+                        return self.infer_expr_ty(first, env).filter(Type::is_integer);
+                    }
+                    "bits_i64_to_u64" => return Some(Type::U64),
+                    "bits_u64_to_i64" | "fmt.float_byte" | "slice.len" | "slice.load_i64" => {
+                        return Some(Type::I64)
+                    }
                     "slice.load_u8" => return Some(Type::U8),
                     "slice.from_buf" => return Some(Type::Slice(Box::new(Type::U8))),
                     "slice.from_array" => {

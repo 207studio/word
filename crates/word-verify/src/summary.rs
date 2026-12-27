@@ -400,6 +400,15 @@ pub(crate) fn scan_stmts_loop_uaf_escape(
                     tainted.insert(name.clone());
                 }
             }
+            StmtKind::PlaceAssign { target, value } => {
+                if let Some(root) = place_root_var(target) {
+                    let (orig, t) = expr_loop_uaf_origins(value, freed_in_loop, origins, tainted);
+                    origins.entry(root.to_owned()).or_default().extend(orig);
+                    if t {
+                        tainted.insert(root.to_owned());
+                    }
+                }
+            }
             StmtKind::FieldAssign {
                 target,
                 fields,
@@ -987,6 +996,19 @@ impl<'a> RoSummaryCtx<'a> {
                         push_loop_field(ro_vars, ro_struct_fields, target, path);
                     }
                 }
+                StmtKind::PlaceAssign { target, value } => {
+                    self.scan_expr_call_ro_writes(target, ro_vars, ro_struct_fields);
+                    self.scan_expr_call_ro_writes(value, ro_vars, ro_struct_fields);
+                    if self.expr_is_ro_slice(value, ro_vars, ro_struct_fields)
+                        || !self
+                            .expr_ro_struct_fields(value, ro_vars, ro_struct_fields)
+                            .is_empty()
+                    {
+                        if let Some(root) = place_root_var(target) {
+                            ro_vars.insert(root.to_owned());
+                        }
+                    }
+                }
                 StmtKind::IndexAssign {
                     array,
                     index,
@@ -1352,6 +1374,17 @@ pub(crate) fn scan_stmts_loop_stack_taint(
                         format!("{}.{}", rel, sub)
                     };
                     push_loop_field(stack_vars, stack_fields, target, p);
+                }
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                scan_expr_loop_stack_calls(target, stack_vars, stack_fields);
+                scan_expr_loop_stack_calls(value, stack_vars, stack_fields);
+                if expr_is_loop_stack(value, stack_vars, stack_fields)
+                    || !expr_loop_stack_fields(value, stack_vars, stack_fields).is_empty()
+                {
+                    if let Some(root) = place_root_var(target) {
+                        stack_vars.insert(root.to_owned());
+                    }
                 }
             }
             StmtKind::IndexAssign {

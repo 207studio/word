@@ -148,7 +148,12 @@ pub(super) fn matching(scrutinee: &Expr, arms: &[MatchArm]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    format!("match {} {{ {cases} }}", scrutinee.to_source())
+    let mode = if arms.first().is_some_and(|a| a.inout) {
+        "inout "
+    } else {
+        ""
+    };
+    format!("match {mode}{} {{ {cases} }}", scrutinee.to_source())
 }
 
 fn binding(name: &str, ownership: Ownership, ty: &Type, refinement: &Option<Expr>) -> String {
@@ -192,6 +197,9 @@ fn statement(stmt: &StmtKind) -> String {
             matching(scrutinee, arms)
         ),
         StmtKind::Assign { name, value } => format!("{name} = {}", value.to_source()),
+        StmtKind::PlaceAssign { target, value } => {
+            format!("{} = {}", target.to_source(), value.to_source())
+        }
         StmtKind::FieldAssign {
             target,
             fields,

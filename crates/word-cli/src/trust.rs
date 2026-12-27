@@ -169,6 +169,7 @@ fn stmts_trap(stmts: &[Stmt]) -> bool {
         StmtKind::GhostLet { value, .. }
         | StmtKind::Assign { value, .. }
         | StmtKind::FieldAssign { value, .. } => expr_traps(value),
+        StmtKind::PlaceAssign { target, value } => expr_traps(target) || expr_traps(value),
         StmtKind::IndexAssign { index, value, .. } => expr_traps(index) || expr_traps(value),
         StmtKind::If {
             cond,
@@ -320,6 +321,9 @@ mod tests {
             "let x = 0; x = rt.trap();",
             "let a = [0; 2]; a[rt.trap()] = 1;",
             "let a = [0; 2]; a[0] = rt.trap();",
+            "grid[rt.trap()][0] = 1;",
+            "rows[0].cells[rt.trap()].n = 1;",
+            "rows[0].cells[1].n = rt.trap();",
             "ret rt.trap();",
             "ret 1 + rt.trap();",
             "ret -rt.trap();",

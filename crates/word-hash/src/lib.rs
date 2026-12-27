@@ -34,7 +34,7 @@ pub const SCHEMA_VERSION: &str = "word-v4.2";
 /// Domain separation tag for public ABI / contract digests.
 pub const DOMAIN_ABI_V2: &str = "WORD_ABI_V2";
 /// Domain separation tag for full proof-unit digests.
-pub const DOMAIN_PROOF_V2: &str = "WORD_PROOF_V2_VERIFIED_EXITS";
+pub const DOMAIN_PROOF_V2: &str = "WORD_PROOF_V2_SCOPED_BORROWS";
 
 #[cfg(test)]
 mod phase2_tests;

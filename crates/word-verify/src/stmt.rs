@@ -411,6 +411,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
             StmtKind::Assign { .. } => self.assign(f, stmt, st),
             StmtKind::FieldAssign { .. } => self.field_assign(f, stmt, st),
+            StmtKind::PlaceAssign { target, value } => self.place_assign(f, st, target, value),
             StmtKind::IndexAssign { .. } => self.index_assign(f, stmt, st),
             StmtKind::If { .. } => self.if_stmt(f, stmt, st, fn_ret_ty),
             StmtKind::Match { .. } => self.match_stmt(f, stmt, st, fn_ret_ty),

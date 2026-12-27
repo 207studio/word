@@ -95,7 +95,8 @@ impl<'a> Mirror<'a> {
     fn arms(&mut self, ast: &'a [MatchArm], hir: &'a [HirMatchArm]) -> Option<()> {
         (ast.len() == hir.len()).then_some(())?;
         for (a, h) in ast.iter().zip(hir) {
-            (a.binding.as_ref() == h.binding.as_ref().map(|b| &b.0)).then_some(())?;
+            (a.inout == h.inout && a.binding.as_ref() == h.binding.as_ref().map(|b| &b.0))
+                .then_some(())?;
             self.optional(a.pattern.as_ref(), h.pattern.as_ref())?;
             self.block(&a.body, &h.body)?;
         }
@@ -178,10 +179,13 @@ impl<'a> Mirror<'a> {
                 self.expr(body, hx)
             }
             (A::Int(x), H::Int(y)) => same(x == y),
-            (A::SpecInt(x), H::SpecInt(y)) => {
-                let (_, ty) = bound?;
-                same(x == y && ty == &h.ty)
-            }
+            (A::SpecInt(x), H::SpecInt(y)) => same(
+                x == y
+                    && match bound {
+                        Some((_, ty)) => ty == &h.ty,
+                        None => h.ty == HirTy::U64 && crate::typeck::wide_literal(x.0),
+                    },
+            ),
             (A::RefSubject(site), H::RefSubject(actual)) => {
                 let (expected, ty) = bound?;
                 same(
@@ -479,6 +483,16 @@ impl<'a> Mirror<'a> {
                 },
             ) => {
                 same(target == ht && fields == hf)?;
+                self.expr(value, hv)
+            }
+            (
+                A::PlaceAssign { target, value },
+                H::PlaceAssign {
+                    target: ht,
+                    value: hv,
+                },
+            ) => {
+                self.expr(target, ht)?;
                 self.expr(value, hv)
             }
             (
@@ -794,6 +808,7 @@ impl crate::HirProgram {
         for (d, h) in program.structs.iter().zip(&self.structs) {
             let fail = |span| mismatch(&d.crate_name, &d.name, span);
             if d.type_params != h.type_params
+                || d.view_fields != h.view_fields
                 || !d
                     .fields
                     .iter()
@@ -946,9 +961,11 @@ impl HirNodeIndex<'_> {
             }
         }
         let bindings_valid = |arms: &[HirMatchArm]| {
-            arms.iter()
-                .filter_map(|a| a.binding.as_ref())
-                .all(|(n, id, ty)| has_local(locals, *id, n) && valid(hir, ty))
+            arms.iter().all(|a| a.inout == arms[0].inout)
+                && arms
+                    .iter()
+                    .filter_map(|a| a.binding.as_ref())
+                    .all(|(n, id, ty)| has_local(locals, *id, n) && valid(hir, ty))
         };
         for &(_, e) in &self.exprs {
             let ok = match &e.kind {
@@ -977,7 +994,24 @@ impl HirNodeIndex<'_> {
                 return Err(mismatch(owner, name, e.span));
             }
         }
-        for &(_, s) in &self.stmts {
+        for &(a, s) in &self.stmts {
+            if let (
+                StmtKind::Let {
+                    ownership: written, ..
+                },
+                HirStmtKind::Let {
+                    ownership, value, ..
+                },
+            ) = (&a.kind, &s.kind)
+            {
+                if *ownership
+                    != value.binding_ownership(*written, |id| {
+                        hir.fn_by_def(id).map(|f| f.ret_ownership)
+                    })
+                {
+                    return Err(mismatch(owner, name, s.span));
+                }
+            }
             if let HirStmtKind::Let {
                 ty,
                 local,

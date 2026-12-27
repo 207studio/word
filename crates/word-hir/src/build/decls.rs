@@ -98,6 +98,7 @@ impl<'p> Env<'p> {
                     span: s.span,
                 };
                 HirStruct {
+                    view_fields: s.view_fields.clone(),
                     def,
                     name: s.name.clone(),
                     crate_name: s.crate_name.clone(),

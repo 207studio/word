@@ -54,6 +54,7 @@ pub(crate) fn constant(n: &str, ty: Type, value: Expr) -> ConstDecl {
 
 pub(crate) fn structure(n: &str, ty: Type, default: Expr) -> StructDecl {
     StructDecl {
+        view_fields: Vec::new(),
         is_pub: false,
         crate_name: String::new(),
         name: n.into(),
@@ -121,6 +122,7 @@ fn defaults_bind_module_consts_and_patterns_but_preserve_arm_locals() {
     let default = expr(ExprKind::MatchExpr {
         scrutinee: Box::new(var("ModeValue")),
         arms: vec![MatchArm {
+            inout: false,
             pattern: Some(var("ModeValue")),
             binding: None,
             body: vec![bind("N", var("N")), tail(var("N"))],
@@ -235,6 +237,7 @@ fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
             refinement: None,
             scrutinee: int(0),
             arms: vec![MatchArm {
+                inout: false,
                 pattern: None,
                 binding: None,
                 body: block.clone(),
@@ -247,6 +250,7 @@ fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
                 expr(ExprKind::MatchExpr {
                     scrutinee: Box::new(int(1)),
                     arms: vec![MatchArm {
+                        inout: false,
                         pattern: None,
                         binding: None,
                         body: block,
@@ -360,16 +364,19 @@ fn match_pattern_control_runs_only_after_earlier_arms_miss() {
         scrutinee: expr(ExprKind::Bool(false)),
         arms: vec![
             MatchArm {
+                inout: false,
                 pattern: Some(expr(ExprKind::Bool(false))),
                 binding: None,
                 body: vec![],
             },
             MatchArm {
+                inout: false,
                 pattern: Some(pattern),
                 binding: None,
                 body: vec![],
             },
             MatchArm {
+                inout: false,
                 pattern: None,
                 binding: None,
                 body: vec![],

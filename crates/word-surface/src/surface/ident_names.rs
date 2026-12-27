@@ -54,6 +54,7 @@ fn collect_ident_names_exprs<'e>(
 
 fn collect_ident_names_arms(arms: &[MatchArm], out: &mut HashSet<String>) {
     for MatchArm {
+        inout: _,
         pattern,
         binding,
         body,
@@ -236,6 +237,10 @@ fn collect_ident_names_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
             } => {
                 out.insert(target.clone());
                 out.extend(fields.iter().cloned());
+                collect_ident_names_expr(value, out);
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                collect_ident_names_expr(target, out);
                 collect_ident_names_expr(value, out);
             }
             StmtKind::IndexAssign {
@@ -427,6 +432,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         out.extend(states.iter().cloned());
     }
     for StructDecl {
+        view_fields: _,
         is_pub: _,
         crate_name: _,
         name,

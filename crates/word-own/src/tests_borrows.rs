@@ -293,7 +293,7 @@ fn assignment_through_a_view_is_rejected_and_through_inout_drops_the_old_value()
 }
 
 #[test]
-fn a_view_local_cannot_hold_a_droppable_place() {
+fn a_view_local_holds_a_droppable_place_without_moving_it() {
     expect(
         &run("fn f(p: Pair) {\n let view n = p.n\n}"),
         &[],
@@ -301,7 +301,7 @@ fn a_view_local_cannot_hold_a_droppable_place() {
     );
     expect(
         &run("fn f() {\n let a = make()\n let view v: Buf = a\n peek(a)\n}"),
-        &[("E_STACK_ESCAPE", 4, "view")],
+        &[],
         &["Buf"],
     );
 }
@@ -329,7 +329,7 @@ fn a_slice_of_a_local_owner_cannot_escape() {
         &run(&format!(
             "{TEXT} fn f() {{\n let t = mk()\n let s = slice.sub(t.data, 0, 1)\n}}"
         )),
-        &[("E_STACK_ESCAPE", 4, "")],
+        &[],
         &["Text"],
     );
 }
@@ -451,5 +451,64 @@ fn a_borrowed_slice_stays_owned_while_indexes_and_offsets_are_evaluated() {
         };
         expect(&run(&body("slice.len(t.data)")), &[], &["Text"]);
         expect(&run(&body("gulp(t)")), &[("E_USE_AFTER_MOVE", 4, "t")], &[]);
+    }
+}
+
+#[test]
+fn scoped_loans_lock_only_their_place_until_scope_exit() {
+    expect(&with_mutators("fn f(inout s: Pair) { if true { let inout a = s.left; let view b = s.right; mix(a, b); } two(s.left, s.right); }"), &[], &[]);
+    for body in [
+        "let view a = s.left; s.left = make();",
+        "let inout a = s.left; peek(s.left);",
+        "let inout a = s.left; let view b = a; a = make();",
+        "let view a = s.left; two(s.left, s.right);",
+        "let inout a = s.left; let inout b = s.left;",
+    ] {
+        let report = with_mutators(&format!("fn f(inout s: Pair) {{ {body} }}"));
+        assert!(
+            report.diags.iter().any(|d| d.code == "E_ALIAS_CONFLICT"),
+            "{body}: {:?}",
+            diags(&report)
+        );
+    }
+}
+
+#[test]
+fn local_slice_reborrows_retain_the_owner() {
+    let prefix = format!("{TEXT} fn bytes(view t: Text) -> Slice<u8> {{ ret t.data }}");
+    expect(
+        &run(&format!(
+            "{prefix} fn f(view t: Text) -> Slice<u8> {{ let s = bytes(t); let v = s; ret v }}"
+        )),
+        &[],
+        &[],
+    );
+    for body in [
+        "let s = bytes(t); let v = s; ret v",
+        "let s = bytes(t); t = mk(); ret slice.from_str(\"\")",
+        "let s = bytes(t); let xs = [s]; ret slice.from_str(\"\")",
+        "let view a = t; let other = t; ret slice.from_str(\"\")",
+    ] {
+        let report = run(&format!(
+            "{prefix} fn f() -> Slice<u8> {{ let t = mk(); {body} }}"
+        ));
+        assert!(
+            report
+                .diags
+                .iter()
+                .any(|d| matches!(d.code, "E_STACK_ESCAPE" | "E_ALIAS_CONFLICT")),
+            "{body}: {:?}",
+            diags(&report)
+        );
+    }
+}
+
+#[test]
+fn match_inout_lends_the_payload_without_cleanup_or_move() {
+    let report = run("fn f(inout m: Msg) { match inout m { Msg::Data(b) => { peek(b); } Msg::Empty => { m = Msg::Data(make()); } } }");
+    expect(&report, &[], &["Msg"]);
+    for body in ["take(b)", "m = Msg::Empty"] {
+        let report = run(&format!("fn f(inout m: Msg) {{ match inout m {{ Msg::Data(b) => {{ {body} }} Msg::Empty => {{}} }} }}"));
+        assert!(!report.diags.is_empty(), "{body}");
     }
 }

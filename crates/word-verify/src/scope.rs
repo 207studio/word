@@ -110,6 +110,10 @@ impl Scopes<'_> {
                 self.expr(value);
                 self.name(target, s.span);
             }
+            StmtKind::PlaceAssign { target, value } => {
+                self.expr(target);
+                self.expr(value);
+            }
             StmtKind::IndexAssign {
                 array,
                 index,

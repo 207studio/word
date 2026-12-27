@@ -304,7 +304,11 @@ fn stmts_call_other_generic_or_container(stmts: &[Stmt], v: &UnitCx<'_, '_>) -> 
         StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
             expr_calls_generic_or_container(value, v)
         }
-        StmtKind::IndexAssign { index, value, .. } => {
+        StmtKind::PlaceAssign {
+            target: index,
+            value,
+        }
+        | StmtKind::IndexAssign { index, value, .. } => {
             expr_calls_generic_or_container(index, v) || expr_calls_generic_or_container(value, v)
         }
         StmtKind::If {

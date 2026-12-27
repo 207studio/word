@@ -11,6 +11,7 @@ fn span() -> Span {
 
 fn strukt(name: &str, fields: Vec<Type>) -> StructDecl {
     StructDecl {
+        view_fields: Vec::new(),
         is_pub: false,
         crate_name: "pkg".into(),
         name: name.into(),

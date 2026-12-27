@@ -958,3 +958,24 @@ fn projection_bodies_and_nested_definitions_are_proof_reads() {
         nested.dependencies,
     ]);
 }
+
+#[test]
+fn borrowed_fields_inout_patterns_and_nested_writes_change_identity() {
+    let src = "pub struct Record { bytes: Slice<u8> }
+        pub fn main(view record: Record) -> i64 { ret record.bytes.len; }";
+    let borrowed = src.replace("bytes: Slice", "bytes: view Slice");
+    assert_ne!(unit(src), unit(&borrowed));
+    assert_ne!(abi(src), abi(&borrowed));
+    let src = "enum E { A(i64), B }
+        fn main(inout slot: E) { match slot { E::A(x) => { } E::B => { } } }";
+    assert_ne!(
+        unit(src),
+        unit(&src.replace("match slot", "match inout slot"))
+    );
+    let src = "fn main(inout a: [[i64; 2]; 2]) { a[0][1] = 4; }";
+    assert_all_distinct(&[
+        unit(src),
+        unit(&src.replace("[0][1]", "[1][0]")),
+        unit(&src.replace("= 4", "= 5")),
+    ]);
+}

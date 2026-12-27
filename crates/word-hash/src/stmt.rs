@@ -60,6 +60,9 @@ pub(crate) fn hash_stmt(
             walk_expr(h, scrutinee, env, refs);
             h.write_u64(arms.len() as u64);
             for arm in arms {
+                if arm.inout {
+                    h.write_tag("arm:inout");
+                }
                 if let Some(p) = &arm.pattern {
                     h.write_bool(true);
                     walk_expr(h, p, env, refs);
@@ -108,6 +111,11 @@ pub(crate) fn hash_stmt(
             }
             walk_expr(h, value, env, refs);
         }
+        StmtKind::PlaceAssign { target, value } => {
+            h.write_tag("stmt:place_assign");
+            walk_expr(h, target, env, refs);
+            walk_expr(h, value, env, refs);
+        }
         StmtKind::IndexAssign {
             fields,
             array,
@@ -148,6 +156,9 @@ pub(crate) fn hash_stmt(
             walk_expr(h, scrutinee, env, refs);
             h.write_u64(arms.len() as u64);
             for arm in arms {
+                if arm.inout {
+                    h.write_tag("arm:inout");
+                }
                 if let Some(p) = &arm.pattern {
                     h.write_bool(true);
                     walk_expr(h, p, env, refs);

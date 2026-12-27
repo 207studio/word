@@ -18,8 +18,9 @@ use crate::lower_drop::{
 use crate::lower_ext::{check_projection_positions, fn_ret_ty, lower_trampoline};
 use crate::lower_float::lower_decimal;
 use word_ir::ir::{
-    BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrModule, IrParam,
-    IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId, Terminator, ValueId,
+    BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrExtern, IrFunc, IrLiteral,
+    IrModule, IrParam, IrRetTy, IrType, IrUnOp, MemWidth, SlotId, StackSlot, StrId, Terminator,
+    ValueId,
 };
 use word_ir::layout::{
     build_enum_map, build_scalar_enum_map, eval_program_consts, ir_type_of, mem_width_of,
@@ -354,8 +355,8 @@ pub(crate) struct ModuleLowerCtx {
     pub(crate) consts: ConstEnv,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, i64>>,
     pub(crate) fn_index: BTreeMap<String, FuncId>,
-    pub(crate) strings: Vec<String>,
-    pub(crate) string_map: BTreeMap<String, StrId>,
+    pub(crate) strings: Vec<IrLiteral>,
+    pub(crate) string_map: BTreeMap<IrLiteral, StrId>,
     pub(crate) drops: DropInfo,
     pub(crate) drop_fns: BTreeMap<String, (FuncId, String)>,
     pub(crate) ir_externs: BTreeMap<String, IrExtern>,
@@ -379,10 +380,10 @@ impl ModuleLowerCtx {
         id
     }
 
-    fn intern_string(&mut self, s: &str) -> StrId {
-        let id = *self.string_map.entry(s.to_owned()).or_insert_with(|| {
+    fn intern_literal(&mut self, s: IrLiteral) -> StrId {
+        let id = *self.string_map.entry(s.clone()).or_insert_with(|| {
             let id = StrId(self.strings.len() as u32);
-            self.strings.push(s.to_owned());
+            self.strings.push(s);
             id
         });
         if self.recording {
@@ -399,22 +400,34 @@ pub(crate) enum Place {
     Ptr(ValueId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BorrowOrigin {
+    Local,
+    Parameter,
+    Reborrow,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Binding {
+    pub(crate) origin: BorrowOrigin,
     pub(crate) place: Place,
     pub(crate) ty: Type,
-    /// `view`/`inout` borrow: the value can never be moved out through it.
-    pub(crate) borrowed: bool,
+    pub(crate) ownership: Ownership,
     /// Index into `FnLowerCtx::droppables` when this binding owns a droppable value.
     pub(crate) drop: Option<usize>,
 }
 
 impl Binding {
-    pub(crate) fn new(place: Place, ty: Type, borrowed: bool) -> Self {
+    pub(crate) fn borrowed(&self) -> bool {
+        matches!(self.ownership, Ownership::View | Ownership::Inout)
+    }
+
+    pub(crate) fn new(place: Place, ty: Type, ownership: Ownership) -> Self {
         Self {
             place,
             ty,
-            borrowed,
+            ownership,
+            origin: BorrowOrigin::Local,
             drop: None,
         }
     }
@@ -459,7 +472,6 @@ pub(crate) struct FnLowerCtx<'a> {
     pub(crate) writebacks: Vec<(ValueId, SlotId)>,
     pub(crate) ret_ownership: Ownership,
     pub(crate) may_diverge: bool,
-    pub(crate) borrow_roots: BTreeSet<ValueId>,
 }
 
 pub(crate) fn ir_ret_ty(layouts: &TypeLayouts, ty: &Type) -> Result<IrRetTy, String> {
@@ -621,7 +633,6 @@ impl<'a> FnLowerCtx<'a> {
             writebacks: Vec::new(),
             ret_ownership: Ownership::Copy,
             may_diverge: false,
-            borrow_roots: BTreeSet::new(),
         }
     }
 
@@ -684,7 +695,7 @@ impl<'a> FnLowerCtx<'a> {
             let addr = self.emit_slot_addr(slot);
             self.emit_store(addr, 0, ptr, MemWidth::I64);
             self.emit_store(addr, 8, len, MemWidth::I64);
-            Binding::new(Place::Slot(slot), p.ty.clone(), borrowed)
+            Binding::new(Place::Slot(slot), p.ty.clone(), p.ownership)
         } else if matches!(p.ty, Type::Slice(_)) || self.mod_ctx.layouts.is_aggregate_type(&p.ty) {
             if f.is_extern_c && !borrowed {
                 return Err(ffi_by_value());
@@ -702,7 +713,7 @@ impl<'a> FnLowerCtx<'a> {
             } else {
                 ptr
             };
-            Binding::new(Place::Ptr(local), p.ty.clone(), borrowed)
+            Binding::new(Place::Ptr(local), p.ty.clone(), p.ownership)
         } else if scalar_by_ref(p.ownership, f.is_extern_c) {
             let ptr = self.alloc_val(IrType::Ptr);
             self.params.push(IrParam::Scalar {
@@ -719,9 +730,9 @@ impl<'a> FnLowerCtx<'a> {
                 if p.ownership == Ownership::Inout {
                     self.writebacks.push((ptr, slot));
                 }
-                Binding::new(Place::Slot(slot), p.ty.clone(), true)
+                Binding::new(Place::Slot(slot), p.ty.clone(), p.ownership)
             } else {
-                Binding::new(Place::Ptr(ptr), p.ty.clone(), true)
+                Binding::new(Place::Ptr(ptr), p.ty.clone(), p.ownership)
             }
         } else {
             let ir_ty = ir_type_of(&p.ty);
@@ -741,12 +752,12 @@ impl<'a> FnLowerCtx<'a> {
                 val
             };
             self.emit_store(addr, 0, stored, mem_width_of(&p.ty));
-            Binding::new(Place::Slot(slot), p.ty.clone(), borrowed)
+            Binding::new(Place::Slot(slot), p.ty.clone(), p.ownership)
         };
-        if let (true, Place::Ptr(ptr)) = (borrowed, binding.place) {
-            self.borrow_roots.insert(ptr);
-        }
         let mut binding = binding;
+        if borrowed && matches!(binding.place, Place::Ptr(_)) {
+            binding.origin = BorrowOrigin::Parameter;
+        }
         if droppable {
             binding.drop = Some(self.register_owned(
                 binding.place,
@@ -837,7 +848,10 @@ impl<'a> FnLowerCtx<'a> {
     pub(crate) fn var_addr(&mut self, name: &str) -> Result<ValueId, String> {
         match self.vars.get(name).map(|b| b.place) {
             Some(place) => Ok(self.place_addr(place)),
-            None => Err(format!("lower: unknown variable '{}'", name)),
+            None => match self.mod_ctx.consts.arrays.get(name).cloned() {
+                Some(data) => Ok(self.emit_literal_ptr(data)),
+                None => Err(format!("lower: unknown variable '{}'", name)),
+            },
         }
     }
 }

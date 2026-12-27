@@ -352,10 +352,7 @@ fn borrows_cannot_be_returned_or_stored() {
         "struct S { d: Slice<u8> } drop S(self) {} fn f(own s: S) -> Slice<u8> { ret s.d }",
         "E_STACK_ESCAPE",
     );
-    rejects(
-        "struct S { d: Slice<u8> } drop S(self) {} fn g(view s: S) -> Slice<u8> { ret slice.from_str(\"a\") } fn f(view s: S) { let d = g(s) }",
-        "E_STACK_ESCAPE",
-    );
+    ok("struct S { d: Slice<u8> } drop S(self) {} fn g(view s: S) -> Slice<u8> { ret slice.from_str(\"a\") } fn f(view s: S) { let d = g(s) }");
     ok("struct S { d: Slice<u8> } drop S(self) {} fn f(view s: S) -> i64 { ret slice.len(s.d) }");
 }
 
@@ -1230,4 +1227,63 @@ fn nested_range_reads_survive_havoc_but_never_justify_unproved_writebacks() {
         "struct S { x: i64{0..5} } fn invalid(inout a: [S; 2]) { a[0].missing = 1 }",
         "E_UNKNOWN_FIELD",
     );
+}
+
+#[test]
+fn phase_b_nested_writes_check_each_index_and_range() {
+    let prefix = "struct Cell { n: i64{0..4} } struct Row { cells: [Cell; 3] }";
+    ok(&format!(
+        "{prefix} fn f(inout rows: [Row; 2]) {{ rows[1].cells[2].n = 3 }}"
+    ));
+    for target in ["rows[2].cells[1]", "rows[0].cells[3]"] {
+        rejects(
+            &format!("{prefix} fn f(inout rows: [Row; 2]) {{ {target}.n = 3 }}"),
+            "E_BOUNDS_UNPROVEN",
+        );
+    }
+    rejects(
+        &format!("{prefix} fn f(inout rows: [Row; 2]) {{ rows[0].cells[1].n = 4 }}"),
+        "E_RANGE_WRITE",
+    );
+    rejects(
+        &format!("{prefix} fn f(view rows: [Row; 2]) {{ rows[0].cells[1].n = 3 }}"),
+        "E_VIEW_MUTATE",
+    );
+}
+
+#[test]
+fn phase_b_wide_literals_and_const_table() {
+    ok("const TABLE: [u64; 2] = [0, 18446744073709551615] fn f() -> i64 ens ret == -1 { ret bits_u64_to_i64(TABLE[1]) }");
+    ok("fn f() -> u64 { ret 18446744073709551615 }");
+    ok("fn f(x: i64) -> i64 ens ret == x { ret bits_u64_to_i64(bits_i64_to_u64(x)) }");
+    rejects("const TABLE: [u8; 1] = [256] fn f() {}", "E_TYPE_MISMATCH");
+    rejects(
+        "fn f(x: i64) -> i64 { ret bits_u64_to_i64(x) }",
+        "E_TYPE_MISMATCH",
+    );
+    let invalid = tokenize("fn f() -> i64 { ret 18446744073709551615 }").expect("tokenize");
+    assert!(Parser::new(invalid).parse_program().is_err());
+    rejects(
+        "const LUT: [i64; 2] = [4, 9] fn f() { LUT[0] = 1 }",
+        "E_VIEW_MUTATE",
+    );
+}
+
+#[test]
+fn phase_b_lexer_loans_and_parameter_projections() {
+    let prefix =
+        "struct Lexer { input: view Slice<u8>, pos: i64 } fn advance(inout l: Lexer) { l.pos = 1 }";
+    ok(&format!("{prefix} fn f(view s: Slice<u8>) -> i64 {{ let l = Lexer {{ input: s, pos: 0 }}; advance(l); ret l.pos }}"));
+    rejects(&format!("{prefix} fn f(view s: Slice<u8>) -> Lexer {{ let l = Lexer {{ input: s, pos: 0 }}; ret l }}"),"E_STACK_ESCAPE");
+    rejects(
+        &format!("{prefix} fn f(inout l: Lexer) {{ l.input = slice.from_str(\"x\") }}"),
+        "E_VIEW_MUTATE",
+    );
+    ok("struct P { n: i64 } fn f(view p: P) -> view i64 { let view x = p.n; ret x }");
+    rejects(
+        "struct P { n: i64 } fn f() -> view i64 { let p = P { n: 0 }; let view x = p.n; ret x }",
+        "E_STACK_ESCAPE",
+    );
+    rejects("struct P { n: i64 } fn proj(inout p: P) -> inout i64 { ret p.n } fn f() -> i64 ens ret == 0 { let p = P { n: 0 }; if true { let inout x = proj(p); x = 7; } ret p.n }","E_POSTCOND_FAIL");
+    ok("fn f() { let a = 3; if true { let inout x = a; x = 8; } }");
 }

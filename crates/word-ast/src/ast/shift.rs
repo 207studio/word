@@ -15,6 +15,7 @@ fn operand_type(mut expr: &Expr, lookup: &impl Fn(&str) -> Option<Type>) -> Opti
     }
     let mut ty = match &expr.kind {
         ExprKind::Var(name) => lookup(name).filter(Type::is_integer),
+        ExprKind::SpecInt(_) => Some(Type::U64),
         ExprKind::Cast(_, ty) if ty.is_integer() => Some(ty.clone()),
         ExprKind::UnOp(UnOp::Neg, inner) => operand_type(inner, lookup).map(promoted),
         _ => None,

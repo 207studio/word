@@ -9,7 +9,7 @@ fn base(name: &str) -> &str {
 
 fn numeric_literal(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_) | ExprKind::Float(_) => true,
+        ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::Float(_) => true,
         ExprKind::UnOp(UnOp::Neg, inner) => numeric_literal(inner),
         ExprKind::BinOp(_, l, r) => numeric_literal(l) && numeric_literal(r),
         ExprKind::Call { args, .. } => !args.is_empty() && args.iter().all(numeric_literal),

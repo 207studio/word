@@ -294,9 +294,13 @@ fn containers_verify_from_another_crate() {
 }
 
 #[test]
-fn projections_cannot_be_stored_anywhere() {
+fn projections_are_scoped_and_cannot_be_stored_in_containers() {
+    app_ok(&in_main("let x = vec_at(v, 0); let n = peek(x);"));
+    app_rejects(
+        &in_main("let x = vec_at(v, 0); vec_push(v, item()); let n = peek(x);"),
+        "E_ALIAS_CONFLICT",
+    );
     let cases = [
-        "let x = vec_at(v, 0);",
         "let x = 0; x = vec_at(v, 0).a; let y = item(); y = vec_at(v, 0);",
         "let y = item(); vec_push(v, vec_at(w, 0));",
         "vec_at(v, 0);",
@@ -349,7 +353,7 @@ fn projection_definitions_only_borrow_from_borrowed_parameters() {
         "struct P { x: i64 } fn p(view s: P) -> view i64 { let t = P { x: 1 }; ret t.x }",
         "struct P { x: i64 } fn p(view s: P) -> view i64 { let s = P { x: 1 }; ret s.x }",
         "struct P { x: i64 } fn p(view s: P) -> inout i64 { ret s.x }",
-        "struct P { x: i64 } fn p(inout s: P) -> inout i64 { ret s.x }",
+        "struct P { x: i64{0..8} } fn p(inout s: P) -> inout i64 { ret s.x }",
         "struct P { x: u8 } fn p(view s: P) -> view i64 { ret s.x }",
         "struct P { x: i64 } fn mk() -> P { ret P { x: 1 } } fn p(view s: P) -> view i64 { ret mk().x }",
         "fn p(view v: Vec<Item>) -> inout Item eff { mem, raw_mem } req v.len > 0 { ret vec_at_mut(v, 0) }",
@@ -370,6 +374,7 @@ fn projection_definitions_only_borrow_from_borrowed_parameters() {
     app_ok(&format!(
         "struct P {{ x: i64, q: i64 }}
         fn field(view s: P) -> view i64 {{ ret s.x }}
+        fn field_mut(inout s: P) -> inout i64 {{ ret s.x }}
         fn first(view v: Vec<Item>) -> view Item req v.len > 0 {FX} {{ ret vec_at(v, 0) }}
         fn first_mut(inout v: Vec<Item>) -> inout Item req v.len > 0 {FX} {{ ret vec_at_mut(v, 0) }}
         fn show(view n: i64) {{}}
@@ -445,9 +450,12 @@ fn projection_preconditions_and_element_facts() {
         ),
         "E_DIV_BY_ZERO",
     );
+    app_ok(&format!("fn get(view s: Slice<i64>) {{}} fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); get(s); }}"));
     app_rejects(
-        &format!("fn get(view s: Slice<i64>) {{}} fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); }}"),
-        "E_STACK_ESCAPE",
+        &format!(
+            "fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); vec_push(v, 2); }}"
+        ),
+        "E_ALIAS_CONFLICT",
     );
     app_rejects(
         &format!("fn f(own v: Vec<i64>) -> Slice<i64> {FX} {{ ret vec_as_slice(v) }}"),
@@ -740,8 +748,11 @@ fn borrows_through_projections_cannot_outlive_their_owner() {
     let shared = "struct S { n: i64 } drop S(self) {} struct B { a: S, b: i64 } drop B(self) {}
         fn text(view s: S) -> Slice<u8> { ret slice.from_str(\"a\") }
         fn at(view b: B) -> view S { ret b.a }";
+    ok(&format!(
+        "{shared} fn f(own b: B) {{ let x = text(at(b)); }}"
+    ));
     rejects(
-        &format!("{shared} fn f(own b: B) {{ let x = text(at(b)); }}"),
+        &format!("{shared} fn f(own b: B) -> Slice<u8> {{ let x = text(at(b)); ret x }}"),
         "E_STACK_ESCAPE",
     );
     rejects(
@@ -914,4 +925,9 @@ fn inferred_countdown_projects_an_opaque_field_through_a_public_model() {
         "fn drain(inout v: Vec<i64>) {FX} ens v.len == 0 {{ while v.buf.init > 0 {{ let item = vec_pop_last(v) }} }} fn use_it() {FX} {{ let v = vec_new::<i64>(); drain(v) }}"
     ));
     check_ok(&program, &src);
+}
+
+#[test]
+fn phase_b_tuple_payload_writeback() {
+    ok("enum E { Pair(i64, i64), Empty } fn bump(inout e: E) { match inout e { E::Pair(x,y) => { x = 8; y = 7; } E::Empty => { e = E::Pair(1,2); } } }");
 }

@@ -99,6 +99,10 @@ pub(crate) fn element(ty: &HirTy) -> Option<&HirTy> {
     }
 }
 
+pub(crate) fn wide_literal(value: i128) -> bool {
+    value > i128::from(i64::MAX) && value <= i128::from(u64::MAX)
+}
+
 pub(crate) fn int_literal(value: i64, expected: Option<&HirTy>) -> HirTy {
     let Some(want) = expected.filter(|t| is_numeric(t)) else {
         return HirTy::I64;

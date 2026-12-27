@@ -23,6 +23,7 @@ struct Val {
     owns: bool,
     replaces: bool,
     source: Option<usize>,
+    writeback: Option<(usize, String)>,
 }
 
 impl Val {
@@ -216,6 +217,7 @@ struct Flow<'t, 'a> {
     unit: Option<Type>,
     asked: BTreeSet<String>,
     params: usize,
+    projection: bool,
     ids: Ids,
     loops: Vec<Loop>,
     heads: HashMap<*const Stmt, State>,
@@ -329,6 +331,11 @@ fn assigned_names(stmts: &[Stmt], out: &mut BTreeSet<String>) {
                 StmtKind::LetMatch { name, arms, .. } => {
                     out.insert(name.clone());
                     stack.extend(arms.iter().map(|a| a.body.as_slice()));
+                }
+                StmtKind::PlaceAssign { target, .. } => {
+                    if let Some(root) = root_var(target) {
+                        out.insert(root.into());
+                    }
                 }
                 StmtKind::FieldAssign { target, .. } => {
                     out.insert(target.clone());
@@ -1128,6 +1135,14 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn drop_from(&mut self, depth: usize, span: Span) {
         for i in (depth..self.st.vars.len()).rev() {
             let (name, v) = &self.st.vars[i];
+            if let Some((root, rel)) = &v.writeback {
+                let value = v.clone();
+                let path = rel.clone();
+                let dst = self.st.var(*root);
+                write(&mut dst.prov, &path, &value.prov, is_exact(&path));
+                dst.borrows(&value);
+                continue;
+            }
             if v.owns && !v.prov.is_empty() {
                 if let Some(ty) = v.ty.clone() {
                     let what = if name.is_empty() {
@@ -1253,6 +1268,7 @@ pub fn analyze(
         unit: f.params.first().filter(|_| unit).map(|p| p.ty.clone()),
         asked: BTreeSet::new(),
         params: f.params.len(),
+        projection: f.ret_ownership != Ownership::Copy,
         ids: Ids::new(),
         loops: Vec::new(),
         heads: HashMap::new(),

@@ -211,6 +211,9 @@ impl<'t, 'a> Flow<'t, 'a> {
             if self.contains_slice(sig.ret_ty) {
                 out.borrow = all.borrow;
                 out.borrow.extend(ptr);
+            } else if sig.projection != Ownership::Copy {
+                out.borrow = out.ptr();
+                out.borrow.remove(&ZERO);
             }
             if !holds_pointer(out.ty.as_ref()) {
                 out.prov.clear();
@@ -483,7 +486,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             v.ty = Some(declared.clone());
         }
         self.renamed(name, None);
-        let borrowed = matches!(ownership, Ownership::View | Ownership::Inout) && !v.temp;
+        let borrowed = matches!(ownership, Ownership::View | Ownership::Inout);
         v.owns = !borrowed && self.needs_drop(v.ty.as_ref());
         v.replaces = ownership != Ownership::View;
         v.temp = false;

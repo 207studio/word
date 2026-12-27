@@ -104,6 +104,25 @@ The C header names tuple fields `_0`, `_1` and so on in declaration order. A mul
 
 An untagged parameter of a copyable array, struct or enum type holds a local copy. Writing a field or element changes that copy. Use [`inout`](crates/word-cli/tests/fixtures/aggregate_copy.word) to update the caller's binding. Copying a slice descriptor still refers to the same elements.
 
+### Scoped borrows and in-place updates
+
+Use `let view name = place` to share a value and `let inout name = place` to borrow it exclusively. A call that returns a projection can supply the mode, as in `let path = argv.at(1)`. The borrow lasts until the enclosing block ends. Keep the owner in place during that block. A shared borrow allows other reads, while an exclusive borrow directs both reads and writes through the new name.
+
+The [tokenizer](examples/stage97_tokenizer.word) stores a string's bytes in a local `Lexer` and advances its cursor without copying the input. The field stays read-only even when the lexer is passed by `inout`. A value containing a scoped view must stay within its owner's lifetime.
+
+```word
+struct Lexer {
+    src: view Slice<u8>,
+    pos: i64
+}
+```
+
+Use `match inout tree` to modify the active enum payload in place. The [binary search tree](examples/stage97_bst.word) descends through `Option<Box<Node>>` by borrowing each child. It checks the number and order of the keys after insertion.
+
+The [grouping example](examples/stage97_group_by.word) chains `map` and `filter`, then visits elements with `for value in values`. `HashMap.update` inserts the supplied default for a missing key and calls the static callback on the stored value. The callback can append to a bucket without removing it from the table. Use `map_val_at_mut` for a scoped mutable projection when you already have a valid entry index.
+
+For a `String` named `s`, `io.println(s)` prints the contents. Both `s + other` and `s + "!"` produce an owned string and leave the inputs available.
+
 ### Propagating an early return
 
 Use `?` to unpack `Some` or `Ok`. A `None` or `Err` returns from the enclosing function immediately. The success type can change across the function boundary. For `Result`, the error type must match exactly.
@@ -123,6 +142,8 @@ Use the declarations from `std_core` or matching single-file declarations of `Op
 For a different error type, convert the error explicitly with `input.map_err(|e| AppErr::Io(e))?`. The static `FnOnce` callback runs only for `Err`. An owned `Ok` payload moves through unchanged. See [the JSON and path pipeline](examples/pipeline_test.word).
 
 ### Integer ranges
+
+An expression typed as `u64` accepts integer literals through `18446744073709551615`. Use `bits_i64_to_u64` and `bits_u64_to_i64` to reinterpret the same 64 bits. For example, `bits_i64_to_u64(-1)` has all bits set. The [value examples](examples/stage97_values.word) also show a fixed lookup table declared with `const` and nested writes such as `grid.cells[index].lanes[lane] = LUT[index * 2 + lane]`. Every index requires a bounds proof.
 
 The [right shift operator](crates/word-cli/tests/fixtures/typed_shifts.word) preserves the left operand's integer type. Signed shifts extend the sign bit, so `-9 >> 1` gives `-5`. Unsigned shifts fill with zeros. The shift count must be nonnegative and smaller than the operand's bit width.
 

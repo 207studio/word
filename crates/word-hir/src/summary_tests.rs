@@ -881,3 +881,25 @@ fn direct_and_indirect_stores_have_distinct_destinations() {
     let nested = src.replace("mem.store_i64(dst,", "mem.store_i64(mem.load_i64(dst, 0),");
     assert_eq!(frees(&nested, "check"), [0]);
 }
+
+#[test]
+fn scoped_mutation_sources_follow_projections_and_end_at_the_arm() {
+    let src = "enum Slot { Some(i64), None }
+        struct Grid { data: [[i64; 1]; 2] }
+        fn project(inout x: Grid) -> inout i64 { ret x.data[0][0]; }
+        fn change(inout x: i64) { x = 1; }
+        fn update(inout a: Slot, inout b: Grid, inout c: Grid, inout d: Grid) {
+            match inout a {
+                Slot::Some(x) => { let inout y = x; change(y); }
+                Slot::None => {}
+            }
+            if true { let inout y = c; }
+            let y = project(b);
+            change(y);
+            d.data[1][0] = 2;
+        }";
+    assert_eq!(
+        summary(src, "update").mutates_params,
+        BTreeSet::from([0, 1, 3])
+    );
+}

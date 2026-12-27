@@ -68,7 +68,11 @@ impl PubItem<'_> {
                 | StmtKind::Expr(value) => {
                     self.check_expr(value, bound_locals, err_span)?;
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.check_expr(index, bound_locals, err_span)?;
                     self.check_expr(value, bound_locals, err_span)?;
                 }

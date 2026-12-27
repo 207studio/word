@@ -263,6 +263,22 @@ pub fn string_clone(view s: String) -> String
     ret string_from_str(string_as_slice(s));
 }
 
+pub fn string_concat_bytes(view a: String, view b: Slice<u8>) -> String
+    ens ret.len == a.len + slice.len(b)
+    eff { mem }
+{
+    let joined = string_clone(a);
+    string_push_str(joined, b);
+    ret joined;
+}
+
+pub fn string_concat(view a: String, view b: String) -> String
+    ens ret.len == a.len + b.len
+    eff { mem }
+{
+    ret string_concat_bytes(a, string_as_slice(b));
+}
+
 pub fn string_push_i64(inout s: String, x: i64)
     ens s.len >= old(s.len) + 1 && s.len <= old(s.len) + 20
     eff { mem }
@@ -543,6 +559,12 @@ pub fn map_val_at<K, V>(view m: HashMap<K, V>, i: i64{0..m.len}) -> view V
     eff { mem }
 {
     ret tablebuf_val(m.table, i);
+}
+
+pub fn map_val_at_mut<K, V>(inout m: HashMap<K, V>, i: i64{0..m.len}) -> inout V
+    eff { mem }
+{
+    ret tablebuf_val_mut(m.table, i);
 }
 
 fn map_tag(h: i64) -> i64{128..=255}
@@ -833,6 +855,13 @@ pub fn map_get_or_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own 
     if i >= 0 { ret i; }
     map_grow_and_append(m, h, k, fallback);
     ret m.table.init - 1;
+}
+
+pub fn map_update<K: Hash + Eq, V, F: FnMut(inout V) -> () eff { mem }>(inout m: HashMap<K, V>, own k: K, own fallback: V, update: F)
+    eff { mem }
+{
+    let i = map_get_or_insert(m, k, fallback);
+    update(map_val_at_mut(m, i));
 }
 
 pub fn map_find_i64<V>(view m: HashMap<i64, V>, k: i64) -> i64{-1..m.len}
@@ -1312,6 +1341,12 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         ret map_get_or_insert(self, k, fallback);
     }
 
+    pub fn update<F: FnMut(inout V) -> () eff { mem }>(inout self, own k: K, own fallback: V, update: F)
+        eff { mem }
+    {
+        map_update(self, k, fallback, update);
+    }
+
     pub fn find(view self, view k: K) -> i64{-1..self.len}
         eff { mem }
     {
@@ -1545,6 +1580,7 @@ fn verify_instances() eff { mem } {
 
     let ints: HashMap<i64, i64> = map_new::<i64, i64>();
     let f: Option<i64> = map_insert_i64(ints, 1, 2);
+    ints.update(1, 0, |inout count| { count = wrapping_add(count, 1); });
     let g: Option<i64> = map_get_i64(ints, 1);
     let replaced: Option<i64> = ints.insert_i64(1, 3);
     let found: Option<i64> = ints.get_i64(1);

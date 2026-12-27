@@ -119,6 +119,10 @@ impl Input {
                 self.bytes.push(0);
                 self.bytes.extend(n.to_le_bytes());
             }
+            U64(n) => {
+                self.bytes.push(18);
+                self.bytes.extend(n.to_le_bytes());
+            }
             Float(n) => {
                 self.bytes.push(1);
                 self.bytes.extend(n.to_le_bytes());
@@ -287,6 +291,10 @@ impl Input {
                     self.bytes.push(2);
                     self.text(name);
                 }
+                PlaceAssign { target, .. } => {
+                    self.bytes.push(16);
+                    self.expr(target, Some(types));
+                }
                 FieldAssign { target, fields, .. } => {
                     self.bytes.push(3);
                     self.text(target);
@@ -348,6 +356,7 @@ impl Input {
             match &stmt.kind {
                 Let { value, .. }
                 | Assign { value, .. }
+                | PlaceAssign { value, .. }
                 | FieldAssign { value, .. }
                 | IndexAssign { value, .. } => {
                     self.bytes.push(14);
@@ -362,6 +371,7 @@ impl Input {
                     self.len(arms.len());
                     let hir = types.arms(stmt).ok();
                     for (i, arm) in arms.iter().enumerate() {
+                        self.bytes.push(arm.inout as u8);
                         self.edges.insert(index.at(&arm.path), scrutinee.span);
                         let binding = hir.and_then(|a| a.get(i)).and_then(|a| types.binding(a));
                         self.bytes.push(binding.is_some() as u8);
@@ -490,6 +500,10 @@ impl Session<'_> {
             } else if let Some(v) = consts.floats.get(name) {
                 input.bytes.push(3);
                 input.bytes.extend(v.to_le_bytes());
+            } else if let Some(data) = consts.arrays.get(name) {
+                input.bytes.push(4);
+                input.len(data.as_bytes().len());
+                input.bytes.extend(data.as_bytes());
             } else {
                 input.unsupported = true;
             }
@@ -500,6 +514,7 @@ impl Session<'_> {
         for s in structs {
             input.text(&s.name);
             input.text(&s.crate_name);
+            input.strings(&s.view_fields);
             input.len(s.fields.len());
             for (name, ty) in &s.fields {
                 input.text(name);
@@ -541,7 +556,7 @@ impl Session<'_> {
             cache.digest(
                 LOWER,
                 &[
-                    b"layout",
+                    b"layout-v2",
                     cache.target().as_bytes(),
                     &[origins.enabled as u8],
                     &input.bytes,

@@ -28,7 +28,12 @@ pub fn format_module(module: &IrModule) -> String {
         }
         for (i, s) in module.strings.iter().enumerate() {
             let _ = write!(out, "str @s{} = \"", i);
-            write_escaped(&mut out, s);
+            for chunk in s.as_bytes().utf8_chunks() {
+                write_escaped(&mut out, chunk.valid());
+                for byte in chunk.invalid() {
+                    let _ = write!(out, "\\x{byte:02x}");
+                }
+            }
             out.push_str("\"\n");
         }
     }
@@ -608,7 +613,7 @@ mod tests {
             }],
             fn_index: BTreeMap::from([("main".to_string(), FuncId(0))]),
             entry: Some(FuncId(0)),
-            strings: vec!["hello\n\"world\"".to_string()],
+            strings: vec!["hello\n\"world\"".into()],
             layouts: TypeLayouts::default(),
             consts: ConstEnv::default(),
             used_intrinsics: BTreeSet::from([IntrinsicKind::IoPrintI64]),

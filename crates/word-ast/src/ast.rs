@@ -337,6 +337,7 @@ pub struct ModelField {
 
 #[derive(Debug, Clone)]
 pub struct StructDecl {
+    pub view_fields: Vec<String>,
     pub is_pub: bool,
     pub crate_name: String,
     pub name: String,
@@ -721,6 +722,7 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
         StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
             value.has_generics()
         }
+        StmtKind::PlaceAssign { target, value } => target.has_generics() || value.has_generics(),
         StmtKind::IndexAssign { index, value, .. } => index.has_generics() || value.has_generics(),
         StmtKind::If {
             cond,
@@ -991,6 +993,7 @@ pub struct TryExpansion {
 
 #[derive(Debug, Clone)]
 pub struct MatchArm {
+    pub inout: bool,
     pub pattern: Option<Expr>,   // None = wildcard `_`
     pub binding: Option<String>, // e.g. `Event::Delta(s) => ...` binds `s`
     pub body: Vec<Stmt>,
@@ -1026,6 +1029,10 @@ pub enum StmtKind {
     },
     Assign {
         name: String,
+        value: Expr,
+    },
+    PlaceAssign {
+        target: Expr,
         value: Expr,
     },
     FieldAssign {

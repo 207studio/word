@@ -86,7 +86,7 @@ pub(super) fn expr_mutates_var_with_map(
     }
 }
 
-pub(super) fn place_root_name(expr: &Expr) -> Option<&str> {
+pub(crate) fn place_root_name(expr: &Expr) -> Option<&str> {
     match &expr.kind {
         ExprKind::Var(n) => Some(n.as_str()),
         ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => place_root_name(b),
@@ -108,6 +108,14 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
                     return true;
                 }
             }
+            StmtKind::PlaceAssign { target, value } => {
+                if (mutated_params.elements && place_root_name(target) == Some(name))
+                    || expr_mutates_var_with_map(target, name, mutated_params)
+                    || expr_mutates_var_with_map(value, name, mutated_params)
+                {
+                    return true;
+                }
+            }
             StmtKind::IndexAssign {
                 array,
                 fields: _,
@@ -121,6 +129,11 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
                     return true;
                 }
             }
+            StmtKind::Let {
+                ownership: Ownership::Inout,
+                value,
+                ..
+            } if place_root_name(value) == Some(name) => return true,
             StmtKind::Let { value, .. } | StmtKind::Return(value) | StmtKind::Expr(value) => {
                 if expr_mutates_var_with_map(value, name, mutated_params) {
                     return true;
@@ -130,7 +143,8 @@ fn stmts_mutate_var_with_map(stmts: &[Stmt], name: &str, mutated_params: Mutatio
                 scrutinee, arms, ..
             }
             | StmtKind::Match { scrutinee, arms } => {
-                if expr_mutates_var_with_map(scrutinee, name, mutated_params)
+                if (arms.iter().any(|arm| arm.inout) && place_root_name(scrutinee) == Some(name))
+                    || expr_mutates_var_with_map(scrutinee, name, mutated_params)
                     || arms_mutate_var_with_map(arms, name, mutated_params)
                 {
                     return true;
@@ -181,6 +195,8 @@ pub(super) fn compute_mutated_params(program: &Program) -> HashMap<String, Vec<b
         "wrapping_add",
         "wrapping_sub",
         "wrapping_mul",
+        "bits_i64_to_u64",
+        "bits_u64_to_i64",
         "slice.len",
         "slice.get",
         "slice.sub",

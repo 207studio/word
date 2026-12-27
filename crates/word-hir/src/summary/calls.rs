@@ -83,7 +83,11 @@ impl<'a> CallScope<'a> {
                 | StmtKind::Expr(value) => {
                     self.expr(value, callees, effects);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.expr(index, callees, effects);
                     self.expr(value, callees, effects);
                 }

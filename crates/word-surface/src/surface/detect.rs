@@ -8,7 +8,11 @@ pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
         StmtKind::Let { value, .. }
         | StmtKind::Assign { value, .. }
         | StmtKind::FieldAssign { value, .. } => expr_has_control(value),
-        StmtKind::IndexAssign { index, value, .. } => {
+        StmtKind::PlaceAssign {
+            target: index,
+            value,
+        }
+        | StmtKind::IndexAssign { index, value, .. } => {
             expr_has_control(index) || expr_has_control(value)
         }
         StmtKind::LetMatch {
@@ -76,7 +80,8 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         sites.expr(&c.value, Forbidden("a constant"))?;
     }
     for s in &program.structs {
-        sites.needs_surface |= tuple_arity(&s.name).is_some();
+        sites.needs_surface |=
+            tuple_arity(&s.name).is_some() || super::strip_qualifier(&s.name) == "String";
         for value in s.defaults.iter().flatten() {
             sites.expr(value, Forbidden("a struct default"))?;
         }
@@ -185,7 +190,11 @@ impl Sites {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => self.expr(value, ctx)?,
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.expr(index, ctx)?;
                     self.expr(value, ctx)?;
                 }
@@ -265,7 +274,7 @@ impl Sites {
                     pending.extend(payload.as_deref());
                 }
                 ExprKind::Call { callee, args, .. } => {
-                    self.needs_surface |= callee.contains("::");
+                    self.needs_surface |= callee.contains("::") || callee == "io.println";
                     pending.extend(args.iter().rev());
                 }
                 ExprKind::MethodCall { receiver, args, .. } => {

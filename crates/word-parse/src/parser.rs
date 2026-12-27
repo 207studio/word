@@ -126,6 +126,7 @@ fn duplicate_declaration(what: &str, name: &str, span: Span, first: &str) -> Str
 fn same_const(a: &ExprKind, b: &ExprKind) -> bool {
     match (a, b) {
         (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
+        (ExprKind::SpecInt(a), ExprKind::SpecInt(b)) => a == b,
         (ExprKind::Bool(a), ExprKind::Bool(b)) => a == b,
         (ExprKind::Float(a), ExprKind::Float(b)) => a == b,
         (ExprKind::Cast(a, from), ExprKind::Cast(b, to)) => {
@@ -154,6 +155,8 @@ pub struct Parser {
     allow_struct_lit: bool,
     allow_implies: bool,
     in_postcondition: bool,
+    in_predicate: bool,
+    integer_return: Option<Type>,
     move_bound: bool,
     self_ty: Option<Type>,
     depth: usize,
@@ -272,6 +275,8 @@ impl Parser {
             allow_struct_lit: true,
             allow_implies: true,
             in_postcondition: false,
+            in_predicate: false,
+            integer_return: None,
             move_bound: false,
             self_ty: None,
             depth: 0,

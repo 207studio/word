@@ -8,9 +8,6 @@ pub(crate) const MAX_LOWERED_DEPTH: usize = 80;
 pub(crate) struct ForLoop {
     pub(crate) var: String,
     pub(crate) var_span: Span,
-    pub(crate) lo: Expr,
-    pub(crate) hi: Expr,
-    pub(crate) inclusive: bool,
     pub(crate) invariants: Vec<Expr>,
     pub(crate) body: Vec<Stmt>,
     pub(crate) id: usize,
@@ -187,7 +184,11 @@ fn find_breaks(body: &[Stmt]) -> Breaks {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => stack.push((Node::Expr(value), true)),
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     stack.extend([(Node::Expr(index), true), (Node::Expr(value), true)]);
                 }
                 StmtKind::Continue => found.continues = true,
@@ -417,6 +418,9 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                     retarget(place, name, to);
                     stack.push(NodeMut::Expr(value));
                 }
+                StmtKind::PlaceAssign { target, value } => {
+                    stack.extend([NodeMut::Expr(target), NodeMut::Expr(value)]);
+                }
                 StmtKind::IndexAssign {
                     array,
                     fields: _,
@@ -499,7 +503,11 @@ fn assigns(body: &[Stmt], name: &str) -> bool {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => stack.push(Node::Expr(value)),
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     stack.extend([Node::Expr(index), Node::Expr(value)])
                 }
                 StmtKind::If {
@@ -629,7 +637,11 @@ fn advance_before_continue(body: &mut Vec<Stmt>, step: &[Stmt]) {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => stack.push(NodeMut::Expr(value)),
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     stack.extend([NodeMut::Expr(index), NodeMut::Expr(value)])
                 }
                 StmtKind::If {
@@ -771,8 +783,75 @@ fn one_shot(
     ]
 }
 
+pub(crate) fn lower_items(
+    mut f: ForLoop,
+    source: Expr,
+    tracking: Option<&mut crate::origins::Tracking>,
+) -> Vec<Stmt> {
+    let span = f.span;
+    let items = format!("__for_items_{}", f.id);
+    let cursor = format!("__for_index_{}", f.id);
+    let mut scope = Vec::new();
+    let source = if matches!(
+        source.kind,
+        ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
+    ) {
+        source
+    } else {
+        let temp = format!("__for_source_{}", f.id);
+        scope.push(bind(&temp, Type::Infer, source, span));
+        var(&temp, span)
+    };
+    let collection = expr(
+        ExprKind::MethodCall {
+            receiver: Box::new(source),
+            method: "__for_items".into(),
+            args: Vec::new(),
+            type_args: Vec::new(),
+        },
+        span,
+    );
+    scope.push(Stmt {
+        kind: StmtKind::Let {
+            name: items.clone(),
+            ty: Type::Infer,
+            ownership: Ownership::View,
+            refinement: None,
+            value: collection,
+        },
+        span,
+    });
+    let length = expr(
+        ExprKind::MethodCall {
+            receiver: Box::new(var(&items, span)),
+            method: "len".into(),
+            args: Vec::new(),
+            type_args: Vec::new(),
+        },
+        span,
+    );
+    let value = expr(
+        ExprKind::MethodCall {
+            receiver: Box::new(var(&items, span)),
+            method: "__for_item".into(),
+            args: vec![var(&cursor, span)],
+            type_args: Vec::new(),
+        },
+        f.var_span,
+    );
+    f.body
+        .insert(0, bind(&f.var, Type::Infer, value, f.var_span));
+    f.var = cursor;
+    f.enclosing += 1;
+    scope.extend(lower(f, int(0, span), length, false, tracking));
+    vec![when(expr(ExprKind::Bool(true), span), scope, span)]
+}
+
 pub(crate) fn lower(
     mut f: ForLoop,
+    lower: Expr,
+    upper: Expr,
+    inclusive: bool,
     mut tracking: Option<&mut crate::origins::Tracking>,
 ) -> Vec<Stmt> {
     let tracked = tracking.is_some();
@@ -813,7 +892,7 @@ pub(crate) fn lower(
         assigns(&body, &at).then(|| format!("__for_at_{}_{}", f.id, at.trim_start_matches('_')));
 
     let mut test = None;
-    let (enter, cond) = if f.inclusive {
+    let (enter, cond) = if inclusive {
         let mut exit = compare(BinOp::Ge, &at_ref, &hi_ref);
         if breaks.any && !breaks.continues {
             generated(ForBreakFlag);
@@ -908,8 +987,8 @@ pub(crate) fn lower(
         }
     }
     vec![
-        bind(&lo, Type::I64, f.lo, span),
-        bind(&hi, Type::I64, f.hi, span),
+        bind(&lo, Type::I64, lower, span),
+        bind(&hi, Type::I64, upper, span),
         when(enter, prelude, span),
     ]
 }

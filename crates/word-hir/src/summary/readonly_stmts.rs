@@ -211,6 +211,45 @@ pub(super) fn scan_ro_stmts(
                     }
                 }
             }
+            StmtKind::PlaceAssign { target, value } => {
+                for expr in [target, value] {
+                    scan_ro_expr_calls(
+                        expr,
+                        crate_name,
+                        ret_ty,
+                        param_idx,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        var_tys,
+                        ro_vars,
+                        ro_fields,
+                        aliases,
+                        ret_ro,
+                        param_writes,
+                    );
+                }
+                if let Some(root) = root_var(target) {
+                    let (rf, whole) = expr_ro_info(
+                        value,
+                        crate_name,
+                        var_tys,
+                        types,
+                        fn_ret_tys,
+                        name_to_key,
+                        summaries,
+                        ro_vars,
+                        ro_fields,
+                    );
+                    if whole || !rf.is_empty() {
+                        ro_vars.insert(root.to_owned());
+                        if let Some(&pi) = param_idx.get(root) {
+                            merge_ro_write(param_writes.entry(pi).or_default(), RoWrite::Whole);
+                        }
+                    }
+                }
+            }
             StmtKind::IndexAssign {
                 array,
                 index,

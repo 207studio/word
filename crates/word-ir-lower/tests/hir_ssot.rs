@@ -108,7 +108,7 @@ fn lower_program_is_the_hir_path() {
 }
 
 #[test]
-fn range_nodes_cannot_supply_runtime_values() {
+fn only_valid_wide_u64_bounds_can_supply_runtime_values() {
     let source = parse("fn f(x: u64{0..=18446744073709551615}) -> u64 { ret x }");
     let pred = source.functions[0].params[0].refinement.as_ref().unwrap();
     let ExprKind::BinOp(_, _, hi) = &pred.kind else {
@@ -119,9 +119,19 @@ fn range_nodes_cannot_supply_runtime_values() {
     };
     assert!(matches!(subject.kind, ExprKind::RefSubject(_)));
     assert!(matches!(upper.kind, ExprKind::SpecInt(_)));
-    for node in [subject, upper] {
+    let mut runtime = source.clone();
+    runtime.functions[0].body[0].kind = StmtKind::Return(*upper.clone());
+    validate_program_ast(&runtime).unwrap();
+    for kind in [
+        subject.kind.clone(),
+        ExprKind::SpecInt(word_ast::BoundLit(0)),
+        ExprKind::SpecInt(word_ast::BoundLit(i128::from(u64::MAX) + 1)),
+        ExprKind::SpecInt(word_ast::BoundLit(i128::from(i64::MIN) - 1)),
+    ] {
         let mut program = source.clone();
-        program.functions[0].body[0].kind = StmtKind::Return(*node.clone());
+        let mut node = *upper.clone();
+        node.kind = kind;
+        program.functions[0].body[0].kind = StmtKind::Return(node);
         let error = validate_program_ast(&program).unwrap_err();
         assert!(error.contains("runtime value"), "{error}");
         assert!(lower_program(&program, OPTS).is_err());

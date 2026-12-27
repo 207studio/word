@@ -205,6 +205,9 @@ impl Builder<'_, '_> {
                 | HirStmtKind::Transition { root, .. } => {
                     self.capture_place(*root, &[], s.span, Ownership::Inout)
                 }
+                HirStmtKind::PlaceAssign { target, .. } => {
+                    self.capture_expr(target.place_base(), Ownership::Inout);
+                }
                 HirStmtKind::FieldAssign { root, fields, .. } => {
                     self.capture_place(*root, fields, s.span, Ownership::Inout)
                 }
@@ -212,15 +215,26 @@ impl Builder<'_, '_> {
                     self.capture_place(*root, &[], s.span, Ownership::Own)
                 }
                 HirStmtKind::Let {
-                    ownership: Ownership::Own,
+                    ownership: mode @ (Ownership::Own | Ownership::Inout),
                     value,
                     ..
                 } => {
-                    self.capture_expr(value, Ownership::Own);
+                    if !self.capture_expr(value, *mode) && *mode == Ownership::Inout {
+                        self.capture_expr(value.place_base(), *mode);
+                    }
+                }
+                HirStmtKind::Match { scrutinee, arms }
+                | HirStmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } if arms.iter().any(|a| a.inout) => {
+                    self.capture_expr(scrutinee.place_base(), Ownership::Inout);
                 }
                 _ => {}
             },
             Node::Expr(e) => match &e.kind {
+                HirExprKind::Match { scrutinee, arms } if arms.iter().any(|a| a.inout) => {
+                    self.capture_expr(scrutinee.place_base(), Ownership::Inout);
+                }
                 HirExprKind::Closure { .. } => return false,
                 HirExprKind::FieldAccess(..) | HirExprKind::Var { .. } => {
                     return !self.capture_expr(e, Ownership::View)

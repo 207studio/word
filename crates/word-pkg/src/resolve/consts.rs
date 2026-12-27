@@ -392,6 +392,11 @@ pub(super) fn eval_const_expr_iter(
     while let Some(step) = work.pop() {
         match step {
             Work::Eval(expr) => match &expr.kind {
+                ExprKind::SpecInt(n)
+                    if wide && n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() =>
+                {
+                    vals.push(n.0)
+                }
                 ExprKind::Int(n) => vals.push(i128::from(*n)),
                 ExprKind::Var(name) => {
                     if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(name) {

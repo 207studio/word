@@ -498,7 +498,7 @@ impl SummaryStore {
                     let facts = scan_param_frees(f, &types, &sigs, &store.by_key);
                     let kept = unreplaced.entry(caller).or_default();
                     kept.extend(facts.unreplaced.iter().copied());
-                    let mutates = scan_param_mutations(f, sigs.name_to_key, &store.by_key);
+                    let mutates = scan_param_mutations(f, &sigs, &store.by_key);
                     let by_reference = |i: &usize| {
                         fn_by_key[caller].iter().all(|d| {
                             d.params
@@ -692,7 +692,7 @@ pub(crate) fn compose_field_path(base: &str, segs: &[String], rel: &str) -> Stri
     parts.join(".")
 }
 
-fn root_var(e: &Expr) -> Option<&str> {
+pub(crate) fn root_var(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Var(v) => Some(v.as_str()),
         ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => root_var(b),

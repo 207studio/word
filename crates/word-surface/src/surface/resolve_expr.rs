@@ -104,6 +104,9 @@ impl SurfaceResolver {
                 type_args,
             } => {
                 self.resolve_call(callee, args, type_args, expected, &site)?;
+                if callee == "io.println" {
+                    self.lower_println(args, env);
+                }
             }
             ExprKind::EnumVariant {
                 enum_name,
@@ -154,11 +157,13 @@ impl SurfaceResolver {
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut stack: Vec<&mut Expr> = vec![expr];
+                let mut has_add = false;
                 while let Some(cur) = stack.pop() {
                     if !matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
                         self.resolve_expr(cur, None, fn_ret_ty, env, bounds, crate_name)?;
                         continue;
                     }
+                    has_add |= matches!(cur.kind, ExprKind::BinOp(BinOp::Add, _, _));
                     let is_ctx_eq = matches!(
                         &cur.kind,
                         ExprKind::BinOp(BinOp::Eq | BinOp::Ne, l, r)
@@ -198,6 +203,9 @@ impl SurfaceResolver {
                         stack.push(r.as_mut());
                         stack.push(l.as_mut());
                     }
+                }
+                if has_add {
+                    self.lower_string_adds(expr, env);
                 }
             }
             ExprKind::Index(l, r) => {

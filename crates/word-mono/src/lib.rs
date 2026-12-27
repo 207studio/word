@@ -3,6 +3,7 @@ mod elaborate;
 mod infer;
 mod mangle;
 mod mono;
+mod receivers;
 mod refs;
 mod subst;
 mod walk;

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::ast::*;
 
-use crate::ir::{IrType, MemWidth};
+use crate::ir::{IrLiteral, IrType, MemWidth};
 
 /// Register type of a value of source type `ty`. Aggregates and slices map to `Ptr`;
 /// resources and payload-free enums are `I64`.
@@ -94,6 +94,7 @@ fn has_float_literal(expr: &Expr) -> bool {
 
 #[derive(Debug, Clone, Default)]
 pub struct ConstEnv {
+    pub arrays: BTreeMap<String, IrLiteral>,
     pub ints: BTreeMap<String, i64>,
     pub bools: BTreeMap<String, bool>,
     pub strs: BTreeMap<String, String>,
@@ -121,6 +122,7 @@ impl ConstEnv {
 
 #[derive(Debug, Clone)]
 enum ConstVal {
+    Array(Type, IrLiteral),
     Int(i128),
     Bool(bool),
     Str(String),
@@ -171,6 +173,7 @@ impl ConstVal {
         match self {
             ConstVal::Int(v) => Ok(*v),
             ConstVal::Bool(b) => Ok(i128::from(*b)),
+            ConstVal::Array(..) => Err("codegen: cannot use array const as integer".to_string()),
             ConstVal::Str(_) => Err("codegen: cannot use string const as integer".to_string()),
             ConstVal::Float(_) => Err("codegen: cannot use float const as integer".to_string()),
         }
@@ -331,7 +334,11 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
                 validate_expr(value)?;
             }
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::IndexAssign { index, value, .. }
+            | StmtKind::PlaceAssign {
+                target: index,
+                value,
+            } => {
                 validate_expr(index)?;
                 validate_expr(value)?;
             }
@@ -380,6 +387,7 @@ fn validate_stmts(stmts: &[Stmt], lemmas: &BTreeSet<&str>) -> Result<(), String>
 
 fn validate_expr(expr: &Expr) -> Result<(), String> {
     match &expr.kind {
+        ExprKind::SpecInt(n) if n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() => Ok(()),
         ExprKind::Quantifier { .. } | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
             Err(format!(
                 "codegen: refinement expression used as a runtime value at {}:{}",
@@ -553,6 +561,9 @@ pub fn eval_program_consts(
                     c.name
                 ));
             }
+            (_, ConstVal::Array(_, data)) => {
+                env.arrays.insert(c.name.clone(), data.clone());
+            }
             (_, ConstVal::Str(s)) => {
                 env.strs.insert(c.name.clone(), s.clone());
             }
@@ -569,10 +580,12 @@ pub fn eval_program_consts(
 
 fn check_const_value(
     decl: &ConstDecl,
+    expected: &Type,
     val: &ConstVal,
     enums: &BTreeMap<String, BTreeMap<String, i64>>,
 ) -> Result<(), String> {
-    let ok = match (&decl.ty, val) {
+    let ok = match (expected, val) {
+        (Type::Array(..), ConstVal::Array(ty, _)) => expected == ty,
         (Type::Bool, ConstVal::Bool(_)) => true,
         (ty, ConstVal::Float(_)) => ty.is_float(),
         (Type::Enum(name), ConstVal::Int(n)) => enums
@@ -599,7 +612,7 @@ fn check_const_value(
         Err(format!(
             "codegen: const '{}' initializer does not match declared type {}",
             decl.name,
-            decl.ty.display()
+            expected.display()
         ))
     }
 }
@@ -622,13 +635,14 @@ fn resolve_const_decl(
         .ok_or_else(|| format!("codegen: unknown const '{}'", name))?;
     let mut eval = ConstEval {
         owner: decl,
+        expected: &decl.ty,
         decls,
         enums,
         resolved,
         visiting,
     };
     let val = eval.expr(&decl.value)?;
-    check_const_value(decl, &val, enums)?;
+    check_const_value(decl, &decl.ty, &val, enums)?;
     let val = match val {
         ConstVal::Float(f) => ConstVal::Float(f.convert(&decl.ty)),
         other => other,
@@ -640,6 +654,7 @@ fn resolve_const_decl(
 
 struct ConstEval<'a, 'b> {
     owner: &'a ConstDecl,
+    expected: &'a Type,
     decls: &'b BTreeMap<String, &'a ConstDecl>,
     enums: &'b BTreeMap<String, BTreeMap<String, i64>>,
     resolved: &'b mut BTreeMap<String, ConstVal>,
@@ -648,16 +663,14 @@ struct ConstEval<'a, 'b> {
 
 impl ConstEval<'_, '_> {
     fn owner_is_unsigned64(&self) -> bool {
-        self.owner
-            .ty
+        self.expected
             .int_bounds()
             .is_some_and(|(_, hi)| hi > i128::from(i64::MAX))
     }
 
     fn bounded(&self, v: Option<i128>, what: &str) -> Result<ConstVal, String> {
         let hi = self
-            .owner
-            .ty
+            .expected
             .int_bounds()
             .map_or(i128::from(i64::MAX), |(_, hi)| hi.max(i128::from(i64::MAX)));
         v.filter(|v| (i128::from(i64::MIN)..=hi).contains(v))
@@ -678,8 +691,57 @@ impl ConstEval<'_, '_> {
         })
     }
 
+    fn array(&mut self, items: &[Expr]) -> Result<ConstVal, String> {
+        let Type::Array(elem, count) = self.expected else {
+            return Err(format!(
+                "codegen: unexpected array initializer in '{}'",
+                self.owner.name
+            ));
+        };
+        if *count != items.len() {
+            return Err(format!(
+                "codegen: const '{}' needs {count} elements, got {}",
+                self.owner.name,
+                items.len()
+            ));
+        }
+        let mut bytes = Vec::new();
+        let mut eval = ConstEval {
+            expected: elem,
+            owner: self.owner,
+            decls: self.decls,
+            enums: self.enums,
+            resolved: self.resolved,
+            visiting: self.visiting,
+        };
+        for item in items {
+            let val = eval.expr(item)?;
+            check_const_value(self.owner, elem, &val, self.enums)?;
+            match val {
+                ConstVal::Int(n) => {
+                    bytes.extend_from_slice(&n.to_le_bytes()[..mem_width_of(elem).bytes()])
+                }
+                ConstVal::Bool(b) => bytes.extend(i64::from(b).to_le_bytes()),
+                ConstVal::Float(f) if **elem == Type::F32 => bytes.extend(f.to_f32().to_le_bytes()),
+                ConstVal::Float(f) => bytes.extend(f.to_f64().to_le_bytes()),
+                ConstVal::Array(_, data) => bytes.extend_from_slice(data.as_bytes()),
+                ConstVal::Str(_) => {
+                    return Err("codegen: a const array cannot store a slice pointer".into())
+                }
+            }
+        }
+        Ok(ConstVal::Array(
+            self.expected.clone(),
+            IrLiteral(bytes.into()),
+        ))
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<ConstVal, String> {
         match &e.kind {
+            ExprKind::ArrayLit(items) => self.array(items),
+            ExprKind::SpecInt(n) if n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() => {
+                Ok(ConstVal::Int(n.0))
+            }
             ExprKind::Float(bits) => {
                 Ok(ConstVal::Float(ConstFloat::Literal(f64::from_bits(*bits))))
             }
@@ -731,6 +793,21 @@ impl ConstEval<'_, '_> {
                 let lv = self.expr(l)?;
                 let rv = self.expr(r)?;
                 self.binop(*op, l, lv, rv)
+            }
+            ExprKind::Call { callee, args, .. }
+                if args.len() == 1
+                    && matches!(callee.as_str(), "bits_i64_to_u64" | "bits_u64_to_i64") =>
+            {
+                let ConstVal::Int(n) = self.expr(&args[0])? else {
+                    return Err(format!("codegen: {callee} requires an integer"));
+                };
+                let bits = if callee == "bits_i64_to_u64" {
+                    i64::try_from(n).map(|n| i128::from(n as u64))
+                } else {
+                    u64::try_from(n).map(|n| i128::from(n as i64))
+                };
+                bits.map(ConstVal::Int)
+                    .map_err(|_| format!("codegen: {callee} argument out of range"))
             }
             ExprKind::Call { callee, args, .. } if args.len() == 2 => {
                 let a = self.expr(&args[0])?.as_int()?;
@@ -834,7 +911,7 @@ impl ConstEval<'_, '_> {
                     BinOp::BitAnd => Ok(ConstVal::Int(a & b)),
                     BinOp::BitOr => Ok(ConstVal::Int(a | b)),
                     BinOp::BitXor => Ok(ConstVal::Int(a ^ b)),
-                    BinOp::Shl | BinOp::Shr => const_shift(op, lhs, a, b, &self.owner.ty, lookup)
+                    BinOp::Shl | BinOp::Shr => const_shift(op, lhs, a, b, self.expected, lookup)
                         .map(ConstVal::Int)
                         .map_err(|_| format!("codegen: const shift out of range: {b}")),
                     BinOp::Eq => Ok(ConstVal::Bool(a == b)),
@@ -1451,6 +1528,7 @@ mod tests {
 
     fn strukt(name: &str, fields: Vec<(String, Type)>, is_opaque: bool) -> StructDecl {
         StructDecl {
+            view_fields: Vec::new(),
             is_pub: true,
             crate_name: String::new(),
             name: name.to_string(),

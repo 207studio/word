@@ -52,6 +52,7 @@ impl<'s> FnFacts<'s> {
             | HirStmtKind::Let { value, .. }
             | HirStmtKind::Assign { value, .. }
             | HirStmtKind::FieldAssign { value, .. }
+            | HirStmtKind::PlaceAssign { value, .. }
             | HirStmtKind::ElemStore { value, .. }
             | HirStmtKind::Return(value)
             | HirStmtKind::Expr(value) => value,

@@ -274,6 +274,7 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         }
         match &e.kind {
+            ExprKind::SpecInt(BoundLit(n)) => Some(LinExpr::constant(*n)),
             ExprKind::Int(n) => Some(LinExpr::constant(*n as i128)),
             ExprKind::Bool(b) => Some(LinExpr::constant(if *b { 1 } else { 0 })),
             ExprKind::EnumVariant {
@@ -630,6 +631,24 @@ impl<'a> UnitCx<'_, 'a> {
     ) {
         let node = path.and_then(|p| self.facts.root_expr(p));
         let branch = |i| path.map(|p| p.child(i));
+        let source = match &s.kind {
+            StmtKind::Let {
+                ownership: Ownership::Inout,
+                value,
+                ..
+            } => Some(value),
+            StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } if arms.iter().any(|a| a.inout) => Some(scrutinee),
+            _ => None,
+        };
+        if let Some(source) = source {
+            if let Some(root) = crate::summary::place_root_var(source) {
+                out.insert(written_marker(root));
+                out.insert(field_path(source).unwrap_or_else(|| root.into()));
+            }
+        }
         match &s.kind {
             StmtKind::Let { value, .. } => {
                 self.collect_expr_mutated_structs(f, value, node, out);
@@ -657,6 +676,18 @@ impl<'a> UnitCx<'_, 'a> {
                     format!("{}.{}", target, fields.join("."))
                 };
                 out.insert(key);
+                self.collect_expr_mutated_structs(f, value, node, out);
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                if let Some(root) = crate::summary::place_root_var(target) {
+                    out.insert(written_marker(root));
+                    out.insert(root.to_owned());
+                }
+                let typed = match path.and_then(|p| self.facts.stmt(p)) {
+                    Some(word_hir::HirStmtKind::PlaceAssign { target, .. }) => Some(target),
+                    _ => None,
+                };
+                self.collect_expr_mutated_structs(f, target, typed, out);
                 self.collect_expr_mutated_structs(f, value, node, out);
             }
             StmtKind::IndexAssign {
@@ -1035,7 +1066,11 @@ impl<'a> UnitCx<'_, 'a> {
                 StmtKind::FieldAssign { value, .. } => {
                     self.collect_expr_freed_bufs(f, value, out);
                 }
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.collect_expr_freed_bufs(f, index, out);
                     self.collect_expr_freed_bufs(f, value, out);
                 }

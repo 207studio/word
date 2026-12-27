@@ -72,6 +72,7 @@ fn copy_all(es: &[Expr]) -> Vec<Expr> {
 fn copy_arms(arms: &[MatchArm]) -> Vec<MatchArm> {
     arms.iter()
         .map(|a| MatchArm {
+            inout: a.inout,
             pattern: a.pattern.as_ref().map(copy_expr),
             binding: a.binding.clone(),
             body: copy_block(&a.body),
@@ -249,6 +250,10 @@ fn copy_stmt(kind: &StmtKind) -> StmtKind {
         },
         StmtKind::Assign { name, value } => StmtKind::Assign {
             name: name.clone(),
+            value: copy_expr(value),
+        },
+        StmtKind::PlaceAssign { target, value } => StmtKind::PlaceAssign {
+            target: copy_expr(target),
             value: copy_expr(value),
         },
         StmtKind::FieldAssign {

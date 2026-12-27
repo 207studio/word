@@ -38,6 +38,9 @@ impl Builder<'_, '_> {
             }
             ExprKind::Closure(_) => (HirExprKind::Opaque, typeck::unknown("static closure")),
             ExprKind::Int(n) => (HirExprKind::Int(*n), typeck::int_literal(*n, want)),
+            ExprKind::SpecInt(n) if typeck::wide_literal(n.0) => {
+                (HirExprKind::SpecInt(*n), HirTy::U64)
+            }
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => {
                 self.error(
                     "E_RANGE_SPEC",

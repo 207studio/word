@@ -80,6 +80,7 @@ impl<'a> ControlDesugar<'a> {
                 });
             }
             arms.push(MatchArm {
+                inout: arms.first().is_some_and(|a| a.inout),
                 pattern: None,
                 binding: None,
                 body,
@@ -227,6 +228,19 @@ impl<'a> ControlDesugar<'a> {
                     span,
                 });
             }
+            StmtKind::PlaceAssign { target, value } => {
+                let target = if expr_has_control(&target) || expr_has_control(&value) {
+                    self.require_stable_place(&target, std::slice::from_ref(&value))?;
+                    self.hoist_place_indices(target, out)?
+                } else {
+                    target
+                };
+                let value = self.desugar_expr(value, out)?;
+                out.push(Stmt {
+                    kind: StmtKind::PlaceAssign { target, value },
+                    span,
+                });
+            }
             StmtKind::IndexAssign {
                 array,
                 fields,
@@ -365,6 +379,7 @@ impl<'a> ControlDesugar<'a> {
         let value = residual.clone().map(|name| Box::new(var(name)));
         vec![
             MatchArm {
+                inout: false,
                 pattern: Some(variant(&plan.source_enum, &plan.success_variant, None)),
                 binding: Some(success.clone()),
                 body: if yield_value {
@@ -377,6 +392,7 @@ impl<'a> ControlDesugar<'a> {
                 },
             },
             MatchArm {
+                inout: false,
                 pattern: Some(variant(&plan.source_enum, &plan.residual_variant, None)),
                 binding: residual,
                 body: vec![Stmt {

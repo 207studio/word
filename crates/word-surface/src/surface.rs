@@ -20,6 +20,7 @@ mod resolve_stmt;
 mod resolver;
 mod static_call;
 pub use static_call::{resolve_with_static_calls, StaticCall, StaticCallLowering};
+mod strings;
 mod type_ops;
 mod value_class;
 
@@ -30,7 +31,8 @@ use ident_names::{
     collect_ident_names_drop, collect_ident_names_expr, collect_ident_names_fn,
     collect_ident_names_items,
 };
-use mutation::{compute_mutated_params, expr_mutates_var_with_map, place_root_name};
+pub(crate) use mutation::place_root_name;
+use mutation::{compute_mutated_params, expr_mutates_var_with_map};
 use type_ops::{
     elem_ty, enum_name_and_args, expr_needs_context, impl_names, is_open_owner, may_be_same_type,
     nominal_type_name, parse_impl_owner, strip_module_path, strip_qualifier, substitute_type,

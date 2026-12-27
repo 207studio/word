@@ -3,6 +3,7 @@ use crate::hir::IntrinsicKind;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultRule {
     Word,
+    UnsignedWord,
     Byte,
     Unit,
     Bytes,
@@ -105,6 +106,8 @@ const TABLE: &[(&str, Intrinsic)] = &[
     row("net.send", K::Net, R::Word),
     row("net.recv", K::Net, R::Word),
     row("net.close", K::Net, R::Word),
+    row("bits_i64_to_u64", K::Other, R::UnsignedWord),
+    row("bits_u64_to_i64", K::Other, R::Word),
     row("min", K::Min, R::Numeric),
     row("max", K::Max, R::Numeric),
     row("sat_sub", K::SatSub, R::Numeric),

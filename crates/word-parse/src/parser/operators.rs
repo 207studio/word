@@ -250,6 +250,13 @@ impl Parser {
             }
         };
         self.expr_height.extend(added, added, expr.span)?;
+        if matches!(expr.kind, ExprKind::SpecInt(_)) && matches!(ops.last(), Some((UnOp::Neg, _))) {
+            self.record_failure(expr.span);
+            return Err(format!(
+                "line {}:{}: negative integer literal exceeds i64 range",
+                expr.span.line, expr.span.col
+            ));
+        }
         Ok(apply_unary(ops, expr))
     }
 

@@ -30,6 +30,10 @@ impl<'a> FnLowerCtx<'a> {
             }
             ExprKind::Var(name) => match self.vars.get(name).cloned() {
                 Some(b) => Ok(Some((self.place_addr(b.place), b.ty))),
+                None if self.mod_ctx.consts.arrays.contains_key(name) => Ok(Some((
+                    self.var_addr(name)?,
+                    self.mod_ctx.consts.types[name].clone(),
+                ))),
                 None => Ok(None),
             },
             ExprKind::FieldAccess(base, field) => {
@@ -62,6 +66,57 @@ impl<'a> FnLowerCtx<'a> {
         }
     }
 
+    pub(crate) fn writable_fields<'s>(
+        &'s self,
+        mut current: &'s Type,
+        fields: &[String],
+        escaping: bool,
+    ) -> bool {
+        for field in fields {
+            let Type::Struct(name) = current else {
+                return false;
+            };
+            let Some(decl) = self.types.struct_decl(name) else {
+                return false;
+            };
+            let Some((idx, (_, next))) = decl
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, (f, _))| f == field)
+            else {
+                return false;
+            };
+            if decl.view_fields.contains(field)
+                || escaping
+                    && (!decl.invariants.is_empty()
+                        || decl.field_ranges.get(idx).is_some_and(Option::is_some))
+            {
+                return false;
+            }
+            current = next;
+        }
+        true
+    }
+
+    pub(crate) fn mutable_place(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Var(name) => self
+                .vars
+                .get(name)
+                .is_some_and(|b| b.ownership != Ownership::View),
+            ExprKind::FieldAccess(base, field) => {
+                self.mutable_place(base)
+                    && self.ty_of(base).is_some_and(|ty| {
+                        self.writable_fields(&ty, std::slice::from_ref(field), false)
+                    })
+            }
+            ExprKind::Index(base, _) => self.mutable_place(base),
+            ExprKind::Call { .. } => self.mod_ctx.is_inout_projection(self.types, expr),
+            _ => false,
+        }
+    }
+
     fn as_ptr(&mut self, val: ValueId) -> ValueId {
         if self.val_type(val) == IrType::Ptr {
             val
@@ -72,6 +127,12 @@ impl<'a> FnLowerCtx<'a> {
 
     fn lower_by_ref(&mut self, arg: &Expr, param: &Param) -> Result<ValueId, String> {
         let inout = param.ownership == Ownership::Inout;
+        if inout && !self.mutable_place(arg) {
+            return Err(format!(
+                "lower: E_VIEW_MUTATE: inout argument '{}' is not a mutable place",
+                arg.to_source()
+            ));
+        }
         let droppable = self.mod_ctx.drops.needs_drop(&param.ty);
         self.check_array_value(arg, &param.ty)?;
         if let Some((addr, ty)) = self.lower_place(arg)? {
@@ -160,7 +221,14 @@ impl<'a> FnLowerCtx<'a> {
                     if droppable {
                         self.consume(arg)?;
                     }
-                    addr
+                    if param.ownership == Ownership::Own
+                        && matches!(param.ty, Type::Array(..))
+                        && !self.mutable_place(arg)
+                    {
+                        self.load_typed(addr, &param.ty)?
+                    } else {
+                        addr
+                    }
                 };
                 out.push(self.as_ptr(addr));
             } else if scalar_by_ref(param.ownership, c_abi) {

@@ -89,8 +89,8 @@ impl Usage {
                     self.expr(
                         mono,
                         value,
-                        if *ownership == Ownership::View {
-                            Ownership::View
+                        if matches!(ownership, Ownership::View | Ownership::Inout) {
+                            *ownership
                         } else {
                             Ownership::Own
                         },
@@ -103,7 +103,15 @@ impl Usage {
                     arms,
                     ..
                 } => {
-                    self.expr(mono, scrutinee, Ownership::View);
+                    self.expr(
+                        mono,
+                        scrutinee,
+                        if arms.iter().any(|a| a.inout) {
+                            Ownership::Inout
+                        } else {
+                            Ownership::View
+                        },
+                    );
                     self.arms(mono, arms, Ownership::Own);
                     self.locals.push(name.clone());
                 }
@@ -117,6 +125,10 @@ impl Usage {
                     value,
                 } => {
                     self.place(mono, target, fields.clone(), Ownership::Inout);
+                    self.expr(mono, value, Ownership::Own);
+                }
+                StmtKind::PlaceAssign { target, value } => {
+                    self.expr(mono, target, Ownership::Inout);
                     self.expr(mono, value, Ownership::Own);
                 }
                 StmtKind::IndexAssign {
@@ -139,7 +151,15 @@ impl Usage {
                     self.block(mono, else_body, Ownership::View);
                 }
                 StmtKind::Match { scrutinee, arms } => {
-                    self.expr(mono, scrutinee, Ownership::View);
+                    self.expr(
+                        mono,
+                        scrutinee,
+                        if arms.iter().any(|a| a.inout) {
+                            Ownership::Inout
+                        } else {
+                            Ownership::View
+                        },
+                    );
                     self.arms(mono, arms, Ownership::View);
                 }
                 StmtKind::While {
@@ -186,7 +206,15 @@ impl Usage {
                     fields.reverse();
                     self.place(mono, name, fields, mode);
                 } else {
-                    self.expr(mono, base, Ownership::View);
+                    self.expr(
+                        mono,
+                        base,
+                        if mode == Ownership::Inout {
+                            mode
+                        } else {
+                            Ownership::View
+                        },
+                    );
                 }
             }
             ExprKind::Call { callee, args, .. } => {
@@ -256,7 +284,15 @@ impl Usage {
                 }
             }
             ExprKind::Index(a, b) => {
-                self.expr(mono, a, Ownership::View);
+                self.expr(
+                    mono,
+                    a,
+                    if mode == Ownership::Inout {
+                        mode
+                    } else {
+                        Ownership::View
+                    },
+                );
                 self.expr(mono, b, Ownership::View);
             }
             ExprKind::UnOp(_, v) | ExprKind::Cast(v, _) => self.expr(mono, v, Ownership::View),
@@ -286,7 +322,15 @@ impl Usage {
                 self.block(mono, else_body, mode);
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
-                self.expr(mono, scrutinee, Ownership::View);
+                self.expr(
+                    mono,
+                    scrutinee,
+                    if arms.iter().any(|a| a.inout) {
+                        Ownership::Inout
+                    } else {
+                        Ownership::View
+                    },
+                );
                 self.arms(mono, arms, mode);
             }
             _ => {}

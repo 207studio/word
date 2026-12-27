@@ -46,6 +46,11 @@ pub(super) fn scan_ro_summary(
     let mut var_tys: HashMap<String, Type> = HashMap::new();
     for p in &f.params {
         var_tys.insert(p.name.clone(), p.ty.clone());
+        if let Type::Struct(sn) | Type::Generic { name: sn, .. } = &p.ty {
+            if let Some(fields) = types.view_fields.get(sn) {
+                ro_fields.insert(p.name.clone(), fields.clone());
+            }
+        }
         if p.ownership == Ownership::View {
             ro_vars.insert(p.name.clone());
             if let Type::Struct(sn) | Type::Generic { name: sn, .. } = &p.ty {
@@ -120,12 +125,16 @@ pub(super) fn infer_ro_expr_ty(
 ) -> Option<Type> {
     match &e.kind {
         ExprKind::Int(_) => Some(Type::I64),
+        ExprKind::SpecInt(_) => Some(Type::U64),
         ExprKind::Float(_) => Some(Type::F64),
         ExprKind::Bool(_) => Some(Type::Bool),
         ExprKind::Str(_) => Some(Type::Slice(Box::new(Type::U8))),
         ExprKind::Unit => Some(Type::Unit),
         ExprKind::Cast(_, ty) => Some(ty.clone()),
-        ExprKind::Var(v) => var_tys.get(v).cloned(),
+        ExprKind::Var(v) => var_tys
+            .get(v)
+            .cloned()
+            .or_else(|| types.const_ty(crate_name, v)),
         ExprKind::FieldAccess(base, field) => {
             let bty = infer_ro_expr_ty(base, crate_name, var_tys, types, fn_ret_tys, name_to_key)?;
             types.field_ty(&bty, field, crate_name)
@@ -179,7 +188,8 @@ pub(super) fn infer_ro_expr_ty(
             Some(Type::Array(Box::new(el), *n))
         }
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
-            "slice.len" | "fmt.float_byte" => Some(Type::I64),
+            "slice.len" | "fmt.float_byte" | "bits_u64_to_i64" => Some(Type::I64),
+            "bits_i64_to_u64" => Some(Type::U64),
             "slice.load_u8" => Some(Type::U8),
             "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.from_array" => {
@@ -264,7 +274,9 @@ pub(super) fn expr_ro_info(
                 ro_vars,
                 ro_fields,
             );
-            if bwhole {
+            if bwhole
+                || matches!(infer_ro_expr_ty(base,crate_name,var_tys,types,fn_ret_tys,name_to_key),Some(Type::Struct(ref sn)| Type::Generic {name:ref sn,..}) if types.view_fields.get(sn).is_some_and(|fs|fs.contains(field)))
+            {
                 return (BTreeSet::new(), true);
             }
             let dot = format!("{}.", field);
@@ -338,7 +350,7 @@ pub(super) fn expr_ro_info(
             (BTreeSet::new(), w || !rf.is_empty())
         }
         ExprKind::StructLit { name, fields, .. } => {
-            let mut out = BTreeSet::new();
+            let mut out = types.view_fields.get(name).cloned().unwrap_or_default();
             let mut widened = false;
             let pmap: HashMap<&str, &Expr> = fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
             if let Some(decl) = types.struct_fields.get(name) {

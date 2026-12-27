@@ -247,7 +247,11 @@ fn collect_stmt_calls(
             | StmtKind::FieldAssign { value, .. }
             | StmtKind::Return(value)
             | StmtKind::Expr(value) => collect_expr_calls(caller_crate, value, scan, out),
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 collect_expr_calls(caller_crate, index, scan, out);
                 collect_expr_calls(caller_crate, value, scan, out);
             }

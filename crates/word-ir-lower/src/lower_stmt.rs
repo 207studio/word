@@ -2,7 +2,7 @@ use crate::nodes::{flatten_field_access, Expr, ExprKind, MatchArm, Origin, Stmt,
 use word_ast::ast::*;
 use word_own::ExitKind;
 
-use crate::lower::{is_array_literal, Binding, FnLowerCtx, LoopTarget, Place};
+use crate::lower::{is_array_literal, Binding, BorrowOrigin, FnLowerCtx, LoopTarget, Place};
 use crate::lower_ext::is_diverging_call;
 use word_ir::ir::{Inst, IrBinOp, IrRetTy, IrType, IrUnOp, MemWidth, Terminator, ValueId};
 use word_ir::layout::{checked_binop, ir_type_of, is_numeric_literal, mem_width_of};
@@ -246,6 +246,13 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     fn lower_as(&mut self, expr: &Expr, want: IrType) -> Result<ValueId, String> {
+        if matches!(expr.kind, ExprKind::U64(_)) && want != IrType::U64 {
+            return Err(format!(
+                "lower: E_TYPE_MISMATCH: literal {} does not fit {:?}",
+                expr.to_source(),
+                want
+            ));
+        }
         let v = match literal_value(expr) {
             Some(value) => self.emit_literal(value, want)?,
             None => self.lower_scalar_expr(expr)?,
@@ -488,6 +495,7 @@ impl<'a> FnLowerCtx<'a> {
         }
         match &expr.kind {
             ExprKind::Int(n) => Ok(self.emit_const_int(*n, IrType::I64)),
+            ExprKind::U64(n) => Ok(self.emit_const_int(*n as i64, IrType::U64)),
             ExprKind::Quantifier => {
                 Err("lower: E_PROOF_ESCAPE: quantifier used as a runtime value".to_string())
             }
@@ -861,7 +869,7 @@ impl<'a> FnLowerCtx<'a> {
             let StmtKind::Let {
                 name: local,
                 value,
-                ownership: Ownership::Copy,
+                ownership,
                 ..
             } = &stmt.kind
             else {
@@ -877,7 +885,11 @@ impl<'a> FnLowerCtx<'a> {
                 .mod_ctx
                 .layouts
                 .resolve_field_chain(&tuple.ty, std::slice::from_ref(field))?;
-            if !self.mod_ctx.drops.needs_drop(&ty) {
+            if *ownership != Ownership::Copy && (!tuple.borrowed() || *ownership != tuple.ownership)
+            {
+                return Err(malformed());
+            }
+            if *ownership != Ownership::Copy || !self.mod_ctx.drops.needs_drop(&ty) {
                 self.lower_stmt(stmt)?;
                 continue;
             }
@@ -885,8 +897,8 @@ impl<'a> FnLowerCtx<'a> {
                 return Err(mismatch());
             }
             let place = Place::Ptr(self.add_const_offset(base, offset));
-            let mut binding = Binding::new(place, ty.clone(), tuple.borrowed);
-            if !tuple.borrowed {
+            let mut binding = Binding::new(place, ty.clone(), tuple.ownership);
+            if !tuple.borrowed() {
                 binding.drop =
                     Some(self.register_owned(place, ty, self.exits.index.at(&stmt.path), local)?);
             }
@@ -919,6 +931,42 @@ impl<'a> FnLowerCtx<'a> {
             }
             None => None,
         };
+        if matches!(ownership, Ownership::View | Ownership::Inout) {
+            let slice_pair = matches!(inferred, Some(Type::Slice(_)))
+                && self.types.callee(value).is_some_and(|f| {
+                    f.ret_ownership == Ownership::Copy
+                        && matches!(f.ret_ty, Type::Slice(_))
+                        && f.params.iter().any(|p| p.ownership == Ownership::Inout)
+                });
+            if ownership == Ownership::Inout && !slice_pair && !self.mutable_place(value) {
+                return Err(format!(
+                    "lower: E_VIEW_MUTATE: inout binding '{name}' requires a mutable place"
+                ));
+            }
+            if let Some((addr, actual)) = self.lower_place(value)? {
+                if inferred.as_ref().is_some_and(|t| t != &actual) {
+                    return Err(format!(
+                        "lower: E_TYPE_MISMATCH: incompatible borrow of '{}' for '{name}'",
+                        actual.display()
+                    ));
+                }
+                let mut binding = Binding::new(Place::Ptr(addr), actual, ownership);
+                let (root, _) = flatten_field_access(value);
+                if !matches!(root.kind, ExprKind::Index(..)) && self.is_param_rooted(root) {
+                    binding.origin = BorrowOrigin::Reborrow;
+                }
+                return self.bind_named(name.to_string(), binding, false);
+            }
+            if ownership == Ownership::Inout && !slice_pair
+                || inferred
+                    .as_ref()
+                    .is_some_and(|t| self.mod_ctx.drops.needs_drop(t))
+            {
+                return Err(format!(
+                    "lower: E_DROP_TEMP: cannot borrow temporary for '{name}'"
+                ));
+            }
+        }
         let needs_value = *ty == Type::Infer && inferred.as_ref().is_none_or(Type::is_numeric);
         if needs_value {
             let v = self.lower_scalar_expr(value)?;
@@ -934,27 +982,17 @@ impl<'a> FnLowerCtx<'a> {
             self.emit_store(addr, 0, v, mem_width_of(&eff_ty));
             self.bind_named(
                 name.to_string(),
-                Binding::new(Place::Slot(slot), eff_ty, false),
+                Binding::new(Place::Slot(slot), eff_ty, ownership),
                 false,
             )?;
             return Ok(());
         }
         let eff_ty = inferred.ok_or_else(|| format!("lower: cannot infer type of '{}'", name))?;
         let droppable = self.mod_ctx.drops.needs_drop(&eff_ty);
-        if droppable && ownership == Ownership::View {
-            if let Some((addr, _)) = self.lower_place(value)? {
-                self.bind_named(
-                    name.to_string(),
-                    Binding::new(Place::Ptr(addr), eff_ty, true),
-                    false,
-                )?;
-                return Ok(());
-            }
-        }
         let slot = self.alloc_slot_for_type(&eff_ty)?;
         let addr = self.emit_slot_addr(slot);
         self.lower_init_at_addr(addr, &eff_ty, value)?;
-        let mut binding = Binding::new(Place::Slot(slot), eff_ty.clone(), false);
+        let mut binding = Binding::new(Place::Slot(slot), eff_ty.clone(), ownership);
         if droppable {
             binding.drop = Some(self.register_owned(
                 Place::Slot(slot),
@@ -974,8 +1012,18 @@ impl<'a> FnLowerCtx<'a> {
             .ok_or_else(|| format!("lower: unknown {} target '{}'", what, name))
     }
 
+    fn writable_binding(&self, name: &str, what: &str) -> Result<Binding, String> {
+        let binding = self.binding(name, what)?;
+        if binding.ownership == Ownership::View {
+            return Err(format!(
+                "lower: E_VIEW_MUTATE: cannot assign through view '{name}'"
+            ));
+        }
+        Ok(binding)
+    }
+
     fn lower_assign(&mut self, name: &str, value: &Expr) -> Result<(), String> {
-        let binding = self.binding(name, "assign")?;
+        let binding = self.writable_binding(name, "assign")?;
         let var_ty = binding.ty.clone();
         if matches!(var_ty, Type::Slice(_)) {
             let (ptr, len) = self.lower_slice_expr(value)?;
@@ -1022,7 +1070,7 @@ impl<'a> FnLowerCtx<'a> {
         fields: &[String],
         value: &Expr,
     ) -> Result<(), String> {
-        let binding = self.binding(target, "field-assign")?;
+        let binding = self.writable_binding(target, "field-assign")?;
         let base_addr = self.place_addr(binding.place);
         self.store_projected(base_addr, &binding.ty, fields, value)
     }
@@ -1034,6 +1082,9 @@ impl<'a> FnLowerCtx<'a> {
         fields: &[String],
         value: &Expr,
     ) -> Result<(), String> {
+        if !self.writable_fields(base_ty, fields, false) {
+            return Err("lower: E_VIEW_MUTATE: field is not writable".into());
+        }
         let (total_off, final_ty) = self.mod_ctx.layouts.resolve_field_chain(base_ty, fields)?;
         let field_addr = self.add_const_offset(base_addr, total_off);
         let droppable = self.mod_ctx.drops.needs_drop(&final_ty);
@@ -1065,7 +1116,7 @@ impl<'a> FnLowerCtx<'a> {
         fields: &[String],
         value: &Expr,
     ) -> Result<(), String> {
-        let binding = self.binding(array, "index-assign")?;
+        let binding = self.writable_binding(array, "index-assign")?;
         let elem_ty = self.element_type(&binding.ty)?;
         self.check_supported(&binding.ty)?;
         let esize = self.mod_ctx.layouts.type_size(&elem_ty)?;
@@ -1362,7 +1413,8 @@ impl<'a> FnLowerCtx<'a> {
                 let target_slot = self.alloc_slot_for_type(&eff_ty)?;
                 let hir_arms = self.types.arms(stmt)?;
                 self.lower_match(scrutinee, (arms, hir_arms), Some((target_slot, &eff_ty)))?;
-                let mut binding = Binding::new(Place::Slot(target_slot), eff_ty.clone(), false);
+                let mut binding =
+                    Binding::new(Place::Slot(target_slot), eff_ty.clone(), Ownership::Copy);
                 if !self.cur_terminated && self.mod_ctx.drops.needs_drop(&eff_ty) {
                     binding.drop = Some(self.register_owned(
                         Place::Slot(target_slot),
@@ -1375,6 +1427,15 @@ impl<'a> FnLowerCtx<'a> {
                 Ok(())
             }
             StmtKind::Assign { name, value } => self.lower_assign(name, value),
+            StmtKind::PlaceAssign { target, value } => {
+                if !self.mutable_place(target) {
+                    return Err("lower: E_VIEW_MUTATE: assignment requires a mutable place".into());
+                }
+                let (addr, ty) = self.lower_place(target)?.ok_or_else(|| {
+                    format!("lower: invalid assignment target '{}'", target.to_source())
+                })?;
+                self.store_projected(addr, &ty, &[], value)
+            }
             StmtKind::FieldAssign {
                 target,
                 fields,

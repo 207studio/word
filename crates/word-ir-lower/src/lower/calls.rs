@@ -165,6 +165,30 @@ impl FnLowerCtx<'_> {
             return Ok(value);
         }
         match callee {
+            "bits_i64_to_u64" | "bits_u64_to_i64"
+                if matches!(self.types.target(full_expr),
+                Some(word_hir::HirCallTarget::Intrinsic(word_hir::IntrinsicKind::Other, name, types)) if name == callee && types.is_empty()) =>
+            {
+                let [arg] = args else {
+                    return Err(format!(
+                        "lower: E_ARITY_MISMATCH: {callee} expects one argument"
+                    ));
+                };
+                let (from, to) = if callee == "bits_i64_to_u64" {
+                    (IrType::I64, IrType::U64)
+                } else {
+                    (IrType::U64, IrType::I64)
+                };
+                let value = if word_ir::is_numeric_literal(arg) {
+                    self.lower_literal_operand(arg, from)?
+                } else {
+                    self.lower_scalar_expr(arg)?
+                };
+                if self.val_type(value) != from {
+                    return Err(format!("lower: E_TYPE_MISMATCH: {callee} expects {from:?}"));
+                }
+                return Ok(self.emit_cast(value, to));
+            }
             "min" | "max" | "sat_sub" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
                 if args.len() == 2 =>
             {

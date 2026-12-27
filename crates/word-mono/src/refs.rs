@@ -201,7 +201,11 @@ impl Refs<'_> {
                 | StmtKind::FieldAssign { value, .. }
                 | StmtKind::Return(value)
                 | StmtKind::Expr(value) => self.expr(value),
-                StmtKind::IndexAssign { index, value, .. } => {
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
                     self.expr(index);
                     self.expr(value);
                 }

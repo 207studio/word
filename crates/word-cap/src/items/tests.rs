@@ -12,6 +12,7 @@ fn structure(name: String, fields: Vec<(String, Type)>, invariant: bool) -> Stru
         Vec::new()
     };
     StructDecl {
+        view_fields: Vec::new(),
         is_pub: false,
         crate_name: String::new(),
         name,

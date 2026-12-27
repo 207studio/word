@@ -126,7 +126,11 @@ fn stmt_children<'a>(s: &'a HirStmt, out: &mut Vec<Node<'a>>) {
         HirStmtKind::Assign { value, .. } | HirStmtKind::FieldAssign { value, .. } => {
             out.push(Node::Expr(value));
         }
-        HirStmtKind::ElemStore { index, value, .. } => {
+        HirStmtKind::PlaceAssign {
+            target: index,
+            value,
+        }
+        | HirStmtKind::ElemStore { index, value, .. } => {
             out.extend([Node::Expr(index), Node::Expr(value)]);
         }
         HirStmtKind::If {

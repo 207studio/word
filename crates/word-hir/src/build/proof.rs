@@ -26,6 +26,7 @@ fn mutates(stmt: &S) -> bool {
         S::Assign { .. }
             | S::FieldAssign { .. }
             | S::ElemStore { .. }
+            | S::PlaceAssign { .. }
             | S::Transition { .. }
             | S::Consume { .. }
     )
@@ -35,7 +36,11 @@ fn pure_builtin(kind: K, name: &str) -> bool {
     matches!(
         kind,
         K::SliceLen | K::SliceGet | K::Min | K::Max | K::SatSub | K::Wrapping | K::Old
-    ) || kind == K::Other && matches!(name, "assert" | "vec_at" | "map_has" | "map_value")
+    ) || kind == K::Other
+        && matches!(
+            name,
+            "bits_i64_to_u64" | "bits_u64_to_i64" | "assert" | "vec_at" | "map_has" | "map_value"
+        )
 }
 
 impl Builder<'_, '_> {
@@ -149,11 +154,11 @@ impl Builder<'_, '_> {
 
     pub(super) fn proof_term(&self, e: &HirExpr) -> bool {
         match &e.kind {
-            E::Quantifier { .. }
-            | E::Call {
-                target: Target::Intrinsic(K::Other, _, _),
+            E::Quantifier { .. } => true,
+            E::Call {
+                target: Target::Intrinsic(K::Other, name, _),
                 ..
-            } => true,
+            } => !matches!(name.as_str(), "bits_i64_to_u64" | "bits_u64_to_i64"),
             E::Call {
                 target: Target::Intrinsic(K::Old, _, _),
                 args,
@@ -173,6 +178,20 @@ impl Builder<'_, '_> {
             }
         }
         let root = match stmt {
+            S::PlaceAssign { target, .. } => match &target.place_base().kind {
+                E::Var {
+                    res: res @ HirVarRef::Local(_),
+                    ..
+                } => Some(res),
+                _ => {
+                    self.error(
+                        "E_HIR_PLACE",
+                        span,
+                        "assignment requires a local place".into(),
+                    );
+                    None
+                }
+            },
             S::Assign { target, .. }
             | S::FieldAssign { root: target, .. }
             | S::ElemStore { root: target, .. }

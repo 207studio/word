@@ -103,6 +103,43 @@ pub struct HirExpr {
     pub span: Span,
 }
 
+impl HirExpr {
+    pub(crate) fn place_base(&self) -> &Self {
+        let mut base = self;
+        while let HirExprKind::FieldAccess(inner, _)
+        | HirExprKind::ElemLoad {
+            container: inner, ..
+        } = &base.kind
+        {
+            base = inner;
+        }
+        base
+    }
+
+    pub(crate) fn binding_ownership(
+        &self,
+        written: Ownership,
+        lookup: impl FnOnce(DefId) -> Option<Ownership>,
+    ) -> Ownership {
+        if written != Ownership::Copy {
+            return written;
+        }
+        match &self.kind {
+            HirExprKind::Call {
+                target: HirCallTarget::Direct(id, _),
+                ..
+            }
+            | HirExprKind::MethodCall {
+                target: HirCallTarget::Direct(id, _),
+                ..
+            } => lookup(*id)
+                .filter(|mode| matches!(mode, Ownership::View | Ownership::Inout))
+                .unwrap_or(written),
+            _ => written,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum HirClosureBody {
     Expr(Box<HirExpr>),
@@ -191,6 +228,7 @@ pub enum HirExprKind {
 
 #[derive(Debug, Clone)]
 pub struct HirMatchArm {
+    pub inout: bool,
     pub pattern: Option<HirExpr>,
     pub binding: Option<(String, LocalId, HirTy)>,
     pub body: Vec<HirStmt>,
@@ -230,6 +268,10 @@ pub enum HirStmtKind {
     Assign {
         name: String,
         target: HirVarRef,
+        value: HirExpr,
+    },
+    PlaceAssign {
+        target: HirExpr,
         value: HirExpr,
     },
     FieldAssign {
@@ -280,6 +322,7 @@ pub enum HirStmtKind {
 
 #[derive(Debug, Clone)]
 pub struct HirStruct {
+    pub view_fields: Vec<String>,
     pub def: DefId,
     pub name: String,
     pub crate_name: String,

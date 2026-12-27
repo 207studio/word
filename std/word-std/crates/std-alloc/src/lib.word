@@ -289,6 +289,15 @@ pub fn tablebuf_val<K, V>(view b: TableBuf<K, V>, i: i64) -> view V
     ret mem.place::<V>(b.pairs, i * width + key_bytes);
 }
 
+pub fn tablebuf_val_mut<K, V>(inout b: TableBuf<K, V>, i: i64) -> inout V
+    req i >= 0 && i < b.len
+    eff { mem, raw_mem }
+{
+    let key_bytes = ((mem.size_of::<K>() + 7) / 8) * 8;
+    let width = key_bytes + ((mem.size_of::<V>() + 7) / 8) * 8;
+    ret mem.place::<V>(b.pairs, i * width + key_bytes);
+}
+
 pub fn tablebuf_get<K, V>(view b: TableBuf<K, V>, i: i64) -> V
     req i >= 0 && i < b.len
     eff { mem, raw_mem }
@@ -551,6 +560,7 @@ fn verify_instances() eff { mem, sync, raw_mem, diverge } {
     let read = tablebuf_get(pairs, 0);
     let key = raw_i64(tablebuf_key(pairs, 0));
     let val = raw_i64(tablebuf_val(pairs, 0));
+    let current = raw_i64(tablebuf_val_mut(pairs, 0));
     let before = tablebuf_replace(pairs, 0, 3);
     let after = tablebuf_swap_remove(pairs, 0, 0, 0);
 

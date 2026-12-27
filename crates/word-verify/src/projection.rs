@@ -21,6 +21,27 @@ struct Held {
     arg: usize,
 }
 
+fn resolve_aliases(e: &Expr, aliases: &std::collections::BTreeMap<String, Expr>) -> Expr {
+    let mut expanded = e.clone();
+    match &mut expanded.kind {
+        ExprKind::Var(name) => {
+            if let Some(source) = aliases.get(name) {
+                return source.clone();
+            }
+        }
+        ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) => {
+            **base = resolve_aliases(base, aliases)
+        }
+        ExprKind::Call { args, .. } => {
+            for arg in args {
+                *arg = resolve_aliases(arg, aliases);
+            }
+        }
+        _ => {}
+    }
+    expanded
+}
+
 fn escape(out: &mut Vec<Finding>, span: Span, message: String) {
     out.push(("E_STACK_ESCAPE", span, message));
 }
@@ -82,7 +103,7 @@ impl<'a> UnitCx<'_, 'a> {
                         escape(
                             out,
                             e.span,
-                            format!("the borrow returned by `{}` can only be passed straight to a `view`/`inout` parameter", callee),
+                            format!("the borrow returned by `{}` requires a scoped binding or a compatible borrowed parameter", callee),
                         );
                     }
                 }
@@ -289,6 +310,37 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn inline_projection(&self, f: &FnDecl) -> bool {
+        let mut pending = vec![f];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(sig) = pending.pop() {
+            if !seen.insert((&sig.crate_name, &sig.name)) {
+                continue;
+            }
+            let mut blocks = vec![sig.body.as_slice()];
+            while let Some(block) = blocks.pop() {
+                for stmt in block {
+                    blocks.extend(child_blocks(stmt));
+                    if let StmtKind::Return(e) = &stmt.kind {
+                        match &e.kind {
+                            ExprKind::Call { callee, .. } if callee == PLACE => {}
+                            ExprKind::Call { callee, .. } => {
+                                match self.view.sig_named(&sig.crate_name, callee) {
+                                    Some(crate::hir_view::Signature::Declared(nested)) => {
+                                        pending.push(nested)
+                                    }
+                                    _ => return true,
+                                }
+                            }
+                            _ => return true,
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn check_projection_source(
         &self,
         f: &FnDecl,
@@ -353,9 +405,6 @@ impl<'a> UnitCx<'_, 'a> {
                 Ok(())
             };
         }
-        if inout {
-            return rejected("must be `mem.place` or an `-> inout` call");
-        }
         let (Some(path), Some(root)) = (field_path(e), field_root(e)) else {
             return rejected("is not a field of a parameter");
         };
@@ -365,6 +414,34 @@ impl<'a> UnitCx<'_, 'a> {
         let fields: Vec<String> = path.split('.').skip(1).map(String::from).collect();
         if !root_ok(root) {
             return rejected("is not rooted in a `view`/`inout` parameter");
+        }
+        if inout {
+            if fields.is_empty() {
+                return rejected("must project a field of an inout parameter");
+            }
+            let mut ty = param.ty.clone();
+            for field in &fields {
+                let (Type::Struct(name) | Type::Generic { name, .. }) = &ty else {
+                    return rejected("is not a writable field");
+                };
+                if self.field_range(&f.crate_name, name, field).is_some()
+                    || self
+                        .contracts()
+                        .invariant_decl(&f.crate_name, name)
+                        .is_some()
+                    || self
+                        .types
+                        .struct_decl(&f.crate_name, name)
+                        .is_some_and(|d| d.view_fields.contains(field))
+                {
+                    return rejected("cannot expose a constrained field as inout");
+                }
+                let Some(next) = self.resolve_field_chain_type(&ty, std::slice::from_ref(field))
+                else {
+                    return rejected("is not a writable field");
+                };
+                ty = next;
+            }
         }
         let through_slice = fields.len() > 1
             && !matches!(
@@ -387,7 +464,13 @@ impl<'a> UnitCx<'_, 'a> {
         self.check_projection_source(f, e, &ret_ty, inout)
     }
 
-    fn check_definition(&self, f: &FnDecl, stmts: &[Stmt], out: &mut Vec<Finding>) {
+    fn check_definition(
+        &self,
+        f: &FnDecl,
+        stmts: &[Stmt],
+        mut aliases: std::collections::BTreeMap<String, Expr>,
+        out: &mut Vec<Finding>,
+    ) {
         let borrowed_param = |name: &str| {
             f.params.iter().any(|p| {
                 p.name == name && matches!(p.ownership, Ownership::View | Ownership::Inout)
@@ -415,10 +498,27 @@ impl<'a> UnitCx<'_, 'a> {
                     ),
                 );
             }
-            let target = match &s.kind {
+            if let StmtKind::Let {
+                name,
+                ownership,
+                value,
+                ..
+            } = &s.kind
+            {
+                let source = resolve_aliases(value, &aliases);
+                aliases.remove(name);
+                if *ownership == Ownership::View
+                    || *ownership == Ownership::Copy
+                        && self.projection_kind(f, value) == Some(Ownership::View)
+                {
+                    aliases.insert(name.clone(), source);
+                }
+            }
+            let target: Option<&str> = match &s.kind {
                 StmtKind::Assign { name, .. } => Some(name),
                 StmtKind::FieldAssign { target, .. } => Some(target),
-                StmtKind::IndexAssign { array, .. } => Some(array),
+                StmtKind::IndexAssign { array, .. } => Some(array.as_str()),
+                StmtKind::PlaceAssign { target, .. } => crate::summary::place_root_var(target),
                 _ => None,
             };
             if let Some(name) = target.filter(|n| borrowed_param(n)) {
@@ -433,9 +533,10 @@ impl<'a> UnitCx<'_, 'a> {
             }
             for_each_stmt_expr(s, &mut |e| self.check_projection_mutation(f, e, out));
             if let StmtKind::Return(e) = &s.kind {
+                let expanded = resolve_aliases(e, &aliases);
                 if let Err(why) = self.check_projection_source(
                     f,
-                    e,
+                    &expanded,
                     &f.ret_ty,
                     f.ret_ownership == Ownership::Inout,
                 ) {
@@ -443,7 +544,15 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             for block in child_blocks(s) {
-                self.check_definition(f, block, out);
+                let mut nested = aliases.clone();
+                if let StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } = &s.kind {
+                    for arm in arms {
+                        if let Some(name) = &arm.binding {
+                            nested.remove(name);
+                        }
+                    }
+                }
+                self.check_definition(f, block, nested, out);
             }
         }
     }
@@ -487,10 +596,20 @@ impl<'a> UnitCx<'_, 'a> {
             _ => Allow::View,
         };
         for s in stmts {
-            let allow = if matches!(s.kind, StmtKind::Return(_)) {
-                returns
-            } else {
-                Allow::No
+            let allow = match &s.kind {
+                StmtKind::Return(_) => returns,
+                StmtKind::Let {
+                    ownership, value, ..
+                } if *ownership != Ownership::Own
+                    && !matches!(&value.kind, ExprKind::Call {callee,..} if callee == PLACE) =>
+                {
+                    if *ownership == Ownership::Inout {
+                        Allow::Inout
+                    } else {
+                        Allow::View
+                    }
+                }
+                _ => Allow::No,
             };
             for_each_stmt_expr(s, &mut |e| {
                 self.check_use(f, e, allow, out);
@@ -529,7 +648,7 @@ impl<'a> UnitCx<'_, 'a> {
                     ),
                 );
             }
-            self.check_definition(f, &f.body, &mut found);
+            self.check_definition(f, &f.body, Default::default(), &mut found);
         }
         self.check_block_uses(f, &f.body, &mut found);
         for e in f.requires.iter().chain(&f.ensures).chain(&f.decreases) {

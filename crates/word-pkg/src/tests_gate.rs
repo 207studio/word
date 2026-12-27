@@ -703,3 +703,29 @@ fn indexed_field_store_checks_opaque_elements_and_nested_fields() {
         );
     }
 }
+
+#[test]
+fn package_linking_keeps_wide_tables_and_nested_store_dependencies() {
+    let lib = "pub const TABLE: [u64; 2] = [0,18446744073709551615];
+        pub fn offset() -> i64 {ret 1;}";
+    let app="use a::*;
+        struct Grid { data: [[u64; 2]; 1] }
+        fn set(inout g: Grid) {g.data[0][offset()] = TABLE[1];}
+        fn main() -> i64 { let g = Grid { data: [TABLE] }; set(g); ret bits_u64_to_i64(g.data[0][1]); }";
+    let ws = load("wide_table", &[("a", "", lib), ("app", "\"a\"", app)]).unwrap();
+    let linked = assert_linked_matches_verified(&ws, "app");
+    assert!(linked.functions.iter().any(|f| f.name == "a__offset"));
+    assert!(linked.consts.iter().any(|c|c.name=="a__TABLE" && matches!(&c.value.kind,word_ast::ExprKind::ArrayLit(elements) if matches!(elements[1].kind,word_ast::ExprKind::SpecInt(word_ast::BoundLit(n)) if n==i128::from(u64::MAX)))));
+}
+
+#[test]
+fn opaque_fields_are_protected_through_nested_array_writes() {
+    let lib = "pub opaque struct Key { bytes: [u8; 4] }";
+    let app = "use a::*; fn set(inout keys: [Key; 2]) {keys[0].bytes[1] = 1;} fn main() {}";
+    let err = load(
+        "opaque_nested_array",
+        &[("a", "", lib), ("app", "\"a\"", app)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::OpaqueViolation);
+}

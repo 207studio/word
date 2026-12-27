@@ -311,6 +311,13 @@ impl Check<'_, '_> {
                 self.expr(state, value)?;
                 state.place(target, fields, true, span)?;
             }
+            StmtKind::PlaceAssign { target, value } => {
+                self.expr(state, target)?;
+                self.expr(state, value)?;
+                if let Some(root) = crate::summary::place_root_var(target) {
+                    state.place(root, &[], true, span)?;
+                }
+            }
             StmtKind::IndexAssign {
                 array,
                 index,

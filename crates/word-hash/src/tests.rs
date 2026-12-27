@@ -175,6 +175,7 @@ fn crate_abi_hash_invariance_and_invalidation() {
         span: sp(),
     });
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -353,6 +354,7 @@ fn proof_unit_hash_covers_referenced_defs_new_ast_and_fail_closed_callees() {
         mono_origin: None,
     });
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -645,6 +647,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
     let mut prog = empty_program();
     // Cyclic structs and consts must terminate cleanly without infinite recursion.
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -659,6 +662,7 @@ fn nested_field_assign_array_repeat_and_cyclic_defs_are_sound() {
         mono_origin: None,
     });
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -775,6 +779,7 @@ fn let_match_hashing_alpha_invariance_and_callee_collection() {
                         scrutinee: var_expr("x"),
                         arms: vec![
                             MatchArm {
+                                inout: false,
                                 pattern: Some(int_expr(0)),
                                 binding: None,
                                 body: vec![Stmt {
@@ -790,6 +795,7 @@ fn let_match_hashing_alpha_invariance_and_callee_collection() {
                                 }],
                             },
                             MatchArm {
+                                inout: false,
                                 pattern: None,
                                 binding: None,
                                 body: vec![Stmt {
@@ -855,6 +861,7 @@ fn struct_default_callee_collected_before_callees_section() {
     );
     prog.functions.push(default_fn);
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -956,6 +963,7 @@ fn crate_abi_hash_transitively_hashes_referenced_consts_enums_defaults_and_contr
     );
     prog.functions.push(helper);
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -1038,6 +1046,7 @@ fn crate_abi_hash_transitively_hashes_referenced_consts_enums_defaults_and_contr
 fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
     let mut prog = empty_program();
     prog.structs.push(StructDecl {
+        view_fields: Vec::new(),
         is_opaque: false,
         models: Vec::new(),
         invariants: Vec::new(),
@@ -1141,6 +1150,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
                         scrutinee: var_expr("ev_val"),
                         arms: vec![
                             MatchArm {
+                                inout: false,
                                 pattern: Some(Expr {
                                     kind: ExprKind::EnumVariant {
                                         enum_name: "Event".to_string(),
@@ -1163,6 +1173,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
                                 }],
                             },
                             MatchArm {
+                                inout: false,
                                 pattern: None,
                                 binding: None,
                                 body: vec![Stmt {

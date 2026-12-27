@@ -157,6 +157,7 @@ pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
                         arm_map.remove(b);
                     }
                     MatchArm {
+                        inout: a.inout,
                         pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, map)),
                         binding: a.binding.clone(),
                         body: rename_vars_in_stmts(&a.body, &arm_map),
@@ -228,6 +229,7 @@ fn rename_block(
                             arm_map.remove(b);
                         }
                         MatchArm {
+                            inout: a.inout,
                             pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
                             binding: a.binding.clone(),
                             body: rename_vars_in_stmts(&a.body, &arm_map),
@@ -250,6 +252,10 @@ fn rename_block(
             }
             StmtKind::Assign { name, value } => StmtKind::Assign {
                 name: cur.get(name).cloned().unwrap_or_else(|| name.clone()),
+                value: rename_vars_in_expr(value, &cur),
+            },
+            StmtKind::PlaceAssign { target, value } => StmtKind::PlaceAssign {
+                target: rename_vars_in_expr(target, &cur),
                 value: rename_vars_in_expr(value, &cur),
             },
             StmtKind::FieldAssign {
@@ -291,6 +297,7 @@ fn rename_block(
                             arm_map.remove(b);
                         }
                         MatchArm {
+                            inout: a.inout,
                             pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
                             binding: a.binding.clone(),
                             body: rename_vars_in_stmts(&a.body, &arm_map),

@@ -344,6 +344,9 @@ fn walk_scoped(
                 let mut next = next_fresh_local_id(env);
                 h.write_u64(arms.len() as u64);
                 for a in arms {
+                    if a.inout {
+                        h.write_tag("arm:inout");
+                    }
                     if let Some(p) = &a.pattern {
                         h.write_bool(true);
                         walk_expr(h, p, env, refs);

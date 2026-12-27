@@ -17,9 +17,10 @@ impl Pattern {
                 .any(|s| matches!(&s.kind, StmtKind::Let {name, ..} if name == "move"))
     }
 
-    pub(super) fn arm(mut self, body: Vec<Stmt>) -> MatchArm {
+    pub(super) fn arm(mut self, body: Vec<Stmt>, inout: bool) -> MatchArm {
         self.projections.extend(body);
         MatchArm {
+            inout,
             pattern: self.expr,
             binding: self.binding,
             body: self.projections,
@@ -42,6 +43,7 @@ impl Parser {
                 .map(|(i, tp)| (i.to_string(), Type::TypeParam(tp.clone())))
                 .collect();
             StructDecl {
+                view_fields: Vec::new(),
                 name: format!("__word_tuple{n}"),
                 is_pub: true,
                 crate_name: String::new(),
@@ -130,7 +132,7 @@ impl Parser {
         self.payload_expr(args, span)
     }
 
-    pub(super) fn match_pattern(&mut self) -> Result<Pattern, String> {
+    pub(super) fn match_pattern(&mut self, inout: bool) -> Result<Pattern, String> {
         let expr = self.parse_match_pattern()?;
         let mut result = Pattern {
             expr,
@@ -142,14 +144,25 @@ impl Parser {
             Some(ExprKind::EnumVariant { .. })
         ) && self.peek().kind == TokenKind::LParen
         {
-            let (binding, projections) = self.unpack_bindings(true)?;
+            let (binding, projections) = self.unpack_bindings(
+                true,
+                if inout {
+                    Ownership::Inout
+                } else {
+                    Ownership::Copy
+                },
+            )?;
             result.binding = (binding != "_").then_some(binding);
             result.projections = projections;
         }
         Ok(result)
     }
 
-    fn unpack_bindings(&mut self, pattern: bool) -> Result<(String, Vec<Stmt>), String> {
+    fn unpack_bindings(
+        &mut self,
+        pattern: bool,
+        ownership: Ownership,
+    ) -> Result<(String, Vec<Stmt>), String> {
         let span = self.expect(TokenKind::LParen)?.span;
         let mut names = Vec::new();
         let mut seen = HashSet::new();
@@ -205,7 +218,7 @@ impl Parser {
                 Stmt {
                     kind: StmtKind::Let {
                         name,
-                        ownership: Ownership::Copy,
+                        ownership,
                         ty: Type::Infer,
                         refinement: None,
                         value,
@@ -222,7 +235,13 @@ impl Parser {
         span: Span,
         ownership: Ownership,
     ) -> Result<Vec<Stmt>, String> {
-        let (name, projections) = self.unpack_bindings(false)?;
+        let (name, projections) = self.unpack_bindings(
+            false,
+            match ownership {
+                Ownership::View | Ownership::Inout => ownership,
+                _ => Ownership::Copy,
+            },
+        )?;
         let ty = if self.peek().kind == TokenKind::Colon {
             self.advance();
             self.parse_unrefined_type("tuple binding")?

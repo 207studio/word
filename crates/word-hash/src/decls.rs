@@ -20,6 +20,10 @@ pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
         h.write_str(fname);
         hash_type(h, fty);
     }
+    if !s.view_fields.is_empty() {
+        h.write_tag("struct:view_fields");
+        hash_strs(h, &s.view_fields);
+    }
     let empty_env = HashMap::new();
     h.write_u64(s.defaults.len() as u64);
     for def in &s.defaults {

@@ -64,8 +64,9 @@ fn searches(data: &[i64]) -> IrModule {
         block(8, vec![], jump(4, &[14, 19])),
     ];
     let mut m = empty_module(vec![func(&[WORD; 3], WORD, &[], blocks, types)]);
-    m.strings
-        .push(String::from_utf8(data.iter().flat_map(|v| v.to_le_bytes()).collect()).unwrap());
+    m.strings.push(word_ir::IrLiteral(
+        data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    ));
     m
 }
 

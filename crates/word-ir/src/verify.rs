@@ -937,7 +937,7 @@ mod tests {
     #[test]
     fn valid_loop_and_calls_pass() {
         let mut m = empty_module();
-        m.strings.push("hi".to_string());
+        m.strings.push("hi".into());
 
         let mut helper = base_func(0, "helper", IrRetTy::Slice);
         helper.params = vec![

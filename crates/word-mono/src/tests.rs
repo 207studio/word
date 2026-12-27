@@ -1660,3 +1660,60 @@ fn qualified_roots_select_only_the_owner_and_missing_roots_fail_closed() {
         .unwrap_err()
         .contains("c::same"));
 }
+
+#[test]
+fn nested_assignment_and_full_width_literals_select_concrete_instances() {
+    let p = mono(&format!(
+        "{ID}
+        struct Rows<T> {{ data: [[T; 2]; 1] }}
+        const MAX: u64 = 18446744073709551615;
+        const TABLE: [u64; 2] = [0, MAX];
+        fn set(inout rows: Rows<u64>) -> i64 {{
+            rows.data[0][1] = id(18446744073709551615);
+            let value = id(TABLE[1]);
+            ret id(bits_u64_to_i64(id(bits_i64_to_u64(bits_u64_to_i64(value)))));
+        }}"
+    ));
+    assert!(fn_names(&p).contains(&"id__u64"));
+    assert!(fn_names(&p).contains(&"id__i64"));
+    assert!(matches!(
+        func(&p, "set").body[0].kind,
+        StmtKind::PlaceAssign { .. }
+    ));
+    let hir = word_hir::build_hir(&p);
+    hir.validate_complete().unwrap();
+    hir.validate_structure(&p).unwrap();
+    assert_eq!(hir.consts.get_i128("", "MAX"), Some(i128::from(u64::MAX)));
+}
+
+#[test]
+fn inout_patterns_preserve_the_payload_and_scoped_alias() {
+    let p = mono(&format!(
+        "{OPT}
+        fn change(inout slot: Option<i64>) {{
+            match inout slot {{
+                Option::Some(x) => {{ let inout y = x; y = 5; }}
+                Option::None => {{ slot = Option::Some(0); }}
+            }}
+        }}"
+    ));
+    let StmtKind::Match { arms, .. } = &func(&p, "change").body[0].kind else {
+        panic!()
+    };
+    assert!(arms.iter().all(|a| a.inout));
+    let hir = word_hir::build_hir(&p);
+    hir.validate_complete().unwrap();
+    hir.validate_structure(&p).unwrap();
+    let word_hir::HirStmtKind::Match { arms, .. } = &hir.fns[0].body[0].kind else {
+        panic!()
+    };
+    assert!(arms.iter().all(|a| a.inout));
+    assert!(matches!(
+        &arms[0].body[0].kind,
+        word_hir::HirStmtKind::Let {
+            ownership: Ownership::Inout,
+            ty: word_hir::HirTy::I64,
+            ..
+        }
+    ));
+}

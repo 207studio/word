@@ -165,7 +165,11 @@ impl FnLowerCtx<'_> {
     }
 
     pub(crate) fn emit_str_ptr(&mut self, s: &str) -> ValueId {
-        let str_id = self.mod_ctx.intern_string(s);
+        self.emit_literal_ptr(s.into())
+    }
+
+    pub(crate) fn emit_literal_ptr(&mut self, literal: IrLiteral) -> ValueId {
+        let str_id = self.mod_ctx.intern_literal(literal);
         let dst = self.alloc_val(IrType::Ptr);
         self.emit(Inst::StrPtr { dst, str_id });
         dst

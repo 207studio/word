@@ -205,7 +205,12 @@ impl<'a> UnitCx<'_, 'a> {
         } {
             let writable = param.ownership != Ownership::View;
             let writes_back = writable && !self.copies_aggregate(param.ownership, p_ty);
-            let arg_has_view = arg_infos[i].is_view || !arg_infos[i].ro_struct_fields.is_empty();
+            let decl = self.types.struct_decl(&f.crate_name, &sname);
+            let arg_has_view = arg_infos[i].is_view
+                || arg_infos[i].ro_struct_fields.iter().any(|field| {
+                    param.ownership != Ownership::Inout
+                        || !decl.is_some_and(|d| d.view_fields.contains(field))
+                });
             if arg_has_view {
                 fx.any_view_struct_arg = true;
             }

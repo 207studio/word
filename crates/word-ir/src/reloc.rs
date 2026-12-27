@@ -1,5 +1,5 @@
 use crate::debug::{DebugEvent, SourceLocation};
-use crate::{FuncId, Inst, IrExtern, IrFunc, IrParam, StrId};
+use crate::{FuncId, Inst, IrExtern, IrFunc, IrLiteral, IrParam, StrId};
 
 mod codec;
 
@@ -44,7 +44,7 @@ pub struct RelocFunc {
     callee_keys: Vec<String>,
     address_keys: Vec<String>,
     pub extern_sigs: Vec<IrExtern>,
-    pub literals: Vec<String>,
+    pub literals: Vec<IrLiteral>,
     pub helpers: Vec<String>,
     origin_keys: Vec<String>,
 }
@@ -69,9 +69,9 @@ pub fn visit_origins(
     Some(())
 }
 
-fn intern(table: &mut Vec<String>, item: &str) -> u32 {
+fn intern<T: Clone + PartialEq>(table: &mut Vec<T>, item: &T) -> u32 {
     let index = table.iter().position(|s| s == item).unwrap_or_else(|| {
-        table.push(item.to_owned());
+        table.push(item.clone());
         table.len() - 1
     });
     index as u32
@@ -101,7 +101,7 @@ impl RelocFunc {
     pub fn capture(
         func: &IrFunc,
         names: &[String],
-        strings: &[String],
+        strings: &[IrLiteral],
         origins: &[String],
         order: &[StrId],
         helpers: Vec<String>,
@@ -149,7 +149,7 @@ impl RelocFunc {
         name: &str,
         id: FuncId,
         function: impl Fn(&str) -> Option<FuncId>,
-        literal: impl Fn(&str) -> Option<StrId>,
+        literal: impl Fn(&IrLiteral) -> Option<StrId>,
         origin: impl Fn(&str, u32) -> Option<u32>,
     ) -> Option<IrFunc> {
         let mut f = self.local_ir;

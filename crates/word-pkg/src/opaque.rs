@@ -344,6 +344,7 @@ impl<'a> Env<'a> {
 
     fn type_of(&self, expr: &Expr, locals: &Locals) -> Type {
         match &expr.kind {
+            ExprKind::SpecInt(_) => Type::U64,
             ExprKind::Int(_) => Type::I64,
             ExprKind::Bool(_) => Type::Bool,
             ExprKind::Var(name) => locals
@@ -366,6 +367,11 @@ impl<'a> Env<'a> {
             } => {
                 if locals.contains_key(callee) {
                     return Type::Infer;
+                }
+                match callee.as_str() {
+                    "bits_i64_to_u64" => return Type::U64,
+                    "bits_u64_to_i64" => return Type::I64,
+                    _ => {}
                 }
                 if matches!(callee.as_str(), "mem.take" | "mem.copy" | "mem.place") {
                     return type_args.first().cloned().unwrap_or(Type::Infer);
@@ -783,7 +789,15 @@ impl<'a> Env<'a> {
         ret_mode: Mode,
         locals: &Locals,
     ) -> Result<(), Violation> {
-        self.expr(scrutinee, Mode::Move, locals)?;
+        self.expr(
+            scrutinee,
+            if arms.iter().any(|a| a.inout) {
+                Mode::Inout
+            } else {
+                Mode::Move
+            },
+            locals,
+        )?;
         let scrutinee_ty = self.expand(&self.type_of(scrutinee, locals));
         let decl = head(&scrutinee_ty).and_then(|n| self.enums.get(n));
         for arm in arms {
@@ -889,6 +903,10 @@ impl<'a> Env<'a> {
                 } => {
                     let base = locals.get(target).cloned().unwrap_or(Type::Infer);
                     self.check_write(base, fields, stmt.span)?;
+                    self.expr(value, Mode::Move, locals)?;
+                }
+                StmtKind::PlaceAssign { target, value } => {
+                    self.expr(target, Mode::Inout, locals)?;
                     self.expr(value, Mode::Move, locals)?;
                 }
                 StmtKind::IndexAssign {

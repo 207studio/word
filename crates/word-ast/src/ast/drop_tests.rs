@@ -47,6 +47,7 @@ fn struct_drop_dag_reuses_queries() {
     for i in 0..DEPTH {
         let name = format!("S{i}");
         p.structs.push(StructDecl {
+            view_fields: Vec::new(),
             is_pub: false,
             crate_name: String::new(),
             name: name.clone(),

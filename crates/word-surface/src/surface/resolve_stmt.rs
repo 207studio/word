@@ -160,6 +160,11 @@ impl SurfaceResolver {
                 let expected = self.lookup_field_chain_ty(known_ty(env, target), fields);
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
+            StmtKind::PlaceAssign { target, value } => {
+                self.resolve_expr(target, None, ret_ty, env, bounds, crate_name)?;
+                let expected = self.infer_expr_ty(target, env);
+                self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
+            }
             StmtKind::IndexAssign {
                 array,
                 fields,

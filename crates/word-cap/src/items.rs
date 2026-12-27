@@ -191,7 +191,11 @@ fn rewrite_stmts(
                 }
             }
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => fix(value),
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 fix(index);
                 fix(value);
             }
@@ -265,7 +269,11 @@ pub fn for_each_stmt_expr<'e>(s: &'e Stmt, visit: &mut dyn FnMut(&'e Expr)) {
         StmtKind::LetMatch { scrutinee, .. } | StmtKind::Match { scrutinee, .. } => {
             visit(scrutinee)
         }
-        StmtKind::IndexAssign { index, value, .. } => {
+        StmtKind::PlaceAssign {
+            target: index,
+            value,
+        }
+        | StmtKind::IndexAssign { index, value, .. } => {
             visit(index);
             visit(value);
         }

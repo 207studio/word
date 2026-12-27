@@ -1,0 +1,57 @@
+use std_core::*;
+use std_collections::*;
+
+struct Lexer {
+    src: view Slice<u8>,
+    pos: i64
+}
+
+fn next_token(inout lexer: Lexer) -> i64 eff { mem } {
+    let src = lexer.src;
+    let n = slice.len(src);
+    let from = lexer.pos;
+    if from < 0 || from >= n { ret -1; }
+    let start = -1;
+    for i in from..n {
+        if is_ascii_space(slice.load_u8(src, i)) {
+            if start >= 0 {
+                lexer.pos = i;
+                ret start;
+            }
+        } else {
+            if start < 0 { start = i; }
+        }
+    }
+    lexer.pos = n;
+    ret start;
+}
+
+fn main() -> i64 eff { mem, io } {
+    let argv: Vec<String> = vec_new();
+    argv.push(string_from_str(slice.from_str("  hello\t  world\nWORD")));
+    if argv.len() == 1 {
+        let arg = argv.at(0);
+        let view text = arg.as_slice();
+        let input = Lexer { src: text, pos: 0 };
+        let first = next_token(input);
+        let end = input.pos;
+        let second = next_token(input);
+        let stop = input.pos;
+        if first != 2 || end != 7 || second != 10 || stop != 15 { ret 1; }
+        if next_token(input) != 16 { ret 2; }
+        if next_token(input) != -1 { ret 3; }
+        if slice.len(text) != 20 || input.pos != 20 { ret 4; }
+        let a = string_from_str(slice.sub(text, first, end));
+        let b = string_from_str(slice.sub(text, second, stop));
+        let prefix = a + slice.from_str(" ");
+        let message = prefix + b;
+        let greeting = message + "!";
+        if a.len() != 5 || b.len() != 5 { ret 5; }
+        if greeting.eq_bytes(slice.from_str("hello world!")) == false { ret 6; }
+        io.println(greeting);
+    } else {
+        ret 7;
+    }
+    argv.clear();
+    ret argv.len();
+}

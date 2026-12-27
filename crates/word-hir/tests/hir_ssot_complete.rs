@@ -136,7 +136,11 @@ impl<'a> Ast<'a> {
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
                 self.expr(value)
             }
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 self.expr(index);
                 self.expr(value);
             }

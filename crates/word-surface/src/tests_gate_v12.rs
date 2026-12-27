@@ -136,11 +136,13 @@ fn temporaries_avoid_names_in_every_spec_and_item_position() {
     let arms = |pattern| {
         vec![
             MatchArm {
+                inout: false,
                 pattern: Some(pattern),
                 binding: None,
                 body: vec![tail(int(1))],
             },
             MatchArm {
+                inout: false,
                 pattern: None,
                 binding: None,
                 body: vec![tail(int(2))],
@@ -645,6 +647,7 @@ fn unknown_payload() -> Expr {
 
 fn shadowing_arm(body: Stmt) -> Vec<MatchArm> {
     vec![MatchArm {
+        inout: false,
         pattern: Some(unknown_payload()),
         binding: Some("e".into()),
         body: vec![body],
@@ -695,6 +698,7 @@ fn shadowing_binding_of_unknown_type_never_keeps_the_outer_type() {
                     refinement: None,
                     scrutinee: int(0),
                     arms: vec![MatchArm {
+                        inout: false,
                         pattern: None,
                         binding: None,
                         body: vec![tail(unknown())],
@@ -861,6 +865,7 @@ fn selection() -> Expr {
         arms: [Some(int(1)), Some(int(2)), None]
             .into_iter()
             .map(|pattern| MatchArm {
+                inout: false,
                 pattern,
                 binding: None,
                 body: vec![tail(int(3))],

@@ -26,6 +26,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
         resources: vec![],
         structs: vec![
             StructDecl {
+                view_fields: Vec::new(),
                 field_ranges: Vec::new(),
                 is_opaque: false,
                 models: Vec::new(),
@@ -43,6 +44,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
                 span: sp(),
             },
             StructDecl {
+                view_fields: Vec::new(),
                 field_ranges: Vec::new(),
                 is_opaque: false,
                 models: Vec::new(),
@@ -188,6 +190,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
                         scrutinee: var("code"),
                         arms: vec![
                             MatchArm {
+                                inout: false,
                                 pattern: Some(ex(ExprKind::EnumVariant {
                                     type_args: Vec::new(),
                                     enum_name: "Status".to_string(),
@@ -205,6 +208,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
                                 })],
                             },
                             MatchArm {
+                                inout: false,
                                 pattern: None,
                                 binding: None,
                                 body: vec![st(StmtKind::Return(int(-1)))],

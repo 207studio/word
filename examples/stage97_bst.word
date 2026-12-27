@@ -1,0 +1,67 @@
+use std_core::*;
+use std_alloc::*;
+
+const COUNT: i64 = 200000;
+const STRIDE: i64 = 123607;
+const DEPTH: i64 = 64;
+
+struct Node {
+    key: i64,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>
+}
+
+fn insert(inout tree: Option<Box<Node>>, key: i64, depth: i64) -> bool
+    req depth >= 0
+    dec depth
+    eff { mem }
+{
+    if depth == 0 { ret false; }
+    match inout tree {
+        Option::None => {
+            let leaf = Node { key: key, left: Option::None, right: Option::None };
+            tree = Option::Some(box_new(leaf));
+            ret true;
+        }
+        Option::Some(child) => {
+            let inout node = box_at_mut(child);
+            if key < node.key { ret insert(node.left, key, depth - 1); }
+            if key > node.key { ret insert(node.right, key, depth - 1); }
+            ret false;
+        }
+    }
+}
+
+fn inorder(view tree: Option<Box<Node>>, start: i64, depth: i64) -> i64
+    req depth >= 0
+    dec depth
+    eff { mem }
+{
+    if depth == 0 { ret -1; }
+    match tree {
+        Option::None => { ret start; }
+        Option::Some(child) => {
+            let view node = box_at(child);
+            let next = inorder(node.left, start, depth - 1);
+            if next < 0 || next >= COUNT || node.key != next { ret -1; }
+            ret inorder(node.right, next + 1, depth - 1);
+        }
+    }
+}
+
+fn main() -> i64 eff { mem, clock, io } {
+    let tree: Option<Box<Node>> = Option::None;
+    let start = clock.now_ns();
+    for i in 0..COUNT {
+        let key = (i * STRIDE) % COUNT;
+        if insert(tree, key, DEPTH) == false { ret 1; }
+    }
+    let elapsed = wrapping_sub(clock.now_ns(), start);
+    if insert(tree, 0, DEPTH) { ret 2; }
+    if insert(tree, COUNT - 1, DEPTH) { ret 2; }
+    let size = inorder(tree, 0, DEPTH);
+    if size != COUNT { ret 3; }
+    io.println(size);
+    io.println(elapsed);
+    ret 0;
+}

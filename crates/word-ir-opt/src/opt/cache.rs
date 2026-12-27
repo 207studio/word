@@ -37,7 +37,7 @@ pub(super) struct Pass<'a> {
     origins: &'a OriginTable,
     names: Vec<String>,
     functions: &'a BTreeMap<String, FuncId>,
-    strings: &'a [String],
+    strings: &'a [word_ir::IrLiteral],
     units: Vec<Unit>,
     stable_before: bool,
 }
@@ -218,7 +218,7 @@ pub fn optimize_cached_selected(
         .strings
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.as_str(), StrId(i as u32)))
+        .map(|(i, s)| (s, StrId(i as u32)))
         .collect();
     let mut units = Vec::with_capacity(module.functions.len());
     for f in &mut module.functions {

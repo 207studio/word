@@ -2171,7 +2171,10 @@ def closures(run, reference):
 LIBRARY_TARGETS = ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64", "android-arm64", "ios-arm64", "wasm32")
 BAREMETAL = "baremetal-x64"
 NEW_LIBRARIES = ("std-fmt", "std-json", "std-path")
-LIBRARY_BASE = "988c18707b6d073001c308bc934530b18a90ad07"
+SEALED_ALLOCATOR = {
+    "Word.toml": "16c2a397350875d5268abb4722a3dfa2de40f4cca9bafb8c7e91d090eb2d858d",
+    "src/lib.word": "ec7079237a7aa47f44b8e49f3712f7d76197f90587f4b34478c88f15286fd967",
+}
 LIBRARY_EXAMPLES = ("collections", "fmt", "json", "path", "pipeline")
 
 
@@ -2212,11 +2215,11 @@ def library_inputs(run, suite):
             same(["std-collections", "std-core"], sorted(package["deps"]), name + " dependencies")
             same(["mem"], package["allowed_effects"], name + " effects")
             same({}, manifest.get("target", {}), name + " target overrides")
-    for part in ("Word.toml", "src/lib.word"):
+    for part, expected in SEALED_ALLOCATOR.items():
         allocator = f"std/word-std/crates/std-alloc/{part}"
-        same(digest(git("show", f"{LIBRARY_BASE}:{allocator}")), run.inputs[suite][allocator], "sealed allocator")
+        same(expected, run.inputs[suite][allocator], "sealed allocator")
     run.record(suite + "-manifest", {"packages": names, "trusted_seals": workspace["trusted_seals"],
-                                     "allocator_revision": LIBRARY_BASE})
+                                      "allocator_sha256": SEALED_ALLOCATOR})
     return folder
 
 

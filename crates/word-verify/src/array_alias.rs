@@ -206,6 +206,15 @@ impl<'s> Scan<'s> {
                 self.touch(target).written = true;
                 stack.push(Item::Expr(value, Mode::Value));
             }
+            StmtKind::PlaceAssign { target, value } => {
+                if let Some(root) = crate::summary::place_root_var(target) {
+                    self.touch(root).written = true;
+                }
+                stack.extend([
+                    Item::Expr(target, Mode::Read),
+                    Item::Expr(value, Mode::Value),
+                ]);
+            }
             StmtKind::IndexAssign {
                 array,
                 index,

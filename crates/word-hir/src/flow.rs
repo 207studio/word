@@ -976,6 +976,24 @@ impl<'a> Scan<'a> {
                 fields,
                 value,
             } => self.write(target, &fields.join("."), value),
+            StmtKind::PlaceAssign { target, value } => {
+                let place = self.eval(target);
+                let val = self.consume(value);
+                let Some(name) = crate::summary::root_var(target) else {
+                    return;
+                };
+                let Some(var) = self.var(name) else { return };
+                let root = var.param;
+                let old = place.all();
+                if var.drops_on_write && self.overwrite_free(&old, place.ty.as_ref(), root, "") {
+                    self.facts
+                        .unreplaced
+                        .extend(root.filter(|&pi| carries(&val.prov, pi, "")));
+                }
+                let set = blur(&val.all());
+                self.store(name, &set);
+                self.mem_store(&old, None, &set);
+            }
             StmtKind::IndexAssign {
                 array,
                 fields,
@@ -1144,7 +1162,8 @@ impl<'a> Scan<'a> {
                 }
                 _ => false,
             };
-            let transfer = arm.binding.is_some()
+            let transfer = !arm.inout
+                && arm.binding.is_some()
                 && payload.is_some()
                 && can_transfer
                 && !scr.borrowed
@@ -1182,7 +1201,7 @@ impl<'a> Scan<'a> {
                         ty: payload,
                         owned: transfer,
                         owns_on_write: transfer,
-                        drops_on_write: transfer,
+                        drops_on_write: transfer || arm.inout,
                         taken: false,
                         param: None,
                     },
@@ -1278,7 +1297,8 @@ impl<'a> Scan<'a> {
         match &e.kind {
             ExprKind::Quantifier { .. } => Val::scalar(Type::Bool),
             ExprKind::Int(_) => Val::scalar(Type::I64),
-            ExprKind::Closure(_) | ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => Val::default(),
+            ExprKind::SpecInt(_) => Val::scalar(Type::U64),
+            ExprKind::Closure(_) | ExprKind::RefSubject(_) => Val::default(),
             ExprKind::Float(_) => Val::scalar(Type::F64),
             ExprKind::Bool(_) => Val::scalar(Type::Bool),
             ExprKind::Unit => Val::scalar(Type::Unit),
@@ -1551,6 +1571,22 @@ impl<'a> Scan<'a> {
             return self.intrinsic(callee, rule, args, type_args);
         }
         match callee {
+            "bits_i64_to_u64" | "bits_u64_to_i64" => {
+                let mut set = Atoms::new();
+                for a in args {
+                    let val = self.eval(a);
+                    self.discard_temp(&val);
+                    join_atoms(&mut set, val.all());
+                }
+                Val::whole(
+                    &set,
+                    Some(if callee == "bits_i64_to_u64" {
+                        Type::U64
+                    } else {
+                        Type::I64
+                    }),
+                )
+            }
             "fmt.float_byte" => self.intrinsic(callee, MemRule::Pure, args, type_args),
             "slice.set" | "slice.store_i64" => {
                 let vals: Vec<Val> = args

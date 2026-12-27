@@ -139,7 +139,9 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn arms(&mut self, scrutinee: &Expr, arms: &[MatchArm], value: bool) -> (bool, Val) {
         let mut scr = self.eval(scrutinee);
         let decl = match &scr.ty {
-            Some(Type::Enum(n)) => self.cx.table.enum_decl(&self.crate_name, n),
+            Some(Type::Enum(n) | Type::Generic { name: n, .. }) => {
+                self.cx.table.enum_decl(&self.crate_name, n)
+            }
             _ => None,
         };
         let outer = self.st.vars.len();
@@ -148,7 +150,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             .filter(|(_, rel)| rel.is_empty())
             .map(|(i, _)| i);
         let droppable = self.needs_drop(scr.ty.as_ref());
-        let take = droppable
+        let inout = arms.iter().any(|a| a.inout);
+        let location = self.located(scrutinee);
+        let take = !inout
+            && droppable
             && (scr.temp || source.is_some_and(|i| self.st.vars[i].1.owns))
             && decl.is_some_and(|d| self.cx.table.info.decl(&d.name).is_none());
         if take {
@@ -177,6 +182,20 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 _ => None,
             };
+            if arm.inout
+                && decl.is_some_and(|d| {
+                    d.variants
+                        .iter()
+                        .any(|v| Some(&v.name) == variant.as_ref() && v.payload.is_none())
+                })
+            {
+                if let Some((root, path)) = &location {
+                    let payload = format!("{path}?");
+                    if is_exact(&payload) {
+                        write(&mut self.st.var(*root).prov, &payload, &Paths::new(), true);
+                    }
+                }
+            }
             if arm.binding.is_some() || (take && variant.is_some()) {
                 let payload = decl.and_then(|d| {
                     d.variants
@@ -198,6 +217,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                     ty: payload,
                     sweep: scr.sweep,
                     source,
+                    replaces: arm.inout,
+                    writeback: location
+                        .as_ref()
+                        .filter(|_| arm.inout)
+                        .map(|(i, path)| (*i, format!("{path}?"))),
                     ..Val::default()
                 };
                 let v = self.filtered(v);
@@ -403,9 +427,24 @@ impl<'t, 'a> Flow<'t, 'a> {
                 ownership,
                 ..
             } => {
-                let mut v = self.consume(value);
+                let ownership = match (&value.kind, ownership) {
+                    (ExprKind::Call { callee, .. }, Ownership::Copy) => self
+                        .cx
+                        .table
+                        .sig(&self.crate_name, callee)
+                        .map_or(*ownership, |sig| sig.projection),
+                    _ => *ownership,
+                };
+                let mut v = if matches!(ownership, Ownership::View | Ownership::Inout) {
+                    self.eval(value)
+                } else {
+                    self.consume(value)
+                };
+                if ownership == Ownership::Inout {
+                    v.writeback = self.located(value);
+                }
                 v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
-                self.bind(name, *ownership, ty, v);
+                self.bind(name, ownership, ty, v);
                 self.alias_roots(name, value);
                 false
             }
@@ -456,7 +495,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                         _ => None,
                     };
                     self.renamed(name, step);
-                    (v.owns, v.replaces, v.temp, v.source) = (old.owns, old.replaces, false, None);
+                    (v.owns, v.replaces, v.temp, v.source) =
+                        (old.owns, old.replaces, false, old.source);
+                    v.writeback = old.writeback.clone();
                     let v = self.filtered(v);
                     *self.st.var(i) = v.clone();
                     self.st.propagate_aliases(name, &v, None);
@@ -498,6 +539,36 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                     self.st.propagate_aliases(target, &v, None);
                     self.renamed(target, None);
+                }
+                false
+            }
+            StmtKind::PlaceAssign { target, value } => {
+                let old = self.place(target);
+                let location = self.located(target);
+                let v = self.consume(value);
+                if let Some((i, rel)) = location {
+                    let name = self.st.vars[i].0.clone();
+                    if let Some(ty) = old
+                        .ty
+                        .as_ref()
+                        .filter(|_| self.st.vars[i].1.replaces && old.sweep == 0)
+                    {
+                        self.drop_at(
+                            i,
+                            &rel,
+                            ty,
+                            s.span,
+                            &format!("the old value of `{name}{rel}`"),
+                        );
+                    }
+                    Rc::make_mut(&mut self.st.escaped).extend(v.borrow.iter().copied());
+                    let var = self.st.var(i);
+                    var.borrows(&v);
+                    if holds_pointer(old.ty.as_ref()) {
+                        write(&mut var.prov, &rel, &v.prov, old.sweep == 0);
+                    }
+                    self.st.propagate_aliases(&name, &v, None);
+                    self.renamed(&name, None);
                 }
                 false
             }
@@ -598,7 +669,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                 true
             }
             StmtKind::Return(value) => {
-                let v = self.consume(value);
+                let v = if self.projection {
+                    self.eval(value)
+                } else {
+                    self.consume(value)
+                };
                 self.leave(v, s.span);
                 true
             }

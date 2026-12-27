@@ -60,7 +60,10 @@ def ranges():
     yield Case("below_min", "fn f(x: i64{-9223372036854775809..0}) {}", "E_PARSE")
     yield Case("above_max", "fn f(x: u64{0..=18446744073709551616}) {}", "E_PARSE")
     yield Case("above_byte", "fn f(x: u8{0..256}) {}", "E_PARSE")
-    yield Case("wide_runtime", "fn f() -> u64 { ret 18446744073709551615 }", "E_PARSE")
+    yield Case("wide_runtime", "fn f() -> u64{18446744073709551615..=18446744073709551615} "
+               "{ ret 18446744073709551615 }")
+    yield Case("wide_runtime_signed", "fn f() -> i64 { ret 9223372036854775808 }", "E_PARSE")
+    yield Case("wide_runtime_past", "fn f() -> u64 { ret 18446744073709551616 }", "E_PARSE")
     yield Case("float", "fn f(x: f64{0..1}) {}", "E_PARSE")
     yield Case("missing_upper", "fn f(x: i64{0..}) {}", "E_PARSE")
     yield Case("effect", "fn limit() -> i64 { ret 3 } fn f(x: i64{0..limit()}) {}", "E_PARSE")

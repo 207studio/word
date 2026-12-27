@@ -178,6 +178,11 @@ impl Builder<'_, '_> {
                 fields,
                 value,
             } => self.field_assign(s, target, fields, value),
+            StmtKind::PlaceAssign { target, value } => {
+                let target = self.expr(target, None);
+                let value = self.expr(value, Some(&target.ty));
+                HirStmtKind::PlaceAssign { target, value }
+            }
             StmtKind::IndexAssign {
                 array,
                 fields,
@@ -278,7 +283,13 @@ impl Builder<'_, '_> {
             }
             _ => self.expr(value, declared.as_ref()),
         };
-        let ty = declared.unwrap_or_else(|| typeck::local_type(&value));
+        let ownership = value.binding_ownership(ownership, |id| {
+            self.env.sigs.get(&id)?.decl.map(|f| f.ret_ownership)
+        });
+        let ty = declared.unwrap_or_else(|| match ownership {
+            word_ast::Ownership::View | word_ast::Ownership::Inout => value.ty.clone(),
+            _ => typeck::local_type(&value),
+        });
         self.locals.bind(local, ty.clone());
         let refinement = parts
             .refinement
@@ -403,6 +414,18 @@ impl Builder<'_, '_> {
         tail: Option<&HirTy>,
     ) -> Vec<HirMatchArm> {
         let mut out = Vec::with_capacity(arms.len());
+        if let Some(first) = arms.first() {
+            if arms.iter().any(|a| a.inout != first.inout) {
+                self.error(
+                    "E_HIR_PATTERN",
+                    first
+                        .pattern
+                        .as_ref()
+                        .map_or(word_ast::Span::new(0, 0), |p| p.span),
+                    "inconsistent match ownership".into(),
+                );
+            }
+        }
         for arm in arms {
             let pattern = arm.pattern.as_ref().map(|p| self.pattern(p, scrutinee));
             let mark = self.locals.mark();
@@ -420,6 +443,7 @@ impl Builder<'_, '_> {
             let body = self.stmts(&arm.body, tail);
             self.locals.release(mark);
             out.push(HirMatchArm {
+                inout: arm.inout,
                 pattern,
                 binding,
                 body,

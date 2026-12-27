@@ -19,6 +19,13 @@ impl Parser {
     fn parse_primary_inner(&mut self) -> Result<Expr, String> {
         let tok = self.advance();
         match tok.kind {
+            TokenKind::IntMinMag | TokenKind::WideMagnitude(_) if self.in_predicate => {
+                self.record_failure(tok.span);
+                Err(format!(
+                    "line {}:{}: wide integer refinement bounds require range syntax",
+                    tok.span.line, tok.span.col
+                ))
+            }
             TokenKind::LParen => self.parse_paren(tok.span),
             TokenKind::LBracket => self.parse_array_lit(tok.span),
             TokenKind::Dot => self.parse_contextual_variant(tok.span),
@@ -556,14 +563,14 @@ fn literal(tok: Token) -> Result<Expr, String> {
             kind: ExprKind::Int(n),
             span: tok.span,
         }),
-        TokenKind::IntMinMag => Err(format!(
-            "line {}:{}: integer literal 9223372036854775808 exceeds i64::MAX (only valid with unary '-')",
-            tok.span.line, tok.span.col
-        )),
-        TokenKind::WideMagnitude(n) => Err(format!(
-            "line {}:{}: integer literal '{}' exceeds i64 range",
-            tok.span.line, tok.span.col, n
-        )),
+        TokenKind::IntMinMag => Ok(Expr {
+            kind: ExprKind::SpecInt(BoundLit(i128::from(i64::MAX) + 1)),
+            span: tok.span,
+        }),
+        TokenKind::WideMagnitude(n) => Ok(Expr {
+            kind: ExprKind::SpecInt(BoundLit(i128::from(n))),
+            span: tok.span,
+        }),
         TokenKind::True => Ok(Expr {
             kind: ExprKind::Bool(true),
             span: tok.span,

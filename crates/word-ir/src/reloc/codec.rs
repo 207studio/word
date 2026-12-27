@@ -57,6 +57,18 @@ impl Wire for bool {
     }
 }
 
+impl Wire for IrLiteral {
+    fn put(&self, out: &mut Vec<u8>) {
+        (self.as_bytes().len() as u32).put(out);
+        out.extend(self.as_bytes());
+    }
+    fn get(r: &mut Reader<'_>) -> Option<Self> {
+        let len = u32::get(r)? as usize;
+        r.reserve::<u8>(len)?;
+        Some(Self(r.take(len)?.into()))
+    }
+}
+
 impl Wire for String {
     fn put(&self, out: &mut Vec<u8>) {
         (self.len() as u32).put(out);

@@ -203,7 +203,11 @@ pub(super) fn rename_callee_in_stmts(stmts: &mut [Stmt], old_name: &str, new_nam
             StmtKind::Assign { value, .. } | StmtKind::FieldAssign { value, .. } => {
                 rename_callee_in_expr(value, old_name, new_name);
             }
-            StmtKind::IndexAssign { index, value, .. } => {
+            StmtKind::PlaceAssign {
+                target: index,
+                value,
+            }
+            | StmtKind::IndexAssign { index, value, .. } => {
                 rename_callee_in_expr(index, old_name, new_name);
                 rename_callee_in_expr(value, old_name, new_name);
             }

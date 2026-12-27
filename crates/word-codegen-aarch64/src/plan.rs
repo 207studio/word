@@ -83,7 +83,7 @@ impl CodegenAArch64 {
         }
         for (&id, &offset) in &self.string_offsets {
             let start = data_base + offset;
-            let end = start + module.strings[id as usize].len() + 1;
+            let end = start + module.strings[id as usize].as_bytes().len() + 1;
             plan.span(
                 data,
                 start,

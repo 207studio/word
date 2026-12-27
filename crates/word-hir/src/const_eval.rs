@@ -144,6 +144,7 @@ fn collect_const_deps(expr: &Expr, out: &mut Vec<String>) -> Option<word_ast::Sp
     let mut stack: Vec<&Expr> = vec![expr];
     while let Some(cur) = stack.pop() {
         match &cur.kind {
+            ExprKind::SpecInt(n) if crate::typeck::wide_literal(n.0) => {}
             ExprKind::SpecInt(_) | ExprKind::RefSubject(_) => return Some(cur.span),
             ExprKind::Var(name) => out.push(name.clone()),
             ExprKind::UnOp(_, x)
@@ -443,6 +444,9 @@ impl<'a> EvalCtx<'a> {
             return None;
         }
         match &expr.kind {
+            ExprKind::SpecInt(n) if crate::typeck::wide_literal(n.0) => {
+                Some(Folded::exact(ConstVal::Int(n.0)))
+            }
             ExprKind::Int(n) => Some(Folded::exact(ConstVal::Int(*n as i128))),
             ExprKind::Bool(b) => Some(Folded::exact(ConstVal::Bool(*b))),
             ExprKind::Float(bits) => Some(Folded::exact(ConstVal::Float(*bits))),

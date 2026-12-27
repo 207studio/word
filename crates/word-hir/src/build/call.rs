@@ -629,6 +629,19 @@ impl Builder<'_, '_> {
     ) -> (HirCallTarget, Vec<HirExpr>, HirTy) {
         let types = self.explicit_types(&goal);
         let (values, ty) = match intrinsic.result {
+            rule if intrinsic.kind == IntrinsicKind::Other => {
+                let input = if rule == ResultRule::UnsignedWord {
+                    HirTy::I64
+                } else {
+                    HirTy::U64
+                };
+                let values: Vec<_> = args.iter().map(|a| self.expr(a, Some(&input))).collect();
+                if !types.is_empty() || !matches!(values.as_slice(), [arg] if arg.ty == input) {
+                    self.error("E_HIR_CALL",goal.span,format!("builtin `{callee}` requires one {input:?} argument and no type arguments"));
+                }
+                let ty = self.intrinsic_result(rule, &types, &values);
+                (values, ty)
+            }
             ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
             ResultRule::Old => {
                 let values: Vec<HirExpr> = args.iter().map(|a| self.expr(a, goal.want)).collect();
@@ -702,6 +715,7 @@ impl Builder<'_, '_> {
         let missing = || typeck::unknown("builtin result");
         let elem = || values.first().and_then(|v| typeck::element(&v.ty)).cloned();
         match rule {
+            ResultRule::UnsignedWord => HirTy::U64,
             ResultRule::Word => HirTy::I64,
             ResultRule::Byte => HirTy::U8,
             ResultRule::Unit => HirTy::Unit,

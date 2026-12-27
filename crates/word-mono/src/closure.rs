@@ -727,7 +727,10 @@ impl Mono<'_> {
         let ExprKind::Closure(c) = &value.kind else {
             return Ok(false);
         };
-        if refinement.is_some() || *ty != Type::Infer || *ownership == Ownership::View {
+        if refinement.is_some()
+            || *ty != Type::Infer
+            || matches!(ownership, Ownership::View | Ownership::Inout)
+        {
             return Self::escape(s.span);
         }
         let b = self.make_closure(c, None, Some(out))?;
