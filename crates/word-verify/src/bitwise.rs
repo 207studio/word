@@ -294,14 +294,27 @@ impl<'a> UnitCx<'_, 'a> {
             }
         };
         let tv = LinExpr::var(&name);
-        if let (BinOp::Shr, Some(x)) = (op, &x) {
+        if op == BinOp::Shr {
             let width = ty.bit_width().unwrap_or(64);
             let k = operands
                 .as_ref()
                 .and_then(|o| o[1].as_const())
+                .or_else(|| amount.as_ref()?.as_const())
                 .and_then(|k| u32::try_from(k).ok())
                 .filter(|k| *k < width);
-            let range = crate::interval::extract_lin_bounds(&st.path_conds, x);
+            let inferred = x
+                .as_ref()
+                .and_then(|value| crate::interval::extract_lin_bounds(&st.path_conds, value));
+            let range = ty
+                .int_bounds()
+                .map(|(lo, hi)| inferred.map_or((lo, hi), |(min, max)| (lo.max(min), hi.min(max))));
+            if let (Some(k), Some((lo, hi))) = (k, range) {
+                st.path_conds
+                    .push(Formula::ge(tv.clone(), LinExpr::constant(lo >> k)));
+                st.path_conds
+                    .push(Formula::le(tv.clone(), LinExpr::constant(hi >> k)));
+            }
+            let Some(x) = &x else { return tv };
             if range.is_some_and(|(_, hi)| hi < 0) {
                 st.path_conds.push(Formula::ge(tv.clone(), x.clone()));
                 st.path_conds
@@ -309,12 +322,6 @@ impl<'a> UnitCx<'_, 'a> {
             } else if self.is_nonneg(st, x) {
                 st.assume_nonneg(&name);
                 st.path_conds.push(Formula::le(tv.clone(), x.clone()));
-            }
-            if let (Some(k), Some((lo, hi))) = (k, range) {
-                st.path_conds
-                    .push(Formula::ge(tv.clone(), LinExpr::constant(lo >> k)));
-                st.path_conds
-                    .push(Formula::le(tv.clone(), LinExpr::constant(hi >> k)));
             }
             st.path_conds.extend(shr_bounds(&tv, x, k));
         }

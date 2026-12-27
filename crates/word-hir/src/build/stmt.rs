@@ -122,18 +122,11 @@ impl Builder<'_, '_> {
     fn stmt(&mut self, s: &Stmt, tail: Option<&HirTy>) -> HirStmt {
         let kind = match &s.kind {
             StmtKind::GhostLet { name, ty, value } => {
-                let ty = self.ty(ty, s.span);
+                let ty = self.ghost_type(ty, s.span);
                 let saved = self.enter_proof();
                 let value = self.expr(value, Some(&ty));
                 self.site = saved;
                 self.require_type(&value, &ty);
-                if !ty.is_scalar() || ty == HirTy::Unit {
-                    self.error(
-                        "E_PROOF_TYPE",
-                        s.span,
-                        "ghost bindings require a non-unit scalar type".into(),
-                    );
-                }
                 let local = self.locals.declare(name, ty.clone(), s.span);
                 self.ghosts.insert(local);
                 HirStmtKind::GhostLet {

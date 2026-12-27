@@ -308,20 +308,30 @@ fn literal(e: &Expr) -> Option<i128> {
     }
 }
 
-fn step(name: &str, expr: &Expr, value: impl Fn(&Expr, usize) -> Option<i128>) -> Option<i128> {
+fn step_term<'a>(name: &str, expr: &'a Expr) -> Option<(&'a Expr, usize, bool)> {
     let ExprKind::BinOp(op, a, b) = &expr.kind else {
         return None;
     };
     if field_path(a).as_deref() == Some(name) {
         match op {
-            BinOp::Add => value(b, 1),
-            BinOp::Sub => value(b, 1)?.checked_neg(),
+            BinOp::Add => Some((b, 1, false)),
+            BinOp::Sub => Some((b, 1, true)),
             _ => None,
         }
     } else if *op == BinOp::Add && field_path(b).as_deref() == Some(name) {
-        value(a, 0)
+        Some((a, 0, false))
     } else {
         None
+    }
+}
+
+fn step(name: &str, expr: &Expr, value: impl Fn(&Expr, usize) -> Option<i128>) -> Option<i128> {
+    let (term, side, negative) = step_term(name, expr)?;
+    let k = value(term, side)?;
+    if negative {
+        k.checked_neg()
+    } else {
+        Some(k)
     }
 }
 
@@ -728,12 +738,34 @@ impl Generator<'_, '_, '_> {
         let limit = upper.checked_add(&Value::constant(pad))?;
         let lo0 = entry(&lower)?;
         let hi0 = entry(&upper)?;
+        let distance = binary(BinOp::Sub, hi, lo);
+        for (key, update, _) in assignments {
+            let Some((term, _, negative)) = step_term(key, update) else {
+                continue;
+            };
+            if field_path(if negative { hi } else { lo }).as_ref() != Some(key)
+                || self.plan.ranks.len() >= RANKS - 2
+                || literal(term).is_some()
+            {
+                continue;
+            }
+            let Some(stride) = self.value(term) else {
+                continue;
+            };
+            let Some(bound) = upper
+                .checked_add(&stride)
+                .and_then(|v| v.checked_sub(&Value::constant(i128::from(!inclusive))))
+            else {
+                continue;
+            };
+            self.plan.le(&lower, &bound);
+            self.plan.ranks.push(binary(BinOp::Add, &distance, term));
+        }
         self.plan.le(&zero, &lower);
         self.plan.le(&lower, &limit);
         self.plan.le(&lo0, &lower);
         self.plan.le(&upper, &hi0);
         self.plan.le(&zero, &upper);
-        let distance = binary(BinOp::Sub, hi, lo);
         for offset in [pad, 0] {
             if self.plan.ranks.len() == RANKS {
                 break;
@@ -774,6 +806,9 @@ impl Generator<'_, '_, '_> {
             self.plan.le(&zero, &v);
             self.plan.le(&v, &zero);
             self.plan.le(&init, &v);
+            if inclusive {
+                self.plan.le(&v, &upper);
+            }
             self.plan.le(&v, &upper.checked_sub(&Value::constant(1))?);
             self.plan
                 .add(Clause::WhenZero(delta.clone(), v.checked_sub(&init)?));

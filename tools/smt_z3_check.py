@@ -24,9 +24,9 @@ LIA_FAMILIES = (
 )
 LOGICS = {
     "QF_LIA": LIA_FAMILIES,
-    "QF_NIA": ("square", "product", "index_2d"),
+    "QF_NIA": ("square", "product", "index_2d", "quadratic"),
     "QF_ALIA": ("store_same", "store_diff"),
-    "QF_BV": ("xor_cancel", "low_mask", "shift_bound"),
+    "QF_BV": ("xor_cancel", "low_mask", "shift_bound", "high_bits"),
     "LIA": ("bounded_forall", "bounded_exists"),
     "ALIA": ("quantified_frame",),
 }
@@ -249,10 +249,15 @@ def compile_term(node, env):
         require(sorts == ["Array", "Int"])
         array, key = parts
         return "Int", lambda v: array(v)(key(v))
-    if op in ("bvxor", "bvand", "bvshl", "bvlshr", "bvashr", "bvult", "bvule"):
+    if op in ("bvxor", "bvand", "bvshl", "bvlshr", "bvashr", "bvult", "bvule", "bvsle", "bvsub"):
         width = sorts[0]
         require(isinstance(width, int) and sorts == [width, width])
         left, right = parts
+        if op == "bvsub":
+            return width, lambda v: (left(v) - right(v)) % (1 << width)
+        if op == "bvsle":
+            sign = 1 << (width - 1)
+            return "Bool", lambda v: (left(v) ^ sign) <= (right(v) ^ sign)
         if op in ("bvult", "bvule"):
             return "Bool", chain(operator.lt if op == "bvult" else operator.le, parts)
         if op == "bvshl":
@@ -860,6 +865,8 @@ def self_test_evaluator():
                     passed += expect(script.assertions[0]((x % modulus, k, expected)),
                                      f"{op} {width}: {x} >> {k}")
     cases = [
+        ("(declare-const x (_ BitVec 8))(assert (bvsle (bvsub x #x01) #x00))(check-sat)",
+         (0,), (128,)),
         ("(declare-const v.x Int)(assert (= (* v.x v.x) 81))(check-sat)", (-9,), (8,)),
         (
             "(declare-const v.x Int)"

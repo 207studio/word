@@ -121,11 +121,11 @@ fn written_loop_clauses_before_desugaring() {
     let mut negative = String::from(HEADER);
     let mut failures = (0, 0, 0);
     for (dir, expected) in [
-        ("examples", if live { (20, 9, 3) } else { (14, 16, 14) }),
+        ("examples", if live { (20, 10, 3) } else { (14, 16, 14) }),
         ("bench/kernels", (13, 13, 13)),
         (
             "std/word-std",
-            if live { (50, 14, 5) } else { (29, 34, 28) },
+            if live { (62, 41, 16) } else { (29, 34, 28) },
         ),
     ] {
         let mut files = vec![];

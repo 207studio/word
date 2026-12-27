@@ -1,0 +1,76 @@
+struct UserStack {
+    size: i64
+}
+
+impl UserStack {
+    fn push(inout self, inout slots: Slice<i64>, value: i64)
+        req 0 <= self.size && self.size < slots.len
+        ens self.size == old(self.size) + 1
+        ens slots[old(self.size)] == value
+        ens forall i in 0..old(self.size) => slots[i] == old(slots[i])
+        eff { mem }
+    {
+        ghost let before: Seq<i64> = seq_view(slots, self.size);
+        ghost let after: Seq<i64> = seq_push(before, value);
+        slots[self.size] = value;
+        self.size = self.size + 1;
+        assert(seq_len(after) == self.size);
+        assert(forall i in 0..self.size => slots[i] == seq_get(after, i));
+    }
+
+    fn peek(view self, view slots: Slice<i64>) -> i64
+        req 0 < self.size && self.size <= slots.len
+        ens ret == slots[self.size - 1]
+        eff { mem }
+    {
+        ghost let contents: Seq<i64> = seq_view(slots, self.size);
+        let top = slots[self.size - 1];
+        assert(top == seq_get(contents, seq_len(contents) - 1));
+        ret top;
+    }
+
+    fn pop(inout self, view slots: Slice<i64>) -> i64
+        req 0 < self.size && self.size <= slots.len
+        ens self.size == old(self.size) - 1
+        ens ret == slots[self.size]
+        eff { mem }
+    {
+        ghost let before: Seq<i64> = seq_view(slots, self.size);
+        ghost let after: Seq<i64> = seq_pop(before);
+        self.size = self.size - 1;
+        let top = slots[self.size];
+        assert(top == seq_get(before, seq_len(before) - 1));
+        assert(seq_len(after) == self.size);
+        assert(forall i in 0..self.size => slots[i] == seq_get(after, i));
+        ret top;
+    }
+}
+
+fn check_map(k: i64, other: i64, x: i64, y: i64)
+    req k != other
+{
+    ghost let empty: Map<i64, i64> = map_empty();
+    assert(!map_has(empty, k));
+    ghost let first: Map<i64, i64> = map_put(empty, k, x);
+    ghost let both: Map<i64, i64> = map_put(first, other, y);
+    assert(map_has(both, k) && map_get(both, k) == x);
+    ghost let changed: Map<i64, i64> = map_put(both, k, y);
+    assert(map_get(changed, k) == y && map_get(first, k) == x);
+    ghost let last: Map<i64, i64> = map_del(changed, other);
+    assert(!map_has(last, other) && map_get(last, k) == y);
+}
+
+fn main() -> i64 eff { mem } {
+    let data: [i64; 4] = [0; 4];
+    let slots = slice.from_array(data, 0, 4);
+    let stack = UserStack { size: 0 };
+    stack.push(slots, 12);
+    stack.push(slots, 34);
+    assert(stack.size == 2 && slots[0] == 12 && slots[1] == 34);
+    if stack.peek(slots) != 34 { ret 1; }
+    if stack.pop(slots) != 34 { ret 2; }
+    if stack.pop(slots) != 12 { ret 3; }
+    if stack.size != 0 { ret 4; }
+    check_map(1, 2, 12, 34);
+    ret 0;
+}

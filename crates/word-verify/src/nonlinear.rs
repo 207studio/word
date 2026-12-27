@@ -21,7 +21,7 @@ pub(crate) struct Wanted {
     pub(crate) b: LinExpr,
 }
 
-use word_verify_logic::integer::{bounds_of, isqrt, product_range};
+use word_verify_logic::integer::{bounds_of, isqrt, product_delta, product_range};
 pub(crate) use word_verify_logic::integer::{product_facts, Sign};
 
 #[derive(Debug, PartialEq)]
@@ -39,6 +39,29 @@ pub(crate) fn find_product<'s>(
         .iter()
         .find(|(a2, b2, _)| (a2 == a && b2 == b) || (a2 == b && b2 == a))
         .map(|(_, _, tmp)| tmp)
+}
+
+fn link_product(
+    st: &mut VerifyState,
+    (a, b, tmp): (&LinExpr, &LinExpr, &str),
+    (x, y, other): (&LinExpr, &LinExpr, &str),
+) -> bool {
+    let delta = product_delta(&st.path_conds, (a, b), (x, y))
+        .or_else(|| product_delta(&st.path_conds, (a, b), (y, x)));
+    let Some(next) = delta.and_then(|diff| LinExpr::var(other).checked_add(&diff)) else {
+        return false;
+    };
+    let link = Formula::eq(LinExpr::var(tmp), next);
+    if matches!(link, Formula::Unknown(_))
+        || st
+            .path_conds
+            .iter()
+            .any(|fact| crate::prove::same_formula(fact, &link))
+    {
+        return false;
+    }
+    st.path_conds.push(link);
+    true
 }
 
 impl<'a> UnitCx<'_, 'a> {
@@ -80,6 +103,7 @@ impl<'a> UnitCx<'_, 'a> {
                 continue;
             }
             let tv2 = LinExpr::var(&tmp2);
+            link_product(st, (a, b, tmp), (&a2, &b2, &tmp2));
             let pairs = [
                 (a, b, &a2, &b2),
                 (a, b, &b2, &a2),
@@ -231,7 +255,16 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     fn contract_product(&self, st: &mut VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
-        if find_product(st, a, b).is_some() || st.mul_terms.len() >= MAX_PRODUCTS {
+        if let Some(tmp) = find_product(st, a, b).cloned() {
+            let mut changed = false;
+            for (x, y, other) in st.mul_terms.clone().into_inner() {
+                if other != tmp {
+                    changed |= link_product(st, (a, b, &tmp), (&x, &y, &other));
+                }
+            }
+            return changed;
+        }
+        if st.mul_terms.len() >= MAX_PRODUCTS {
             return false;
         }
         let (lo, hi) = bounds_of(ty);
@@ -599,27 +632,29 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
         (a, b): (LinExpr, LinExpr),
     ) -> Option<LinExpr> {
-        if let Some(tmp) = find_product(st, &a, &b) {
-            return Some(LinExpr::var(tmp));
-        }
-        let (a, b) = (crate::numeric::pinned(st, a), crate::numeric::pinned(st, b));
+        let (a, b) = if find_product(st, &a, &b).is_some() {
+            (a, b)
+        } else {
+            (crate::numeric::pinned(st, a), crate::numeric::pinned(st, b))
+        };
         if let Some(c) = a.as_const() {
             return b.checked_scale(c);
         }
         if let Some(c) = b.as_const() {
             return a.checked_scale(c);
         }
-        if let Some(tmp) = find_product(st, &a, &b) {
-            return Some(LinExpr::var(tmp));
+        let known = find_product(st, &a, &b).map(LinExpr::var);
+        if known.is_none() || st.mul_terms.len() > 1 && self.wanted.borrow().is_some() {
+            if let Some(ty) = self.contract_op_ty(BinOp::Mul, l, r, st, subst) {
+                self.want(Wanted {
+                    op: BinOp::Mul,
+                    ty,
+                    a,
+                    b,
+                });
+            }
         }
-        let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
-        self.want(Wanted {
-            op: BinOp::Mul,
-            ty,
-            a,
-            b,
-        });
-        None
+        known
     }
 
     pub(crate) fn want(&self, wanted: Wanted) {

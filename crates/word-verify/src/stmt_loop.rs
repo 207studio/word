@@ -353,13 +353,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         plan.assume(&mut body_st);
-        for inv in invariants {
-            if let Some(inv_form) = self.contract_formula(inv, &mut body_st, &HashMap::new()) {
-                body_st.path_conds.push(inv_form);
-            } else {
-                self.push_undecidable_once(f, inv);
-            }
-        }
+        self.assume_loop_invariants(f, &mut body_st, invariants);
         let dec_before = decreases.and_then(|d| {
             let value = self.contract_measure_on(d, &mut body_st, &HashMap::new());
             if value.is_none() {
@@ -683,6 +677,29 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         false
+    }
+
+    fn assume_loop_invariants(&mut self, f: &FnDecl, st: &mut VerifyState, invariants: &[Expr]) {
+        let mut pending: Vec<_> = invariants.iter().rev().collect();
+        let mut deferred = Vec::new();
+        let subst = HashMap::new();
+        while let Some(inv) = pending.pop() {
+            if let Some(formula) = self.contract_formula(inv, st, &subst) {
+                st.path_conds.push(formula);
+            } else if let ExprKind::BinOp(BinOp::And, left, right) = &inv.kind {
+                pending.push(right);
+                pending.push(left);
+            } else {
+                deferred.push(inv);
+            }
+        }
+        for inv in deferred {
+            if let Some(formula) = self.contract_formula(inv, st, &subst) {
+                st.path_conds.push(formula);
+            } else {
+                self.push_undecidable_once(f, inv);
+            }
+        }
     }
 
     pub(crate) fn check_back_edge(

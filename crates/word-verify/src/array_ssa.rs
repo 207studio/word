@@ -140,7 +140,7 @@ impl VerifyState {
         self.path_conds
             .iter()
             .skip(from)
-            .filter(|f| !element_only(f))
+            .filter(|f| !element_only(f) && !self.proved_by_join_bounds(f))
             .count()
     }
 

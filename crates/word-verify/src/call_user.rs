@@ -339,7 +339,22 @@ impl<'a> UnitCx<'_, 'a> {
             .in_same_recursive_scc(&caller_key, callee_key)
             && !f.effects.iter().any(|e| e == "diverge")
         {
-            if let (Some(callee_dec), Some(entry_dec)) = (&sig.decreases, st.fn_dec_entry.clone()) {
+            if self.structural_measure(f) || self.structural_measure(sig) {
+                if !self.structural_call(f, sig) {
+                    self.emit_fn_diag(
+                        f,
+                        "E_RECURSION_DEC_FAIL",
+                        &expr.span,
+                        format!(
+                            "recursive call to `{callee}` does not prove strict structural descent"
+                        ),
+                        Some("the argument is a strict descendant of the entry value".into()),
+                        "pass an unmodified owned subterm of the parameter named by `dec`".into(),
+                    );
+                }
+            } else if let (Some(callee_dec), Some(entry_dec)) =
+                (&sig.decreases, st.fn_dec_entry.clone())
+            {
                 if let Some(call_dec) = self.expr_to_lin(callee_dec, &req_st_view, subst) {
                     let goal = Formula::And(vec![
                         Formula::ge(call_dec.clone(), LinExpr::constant(0)),

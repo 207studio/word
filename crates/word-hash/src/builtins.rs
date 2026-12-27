@@ -11,6 +11,7 @@ pub fn is_builtin_callee(callee: &str) -> bool {
         || callee.starts_with("slice.")
         || callee.starts_with("fs.")
         || callee.starts_with("net.")
+        || (callee != "map_get" && word_ast::is_spec_collection_call(callee))
         || matches!(
             callee,
             "bits_i64_to_u64"
@@ -26,7 +27,6 @@ pub fn is_builtin_callee(callee: &str) -> bool {
             callee,
             "old"
                 | "assert"
-                | "map_has"
                 | "map_value"
                 | "fmt.float_byte"
                 | "rt.trap"

@@ -1,5 +1,6 @@
 mod call;
 mod closure;
+mod collections;
 mod decls;
 mod env;
 mod expr;

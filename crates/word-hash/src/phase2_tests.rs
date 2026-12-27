@@ -930,6 +930,48 @@ fn proof_hashes_bind_names_and_distinguish_evidence() {
 }
 
 #[test]
+fn collection_intrinsics_keep_runtime_map_get_and_hash_ghost_evidence() {
+    for name in [
+        "seq_empty",
+        "seq_len",
+        "seq_get",
+        "seq_set",
+        "seq_push",
+        "seq_pop",
+        "seq_swap",
+        "seq_view",
+        "map_empty",
+        "map_has",
+        "map_put",
+        "map_del",
+        "perm",
+    ] {
+        assert!(is_builtin_callee(name), "{name}");
+    }
+    assert!(!is_builtin_callee("map_get"));
+    let snapshot = |ty: &str, value: &str| {
+        unit(&format!(
+        "fn main() {{ ghost let s: Seq<{ty}> = seq_push(seq_empty(), {value}); assert(perm(s, s)); }}"
+    ))
+    };
+    assert_all_distinct(&[
+        snapshot("i64", "1"),
+        snapshot("u8", "1"),
+        snapshot("i64", "2"),
+    ]);
+    let entry = |index| {
+        contract(&format!(
+            "fn f(xs: Slice<i64>) ens old(xs[{index}]) == xs[0] {{}}"
+        ))
+    };
+    assert_ne!(entry(0), entry(1));
+    assert_ne!(
+        contract("fn f(x: i64, y: i64) dec x {}"),
+        contract("fn f(x: i64, y: i64) dec y {}")
+    );
+}
+
+#[test]
 fn projection_bodies_and_nested_definitions_are_proof_reads() {
     let reads = |field: &str, value: i64| {
         let program = parse(&format!(

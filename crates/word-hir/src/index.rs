@@ -703,11 +703,11 @@ impl<'a> HirNodeIndex<'a> {
 impl crate::HirProgram {
     pub fn validate_structure(&self, program: &word_ast::Program) -> Result<(), HirError> {
         use crate::DefKind;
-        if let Some(error) = self
-            .errors
-            .iter()
-            .find(|e| e.code.starts_with("E_RANGE_") || e.code.starts_with("E_PROOF"))
-        {
+        if let Some(error) = self.errors.iter().find(|e| {
+            e.code.starts_with("E_RANGE_")
+                || e.code.starts_with("E_PROOF")
+                || e.code == "E_OLD_POSITION"
+        }) {
             return Err(error.clone());
         }
         let invalid = || mismatch("", "<program>", Span::new(0, 0));

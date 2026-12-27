@@ -644,7 +644,19 @@ impl Builder<'_, '_> {
             }
             ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
             ResultRule::Old => {
+                let site = self.site;
+                if matches!(args, [arg] if matches!(arg.kind, ExprKind::Index(..))) {
+                    if !self.ret_visible {
+                        self.error(
+                            "E_OLD_POSITION",
+                            goal.span,
+                            "indexed entry values require a postcondition".into(),
+                        );
+                    }
+                    self.enter_proof();
+                }
                 let values: Vec<HirExpr> = args.iter().map(|a| self.expr(a, goal.want)).collect();
+                self.site = site;
                 let ty = first_type(&values);
                 (values, ty)
             }

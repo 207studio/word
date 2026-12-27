@@ -109,7 +109,33 @@ impl Frozen<'_> {
         ] {
             env.write_u64(limit as u64);
         }
-        env.write_bool(self.collection_models);
+        let functions = (0..self.program.functions.len()).map(UnitId::Function);
+        let drops = (0..self.items.units.len()).map(|index| UnitId::Drop {
+            index,
+            instance: false,
+        });
+        let mut storage = Vec::new();
+        for unit in functions.chain(drops) {
+            let f = unit.declaration(self);
+            if matches!(
+                f.crate_name.as_str(),
+                "std-alloc" | "std-collections" | "std-core"
+            ) {
+                let mut input =
+                    ProofBody::new(f, f.mono_origin.as_deref(), &self.view.program.defs);
+                let typed = self.typed_body(unit, &mut input).is_some();
+                let inputs = self.program_index.proof_inputs(input, &BTreeSet::new());
+                storage.push((inputs.body, inputs.dependencies, typed));
+            }
+        }
+        storage.sort_unstable();
+        env.write_tag("StorageImplementations");
+        env.write_u64(storage.len() as u64);
+        for (body, deps, typed) in storage {
+            env.write_str(&body);
+            env.write_str(&deps);
+            env.write_bool(typed);
+        }
         env.write_bool(crate::loop_replay::enabled());
         env.write_bool(crate::loop_replay::written_only());
         env.write_bool(crate::loop_replay::force_unknown());

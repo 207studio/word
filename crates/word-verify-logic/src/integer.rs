@@ -1,5 +1,21 @@
+use crate::{facts::Facts, interval::extract_lin_bounds};
 use word_ast::ast::Type;
 use word_smt::{Formula, LinExpr};
+
+pub fn product_delta(
+    facts: &Facts,
+    (a, b): (&LinExpr, &LinExpr),
+    (x, y): (&LinExpr, &LinExpr),
+) -> Option<LinExpr> {
+    let offset = |lhs: &LinExpr, rhs: &LinExpr| {
+        let diff = lhs.checked_sub(rhs)?;
+        let (lo, hi) = extract_lin_bounds(facts, &diff)?;
+        (lo == hi).then_some(lo)
+    };
+    let da = offset(a, x)?;
+    let db = offset(b, y)?;
+    b.checked_scale(da)?.checked_add(&x.checked_scale(db)?)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sign {
@@ -73,4 +89,46 @@ pub fn product_range(a: (i128, i128), b: (i128, i128)) -> Option<(i128, i128)> {
         a.1.checked_mul(b.1)?,
     ];
     Some((*corners.iter().min()?, *corners.iter().max()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_changes_use_only_unconditional_offsets() {
+        let a = LinExpr::var("a");
+        let b = LinExpr::var("b");
+        let x = LinExpr::var("x");
+        let y = LinExpr::var("y");
+        let mut facts = Facts::default();
+        facts.push(Formula::eq(
+            a.clone(),
+            x.checked_add(&LinExpr::constant(3)).unwrap(),
+        ));
+        let low = y.checked_sub(&LinExpr::constant(2)).unwrap();
+        let high = y.checked_add(&LinExpr::constant(2)).unwrap();
+        let down = Formula::eq(b.clone(), low);
+        facts.push(Formula::Or(vec![
+            down.clone(),
+            Formula::eq(b.clone(), high),
+        ]));
+        assert_eq!(product_delta(&facts, (&a, &b), (&x, &y)), None);
+        facts.push(down);
+        let diff = product_delta(&facts, (&a, &b), (&x, &y)).unwrap();
+        for i in -8..=8 {
+            for j in -8..=8 {
+                let values = [("x".into(), i), ("b".into(), j - 2)].into();
+                assert_eq!(diff.checked_eval(&values), Some((i + 3) * (j - 2) - i * j));
+            }
+        }
+    }
+
+    #[test]
+    fn unrepresentable_product_difference_is_withheld() {
+        let x = LinExpr::var("x");
+        let y = x.checked_scale(2).unwrap();
+        let a = x.checked_add(&LinExpr::constant(i128::MAX)).unwrap();
+        assert_eq!(product_delta(&Facts::default(), (&a, &y), (&x, &y)), None);
+    }
 }

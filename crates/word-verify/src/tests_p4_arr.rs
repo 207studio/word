@@ -501,11 +501,9 @@ fn const_sized_arrays_and_element_termination_measures() {
 }
 
 #[test]
-fn element_contracts_that_need_entry_values_stay_undecidable() {
-    rejects(
-        "fn f(inout a: [i64; 2]) ens a[0] == old(a[0]) { a[1] = 9; }",
-        "E_CONTRACT_UNDECIDABLE",
-    );
+fn indexed_entry_values_distinguish_writes_from_unchanged_cells() {
+    ok("fn f(inout a: [i64; 2]) ens a[0] == old(a[0]) { a[1] = 9; }");
+    postfail("fn f(inout a: [i64; 2]) ens a[0] == old(a[0]) { a[0] = 9; }");
     rejects(
         "fn f() -> [i64; 2] ens ret[0] == 1 { ret [1, 0] }",
         "E_POSTCOND_UNPROVEN",

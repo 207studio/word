@@ -119,8 +119,8 @@ fn insertion_sort_proves_adjacent_order() {
     case.wasm(SORT, 0);
     case.rejects(
         SORT,
-        "xs[j - 1] > pivot",
-        "xs[j - 1] < pivot",
+        "xs[j - 1] > xs[j]",
+        "xs[j - 1] < xs[j]",
         "insertion_sort",
         "loop invariant",
     );

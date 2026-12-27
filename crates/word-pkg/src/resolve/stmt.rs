@@ -20,7 +20,14 @@ impl<'a> ResolveCtx<'a> {
             let span = stmt.span;
             match &mut stmt.kind {
                 StmtKind::GhostLet { name, ty, value } => {
-                    self.resolve_type(ty, span)?;
+                    match ty {
+                        Type::Generic { name, args } if matches!(name.as_str(), "Seq" | "Map") => {
+                            for arg in args {
+                                self.resolve_type(arg, span)?;
+                            }
+                        }
+                        _ => self.resolve_type(ty, span)?,
+                    }
                     self.resolve_expr(value, bound_locals)?;
                     bound_locals.insert(name.clone());
                 }
@@ -395,6 +402,9 @@ impl<'a> ResolveCtx<'a> {
             }
         }
 
+        if callee == "map_get" {
+            return Ok(());
+        }
         Err(span_error(
             PkgErrorCode::UnresolvedSymbol,
             format!("unresolved function '{}'", callee),

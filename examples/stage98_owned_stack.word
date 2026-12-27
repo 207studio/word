@@ -1,0 +1,48 @@
+use std_alloc::*;
+
+struct OwnedStack {
+    items: RawBuf<i64>
+}
+
+fn put(inout s: OwnedStack, x: i64)
+    ens s.items.len == old(s.items.len) + 1
+    ens seq_get(seq_view(s.items), old(s.items.len)) == x
+    ens forall i in 0..old(s.items.len) => seq_get(seq_view(s.items), i) == seq_get(seq_view(old(s.items)), i)
+    eff { mem }
+{
+    ghost let before: Seq<i64> = seq_view(s.items);
+    rawbuf_push(s.items, x);
+    assert(seq_len(seq_view(s.items)) == seq_len(before) + 1);
+    assert(seq_get(seq_view(s.items), seq_len(before)) == x);
+}
+
+fn top(view s: OwnedStack) -> i64
+    req s.items.len > 0
+    ens ret == seq_get(seq_view(s.items), s.items.len - 1)
+    eff { mem }
+{
+    ret rawbuf_get(s.items, s.items.init - 1);
+}
+
+fn take(inout s: OwnedStack) -> i64
+    req s.items.len > 0
+    ens s.items.len == old(s.items.len) - 1
+    ens ret == seq_get(seq_view(old(s.items)), s.items.len)
+    eff { mem }
+{
+    ghost let before: Seq<i64> = seq_view(s.items);
+    let v = rawbuf_pop(s.items);
+    assert(v == seq_get(before, seq_len(before) - 1));
+    ret v;
+}
+
+fn main() -> i64 eff { mem } {
+    let items: RawBuf<i64> = rawbuf_new();
+    let s = OwnedStack { items: items };
+    put(s, 11);
+    put(s, 23);
+    if top(s) != 23 { ret 1; }
+    if take(s) != 23 { ret 2; }
+    if take(s) != 11 { ret 3; }
+    ret 0;
+}

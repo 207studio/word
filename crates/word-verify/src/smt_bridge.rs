@@ -167,6 +167,8 @@ impl<'a> UnitCx<'_, 'a> {
             Err(ProveErr::Unknown(
                 "forced loop solver budget exhaustion".into(),
             ))
+        } else if !st.join_bounds.is_empty() && st.proved_by_join_bounds(goal) {
+            Ok(())
         } else {
             self.prove(&st.path_conds, goal)
         };
@@ -339,6 +341,18 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                if callee == "old" {
+                    if let [Expr {
+                        kind: ExprKind::Index(base, index),
+                        ..
+                    }] = args.as_slice()
+                    {
+                        let entry = crate::content::entry_bindings(subst)?;
+                        let at = self.expr_to_lin_depth(index, st, &entry, depth + 1)?;
+                        self.proof_arithmetic(index, st, &entry)?;
+                        return self.contract_read(base, at, st, &entry);
+                    }
+                }
                 if let Some(value) = self.content_lin(e, st, subst) {
                     return Some(value);
                 }
@@ -464,7 +478,12 @@ impl<'a> UnitCx<'_, 'a> {
                         | BinOp::Ge
                 )
             }
-            ExprKind::Call { .. } if crate::content::is_membership(e) => true,
+            ExprKind::Call { callee, .. } if callee == "perm" => true,
+            ExprKind::Call { .. }
+                if crate::content::is_membership(e) || self.boolean_content(e, st, subst) =>
+            {
+                true
+            }
             ExprKind::Var(name)
                 if !subst.contains_key(name) && !st.var_types.contains_key(name) =>
             {
@@ -498,9 +517,16 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<(Formula, Formula)> {
         let negated = |f: Formula| (f.clone(), Formula::negation(f));
         match &e.kind {
-            ExprKind::Call { .. } if crate::content::is_membership(e) => self
-                .content_lin(e, st, subst)
-                .map(|value| negated(Formula::eq(value, LinExpr::constant(1)))),
+            ExprKind::Call { callee, args, .. } if callee == "perm" => {
+                let [a, b] = args.as_slice() else { return None };
+                self.permutation_formula(a, b, st, subst).map(negated)
+            }
+            ExprKind::Call { .. }
+                if crate::content::is_membership(e) || self.boolean_content(e, st, subst) =>
+            {
+                self.content_lin(e, st, subst)
+                    .map(|value| negated(Formula::eq(value, LinExpr::constant(1))))
+            }
             ExprKind::Quantifier { .. } => self.quantified(e, st, subst).map(negated),
             ExprKind::Bool(true) => Some((Formula::True, Formula::False)),
             ExprKind::Bool(false) => Some((Formula::False, Formula::True)),

@@ -294,7 +294,16 @@ impl Parser {
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
         self.expect(TokenKind::Colon)?;
-        let ty = self.parse_unrefined_type("ghost binding")?;
+        let ty = match self.peek().kind.clone() {
+            TokenKind::Ident(name) if matches!(name.as_str(), "Seq" | "Map") => {
+                self.advance();
+                Type::Generic {
+                    name,
+                    args: self.parse_type_args()?,
+                }
+            }
+            _ => self.parse_unrefined_type("ghost binding")?,
+        };
         self.expect(TokenKind::Eq)?;
         let value = self.parse_expr()?;
         Ok(vec![Stmt {

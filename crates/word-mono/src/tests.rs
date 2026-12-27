@@ -1717,3 +1717,103 @@ fn inout_patterns_preserve_the_payload_and_scoped_alias() {
         }
     ));
 }
+
+#[test]
+fn proof_collection_calls_do_not_root_runtime_instances() {
+    let src = "fn helper<T>(x: T) -> T { ret x; }
+               fn main() {
+                   ghost let s: Seq<i64> = seq_push(seq_empty(), helper(2));
+                   ghost let m: Map<bool, i64> = map_put(map_empty(), true, seq_get(s, 0));
+                   assert(map_get(m, true) == helper(2));
+               }";
+    assert_eq!(fn_names(&mono(src)), ["helper__i64", "main"]);
+    assert_eq!(fn_names(&emit(src, &["main"]).program), ["main"]);
+    fail(
+        "fn identity<T>(x: T) -> T { ret x; }
+          fn main() { let x = identity(seq_len(seq_empty())); }",
+        "E_PROOF_ESCAPE",
+    );
+    fail(
+        "fn identity<T>(x: T) -> T { ret x; }
+          fn main() {
+              ghost let s: Seq<i64> = seq_empty();
+              let x = identity(s);
+          }",
+        "E_PROOF_ESCAPE",
+    );
+}
+
+#[test]
+fn ghost_collections_specialize_scalars_and_keep_runtime_map_get() {
+    let mut p = parse(
+        "struct HashMap<K,V> { key: K, value: V }
+         fn map_get<K,V>(view m: HashMap<K,V>, key: K) -> V { ret m.value; }
+         fn same<T>(x: T) -> bool { ret x == x; }
+         fn snapshots<T>(x: T, view xs: Slice<T>)
+             ens perm(xs, old(xs))
+             ens same(old(xs[0]))
+         {
+             ghost let s: Seq<T> = seq_push(seq_empty(), x);
+             ghost let m: Map<i64, T> = map_put(map_empty(), 1, seq_get(s, 0));
+             assert(same(map_get(map_del(m, 0), 1)));
+             assert(same(seq_get(seq_push(seq_empty(), x), 0)));
+             assert(same(seq_len(seq_view(xs, 1))) && same(perm(xs, s)));
+             assert(same(map_get(map_put(map_empty(), 2, x), 2)));
+         }
+         fn f(view h: HashMap<i64, bool>, view xs: Slice<bool>) -> bool {
+             snapshots(true, xs);
+             ret map_get(h, 0);
+         }",
+    );
+    p.functions[0].crate_name = "std-collections".into();
+    let p = check(&p);
+    let f = func(&p, "snapshots__bool");
+    assert_eq!(f.ensures[1].to_source(), "same__bool(old(xs[0]))");
+    let StmtKind::GhostLet { ty, .. } = &f.body[1].kind else {
+        panic!()
+    };
+    assert_eq!(ty.display(), "Map<i64, bool>");
+    let StmtKind::Expr(e) = &f.body[2].kind else {
+        panic!()
+    };
+    assert_eq!(
+        e.to_source(),
+        "assert(same__bool(map_get(map_del(m, 0), 1)))"
+    );
+    let StmtKind::Return(e) = &func(&p, "f").body[1].kind else {
+        panic!()
+    };
+    assert_eq!(e.to_source(), "map_get__i64__bool(h, 0)");
+    let hir = word_hir::build_hir(&p);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_structure(&p).unwrap();
+    hir.validate_complete().unwrap();
+}
+
+#[test]
+fn structural_measures_and_imported_map_get_survive_specialization() {
+    let mut p = parse(
+        "enum Tree<T> { Leaf(T) }
+         fn std_collections__map_get<T>(x: T, k: i64) -> T { ret x; }
+         fn measure<T>(t: Tree<T>) dec t {
+             ghost let m: Map<i64, bool> = map_put(map_empty(), 1, true);
+             assert(std_collections__map_get(m, 1));
+         }
+         fn f(t: Tree<bool>) -> bool {
+             measure(t);
+             ret std_collections__map_get(true, 1);
+         }",
+    );
+    p.functions[0].crate_name = "std-collections".into();
+    let p = check(&p);
+    let f = func(&p, "measure__bool");
+    assert_eq!(f.decreases.as_ref().unwrap().to_source(), "t");
+    let StmtKind::Expr(e) = &f.body[1].kind else {
+        panic!()
+    };
+    assert_eq!(e.to_source(), "assert(map_get(m, 1))");
+    func(&p, "std_collections__map_get__bool");
+    let hir = word_hir::build_hir(&p);
+    hir.validate_structure(&p).unwrap();
+    hir.validate_complete().unwrap();
+}

@@ -185,7 +185,7 @@ impl<'a> UnitCx<'_, 'a> {
                 "add `dec <non-negative decreasing expression>` on the function or declare `eff { diverge }`".to_string(),
             );
         }
-        if let Some(ref dec_expr) = f.decreases {
+        if let Some(dec_expr) = f.decreases.as_ref().filter(|_| !self.structural_measure(f)) {
             self.check_contract_opaque_privacy(f, &st, &fn_ret_ty, dec_expr);
             if f.is_lemma && self.proof_arithmetic(dec_expr, &st, &empty_subst).is_none() {
                 self.push_undecidable(f, dec_expr);
@@ -354,6 +354,14 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> bool {
         match &stmt.kind {
             StmtKind::GhostLet { name, ty, value } => {
+                if matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
+                {
+                    self.check_contract_opaque_privacy(f, st, fn_ret_ty, value);
+                    if self.bind_ghost_collection(st, name, ty, value).is_none() {
+                        self.push_undecidable(f, value);
+                    }
+                    return false;
+                }
                 self.bind_let_value(
                     f,
                     name,

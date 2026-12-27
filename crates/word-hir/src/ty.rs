@@ -21,6 +21,8 @@ pub enum HirTy {
     Unit,
     Array(Box<HirTy>, usize),
     Slice(Box<HirTy>),
+    Seq(Box<HirTy>),
+    Map(Box<HirTy>, Box<HirTy>),
     Struct(DefId, Vec<HirTy>),
     Enum(DefId, Vec<HirTy>),
     Resource { def: DefId, state: String },
@@ -54,6 +56,25 @@ impl HirTy {
         defs: &DefTable,
         consts: &ConstTable,
     ) -> Result<Self, String> {
+        if let Type::Generic { name, args } = ty {
+            let element = |t| Self::from_decl(t, context_crate, defs, consts).map(Box::new);
+            if defs.lookup_type(context_crate, name).is_none() {
+                match (name.as_str(), args.as_slice()) {
+                    ("Seq", [t]) => return Ok(Self::Seq(element(t)?)),
+                    ("Map", [k, v]) => return Ok(Self::Map(element(k)?, element(v)?)),
+                    _ => {}
+                }
+            }
+        }
+        Self::from_decl(ty, context_crate, defs, consts)
+    }
+
+    pub(crate) fn from_decl(
+        ty: &Type,
+        context_crate: &str,
+        defs: &DefTable,
+        consts: &ConstTable,
+    ) -> Result<Self, String> {
         Ok(match ty {
             Type::I8 => HirTy::I8,
             Type::I16 => HirTy::I16,
@@ -69,7 +90,7 @@ impl HirTy {
             Type::Bool => HirTy::Bool,
             Type::Unit => HirTy::Unit,
             Type::Array(e, n) => HirTy::Array(
-                Box::new(Self::from_ast(e, context_crate, defs, consts)?),
+                Box::new(Self::from_decl(e, context_crate, defs, consts)?),
                 *n,
             ),
             Type::NamedArray(e, name) => {
@@ -77,12 +98,12 @@ impl HirTy {
                     .get_usize(context_crate, name)
                     .ok_or_else(|| format!("unresolved array length constant `{}`", name))?;
                 HirTy::Array(
-                    Box::new(Self::from_ast(e, context_crate, defs, consts)?),
+                    Box::new(Self::from_decl(e, context_crate, defs, consts)?),
                     len,
                 )
             }
             Type::Slice(e) => {
-                HirTy::Slice(Box::new(Self::from_ast(e, context_crate, defs, consts)?))
+                HirTy::Slice(Box::new(Self::from_decl(e, context_crate, defs, consts)?))
             }
             Type::Struct(name) => match defs.lookup(DefKind::Struct, context_crate, name) {
                 Some(id) => HirTy::Struct(id, Vec::new()),
@@ -107,7 +128,7 @@ impl HirTy {
             Type::Generic { name, args } => {
                 let mut hargs = Vec::with_capacity(args.len());
                 for a in args {
-                    hargs.push(Self::from_ast(a, context_crate, defs, consts)?);
+                    hargs.push(Self::from_decl(a, context_crate, defs, consts)?);
                 }
                 if let Some(id) = defs.lookup(DefKind::Struct, context_crate, name) {
                     HirTy::Struct(id, hargs)
@@ -166,6 +187,14 @@ impl HirTy {
             HirTy::Unit => Type::Unit,
             HirTy::Array(e, n) => Type::Array(Box::new(e.to_ast_with_names(name_of)), *n),
             HirTy::Slice(e) => Type::Slice(Box::new(e.to_ast_with_names(name_of))),
+            HirTy::Seq(e) => Type::Generic {
+                name: "Seq".into(),
+                args: vec![e.to_ast_with_names(name_of)],
+            },
+            HirTy::Map(k, v) => Type::Generic {
+                name: "Map".into(),
+                args: vec![k.to_ast_with_names(name_of), v.to_ast_with_names(name_of)],
+            },
             HirTy::Struct(id, args) => named(id, args, Type::Struct),
             HirTy::Enum(id, args) => named(id, args, Type::Enum),
             HirTy::Resource { def, state } => Type::Resource {
@@ -184,7 +213,7 @@ impl HirTy {
                 defs.get(*id).vis.is_pub() && args.iter().all(|a| a.is_public(defs))
             }
             HirTy::Resource { def, .. } => defs.get(*def).vis.is_pub(),
-            HirTy::Unknown(_) => false,
+            HirTy::Unknown(_) | HirTy::Seq(_) | HirTy::Map(..) => false,
             _ => true,
         }
     }

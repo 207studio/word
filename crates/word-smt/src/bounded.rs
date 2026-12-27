@@ -91,6 +91,9 @@ impl Theory {
     }
 
     pub fn select(&mut self, array: &str, index: LinExpr) -> LinExpr {
+        if array == "$empty_domain" {
+            return LinExpr::constant(0);
+        }
         let key = (array.to_owned(), index);
         if let Some(name) = self.names.get(&key) {
             return LinExpr::var(name);
@@ -127,6 +130,15 @@ impl Theory {
             },
         );
         name
+    }
+
+    pub fn last_store(&self, array: &str) -> Option<(String, LinExpr, LinExpr)> {
+        let write = self.writes.get(array)?;
+        Some((write.base.clone(), write.index.clone(), write.value.clone()))
+    }
+
+    pub fn multiset(&mut self, array: &str, length: LinExpr) -> LinExpr {
+        self.select(&format!("$bag:{array}"), length)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -192,7 +204,7 @@ struct Universal {
     disabled: Formula,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Query {
     theory: Theory,
     instances: usize,
@@ -202,6 +214,7 @@ struct Query {
     lemmas: Vec<Formula>,
     fixed: Vec<Formula>,
     distinct: Vec<LinExpr>,
+    equal: Vec<LinExpr>,
 }
 
 fn single(e: &LinExpr) -> Option<&str> {
@@ -339,7 +352,7 @@ impl Query {
                 let stored = self.linear(&write.value, &Env::new(), 0)?;
                 let key = self.linear(&write.index, &Env::new(), 0)?;
                 let diff = index.checked_sub(&key).ok_or_else(exhausted)?;
-                if diff.as_const() == Some(0) {
+                if diff.as_const() == Some(0) || self.equal.contains(&diff) {
                     self.fixed.push(Formula::eq(value.clone(), stored));
                 } else if diff.as_const().is_some() || self.distinct.contains(&diff) {
                     self.fixed.push(Formula::eq(value.clone(), prev));
@@ -511,6 +524,59 @@ impl Query {
         for fact in facts {
             constraints.push(self.ground(fact, &env, false, 0)?);
         }
+        let cuts = self.write_boundaries();
+        if (2..=5).contains(&cuts.len()) {
+            let mut lower = None;
+            for split in &cuts {
+                let mut gap = constraints.clone();
+                if let Some(previous) = lower {
+                    gap.push(Formula::gt(previous, LinExpr::constant(0)));
+                }
+                gap.push(Formula::lt(split.clone(), LinExpr::constant(0)));
+                let mut rest = self.clone();
+                rest.distinct.extend(cuts.iter().cloned());
+                rest.solve(gap, config)?;
+                let mut point = self.clone();
+                point.equal.push(split.clone());
+                point
+                    .distinct
+                    .extend(cuts.iter().filter(|d| *d != split).cloned());
+                let mut hit = constraints.clone();
+                hit.push(Formula::eq(split.clone(), LinExpr::constant(0)));
+                point.solve(hit, config)?;
+                lower = Some(split.clone());
+            }
+            constraints.push(Formula::gt(
+                lower.ok_or_else(exhausted)?,
+                LinExpr::constant(0),
+            ));
+            self.distinct.extend(cuts);
+        }
+        self.solve(constraints, config)
+    }
+
+    fn write_boundaries(&self) -> Vec<LinExpr> {
+        let mut cuts: Vec<LinExpr> = Vec::new();
+        for name in &self.reads {
+            let (array, index) = &self.theory.reads[name];
+            if !index.coeffs.keys().any(|k| k.starts_with("$smt_witness")) {
+                continue;
+            }
+            let mut cursor = array;
+            while let Some(write) = self.theory.writes.get(cursor) {
+                if let Some(diff) = index.checked_sub(&write.index) {
+                    if cuts.first().is_none_or(|d| d.coeffs == diff.coeffs) {
+                        candidate(&mut cuts, diff);
+                    }
+                }
+                cursor = &write.base;
+            }
+        }
+        cuts.sort_by_key(|d| std::cmp::Reverse(d.constant));
+        cuts
+    }
+
+    fn solve(&mut self, mut constraints: Vec<Formula>, config: SolverConfig) -> Checked<()> {
         let names: Vec<_> = constraints
             .iter()
             .flat_map(Formula::vars)
@@ -535,6 +601,15 @@ impl Query {
                 .position(|lemma| lemma.eval(&model) != Some(true))
             else {
                 if self.theory.quantifiers.is_empty() {
+                    if self
+                        .reads
+                        .iter()
+                        .any(|read| self.theory.reads[read].0.starts_with("$bag:"))
+                    {
+                        return Err(ProveErr::Unknown(
+                            "multiset equivalence not established".into(),
+                        ));
+                    }
                     return Err(ProveErr::Counterexample(model));
                 }
                 return Err(ProveErr::Unknown("bounded instances insufficient".into()));

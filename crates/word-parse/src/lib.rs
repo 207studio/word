@@ -24,6 +24,37 @@ mod tests {
     }
 
     #[test]
+    fn collection_ghosts_entry_indices_and_structural_measures_keep_their_syntax() {
+        let p = parse(
+            "enum Tree { Leaf(i64) }
+             fn f(t: Tree, xs: Slice<i64>, i: i64)
+             ens old(xs[i]) == xs[i]
+             dec t {
+                 ghost let s: Seq<i64> = seq_view(xs);
+                 ghost let m: Map<i64, bool> = map_put(map_empty(), i, true);
+                 assert(perm(xs, s));
+             }",
+        )
+        .unwrap();
+        let f = &p.functions[0];
+        assert!(matches!(&f.decreases.as_ref().unwrap().kind, ExprKind::Var(name) if name == "t"));
+        assert_eq!(f.ensures[0].to_source(), "(old(xs[i]) == xs[i])");
+        for (stmt, expected) in f.body.iter().zip(["Seq<i64>", "Map<i64, bool>"]) {
+            let StmtKind::GhostLet { ty, .. } = &stmt.kind else {
+                panic!()
+            };
+            assert_eq!(ty.display(), expected);
+        }
+        assert!(!p.has_generics());
+        for source in [
+            "fn f(x: Seq<i64>) {}",
+            "fn f() { let m: Map<bool, i64> = map_empty(); }",
+        ] {
+            assert!(parse(source).is_err());
+        }
+    }
+
+    #[test]
     fn bounded_proofs_roundtrip_with_implication_and_nested_shadowing() {
         let p = parse(
             "pub lemma fn range(n: i64)

@@ -133,14 +133,38 @@ impl Privacy<'_, '_> {
                 args,
                 type_args,
             } => {
-                if callee == "map_has" {
-                    return Some(Type::Bool);
-                }
-                if callee == "map_value" {
-                    let ty = self.infer_contract_expr_ty(f, st, ret_ty, v_ty, args.first()?)?;
-                    if let Type::Generic { args, .. } = ty {
-                        return args.last().cloned();
+                let infer = |arg| self.infer_contract_expr_ty(f, st, ret_ty, v_ty, arg);
+                match (callee.as_str(), args.as_slice()) {
+                    ("map_has" | "perm", [_, _]) => return Some(Type::Bool),
+                    ("seq_len", [_]) => return Some(Type::I64),
+                    ("seq_view", [base] | [base, _]) => {
+                        let item = match infer(base)? {
+                            Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) => *t,
+                            Type::Generic { args, .. } if args.len() == 1 => {
+                                args.into_iter().next()?
+                            }
+                            _ => return None,
+                        };
+                        return Some(Type::Generic {
+                            name: "Seq".into(),
+                            args: vec![item],
+                        });
                     }
+                    (
+                        "seq_push" | "seq_set" | "seq_swap" | "seq_pop" | "map_put" | "map_del",
+                        [base, ..],
+                    ) => return infer(base),
+                    ("map_get" | "map_value" | "seq_get", [base, _]) => {
+                        if let Some(Type::Generic { name, args }) = infer(base) {
+                            if callee == "map_value"
+                                || (callee == "map_get" && name == "Map")
+                                || (callee == "seq_get" && name == "Seq")
+                            {
+                                return args.last().cloned();
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 if callee == "old" {
                     return args

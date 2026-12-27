@@ -46,7 +46,8 @@ pub(crate) fn is_float(ty: &HirTy) -> bool {
 pub(crate) fn is_unknown(ty: &HirTy) -> bool {
     match ty {
         HirTy::Unknown(_) => true,
-        HirTy::Array(e, _) | HirTy::Slice(e) => is_unknown(e),
+        HirTy::Array(e, _) | HirTy::Slice(e) | HirTy::Seq(e) => is_unknown(e),
+        HirTy::Map(k, v) => is_unknown(k) || is_unknown(v),
         HirTy::Struct(_, args) | HirTy::Enum(_, args) => args.iter().any(is_unknown),
         _ => false,
     }
@@ -61,7 +62,8 @@ pub(crate) fn within_budget(ty: &HirTy) -> bool {
         };
         *left = rest;
         match ty {
-            HirTy::Array(e, _) | HirTy::Slice(e) => spend(e, left),
+            HirTy::Array(e, _) | HirTy::Slice(e) | HirTy::Seq(e) => spend(e, left),
+            HirTy::Map(k, v) => spend(k, left) && spend(v, left),
             HirTy::Struct(_, args) | HirTy::Enum(_, args) => args.iter().all(|a| spend(a, left)),
             _ => true,
         }
@@ -446,6 +448,11 @@ pub(crate) fn substitute(ty: &HirTy, subst: &Subst) -> HirTy {
         HirTy::TypeParam(p) => subst.get(p).cloned().unwrap_or_else(|| ty.clone()),
         HirTy::Array(e, n) => HirTy::Array(Box::new(substitute(e, subst)), *n),
         HirTy::Slice(e) => HirTy::Slice(Box::new(substitute(e, subst))),
+        HirTy::Seq(e) => HirTy::Seq(Box::new(substitute(e, subst))),
+        HirTy::Map(k, v) => HirTy::Map(
+            Box::new(substitute(k, subst)),
+            Box::new(substitute(v, subst)),
+        ),
         HirTy::Struct(id, args) => {
             HirTy::Struct(*id, args.iter().map(|a| substitute(a, subst)).collect())
         }

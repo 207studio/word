@@ -150,3 +150,89 @@ fn symbolic_array_frames_and_invariant_extension() {
     rejects("fn f(inout xs:Slice<i64>) req xs.len > 0 req xs[0] == 0 ens xs[0] == 0 eff {mem} { slice.store_i64(xs,0,1); }");
     rejects("fn f(inout xs:Slice<i64>, b:bool) req xs.len > 0 req xs[0] == 0 ens xs[0] == 0 eff {mem} { if b { xs[0] = 1; } }");
 }
+
+#[test]
+fn indexed_entry_snapshots_compose_across_calls() {
+    let swap = "fn swap(inout xs: Slice<i64>, i: i64, j: i64)
+        req 0 <= i && i < xs.len && 0 <= j && j < xs.len
+        ens xs[i] == old(xs[j]) && xs[j] == old(xs[i]) && perm(xs, old(xs))
+        eff { mem } {
+            let temp = xs[i]; xs[i] = xs[j]; xs[j] = temp;
+        }";
+    proves(swap);
+    proves(&format!(
+        "{swap}
+        fn exchange(inout items: Slice<i64>) req items.len >= 2
+        ens items[0] == old(items[1]) && items[1] == old(items[0])
+        ens perm(items, old(items)) eff {{ mem }} {{ swap(items, 0, 1); }}"
+    ));
+    rejects(&swap.replace("xs[j] = temp", "xs[j] = xs[i]"));
+    rejects(&swap.replace("xs[j] = temp", "xs[j] = 0"));
+    proves(
+        "fn read(view xs: Slice<i64>, inout i: i64) -> i64
+        req 0 <= i && i < xs.len ens ret == old(xs[i]) eff { mem }
+        { let v = xs[i]; i = 0; ret v; }",
+    );
+    rejects(
+        "fn read(view xs: Slice<i64>, inout i: i64) -> i64
+        req 0 <= i && i < xs.len ens ret == old(xs[i]) eff { mem }
+        { i = 0; ret xs[i]; }",
+    );
+    rejects("fn f(view xs: Slice<i64>) ens old(xs[xs.len]) == 0 {}");
+}
+
+#[test]
+fn permutation_is_an_equivalence_and_counts_duplicates() {
+    proves(
+        "fn check() {
+    ghost let a: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(), 1), 1), 2);
+    ghost let b: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(), 1), 2), 1);
+    ghost let c: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(), 1), 2), 2);
+    assert(perm(a, b));
+    assert(!perm(a, c));
+}",
+    );
+    proves(
+        "fn chain(view a: Slice<i64>, view b: Slice<i64>, view c: Slice<i64>)
+        req perm(a,b) && perm(b,c) ens perm(c,a) && perm(b,a) && perm(a,a) {}",
+    );
+    proves(
+        "fn f(view xs: Slice<i64>) req xs.len > 0 && xs[0] != 0 {
+        ghost let s: Seq<i64> = seq_view(xs);
+        assert(!perm(s,seq_set(s,0,0)));
+    }",
+    );
+    rejects(
+        "fn f() {
+        ghost let s: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(),1),1),2);
+        assert(perm(s,seq_set(s,1,2)));
+    }",
+    );
+}
+
+#[test]
+fn zeroing_is_sorted_but_does_not_preserve_the_multiset() {
+    let fake = "fn fill(inout xs: Slice<i64>)
+        ens forall i in 0..xs.len - 1 => xs[i] <= xs[i + 1]
+        ens perm(xs, old(xs))
+        eff { mem }
+        {
+            let i = 0;
+            while i < xs.len
+                inv 0 <= i && i <= xs.len
+                inv forall k in 0..i => xs[k] == 0
+                dec xs.len - i
+            { xs[i] = 0; i = i + 1; }
+        }";
+    proves(&fake.replace("ens perm(xs, old(xs))", ""));
+    let errors = diagnostics(fake);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(
+        errors[0].violated_contract.as_deref(),
+        Some("ens perm(xs, old(xs))")
+    );
+    assert!(matches!(
+        errors[0].code,
+        "E_POSTCOND_FAIL" | "E_PROOF_UNKNOWN"
+    ));
+}

@@ -723,7 +723,32 @@ pub fn map_find<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.
     ret map_probe(m, k, k.hash(), false);
 }
 
+fn map_entry_index<K: Eq, V>(view m: HashMap<K, V>, view k: K) -> i64{-1..m.len}
+    eff { mem }
+{
+    let i = 0;
+    while i < m.table.init
+    {
+        if k.eq(tablebuf_key(m.table, i)) { ret i; }
+        i = i + 1;
+    }
+    ret -1;
+}
+
 pub fn map_insert<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
+    eff { mem }
+{
+    let i = map_entry_index(m, k);
+    if i >= 0 {
+        let previous: V = tablebuf_replace(m.table, i, val);
+        ret Option::Some(previous);
+    }
+    map_grow_and_append(m, k.hash(), k, val);
+    ret Option::None;
+}
+
+fn map_insert_indexed<K: Hash + Eq, V>(inout m: HashMap<K, V>, own k: K, own val: V) -> Option<V>
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
@@ -759,6 +784,17 @@ fn map_grow_and_append<K: Hash + Eq, V>(inout m: HashMap<K, V>, h: i64, own k: K
 }
 
 pub fn map_get<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
+    eff { mem }
+{
+    let i = map_entry_index(m, k);
+    if i < 0 {
+        ret Option::None;
+    }
+    let value: V = tablebuf_get(m.table, i);
+    ret Option::Some(value);
+}
+
+fn map_get_indexed<K: Hash + Eq, V>(view m: HashMap<K, V>, view k: K) -> Option<V>
     eff { mem }
 {
     let i = map_find(m, k);
@@ -874,13 +910,13 @@ pub fn map_insert_i64<V>(inout m: HashMap<i64, V>, k: i64, own val: V) -> Option
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert(m, k, val);
+    ret map_insert_indexed(m, k, val);
 }
 
 pub fn map_get_i64<V>(view m: HashMap<i64, V>, k: i64) -> Option<V>
     eff { mem }
 {
-    ret map_get(m, k);
+    ret map_get_indexed(m, k);
 }
 
 pub fn map_contains_i64<V>(view m: HashMap<i64, V>, k: i64) -> bool
@@ -907,13 +943,13 @@ pub fn map_insert_u64<V>(inout m: HashMap<u64, V>, k: u64, own val: V) -> Option
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert(m, k, val);
+    ret map_insert_indexed(m, k, val);
 }
 
 pub fn map_get_u64<V>(view m: HashMap<u64, V>, k: u64) -> Option<V>
     eff { mem }
 {
-    ret map_get(m, k);
+    ret map_get_indexed(m, k);
 }
 
 pub fn map_contains_u64<V>(view m: HashMap<u64, V>, k: u64) -> bool
@@ -940,7 +976,7 @@ pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V)
     ens m.len == old(m.len) || m.len == old(m.len) + 1
     eff { mem }
 {
-    ret map_insert(m, k, val);
+    ret map_insert_indexed(m, k, val);
 }
 
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
@@ -1031,21 +1067,140 @@ impl<T: Copy> Vec<T> {
     }
 }
 
+fn first_sort_gap(n: i64{0..=268435456}) -> i64
+    ens ret == 1 || (ret > 1 && ret <= n)
+{
+    let gap = 1;
+    while gap * 3 + 1 <= n
+        inv gap == 1 || (gap > 1 && gap <= n)
+        dec n + 1 - gap
+    {
+        gap = gap * 3 + 1;
+    }
+    ret gap;
+}
+
 impl Vec<i64> {
     pub fn sort(inout self)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
+        ens forall i in 0..self.len - 1 => vec_at(self, i) <= vec_at(self, i + 1)
+        ens perm(self, old(self))
         eff { mem }
     {
-        self.sort_by(|a, b| cmp_i64(a, b));
+        ghost let before: Seq<i64> = seq_view(self);
+        let n = self.buf.init;
+        let capacity = self.buf.cap;
+        let gap = first_sort_gap(n);
+        while gap > 1
+            inv 0 <= gap && gap <= n + 1 && n == self.len && capacity == self.cap
+            inv perm(self, before)
+            dec gap
+        {
+            let i = gap;
+            while i < n
+                inv gap <= i && i <= n + 1 && n == self.len && capacity == self.cap
+                inv perm(self, before)
+                dec n + 1 - i
+            {
+                let pos = i;
+                while pos >= gap && vec_get(self, pos - gap) > vec_get(self, pos)
+                    inv 0 <= pos && pos <= i && i < n && n == self.len && capacity == self.cap
+                    inv perm(self, before)
+                    dec pos
+                {
+                    let left = vec_get(self, pos - gap);
+                    let pivot = vec_replace(self, pos, left);
+                    vec_set(self, pos - gap, pivot);
+                    pos = pos - gap;
+                }
+                i = i + 1;
+            }
+            gap = gap / 3;
+        }
+        let end = 0;
+        while end < n
+            inv 0 <= end && end <= n && n == self.len && capacity == self.cap
+            inv forall i in 0..end - 1 => vec_at(self, i) <= vec_at(self, i + 1)
+            inv perm(self, before)
+            dec n - end
+        {
+            let j = end;
+            while j > 0 && vec_get(self, j - 1) > vec_get(self, j)
+                inv 0 <= j && j <= end && end < n && n == self.len && capacity == self.cap
+                inv forall i in 0..end => i + 1 == j || vec_at(self, i) <= vec_at(self, i + 1)
+                inv j == 0 || j == end || vec_at(self, j - 1) <= vec_at(self, j + 1)
+                inv perm(self, before)
+                dec j
+            {
+                let left = vec_get(self, j - 1);
+                let pivot = vec_replace(self, j, left);
+                vec_set(self, j - 1, pivot);
+                j = j - 1;
+            }
+            end = end + 1;
+        }
     }
 }
 
 impl Vec<u64> {
     pub fn sort(inout self)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
+        ens forall i in 0..self.len - 1 => vec_at(self, i) <= vec_at(self, i + 1)
+        ens perm(self, old(self))
         eff { mem }
     {
-        self.sort_by(|a, b| cmp_u64(a, b));
+        ghost let before: Seq<u64> = seq_view(self);
+        let n = self.buf.init;
+        let capacity = self.buf.cap;
+        let gap = first_sort_gap(n);
+        while gap > 1
+            inv 0 <= gap && gap <= n + 1 && n == self.len && capacity == self.cap
+            inv perm(self, before)
+            dec gap
+        {
+            let i = gap;
+            while i < n
+                inv gap <= i && i <= n + 1 && n == self.len && capacity == self.cap
+                inv perm(self, before)
+                dec n + 1 - i
+            {
+                let pos = i;
+                while pos >= gap && vec_get(self, pos - gap) > vec_get(self, pos)
+                    inv 0 <= pos && pos <= i && i < n && n == self.len && capacity == self.cap
+                    inv perm(self, before)
+                    dec pos
+                {
+                    let left = vec_get(self, pos - gap);
+                    let pivot = vec_replace(self, pos, left);
+                    vec_set(self, pos - gap, pivot);
+                    pos = pos - gap;
+                }
+                i = i + 1;
+            }
+            gap = gap / 3;
+        }
+        let end = 0;
+        while end < n
+            inv 0 <= end && end <= n && n == self.len && capacity == self.cap
+            inv forall i in 0..end - 1 => vec_at(self, i) <= vec_at(self, i + 1)
+            inv perm(self, before)
+            dec n - end
+        {
+            let j = end;
+            while j > 0 && vec_get(self, j - 1) > vec_get(self, j)
+                inv 0 <= j && j <= end && end < n && n == self.len && capacity == self.cap
+                inv forall i in 0..end => i + 1 == j || vec_at(self, i) <= vec_at(self, i + 1)
+                inv j == 0 || j == end || vec_at(self, j - 1) <= vec_at(self, j + 1)
+                inv perm(self, before)
+                dec j
+            {
+                let left = vec_get(self, j - 1);
+                let pivot = vec_replace(self, j, left);
+                vec_set(self, j - 1, pivot);
+                j = j - 1;
+            }
+            end = end + 1;
+        }
     }
 }
 
@@ -1329,7 +1484,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         ens self.len == old(self.len) || self.len == old(self.len) + 1
         eff { mem }
     {
-        ret map_insert(self, k, val);
+        ret map_insert_indexed(self, k, val);
     }
 
     pub fn get_or_insert(inout self, own k: K, own fallback: V) -> i64
@@ -1356,7 +1511,7 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
     pub fn get(view self, view k: K) -> Option<V>
         eff { mem }
     {
-        ret map_get(self, k);
+        ret map_get_indexed(self, k);
     }
 
     pub fn contains(view self, view k: K) -> bool
@@ -1515,6 +1670,7 @@ fn verify_instances() eff { mem } {
     filtered.retain(|x| x != 0);
     let sum: i64 = filtered.fold(0, |a, x| wrapping_add(a, x));
     numbers.insert(0, 2);
+    numbers.sort_by(|a, b| cmp_i64(a, b));
     let length: i64 = numbers.len();
     let maybe_first: Option<i64> = numbers.try_get(0);
     let slice_len: i64 = verify_len(numbers.as_slice());

@@ -70,6 +70,29 @@ fn product(rng: &mut Rng, strict: bool) -> Case {
     }
 }
 
+fn quadratic(rng: &mut Rng, broken: bool) -> Case {
+    let limit = rng.range_i128(100, 1000000);
+    let step = rng.range_i128(1, 32);
+    let linear = 2 * step;
+    let constant = step * (step - 1);
+    let error = i128::from(broken);
+    Case {
+        family: "quadratic",
+        logic: "QF_NIA",
+        vars: &["i"],
+        width: None,
+        word: format!(
+            "fn f(i: i64) -> i64 req 0 <= i && i <= {limit} \
+             ens ret == (i + {step}) * (i + {step} - 1) + {error} \
+             {{ ret i * (i - 1) + {linear} * i + {constant} }}"
+        ),
+        assertion: format!(
+            "(and (<= 0 v.i {limit}) (not (= (+ (* v.i (- v.i 1)) (* {linear} v.i) {constant}) \
+             (+ (* (+ v.i {step}) (- (+ v.i {step}) 1)) {error}))))"
+        ),
+    }
+}
+
 fn index_2d(rng: &mut Rng, tighten: bool) -> Case {
     let w = rng.range_i128(2, 1000);
     let h = rng.range_i128(2, 1000);
@@ -184,6 +207,31 @@ fn right_shift(rng: &mut Rng, slot: usize, broken: bool) -> Case {
     }
 }
 
+fn high_bits(rng: &mut Rng, signed: bool, broken: bool) -> Case {
+    let bias = rng.range_i128(1, 8000000);
+    let (ty, op, max, cast) = if signed {
+        ("i64", "bvashr", i64::MAX as u64, "")
+    } else {
+        ("u64", "bvlshr", u64::MAX, " as i64")
+    };
+    let bound = i128::from(max >> 40) - bias - i128::from(broken);
+    Case {
+        family: "high_bits",
+        logic: "QF_BV",
+        vars: &["h"],
+        width: Some(64),
+        word: format!(
+            "fn f(h: {ty}) -> i64 ens ret <= {bound} {{ ret ((h >> 40){cast}) - {bias} }}"
+        ),
+        assertion: format!(
+            "(not (bvsle (bvsub ({op} v.h {}) {}) {}))",
+            bits(40, 64),
+            bits(bias as u64, 64),
+            bits(bound as u64, 64)
+        ),
+    }
+}
+
 fn bit_bound(rng: &mut Rng, shift: bool, strict: bool) -> Case {
     let width = *rng.pick(&[16, 32, 64]);
     let (cmp, relation) = if strict || !shift {
@@ -281,21 +329,24 @@ fn quantified_frame(rng: &mut Rng, broken: bool) -> Case {
 
 pub fn json_line(seed: u64, id: u64, index: u64) -> String {
     let mut rng = super::query_rng(seed, index);
-    let alternate = index / 11 % 2 == 1;
-    let shift_slot = (index / 11 % 20) as usize;
-    let case = match index % 11 {
+    let round = index / 13;
+    let alternate = round % 2 == 1;
+    let shift_slot = (round % 20) as usize;
+    let case = match index % 13 {
         0 => square(&mut rng, alternate),
         1 => array(&mut rng, true, alternate),
         2 => xor(&mut rng, !alternate),
-        3 => product(&mut rng, !alternate),
+        3 if shift_slot < 16 => right_shift(&mut rng, shift_slot, !alternate),
+        3 => bit_bound(&mut rng, true, !alternate),
         4 => array(&mut rng, false, alternate),
         5 => bit_bound(&mut rng, false, alternate),
         6 => index_2d(&mut rng, alternate),
-        7 if shift_slot < 16 => right_shift(&mut rng, shift_slot, !alternate),
-        7 => bit_bound(&mut rng, true, !alternate),
+        7 => product(&mut rng, !alternate),
         8 => quantified(&mut rng, true, alternate),
         9 => quantified(&mut rng, false, !alternate),
-        _ => quantified_frame(&mut rng, alternate),
+        10 => quantified_frame(&mut rng, alternate),
+        11 => quadratic(&mut rng, !alternate),
+        _ => high_bits(&mut rng, round % 4 < 2, alternate),
     };
     case.json_line(id)
 }

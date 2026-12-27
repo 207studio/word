@@ -173,6 +173,7 @@ pub(crate) struct VerifyState {
     pub(crate) argc_ssa: Option<String>,
     pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) path_conds: Facts,
+    pub(crate) join_bounds: Shared<BTreeMap<String, (i128, i128)>>,
     pub(crate) terms: TermTable,
     pub(crate) ranges: Shared<Vec<Range>>,
     pub(crate) persistent: Shared<BTreeMap<String, crate::ranges::FrozenRange>>,
@@ -240,6 +241,7 @@ impl VerifyState {
             argc_ssa: None,
             linear_state: Shared::default(),
             path_conds: Facts::default(),
+            join_bounds: Shared::default(),
             terms: TermTable::default(),
             ranges: Shared::default(),
             persistent: Shared::default(),
@@ -261,6 +263,22 @@ impl VerifyState {
     pub(crate) fn assume_guard(&mut self, guard: Formula) {
         self.witness_guards.push(guard.clone());
         self.path_conds.push(guard);
+    }
+
+    pub(crate) fn proved_by_join_bounds(&self, goal: &Formula) -> bool {
+        match goal {
+            Formula::And(parts) => parts.iter().all(|part| self.proved_by_join_bounds(part)),
+            Formula::Le(lin) if !lin.coeffs.is_empty() => lin
+                .coeffs
+                .iter()
+                .try_fold(lin.constant, |sum, (name, coefficient)| {
+                    let &(lo, hi) = self.join_bounds.get(name)?;
+                    let endpoint = if *coefficient < 0 { lo } else { hi };
+                    sum.checked_add(coefficient.checked_mul(endpoint)?)
+                })
+                .is_some_and(|upper| upper <= 0),
+            _ => false,
+        }
     }
 
     pub(crate) fn assume_bool_range(&mut self, var: &str) {

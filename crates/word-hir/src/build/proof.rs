@@ -37,10 +37,11 @@ fn pure_builtin(kind: K, name: &str) -> bool {
         kind,
         K::SliceLen | K::SliceGet | K::Min | K::Max | K::SatSub | K::Wrapping | K::Old
     ) || kind == K::Other
-        && matches!(
-            name,
-            "bits_i64_to_u64" | "bits_u64_to_i64" | "assert" | "vec_at" | "map_has" | "map_value"
-        )
+        && (word_ast::is_spec_collection_call(name)
+            || matches!(
+                name,
+                "bits_i64_to_u64" | "bits_u64_to_i64" | "assert" | "vec_at" | "map_value"
+            ))
 }
 
 impl Builder<'_, '_> {
@@ -162,7 +163,9 @@ impl Builder<'_, '_> {
             E::Call {
                 target: Target::Intrinsic(K::Old, _, _),
                 args,
-            } => args.first().is_some_and(|a| self.proof_term(a)),
+            } => args
+                .first()
+                .is_some_and(|a| matches!(a.kind, E::ElemLoad { .. }) || self.proof_term(a)),
             E::Var {
                 res: HirVarRef::Local(id),
                 ..
@@ -373,7 +376,15 @@ impl Builder<'_, '_> {
         args: &[&Expr],
     ) -> Option<(Target, Vec<HirExpr>, Ty)> {
         let name = match callee {
-            "assert" | "map_has" | "map_value" => callee,
+            "assert" | "map_value" => callee,
+            "map_get"
+                if self.site == Site::Runtime
+                    && self.env.defs.lookup_fn(self.crate_name, callee).is_some() =>
+            {
+                return None
+            }
+            "std_collections__map_get" if self.site != Site::Runtime => "map_get",
+            name if word_ast::is_spec_collection_call(name) => name,
             "vec_at" | "std_collections__vec_at" if self.site != Site::Runtime => "vec_at",
             _ if self.site != Site::Runtime && callee.starts_with("std_collections__vec_at__") => {
                 let source = self
@@ -408,7 +419,7 @@ impl Builder<'_, '_> {
                 .lookup_fn(self.crate_name, callee)
                 .is_some_and(|id| {
                     let decl = self.env.defs.get(id);
-                    name != "vec_at"
+                    !matches!(name, "vec_at" | "map_get")
                         || !matches!(
                             decl.crate_name.as_str(),
                             "std-collections" | "std_collections"
@@ -429,7 +440,12 @@ impl Builder<'_, '_> {
                 values.push(value);
                 Ty::Unit
             }
-            ("vec_at" | "map_has" | "map_value", [base, index]) if goal.type_args.is_empty() => {
+            (name, _) if word_ast::is_spec_collection_call(name) && goal.type_args.is_empty() => {
+                let (args, result) = self.spec_collection(goal, name, args);
+                values = args;
+                result
+            }
+            ("vec_at" | "map_value", [base, index]) if goal.type_args.is_empty() => {
                 let base = self.expr(base, None);
                 let (key, result) = self.collection_types(&base.ty, name).unwrap_or_else(|| {
                     self.error(
@@ -462,7 +478,7 @@ impl Builder<'_, '_> {
         ))
     }
 
-    fn collection_types(&self, ty: &Ty, name: &str) -> Option<(Ty, Ty)> {
+    pub(super) fn collection_types(&self, ty: &Ty, name: &str) -> Option<(Ty, Ty)> {
         let Ty::Struct(id, args) = ty else {
             return None;
         };

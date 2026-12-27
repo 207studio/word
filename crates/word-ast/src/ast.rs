@@ -48,6 +48,26 @@ pub enum Type {
     Infer,
 }
 
+pub fn is_spec_collection_call(name: &str) -> bool {
+    matches!(
+        name,
+        "seq_empty"
+            | "seq_len"
+            | "seq_get"
+            | "seq_set"
+            | "seq_push"
+            | "seq_pop"
+            | "seq_swap"
+            | "seq_view"
+            | "map_empty"
+            | "map_has"
+            | "map_get"
+            | "map_put"
+            | "map_del"
+            | "perm"
+    )
+}
+
 pub fn tuple_arity(name: &str) -> Option<usize> {
     let tail = name.strip_prefix("__word_tuple")?;
     let arity = match tail.split_once("__") {
@@ -696,7 +716,15 @@ fn stmts_have_generics(stmts: &[Stmt]) -> bool {
         })
     };
     stmts.iter().any(|s| match &s.kind {
-        StmtKind::GhostLet { ty, value, .. } => ty.contains_generic() || value.has_generics(),
+        StmtKind::GhostLet { ty, value, .. } => {
+            let generic = match ty {
+                Type::Generic { name, args } if matches!(name.as_str(), "Seq" | "Map") => {
+                    args.iter().any(Type::contains_generic)
+                }
+                _ => ty.contains_generic(),
+            };
+            generic || value.has_generics()
+        }
         StmtKind::Let {
             ty,
             refinement,

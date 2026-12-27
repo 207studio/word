@@ -55,6 +55,11 @@ impl<'a> UnitCx<'_, 'a> {
         cond: &Expr,
         st: &mut VerifyState,
     ) -> Option<(Formula, Formula)> {
+        if let ExprKind::UnOp(UnOp::Not, inner) = &cond.kind {
+            return self
+                .with_child(0, |cx| cx.eval_condition(f, inner, st))
+                .map(|(yes, no)| (no, yes));
+        }
         let info = self.verify_expr_info(f, cond, st);
         self.require_bool(f, &info, cond);
         let meaning = match info.lin {
@@ -218,17 +223,21 @@ impl<'a> UnitCx<'_, 'a> {
                     crate::hir_view::Callee::Builtin
                 ) {
                     let subst = HashMap::new();
-                    if let Some(read) = self.content_lin(expr, st, &subst) {
+                    if is_spec_collection_call(callee) || crate::content::access(expr).is_some() {
                         if self.proof_arithmetic(expr, st, &subst).is_none() {
                             self.push_undecidable(f, expr);
                             return ExprInfo::none();
                         }
-                        if crate::content::is_membership(expr) {
+                        if callee == "perm"
+                            || crate::content::is_membership(expr)
+                            || self.boolean_content(expr, st, &subst)
+                        {
                             return self.proof_bool(f, st, expr);
                         }
-                        if let Some(ty) =
-                            self.backend_type(&f.crate_name, None, self.facts.expr.map(|e| &e.ty))
-                        {
+                        if let (Some(read), Some(ty)) = (
+                            self.content_lin(expr, st, &subst),
+                            self.backend_type(&f.crate_name, None, self.facts.expr.map(|e| &e.ty)),
+                        ) {
                             return ExprInfo::with_lin(read, ty);
                         }
                         self.push_undecidable(f, expr);

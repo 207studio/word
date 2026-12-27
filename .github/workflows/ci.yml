@@ -3,12 +3,19 @@ name: WORD CI
 on:
   push:
     branches: [main]
+    paths-ignore: &docs
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    paths-ignore: *docs
   workflow_dispatch:
+
+concurrency:
+  group: word-ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   RUSTFLAGS: "-D warnings"
-  CARGO_BUILD_JOBS: "2"
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
@@ -18,13 +25,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: 207studio-oss/houston@v1
-      - uses: actions/setup-node@v4
+      - name: Test WORD 3.0 metrics harness
+        run: python3 -m unittest discover -s bench/word3
+
+      - &houston
+        uses: 207studio-oss/houston@v1
+        with:
+          cache-key: ${{ github.job }}-${{ hashFiles('Cargo.toml', 'crates/**', '**/*.word') }}
+      - &node
+        uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Select Cargo toolchain
-        run: echo "HSTN_CARGO=$(rustup which cargo)" >> "$GITHUB_ENV"
+      - &cargo
+        name: Select Cargo toolchain
+        shell: bash
+        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
 
       - name: Rust formatting
         run: hstn cargo fmt --all -- --check
@@ -33,14 +49,21 @@ jobs:
         run: hstn cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Workspace Unit & Integration Tests (-D warnings)
-        run: hstn cargo test --workspace --no-fail-fast
+        run: hstn cargo test --frozen --workspace --no-fail-fast
 
-      - name: Release Build (-D warnings)
-        run: hstn cargo build --frozen --release --bin wordc
+  release-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - *houston
+      - *node
+      - *cargo
+
+      - name: Build release compiler and SMT oracle (-D warnings)
+        run: hstn cargo build --frozen --release --bin wordc --bin smt_oracle
 
       - name: Exercise WORD 3.0 negative controls
         run: |
-          python3 -m unittest discover -s bench/word3
           python3 bench/word3_metrics.py check detector-controls --wordc ./target/release/wordc --out "$RUNNER_TEMP/word3"
           python3 bench/word3_metrics.py check edits --wordc ./target/release/wordc --out "$RUNNER_TEMP/word3"
           python3 bench/word3_metrics.py check repair-faults --wordc ./target/release/wordc --out "$RUNNER_TEMP/word3"
@@ -57,9 +80,6 @@ jobs:
           unzip -p z3.whl '*/data/bin/z3' > z3
           chmod +x z3
           ./z3 --version
-
-      - name: Build SMT Oracle (-D warnings)
-        run: hstn cargo build --frozen --release --bin smt_oracle -p word-smt
 
       - name: SMT Soundness Cross-Check (word-smt vs Z3)
         shell: bash
@@ -118,23 +138,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: 207studio-oss/houston@v1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Select Cargo toolchain
-        shell: bash
-        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+      - *houston
+      - *node
+      - *cargo
 
       - name: Build release compiler
         run: hstn cargo build --frozen --release --bin wordc
 
-      - name: Run recursive ownership and four-worker mutex tests
-        run: hstn cargo test --frozen -p word-cli --test shared_ownership
-
-      - name: Verify transactional source repairs
-        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3
+      - &native-tests
+        name: Check shared ownership, mutexes and transactional repairs
+        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3 --test shared_ownership
 
       - name: ARM64 runtime, collections and native showcase
         if: runner.os != 'Windows'
@@ -180,25 +193,20 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: 207studio-oss/houston@v1
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Select Cargo toolchain
-        shell: bash
-        run: echo "HSTN_CARGO=$(rustup which cargo | tr -d '\r')" >> "$GITHUB_ENV"
+      - *houston
+      - *node
+      - *cargo
 
       - name: Build release compiler
         run: hstn cargo build --frozen --release --bin wordc
+
+      - *native-tests
 
       - name: ARM64 runtime, collections and native showcase
         shell: bash
         run: |
           test "$(uname -sm)" = "Darwin arm64"
-          hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3
           hstn cargo test --frozen -p word-codegen-aarch64 --test live sync_wait_and_wake_interoperate_with_libsystem_on_the_low_word
-          hstn cargo test --frozen -p word-cli --test shared_ownership
           hstn cargo test --frozen -p word-codegen-aarch64 --lib runtime_tests -- --show-output | tee "$RUNNER_TEMP/arm-tests.log"
           test "$(grep -c '^test runtime_tests::.* \.\.\. ok$' "$RUNNER_TEMP/arm-tests.log")" -ge 13
           ./target/release/wordc test examples/collections_test.word --std=std/word-std --release

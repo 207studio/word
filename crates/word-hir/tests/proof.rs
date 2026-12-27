@@ -181,3 +181,119 @@ fn content_is_typed_in_contracts_ghosts_and_assertions() {
     hir.validate_complete().unwrap();
     hir.validate_structure(&ast).unwrap();
 }
+
+#[test]
+fn ghost_collections_are_typed_without_a_library() {
+    let ast = parse(
+        "fn f(inout xs: Slice<i64>, ys: [i64; 3], i: i64)
+        ens perm(xs, old(xs))
+        ens xs[i] == old(xs[i])
+        {
+            ghost let before: Seq<i64> = seq_view(xs);
+            ghost let a: Seq<i64> = seq_view(ys, 2);
+            ghost let b: Seq<i64> = seq_push(seq_empty(), 1);
+            ghost let c: Seq<i64> = seq_set(seq_swap(b, 0, 0), 0, 2);
+            ghost let m: Map<bool, u8> = map_put(map_empty(), true, 4);
+            ghost let v: u8 = map_get(m, true);
+            ghost let w: u8 = map_get(map_del(map_put(map_empty(), v, 7), 1), v);
+            ghost let u: u8 = seq_get(seq_push(seq_empty(), 7), 0);
+            assert(seq_get(c, 0) == 2 && seq_len(seq_pop(c)) == 0);
+            assert(seq_len(seq_empty()) == 0 && perm(a, seq_view(xs, 2)));
+            assert(seq_get(seq_push(seq_empty(), true), 0));
+            assert(perm(seq_empty(), seq_pop(seq_push(seq_empty(), true))));
+            assert(map_get(map_put(map_empty(), 1, true), 1));
+            assert(!map_has(map_del(m, true), true));
+            assert(!map_has(map_empty(), false));
+            while false inv perm(xs, before) {}
+        }",
+    );
+    let hir = build_hir(&ast);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_complete().unwrap();
+    hir.validate_structure(&ast).unwrap();
+    let index = HirNodeIndex::for_fn(&ast.functions[0], &hir.fns[0]).unwrap();
+    for (expr, h) in index.expressions() {
+        let ty = h.ty.to_ast(&hir.defs);
+        assert_eq!(
+            HirTy::from_ast(&ty, "", &hir.defs, &hir.consts).unwrap(),
+            h.ty
+        );
+        if let word_ast::ExprKind::Call { callee, .. } = &expr.kind {
+            if callee != "old" {
+                assert!(
+                    matches!(&h.kind, E::Call { target: word_hir::HirCallTarget::Intrinsic(word_hir::IntrinsicKind::Other, name, _), .. } if name == callee)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn vector_views_and_structural_decreases_keep_the_parameter_type() {
+    let mut ast = parse(
+        "struct Vec<T> { elem: T }
+        enum Tree { Leaf(i64) }
+        fn f(view xs: Vec<bool>, t: Tree)
+            ens perm(xs, old(xs))
+            dec t
+        {
+            ghost let s: Seq<bool> = seq_view(xs);
+            assert(perm(s, xs));
+        }",
+    );
+    ast.structs[0].crate_name = "std-collections".into();
+    let hir = build_hir(&ast);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_structure(&ast).unwrap();
+    hir.validate_complete().unwrap();
+    let f = &hir.fns[0];
+    let dec = f.decreases.as_ref().unwrap();
+    assert!(
+        matches!(dec.kind, E::Var { res: HirVarRef::Local(id), .. } if id == f.params[1].local)
+    );
+    assert_eq!(dec.ty, f.params[1].ty);
+}
+
+#[test]
+fn ghost_collection_boundaries_are_checked() {
+    for source in [
+        "fn f(xs: Slice<i64>) -> i64 { ret old(xs[0]); }",
+        "fn f(xs: Slice<i64>) { while false inv old(xs[0]) == 1 {} }",
+    ] {
+        reject(source, "E_OLD_POSITION");
+    }
+    for source in [
+        "fn f() { let s = seq_empty(); }",
+        "fn f() { let m = map_empty(); }",
+        "fn f() { ghost let m: Map<i64,i64> = map_empty(); let v = map_get(m, 1); }",
+        "fn f(xs: Slice<i64>) -> bool { ret perm(xs, xs); }",
+        "fn f(xs: Slice<i64>) { if seq_len(seq_view(xs)) == 0 {} }",
+    ] {
+        reject(source, "E_PROOF_ESCAPE");
+    }
+    for source in [
+        "fn f() { ghost let s: Seq<bool> = seq_push(seq_empty(), 2); }",
+        "fn f() { ghost let s: Seq<i64> = seq_empty(0); }",
+        "fn f() { ghost let s: Seq<i64, bool> = seq_empty(); }",
+        "fn f() { ghost let m: Map<i64> = map_empty(); }",
+        "fn f() { ghost let s: Seq<[i64; 1]> = seq_empty(); }",
+        "fn f() { ghost let m: Map<i64, bool> = map_put(map_empty(), true, 1); }",
+        "fn f() { assert(map_get(seq_empty(), 1)); }",
+        "fn f(xs: Slice<i64>) { assert(seq_len(xs) == 0); }",
+        "fn f(xs: Slice<i64>) { assert(seq_len(seq_view(xs, false)) == 0); }",
+        "fn f(xs: Slice<i64>, ys: [bool; 1]) ens perm(xs, ys) {}",
+        "fn f(xs: Slice<i64>) ens old(xs[false]) == 0 {}",
+        "fn f(xs: Slice<i64>) ens old(xs[0]) {}",
+        "struct Vec<T> { v: T } fn f(xs: Vec<i64>) ens perm(xs, xs) {}",
+    ] {
+        reject(source, "E_PROOF_TYPE");
+    }
+    reject(
+        "fn f() { assert(seq_len(seq_push(seq_empty(), clock.now_ns())) == 1); }",
+        "E_PROOF_PURITY",
+    );
+    reject(
+        "fn seq_len(x: i64) -> i64 { ret x; } fn f() { assert(seq_len(1) == 1); }",
+        "E_PROOF_PURITY",
+    );
+}

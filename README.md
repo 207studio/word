@@ -39,6 +39,18 @@ To cross-check the solver, build `smt_oracle` and `wordc` in the same directory 
 
 For an incomplete expression such as `let y = x +` followed by `ret 0`, the parser reports `E_PARSE` at the `ret` token. A postcondition such as `ens ret >= 0` can still refer to the result. Both `if` and `match` can produce values.
 
+### Ghost collections and permutation
+
+Use `ghost let before: Seq<i64> = seq_view(xs)` to snapshot the current contents of an array, slice, vector or raw buffer. Pass a second argument to `seq_view` to snapshot only the first `n` elements. In a postcondition, `old(xs[i])` reads the element using both the collection and the index at function entry. The index must be valid at entry.
+
+Ghost models support integer and Boolean elements and keys. They disappear during lowering. Each update produces a new value, so earlier snapshots stay available.
+
+- `seq_empty()`, `seq_push(s, v)` and `seq_pop(s)` construct sequences. Popping requires a nonempty sequence and returns the shortened sequence. Use `seq_len(s)` for the length. The verifier checks the indices in `seq_get(s, i)`, `seq_set(s, i, v)` and `seq_swap(s, i, j)`.
+- Start with `ghost let m: Map<i64, i64> = map_empty()`. Use `map_put(m, k, v)` to insert or replace one binding and `map_del(m, k)` to remove it. Prove membership with `map_has(m, k)` before reading `map_get(m, k)`.
+- `perm(a, b)` requires equal multiplicities, including duplicates. Swapping two in-bounds elements preserves this property. A proof can return unknown when the solver cannot relate two symbolic multisets.
+
+The [slice-backed stack](examples/stage98_user_stack.word) connects push, peek and pop to a sequence model and demonstrates independent map snapshots. The [owned stack](examples/stage98_owned_stack.word) uses the same model over `RawBuf<i64>`. The [insertion sort](examples/stage75_insertion_sort.word) and the `Vec<i64>` and `Vec<u64>` implementations of `sort` prove both adjacent order and `perm` against the input. The integer vector sorts use decreasing gaps followed by an insertion pass. Custom comparators use the separate `sort_by` implementation.
+
 ### Incremental verification and builds
 
 `wordc verify` and `wordc build` reuse successful function checks. Recursive functions share an invalidation group. If a callee changes its contract, effects, or memory behavior, the compiler rechecks the functions that depend on those facts. A successful caller check never excuses a failed callee. Builds also reuse relocatable IR and check the assembled module before and after optimization.
@@ -186,11 +198,15 @@ fn count_down(n: i64) -> i64
 
 The verifier checks each proposed bound at entry, on every ordinary back-edge and at a `break`. It checks that the measure is nonnegative when the body runs and that it decreases to another nonnegative value on every back-edge. A `break` can exit while the guard is still true.
 
+For an inclusive loop such as `while m <= n` with a fixed positive stride `p`, the verifier can infer a measure that allows the final step to pass `n`. It can also check selected quadratic invariants such as `2 * acc == i * (i - 1)` across `acc = acc + i` and `i = i + 1`. Bound the inputs so each arithmetic operation fits its type.
+
 Each `continue` runs the current iteration's cleanup in reverse binding order and returns to the innermost loop. Its path must independently preserve the invariant and prove `0 <= next_rank < rank` when a rank is present. A `for` loop advances its counter before retesting the guard.
 
 If inference cannot prove the loop, supply `inv` clauses and a `dec` expression. Every written clause remains mandatory. A second `dec` on the same loop gives `E_DUPLICATE_DEC`. The `diverge` effect explicitly permits a loop without a termination proof. See the [loop replay checks](bench/word3/README.md#stage-2-checks) for the deletion experiment.
 
 ### Recursive values and threads
+
+Use `dec t` on a recursive owned tree parameter to prove that each recursive argument is a strict subterm of its entry value. The [tree example](examples/stage98_tree.word) borrows a node through `Option<Box<Node>>` and recurses on its children to compute the sum, height and membership. Passing the unchanged root fails the decrease check.
 
 The verifier reports `stack_bound` for direct and mutual recursion in the checked call graph, including implicit drops. A decreasing measure proves termination but leaves the maximum stack depth open. Lowering can turn a [single linked chain](crates/word-cli/tests/fixtures/box_chains.word) through `Option<Box<Node>>` or an enum payload such as `Cons(i64, Box<List>)` into an iterative drop. It preserves the order of member cleanup and uses constant stack space along the chain.
 
@@ -280,6 +296,8 @@ Replacing an existing directory first saves a recovery copy of its files. Reserv
 `wordc inspect examples/collections_test.word --std=std/word-std --format=agent` lists the declaring program's contracts, including private functions. Omit `--std` to use standard library discovery. Single-file builds with standard library imports lower the same typed HIR that the verifier checked.
 
 In `std_collections`, a `HashMap` has no stable iteration order. Removing a key moves the final dense entry into the vacated index and updates its slot. Reacquire indices for `map_key_at` and `map_val_at` after deletion. The operation takes expected constant time for fixed-size keys with well-distributed hashes. Long collision chains can take linear time, and hashing a string costs time proportional to its length.
+
+The free functions `map_insert` and `map_get` scan the dense entries in linear time. This lets the verifier track key and value updates for 64-bit integer pairs without assuming that hash probes locate every stored key. Use the `HashMap.insert` and `HashMap.get` methods or the specialized integer helpers for indexed access.
 
 For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. Equal keys must produce the same hash. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
 

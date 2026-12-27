@@ -66,9 +66,9 @@ impl Env<'_> {
         type_params: &[String],
     ) -> Result<HirTy, String> {
         if type_params.is_empty() {
-            return HirTy::from_ast(ty, crate_name, &self.defs, &self.consts);
+            return HirTy::from_decl(ty, crate_name, &self.defs, &self.consts);
         }
-        HirTy::from_ast(
+        HirTy::from_decl(
             &mark_params(ty, type_params),
             crate_name,
             &self.defs,

@@ -371,6 +371,17 @@ impl<'a> Mono<'a> {
         template: usize,
         args: &[Type],
     ) -> Result<Instance, String> {
+        if args.iter().any(|mut ty| {
+            while let Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) = ty {
+                ty = t;
+            }
+            matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
+        }) {
+            return self.fail(
+                "E_PROOF_ESCAPE",
+                "a ghost collection cannot specialize a runtime type or function",
+            );
+        }
         let key = (is_fn, template);
         let rec_depth = if self.ancestors.contains(&key) {
             self.rec_depth + 1

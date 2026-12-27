@@ -4,6 +4,7 @@ use word_ast::ast::*;
 use crate::cap::fn_canonical_key;
 
 mod descent;
+mod structural;
 #[cfg(test)]
 mod tests;
 

@@ -1,18 +1,21 @@
+mod ghost;
+mod table;
+mod vector;
 use crate::call_user::UserCall;
 use crate::enum_eq::payload_var;
-use crate::old::{bind_old, old_path};
+use crate::old::old_path;
 use crate::state::{single_var, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
 use std::collections::HashMap;
-use word_ast::{Expr, ExprKind, FnDecl, Ownership, Program, SourceMap, StmtKind, Type};
+use word_ast::{Expr, ExprKind, FnDecl, Ownership, StmtKind, Type};
 use word_smt::{bounded::Range, Formula, LinExpr};
 
 type Subst = HashMap<String, LinExpr>;
 
 pub(crate) const ENTRY_ONLY: &str = "$entry";
 
-fn entry_bindings(subst: &Subst) -> Option<Subst> {
+pub(crate) fn entry_bindings(subst: &Subst) -> Option<Subst> {
     let mut entry = Subst::from([(ENTRY_ONLY.into(), LinExpr::constant(1))]);
     for (key, value) in subst {
         if let Some(name) = old_path(key) {
@@ -25,25 +28,15 @@ fn entry_bindings(subst: &Subst) -> Option<Subst> {
     Some(entry)
 }
 
-pub(crate) fn standard_models(program: &Program, sources: &SourceMap) -> bool {
-    let source = |owner: &str, expected: &str| {
-        program
-            .structs
-            .iter()
-            .find(|s| s.crate_name == owner)
-            .is_some_and(|s| {
-                sources
-                    .snapshot(s.span.file_id)
-                    .is_some_and(|snapshot| snapshot.text().as_ref() == expected)
-            })
-    };
-    source(
-        "std-collections",
-        include_str!("../../../std/word-std/crates/std-collections/src/lib.word"),
-    ) && source(
-        "std-alloc",
-        include_str!("../../../std/word-std/crates/std-alloc/src/lib.word"),
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Push,
+    Pop,
+    Get,
+    Set,
+    Replace,
+    Insert,
+    Find,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,18 +101,11 @@ pub(crate) fn is_membership(e: &Expr) -> bool {
     )
 }
 
-pub(crate) fn bind_entry(ens: &Expr, entry: &Subst, subst: &mut Subst) {
-    let mut uses = Vec::new();
-    word_verify_contracts::old::find_old(ens, &mut uses);
-    if uses.iter().any(|e| previous(e).and_then(access).is_some()) {
-        for (name, value) in entry {
-            bind_old(subst, name, value.clone());
-        }
-    }
-}
-
 impl UnitCx<'_, '_> {
     pub(crate) fn content_lin(&self, e: &Expr, st: &VerifyState, subst: &Subst) -> Option<LinExpr> {
+        if let Some(value) = self.ghost_read(e, st, subst) {
+            return Some(value);
+        }
         let old = previous(e);
         let (column, receiver, index) = access(old.unwrap_or(e))?;
         let path = field_path(receiver)?;
@@ -226,31 +212,28 @@ impl UnitCx<'_, '_> {
         pre: &Subst,
         post: &Subst,
     ) {
-        if !self.collection_models || call.sig.crate_name != "std-collections" {
-            return;
-        }
+        use Operation::*;
         let Some(first) = call.sig.params.first() else {
             return;
         };
-        let Some(origin) = call
-            .sig
-            .mono_origin
-            .as_deref()
-            .unwrap_or(&call.sig.name)
-            .strip_prefix("std_collections__")
+        let raw = self.buffer_element(&call.sig.crate_name, &first.ty);
+        let Some(operation) = raw
+            .as_ref()
+            .and_then(|ty| self.buffer_operation(call.sig, ty))
+            .or_else(|| self.vector_operation(call.sig))
+            .or_else(|| self.table_operation(call.sig))
         else {
             return;
         };
-        let (column, key_ty) = match origin {
-            "vec_push" | "vec_get" | "vec_set" | "vec_replace" | "vec_pop" => (Column::Items, None),
-            "map_insert" | "map_get" | "map_insert_i64" | "map_get_i64" | "map_insert_u64"
-            | "map_get_u64" => (Column::Values, call.sig.params.get(1).map(|p| &p.ty)),
-            _ => return,
+        let column = match operation {
+            Push | Pop | Get | Set | Replace => Column::Items,
+            Insert | Find => Column::Values,
         };
-        if key_ty.is_some_and(|t| !matches!(t, Type::I64 | Type::U64)) {
-            return;
-        }
-        let field = column.field(&first.name);
+        let field = if raw.is_some() {
+            format!("{}.init", first.name)
+        } else {
+            column.field(&first.name)
+        };
         let Some(before) = pre.get(&field).and_then(single_var) else {
             return;
         };
@@ -265,21 +248,34 @@ impl UnitCx<'_, '_> {
         let array = column.array(st, before);
         let length = LinExpr::var(before);
         let select = |key| self.select(&array, key);
-        match origin {
-            "vec_push" => {
+        if matches!(operation, Get | Replace | Set) {
+            let Some(index) = arg(1) else { return };
+            let bounds = Range {
+                lower: LinExpr::constant(0),
+                upper: length.clone(),
+                inclusive: false,
+            };
+            if self.prove(&st.path_conds, &bounds.contains(index)).is_err() {
+                return;
+            }
+        }
+        match operation {
+            Push => {
                 if let Some(value) = arg(1) {
+                    let next = self.store(&array, length, value);
                     st.content
-                        .insert(column.key(after), self.store(&array, length, value));
+                        .insert(format!("$append:{next}"), before.to_owned());
+                    st.content.insert(column.key(after), next);
                 }
             }
-            "vec_get" => {
+            Get => {
                 if let Some(i) = arg(1) {
                     st.path_conds.push(Formula::eq(ret.clone(), select(i)));
                 }
             }
-            "vec_replace" | "vec_set" => {
+            Replace | Set => {
                 if let (Some(i), Some(value)) = (arg(1), arg(2)) {
-                    if origin == "vec_replace" {
+                    if operation == Replace {
                         st.path_conds
                             .push(Formula::eq(ret.clone(), select(i.clone())));
                     }
@@ -287,20 +283,22 @@ impl UnitCx<'_, '_> {
                         .insert(column.key(after), self.store(&array, i, value));
                 }
             }
-            "vec_pop" => {
+            Pop => {
                 let Some(index) = length.checked_sub(&LinExpr::constant(1)) else {
                     return;
                 };
-                self.option_result(
-                    st,
-                    &call.sig.ret_ty,
-                    ret,
-                    Formula::gt(length, LinExpr::constant(0)),
-                    select(index),
-                );
+                let nonempty = Formula::gt(length, LinExpr::constant(0));
+                if raw.is_some() {
+                    if self.prove(&st.path_conds, &nonempty).is_err() {
+                        return;
+                    }
+                    st.path_conds.push(Formula::eq(ret.clone(), select(index)));
+                } else {
+                    self.option_result(st, &call.sig.ret_ty, ret, nonempty, select(index));
+                }
                 st.content.insert(column.key(after), array);
             }
-            _ => {
+            Insert | Find => {
                 let Some(key) = arg(1) else { return };
                 let domain = Column::Present.array(st, before);
                 let present = Formula::eq(self.select(&domain, key.clone()), LinExpr::constant(1));
@@ -309,7 +307,7 @@ impl UnitCx<'_, '_> {
                     Formula::negation(present.clone()),
                 ]));
                 self.option_result(st, &call.sig.ret_ty, ret, present, select(key.clone()));
-                if let Some(value) = arg(2) {
+                if let Some(value) = arg(2).filter(|_| operation == Insert) {
                     st.content.insert(
                         Column::Present.key(after),
                         self.store(&domain, key.clone(), LinExpr::constant(1)),
@@ -352,3 +350,6 @@ impl UnitCx<'_, '_> {
         ]));
     }
 }
+
+#[cfg(test)]
+mod tests_quantified;

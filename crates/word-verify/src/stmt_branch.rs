@@ -1,5 +1,7 @@
 use crate::array_ssa::is_element;
 use crate::confirm::{Guard, Term};
+use crate::interval::extract_lin_bounds;
+use crate::prove::same_formula;
 use crate::state::{ResourceStatus, VerifyState};
 use crate::struct_ssa::Scrutinee;
 use crate::UnitCx;
@@ -7,6 +9,214 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
+
+#[cfg(test)]
+mod join;
+
+impl VerifyState {
+    fn arm_assignment(&self, name: &str, shared: usize) -> Option<(LinExpr, Formula)> {
+        let value = self.terms.borrow().alias_of(name)?;
+        let equation = Formula::eq(LinExpr::var(name), value.clone());
+        self.path_conds
+            .iter()
+            .skip(shared)
+            .any(|fact| same_formula(fact, &equation))
+            .then_some((value, equation))
+    }
+
+    fn linear_arm<'s>(
+        &self,
+        arm: &'s Self,
+        modified: &BTreeSet<String>,
+    ) -> Option<(&'s str, i128, Vec<LinExpr>)> {
+        let facts: Vec<_> = arm.path_conds.iter().skip(self.path_conds.len()).collect();
+        let guard = *facts.first()?;
+        let Formula::And(parts) = guard else {
+            return None;
+        };
+        let [Formula::Le(test), Formula::Le(opposite)] = parts.as_slice() else {
+            return None;
+        };
+        let (selector, coefficient) = test.coeffs.first_key_value()?;
+        if test.coeffs.len() != 1
+            || *coefficient != 1
+            || !self.bool_ssas.contains(selector)
+            || !matches!(test.constant, -1 | 0)
+            || test.checked_scale(-1)? != *opposite
+        {
+            return None;
+        }
+        let mut definitions = Vec::new();
+        let mut values = Vec::with_capacity(modified.len());
+        for key in modified {
+            let (lo, hi) = self.var_types.get(key)?.int_bounds()?;
+            let name = arm.current_ssa(key);
+            let incoming = LinExpr::var(&name);
+            if self.current_ssa(key) == name {
+                values.push(incoming);
+                continue;
+            }
+            let (value, definition) = arm.arm_assignment(&name, self.path_conds.len())?;
+            definitions.push(definition);
+            definitions.push(Formula::ge(incoming.clone(), LinExpr::constant(lo)));
+            definitions.push(Formula::le(incoming, LinExpr::constant(hi)));
+            values.push(value);
+        }
+        facts
+            .iter()
+            .all(|fact| {
+                same_formula(fact, guard) || definitions.iter().any(|f| same_formula(fact, f))
+            })
+            .then_some((selector, -test.constant, values))
+    }
+
+    fn linear_join(
+        &self,
+        arms: &[&Self],
+        modified: &BTreeSet<String>,
+        narrowed: bool,
+    ) -> Option<Vec<LinExpr>> {
+        let [a, b] = arms else {
+            return None;
+        };
+        if narrowed || modified.is_empty() {
+            return None;
+        }
+        let (x, a_bit, left) = self.linear_arm(a, modified)?;
+        let (y, b_bit, right) = self.linear_arm(b, modified)?;
+        if x != y || a_bit == b_bit {
+            return None;
+        }
+        let (zero, one) = if a_bit == 0 {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        zero.into_iter()
+            .zip(one)
+            .map(|(base, high)| {
+                let delta = high.checked_sub(&base)?.as_const()?;
+                base.checked_add(&LinExpr::var(x).checked_scale(delta)?)
+            })
+            .collect()
+    }
+
+    fn offset_hull(key: &str, arms: &[&Self], shared: usize) -> Option<(LinExpr, LinExpr)> {
+        let mut incoming = arms.iter().map(|arm| {
+            let name = arm.current_ssa(key);
+            arm.arm_assignment(&name, shared)
+                .map_or_else(|| LinExpr::var(name), |(value, _)| value)
+        });
+        let mut lower = incoming.next()?;
+        if lower.coeffs.is_empty() {
+            return None;
+        }
+        let mut upper = lower.clone();
+        for value in incoming {
+            if value.coeffs != lower.coeffs {
+                return None;
+            }
+            lower.constant = lower.constant.min(value.constant);
+            upper.constant = upper.constant.max(value.constant);
+        }
+        Some((lower, upper))
+    }
+
+    fn common_differences(&mut self, pairs: &[(String, String)], arms: &[&Self]) {
+        let mut classes = HashMap::<Vec<LinExpr>, (String, i128)>::new();
+        for (key, phi) in pairs {
+            if !self.var_types.get(key).is_some_and(Type::is_integer) {
+                continue;
+            }
+            let mut values: Vec<_> = arms
+                .iter()
+                .map(|arm| {
+                    let name = arm.current_ssa(key);
+                    arm.arm_assignment(&name, 0)
+                        .map_or_else(|| LinExpr::var(name), |(v, _)| v)
+                })
+                .collect();
+            let Some(base) = values.first().map(|v| v.constant) else {
+                continue;
+            };
+            if values
+                .iter_mut()
+                .try_for_each(|value| {
+                    value.constant = value.constant.checked_sub(base)?;
+                    Some(())
+                })
+                .is_none()
+            {
+                continue;
+            }
+            if let Some((other, offset)) = classes.get(&values) {
+                if let Some(delta) = base.checked_sub(*offset) {
+                    let mut value = LinExpr::var(other);
+                    value.constant = delta;
+                    self.path_conds.push(Formula::eq(LinExpr::var(phi), value));
+                }
+            } else {
+                classes.insert(values, (phi.clone(), base));
+            }
+        }
+    }
+
+    fn summarize_phi(
+        &mut self,
+        cx: &UnitCx<'_, '_>,
+        key: &str,
+        arms: &[&Self],
+        shared: usize,
+        linear: Option<&LinExpr>,
+    ) {
+        let name = self.current_ssa(key);
+        let merged = LinExpr::var(&name);
+        let limits = self.var_types.get(key).and_then(Type::int_bounds);
+        let inferred = linear.and_then(|v| extract_lin_bounds(&self.path_conds, v));
+        match (inferred, limits) {
+            (Some((lo, hi)), Some((min, max)))
+                if !self.slice_len_keys.contains(key) && min <= lo && hi <= max =>
+            {
+                if min == 0 {
+                    self.nonneg.insert(name.clone());
+                }
+            }
+            _ => cx.assume_range_for_ssa_key(self, key, &name),
+        }
+        if let Some(value) = linear {
+            if let Some(bounds) = inferred {
+                self.join_bounds.insert(name, bounds);
+            }
+            self.path_conds.push(Formula::eq(merged, value.clone()));
+            return;
+        }
+        let Some((min, max)) = limits else {
+            return;
+        };
+        if let Some((lower, upper)) =
+            Self::offset_hull(key, arms, shared).or_else(|| Self::offset_hull(key, arms, 0))
+        {
+            self.path_conds.push(Formula::ge(merged.clone(), lower));
+            self.path_conds.push(Formula::le(merged.clone(), upper));
+        }
+        let bounds = arms.iter().try_fold((max, min), |(lo, hi), arm| {
+            let value = LinExpr::var(arm.current_ssa(key));
+            let (l, h) = extract_lin_bounds(&arm.path_conds, &value)?;
+            Some((lo.min(l), hi.max(h)))
+        });
+        if let Some((lo, hi)) = bounds.filter(|(lo, hi)| lo <= hi) {
+            self.join_bounds.insert(name, (lo, hi));
+            if lo > min {
+                self.path_conds
+                    .push(Formula::ge(merged.clone(), LinExpr::constant(lo)));
+            }
+            if hi < max {
+                self.path_conds
+                    .push(Formula::le(merged, LinExpr::constant(hi)));
+            }
+        }
+    }
+}
 
 impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
@@ -179,16 +389,24 @@ impl<'a> UnitCx<'_, 'a> {
             let then_new = then_st.join_weight(pre_path_len);
             let else_new = else_st.join_weight(pre_path_len);
             let or_count = st.scalar_or_count();
+            let arms = [&then_st, &else_st];
+            let linear = st.linear_join(&arms, &modified, narrowed);
 
             let mut merged_pairs: Vec<(String, String, String)> =
                 Vec::with_capacity(modified.len());
-            for var in modified.clone() {
-                let t_ssa = then_st.current_ssa(&var);
-                let e_ssa = else_st.current_ssa(&var);
-                let merged = st.fresh(&var);
+            for (index, var) in modified.iter().enumerate() {
+                let t_ssa = then_st.current_ssa(var);
+                let e_ssa = else_st.current_ssa(var);
+                let merged = st.fresh(var);
                 st.bind_ssa(var.clone(), merged.clone());
-                merge_buf_cap(st, &[&then_st, &else_st], &var);
-                self.assume_range_for_ssa_key(st, &var, &merged);
+                merge_buf_cap(st, &arms, var);
+                st.summarize_phi(
+                    self,
+                    var,
+                    &arms,
+                    pre_path_len,
+                    linear.as_ref().map(|values| &values[index]),
+                );
                 if let (Some(cf), Some(ef)) = (&cond_form, &else_form) {
                     let arms = vec![
                         (
@@ -211,7 +429,8 @@ impl<'a> UnitCx<'_, 'a> {
                 merged_pairs.push((merged, t_ssa, e_ssa));
             }
             let element_only = merged_pairs.iter().all(|(merged, ..)| is_element(merged));
-            let joined = (element_only || or_count < 8)
+            let joined = linear.is_none()
+                && (element_only || or_count < 8)
                 && then_new <= 64
                 && else_new <= 64
                 && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()), narrowed);
@@ -222,7 +441,8 @@ impl<'a> UnitCx<'_, 'a> {
                     .skip(pre_path_len)
                     .any(|f| matches!(f, Formula::Or(_)))
             };
-            self.unmodeled_assumption |= (narrowed || !merged_pairs.is_empty())
+            self.unmodeled_assumption |= linear.is_none()
+                && (narrowed || !merged_pairs.is_empty())
                 && (!joined || (or_count >= 4 && (inner_or(&then_st) || inner_or(&else_st))));
             if joined {
                 let mut then_branch = Vec::new();
@@ -658,19 +878,31 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                 }
             }
+            let linear = st.linear_join(&arm_refs, &modified, narrowed);
             let guards = arm_guards(st, &surviving_arms, pre_path_len, narrowed);
             let mut merged_pairs: Vec<(String, String)> = Vec::with_capacity(modified.len());
-            for var in modified {
+            for (index, var) in modified.into_iter().enumerate() {
                 let merged = st.fresh(&var);
                 st.bind_ssa(var.clone(), merged.clone());
-                merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
-                self.assume_range_for_ssa_key(st, &var, &merged);
+                merge_buf_cap(st, &arm_refs, &var);
+                st.summarize_phi(
+                    self,
+                    &var,
+                    &arm_refs,
+                    pre_path_len,
+                    linear.as_ref().map(|values| &values[index]),
+                );
                 st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
             }
-            let joined = surviving_arms.len() <= 8
+            let joined = linear.is_none()
+                && surviving_arms.len() <= 8
                 && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()), narrowed);
-            self.unmodeled_assumption |= !joined && (narrowed || !merged_pairs.is_empty());
+            if !joined && linear.is_none() && merged_pairs.len() > 1 {
+                st.common_differences(&merged_pairs, &arm_refs);
+            }
+            self.unmodeled_assumption |=
+                linear.is_none() && !joined && (narrowed || !merged_pairs.is_empty());
             if joined {
                 let mut disj = Vec::new();
                 for arm_st in &surviving_arms {

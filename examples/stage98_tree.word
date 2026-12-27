@@ -1,0 +1,64 @@
+use std_core::*;
+use std_alloc::*;
+
+struct Node {
+    value: i64,
+    left: Option<Box<Node>>,
+    right: Option<Box<Node>>
+}
+
+fn tree_sum(view t: Option<Box<Node>>) -> i64
+    dec t
+    eff { mem }
+{
+    match t {
+        Option::None => { ret 0; }
+        Option::Some(child) => {
+            let view node = box_at(child);
+            let children = wrapping_add(tree_sum(node.left), tree_sum(node.right));
+            ret wrapping_add(node.value, children);
+        }
+    }
+}
+
+fn tree_height(view t: Option<Box<Node>>) -> i64
+    dec t
+    eff { mem }
+{
+    match t {
+        Option::None => { ret 0; }
+        Option::Some(child) => {
+            let view node = box_at(child);
+            ret wrapping_add(1, max(tree_height(node.left), tree_height(node.right)));
+        }
+    }
+}
+
+fn tree_contains(view t: Option<Box<Node>>, key: i64) -> bool
+    dec t
+    eff { mem }
+{
+    match t {
+        Option::None => { ret false; }
+        Option::Some(child) => {
+            let view node = box_at(child);
+            if node.value == key { ret true; }
+            if tree_contains(node.left, key) { ret true; }
+            ret tree_contains(node.right, key);
+        }
+    }
+}
+
+fn leaf(value: i64) -> Option<Box<Node>>
+    eff { mem }
+{
+    ret Option::Some(box_new(Node { value: value, left: Option::None, right: Option::None }));
+}
+
+fn main() -> i64 eff { mem } {
+    let root = Node { value: 7, left: leaf(3), right: leaf(11) };
+    let tree: Option<Box<Node>> = Option::Some(box_new(root));
+    if tree_sum(tree) != 21 || tree_height(tree) != 2 { ret 1; }
+    if !tree_contains(tree, 11) || tree_contains(tree, -1) { ret 2; }
+    ret 0;
+}

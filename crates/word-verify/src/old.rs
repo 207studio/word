@@ -1,10 +1,41 @@
+use std::collections::HashMap;
 use word_ast::ast::*;
+use word_smt::LinExpr;
 
 use crate::state::VerifyState;
 use crate::summary::field_path;
 use crate::UnitCx;
 
 pub(crate) use word_verify_contracts::old::{bind_old, old_path, rewrite_old, uses};
+
+pub(crate) fn bind_entry(
+    ens: &Expr,
+    entry: &HashMap<String, LinExpr>,
+    subst: &mut HashMap<String, LinExpr>,
+) {
+    let mut uses = Vec::new();
+    word_verify_contracts::old::find_old(ens, &mut uses);
+    if !uses.is_empty() {
+        for (name, value) in entry {
+            bind_old(subst, name, value.clone());
+        }
+    }
+}
+
+fn sequence_argument(f: &FnDecl, expression: &Expr) -> bool {
+    let mut pending: Vec<_> = f.ensures.iter().collect();
+    while let Some(parent) = pending.pop() {
+        if let ExprKind::Call { callee, args, .. } = &parent.kind {
+            if matches!(callee.as_str(), "perm" | "seq_view")
+                && args.iter().any(|arg| std::ptr::eq(arg, expression))
+            {
+                return true;
+            }
+        }
+        pending.extend(crate::own::children(parent));
+    }
+    false
+}
 
 impl<'a> UnitCx<'_, 'a> {
     fn old_position(&mut self, f: &FnDecl, span: &Span, message: String) {
@@ -14,7 +45,8 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             message,
             None,
-            "write `old(param)` or `old(param.field)` inside an `ens` clause".to_string(),
+            "use an entry value such as `old(param)`, `old(param.field)` or `old(xs[i])` in `ens`"
+                .into(),
         );
     }
 
@@ -34,6 +66,16 @@ impl<'a> UnitCx<'_, 'a> {
                 continue;
             };
             let valid = match args.as_slice() {
+                [Expr {
+                    kind: ExprKind::Index(base, _),
+                    ..
+                }] => field_path(base).is_some_and(|name| {
+                    f.params.iter().any(|p| p.name == name)
+                        && matches!(
+                            st.var_types.get(&name),
+                            Some(Type::Slice(_) | Type::Array(..))
+                        )
+                }),
                 [arg] if crate::content::access(arg).is_some() => crate::content::access(arg)
                     .and_then(|(_, receiver, _)| field_path(receiver))
                     .is_some_and(|path| f.params.iter().any(|p| p.name == path)),
@@ -44,7 +86,8 @@ impl<'a> UnitCx<'_, 'a> {
                             .map(|(t, _)| t)
                     });
                     f.params.iter().any(|p| p.name == root)
-                        && ty.is_some_and(|t| t.is_integer() || t == Type::Bool)
+                        && (ty.is_some_and(|t| t.is_integer() || t == Type::Bool)
+                            || sequence_argument(f, e))
                 }),
                 _ => false,
             };
@@ -53,7 +96,7 @@ impl<'a> UnitCx<'_, 'a> {
                     f,
                     &e.span,
                     format!(
-                        "`{}` needs one integer or bool path rooted in a parameter",
+                        "`{}` needs a scalar path, indexed element or sequence rooted in a parameter",
                         e.to_source()
                     ),
                 );
