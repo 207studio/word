@@ -66,6 +66,8 @@ pub enum TokenKind {
     Iff,      // <=>
     Question, // ?
     Plus,
+    PlusEq,
+    MinusEq,
     Minus,
     Star,
     Slash,
@@ -144,6 +146,8 @@ impl std::fmt::Display for TokenKind {
             Self::Iff => "<=>",
             Self::Question => "?",
             Self::Plus => "+",
+            Self::PlusEq => "+=",
+            Self::MinusEq => "-=",
             Self::Minus => "-",
             Self::Star => "*",
             Self::Slash => "/",
@@ -588,6 +592,8 @@ fn lex(
             None
         };
         let two = match (ch, next) {
+            ('+', Some('=')) => Some(TokenKind::PlusEq),
+            ('-', Some('=')) => Some(TokenKind::MinusEq),
             ('-', Some('>')) => Some(TokenKind::Arrow),
             ('=', Some('>')) => Some(TokenKind::FatArrow),
             (':', Some(':')) => Some(TokenKind::ColonColon),

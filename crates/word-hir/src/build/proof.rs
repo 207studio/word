@@ -35,7 +35,15 @@ fn mutates(stmt: &S) -> bool {
 fn pure_builtin(kind: K, name: &str) -> bool {
     matches!(
         kind,
-        K::SliceLen | K::SliceGet | K::Min | K::Max | K::SatSub | K::Wrapping | K::Old
+        K::SliceLen
+            | K::SliceGet
+            | K::Min
+            | K::Max
+            | K::SatSub
+            | K::Wrapping
+            | K::Old
+            | K::SqrtF64
+            | K::BitCount
     ) || kind == K::Other
         && (word_ast::is_spec_collection_call(name)
             || matches!(
@@ -539,6 +547,8 @@ impl Builder<'_, '_> {
 fn valid_intrinsic(kind: K, args: &[HirExpr]) -> bool {
     match (kind, args) {
         (K::Old, [_]) | (K::Other, _) => true,
+        (K::SqrtF64, [v]) => v.ty == Ty::F64,
+        (K::BitCount, [v]) => matches!(v.ty, Ty::I64 | Ty::U64),
         (K::SliceLen, [v]) => typeck::element(&v.ty).is_some(),
         (K::SliceGet, [v, i]) => typeck::element(&v.ty).is_some() && i.ty == Ty::I64,
         (K::Min | K::Max | K::SatSub | K::Wrapping, [a, b]) => {

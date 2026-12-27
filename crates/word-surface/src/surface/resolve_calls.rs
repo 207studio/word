@@ -23,6 +23,89 @@ fn tuple_argument(arg: &Expr) -> bool {
 }
 
 impl SurfaceResolver {
+    fn lower_function_items(
+        &self,
+        sig: &FnSigInfo,
+        args: &mut [Expr],
+        site: &CallSite,
+    ) -> Result<(), String> {
+        for (ty, arg) in sig.param_tys.iter().zip(args) {
+            let ExprKind::Var(name) = &arg.kind else {
+                continue;
+            };
+            let Some(bound) = sig.callback(ty) else {
+                continue;
+            };
+            if site.env.contains_key(name) {
+                continue;
+            }
+            let Some(item) = self.fn_sigs.get(name) else {
+                continue;
+            };
+            let span = arg.span;
+            let error = |reason: &str| {
+                format!(
+                    "line {}:{}: {reason} for function item `{name}` [file_id={}]",
+                    span.line, span.col, span.file_id
+                )
+            };
+            if item.is_lemma {
+                return Err(error("E_PROOF_PURITY: runtime callback required"));
+            }
+            if item.crate_name != site.crate_name && !item.is_pub {
+                return Err(error("E_PRIVATE_ACCESS: private access denied"));
+            }
+            if item.param_tys.len() != bound.inputs.len() {
+                return Err(error("E_CLOSURE_ARITY: incompatible number of parameters"));
+            }
+            if item.ret_mode != Ownership::Copy {
+                return Err(error("E_CLOSURE_MODE: borrowed result"));
+            }
+            let hint = |ty: &Type| (!super::ty_has_type_param(ty)).then(|| ty.clone());
+            let mut params = Vec::with_capacity(bound.inputs.len());
+            let mut values = Vec::with_capacity(bound.inputs.len());
+            for (i, input) in bound.inputs.iter().enumerate() {
+                let mode = item.param_modes[i];
+                if mode != input.ownership
+                    && !(mode == Ownership::Copy && input.ownership == Ownership::View)
+                {
+                    return Err(error("E_CLOSURE_MODE: incompatible parameter ownership"));
+                }
+                let param = format!("__item_arg_{i}");
+                values.push(Expr {
+                    kind: ExprKind::Var(param.clone()),
+                    span,
+                });
+                params.push(ClosureParam {
+                    name: param,
+                    ty: hint(&item.param_tys[i]),
+                    ownership: input.ownership,
+                    refinement: None,
+                    origin: span,
+                });
+            }
+            arg.kind = ExprKind::Closure(Box::new(ClosureExpr {
+                lexical_path: Vec::new(),
+                move_kw: false,
+                params,
+                result_hint: hint(&item.ret_ty).map(|ty| CallableResult {
+                    ty,
+                    refinement: None,
+                }),
+                body: ClosureBody::Expr(Expr {
+                    kind: ExprKind::Call {
+                        callee: name.clone(),
+                        args: values,
+                        type_args: Vec::new(),
+                    },
+                    span,
+                }),
+                origin: span,
+            }));
+        }
+        Ok(())
+    }
+
     pub(super) fn infer_argument_params(
         &self,
         param: &Type,
@@ -338,6 +421,7 @@ impl SurfaceResolver {
             !s.type_bounds.is_empty()
                 || (!s.type_params.is_empty() && call_args.iter().any(tuple_argument))
         }) {
+            self.lower_function_items(s, &mut call_args, site)?;
             self.infer_call_params(s, &call_args, expected, env, &mut subst);
         }
         for (i, a) in call_args.iter_mut().enumerate().skip(1) {
@@ -454,6 +538,9 @@ impl SurfaceResolver {
         let mut subst = HashMap::new();
         if let Some(s) = sig {
             subst.extend(s.type_params.iter().cloned().zip(type_args.iter().cloned()));
+            if !s.type_bounds.is_empty() {
+                self.lower_function_items(s, args, site)?;
+            }
             if (!s.type_bounds.is_empty()
                 && args.iter().any(|a| matches!(a.kind, ExprKind::Closure(_))))
                 || (!s.type_params.is_empty() && args.iter().any(tuple_argument))

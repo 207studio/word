@@ -471,6 +471,10 @@ fn fmt_unop(op: IrUnOp) -> &'static str {
         IrUnOp::Neg => "neg",
         IrUnOp::Not => "not",
         IrUnOp::FNeg => "fneg",
+        IrUnOp::SqrtF64 => "sqrt_f64",
+        IrUnOp::Popcount => "popcount",
+        IrUnOp::Clz => "clz",
+        IrUnOp::Ctz => "ctz",
     }
 }
 
@@ -514,6 +518,16 @@ fn fmt_intrinsic(kind: IntrinsicKind) -> &'static str {
         IntrinsicKind::OsEnvLen => "os_env_len",
         IntrinsicKind::OsEnv => "os_env",
         IntrinsicKind::OsSyscall6 => "os_syscall6",
+        IntrinsicKind::TimeSleepMs => "time_sleep_ms",
+        IntrinsicKind::OsCwd => "os_cwd",
+        IntrinsicKind::FsSeek => "fs_seek",
+        IntrinsicKind::FsRemoveFile => "fs_remove_file",
+        IntrinsicKind::FsStat => "fs_stat",
+        IntrinsicKind::FsReadDir => "fs_read_dir",
+        IntrinsicKind::NetSetReadTimeout => "net_set_read_timeout",
+        IntrinsicKind::NetSetWriteTimeout => "net_set_write_timeout",
+        IntrinsicKind::NetPollReadable => "net_poll_readable",
+        IntrinsicKind::MemTryAlloc => "mem_try_alloc",
     }
 }
 

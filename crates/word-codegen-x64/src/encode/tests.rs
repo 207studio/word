@@ -13,6 +13,7 @@ impl<const BASE: u8> Encode for Bytes<BASE> {
 }
 
 impl<const BASE: u8> Integer for Bytes<BASE> {}
+impl<const BASE: u8> Scalar for Bytes<BASE> {}
 
 #[test]
 fn immediate_widths_preserve_zero_and_sign_extension() {

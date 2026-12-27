@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use word_ir::cfg::{recursive_functions, ControlFlow};
 use word_ir::{
@@ -8,6 +9,7 @@ use word_ir::{
 
 use super::{analyze_slots, visit_inst_uses, visit_term_uses};
 
+const SMALL_BODY: usize = 8;
 const MAX_BODY: usize = 40;
 const MAX_HOT_BODY: usize = 64;
 const MAX_EXPANSION: usize = 160;
@@ -45,7 +47,7 @@ impl Growth {
 
 fn reusable_slots(func: &IrFunc) -> bool {
     let analysis = analyze_slots(func);
-    if analysis.crosses_boundary || !analysis.escaped.is_empty() {
+    if analysis.pins_frame() || !analysis.escaped.is_empty() {
         return false;
     }
     let mut entry = BTreeSet::new();
@@ -112,6 +114,7 @@ impl Body {
             IrRetTy::Slice => vec![IrType::Ptr, IrType::I64],
         };
         let mut sret_addrs = Vec::new();
+        let mut calls = 0;
         for block in &func.blocks {
             if let Terminator::Return { .. } = block.term {
                 let types = block
@@ -124,7 +127,9 @@ impl Body {
                 }
             }
             for inst in &block.insts {
-                if let Inst::SRetAddr { dst } = *inst {
+                if matches!(inst, Inst::Call { .. }) {
+                    calls += 1;
+                } else if let Inst::SRetAddr { dst } = *inst {
                     if !matches!(func.ret_ty, IrRetTy::SRet(_))
                         || func.value_types[dst.0 as usize] != IrType::Ptr
                     {
@@ -164,13 +169,17 @@ impl Body {
                 .insts
                 .iter()
                 .all(|i| i.is_pure() || matches!(i, Inst::Load { .. }));
-        let hot_only = size > MAX_BODY
-            || (shared && func.blocks.len() > 1 && {
-                let cfg = ControlFlow::new(func);
-                cfg.rpo
-                    .iter()
-                    .any(|&b| cfg.preds[b].iter().any(|&p| cfg.dominates(b, p)))
-            });
+        let large_expansion = !shared && size + SMALL_BODY * calls > MAX_HOT_BODY;
+        let has_loop = (large_expansion || shared) && func.blocks.len() > 1 && {
+            let cfg = ControlFlow::new(func);
+            cfg.rpo
+                .iter()
+                .any(|&b| cfg.preds[b].iter().any(|&p| cfg.dominates(b, p)))
+        };
+        if has_loop && large_expansion {
+            return None;
+        }
+        let hot_only = size > MAX_BODY || shared && has_loop;
         Some(Self {
             func: func.clone(),
             params,
@@ -476,10 +485,17 @@ pub(super) fn expand(
         if caller.is_extern_c {
             continue;
         }
-        let slots = analyze_slots(caller);
-        if slots.crosses_boundary {
+        let sites: Vec<_> = caller
+            .blocks
+            .iter()
+            .filter(|block| block.insts.iter().any(|i| matches!(i, Inst::Call { .. })))
+            .map(|block| block.id.0 as usize)
+            .collect();
+        if sites.is_empty() {
             continue;
         }
+        let slots = analyze_slots(caller);
+        let pinned = slots.pins_frame();
         let mut storage: BTreeMap<_, _> = slots
             .val_to_slot
             .into_iter()
@@ -502,21 +518,33 @@ pub(super) fn expand(
                 }
             }
         }
-        let mut pending: Vec<_> = (0..caller.blocks.len()).rev().collect();
-        pending.sort_by_key(|&b| depths[b]);
-        while let Some(b) = pending.pop() {
+        let mut pending: BinaryHeap<_> = sites
+            .into_iter()
+            .map(|b| (depths[b], depths[b] > 0, Reverse(b)))
+            .collect();
+        while let Some((depth, small_first, Reverse(b))) = pending.pop() {
+            let mut deferred = false;
             for (pos, inst) in caller.blocks[b].insts.iter().enumerate() {
                 let Inst::Call { callee, .. } = inst else {
                     continue;
                 };
                 let target = callee.0 as usize;
-                let body = bodies[target].body().filter(|body| {
+                let candidate = bodies[target].body();
+                if small_first
+                    && candidate
+                        .is_some_and(|body| body.cost > SMALL_BODY || !body.func.slots.is_empty())
+                {
+                    deferred = true;
+                    continue;
+                }
+                let body = candidate.filter(|body| {
                     (!matches!(caller.blocks[b].insts.first(), Some(Inst::Debug(_)))
                         || matches!(
                             caller.blocks[b].insts[..pos].last(),
                             Some(Inst::SourceLine(_))
                         ))
-                        && (!body.hot_only || depths[b] > 0)
+                        && (!pinned || (depth > 0 && body.func.slots.is_empty()))
+                        && (!body.hot_only || depth > 0)
                         && body.accepts(caller, inst, &storage)
                         && growth.reserve(body)
                 });
@@ -534,10 +562,16 @@ pub(super) fn expand(
                             }
                         }
                     }
-                    depths.resize(caller.blocks.len(), depths[b]);
-                    pending.extend((first..caller.blocks.len()).rev());
+                    let continuation = caller.blocks.len() - 1;
+                    pending.extend(
+                        (first..continuation).map(|next| (depth, depth > 0, Reverse(next))),
+                    );
+                    pending.push((depth, small_first, Reverse(continuation)));
                     break;
                 }
+            }
+            if deferred {
+                pending.push((depth, false, Reverse(b)));
             }
         }
         if growth.code != 0 && super::merge_single_pred_blocks(caller) {

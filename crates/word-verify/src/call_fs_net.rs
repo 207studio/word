@@ -64,75 +64,6 @@ impl<'a> UnitCx<'_, 'a> {
                 self.assume_enum_range(st, &r, "FileResult");
                 ExprInfo::with_lin(LinExpr::var(r), Type::Enum("FileResult".to_string()))
             }
-            "fs.read" => {
-                self.require_effect(f, "mem", callee, &expr.span);
-                let mut out_len: Option<LinExpr> = None;
-                if args.len() != 2 {
-                    self.emit_fn_diag(
-                        f,
-                        "E_ARITY_MISMATCH",
-                        &expr.span,
-                        format!("`fs.read` expects 2 args (file, out), got {}", args.len()),
-                        None,
-                        "call `fs.read(file, out)` with a live `File@Open` and mutable `Slice<u8>`"
-                            .to_string(),
-                    );
-                } else {
-                    self.check_os_handle_arg(
-                        f,
-                        st,
-                        &args[0],
-                        &arg_infos[0],
-                        HandleUse {
-                            expected: &["File"],
-                            consume: false,
-                            callee,
-                        },
-                    );
-                    if arg_infos[1].is_freed_slice {
-                        self.emit_fn_diag(
-                            f,
-                            "E_USE_AFTER_FREE",
-                            &args[1].span,
-                            format!("use-after-free: output slice `{}` passed to `fs.read` derives from a freed buffer", args[1].to_source()),
-                            Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                            "call `fs.read` before freeing the backing buffer".to_string(),
-                        );
-                    }
-                    if arg_infos[1].is_view || matches!(args[1].kind, ExprKind::Str(_)) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_VIEW_MUTATE",
-                            &args[1].span,
-                            format!("cannot read into read-only `view` slice `{}` via `fs.read`", args[1].to_source()),
-                            Some(format!("mutable Slice<u8> for {}", args[1].to_source())),
-                            "pass a mutable `Slice<u8>` buffer (e.g. from `slice.from_buf` or `slice.from_array`) to `fs.read`".to_string(),
-                        );
-                    }
-                    let is_u8_slice =
-                        matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
-                    if !is_u8_slice && !matches!(args[1].kind, ExprKind::Str(_)) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TYPE_MISMATCH",
-                            &args[1].span,
-                            "`fs.read` second argument `out` must be a mutable `Slice<u8>`"
-                                .to_string(),
-                            None,
-                            "pass a mutable `Slice<u8>` buffer to `fs.read`".to_string(),
-                        );
-                    }
-                    out_len = arg_infos[1].slice_len.clone();
-                }
-                let r = st.fresh_input("fs_read");
-                st.assume_i64_range(&r);
-                st.path_conds
-                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
-                if let Some(olen) = out_len {
-                    st.path_conds.push(Formula::le(LinExpr::var(&r), olen));
-                }
-                ExprInfo::with_lin(LinExpr::var(r), Type::I64)
-            }
             "fs.write" => {
                 let mut data_len: Option<LinExpr> = None;
                 if args.len() != 2 {
@@ -434,77 +365,6 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 ExprInfo::with_lin(LinExpr::var(r), Type::I64)
             }
-            "net.recv" => {
-                self.require_effect(f, "mem", callee, &expr.span);
-                let mut out_len: Option<LinExpr> = None;
-                if args.len() != 2 {
-                    self.emit_fn_diag(
-                        f,
-                        "E_ARITY_MISMATCH",
-                        &expr.span,
-                        format!("`net.recv` expects 2 args (stream, out), got {}", args.len()),
-                        None,
-                        "call `net.recv(stream, out)` with a live `TcpStream@Open` and mutable `Slice<u8>`".to_string(),
-                    );
-                } else {
-                    self.check_os_handle_arg(
-                        f,
-                        st,
-                        &args[0],
-                        &arg_infos[0],
-                        HandleUse {
-                            expected: &["TcpStream"],
-                            consume: false,
-                            callee,
-                        },
-                    );
-                    if arg_infos[1].is_freed_slice {
-                        self.emit_fn_diag(
-                            f,
-                            "E_USE_AFTER_FREE",
-                            &args[1].span,
-                            format!("use-after-free: output slice `{}` passed to `net.recv` derives from a freed buffer", args[1].to_source()),
-                            Some(format!("backing buffer of `{}` live", args[1].to_source())),
-                            "call `net.recv` before freeing the backing buffer".to_string(),
-                        );
-                    }
-                    if arg_infos[1].is_view || matches!(args[1].kind, ExprKind::Str(_)) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_VIEW_MUTATE",
-                            &args[1].span,
-                            format!(
-                                "cannot receive into read-only `view` slice `{}` via `net.recv`",
-                                args[1].to_source()
-                            ),
-                            Some(format!("mutable Slice<u8> for {}", args[1].to_source())),
-                            "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
-                        );
-                    }
-                    let is_u8_slice =
-                        matches!(&arg_infos[1].ty, Some(Type::Slice(elem)) if **elem == Type::U8);
-                    if !is_u8_slice && !matches!(args[1].kind, ExprKind::Str(_)) {
-                        self.emit_fn_diag(
-                            f,
-                            "E_TYPE_MISMATCH",
-                            &args[1].span,
-                            "`net.recv` second argument `out` must be a mutable `Slice<u8>`"
-                                .to_string(),
-                            None,
-                            "pass a mutable `Slice<u8>` buffer to `net.recv`".to_string(),
-                        );
-                    }
-                    out_len = arg_infos[1].slice_len.clone();
-                }
-                let r = st.fresh_input("net_recv");
-                st.assume_i64_range(&r);
-                st.path_conds
-                    .push(Formula::ge(LinExpr::var(&r), LinExpr::constant(-4095)));
-                if let Some(olen) = out_len {
-                    st.path_conds.push(Formula::le(LinExpr::var(&r), olen));
-                }
-                ExprInfo::with_lin(LinExpr::var(r), Type::I64)
-            }
             "net.close" => {
                 if args.len() != 1 {
                     self.emit_fn_diag(
@@ -564,11 +424,7 @@ impl<'a> UnitCx<'_, 'a> {
             .map(|r| format!("{}@Open", r))
             .collect::<Vec<_>>()
             .join(" or ");
-        let Some(Type::Resource {
-            ref name,
-            ref state,
-        }) = arg_info.ty
-        else {
+        let Some(ty @ Type::Resource { name, state }) = arg_info.ty.as_ref() else {
             let got = arg_info
                 .ty
                 .as_ref()
@@ -604,28 +460,26 @@ impl<'a> UnitCx<'_, 'a> {
             );
             return;
         }
+        if !consume {
+            self.check_linear_borrow(f, callee, arg, ty);
+            return;
+        }
         if let ExprKind::Var(vname) = &arg.kind {
             if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
-                if consume && own == Ownership::View {
+                if own != Ownership::Own {
                     self.emit_fn_diag(
                         f,
                         "E_VIEW_MOVE",
                         &arg.span,
-                        format!(
-                            "cannot close borrowed `view` handle '{}' via `{}`",
-                            vname, callee
-                        ),
+                        format!("cannot close borrowed handle '{}' via `{}`", vname, callee),
                         Some(format!("own {}@Open", rname)),
                         format!("pass an `own {}@Open` handle to `{}`", rname, callee),
                     );
-                }
-                if let ResourceStatus::Live(_) = status {
-                    if consume {
-                        st.linear_state.insert(
-                            vname.clone(),
-                            (rname, own, ResourceStatus::Consumed(arg.span.line)),
-                        );
-                    }
+                } else if let ResourceStatus::Live(_) = status {
+                    st.linear_state.insert(
+                        vname.clone(),
+                        (rname, own, ResourceStatus::Consumed(arg.span.line)),
+                    );
                 }
             }
         }

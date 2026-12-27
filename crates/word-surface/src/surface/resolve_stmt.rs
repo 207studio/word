@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use word_ast::ast::*;
 
-use super::{bind_ty, elem_ty, known_ty, SurfaceResolver};
+use super::{bind_ty, elem_ty, known_ty, take_expr, SurfaceResolver};
 
 pub(super) fn require_tuple(ty: Option<&Type>, n: usize, span: Span) -> Result<(), String> {
     let Some(ty) = ty else { return Ok(()) };
@@ -54,6 +54,63 @@ impl SurfaceResolver {
         Ok(())
     }
 
+    fn normalize_vec_write(
+        &self,
+        stmt: &mut Stmt,
+        env: &super::LocalTypes,
+        caller: &str,
+    ) -> Result<(), String> {
+        let span = stmt.span;
+        let (receiver, index, value) = match &mut stmt.kind {
+            StmtKind::IndexAssign {
+                array,
+                fields,
+                index,
+                value,
+            } if fields.is_empty() => {
+                if self
+                    .vec_accessor(known_ty(env, array), "set", caller, span)?
+                    .is_none()
+                {
+                    return Ok(());
+                };
+                let receiver = Expr {
+                    kind: ExprKind::Var(std::mem::take(array)),
+                    span,
+                };
+                (receiver, index, value)
+            }
+            StmtKind::PlaceAssign {
+                target:
+                    Expr {
+                        kind: ExprKind::Index(base, index),
+                        ..
+                    },
+                value,
+            } => {
+                let ty = self.infer_expr_ty(base, env);
+                if self
+                    .vec_accessor(ty.as_ref(), "set", caller, span)?
+                    .is_none()
+                {
+                    return Ok(());
+                };
+                (take_expr(base), index.as_mut(), value)
+            }
+            _ => return Ok(()),
+        };
+        stmt.kind = StmtKind::Expr(Expr {
+            kind: ExprKind::MethodCall {
+                receiver: Box::new(receiver),
+                method: "set".to_owned(),
+                args: vec![take_expr(index), take_expr(value)],
+                type_args: Vec::new(),
+            },
+            span,
+        });
+        Ok(())
+    }
+
     fn resolve_stmt(
         &self,
         stmt: &mut Stmt,
@@ -62,9 +119,10 @@ impl SurfaceResolver {
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
+        self.normalize_vec_write(stmt, env, crate_name)?;
         match &mut stmt.kind {
             StmtKind::GhostLet { name, ty, value } => {
-                self.resolve_expr(value, Some(ty), ret_ty, env, bounds, crate_name)?;
+                self.resolve_expr(value, Some(ty), ret_ty, &env.in_proof(), bounds, crate_name)?;
                 bind_ty(env, name, Some(ty.clone()));
             }
             StmtKind::Let {
@@ -86,7 +144,7 @@ impl SurfaceResolver {
                 }
                 self.bind_initializer(env, name, value, resolved_ty.clone());
                 if let Some(ref mut r) = refinement {
-                    let mut r_env = env.clone();
+                    let mut r_env = env.in_proof();
                     bind_ty(&mut r_env, "v", resolved_ty);
                     self.resolve_expr(r, Some(&Type::Bool), ret_ty, &r_env, bounds, crate_name)?;
                 }
@@ -143,7 +201,7 @@ impl SurfaceResolver {
                 };
                 bind_ty(env, name, final_ty.clone());
                 if let Some(ref mut r) = refinement {
-                    let mut r_env = env.clone();
+                    let mut r_env = env.in_proof();
                     bind_ty(&mut r_env, "v", final_ty);
                     self.resolve_expr(r, Some(&Type::Bool), ret_ty, &r_env, bounds, crate_name)?;
                 }
@@ -223,11 +281,12 @@ impl SurfaceResolver {
                     bounds,
                     crate_name,
                 )?;
+                let proof = env.in_proof();
                 for inv in invariants {
-                    self.resolve_expr(inv, Some(&Type::Bool), ret_ty, env, bounds, crate_name)?;
+                    self.resolve_expr(inv, Some(&Type::Bool), ret_ty, &proof, bounds, crate_name)?;
                 }
                 if let Some(ref mut dec) = decreases {
-                    self.resolve_expr(dec, None, ret_ty, env, bounds, crate_name)?;
+                    self.resolve_expr(dec, None, ret_ty, &proof, bounds, crate_name)?;
                 }
                 let mut b_env = env.clone();
                 self.resolve_stmts(body, &mut b_env, bounds, ret_ty, crate_name)?;

@@ -1,0 +1,61 @@
+use std_core::*;
+use std_collections::*;
+use std_fs::*;
+use std_os::*;
+
+fn exercise() -> Result<i64, i64> eff { fs, mem, os, io } {
+    let arguments = args();
+    if arguments.len() != 3 { ret Result::Err(80); }
+    if !string_eq_bytes(arguments.at(1), "two words") || string_len(arguments.at(2)) != 0 { ret Result::Err(81); }
+    match env("WORD_SURFACE_VAR") {
+        Option::Some(value) => { if !value.eq_bytes("present") { ret Result::Err(82); } }
+        Option::None => { ret Result::Err(83); }
+    }
+    match env("WORD_SURFACE_EMPTY") {
+        Option::Some(value) => { if value.len() != 0 { ret Result::Err(105); } }
+        Option::None => { ret Result::Err(106); }
+    }
+    let absent = env("WORD_SURFACE_ABSENT");
+    if option_is_some(absent) { ret Result::Err(107); }
+    let wd = cwd()?;
+    if wd.len() < 1 { ret Result::Err(84); }
+    let entries = read_dir("entries")?;
+    io.println(entries.len());
+    let found = false;
+    for entry in entries {
+        if entry.eq_bytes("item-159-abcdefghijklmnopqrstuvwxyz") { found = true; }
+        if entry.eq_bytes(".") || entry.eq_bytes("..") { ret Result::Err(85); }
+    }
+    if !found { ret Result::Err(86); }
+    let first = stat("entries")?;
+    if !first.is_dir || first.is_file { ret Result::Err(90); }
+    let n = write_all("temporary.bin", "abcdef")?;
+    let info = stat("temporary.bin")?;
+    if !info.is_file || info.is_dir || info.size != n || info.mtime <= 0 { ret Result::Err(91); }
+    let f = file_open_read("temporary.bin")?;
+    let pos = file_seek(f, 2)?;
+    let out: Vec<u8> = vec_new();
+    let got = file_read(f, out, 3)?;
+    if pos != 2 || got != 3 || !bytes_eq(out.as_slice(), "cde") { ret Result::Err(92); }
+    let pos2 = file_seek_from(f, -1, 2)?;
+    let got2 = file_read(f, out, 2)?;
+    if pos2 != 5 || got2 != 1 || !bytes_eq(out.as_slice(), "cdef") { ret Result::Err(93); }
+    file_close(f);
+    match remove_file("temporary.bin\0bad") {
+        Result::Ok(v) => { ret Result::Err(94); }
+        Result::Err(e) => {}
+    }
+    let status = remove_file("temporary.bin")?;
+    match stat("temporary.bin") {
+        Result::Ok(v) => { ret Result::Err(95); }
+        Result::Err(e) => {}
+    }
+    ret Result::Ok(status);
+}
+
+fn main() -> i64 eff { fs, mem, os, io } {
+    match exercise() {
+        Result::Ok(v) => { ret v; }
+        Result::Err(e) => { io.println(e); ret 1; }
+    }
+}

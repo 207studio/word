@@ -4,12 +4,9 @@ use crate::*;
 const CLOCK_MONOTONIC: u16 = 6;
 const SOL_SOCKET: u16 = 0xFFFF;
 const SO_REUSEADDR: u16 = 4;
-const EINVAL: i64 = 22;
 const ECANCELED: u32 = 89;
 const E2BIG: i64 = 7;
 const MSG_NOSIGNAL_HI: u16 = 0x8;
-const ENAMETOOLONG: i64 = 63;
-const PATH_LIMIT: u32 = 4095;
 const COND_HS: u32 = COND_CS;
 const MAPPED_ALLOCATION_MIN: u64 = 64 * 1024;
 const MAP_PRIVATE_ANON: u16 = 0x1002;
@@ -141,6 +138,16 @@ impl CodegenAArch64 {
                 self.emit_u32(enc_csel(X1, XZR, X1, COND_LT));
             }
             K::OsExecSh => self.emit_runtime_call("$rt_exec_sh"),
+            K::TimeSleepMs
+            | K::OsCwd
+            | K::FsSeek
+            | K::FsRemoveFile
+            | K::FsStat
+            | K::FsReadDir
+            | K::NetSetReadTimeout
+            | K::NetSetWriteTimeout
+            | K::NetPollReadable
+            | K::MemTryAlloc => self.emit_posix_call(kind),
             K::HwOut | K::HwIn | K::OsSyscall6 => {
                 return Err(format!(
                     "E_TARGET_UNSUPPORTED: codegen (macho-arm64): intrinsic '{:?}' is not available on Apple targets",
@@ -169,7 +176,7 @@ impl CodegenAArch64 {
         Ok(())
     }
 
-    fn emit_extern_call(&mut self, symbol: &'static str) {
+    pub(super) fn emit_extern_call(&mut self, symbol: &'static str) {
         self.libsystem.insert(symbol);
         self.extern_relocs.push(Arm64ExternReloc {
             code_offset: self.code.len(),
@@ -191,7 +198,7 @@ impl CodegenAArch64 {
         self.emit_runtime_call("$rt_write_all");
     }
 
-    fn emit_darwin_posix(&mut self, symbol: &'static str, returns_int: bool) {
+    pub(super) fn emit_darwin_posix(&mut self, symbol: &'static str, returns_int: bool) {
         self.emit_extern_call(symbol);
         if returns_int {
             self.emit_u32(enc_sxtw(X0, X0));
@@ -199,21 +206,10 @@ impl CodegenAArch64 {
         self.emit_runtime_call("$rt_errno");
     }
 
-    fn enter(&mut self, locals: u32) {
-        self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
-        self.emit_u32(enc_mov_sp(FP, SP));
-        self.emit_sp_sub(locals);
-    }
-
-    fn emit_neg_errno(&mut self) {
+    pub(super) fn emit_neg_errno(&mut self) {
         self.emit_extern_call("__error");
         self.emit_u32(enc_ldr_w_uimm(X0, X0, 0));
         self.emit_u32(enc_sub_reg(X0, XZR, X0));
-    }
-
-    fn emit_return_const(&mut self, value: i64) {
-        self.emit_mov_imm64(X0, value as u64);
-        self.emit_epilogue();
     }
 
     fn emit_trap_unless_zero_w0(&mut self) {
@@ -315,12 +311,17 @@ impl CodegenAArch64 {
     fn emit_darwin_alloc(&mut self) {
         self.enter(0);
         self.require_positive(X0);
+        self.emit_darwin_alloc_body();
+        self.require_positive(X0);
+        self.emit_epilogue();
+    }
+
+    pub(super) fn emit_darwin_alloc_body(&mut self) {
         self.emit_u32(enc_mov_reg(X1, X0));
         let mapped = self.branch_if_mapped(X1);
         self.emit_u32(enc_movz(X0, 1, 0));
         self.emit_extern_call("calloc");
-        self.require_positive(X0);
-        self.emit_epilogue();
+        let done = self.emit_b_placeholder();
         let _ = self.patch_b_cond(mapped, COND_HS, self.code.len());
         self.emit_u32(enc_movz(X0, 0, 0));
         self.emit_u32(enc_movz(X2, 3, 0));
@@ -328,8 +329,7 @@ impl CodegenAArch64 {
         self.emit_u32(enc_movn(X4, 0, 0));
         self.emit_u32(enc_movz(X5, 0, 0));
         self.emit_extern_call("mmap");
-        self.require_positive(X0);
-        self.emit_epilogue();
+        self.patch_b(done, self.code.len()).unwrap();
     }
 
     fn emit_darwin_free(&mut self) {
@@ -390,38 +390,12 @@ impl CodegenAArch64 {
         self.emit_epilogue();
     }
 
-    fn emit_c_string_copy(&mut self, limit: u32, negative: i64, too_long: i64) {
-        self.emit_u32(enc_cmp_imm(X1, 0));
-        let nonneg = self.emit_b_cond_placeholder(COND_GE);
-        self.emit_return_const(negative);
-        let nonneg_off = self.code.len();
-        let _ = self.patch_b_cond(nonneg, COND_GE, nonneg_off);
-        self.emit_u32(enc_cmp_imm(X1, limit));
-        let fits = self.emit_b_cond_placeholder(COND_LE);
-        self.emit_return_const(too_long);
-        let fits_off = self.code.len();
-        let _ = self.patch_b_cond(fits, COND_LE, fits_off);
-
-        self.emit_u32(enc_mov_sp(X10, SP));
-        self.emit_u32(enc_movz(X9, 0, 0));
-        let top = self.code.len();
-        self.emit_u32(enc_cmp_reg(X9, X1));
-        let done = self.emit_b_cond_placeholder(COND_GE);
-        self.emit_u32(enc_ldrb_reg(X11, X0, X9));
-        self.emit_u32(enc_strb_reg(X11, X10, X9));
-        self.emit_u32(enc_add_imm(X9, X9, 1, false));
-        self.emit_loop_back(top);
-        let done_off = self.code.len();
-        let _ = self.patch_b_cond(done, COND_GE, done_off);
-        self.emit_u32(enc_strb_reg(XZR, X10, X1));
-    }
-
     fn emit_darwin_fs_open(&mut self) {
         self.enter(4128);
         self.emit_u32(enc_add_imm(X12, SP, 1, true));
         self.emit_u32(enc_str_uimm(X2, X12, 0));
         self.emit_u32(enc_str_uimm(X3, X12, 1));
-        self.emit_c_string_copy(PATH_LIMIT, -EINVAL, -ENAMETOOLONG);
+        self.emit_path_copy();
         self.emit_u32(enc_add_imm(X12, SP, 1, true));
         self.emit_u32(enc_ldr_uimm(X1, X12, 0));
         self.emit_u32(enc_ldr_uimm(X9, X12, 1));
@@ -587,7 +561,7 @@ impl CodegenAArch64 {
 
     fn emit_darwin_exec_sh(&mut self) {
         self.enter(4096);
-        self.emit_c_string_copy(PATH_LIMIT, -EINVAL, -E2BIG);
+        self.emit_c_string_copy(-E2BIG, false);
         self.emit_u32(enc_mov_sp(X0, SP));
         self.emit_extern_call("system");
         self.emit_u32(enc_sxtw(X0, X0));

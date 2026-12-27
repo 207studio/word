@@ -70,6 +70,123 @@ fn test_numbers() -> i64 eff { mem } {
     ret 0;
 }
 
+fn test_config() -> i64 eff { mem } {
+    match parse(slice.from_str("{\"port\":8080,\"tls\":true}"), default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            let port = option_unwrap_or(get(doc, root(doc), slice.from_str("port")), -1);
+            let tls = option_unwrap_or(get(doc, root(doc), slice.from_str("tls")), -1);
+            if option_unwrap_or(i64_value(doc, port), -1) != 8080 { ret 2; }
+            if option_unwrap_or(f64_value(doc, port), 0.0) != 8080.0 { ret 3; }
+            if option_unwrap_or(bool_value(doc, tls), false) == false { ret 4; }
+            if option_is_some(bool_value(doc, port)) { ret 5; }
+            if option_is_some(i64_value(doc, tls)) || option_is_some(f64_value(doc, tls)) { ret 6; }
+            ret 0;
+        }
+    }
+}
+
+fn test_integer_values() -> i64 eff { mem } {
+    let input = slice.from_str("[-9223372036854775808,9223372036854775807,-0,-9223372036854775809,9223372036854775808,1.0,1e3]");
+    match parse(input, default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            let top = root(doc);
+            let expected: [i64; 3] = [-9223372036854775808, 9223372036854775807, 0];
+            for i in 0..3 {
+                let index = option_unwrap_or(at(doc, top, i), -1);
+                if option_unwrap_or(i64_value(doc, index), -1) != expected[i] { ret i + 2; }
+            }
+            for i in 3..7 {
+                let index = option_unwrap_or(at(doc, top, i), -1);
+                if index < 0 || option_is_some(i64_value(doc, index)) { ret 5; }
+                if option_is_none(f64_value(doc, index)) { ret 6; }
+            }
+            ret 0;
+        }
+    }
+}
+
+fn test_float_values() -> i64 eff { mem } {
+    let input = slice.from_str("[-0.125,1e3,-1.25E+2,75e-2,0.0000000000000000000025e20,123000000000000000000e-18]");
+    let expected: [f64; 6] = [-0.125, 1000.0, -125.0, 0.75, 0.25, 123.0];
+    match parse(input, default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            for i in 0..6 {
+                let index = option_unwrap_or(at(doc, root(doc), i), -1);
+                if option_unwrap_or(f64_value(doc, index), -1.0) != expected[i] { ret i + 2; }
+            }
+            ret 0;
+        }
+    }
+}
+
+fn test_float_rounding() -> i64 eff { mem } {
+    let input = string_from_str(slice.from_str("[1e23,0.12345678901234567,9007199254740993,9007199254740995,2.2250738585072011e-308,2.2250738585072012e-308,2.4703282292062327e-324,2.4703282292062328e-324,-0,-0.0e9999999999999,-1e-9999,-2.4703282292062327e-324,"));
+    let tie = slice.from_str("1.00000000000000011102230246251565404236316680908203125");
+    input.push_str(tie);
+    input.push_byte(44);
+    input.push_str(tie);
+    for i in 0..1100 {
+        input.push_byte(48);
+    }
+    input.push_str(slice.from_str("1]"));
+    let expected: [f64; 14] = [1.0e23, 0.12345678901234567, 9007199254740992.0, 9007199254740996.0, 2.225073858507201e-308, 2.2250738585072014e-308, 0.0, 5.0e-324, -0.0, -0.0, -0.0, -0.0, 1.0, 1.0000000000000002];
+    match parse(input.as_slice(), default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            for i in 0..14 {
+                let index = option_unwrap_or(at(doc, root(doc), i), -1);
+                let value = option_unwrap_or(f64_value(doc, index), -1.0);
+                if value != expected[i] { ret i + 2; }
+                if value == 0.0 && 1.0 / value != 1.0 / expected[i] { ret i + 16; }
+            }
+            ret 0;
+        }
+    }
+}
+
+fn test_float_range() -> i64 eff { mem } {
+    let input = slice.from_str("[1.7976931348623157e308,1.7976931348623158e308,1.797693134862315807e308,5e-324,1e-9999999999999,0e9999999999999,1.79769313486231581e308,1.797693134862315809e308,-1.797693134862315808e308,1e309,-1e9999999999999]");
+    let expected: [f64; 6] = [1.7976931348623157e308, 1.7976931348623157e308, 1.7976931348623157e308, 5.0e-324, 0.0, 0.0];
+    match parse(input, default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            for i in 0..6 {
+                let index = option_unwrap_or(at(doc, root(doc), i), -1);
+                if option_unwrap_or(f64_value(doc, index), -1.0) != expected[i] { ret i + 2; }
+            }
+            for i in 6..11 {
+                let index = option_unwrap_or(at(doc, root(doc), i), -1);
+                if index < 0 || option_is_some(f64_value(doc, index)) { ret 8; }
+            }
+            ret 0;
+        }
+    }
+}
+
+fn no_scalar(view doc: Document, index: i64) -> bool eff { mem } {
+    ret option_is_none(i64_value(doc, index)) && option_is_none(f64_value(doc, index)) && option_is_none(bool_value(doc, index));
+}
+
+fn test_scalar_types() -> i64 eff { mem } {
+    match parse(slice.from_str("[false,\"42\",\"true\",null,{}]"), default_limits()) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(doc) => {
+            let flag = option_unwrap_or(at(doc, root(doc), 0), -1);
+            if option_unwrap_or(bool_value(doc, flag), true) { ret 2; }
+            for i in 1..5 {
+                let index = option_unwrap_or(at(doc, root(doc), i), -1);
+                if index < 0 || no_scalar(doc, index) == false { ret 3; }
+            }
+            if no_scalar(doc, root(doc)) == false { ret 4; }
+            if no_scalar(doc, -1) == false || no_scalar(doc, 9223372036854775807) == false { ret 5; }
+            ret 0;
+        }
+    }
+}
+
 fn test_structure() -> i64 eff { mem } {
     if invalid(slice.from_str(""), 0, JSON_SYNTAX) == false { ret 1; }
     if invalid(slice.from_str(" \t\r\n"), 4, JSON_SYNTAX) == false { ret 2; }
@@ -172,5 +289,11 @@ fn main() -> i64 eff { mem } {
     if test_utf8() != 0 { ret 5; }
     if test_limits() != 0 { ret 6; }
     if test_round_trip() != 0 { ret 7; }
+    if test_config() != 0 { ret 8; }
+    if test_integer_values() != 0 { ret 9; }
+    if test_float_values() != 0 { ret 10; }
+    if test_scalar_types() != 0 { ret 11; }
+    if test_float_range() != 0 { ret 12; }
+    if test_float_rounding() != 0 { ret 13; }
     ret 0;
 }

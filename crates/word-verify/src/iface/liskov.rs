@@ -487,6 +487,7 @@ impl<'a> UnitCx<'_, 'a> {
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(impl_ens, &mut old_paths);
             let mut ens_subst = HashMap::new();
+            crate::old::bind_entry(impl_ens, &pre_subst, &mut ens_subst);
             for path in &old_paths {
                 let before =
                     self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, impl_ens.span);
@@ -576,6 +577,7 @@ impl<'a> UnitCx<'_, 'a> {
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(&renamed, &mut old_paths);
             let mut ens_subst = HashMap::new();
+            crate::old::bind_entry(&renamed, &pre_subst, &mut ens_subst);
             for path in &old_paths {
                 let before =
                     self.resolve_pre_old_lin(st, &actual_ret, &pre_subst, path, iface_ens.span);

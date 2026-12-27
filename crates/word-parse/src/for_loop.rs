@@ -306,6 +306,20 @@ fn retarget(place: &mut String, name: &str, to: &Expr) {
     }
 }
 
+pub(crate) fn rename_payload(
+    body: &mut [Stmt],
+    guard: Option<&mut Expr>,
+    name: &str,
+    new: &str,
+    span: Span,
+) {
+    let to = var(new, span);
+    substitute(NodeMut::Tail(body), name, &to);
+    if let Some(guard) = guard {
+        substitute(NodeMut::Expr(guard), name, &to);
+    }
+}
+
 fn substitute(root: NodeMut, name: &str, to: &Expr) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -347,8 +361,13 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 }
                 continue;
             }
-            NodeMut::Arm(arm) if arm.binding.as_deref() == Some(name) => continue,
-            NodeMut::Arm(arm) => arm.body.as_mut_slice(),
+            NodeMut::Arm(arm) => {
+                stack.extend(arm.pattern.iter_mut().map(NodeMut::Expr));
+                if arm.binding.as_deref() == Some(name) {
+                    continue;
+                }
+                arm.body.as_mut_slice()
+            }
             NodeMut::Block(stmts) => stmts.as_mut_slice(),
             NodeMut::Tail(stmts) => stmts,
         };

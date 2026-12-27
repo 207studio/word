@@ -167,6 +167,27 @@ impl FnLowerCtx<'_> {
         if let Some(value) = self.lower_ext_call(full_expr, callee, args)? {
             return Ok(value);
         }
+        let unary = match callee {
+            "math.sqrt_f64" => Some((IrUnOp::SqrtF64, IrType::F64)),
+            "bits.popcount" => Some((IrUnOp::Popcount, IrType::I64)),
+            "bits.clz" => Some((IrUnOp::Clz, IrType::I64)),
+            "bits.ctz" => Some((IrUnOp::Ctz, IrType::I64)),
+            _ => None,
+        };
+        if let Some((op, ty)) = unary {
+            let [arg] = args else {
+                return Err(format!(
+                    "lower: E_ARITY_MISMATCH: {callee} expects one argument"
+                ));
+            };
+            let value = self.lower_scalar_expr(arg)?;
+            if !op.accepts(self.val_type(value)) {
+                return Err(format!(
+                    "lower: E_TYPE_MISMATCH: invalid operand for {callee}"
+                ));
+            }
+            return Ok(self.emit_unop(op, value, ty));
+        }
         match callee {
             "bits_i64_to_u64" | "bits_u64_to_i64"
                 if matches!(self.types.target(full_expr),

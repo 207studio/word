@@ -42,6 +42,10 @@ pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bo
     };
     let mut hosts = HostRegistry::new();
     hosts.set_step_limit(steps);
+    hosts.set_stdin(std::io::stdin());
+    if let Ok(cwd) = std::env::current_dir() {
+        hosts.set_cwd(cwd.as_os_str().as_encoded_bytes());
+    }
     for (key, value) in std::env::vars_os() {
         hosts.set_env(key.as_encoded_bytes(), value.as_encoded_bytes());
     }
@@ -262,6 +266,7 @@ pub fn cmd_ws_run(args: &[String]) {
     }
     if !proof.is_default() {
         crate::trust::Trust::of_crates(&ws, &closure)
+            .for_unit(&unit)
             .with_unverified(&summary.unverified_generics())
             .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
             .with_proof(&proof, unit.runtime_checks.len())

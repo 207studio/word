@@ -1,5 +1,19 @@
 use std_alloc::*;
 
+pub opaque struct ScopedThread {
+    handle: Thread@Running
+}
+
+drop ScopedThread(self) eff { thread } {
+    let _ = thread.join(self.handle);
+}
+
+pub fn scoped_thread(own handle: Thread@Running) -> ScopedThread {
+    ret ScopedThread { handle: handle };
+}
+
+pub fn scoped_join(own worker: ScopedThread) eff { thread } {}
+
 pub opaque struct AtomicI64 {
     cell: AtomicCell
 }

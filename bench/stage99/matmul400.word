@@ -1,0 +1,33 @@
+use std_collections::*;
+
+fn mk(s: i64) -> Vec<f64>
+    ens ret.len == 160000
+    eff { mem }
+{
+    let v: Vec<f64> = vec_new();
+    for i in 0..160000 inv v.len == i {
+        v.push(((i * 7 + (s & 7)) & 15) as f64);
+    }
+    ret v;
+}
+
+fn main() -> i64
+    eff { mem, io, clock }
+{
+    let a = mk(1);
+    let b = mk(2);
+    let c = mk(0);
+    let t = clock.now_ns();
+    for i in 0..400 inv c.len == 160000 {
+        for j in 0..400 inv c.len == 160000 {
+            let s: f64 = 0.0;
+            for k in 0..400 {
+                s = s + a.get(i * 400 + k) * b.get(k * 400 + j);
+            }
+            c.set(i * 400 + j, s);
+        }
+    }
+    io.println(wrapping_sub(clock.now_ns(), t) / 1000);
+    io.println(c.get(777));
+    ret 0;
+}

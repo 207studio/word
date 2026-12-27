@@ -383,7 +383,7 @@ fn old_refers_to_the_entry_value() {
 
 #[test]
 fn target_table() {
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 13] = [
         ("io", "io.println(\"x\")", &["wasm32", "baremetal-x64"]),
         (
             "clock",
@@ -398,10 +398,12 @@ fn target_table() {
         ("mem, raw_mem", "let x = mem.take::<i64>(64, 0)", &[]),
         ("sync, raw_mem", "let x = atomic.load(64, 0)", &[]),
         ("fs", "let r = fs.close(1)", &["wasm32", "baremetal-x64"]),
+        ("os", "let n = os.argc()", &["wasm32", "baremetal-x64"]),
+        ("os", "let s = os.argv(0)", &["wasm32", "baremetal-x64"]),
         (
             "os",
-            "let n = os.argc()",
-            &["windows-x64", "wasm32", "baremetal-x64"],
+            "let b: [u8; 4] = [0; 4]; let n = os.cwd(slice.from_array(b, 0, 4))",
+            &["wasm32", "baremetal-x64"],
         ),
         (
             "os",

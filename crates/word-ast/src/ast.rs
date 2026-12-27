@@ -48,6 +48,13 @@ pub enum Type {
     Infer,
 }
 
+pub fn writes_output_slice(name: &str) -> bool {
+    matches!(
+        name,
+        "io.read" | "io.read_line" | "os.cwd" | "fs.read" | "fs.read_dir" | "fs.stat" | "net.recv"
+    )
+}
+
 pub fn is_spec_collection_call(name: &str) -> bool {
     matches!(
         name,

@@ -14,6 +14,8 @@ use word_ir::{
 use crate::macho64::{wrap_macho64_arm64_object, ApplePlatform};
 use crate::{apple_artifact, elf_from_module};
 
+mod posix;
+
 struct F {
     func: IrFunc,
     cur: usize,
@@ -93,7 +95,11 @@ impl F {
     }
 
     fn intr(&mut self, kind: K, args: &[ValueId]) -> ValueId {
-        let dst = self.value(IrType::I64);
+        let dst = self.value(if kind == K::MemTryAlloc {
+            IrType::Ptr
+        } else {
+            IrType::I64
+        });
         self.push(Inst::Intrinsic {
             dst: Some(dst),
             dst_len: None,
@@ -187,6 +193,12 @@ impl F {
         let w = self.int(want);
         let c = self.bin(IrBinOp::Eq, v, w);
         self.check(c, code);
+    }
+
+    fn check_negative(&mut self, result: ValueId, code: i64) {
+        let zero = self.int(0);
+        let negative = self.bin(IrBinOp::Lt, result, zero);
+        self.check(negative, code);
     }
 
     fn check_ge(&mut self, v: ValueId, want: i64, code: i64) {
@@ -285,13 +297,11 @@ fn macho(module: &IrModule, platform: ApplePlatform) -> Result<Vec<u8>, String> 
 
 fn scratch() -> PathBuf {
     static ID: AtomicU32 = AtomicU32::new(0);
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/a64-runtime-tests")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            ID.fetch_add(1, Ordering::Relaxed)
-        ));
+    let dir = std::env::temp_dir().join("a64-runtime-tests").join(format!(
+        "{}-{}",
+        std::process::id(),
+        ID.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir.canonicalize().expect("canonical scratch")
 }
@@ -402,6 +412,11 @@ fn run_linux(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
 }
 
 fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
+    let (dir, bin) = link_macos(module, None)?;
+    Some(run_native(dir, bin, env, args))
+}
+
+fn link_macos(module: &IrModule, shim: Option<&str>) -> Option<(PathBuf, PathBuf)> {
     let obj = macho(module, ApplePlatform::MacOS).expect("macho codegen");
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         eprintln!("SKIP: not a macos-arm64 host; Mach-O compiled but not executed");
@@ -410,12 +425,13 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
     let dir = scratch();
     let (o, bin) = (dir.join("p.o"), dir.join("p"));
     std::fs::write(&o, obj).expect("write obj");
-    let cc = Command::new("cc")
-        .arg(&o)
-        .arg("-o")
-        .arg(&bin)
-        .output()
-        .expect("cc");
+    let mut cc = Command::new("cc");
+    if let Some(source) = shim {
+        let path = dir.join("shim.c");
+        std::fs::write(&path, source).unwrap();
+        cc.arg(path);
+    }
+    let cc = cc.arg(&o).arg("-o").arg(&bin).output().expect("cc");
     assert!(
         cc.status.success(),
         "{}",
@@ -426,7 +442,7 @@ fn run_macos(module: &IrModule, env: &[&str], args: &[&str]) -> Option<Output> {
         "{}",
         String::from_utf8_lossy(&cc.stderr)
     );
-    Some(run_native(dir, bin, env, args))
+    Some((dir, bin))
 }
 
 fn run_native(dir: PathBuf, bin: PathBuf, env: &[&str], args: &[&str]) -> Output {
@@ -529,11 +545,40 @@ fn tcp_module(os: Os) -> IrModule {
     f.check_ge(client, 0, 2);
     let server = f.intr(K::NetTcpAccept, &[lfd]);
     f.check_ge(server, 0, 3);
+    let zero = f.int(0);
+    let short = f.int(10);
+    let invalid = f.int(-1);
+    let too_long = f.int(1 << 31);
+    for kind in [
+        K::NetSetReadTimeout,
+        K::NetSetWriteTimeout,
+        K::NetPollReadable,
+    ] {
+        for (fd, ms) in [(server, invalid), (server, too_long), (invalid, zero)] {
+            let result = f.intr(kind, &[fd, ms]);
+            f.check_negative(result, 14);
+        }
+        let result = f.intr(kind, &[server, short]);
+        f.check_eq(result, 0, 15);
+    }
+    let buf = f.slot(32);
+    let cap = f.int(32);
+    let timeout = f.intr(K::NetRecv, &[server, buf, cap]);
+    f.check_negative(timeout, 16);
+    for kind in [
+        K::NetSetReadTimeout,
+        K::NetSetWriteTimeout,
+        K::NetPollReadable,
+    ] {
+        let result = f.intr(kind, &[server, zero]);
+        f.check_eq(result, 0, 17);
+    }
+    let wait = f.int(1500);
     let (msg, len) = m.str(&mut f, "echo-me!");
     let sent = f.intr(K::NetSend, &[client, msg, len]);
     f.check_eq(sent, 8, 4);
-    let buf = f.slot(32);
-    let cap = f.int(32);
+    let ready = f.intr(K::NetPollReadable, &[server, wait]);
+    f.check_eq(ready, 1, 18);
     let got = f.intr(K::NetRecv, &[server, buf, cap]);
     f.check_eq(got, 8, 5);
     let back = f.intr(K::NetSend, &[server, buf, got]);
@@ -544,11 +589,14 @@ fn tcp_module(os: Os) -> IrModule {
     let word = f.load(reply, 0, MemWidth::I64);
     f.check_eq(word, i64::from_le_bytes(*b"echo-me!"), 8);
     let dup = f.intr(K::NetTcpListen, &[port]);
-    let zero = f.int(0);
     let failed = f.bin(IrBinOp::Lt, dup, zero);
     f.check(failed, 9);
     let c = f.intr(K::NetClose, &[server]);
     f.check_eq(c, 0, 10);
+    let eof = f.intr(K::NetPollReadable, &[client, wait]);
+    f.check_eq(eof, 1, 19);
+    let closed = f.intr(K::NetPollReadable, &[server, zero]);
+    f.check_negative(closed, 20);
     let broken = f.slot(8);
     let none = f.int(0);
     f.store(broken, 0, none);
@@ -1049,6 +1097,8 @@ fn ios_objects_link_against_the_device_sdk() {
         eprintln!("SKIP: no iphoneos SDK; iOS objects compiled but not linked");
     }
     for module in [
+        posix::files(),
+        posix::clock_and_heap(),
         fs_module(Os::Mac),
         tcp_module(Os::Mac),
         env_module(Os::Mac),

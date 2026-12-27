@@ -1,0 +1,29 @@
+use std_core::*;
+
+fn test_splitmix64() -> i64 {
+    let rng = rng_new(0);
+    if rng.next_u64() != 16294208416658607535 { ret 1; }
+    if rng.next_u64() != 7960286522194355700 { ret 2; }
+    if rng.next_u64() != 487617019471545679 { ret 3; }
+    if rng.next_u64() != 17909611376780542444 { ret 4; }
+    let wrapped = rng_new(18446744073709551615);
+    if rng_next_u64(wrapped) != 16490336266968443936 { ret 5; }
+    ret 0;
+}
+
+fn test_seeded_streams() -> i64 {
+    let a = rng_new(1);
+    let b = rng_new(1);
+    let c = rng_new(0);
+    for i in 0..16 {
+        let x = a.next_u64();
+        if x != rng_next_u64(b) { ret 1; }
+        if x == c.next_u64() { ret 2; }
+    }
+    ret 0;
+}
+
+fn main() -> i64 {
+    if test_splitmix64() != 0 { ret 1; }
+    ret test_seeded_streams();
+}

@@ -1,3 +1,10 @@
+use std_core::*;
+
+pub enum AllocError {
+    CapacityOverflow,
+    OutOfMemory
+}
+
 pub opaque struct RawBuf<T> {
     ptr: i64,
     cap: i64,
@@ -65,6 +72,51 @@ pub fn rawbuf_reserve<T>(inout b: RawBuf<T>, need: i64)
     b.cap = grown;
 }
 
+pub fn rawbuf_try_reserve<T>(inout b: RawBuf<T>, need: i64) -> Result<(), AllocError>
+    ens b.init == old(b.init) && b.cap >= old(b.cap)
+    ens ret != Result::Ok(()) || b.cap >= need
+    ens ret == Result::Ok(()) || b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    let width = mem.size_of::<T>();
+    let limit = 268435456 / width;
+    if need < 0 || need > limit {
+        ret Result::Err(AllocError::CapacityOverflow);
+    }
+    if need <= b.cap {
+        ret Result::Ok(());
+    }
+    let grown = grown_capacity(b.cap, b.cap * width);
+    if grown < need { grown = need; }
+    if grown > limit { grown = limit; }
+    let fresh = mem.try_alloc(grown * width);
+    if fresh == 0 {
+        ret Result::Err(AllocError::OutOfMemory);
+    }
+    if b.cap > 0 {
+        mem.move_bytes(fresh, 0, b.ptr, 0, b.init * width);
+        mem.free(b.ptr, b.cap * width);
+    }
+    b.ptr = fresh;
+    b.cap = grown;
+    ret Result::Ok(());
+}
+
+pub fn rawbuf_try_push<T>(inout b: RawBuf<T>, own v: T) -> Result<(), AllocError>
+    ens b.cap >= old(b.cap)
+    ens ret != Result::Ok(()) || b.init == old(b.init) + 1
+    ens ret == Result::Ok(()) || (b.init == old(b.init) && b.cap == old(b.cap))
+    eff { mem, raw_mem }
+{
+    let i = b.init;
+    if i == b.cap {
+        rawbuf_try_reserve(b, i + 1)?;
+    }
+    mem.put::<T>(b.ptr, i * mem.size_of::<T>(), v);
+    b.init = i + 1;
+    ret Result::Ok(());
+}
+
 pub fn rawbuf_push<T>(inout b: RawBuf<T>, own v: T)
     ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
     eff { mem, raw_mem }
@@ -116,6 +168,20 @@ pub fn rawbuf_replace<T>(inout b: RawBuf<T>, i: i64, own v: T) -> T
     let previous = mem.take::<T>(b.ptr, offset);
     mem.put::<T>(b.ptr, offset, v);
     ret previous;
+}
+
+pub fn rawbuf_swap<T>(inout b: RawBuf<T>, i: i64, j: i64)
+    req 0 <= i && i < j && j < b.init
+    ens b.init == old(b.init) && b.cap == old(b.cap)
+    eff { mem, raw_mem }
+{
+    let ptr = b.ptr;
+    let left = i * mem.size_of::<T>();
+    let right = j * mem.size_of::<T>();
+    let a = mem.take::<T>(ptr, left);
+    let z = mem.take::<T>(ptr, right);
+    mem.put::<T>(ptr, left, z);
+    mem.put::<T>(ptr, right, a);
 }
 
 pub fn rawbuf_insert<T>(inout b: RawBuf<T>, i: i64, own v: T)
@@ -572,6 +638,8 @@ fn verify_instances() eff { mem, sync, raw_mem, diverge } {
     let got = rawbuf_get(words, 0);
     let removed = rawbuf_remove(words, 0);
     let popped = rawbuf_pop(words);
+    let reserve_result = rawbuf_try_reserve(words, 64);
+    let push_result = rawbuf_try_push(words, 8);
 
     let bytes: RawBuf<u8> = rawbuf_new();
     rawbuf_push(bytes, 7);
@@ -583,6 +651,7 @@ fn verify_instances() eff { mem, sync, raw_mem, diverge } {
     rawbuf_push(nested, first);
     let second: RawBuf<i64> = rawbuf_new();
     rawbuf_insert(nested, 1, second);
+    rawbuf_swap(nested, 0, 1);
     let third: RawBuf<i64> = rawbuf_new();
     let swapped = rawbuf_replace(nested, 0, third);
     let taken = rawbuf_remove(nested, 0);

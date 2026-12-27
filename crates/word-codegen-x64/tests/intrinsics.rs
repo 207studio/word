@@ -30,6 +30,17 @@ fn intrinsic_of(name: &str) -> Option<IntrinsicKind> {
         "t_join" => IntrinsicKind::ThreadJoin,
         "t_exit" => IntrinsicKind::OsExit,
         "t_env_len" => IntrinsicKind::OsEnvLen,
+        "t_sleep" => IntrinsicKind::TimeSleepMs,
+        "t_cwd" => IntrinsicKind::OsCwd,
+        "t_seek" => IntrinsicKind::FsSeek,
+        "t_remove" => IntrinsicKind::FsRemoveFile,
+        "t_stat" => IntrinsicKind::FsStat,
+        "t_dir" => IntrinsicKind::FsReadDir,
+        "t_read_timeout" => IntrinsicKind::NetSetReadTimeout,
+        "t_write_timeout" => IntrinsicKind::NetSetWriteTimeout,
+        "t_poll" => IntrinsicKind::NetPollReadable,
+        "t_try_alloc" => IntrinsicKind::MemTryAlloc,
+        "t_read" => IntrinsicKind::FsRead,
         "t_syscall" => IntrinsicKind::OsSyscall6,
         _ => return None,
     })
@@ -49,6 +60,17 @@ fn module_of(body: &str) -> IrModule {
             fn t_join(h: i64) -> i64;
             fn t_exit(c: i64);
             fn t_env_len(p: i64, n: i64) -> i64;
+            fn t_sleep(ms: i64) -> i64;
+            fn t_cwd(p: i64, n: i64) -> i64;
+            fn t_seek(fd: i64, off: i64, whence: i64) -> i64;
+            fn t_remove(p: i64, n: i64) -> i64;
+            fn t_stat(p: i64, n: i64, out: i64, cap: i64) -> i64;
+            fn t_dir(p: i64, n: i64, out: i64, cap: i64) -> i64;
+            fn t_read_timeout(fd: i64, ms: i64) -> i64;
+            fn t_write_timeout(fd: i64, ms: i64) -> i64;
+            fn t_poll(fd: i64, ms: i64) -> i64;
+            fn t_try_alloc(n: i64) -> i64;
+            fn t_read(fd: i64, p: i64, n: i64) -> i64;
             fn t_syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
             fn fn_worker() -> i64;
         }}
@@ -73,6 +95,9 @@ fn module_of(body: &str) -> IrModule {
                 continue;
             };
             if let Some(kind) = intrinsic_of(name) {
+                if kind == IntrinsicKind::MemTryAlloc {
+                    func.value_types[dst.unwrap().0 as usize] = IrType::Ptr;
+                }
                 used.push(kind);
                 *inst = Inst::Intrinsic {
                     dst: *dst,
@@ -507,4 +532,178 @@ fn fs_and_net_failures_return_negative_errno() {
         0,
         "-2\n-111\n",
     );
+}
+
+#[test]
+fn linux_runtime_emits_only_requested_services_and_rejects_baremetal() {
+    for (call, syscall, helper) in [
+        ("t_sleep(1)", 35, None),
+        ("t_cwd(0, 1)", 79, Some("__word_os_cwd")),
+        ("t_seek(0, 0, 1)", 8, None),
+        ("t_remove(0, 1)", 87, Some("__word_fs_remove_file")),
+        ("t_stat(0, 1, 0, 3)", 4, Some("__word_fs_stat")),
+        ("t_dir(0, 1, 0, 3)", 217, Some("__word_fs_read_dir")),
+        ("t_read_timeout(0, 1)", 54, None),
+        ("t_write_timeout(0, 1)", 54, None),
+        ("t_poll(0, 0)", 7, None),
+        ("t_try_alloc(1)", 9, None),
+    ] {
+        let module = module_of(&format!("fn main() -> i64 eff {{ ffi }} {{ ret {call}; }}"));
+        verify_module(&module).unwrap();
+        let err = CodegenX64::compile_ir_to_baremetal_bytes(&module).unwrap_err();
+        assert!(err.contains("E_TARGET_UNSUPPORTED"), "{call}: {err}");
+        let (elf, plan) = live::capture(true, || {
+            CodegenX64::compile_ir_to_elf_bytes(&module).unwrap()
+        });
+        assert_eq!(
+            plan.unwrap().planned,
+            helper.into_iter().map(str::to_owned).collect(),
+            "{call}"
+        );
+        let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+        for artifact in [elf, object] {
+            assert!(
+                artifact
+                    .windows(7)
+                    .any(|w| w == [0xb8, syscall, 0, 0, 0, 0x0f, 0x05]),
+                "{call}"
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_runtime_files_stdin_sockets_and_allocation() {
+    let module = module_of(
+        r#"
+        fn files(file: Slice<u8>, dir: Slice<u8>, p: i64) -> i64 eff { ffi, mem } {
+            let f: i64 = str.ptr(file);
+            let d: i64 = str.ptr(dir);
+            if t_cwd(0, 4096) != -22 { ret 9; }
+            let n: i64 = t_cwd(p, 4096);
+            if n <= 0 { ret 10; }
+            if t_cwd(p, n - 1) >= 0 { ret 11; }
+            if t_cwd(p, n) != n { ret 12; }
+            if t_syscall(1, 1, p, n, 0, 0, 0) != n { ret 13; }
+            if t_read(0, p, 8) != 3 { ret 14; }
+            if mem.load_u8(p, 0) != 'a' { ret 15; }
+            if t_read(0, p, 8) != 0 { ret 16; }
+            if t_seek(0, -1, 2) != 2 { ret 17; }
+            if t_seek(0, -1, 1) != 1 { ret 18; }
+            if t_seek(0, 0, 0) != 0 { ret 19; }
+            if t_seek(0, 0, 3) >= 0 { ret 20; }
+            if t_stat(f, file.len, p, 2) >= 0 { ret 21; }
+            if t_stat(d, dir.len, p, 3) != 0 { ret 22; }
+            if t_load(p + 8) != 2 { ret 23; }
+            if t_stat(f, file.len, p, 3) != 0 { ret 24; }
+            if t_load(p) != 3 { ret 25; }
+            if t_load(p + 8) != 1 { ret 26; }
+            if t_syscall(1, 1, p + 16, 8, 0, 0, 0) != 8 { ret 27; }
+            if t_dir(f, file.len, p, 16384) >= 0 { ret 28; }
+            if t_dir(d, dir.len, p, 500) != -75 { ret 29; }
+            let count: i64 = t_dir(d, dir.len, p, 16384);
+            if count <= 0 { ret 30; }
+            if t_dir(d, dir.len, p, count - 1) != -75 { ret 31; }
+            if t_dir(d, dir.len, p, count) != count { ret 32; }
+            if t_syscall(1, 1, p, count, 0, 0, 0) != count { ret 33; }
+            if t_remove(d, dir.len) >= 0 { ret 34; }
+            if t_remove(f, 4096) >= 0 { ret 35; }
+            t_memmove(p, f, file.len);
+            mem.store_u8(p, file.len, 0);
+            mem.store_u8(p, file.len + 1, 'x');
+            if t_remove(p, file.len + 2) >= 0 { ret 36; }
+            if t_remove(f, file.len) != 0 { ret 37; }
+            if t_stat(f, file.len, p, 3) >= 0 { ret 38; }
+            ret 0;
+        }
+        fn timeout(fd: i64, opt: i64, p: i64) -> i64 eff { ffi } {
+            t_store(p + 16, 16);
+            if t_syscall(55, fd, 1, opt, p, p + 16, 0) != 0 { ret -1; }
+            ret t_load(p) * 1000 + t_load(p + 8) / 1000;
+        }
+        fn sockets(p: i64) -> i64 eff { ffi } {
+            if t_syscall(53, 1, 1, 0, p, 0, 0) != 0 { ret 40; }
+            let a: i64 = t_load(p) & 4294967295;
+            let b: i64 = t_load(p) >> 32;
+            if t_poll(a, 0) != 0 { ret 41; }
+            if t_read_timeout(a, 1500) != 0 { ret 42; }
+            if t_write_timeout(a, 2147483647) != 0 { ret 43; }
+            if timeout(a, 20, p) != 1500 { ret 55; }
+            if timeout(a, 21, p) < 2147483647 { ret 56; }
+            if t_read_timeout(a, 0) != 0 { ret 44; }
+            if t_write_timeout(a, 0) != 0 { ret 45; }
+            if timeout(a, 20, p) != 0 { ret 57; }
+            if timeout(a, 21, p) != 0 { ret 58; }
+            if t_syscall(1, b, p, 1, 0, 0, 0) != 1 { ret 46; }
+            if t_poll(a, 50) != 1 { ret 47; }
+            if t_read(a, p, 1) != 1 { ret 48; }
+            if t_syscall(3, b, 0, 0, 0, 0, 0) != 0 { ret 49; }
+            if t_poll(a, 0) != 1 { ret 50; }
+            if t_read(a, p, 1) != 0 { ret 51; }
+            if t_syscall(3, a, 0, 0, 0, 0, 0) != 0 { ret 52; }
+            if t_poll(a, 0) >= 0 { ret 53; }
+            if t_read_timeout(a, 1) >= 0 { ret 54; }
+            ret 0;
+        }
+        fn main() -> i64 eff { mem, ffi } {
+            if t_sleep(1) != 0 { ret 1; }
+            if t_sleep(-1) >= 0 { ret 2; }
+            let p: i64 = t_try_alloc(16384);
+            if p == 0 { ret 3; }
+            let status: i64 = files("file", "dir", p);
+            if status != 0 { ret status; }
+            status = sockets(p);
+            if status != 0 { ret status; }
+            t_store(p, 67108864);
+            t_store(p + 8, 67108864);
+            if t_syscall(160, 9, p, 0, 0, 0, 0) != 0 { ret 4; }
+            mem.free(p, 16384);
+            if t_try_alloc(268435456) != 0 { ret 5; }
+            ret 0;
+        }
+    "#,
+    );
+    verify_module(&module).unwrap();
+    let elf = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    assert_eq!(&elf[..4], b"\x7fELF");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::fs;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("word-x64-runtime-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("test");
+        fs::write(&exe, elf).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let file = root.join("file");
+        fs::write(&file, b"abc").unwrap();
+        let mtime = fs::metadata(&file).unwrap().mtime();
+        fs::create_dir(root.join("dir")).unwrap();
+        let mut names = vec![b".".to_vec(), b"..".to_vec()];
+        for i in 0..300 {
+            let name = format!("entry-{i:03}");
+            fs::write(root.join("dir").join(&name), []).unwrap();
+            names.push(name.into_bytes());
+        }
+        let out = Command::new(&exe)
+            .current_dir(&root)
+            .stdin(fs::File::open(&file).unwrap())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        assert!(!file.exists());
+        let cwd = root.canonicalize().unwrap();
+        let tail = out.stdout.strip_prefix(cwd.as_os_str().as_bytes()).unwrap();
+        let listing = tail
+            .strip_prefix(&mtime.to_le_bytes())
+            .unwrap()
+            .strip_suffix(&[0])
+            .unwrap();
+        let mut got: Vec<_> = listing.split(|&c| c == 0).map(<[u8]>::to_vec).collect();
+        got.sort();
+        names.sort();
+        assert_eq!(got, names);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

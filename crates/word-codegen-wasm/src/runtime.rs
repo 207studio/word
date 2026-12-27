@@ -65,7 +65,10 @@ impl Heap {
 
 pub(crate) fn param_count(kind: IntrinsicKind) -> Option<usize> {
     match kind {
-        IntrinsicKind::MemAlloc | IntrinsicKind::AtomicLoad | IntrinsicKind::SyncWakeOne => Some(1),
+        IntrinsicKind::MemAlloc
+        | IntrinsicKind::MemTryAlloc
+        | IntrinsicKind::AtomicLoad
+        | IntrinsicKind::SyncWakeOne => Some(1),
         IntrinsicKind::MemFree
         | IntrinsicKind::AtomicStore
         | IntrinsicKind::AtomicFetchAdd
@@ -153,7 +156,17 @@ fn tag(o: &mut Vec<u8>, base: i32, class: u32) {
     o.push(I32_OR);
 }
 
-fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32) {
+fn allocation_failed_if(o: &mut Vec<u8>, fallible: bool) {
+    if fallible {
+        o.extend_from_slice(&[IF, VOID]);
+        c64(o, 0);
+        o.extend_from_slice(&[0x0f, END]);
+    } else {
+        trap_if(o);
+    }
+}
+
+fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32, fallible: bool) {
     trap_unless_alloc_size(o, size);
     size_class(o, size, class);
     class_slot(o, heap, class);
@@ -180,7 +193,7 @@ fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32)
     emit_local_tee(o, end);
     c64(o, HEAP_LIMIT);
     o.push(I64_GT_U);
-    trap_if(o);
+    allocation_failed_if(o, fallible);
     get(o, end);
     memory_bytes(o);
     o.extend_from_slice(&[I64_GT_U, IF, VOID]);
@@ -194,7 +207,7 @@ fn alloc(o: &mut Body, heap: &Heap, size: u32, class: u32, block: u32, end: u32)
     o.memory(&[0x40, 0x00]);
     c32(o, -1);
     o.push(0x46);
-    trap_if(o);
+    allocation_failed_if(o, fallible);
     o.push(END);
     emit_global_get(o, heap.top_global);
     set(o, block);
@@ -269,7 +282,7 @@ fn realloc(o: &mut Body, heap: &Heap) {
     let (ptr, old, new, class, block, new_class, new_block, end, fresh) =
         (0, 1, 2, 3, 4, 5, 6, 7, 8);
     check_block(o, heap, class, block);
-    alloc(o, heap, new, new_class, new_block, end);
+    alloc(o, heap, new, new_class, new_block, end, false);
     emit_local_tee(o, fresh);
     o.push(WRAP);
     get(o, ptr);
@@ -357,9 +370,17 @@ pub(crate) fn helper_body(kind: IntrinsicKind, heap: Option<&Heap>) -> Result<Bo
     let need_heap = || heap.ok_or_else(|| "wasm: allocator used without a heap".to_string());
     let mut o = Body::default();
     match kind {
-        IntrinsicKind::MemAlloc => {
+        IntrinsicKind::MemAlloc | IntrinsicKind::MemTryAlloc => {
             o.extend_from_slice(&[2, 2, 0x7f, 1, 0x7e]);
-            alloc(&mut o, need_heap()?, 0, 1, 2, 3);
+            alloc(
+                &mut o,
+                need_heap()?,
+                0,
+                1,
+                2,
+                3,
+                kind == IntrinsicKind::MemTryAlloc,
+            );
         }
         IntrinsicKind::MemRealloc => {
             o.extend_from_slice(&[2, 4, 0x7f, 2, 0x7e]);

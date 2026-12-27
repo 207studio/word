@@ -264,7 +264,11 @@ pub struct Roots {
 }
 
 impl Roots {
-    fn select(&mut self, program: &ast::Program, kind: ArtifactKind) -> Result<(), String> {
+    pub(crate) fn select(
+        &mut self,
+        program: &ast::Program,
+        kind: ArtifactKind,
+    ) -> Result<(), String> {
         if kind == ArtifactKind::CheckOnly {
             return Ok(());
         }

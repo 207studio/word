@@ -22,15 +22,22 @@ pub(crate) fn bind_entry(
     }
 }
 
-fn sequence_argument(f: &FnDecl, expression: &Expr) -> bool {
+fn aggregate_argument(f: &FnDecl, expression: &Expr, comparable: bool) -> bool {
     let mut pending: Vec<_> = f.ensures.iter().collect();
     while let Some(parent) = pending.pop() {
-        if let ExprKind::Call { callee, args, .. } = &parent.kind {
-            if matches!(callee.as_str(), "perm" | "seq_view")
-                && args.iter().any(|arg| std::ptr::eq(arg, expression))
+        let direct = |arg: &Expr| std::ptr::eq(arg, expression);
+        match &parent.kind {
+            ExprKind::Call { callee, args, .. }
+                if matches!(callee.as_str(), "perm" | "seq_view") && args.iter().any(direct) =>
             {
                 return true;
             }
+            ExprKind::BinOp(BinOp::Eq | BinOp::Ne, l, r)
+                if comparable && (direct(l) || direct(r)) =>
+            {
+                return true;
+            }
+            _ => {}
         }
         pending.extend(crate::own::children(parent));
     }
@@ -86,8 +93,16 @@ impl<'a> UnitCx<'_, 'a> {
                             .map(|(t, _)| t)
                     });
                     f.params.iter().any(|p| p.name == root)
-                        && (ty.is_some_and(|t| t.is_integer() || t == Type::Bool)
-                            || sequence_argument(f, e))
+                        && (ty
+                            .as_ref()
+                            .is_some_and(|t| t.is_integer() || *t == Type::Bool)
+                            || aggregate_argument(
+                                f,
+                                e,
+                                ty.is_some_and(|t| {
+                                    self.equality_fields(&st.crate_name, &t).is_some()
+                                }),
+                            ))
                 }),
                 _ => false,
             };
@@ -96,7 +111,7 @@ impl<'a> UnitCx<'_, 'a> {
                     f,
                     &e.span,
                     format!(
-                        "`{}` needs a scalar path, indexed element or sequence rooted in a parameter",
+                        "`{}` needs a scalar, comparable struct, indexed element or sequence rooted in a parameter",
                         e.to_source()
                     ),
                 );

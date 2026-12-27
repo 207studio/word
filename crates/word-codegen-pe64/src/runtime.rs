@@ -127,22 +127,25 @@ impl CodegenPe64 {
         self.emit_epilogue(&frame);
     }
 
-    pub(super) fn emit_runtime_win_alloc(&mut self) {
-        let frame = self.emit_enter(CallTarget::WinAlloc, 32, &[]);
-        self.emit_mov_reg_reg(RDX, RCX);
-        self.emit(&[0x31, 0xc9]);
-        self.emit(&[0x41, 0xb8, 0x00, 0x30, 0x00, 0x00]);
-        self.emit(&[0x41, 0xb9, 0x04, 0x00, 0x00, 0x00]);
-        self.emit_iat_call("VirtualAlloc");
-
-        self.emit(&[0x48, 0x85, 0xc0]);
-        let jnz_ok = self.emit_jnz_placeholder();
-        self.emit(&[0xb9, 0x89, 0x00, 0x00, 0x00]);
-        self.emit_iat_call("ExitProcess");
-        self.emit(&[0xcc]);
-
-        let ok_off = self.code.len();
-        self.patch_rel32_unchecked(jnz_ok, ok_off);
+    pub(super) fn emit_runtime_win_alloc(&mut self, target: CallTarget) {
+        let frame = self.emit_enter(target, 32, &[]);
+        if target == CallTarget::WinTryAlloc {
+            self.emit_lea_reg_disp(RDX, RCX, -1);
+            self.emit_mov_reg_imm64(RAX, 0);
+            self.emit_alu(Alu::Cmp, RDX, Operand::Imm(268435455));
+            let invalid = self.emit_jcc_placeholder(0x87);
+            self.emit_mov_reg_reg(RDX, RCX);
+            self.emit_virtual_alloc();
+            self.patch_rel32_unchecked(invalid, self.code.len());
+        } else {
+            self.emit_mov_reg_reg(RDX, RCX);
+            self.emit_virtual_alloc();
+            let ok = self.emit_jnz_placeholder();
+            self.emit_mov_reg_imm64(RCX, 137);
+            self.emit_iat_call("ExitProcess");
+            self.emit(&[0xcc]);
+            self.patch_rel32_unchecked(ok, self.code.len());
+        }
         self.emit_epilogue(&frame);
     }
 
@@ -191,12 +194,24 @@ impl CodegenPe64 {
     }
 
     pub(super) fn emit_runtime_win_qpc(&mut self) {
-        let frame = self.emit_enter(CallTarget::WinQpc, 40, &[]);
-        self.emit(&[0x48, 0xc7, 0x44, 0x24, 0x20, 0x00, 0x00, 0x00, 0x00]);
-        self.emit(&[0x48, 0x8d, 0x4c, 0x24, 0x20]);
+        let frame = self.emit_enter(CallTarget::WinQpc, 48, &[]);
+        self.emit_mov_imm32(RAX, 0);
+        self.emit_store_reg_disp(RSP, 32, RAX, MemWidth::I64);
+        self.emit_store_reg_disp(RSP, 40, RAX, MemWidth::I64);
+        self.emit_lea_reg_disp(RCX, RSP, 40);
+        self.emit_iat_call("QueryPerformanceFrequency");
+        self.emit_lea_reg_disp(RCX, RSP, 32);
         self.emit_iat_call("QueryPerformanceCounter");
-        self.emit(&[0x48, 0x8b, 0x44, 0x24, 0x20]);
-        self.emit(&[0x48, 0x6b, 0xc0, 0x64]);
+        self.emit_load_reg_disp(RAX, RSP, 32, MemWidth::I64);
+        self.emit_mov_imm32(RCX, 1_000_000_000);
+        self.emit_group(0xf7, 4, RCX);
+        self.emit_load_reg_disp(RCX, RSP, 40, MemWidth::I64);
+        self.emit_alu(Alu::Cmp, RDX, Operand::Reg(RCX));
+        let fits = self.emit_jcc_placeholder(0x82);
+        self.emit_mov_imm32(RAX, 0);
+        self.emit_epilogue(&frame);
+        self.patch_rel32_unchecked(fits, self.code.len());
+        self.emit_group(0xf7, 6, RCX);
         self.emit_epilogue(&frame);
     }
 }

@@ -1,0 +1,59 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+struct Entry {
+    data: Box<i64>,
+    drops: AtomicCell
+}
+
+drop Entry(self) eff { mem, sync } {
+    let previous = atomic_cell_fetch_add(self.drops, 1);
+}
+
+fn entry(view drops: AtomicCell, value: i64) -> Entry eff { mem, sync } {
+    ret Entry { data: box_new(value), drops: atomic_cell_clone(drops) };
+}
+
+fn matches_value(view item: Entry, value: i64) -> bool eff { mem } {
+    let view data = box_at(item.data);
+    ret data == value;
+}
+
+pub fn fill() -> i64 eff { mem, sync } {
+    let drops = atomic_cell_new(0);
+    let rejected = atomic_cell_new(0);
+    let count = 2048;
+    if true {
+        let xs: Vec<Entry> = vec_new();
+        if xs.try_reserve(count) != Result::Ok(()) { ret 1; }
+        for i in 0..count {
+            if xs.try_push(entry(drops, i)) != Result::Ok(()) { ret 2; }
+        }
+        if atomic_cell_load(drops) != 0 { ret 3; }
+        if xs.try_push(entry(rejected, -1)) != Result::Err(AllocError::OutOfMemory) { ret 4; }
+        if atomic_cell_load(rejected) != 1 || atomic_cell_load(drops) != 0 || xs.len() != count { ret 5; }
+        for j in 0..count {
+            if j >= xs.len() || !matches_value(xs.at(j), j) { ret 6; }
+        }
+        let popped = xs.pop();
+        if xs.try_push(entry(drops, 99)) != Result::Ok(()) { ret 7; }
+        if xs.len() != count || !matches_value(xs.at(count - 1), 99) { ret 8; }
+    }
+    if atomic_cell_load(drops) != count + 1 || atomic_cell_load(rejected) != 1 { ret 9; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem, sync } {
+    let drops = atomic_cell_new(0);
+    if true {
+        let xs: Vec<Entry> = vec_new();
+        if xs.try_push(entry(drops, 77)) != Result::Ok(()) { ret 1; }
+        if xs.try_reserve(268435456 / mem.size_of::<Entry>()) != Result::Err(AllocError::OutOfMemory) { ret 2; }
+        if atomic_cell_load(drops) != 0 || xs.len() != 1 || !matches_value(xs.at(0), 77) { ret 3; }
+        if xs.try_push(entry(drops, 88)) != Result::Ok(()) { ret 4; }
+        if xs.len() != 2 || !matches_value(xs.at(0), 77) || !matches_value(xs.at(1), 88) { ret 5; }
+    }
+    if atomic_cell_load(drops) != 2 { ret 6; }
+    ret 0;
+}

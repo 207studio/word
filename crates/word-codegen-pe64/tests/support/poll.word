@@ -1,0 +1,36 @@
+fn main() -> i64 eff { net, mem } {
+    let buf: [u8; 1] = [0; 1];
+    let data: Slice<u8> = slice.from_array(buf, 0, 1);
+    match net.tcp_listen(40381) {
+        TcpListenerResult::Ok(listener) => {
+            match net.tcp_connect(2130706433, 40381) {
+                TcpStreamResult::Ok(client) => {
+                    match net.tcp_accept(listener) {
+                        TcpStreamResult::Ok(server) => {
+                            let r = net.set_read_timeout(server, 2000);
+                            let w = net.set_write_timeout(client, 2000);
+                            let empty = net.poll_readable(server, 0);
+                            let waited = net.poll_readable(server, 1);
+                            let sent = net.send(client, "x");
+                            let ready = net.poll_readable(server, 2000);
+                            let got = net.recv(server, data);
+                            let reset = net.set_write_timeout(client, 0);
+                            let _ = net.close(client);
+                            let eof = net.poll_readable(server, 2000);
+                            let clear = net.set_read_timeout(server, 0);
+                            let _ = net.close(server);
+                            let _ = net.close(listener);
+                            if r != 0 || w != 0 || reset != 0 || clear != 0 { ret 1; }
+                            if empty != 0 || waited != 0 || sent != 1 || ready != 1 || got != 1 || eof != 1 { ret 2; }
+                            ret 0;
+                        },
+                        TcpStreamResult::Err(e) => { let _ = net.close(client); let _ = net.close(listener); ret 3; }
+                    };
+                },
+                TcpStreamResult::Err(e) => { let _ = net.close(listener); ret 4; }
+            };
+        },
+        TcpListenerResult::Err(e) => { ret 5; }
+    };
+    ret 6;
+}

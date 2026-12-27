@@ -1,0 +1,40 @@
+fn main() -> i64 eff { io, os, mem, fs } {
+    let buf: [u8; 4096] = [0; 4096];
+    let s: Slice<u8> = slice.from_array(buf, 0, 4096);
+    let tiny: Slice<u8> = slice.sub(s, 0, 1);
+    if os.cwd(tiny) >= 0 { ret 1; }
+    let n = os.cwd(s);
+    if n <= 0 || n > 4096 { ret 2; }
+    if os.cwd(slice.sub(s, 0, n)) != n { ret 3; }
+    let _ = io.println(slice.sub(s, 0, n));
+    let info: [i64; 3] = [9; 3];
+    let words: Slice<i64> = slice.from_array(info, 0, 3);
+    if fs.stat(".", slice.sub(words, 0, 2)) >= 0 || slice.load_i64(words, 0) != 9 { ret 4; }
+    if fs.stat(".", words) != 0 || slice.load_i64(words, 1) != 2 { ret 5; }
+    if fs.remove_file(".") >= 0 || fs.remove_file("한 글\0bad") >= 0 { ret 6; }
+    if fs.stat("한 글", words) != 0 { ret 7; }
+    if slice.load_i64(words, 0) != 5 || slice.load_i64(words, 1) != 1 || slice.load_i64(words, 2) != 1700000000 { ret 8; }
+    let pos: i64 = match fs.open("한 글", 0, 0) {
+        FileResult::Ok(f) => {
+            let a = fs.seek(f, 2, 0);
+            let b = fs.seek(f, -1, 1);
+            let c = fs.seek(f, -1, 2);
+            let bad = fs.seek(f, -1, 0);
+            let _ = fs.close(f);
+            if a != 2 || b != 1 || c != 4 || bad >= 0 { ret 9; }
+            0
+        },
+        FileResult::Err(e) => e
+    };
+    if pos != 0 { ret 10; }
+    if fs.read_dir("한 글", s) != -267 || fs.read_dir(".\0bad", s) != -87 { ret 11; }
+    if fs.read_dir("없는경로", s) != -2 || fs.read_dir("없는경로/child", s) != -2 { ret 17; }
+    if fs.read_dir(".", tiny) != -75 { ret 12; }
+    let count = fs.read_dir(".", s);
+    if count <= 0 || count > 4096 { ret 13; }
+    if fs.read_dir(".", slice.sub(s, 0, count - 1)) != -75 { ret 14; }
+    if fs.read_dir(".", slice.sub(s, 0, count)) != count { ret 15; }
+    let _ = io.println(slice.sub(s, 0, count));
+    if fs.remove_file("한 글") != 0 || fs.stat("한 글", words) >= 0 { ret 16; }
+    ret 0;
+}

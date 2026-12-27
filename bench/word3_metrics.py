@@ -2173,9 +2173,9 @@ BAREMETAL = "baremetal-x64"
 NEW_LIBRARIES = ("std-fmt", "std-json", "std-path")
 SEALED_ALLOCATOR = {
     "Word.toml": "16c2a397350875d5268abb4722a3dfa2de40f4cca9bafb8c7e91d090eb2d858d",
-    "src/lib.word": "ec7079237a7aa47f44b8e49f3712f7d76197f90587f4b34478c88f15286fd967",
+    "src/lib.word": "1cf8be6dd2503e90097433297630986975cc9b3e0e206cd9b00f50ce19f6b9b2",
 }
-LIBRARY_EXAMPLES = ("collections", "fmt", "json", "path", "pipeline")
+LIBRARY_EXAMPLES = ("alloc", "collections", "fmt", "intro_sort", "json", "path", "pipeline", "rng")
 
 
 def library_packages(target):
@@ -2183,9 +2183,7 @@ def library_packages(target):
     if target != BAREMETAL:
         packages.extend(("std-alloc", "std-collections", *NEW_LIBRARIES))
         if target != "wasm32":
-            packages.extend(("std-fs", "std-net", "std-sync"))
-            if target != "windows-x64":
-                packages.append("std-os")
+            packages.extend(("std-fs", "std-net", "std-sync", "std-os"))
     return sorted(packages)
 
 

@@ -52,7 +52,7 @@ For an incomplete expression such as `let y = x +` followed by `ret 0`, the pars
 
 ### Match alternatives
 
-An unparenthesized `|` separates alternatives in a match pattern. The scrutinee runs once. Each alternative must satisfy the arm's proof and ownership checks. Duplicate patterns and arms after `_` are errors. Use separate arms to bind named enum payloads. Alternatives can discard payloads with `_`.
+An unparenthesized `|` separates alternatives in a match pattern. The scrutinee runs once. Each alternative must satisfy the arm's proof and ownership checks. Duplicate alternatives and arms after an unguarded `_` are errors. Use separate arms to bind named enum payloads. Alternatives can discard payloads with `_`.
 
 ```word
 fn classify(n: i64) -> i64 {
@@ -61,6 +61,8 @@ fn classify(n: i64) -> i64 {
 ```
 
 `classify(1)` returns 10. In an expression, `|` is still bitwise OR, so `classify(1 | 2)` returns 20.
+
+Use `if let .Some(x) = item { io.println(x); }` for a single pattern. A guard such as `.Some(x) if x > 0 => x` runs once when the arm matches. A false guard continues with the next arm. Provide an unguarded fallback wherever the match must be exhaustive. See the [branch and evaluation-order examples](crates/word-cli/tests/daily_patterns.rs).
 
 ### Ghost collections and permutation
 
@@ -72,7 +74,7 @@ Ghost models support integer and Boolean elements and keys. They disappear durin
 - Start with `ghost let m: Map<i64, i64> = map_empty()`. Use `map_put(m, k, v)` to insert or replace one binding and `map_del(m, k)` to remove it. Prove membership with `map_has(m, k)` before reading `map_get(m, k)`.
 - `perm(a, b)` requires equal multiplicities, including duplicates. Swapping two in-bounds elements preserves this property. A proof can return unknown when the solver cannot relate two symbolic multisets.
 
-The [slice-backed stack](examples/stage98_user_stack.word) connects push, peek and pop to a sequence model and demonstrates independent map snapshots. The [owned stack](examples/stage98_owned_stack.word) uses the same model over `RawBuf<i64>`. The [insertion sort](examples/stage75_insertion_sort.word) and the `Vec<i64>` and `Vec<u64>` implementations of `sort` prove both adjacent order and `perm` against the input. The integer vector sorts use decreasing gaps followed by an insertion pass. Custom comparators use the separate `sort_by` implementation.
+The [slice-backed stack](examples/stage98_user_stack.word) connects push, peek and pop to a sequence model and demonstrates independent map snapshots. The [owned stack](examples/stage98_owned_stack.word) uses the same model over `RawBuf<i64>`. The [insertion sort](examples/stage75_insertion_sort.word) and the `Vec<i64>` and `Vec<u64>` implementations of `sort` prove both adjacent order and `perm` against the input. The integer vector sorts use median-of-three partitioning, a heapsort fallback at the depth limit and a final insertion pass. Generic [`sort_by`](examples/intro_sort_test.word) uses the supplied comparator and finishes small partitions individually. It relies on the caller to provide a consistent ordering.
 
 ### Incremental verification and builds
 
@@ -93,7 +95,7 @@ python3 bench/word3_metrics.py cache-bench --wordc /path/to/wordc --baseline-wor
 
 ### Static closures
 
-Pass a closure to a parameter with a callable bound, or bind it to a local and call it in the same scope.
+Pass a named function or closure to a parameter with a callable bound, or bind a closure to a local and call it in the same scope. For a single parameter, `f: fn(i64) -> i64` is shorthand for a fresh static `F: Fn(i64) -> i64` bound and `f: F`. Each shorthand parameter gets its own type.
 
 ```word
 fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 {
@@ -141,7 +143,11 @@ An untagged parameter of a copyable array, struct or enum type holds a local cop
 
 ### Scoped borrows and in-place updates
 
-Use `let view name = place` to share a value and `let inout name = place` to borrow it exclusively. A call that returns a projection can supply the mode, as in `let path = argv.at(1)`. The borrow lasts until the enclosing block ends. Keep the owner in place during that block. A shared borrow allows other reads, while an exclusive borrow directs both reads and writes through the new name.
+Use `let view name = place` to share a value and `let inout name = place` to borrow it exclusively. A call that returns a projection can supply the mode, as in `let path = argv.at(1)`. A shared borrow allows other reads, while an exclusive borrow directs both reads and writes through the new name. A local borrow can end after its [last use](crates/word-cli/tests/last_use.rs). Reborrows, stored slices, closure captures and another loop iteration can keep it live.
+
+`xs[i]` reads a copyable vector element. Use `xs.at(i)` to borrow a move-only element. Indexed writes and compound updates such as `xs[i] += 2` evaluate the index once before the right-hand side. The same bounds, overflow and range checks apply to `+=` and `-=` as to the expanded arithmetic.
+
+`==` and `!=` compare fields of the same transparent, copyable struct, including nested structs with comparable fields. An `ens` clause can compare an updated struct with its entry value using `state == old(state)`. Numeric, Boolean and payload-free enum fields use their ordinary equality rules. Floating-point fields retain IEEE-754 behavior for NaNs and signed zero.
 
 The [tokenizer](examples/stage97_tokenizer.word) stores a string's bytes in a local `Lexer` and advances its cursor without copying the input. The field stays read-only even when the lexer is passed by `inout`. A value containing a scoped view must stay within its owner's lifetime.
 
@@ -237,6 +243,8 @@ The verifier accepts automatic destruction of [binary trees](crates/word-cli/tes
 
 `thread.spawn` requires `thread`, `mem` and the worker's visible effects, including `diverge` when the worker can block. The effect is charged at spawn. A `Thread@Running` handle does not encode the worker's effect set. Join every handle exactly once. See the [four-worker example](crates/word-cli/tests/fixtures/mutex_contention.word).
 
+For a variable number of workers, move each handle into `scoped_thread` and push the resulting owner into a `Vec<ScopedThread>`. The [scoped worker example](examples/scoped_workers.word) joins one popped worker explicitly and the remaining workers when the vector drops. Early returns run the same cleanup. See the [standard library guide](std/word-std/README.md) for the I/O, JSON, allocation and numeric APIs.
+
 `mutex_lock` tries a single compare-and-swap from 0 to 1. Contenders mark state 2 and wait in the OS. A woken contender acquires as state 2 so that dropping its guard wakes the next waiter. Dropping an uncontended guard needs no wake call.
 
 The raw intrinsics use an 8-byte aligned atomic slot at `ptr + offset` with a byte offset. `sync.wait(ptr, offset, expected)` compares the low 32 bits, may return spuriously and requires `mem, sync, raw_mem, diverge`. Recheck the condition on return. `sync.wake_one(ptr, offset)` requires `mem, sync, raw_mem` and wakes at most one waiter. Linux uses private futexes, Apple uses libSystem ulocks, and Windows uses the native address wait and wake functions. In the interpreter and WASM32, a matching wait traps, a mismatch returns immediately and wake has no effect.
@@ -251,6 +259,8 @@ The release pipeline includes mem2reg and inlining, with a linear scan register 
 
 The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and checksums for WORD, Blood and C on four kernels, including repeated map deletion and reinsertion.
 
+The [Stage 9.9 measurements](bench/BENCHMARK_STAGE99.md) include 400³ matrix multiplication with owned and borrowed vectors, both integer sorting paths on three million elements and the four original kernels.
+
 The [Stage 9.5 measurements](bench/BENCHMARK_STAGE95.md) add a signed i32 array count to those four kernels and compare two WORD compilers, Apple clang and Blood. The release optimizer hoists loop invariants, reduces induction products and selects two or four iterations per batch from the trip count and body cost. Eligible contiguous loops use 128-bit NEON on AArch64 or SSE2 on hosted x86-64. The scalar loop handles the remainder and cases where the address, overlap or accumulator checks fail. Floating-point sums keep their original addition order.
 
 ### Reachability and size reports
@@ -263,6 +273,8 @@ wordc ws build std/word-ui --crate=word-ui-draw --target=wasm32 --release --size
 ```
 
 Read `roots` and `size_report` on the build result or on each entry in `artifacts` for a workspace build. The root sets distinguish checked declarations, instantiated bodies, planned emission, surviving functions after inlining, and ABI exports. The report records helper paths, imports and symbol references. On a linked Apple executable, `size_report.object` describes the input object with its own offsets.
+
+For a program with an entry point, `trap_sites` in agent output lists the source locations and paths to `rt.trap` in reachable declarations, including implicit cleanup. Reachability is static. A conditional trap in a reachable function still counts. A size query alone does not run a destructor. Library verification retains the full declaration scope.
 
 Each range uses a file offset in bytes and an exclusive end. Sum `sections[].bytes` once to get `file_bytes`. The `spans` array attributes bytes within sections, and `functions`, `helpers`, `startup` and `data` select subsets of those spans. Virtual memory reservations have a separate count. The dead runtime check measures whole compiler-emitted helper bodies. It excludes host library internals. With no helpers, the dead byte count is zero and `dead_runtime_ratio` is `null`. See the [independent file checks](bench/word3/README.md#stage-9-checks).
 

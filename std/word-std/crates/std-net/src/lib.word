@@ -79,6 +79,54 @@ pub fn stream_connect(ip: i64, port: i64) -> Result<TcpStream, i64>
     }
 }
 
+fn stream_status(raw: i64) -> Result<i64, i64>
+{
+    if raw < 0 {
+        ret Result::Err(errno_of(raw));
+    }
+    ret Result::Ok(raw);
+}
+
+pub fn stream_read_into(inout s: TcpStream, inout buf: Slice<u8>) -> Result<i64, i64>
+    eff { net, mem }
+{
+    if buf.len == 0 {
+        ret Result::Ok(0);
+    }
+    ret stream_status(net.recv(s.h, buf));
+}
+
+pub fn set_read_timeout(view s: TcpStream, ms: i64) -> Result<i64, i64>
+    eff { net }
+{
+    if ms < 0 || ms > 2147483647 {
+        ret Result::Err(22);
+    }
+    ret stream_status(net.set_read_timeout(s.h, ms));
+}
+
+pub fn set_write_timeout(view s: TcpStream, ms: i64) -> Result<i64, i64>
+    eff { net }
+{
+    if ms < 0 || ms > 2147483647 {
+        ret Result::Err(22);
+    }
+    ret stream_status(net.set_write_timeout(s.h, ms));
+}
+
+pub fn poll_readable(view s: TcpStream, ms: i64) -> Result<bool, i64>
+    eff { net }
+{
+    if ms < 0 || ms > 2147483647 {
+        ret Result::Err(22);
+    }
+    let status = net.poll_readable(s.h, ms);
+    if status < 0 {
+        ret Result::Err(errno_of(status));
+    }
+    ret Result::Ok(status > 0);
+}
+
 pub fn stream_read(view s: TcpStream, inout out: Vec<u8>, max: i64) -> Result<i64, i64>
     ens (max >= 1 && max <= 268435456) || out.len == old(out.len)
     ens out.len >= old(out.len)

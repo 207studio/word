@@ -10,7 +10,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MS __attribute__((ms_abi, noinline))
+#define MS_ABI __attribute__((ms_abi))
+#define MS MS_ABI __attribute__((noinline))
 #define ALIGNED() \
     do { if ((uintptr_t)__builtin_frame_address(0) & 15) { fprintf(stderr, "misaligned stack in %s\n", __func__); _exit(99); } } while (0)
 #define CLOBBER() \
@@ -32,7 +33,8 @@ static MS void *k_alloc(void *a, uint64_t n, uint32_t t, uint32_t prot) {
     void *p = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? 0 : p;
 }
 static MS uint32_t k_free(void *a, uint64_t n, uint32_t t) { ENTER(); (void)a; (void)n; (void)t; return 1; }
-static MS uint32_t k_qpc(int64_t *out) { ENTER(); *out = 12345; return 1; }
+static MS uint32_t k_qpc(int64_t *out) { ENTER(); *out = 123456789012345LL; return 1; }
+static MS uint32_t k_qpf(int64_t *out) { ENTER(); *out = 3579545; return 1; }
 
 static MS uint32_t c_fflush(void *f) { ENTER(); (void)f; return 0; }
 static MS int64_t t_i64(int64_t v) { ENTER(); return v; }
@@ -55,7 +57,8 @@ struct sym { const char *dll, *name; void *fn; };
 #define C(n, f) {"msvcrt.dll", n, (void *)f}
 static const struct sym SYMS[] = {
     K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("WriteFile", k_write), K("VirtualAlloc", k_alloc),
-    K("VirtualFree", k_free), K("QueryPerformanceCounter", k_qpc), C("fflush", c_fflush), C("t_i64", t_i64),
+    K("VirtualFree", k_free), K("QueryPerformanceCounter", k_qpc), K("QueryPerformanceFrequency", k_qpf),
+    C("fflush", c_fflush), C("t_i64", t_i64),
     C("t_f64", t_f64), C("t_f32", t_f32), C("t_bits64", t_bits64), C("t_bits32", t_bits32), C("g_i8", t_garbage),
     C("g_u8", t_garbage), C("g_i16", t_garbage), C("g_u16", t_garbage), C("g_i32", t_garbage), C("g_u32", t_garbage),
     C("g_bool", t_garbage), C("t_mix", t_mix), C("t_fmix", t_fmix), C("t_bump", t_bump), C("t_sum", t_sum),
@@ -139,28 +142,28 @@ static uint64_t preserved_call(void *fn) {
 #define P(v) printf("%lld\n", (long long)(v))
 
 static void run_exports(struct image im) {
-    typedef MS int64_t (*f_add)(int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    typedef MS_ABI int64_t (*f_add)(int64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
     P(((f_add)export_of(im, "x_add"))(1000, G | 0xfb, G | 200, G | 1, G | 0xfffe, 0xFFFFFFFF00000007ULL));
-    typedef MS double (*f_fmix)(double, float, int64_t, double, float, double, uint64_t, uint64_t, uint64_t);
+    typedef MS_ABI double (*f_fmix)(double, float, int64_t, double, float, double, uint64_t, uint64_t, uint64_t);
     P(bits64(((f_fmix)export_of(im, "x_fmix"))(1.5, 2.25f, -3, 4.125, 5.5f, -6.75, G | 250, G | 1, G | 0x80)));
-    typedef MS float (*f_f32)(float, float);
+    typedef MS_ABI float (*f_f32)(float, float);
     P(bits32(((f_f32)export_of(im, "x_f32"))(1.5f, -0.25f)));
-    typedef MS bool (*f_bool)(int64_t);
+    typedef MS_ABI bool (*f_bool)(int64_t);
     P(((f_bool)export_of(im, "x_bool"))(5));
     P(((f_bool)export_of(im, "x_bool"))(-5));
-    typedef MS int8_t (*f_i8)(uint64_t);
+    typedef MS_ABI int8_t (*f_i8)(uint64_t);
     P(((f_i8)export_of(im, "x_narrow"))(G | 0x9c));
-    typedef MS uint64_t (*f_u64)(uint64_t, uint64_t);
+    typedef MS_ABI uint64_t (*f_u64)(uint64_t, uint64_t);
     P(((f_u64)export_of(im, "x_u64"))(0xFFFFFFFFFFFFFFF0ULL, 7));
     int64_t cell = 14;
-    typedef MS void (*f_inout)(int64_t *);
+    typedef MS_ABI void (*f_inout)(int64_t *);
     ((f_inout)export_of(im, "x_inout"))(&cell);
     P(cell);
-    typedef MS int64_t (*f_slice)(const uint8_t *, uint64_t);
+    typedef MS_ABI int64_t (*f_slice)(const uint8_t *, uint64_t);
     P(((f_slice)export_of(im, "x_slice"))((const uint8_t *)"\x03\x01\x04", 3));
-    typedef MS double (*f_const)(void);
+    typedef MS_ABI double (*f_const)(void);
     P(bits64(((f_const)export_of(im, "x_const"))()));
-    typedef MS float (*f_const32)(void);
+    typedef MS_ABI float (*f_const32)(void);
     P(bits32(((f_const32)export_of(im, "x_const32"))()));
     fflush(stdout);
     P(preserved_call(export_of(im, "x_busy")));

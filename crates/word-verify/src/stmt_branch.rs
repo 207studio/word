@@ -626,15 +626,12 @@ impl<'a> UnitCx<'_, 'a> {
         if scr_is_linear_enum {
             if let ExprKind::Var(vname) = &scrutinee.kind {
                 if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
-                    if own == Ownership::View {
+                    if own != Ownership::Own {
                         self.emit_fn_diag(
                             f,
                             "E_VIEW_MOVE",
                             &scrutinee.span,
-                            format!(
-                                "cannot match-consume borrowed `view` linear result '{}'",
-                                vname
-                            ),
+                            format!("cannot match-consume borrowed linear result '{}'", vname),
                             Some(format!("own {}", rname)),
                             format!("match an `own {}` value", rname),
                         );

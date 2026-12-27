@@ -73,6 +73,8 @@ pub enum IntrinsicKind {
     FloatByte,
     Old,
     Other,
+    SqrtF64,
+    BitCount,
 }
 
 #[derive(Debug, Clone)]

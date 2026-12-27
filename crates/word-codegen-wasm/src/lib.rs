@@ -334,6 +334,7 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     let top_global = u32::from(sp_global.is_some()) + u32::from(ret1_global.is_some());
     let heap = if used_helpers.contains_key(&IntrinsicKind::MemAlloc)
+        || used_helpers.contains_key(&IntrinsicKind::MemTryAlloc)
         || used_helpers.contains_key(&IntrinsicKind::MemRealloc)
         || used_helpers.contains_key(&IntrinsicKind::MemFree)
     {

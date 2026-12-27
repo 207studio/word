@@ -367,7 +367,7 @@ impl Check<'_, '_> {
         self.nesting -= 1;
         let captured = std::mem::replace(&mut self.receivers, receivers);
         for (root, fields, unique, span) in borrows {
-            state.check_loans(root, fields, unique, span, &captured)?;
+            state.check_loans(root, fields, unique, span, &captured, &state.arguments)?;
         }
         for (i, kind) in captured {
             if i >= state.locals.len() {
@@ -421,12 +421,21 @@ impl Check<'_, '_> {
 
 impl Check<'_, '_> {
     fn expr(&mut self, state: &mut Flow, e: &Expr) -> Result<(), String> {
+        self.argument_expr(state, e, 0)
+    }
+
+    fn argument_expr(
+        &mut self,
+        state: &mut Flow,
+        e: &Expr,
+        first_loan: usize,
+    ) -> Result<(), String> {
         match &e.kind {
             ExprKind::Closure(_) => Err(escape(e.span)),
             ExprKind::Call { callee, args, .. } => self.call(state, callee, args, e.span),
             ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..) => {
                 if let Some(path) = word_own::place_path(e) {
-                    state.place(&path[0], &path[1..], false, e.span)?;
+                    state.read_place(&path[0], &path[1..], first_loan, e.span)?;
                     let mut base = e;
                     let mut indices = Vec::new();
                     loop {
@@ -600,6 +609,15 @@ impl Check<'_, '_> {
         };
         let mut outer = std::mem::take(&mut self.effects);
         let loan_mark = state.arguments.len();
+        let result = match (&sig, decl) {
+            (Some(bound), _) => Some((&self.owner.crate_name, &bound.result.ty)),
+            (_, Some(f)) if f.ret_ownership == Ownership::Copy => Some((&f.crate_name, &f.ret_ty)),
+            _ => None,
+        };
+        let returns_value = loan_mark > 0
+            && result.is_some_and(|(owner, ty)| {
+                *ty != Type::Infer && !self.cx.table.contains_slice(owner, ty, 0)
+            });
         for (i, arg) in args.iter().enumerate() {
             let param = decl.and_then(|f| f.params.get(i).map(|p| (f, p)));
             if let Some((f, bound)) =
@@ -626,13 +644,15 @@ impl Check<'_, '_> {
                         .map(|p| p.ownership)
                 })
                 .unwrap_or(Ownership::Copy);
-            self.expr(state, arg)?;
+            let transient = returns_value && mode == Ownership::View;
+            self.argument_expr(state, arg, if transient { loan_mark } else { 0 })?;
             if let Some(path) = word_own::place_path(arg) {
                 let Some(root) = state.find(&path[0]) else {
                     continue;
                 };
                 let move_only = self.cx.table.info.is_move_only(&state.locals[root].ty);
                 let writes = mode == Ownership::Inout
+                    || (i + 1 == args.len() && word_ast::writes_output_slice(name))
                     || (mode != Ownership::View && move_only)
                     || (i == 0
                         && matches!(

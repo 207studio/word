@@ -225,7 +225,7 @@ pub fn optimize_cached_selected(
         let key = lower.get(&f.name).map(|lower| {
             storage.digest(
                 OPT,
-                &[b"release-v4", lower.as_bytes(), &flags, &[f.is_pub as u8]],
+                &[b"release-v7", lower.as_bytes(), &flags, &[f.is_pub as u8]],
             )
         });
         let saved = key.as_ref().and_then(|key| {

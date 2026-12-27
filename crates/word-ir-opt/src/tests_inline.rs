@@ -958,3 +958,177 @@ fn merged_result_addresses_keep_the_call_until_capacity_is_known() {
     assert_eq!(run(&opt, &[1]), scalar(0));
     assert!(run(&opt, &[0]).is_err());
 }
+
+#[test]
+fn late_indexed_store_preserves_loop_inlining_and_prior_counter_promotion() {
+    let caller = func(
+        &[WORD, WORD],
+        WORD,
+        &[8, 8],
+        vec![
+            block(
+                0,
+                vec![slot_addr(2), constant(3, 0), store(2, 3)],
+                jump(1, &[]),
+            ),
+            block(
+                1,
+                vec![load(4, 2), call(5, 1, &[4, 0])],
+                branch(5, 2, &[], 3, &[]),
+            ),
+            block(2, vec![call(6, 2, &[4]), store(2, 6)], jump(1, &[])),
+            block(
+                3,
+                vec![addr_of(7, 1), bin(8, Add, 7, 1), store(8, 0)],
+                ret(4),
+            ),
+        ],
+        vec![WORD, WORD, PTR, WORD, WORD, IrType::Bool, WORD, PTR, PTR],
+    );
+    let less = func(
+        &[WORD, WORD],
+        IrType::Bool,
+        &[],
+        vec![block(0, vec![bin(2, Lt, 0, 1)], ret(2))],
+        vec![WORD, WORD, IrType::Bool],
+    );
+    let wrapper = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, vec![call(1, 3, &[0])], ret(1))],
+        vec![WORD; 2],
+    );
+    let next = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, vec![constant(1, 1), bin(2, Add, 0, 1)], ret(2))],
+        vec![WORD; 3],
+    );
+    let m = empty_module(vec![
+        caller,
+        named(less, 1, "less"),
+        named(wrapper, 2, "step"),
+        named(next, 3, "next"),
+    ]);
+    let opt = check(&m, &binary_args(&[0, 1, 5], &[0, -8, 8]));
+    assert_eq!((calls(&opt), loads(&opt), stores(&opt)), (0, 0, 1));
+    assert_eq!(opt.functions[0].slots.len(), 2);
+}
+
+#[test]
+fn outer_growth_does_not_strand_calls_in_a_busy_loop() {
+    let mut setup: Vec<_> = (1..=6).map(|v| call(v, 3, &[v - 1])).collect();
+    setup.push(call(7, 1, &[6]));
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, setup, ret(7))],
+        vec![WORD; 8],
+    );
+    let mut body: Vec<_> = (4..=10).map(|v| call(v, 2, &[v - 1])).collect();
+    body.push(bin(11, Add, 10, 2));
+    let mut types = vec![WORD; 13];
+    types[12] = IrType::Bool;
+    let worker = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, vec![constant(1, 0), constant(2, 1)], jump(1, &[1])),
+            param_block(
+                1,
+                &[(3, WORD)],
+                vec![bin(12, Lt, 3, 0)],
+                branch(12, 2, &[], 3, &[]),
+            ),
+            block(2, body, jump(1, &[11])),
+            block(3, vec![], ret(3)),
+        ],
+        types,
+    );
+    let trace = |n| {
+        func(
+            &[WORD],
+            WORD,
+            &[],
+            vec![block(0, (1..=n).map(|v| print(0, v)).collect(), ret(0))],
+            vec![WORD; n as usize + 1],
+        )
+    };
+    let mut step = named(trace(2), 2, "step");
+    step.is_pub = false;
+    let m = empty_module(vec![
+        caller,
+        named(worker, 1, "worker"),
+        step,
+        named(trace(20), 3, "setup"),
+    ]);
+    let mut opt = m.clone();
+    optimize_and_verify(&mut opt);
+    for n in [0, 1, 5] {
+        assert_eq!(run(&m, &[n]), run(&opt, &[n]));
+    }
+    assert!(!opt.fn_index.contains_key("step"));
+}
+
+#[test]
+fn loop_budget_keeps_small_comparisons_ahead_of_larger_siblings() {
+    let mut work: Vec<_> = (2..=9).map(|v| call(v, 1, &[v - 1])).collect();
+    work.push(call(10, 2, &[9, 0]));
+    let mut types = vec![WORD; 14];
+    types[10] = IrType::Bool;
+    let caller = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![
+            block(0, vec![constant(11, 0)], jump(1, &[11])),
+            param_block(1, &[(1, WORD)], work, branch(10, 2, &[], 3, &[])),
+            block(
+                2,
+                vec![constant(12, 1), bin(13, Add, 1, 12)],
+                jump(1, &[13]),
+            ),
+            block(3, vec![], ret(9)),
+        ],
+        types,
+    );
+    let large = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, (1..=18).map(|v| print(0, v)).collect(), ret(0))],
+        vec![WORD; 19],
+    );
+    let less = func(
+        &[WORD, WORD],
+        IrType::Bool,
+        &[],
+        vec![block(0, vec![bin(2, Lt, 0, 1)], ret(2))],
+        vec![WORD, WORD, IrType::Bool],
+    );
+    let m = empty_module(vec![
+        caller,
+        named(large, 1, "trace"),
+        named(less, 2, "less"),
+    ]);
+    let mut opt = m.clone();
+    optimize_and_verify(&mut opt);
+    for n in [0, 1, 3] {
+        assert_eq!(run(&m, &[n]), run(&opt, &[n]));
+    }
+    assert_eq!(calls(&opt), 1);
+    assert_eq!(
+        count(&opt, |i| matches!(
+            i,
+            Inst::Call {
+                callee: FuncId(1),
+                ..
+            }
+        )),
+        1
+    );
+}

@@ -1,5 +1,5 @@
-use super::{Integer, Operand, Reg, RAX, RCX, XMM0};
-use word_ir::{IrBinOp, IrType, IrUnOp};
+use super::{Alu, Integer, Operand, Reg, R11, RAX, RCX, RDX, XMM0};
+use word_ir::{IrBinOp, IrType, IrUnOp, MemWidth};
 
 const F64_TWO_POW_63: u64 = 0x43e0_0000_0000_0000;
 const F64_TWO_POW_64: u64 = 0x43f0_0000_0000_0000;
@@ -50,31 +50,113 @@ pub(crate) trait Scalar: Integer {
         dst: Operand,
         src: Operand,
     ) -> Result<(), String> {
+        if !op.accepts(ty) {
+            return Err(format!(
+                "codegen: UnOp {:?} is invalid on operand of type {:?}",
+                op, ty
+            ));
+        }
         let out = dst.output();
         match op {
-            IrUnOp::Neg if !ty.is_float() => {
+            IrUnOp::Neg => {
                 self.emit_read(out, src);
                 self.emit_group(0xf7, 3, out);
             }
-            IrUnOp::Not if !ty.is_float() => {
+            IrUnOp::Not => {
                 self.emit_test(src);
                 self.emit_setcc(out, 0x94);
             }
-            IrUnOp::FNeg if ty.is_float() => {
+            IrUnOp::SqrtF64 => {
+                let result = dst.xmm_output();
+                self.emit(&[0xf2]);
+                self.emit_rm(false, &[0x0f, 0x51], result, src.float()?);
+                self.emit_copy(dst, Operand::Xmm(result));
+                return Ok(());
+            }
+            IrUnOp::Popcount => {
+                self.emit_read(RAX, src);
+                self.emit_popcount();
+                self.emit_write(dst, RAX);
+                return Ok(());
+            }
+            IrUnOp::Clz | IrUnOp::Ctz => {
+                let input = self.input_reg(src, out);
+                let leading = op == IrUnOp::Clz;
+                self.emit_reg_op(true, &[0x0f, if leading { 0xbd } else { 0xbc }], out, input);
+                let zero = if out == RAX { RCX } else { RAX };
+                self.emit_mov_imm32(zero, if leading { 64 ^ 63 } else { 64 });
+                self.emit_cmov(out, Operand::Reg(zero), 0x04);
+                if leading {
+                    self.emit_alu(Alu::Xor, out, Operand::Imm(63));
+                }
+            }
+            IrUnOp::FNeg => {
                 self.emit_read(RAX, src);
                 self.emit_float_neg(ty == IrType::F32);
                 self.emit_write(dst, RAX);
                 return Ok(());
             }
-            _ => {
-                return Err(format!(
-                    "codegen: UnOp {:?} is invalid on operand of type {:?}",
-                    op, ty
-                ))
-            }
         }
         self.emit_write(dst, out);
         Ok(())
+    }
+
+    fn emit_popcount(&mut self) {
+        self.emit_popcount_swar();
+    }
+
+    fn emit_popcount_probe(&mut self, offset: i32) -> usize {
+        const RBX: Reg = Reg::new(3);
+        const POPCNT: i32 = 1 << 23;
+        self.emit_push_pop(RBX, 0x50);
+        self.emit_mov_imm32(RAX, 1);
+        self.emit(&[0x0f, 0xa2]);
+        self.emit_push_pop(RBX, 0x58);
+        self.emit_alu(Alu::And, RCX, Operand::Imm(POPCNT));
+        let pos = self.emit_lea_rip(R11);
+        self.emit_store_reg_disp(R11, offset, RCX, MemWidth::U32);
+        pos
+    }
+
+    fn emit_popcount_helper(&mut self, offset: i32) -> usize {
+        let pos = self.emit_lea_rip(R11);
+        self.emit_load_reg_disp(RCX, R11, offset, MemWidth::U32);
+        self.emit_test(Operand::Reg(RCX));
+        let fallback = self.emit_jz_placeholder();
+        self.emit(&[0xf3]);
+        self.emit_reg_op(true, &[0x0f, 0xb8], RAX, RAX);
+        self.emit(&[0xc3]);
+        let here = self.buffer().len();
+        self.patch_rel32_unchecked(fallback, here);
+        self.emit_popcount_swar();
+        self.emit(&[0xc3]);
+        pos
+    }
+
+    fn emit_popcount_swar(&mut self) {
+        let shifted_copy = |cg: &mut Self, shift, mask| {
+            cg.emit_mov_reg_reg(RCX, RAX);
+            cg.emit_group(0xc1, 5, RCX);
+            cg.emit(&[shift]);
+            cg.emit_mov_reg_imm64(RDX, mask);
+        };
+        shifted_copy(self, 1, 0x5555_5555_5555_5555);
+        self.emit_alu(Alu::And, RCX, Operand::Reg(RDX));
+        self.emit_alu(Alu::Sub, RAX, Operand::Reg(RCX));
+
+        shifted_copy(self, 2, 0x3333_3333_3333_3333);
+        self.emit_alu(Alu::And, RAX, Operand::Reg(RDX));
+        self.emit_alu(Alu::And, RCX, Operand::Reg(RDX));
+        self.emit_alu(Alu::Add, RAX, Operand::Reg(RCX));
+
+        shifted_copy(self, 4, 0x0f0f_0f0f_0f0f_0f0f);
+        self.emit_alu(Alu::Add, RAX, Operand::Reg(RCX));
+        self.emit_alu(Alu::And, RAX, Operand::Reg(RDX));
+
+        self.emit_mov_reg_imm64(RCX, 0x0101_0101_0101_0101);
+        self.emit_mul(RAX, Operand::Reg(RAX), Operand::Reg(RCX));
+        self.emit_group(0xc1, 5, RAX);
+        self.emit(&[56]);
     }
 
     fn emit_xmm_const(&mut self, xmm: u8, bits: u64) {
@@ -244,5 +326,3 @@ pub(crate) trait Scalar: Integer {
         }
     }
 }
-
-impl<T: Integer> Scalar for T {}

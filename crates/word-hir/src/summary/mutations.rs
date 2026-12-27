@@ -188,6 +188,7 @@ impl Mutations<'_> {
                             callee.as_str(),
                             "slice.set" | "slice.store_u8" | "slice.store_i64"
                         ))
+                        || (i + 1 == args.len() && word_ast::writes_output_slice(callee))
                         || summary.is_some_and(|s| s.mutates_params.contains(&i))
                         || key.is_none() && callee.starts_with("__iface::")
                     {

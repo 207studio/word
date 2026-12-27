@@ -62,6 +62,16 @@ jobs:
       - name: Build release compiler and SMT oracle (-D warnings)
         run: hstn cargo build --frozen --release --bin wordc --bin smt_oracle
 
+      - &stdlib-examples
+        name: Exercise allocation, sorting, JSON and deterministic random sequences
+        shell: bash
+        run: |
+          mode=test
+          if [[ "$RUNNER_OS" == Windows ]]; then mode=run; fi
+          for suite in alloc intro_sort json rng; do
+            ./target/release/wordc "$mode" "examples/${suite}_test.word" --std=std/word-std --release
+          done
+
       - name: Exercise WORD 3.0 negative controls
         run: |
           python3 bench/word3_metrics.py check detector-controls --wordc ./target/release/wordc --out "$RUNNER_TEMP/word3"
@@ -90,7 +100,7 @@ jobs:
 
       - name: Verify Soundness Regressions, Std, UI & Selfhost
         run: |
-          ./target/release/wordc fmt --check examples std/word-std std/word-ui bench/kernels bench/bounds_rattle_bench.word selfhost bench/word3
+          ./target/release/wordc fmt --check examples std/word-std std/word-ui std/word-pal bench/kernels bench/bounds_rattle_bench.word bench/workloads bench/stage99 selfhost bench/word3
           ./target/release/wordc inspect examples/collections_test.word --format=agent
           ./target/release/wordc test examples/collections_test.word --std=std/word-std
           ./target/release/wordc verify examples/v2_1_showcase.word --no-cache
@@ -146,8 +156,10 @@ jobs:
         run: hstn cargo build --frozen --release --bin wordc
 
       - &native-tests
-        name: Check shared ownership, mutexes and transactional repairs
-        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3 --test shared_ownership
+        name: Check ownership, native runtime, numeric intrinsics and transactional repairs
+        run: hstn cargo test --frozen -p word-cli --bin wordc --test fix_v3 --test shared_ownership --test runtime_surface --test numeric_intrinsics
+
+      - *stdlib-examples
 
       - name: ARM64 runtime, collections and native showcase
         if: runner.os != 'Windows'
@@ -201,6 +213,7 @@ jobs:
         run: hstn cargo build --frozen --release --bin wordc
 
       - *native-tests
+      - *stdlib-examples
 
       - name: ARM64 runtime, collections and native showcase
         shell: bash

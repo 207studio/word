@@ -55,6 +55,38 @@ fn rejects(src: &str, code: &str) {
     check_rejects(&parse(src), src, code);
 }
 
+#[test]
+fn old_struct_equality_uses_entry_fields_across_calls() {
+    ok(r#"
+        struct Pair { x: i64, y: bool }
+        struct State { data: Pair }
+        fn keep(inout p: Pair) ens p == old(p) {}
+        fn relay(inout state: State) ens old(state.data) == state.data {
+            keep(state.data);
+        }
+        fn flip(inout p: Pair) ens p != old(p) { p.y = !p.y; }
+    "#);
+    ok(r#"
+        struct Cell { x: i64 }
+        iface Keep { fn keep(inout self) -> i64 ens self == old(self); }
+        impl Keep for Cell {
+            fn keep(inout self) -> i64 ens old(self) == self { ret 0; }
+        }
+    "#);
+    rejects(
+        "struct P { x: i64 } fn f(inout p: P) ens p == old(p) { p.x = 1; }",
+        "E_POSTCOND_FAIL",
+    );
+    rejects(
+        "struct P { x: i64 } fn f(inout p: P) ens p != old(p) {}",
+        "E_POSTCOND_FAIL",
+    );
+    rejects(
+        "struct P { x: i64 } fn f(inout p: P) ens old(p) + 1 == 2 {}",
+        "E_OLD_POSITION",
+    );
+}
+
 const CONTAINERS: &str = r#"
 pub opaque struct RawBuf<T> { ptr: i64, cap: i64, init: i64 }
 inv init >= 0 && init <= cap && cap <= 268435456
@@ -453,7 +485,7 @@ fn projection_preconditions_and_element_facts() {
     app_ok(&format!("fn get(view s: Slice<i64>) {{}} fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); get(s); }}"));
     app_rejects(
         &format!(
-            "fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); vec_push(v, 2); }}"
+            "fn f() {FX} {{ let v = vec_new::<i64>(); let s = vec_as_slice(v); vec_push(v, 2); slice.len(s); }}"
         ),
         "E_ALIAS_CONFLICT",
     );
@@ -562,6 +594,52 @@ fn threads(body: &str) -> String {
 }
 
 const TFX: &str = "eff { thread, mem }";
+
+#[test]
+fn borrowed_handle_calls_preserve_a_live_owner() {
+    let file = "fn pass(own f: File@Open) -> File@Open { ret f; }";
+    let socket = "fn pass(own s: TcpStream@Open) -> TcpStream@Open { ret s; }";
+    rejects(
+        &format!(
+            "{file} fn f(own h: File@Open) -> i64 eff {{ fs }} {{ ret fs.seek(pass(h), 0, 0); }}"
+        ),
+        "E_RESOURCE_LEAK",
+    );
+    for op in ["poll_readable", "set_read_timeout", "set_write_timeout"] {
+        rejects(
+            &format!("{socket} fn f(own h: TcpStream@Open) -> i64 eff {{ net }} {{ ret net.{op}(pass(h), 0); }}"),
+            "E_RESOURCE_LEAK",
+        );
+    }
+    rejects(
+        "fn see(view r: FileResult) {} fn f() eff { fs } { see(fs.open(\"data\", 0, 0)); }",
+        "E_RESOURCE_LEAK",
+    );
+    ok(&format!("{file} fn f(own h: File@Open) -> i64 eff {{ fs }} {{ let moved = pass(h); let pos = fs.seek(moved, 0, 0); ret fs.close(moved); }}"));
+    ok(&format!(
+        "{socket} fn f(own h: TcpStream@Open) -> i64 eff {{ net }} {{ ret net.close(pass(h)); }}"
+    ));
+}
+
+#[test]
+fn linear_inout_does_not_transfer_ownership() {
+    rejects(
+        "fn f(inout h: File@Open) -> i64 eff { fs } { ret fs.close(h); }",
+        "E_VIEW_MOVE",
+    );
+    rejects(
+        "fn f(inout h: Thread@Running) -> Thread@Running { ret h; }",
+        "E_RETURN_VIEW",
+    );
+    rejects(
+        "fn f(inout h: Thread@Running) -> i64 eff { thread } { let t = h; ret thread.join(t); }",
+        "E_VIEW_MOVE",
+    );
+    rejects(
+        "struct Job { t: Thread@Running } drop Job(self) eff { thread } { let n = thread.join(self.t); } fn f(inout h: Thread@Running) -> Job { ret Job { t: h }; }",
+        "E_VIEW_MOVE",
+    );
+}
 
 #[test]
 fn threads_are_joined_exactly_once() {

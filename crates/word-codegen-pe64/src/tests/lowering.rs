@@ -863,6 +863,11 @@ fn test_malformed_runtime_intrinsics_fail_closed() {
         (IntrinsicKind::SyncWait, 2),
         (IntrinsicKind::SyncWakeOne, 1),
         (IntrinsicKind::FsOpen, 4),
+        (IntrinsicKind::OsArgc, 0),
+        (IntrinsicKind::OsArgv, 1),
+        (IntrinsicKind::MemTryAlloc, 1),
+        (IntrinsicKind::FsReadDir, 4),
+        (IntrinsicKind::FsStat, 4),
         (IntrinsicKind::NetSend, 3),
         (IntrinsicKind::ThreadJoin, 1),
         (IntrinsicKind::OsExit, 1),
@@ -876,6 +881,10 @@ fn test_malformed_runtime_intrinsics_fail_closed() {
     rejected(
         &intrinsic(IntrinsicKind::OsEnv, vec![ValueId(0); 2], Some(ValueId(1))),
         "OsEnv without a length result",
+    );
+    rejected(
+        &intrinsic(IntrinsicKind::OsArgv, vec![ValueId(0)], Some(ValueId(1))),
+        "OsArgv without a length result",
     );
     let dangling = one_block_module(
         vec![IrType::Ptr],
@@ -905,4 +914,87 @@ fn win64_float_spills_use_rsp_above_shadow_space() {
             0x44, 0x24, 48,
         ]
     );
+}
+
+#[test]
+fn isolated_runtime_calls_reject_invalid_inputs_and_limit_imports() {
+    use IntrinsicKind::*;
+    for (kind, args, symbol, result) in [
+        (OsCwd, &[0, 0][..], "GetCurrentDirectoryW", -1),
+        (TimeSleepMs, &[0], "Sleep", 0),
+        (FsSeek, &[0, 0, 3], "SetFilePointerEx", -87),
+        (FsRemoveFile, &[0, 4096], "DeleteFileW", -206),
+        (FsStat, &[0, 1, 0, 2], "GetFileAttributesExW", -87),
+        (FsReadDir, &[0, 4096, 0, 1], "FindClose", -206),
+        (NetSetReadTimeout, &[-1, -1], "setsockopt", -10022),
+        (NetSetWriteTimeout, &[-1, 2147483648], "setsockopt", -10022),
+        (NetPollReadable, &[-1, -1], "select", -10022),
+        (MemTryAlloc, &[268435457], "VirtualAlloc", 0),
+        (MemAlloc, &[0], "VirtualAlloc", 137),
+    ] {
+        let dst = ValueId(args.len() as u32);
+        let mut types = vec![IrType::I64; args.len()];
+        types.push(if matches!(kind, MemAlloc | MemTryAlloc) {
+            IrType::Ptr
+        } else {
+            IrType::I64
+        });
+        let mut insts: Vec<_> = args
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| Inst::ConstInt {
+                dst: ValueId(i as u32),
+                val,
+                ty: IrType::I64,
+            })
+            .collect();
+        insts.push(Inst::Intrinsic {
+            dst: Some(dst),
+            dst_len: None,
+            kind,
+            args: (0..dst.0).map(ValueId).collect(),
+        });
+        let mut module = one_block_module(types, insts);
+        module.used_intrinsics.insert(kind);
+        module.functions[0].blocks[0].term = Terminator::Return {
+            val: Some(dst),
+            len: None,
+        };
+        let (pe, plan) = live::capture(true, || compile_ir_to_pe64_bytes(&module).unwrap());
+        let plan = plan.unwrap();
+        let dll = if matches!(
+            kind,
+            NetSetReadTimeout | NetSetWriteTimeout | NetPollReadable
+        ) {
+            os::WS2_32
+        } else {
+            KERNEL32
+        };
+        assert!(
+            plan.imports.contains(&format!("{dll}!{symbol}")),
+            "{kind:?}"
+        );
+        let helper_exits = plan
+            .spans
+            .iter()
+            .filter(|s| s.kind == SpanKind::Helper)
+            .flat_map(|s| &s.relocations)
+            .any(|edge| edge.target == "KERNEL32.dll!ExitProcess");
+        assert_eq!(helper_exits, kind == MemAlloc);
+        let path = image_path();
+        fs::write(&path, pe).unwrap();
+        let asm = objdump::inspect(&path, "-d");
+        assert!(
+            !asm.contains("(bad)") && !asm.contains("<unknown>"),
+            "{asm}"
+        );
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert_eq!(
+                Command::new(&path).status().unwrap().code(),
+                Some(result),
+                "{kind:?}"
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
 }

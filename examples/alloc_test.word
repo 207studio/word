@@ -1,0 +1,71 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+fn append(inout xs: Vec<i64>, value: i64) -> Result<(), AllocError>
+    ens ret != Result::Ok(()) || xs.len == old(xs.len) + 1
+    ens ret == Result::Ok(()) || xs.len == old(xs.len)
+    eff { mem }
+{
+    xs.try_push(value)?;
+    ret Result::Ok(());
+}
+
+fn test_recover_capacity() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    match append(xs, 42) {
+        Result::Err(e) => { ret 1; }
+        Result::Ok(ok) => {}
+    }
+    match xs.try_reserve(33554433) {
+        Result::Err(e) => { if e != AllocError::CapacityOverflow { ret 2; } }
+        Result::Ok(ok) => { ret 3; }
+    }
+    if xs.len() != 1 || xs.get(0) != 42 { ret 4; }
+    match vec_try_reserve(xs, -1) {
+        Result::Err(e) => { if e != AllocError::CapacityOverflow { ret 5; } }
+        Result::Ok(ok) => { ret 6; }
+    }
+    if xs.try_reserve(4) != Result::Ok(()) { ret 7; }
+    if vec_try_push(xs, 43) != Result::Ok(()) { ret 8; }
+    if xs.len() != 2 || xs.get(0) != 42 || xs.get(1) != 43 { ret 9; }
+    ret 0;
+}
+
+fn test_recover_owned_strings() -> i64 eff { mem } {
+    let xs: Vec<String> = vec_new();
+    if xs.try_push(string_from_str("first")) != Result::Ok(()) { ret 1; }
+    if xs.try_push(string_from_str("second")) != Result::Ok(()) { ret 2; }
+    if xs.try_reserve(-1) != Result::Err(AllocError::CapacityOverflow) { ret 3; }
+    if xs.len() != 2 || !string_eq_bytes(xs.at(0), "first") || !string_eq_bytes(xs.at(1), "second") { ret 4; }
+    if vec_try_reserve(xs, 4) != Result::Ok(()) { ret 5; }
+    if vec_try_push(xs, string_from_str("third")) != Result::Ok(()) { ret 6; }
+    if xs.len() != 3 || !string_eq_bytes(xs.at(2), "third") { ret 7; }
+    if !string_eq_bytes(xs.at(0), "first") || !string_eq_bytes(xs.at(1), "second") { ret 8; }
+    ret 0;
+}
+
+fn test_move_only_growth() -> i64 eff { mem } {
+    let xs: Vec<String> = vec_new();
+    for i in 0..257 {
+        let s = string_new();
+        s.push_i64(i);
+        match xs.try_push(s) {
+            Result::Err(e) => { ret 1; }
+            Result::Ok(ok) => {}
+        }
+    }
+    if xs.len() != 257 { ret 2; }
+    for i in 0..257 {
+        let expected = string_new();
+        expected.push_i64(i);
+        if !string_eq(xs.at(i), expected) { ret 3; }
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_recover_capacity() != 0 { ret 1; }
+    if test_recover_owned_strings() != 0 { ret 2; }
+    ret test_move_only_growth();
+}

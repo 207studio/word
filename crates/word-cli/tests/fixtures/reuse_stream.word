@@ -1,0 +1,38 @@
+use std_net::*;
+use std_core::*;
+
+fn exchange(port: i64) -> Result<i64, i64> eff { net, mem } {
+    let client = stream_connect(2130706433, port)?;
+    let a = set_read_timeout(client, 2000)?;
+    let b = set_write_timeout(client, 2000)?;
+    let payloads: [u8; 8] = [65, 90, 65, 90, 65, 90, 65, 90];
+    let buf: [u8; 4] = [7; 4];
+    let data = slice.from_array(buf, 1, 2);
+    let empty = slice.from_array(buf, 1, 0);
+    for i in 0..8 {
+        let waiting = poll_readable(client, 0)?;
+        if waiting { ret Result::Err(90); }
+        let sent = stream_write_all(client, slice.from_array(payloads, i, 1))?;
+        let ready = poll_readable(client, 2000)?;
+        if sent != 1 || !ready { ret Result::Err(91); }
+        let previous = buf[1];
+        let zero = stream_read_into(client, empty)?;
+        if zero != 0 || buf[1] != previous { ret Result::Err(92); }
+        let got = stream_read_into(client, data)?;
+        if got != 1 || buf[1] != payloads[i] { ret Result::Err(93); }
+        if buf[0] != 7 || buf[2] != 7 || buf[3] != 7 { ret Result::Err(94); }
+    }
+    let closed = poll_readable(client, 2000)?;
+    if !closed { ret Result::Err(95); }
+    let eof = stream_read_into(client, data)?;
+    if eof != 0 || buf[1] != payloads[7] || buf[2] != 7 { ret Result::Err(96); }
+    let reset = set_read_timeout(client, 0)?;
+    ret Result::Ok(0);
+}
+
+fn main() -> i64 eff { net, mem, io } {
+    match exchange(42989) {
+        Result::Ok(status) => { ret status; }
+        Result::Err(e) => { io.println(e); ret 1; }
+    }
+}

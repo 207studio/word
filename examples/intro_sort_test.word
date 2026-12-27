@@ -1,0 +1,137 @@
+use std_core::*;
+use std_collections::*;
+
+fn ordered_signed(inout xs: Vec<i64>)
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    ens forall i in 0..xs.len - 1 => vec_at(xs, i) <= vec_at(xs, i + 1)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    xs.sort();
+}
+
+fn ordered_unsigned(inout xs: Vec<u64>)
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    ens forall i in 0..xs.len - 1 => vec_at(xs, i) <= vec_at(xs, i + 1)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    xs.sort();
+}
+
+fn test_cutoff() -> i64 eff { mem } {
+    for n in 0..19 {
+        let direct: Vec<i64> = vec_new();
+        let by: Vec<i64> = vec_new();
+        for i in 0..n {
+            direct.push(n - i);
+            by.push(n - i);
+        }
+        direct.sort();
+        by.sort_by(cmp_i64);
+        if direct.len() != n || by.len() != n { ret 1; }
+        for i in 0..n {
+            if direct[i] != i + 1 || by[i] != i + 1 { ret 2; }
+        }
+    }
+    ret 0;
+}
+
+fn test_distributions() -> i64 eff { mem } {
+    let ascending: Vec<i64> = vec_new();
+    let descending: Vec<i64> = vec_new();
+    let shuffled: Vec<i64> = vec_new();
+    let organ: Vec<i64> = vec_new();
+    let by: Vec<i64> = vec_new();
+    let equal: Vec<i64> = vec_new();
+    let repeated: Vec<i64> = vec_new();
+    for i in 0..4096 {
+        ascending.push(i);
+        descending.push(4095 - i);
+        shuffled.push((i * 1733) % 4096);
+        let key = i;
+        if i >= 2048 { key = 4095 - i; }
+        organ.push(key);
+        by.push(key);
+        equal.push(-9);
+        repeated.push(i % 8 - 4);
+    }
+    ascending.sort();
+    descending.sort();
+    shuffled.sort();
+    organ.sort();
+    by.sort_by(cmp_i64);
+    equal.sort();
+    repeated.sort();
+    if ascending.len() != 4096 || descending.len() != 4096 || shuffled.len() != 4096 { ret 1; }
+    if organ.len() != 4096 || by.len() != 4096 || equal.len() != 4096 || repeated.len() != 4096 { ret 2; }
+    for i in 0..4096 {
+        if ascending.get(i) != i || descending.get(i) != i || shuffled.get(i) != i { ret 3; }
+        if organ.get(i) != i / 2 || equal.get(i) != -9 || repeated.get(i) != i / 512 - 4 { ret 4; }
+        if by.get(i) != i / 2 { ret 7; }
+    }
+    ascending.sort_by(|a, b| cmp_i64(a, b));
+    repeated.sort_by(|a, b| cmp_i64(b, a));
+    if ascending.len() != 4096 || repeated.len() != 4096 { ret 5; }
+    for i in 0..4096 {
+        if ascending.get(i) != i || repeated.get(i) != 3 - i / 512 { ret 6; }
+    }
+    ret 0;
+}
+
+fn test_limits() -> i64 eff { mem } {
+    let signed: Vec<i64> = vec_new();
+    let unsigned: Vec<u64> = vec_new();
+    let small: [i64; 4] = [-9223372036854775808, -1, 0, 9223372036854775807];
+    let large: [u64; 4] = [0, 9223372036854775807, 9223372036854775808, 18446744073709551615];
+    for i in 0..128 {
+        signed.push(small[3 - i % 4]);
+        unsigned.push(large[3 - i % 4]);
+    }
+    ordered_signed(signed);
+    ordered_unsigned(unsigned);
+    if signed.len() != 128 || unsigned.len() != 128 { ret 1; }
+    for i in 0..128 {
+        if signed.get(i) != small[i / 32] { ret 2; }
+        if unsigned.get(i) != large[i / 32] { ret 3; }
+    }
+    unsigned.sort_by(|a, b| cmp_u64(b, a));
+    if unsigned.len() != 128 { ret 4; }
+    for i in 0..128 {
+        if unsigned[i] != large[3 - i / 32] { ret 5; }
+    }
+    ret 0;
+}
+
+struct Entry {
+    key: i64,
+    payload: String
+}
+
+fn test_owned_comparator() -> i64 eff { mem } {
+    let xs: Vec<Entry> = vec_new();
+    for i in 0..257 {
+        let key = (i * 79) % 257;
+        let text = string_new();
+        text.push_i64(key);
+        xs.push(Entry { key: key, payload: text });
+    }
+    xs.sort_by(|a, b| Ordering::Greater);
+    xs.sort_by(|a, b| cmp_i64(b.key, a.key));
+    if xs.len() != 257 { ret 1; }
+    for i in 0..257 {
+        let expected = string_new();
+        expected.push_i64(256 - i);
+        let view item = xs.at(i);
+        if item.key != 256 - i { ret 2; }
+        if item.payload.eq_bytes(string_as_slice(expected)) == false { ret 3; }
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_distributions() != 0 { ret 1; }
+    if test_limits() != 0 { ret 2; }
+    if test_cutoff() != 0 { ret 3; }
+    ret test_owned_comparator();
+}

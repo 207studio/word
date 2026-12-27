@@ -26,7 +26,20 @@ pub(crate) fn fn_ret_ty(layouts: &TypeLayouts, f: &FnDecl) -> Result<IrRetTy, St
 fn is_ext_intrinsic(callee: &str) -> bool {
     matches!(
         callee,
-        "mem.size_of"
+        "io.stdin"
+            | "io.read"
+            | "io.read_line"
+            | "time.sleep_ms"
+            | "os.cwd"
+            | "fs.stat"
+            | "fs.read_dir"
+            | "fs.remove_file"
+            | "fs.seek"
+            | "net.set_read_timeout"
+            | "net.set_write_timeout"
+            | "net.poll_readable"
+            | "mem.try_alloc"
+            | "mem.size_of"
             | "mem.take"
             | "mem.copy"
             | "mem.put"
@@ -437,6 +450,68 @@ impl<'a> FnLowerCtx<'a> {
         self.emit_const_int(0, IrType::Unit)
     }
 
+    fn stdin_read(&mut self, ptr: ValueId, len: ValueId, line: bool) -> Result<ValueId, String> {
+        use word_ir::MemWidth;
+        let zero = self.emit_const_int(0, IrType::I64);
+        if !line {
+            return self.intrinsic_value(IntrinsicKind::FsRead, vec![zero, ptr, len]);
+        }
+        let one = self.emit_const_int(1, IrType::I64);
+        let (check, cursor) = self.new_block_with_params(&[IrType::I64]);
+        let read = self.new_block();
+        let advance = self.new_block();
+        let stop = self.new_block();
+        let (done, result) = self.new_block_with_params(&[IrType::I64]);
+        self.terminate(Terminator::Jump {
+            target: check,
+            args: vec![zero],
+        });
+        self.switch_to(check);
+        let pos = cursor[0];
+        let room = self.emit_binop(IrBinOp::Lt, pos, len, IrType::Bool);
+        self.terminate(Terminator::Branch {
+            cond: room,
+            then_bb: read,
+            then_args: vec![],
+            else_bb: done,
+            else_args: vec![pos],
+        });
+        self.switch_to(read);
+        let at = self.offset_ptr_scaled(ptr, pos, 1);
+        let n = self.intrinsic_value(IntrinsicKind::FsRead, vec![zero, at, one])?;
+        let got = self.emit_binop(IrBinOp::Eq, n, one, IrType::Bool);
+        self.terminate(Terminator::Branch {
+            cond: got,
+            then_bb: advance,
+            then_args: vec![],
+            else_bb: stop,
+            else_args: vec![],
+        });
+        self.switch_to(stop);
+        let empty = self.emit_binop(IrBinOp::Eq, pos, zero, IrType::Bool);
+        self.terminate(Terminator::Branch {
+            cond: empty,
+            then_bb: done,
+            then_args: vec![n],
+            else_bb: done,
+            else_args: vec![pos],
+        });
+        self.switch_to(advance);
+        let byte = self.emit_load(at, 0, MemWidth::U8, IrType::U8);
+        let lf = self.emit_const_int(10, IrType::U8);
+        let end = self.emit_binop(IrBinOp::Eq, byte, lf, IrType::Bool);
+        let next = self.emit_binop(IrBinOp::Add, pos, one, IrType::I64);
+        self.terminate(Terminator::Branch {
+            cond: end,
+            then_bb: done,
+            then_args: vec![next],
+            else_bb: check,
+            else_args: vec![next],
+        });
+        self.switch_to(done);
+        Ok(result[0])
+    }
+
     pub(crate) fn lower_ext_call(
         &mut self,
         full_expr: &Expr,
@@ -457,6 +532,66 @@ impl<'a> FnLowerCtx<'a> {
             return Ok(None);
         };
         let value = match (callee, args) {
+            ("io.stdin", []) => self.emit_const_int(0, IrType::I64),
+            ("io.read" | "io.read_line", [out] | [_, out]) => {
+                if let [handle, _] = args {
+                    self.lower_i64(handle)?;
+                }
+                let (ptr, len) = self.lower_slice_expr(out)?;
+                self.stdin_read(ptr, len, callee == "io.read_line")?
+            }
+            ("time.sleep_ms", [millis]) => {
+                let ms = self.lower_i64(millis)?;
+                self.intrinsic_value(IntrinsicKind::TimeSleepMs, vec![ms])?
+            }
+            ("os.cwd", [out]) => {
+                let (ptr, len) = self.lower_slice_expr(out)?;
+                self.intrinsic_value(IntrinsicKind::OsCwd, vec![ptr, len])?
+            }
+            ("fs.read_dir" | "fs.stat", [path, out]) => {
+                let (p, n) = self.lower_slice_expr(path)?;
+                let (buf, len) = self.lower_slice_expr(out)?;
+                let kind = if callee == "fs.stat" {
+                    IntrinsicKind::FsStat
+                } else {
+                    IntrinsicKind::FsReadDir
+                };
+                self.intrinsic_value(kind, vec![p, n, buf, len])?
+            }
+            ("fs.remove_file", [path]) => {
+                let (p, n) = self.lower_slice_expr(path)?;
+                self.intrinsic_value(IntrinsicKind::FsRemoveFile, vec![p, n])?
+            }
+            ("fs.seek", [file, offset, origin]) => {
+                let fd = self.lower_i64(file)?;
+                let pos = self.lower_i64(offset)?;
+                let from = self.lower_i64(origin)?;
+                self.intrinsic_value(IntrinsicKind::FsSeek, vec![fd, pos, from])?
+            }
+            (
+                "net.set_read_timeout" | "net.set_write_timeout" | "net.poll_readable",
+                [stream, timeout],
+            ) => {
+                let fd = self.lower_i64(stream)?;
+                let ms = self.lower_i64(timeout)?;
+                let kind = match callee {
+                    "net.set_read_timeout" => IntrinsicKind::NetSetReadTimeout,
+                    "net.set_write_timeout" => IntrinsicKind::NetSetWriteTimeout,
+                    _ => IntrinsicKind::NetPollReadable,
+                };
+                self.intrinsic_value(kind, vec![fd, ms])?
+            }
+            ("mem.try_alloc", [size]) => {
+                let size = self.lower_i64(size)?;
+                self.emit_intrinsic(
+                    IntrinsicKind::MemTryAlloc,
+                    vec![size],
+                    Some(IrType::Ptr),
+                    None,
+                )
+                .0
+                .unwrap()
+            }
             ("mem.size_of", []) => {
                 let ty = self.checked_mem_type(callee, type_args)?;
                 let size = self.mod_ctx.layouts.size_of_type(&ty)?;

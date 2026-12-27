@@ -1623,6 +1623,32 @@ fn emit_skips_unselected_growth_but_check_reports_its_chain() {
 }
 
 #[test]
+fn size_queries_keep_nested_layouts_and_only_value_uses_reach_cleanup() {
+    let src = "
+        struct Owned<T> { n: T }
+        drop Owned<T>(self) { destroy(); }
+        fn destroy() { rt.trap(); }
+        struct Wrap<T> { items: [T; 2] }
+        fn size<T>() -> i64 { ret mem.size_of::<T>(); }
+        fn query() -> i64 { ret size::<Wrap<Owned<i64>>>(); }
+        fn use_value() { make(); }
+        fn make() { let w = Wrap { items: [Owned { n: 1 }, Owned { n: 2 }] }; }
+    ";
+    let layout = emit(src, &["query"]);
+    assert_eq!(
+        struct_names(&layout.program),
+        ["Owned__i64", "Wrap__Owned__i64"]
+    );
+    assert!(layout.program.drops.is_empty());
+    assert!(!fn_names(&layout.program).contains(&"destroy"));
+    let mixed = emit(src, &["query", "use_value"]);
+    assert_eq!(mixed.program.drops.len(), 1);
+    assert_eq!(mixed.reason["destroy"], "drop Owned__i64");
+    assert_eq!(mixed.reason["type Wrap__Owned__i64"], "make");
+    assert_eq!(mono(src).drops.len(), 1);
+}
+
+#[test]
 fn emit_reaches_nested_destructors_threads_and_only_called_imports() {
     let src = r#"
         extern "C" { fn used(n: i64) -> i64; fn spare() -> i64; }

@@ -43,6 +43,10 @@ static const int64_t word_ui_core__MOD_CMD = INT64_C(8);
 static const int64_t word_ui_core__MAX_COORD = INT64_C(1000000);
 static const int64_t word_ui_core__MAX_INSET = INT64_C(100000);
 
+typedef struct std_core__Rng {
+    uint64_t state;
+} std_core__Rng;
+
 typedef struct word_ui_core__Rect {
     int64_t x;
     int64_t y;
@@ -268,6 +272,9 @@ bool std_core__bytes_eq(word_slice_t a, word_slice_t b);
 int64_t std_core__bytes_find(word_slice_t hay, uint8_t b);
 int64_t std_core__hash_bytes(word_slice_t s);
 int64_t std_core__hash_i64(int64_t x);
+std_core__Rng* std_core__rng_new(std_core__Rng* _out, uint64_t seed);
+uint64_t std_core__rng_next_u64(std_core__Rng* rng);
+uint64_t std_core__Rng__m_next_u64(std_core__Rng* self);
 std_core__Option__i64* std_core__parse_i64(std_core__Option__i64* _out, word_slice_t s);
 int64_t word_ui_core__clamp_i64(int64_t x, int64_t lo, int64_t hi);
 word_ui_core__SafeArea* word_ui_core__default_safe_area(word_ui_core__SafeArea* _out, int64_t platform);

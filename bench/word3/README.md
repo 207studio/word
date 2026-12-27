@@ -117,6 +117,8 @@ python3 bench/word3_metrics.py check libraries --wordc "$W" --out "$OUT"
 
 The library check pins the SHA-256 digests of both the `std-alloc` manifest and its source. The Stage 9.7 source differs from `988c18707b6d073001c308bc934530b18a90ad07` only by `tablebuf_val_mut` and a call in `verify_instances`. The mutable projection uses the same index precondition, entry width and value offset as `tablebuf_val`. The manifest is unchanged. The workspace audit still requires `std-alloc` to be the sole owner of the `raw_mem` seal.
 
+Stage 9.9 updates the source pin for `AllocError`, `rawbuf_try_reserve`, `rawbuf_try_push`, `rawbuf_swap` and their verification instances. Fallible growth first requests a new block and moves only initialized elements on success. Failure keeps the original block, capacity and length. Swap moves two elements at distinct initialized indices without growing the buffer. The manifest pin and sole seal are unchanged. The Windows library matrix now requires `std-os` for argument, environment and working-directory access.
+
 ## Stage 7 checks
 
 ```bash

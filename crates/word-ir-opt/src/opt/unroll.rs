@@ -229,7 +229,7 @@ fn rename_uses(block: &mut BasicBlock, rename: &BTreeMap<ValueId, ValueId>) {
     super::rewrite_term_uses(&mut block.term, rename);
 }
 
-fn apply(func: &mut IrFunc, batch: Batch) {
+fn apply(func: &mut IrFunc, batch: Batch, constants: &Constants) {
     let Batch {
         pre,
         header,
@@ -288,6 +288,7 @@ fn apply(func: &mut IrFunc, batch: Batch) {
     let Terminator::Jump { args, .. } = &body.term else {
         unreachable!()
     };
+    let mut increments = Vec::new();
     for lane in 1..=lanes {
         for (&(old, _), &current) in func.blocks[header].params.iter().zip(&state) {
             rename.insert(old, current);
@@ -315,9 +316,26 @@ fn apply(func: &mut IrFunc, batch: Batch) {
                     rhs: stride,
                 };
             }
+            if let Inst::BinOp {
+                dst,
+                op: IrBinOp::WrappingAdd,
+                rhs,
+                ..
+            } = src
+            {
+                if lane < lanes && args.contains(dst) && constants.contains_key(rhs) {
+                    increments.push((expanded.insts.len(), rename[dst]));
+                }
+            }
             expanded.insts.push(copy);
         }
         state = args.iter().map(|v| *rename.get(v).unwrap_or(v)).collect();
+    }
+    for (index, dst) in increments.into_iter().rev() {
+        let rest = &mut expanded.insts[index..];
+        if let Some(gap) = rest[1..].iter().position(|i| i.uses().contains(&dst)) {
+            rest[..=gap].rotate_left(1);
+        }
     }
     expanded.term = Terminator::Jump {
         target: head.id,
@@ -345,7 +363,7 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
             }
             let values = constants.get_or_insert_with(|| collect_consts(func));
             if let Some(batch) = analyze(func, cfg, header, values) {
-                apply(func, batch);
+                apply(func, batch, values);
                 changed = true;
             }
         }

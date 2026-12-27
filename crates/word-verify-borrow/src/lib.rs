@@ -72,6 +72,11 @@ impl State {
             };
             let a = Rc::make_mut(a);
             a.prov = prov;
+            if a.writeback != b.writeback {
+                if let Some((_, path)) = &mut a.writeback {
+                    *path = portable(path);
+                }
+            }
             a.borrows(b);
             a.owner &= b.owner;
             a.sweep |= b.sweep;
@@ -126,6 +131,16 @@ impl State {
         Rc::make_mut(&mut self.vars[i].1)
     }
 
+    fn write_back(&mut self, mut i: usize) {
+        while let Some((root, rel)) = self.vars[i].1.writeback.clone() {
+            let value = self.vars[i].1.clone();
+            let dst = self.var(root);
+            write(&mut dst.prov, &rel, &value.prov, is_exact(&rel));
+            dst.borrows(&value);
+            i = root;
+        }
+    }
+
     fn push(&mut self, name: &str, v: Val) {
         self.vars.push((name.into(), Rc::new(v)));
     }
@@ -143,12 +158,20 @@ impl State {
             if let Some(peers) = self.aliases.get(&cur).cloned() {
                 for p in peers {
                     if seen.insert(p.clone()) {
-                        if let Some(i) = self.find(&p) {
+                        let mut at = self.find(&p);
+                        let mut path = rel.map(str::to_owned);
+                        while let Some(i) = at {
                             let peer = self.var(i);
                             peer.borrows(val);
-                            if let Some(rel) = rel {
+                            if let Some(rel) = &path {
                                 write(&mut peer.prov, rel, &val.prov, false);
                             }
+                            at = peer.writeback.as_ref().map(|(root, prefix)| {
+                                if let Some(rel) = &mut path {
+                                    rel.insert_str(0, prefix);
+                                }
+                                *root
+                            });
                         }
                         queue.push(p);
                     }
@@ -1138,14 +1161,6 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn drop_from(&mut self, depth: usize, span: Span) {
         for i in (depth..self.st.vars.len()).rev() {
             let (name, v) = &self.st.vars[i];
-            if let Some((root, rel)) = &v.writeback {
-                let value = v.clone();
-                let path = rel.clone();
-                let dst = self.st.var(*root);
-                write(&mut dst.prov, &path, &value.prov, is_exact(&path));
-                dst.borrows(&value);
-                continue;
-            }
             if v.owns && !v.prov.is_empty() {
                 if let Some(ty) = v.ty.clone() {
                     let what = if name.is_empty() {

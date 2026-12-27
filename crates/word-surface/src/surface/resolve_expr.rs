@@ -47,6 +47,35 @@ impl SurfaceResolver {
         }
     }
 
+    pub(super) fn vec_accessor(
+        &self,
+        ty: Option<&Type>,
+        method: &str,
+        caller: &str,
+        span: Span,
+    ) -> Result<Option<String>, String> {
+        let Some(owner @ Type::Generic { name, args }) = ty else {
+            return Ok(None);
+        };
+        if args.len() != 1
+            || !matches!(name.as_str(), "Vec" | "std_collections__Vec")
+            || !self
+                .structs
+                .get(name)
+                .is_some_and(|s| s.crate_name == "std-collections")
+        {
+            return Ok(None);
+        }
+        let callee = self.lookup_method(Some(owner), method, caller, span)?;
+        Ok(callee.filter(|callee| {
+            self.fn_sigs.get(callee).is_some_and(|sig| {
+                sig.crate_name == "std-collections"
+                    && sig.is_pub
+                    && matches!(sig.param_tys.first(), Some(Type::Generic { name: receiver, .. }) if receiver == name)
+            })
+        }))
+    }
+
     pub(super) fn resolve_expr(
         &self,
         expr: &mut Expr,
@@ -103,7 +132,33 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                self.resolve_call(callee, args, type_args, expected, &site)?;
+                if let Some((name, method)) =
+                    super::receiver_or_intrinsic(callee).filter(|(name, _)| env.contains_key(name))
+                {
+                    let mut receiver = Box::new(Expr {
+                        kind: ExprKind::Var(name.into()),
+                        span,
+                    });
+                    expr.kind = self.resolve_method_call(
+                        &mut receiver,
+                        method,
+                        args,
+                        type_args,
+                        expected,
+                        &site,
+                    )?;
+                    return Ok(());
+                }
+                let proof = (!env.proof
+                    && !env.contains_key(callee)
+                    && (callee == "assert"
+                        || self.fn_sigs.get(callee).is_some_and(|sig| sig.is_lemma)))
+                .then(|| env.in_proof());
+                let call = CallSite {
+                    env: proof.as_ref().unwrap_or(env),
+                    ..site
+                };
+                self.resolve_call(callee, args, type_args, expected, &call)?;
                 if matches!(callee.as_str(), "io.print" | "io.println" | "io.write") {
                     self.lower_print_string(args, env);
                 }
@@ -211,6 +266,18 @@ impl SurfaceResolver {
             ExprKind::Index(l, r) => {
                 self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
                 self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
+                let ty = self.infer_expr_ty(l, env);
+                if let Some(get) = self.vec_accessor(ty.as_ref(), "get", crate_name, span)? {
+                    expr.kind = ExprKind::Call {
+                        callee: if env.proof {
+                            "std_collections__vec_at".into()
+                        } else {
+                            get
+                        },
+                        args: vec![super::take_expr(l), super::take_expr(r)],
+                        type_args: Vec::new(),
+                    };
+                }
             }
             ExprKind::UnOp(_, inner)
             | ExprKind::Cast(inner, _)

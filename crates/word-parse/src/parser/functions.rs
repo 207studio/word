@@ -31,9 +31,9 @@ impl Parser {
         let fn_tok = self.expect(TokenKind::Fn)?;
         let (name, nspan) = self.expect_ident()?;
         reject_reserved_ident(&name, nspan)?;
-        let (type_params, type_bounds) = self.parse_type_params_with_bounds()?;
-        self.type_params = type_params.clone();
-        let params = self.parse_params()?;
+        let mut generics = self.parse_type_params_with_bounds()?;
+        let params = self.parse_params(Some(&mut generics))?;
+        let (type_params, type_bounds) = generics;
         let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
         let mut f = self.parse_fn_tail(FnHead {
             is_pub,
@@ -49,7 +49,13 @@ impl Parser {
         Ok(f)
     }
 
-    fn parse_params(&mut self) -> Result<Vec<Param>, String> {
+    fn parse_params(
+        &mut self,
+        mut generics: Option<&mut BoundedTypeParams>,
+    ) -> Result<Vec<Param>, String> {
+        if let Some((names, _)) = &generics {
+            self.type_params.clone_from(names);
+        }
         self.expect(TokenKind::LParen)?;
         let mut params = Vec::new();
         while self.peek().kind != TokenKind::RParen {
@@ -69,7 +75,18 @@ impl Parser {
                 (copy_type(self_ty), None)
             } else {
                 self.expect(TokenKind::Colon)?;
-                self.parse_type_with_opt_refinement(Subject::Param(()))?
+                if let (TokenKind::Fn, Some((names, bounds))) =
+                    (&self.peek().kind, generics.as_deref_mut())
+                {
+                    let span = self.advance().span;
+                    let bound = self.parse_callable_bound(CallableKind::Fn, span)?;
+                    let name = format!("$callback{}", params.len());
+                    names.push(name.clone());
+                    bounds.push((name.clone(), vec![bound]));
+                    (Type::TypeParam(name), None)
+                } else {
+                    self.parse_type_with_opt_refinement(Subject::Param(()))?
+                }
             };
             let eff_own = if ty.is_linear() && ownership == Ownership::Copy {
                 Ownership::Own
@@ -222,7 +239,7 @@ impl Parser {
             let mspan = self.expect(TokenKind::Fn)?.span;
             let (mname, mnspan) = self.expect_member_ident()?;
             reject_reserved_ident(&mname, mnspan)?;
-            let params = self.parse_params()?;
+            let params = self.parse_params(None)?;
             let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(false)?;
             let mut effects = Vec::new();
             let mut requires = Vec::new();
@@ -330,8 +347,9 @@ impl Parser {
             }
             let mut combined_bounds = impl_type_bounds.clone();
             combined_bounds.extend(fn_type_bounds);
-            self.type_params = combined_tps.clone();
-            let params = self.parse_params()?;
+            let mut generics = (combined_tps, combined_bounds);
+            let params = self.parse_params(Some(&mut generics))?;
+            let (combined_tps, combined_bounds) = generics;
             let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(true)?;
             let target_mangle = mangle_impl_target(&target_ty, &target_base, &impl_type_params);
             let mangled = if let Some((ref iname, ref iargs)) = iface_header {
@@ -457,7 +475,7 @@ impl Parser {
                 span.line, span.col, name
             ));
         }
-        let params = self.parse_params()?;
+        let params = self.parse_params(None)?;
         let (ret_ownership, ret_ty, ret_refinement) = self.parse_return_type(allow_body)?;
         if ret_ownership != Ownership::Copy {
             self.record_failure(span);

@@ -503,6 +503,18 @@ fn main() -> i64 eff { io, ffi } {
 }
 
 #[test]
+fn clock_scales_large_counters_by_the_reported_frequency() {
+    let prog = parse("fn main() -> i64 eff { clock, io } { io.println(clock.now_ns()); ret 0; }");
+    let pe = compile_to_pe64_bytes(&prog).unwrap();
+    if let Some((outcomes, err)) = execute(&[("clock.exe".into(), pe)]) {
+        let got = &outcomes[0];
+        assert_eq!(got.status, "0", "{err}");
+        assert_eq!(got.code, "0");
+        assert_eq!(got.stdout, b"34489520040213211\n");
+    }
+}
+
+#[test]
 fn executed_images_match_interpreter() {
     let hosts = hosts();
     let mut images = Vec::new();
@@ -642,6 +654,22 @@ fn check_ir_execution(module: &word_ir::IrModule, code: i64) {
     assert_eq!(out[0].status, "0", "{stderr}");
     assert_eq!(out[0].code, code.to_string());
     assert_eq!(out[0].stdout, expected.stdout);
+}
+
+#[path = "../../word-codegen-x64/tests/fixtures/popcount.rs"]
+mod popcount;
+
+#[test]
+fn popcount_preserves_live_inputs() {
+    let pe = compile_ir_to_pe64_bytes(&popcount::module()).unwrap();
+    let baseline = popcount::without_popcnt(&pe);
+    let images = [("count.exe".into(), pe), ("baseline.exe".into(), baseline)];
+    if let Some((outcomes, stderr)) = execute(&images) {
+        for out in outcomes {
+            assert_eq!(out.status, "0", "{stderr}");
+            assert_eq!(out.code, "42");
+        }
+    }
 }
 
 #[test]
@@ -1134,8 +1162,8 @@ fn disassembly_uses_sse2_and_unsigned_forms() {
 fn unsupported_intrinsics_still_fail_closed_with_externs() {
     let err = compile_to_pe64_bytes(&parse(
         r#"extern "C" fn abs(v: i32) -> i32;
-           fn main() -> i64 eff { ffi, os } { ret (abs(-1) as i64) + os.argc(); }"#,
+           fn main() -> i64 eff { ffi, os } { ret (abs(-1) as i64) + os.syscall6(39, 0, 0, 0, 0, 0, 0); }"#,
     ))
-    .expect_err("os.argc is not available on PE32+");
-    assert!(err.contains("os.argc"), "{err}");
+    .expect_err("os.syscall6 is not available on PE32+");
+    assert!(err.contains("os.syscall6"), "{err}");
 }

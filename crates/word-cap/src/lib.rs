@@ -227,13 +227,13 @@ pub fn intrinsic_required_effects(callee: &str) -> &'static [&'static str] {
     }
     match callee {
         "io.println" | "io.print" | "io.write_str" | "io.write_slice" | "io.write"
-        | "io.print_i64" => &["io"],
-        "clock.now_ns" => &["clock"],
+        | "io.print_i64" | "io.stdin" | "io.read" | "io.read_line" => &["io"],
+        "clock.now_ns" | "time.sleep_ms" => &["clock"],
         "mem.alloc" | "mem.free" | "slice.from_buf" | "slice.store_u8" | "slice.store_i64"
         | "slice.set" => &["mem"],
         "mem.size_of" | "rt.trap" => &[],
-        "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put" | "mem.slice"
-        | "mem.move_bytes" => &["mem", "raw_mem"],
+        "mem.try_alloc" | "mem.realloc" | "mem.take" | "mem.copy" | "mem.place" | "mem.put"
+        | "mem.slice" | "mem.move_bytes" => &["mem", "raw_mem"],
         "os.syscall6" => &["os", "raw_mem"],
         "fs.read" => &["fs", "mem"],
         "net.recv" => &["net", "mem"],

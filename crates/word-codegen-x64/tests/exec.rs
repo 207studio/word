@@ -92,6 +92,36 @@ fn run_elf(exe: &[u8]) -> Option<(i32, Vec<u8>)> {
     Some((out.status.code()?, out.stdout))
 }
 
+#[path = "fixtures/popcount.rs"]
+mod popcount;
+
+#[test]
+fn popcount_preserves_live_inputs() {
+    let module = popcount::module();
+    let elf = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    let baseline = popcount::without_popcnt(&elf);
+    let object = CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap();
+    let raw = CodegenX64::compile_ir_to_baremetal_bytes(&module).unwrap();
+    for image in [object, raw] {
+        assert!(!image.windows(2).any(|w| w == [0x0f, 0xb8]));
+        assert!(image.windows(4).any(|w| w == [0x48, 0xc1, 0xe8, 56]));
+    }
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(run_elf(&elf), Some((42, Vec::new())));
+        assert_eq!(run_elf(&baseline), Some((42, Vec::new())));
+    }
+}
+
+#[test]
+fn strided_loads_preserve_the_accumulator_and_live_indices() {
+    let module = module_of(include_str!("fixtures/strided.word"));
+    assert_eq!(interpret_entry(&module).unwrap().ret, InterpVal::Scalar(42));
+    let elf = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        assert_eq!(run_elf(&elf), Some((42, Vec::new())));
+    }
+}
+
 #[test]
 fn packed_slice_loops_match_scalar_ir() {
     let module = module_of(include_str!("fixtures/packed.word"));

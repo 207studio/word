@@ -139,13 +139,13 @@ impl<'a> UnitCx<'_, 'a> {
                         if let ExprKind::Var(vname) = &pexpr.kind {
                             if let Some((rname, own, status)) = st.linear_state.get(vname).cloned()
                             {
-                                if own == Ownership::View {
+                                if own != Ownership::Own {
                                     self.emit_fn_diag(
                                         f,
                                         "E_VIEW_MOVE",
                                         &pexpr.span,
                                         format!(
-                                            "cannot move `view` linear value '{}' into `{}::{}`",
+                                            "cannot move borrowed linear value '{}' into `{}::{}`",
                                             vname, enum_name, variant
                                         ),
                                         Some(format!("own {}", vname)),

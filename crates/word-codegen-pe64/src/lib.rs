@@ -25,6 +25,7 @@ const R12: Reg = Reg::new(12);
 const ABI_ARG_REGS: [Reg; 4] = [RCX, RDX, R8, R9];
 
 const KERNEL32: &str = "KERNEL32.dll";
+const SHELL32: &str = "SHELL32.dll";
 const MSVCRT: &str = "msvcrt.dll";
 const NTDLL: &str = "ntdll.dll";
 const RTL_WAIT: &str = "RtlWaitOnAddress";
@@ -44,6 +45,7 @@ enum CallTarget {
     WinWriteln,
     PrintI64,
     WinAlloc,
+    WinTryAlloc,
     WinRealloc,
     WinFree,
     WinQpc,
@@ -55,6 +57,15 @@ enum CallTarget {
     FsRead,
     FsWrite,
     FsClose,
+    FsSeek,
+    FsRemoveFile,
+    FsStat,
+    FsReadDir,
+    Cwd,
+    SleepMs,
+    NetSetReadTimeout,
+    NetSetWriteTimeout,
+    NetPollReadable,
     NetListen,
     NetAccept,
     NetConnect,
@@ -65,6 +76,7 @@ enum CallTarget {
     ThreadStart,
     ThreadJoin,
     Env,
+    Popcount,
 }
 
 impl CallTarget {
@@ -80,11 +92,10 @@ impl CallTarget {
         match self {
             WinWriteln | PrintI64 => &[WinWrite],
             WinRealloc => &[WinAlloc, WinFree],
-            FsOpen => &[LastError],
-            FsRead | FsWrite | FsClose => &[FdHandle, LastError],
-            NetListen | NetAccept | NetConnect | NetSend | NetRecv | NetClose => {
-                &[WsaError, NetStartup]
-            }
+            FsOpen | FsRemoveFile | FsStat | FsReadDir => &[LastError],
+            FsRead | FsWrite | FsClose | FsSeek => &[FdHandle, LastError],
+            NetListen | NetAccept | NetConnect | NetSend | NetRecv | NetClose
+            | NetSetReadTimeout | NetSetWriteTimeout | NetPollReadable => &[WsaError, NetStartup],
             ThreadSpawn => &[LastError, ThreadStart],
             _ => &[],
         }
@@ -94,6 +105,8 @@ impl CallTarget {
 #[derive(Default)]
 struct RuntimeNeeds {
     helpers: BTreeSet<CallTarget>,
+    argc: bool,
+    argv: bool,
     uses_crt: bool,
 }
 
@@ -117,6 +130,10 @@ impl RuntimeNeeds {
             .flat_map(|b| &b.insts)
         {
             match inst {
+                Inst::UnOp {
+                    op: word_ir::IrUnOp::Popcount,
+                    ..
+                } => needs.require(CallTarget::Popcount),
                 Inst::ExternCall { name, .. } => {
                     if name.is_empty() || name.contains('\0') {
                         return Err(format!(
@@ -131,6 +148,14 @@ impl RuntimeNeeds {
                         (IoPrintI64, 1 | 2) | (IoWrite | IoPrintln, 1) => CallTarget::PrintI64,
                         (IoPrintln, 2) => CallTarget::WinWriteln,
                         (IoWriteStr | IoWriteFloat, 2) | (IoWrite, 2 | 3) => CallTarget::WinWrite,
+                        (OsArgc, 0) => {
+                            needs.argc = true;
+                            continue;
+                        }
+                        (OsArgv, 1) => {
+                            needs.argv = true;
+                            continue;
+                        }
                         (MemAlloc, 1) => CallTarget::WinAlloc,
                         (MemRealloc, 3) => CallTarget::WinRealloc,
                         (MemFree, 2) => CallTarget::WinFree,
@@ -160,8 +185,6 @@ fn align_up_u32(val: u32, align: u32) -> Result<u32, String> {
 
 fn forbidden_pe64_intrinsic(kind: IntrinsicKind) -> Option<(&'static str, &'static str)> {
     match kind {
-        IntrinsicKind::OsArgc => Some(("Linux/POSIX-only intrinsic", "os.argc")),
-        IntrinsicKind::OsArgv => Some(("Linux/POSIX-only intrinsic", "os.argv")),
         IntrinsicKind::OsExecSh => Some(("Linux/POSIX-only intrinsic", "os.exec_sh")),
         IntrinsicKind::OsSyscall6 => Some(("Linux-only intrinsic", "os.syscall6")),
         IntrinsicKind::HwOut => Some(("bare-metal hardware intrinsic", "hw.out")),
@@ -200,6 +223,8 @@ struct CodegenPe64 {
     externs: BTreeMap<String, IrExtern>,
     bss_fixups: Vec<(usize, u32)>,
     bss_size: u32,
+    popcount_offset: u32,
+    args_offset: u32,
     targets: BTreeMap<CallTarget, usize>,
     call_fixups: Vec<(usize, CallTarget)>,
     uses_crt: bool,
@@ -217,6 +242,12 @@ impl Encode for CodegenPe64 {
 impl Integer for CodegenPe64 {
     const REG_DST_IN_RM: bool = true;
     const BRANCHLESS_SAT_SUB: bool = false;
+}
+
+impl Scalar for CodegenPe64 {
+    fn emit_popcount(&mut self) {
+        self.emit_call_target(CallTarget::Popcount);
+    }
 }
 
 impl CodegenPe64 {
@@ -241,6 +272,8 @@ impl CodegenPe64 {
                 .collect(),
             bss_fixups: Vec::new(),
             bss_size: 0,
+            popcount_offset: 0,
+            args_offset: 0,
             targets: BTreeMap::new(),
             call_fixups: Vec::new(),
             uses_crt: false,
@@ -265,8 +298,20 @@ impl CodegenPe64 {
         let mut cg = Self::new(module);
         cg.uses_crt = needs.uses_crt;
 
+        if needs.helpers.contains(&CallTarget::Popcount) {
+            cg.popcount_offset = cg.bss_reserve(4);
+            let pos = cg.emit_popcount_probe(0);
+            cg.bss_fixups.push((pos, cg.popcount_offset));
+        }
         cg.emit(&[0x48, 0x83, 0xe4, 0xf0]);
-        cg.emit_alu(Alu::Sub, RSP, Operand::Imm(32));
+        cg.emit_alu(
+            Alu::Sub,
+            RSP,
+            Operand::Imm(if needs.argv { 64 } else { 32 }),
+        );
+        if needs.argc || needs.argv {
+            cg.emit_args_init(needs.argv);
+        }
         cg.emit_call_target(CallTarget::Func(entry_id));
         if cg.uses_crt {
             cg.emit(&[0x89, 0xc3]);
@@ -317,7 +362,7 @@ impl CodegenPe64 {
 
     fn imports(&self) -> Vec<DllImports> {
         let mut imports = Vec::new();
-        for dll in [KERNEL32, os::WS2_32, NTDLL, MSVCRT] {
+        for dll in [KERNEL32, os::WS2_32, NTDLL, MSVCRT, SHELL32] {
             let mut seen = BTreeSet::new();
             let mut names = Vec::new();
             for (_, library, name) in &self.iat_fixups {

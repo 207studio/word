@@ -408,9 +408,9 @@ impl<'a> FnLowerCtx<'a> {
         let field = match (payload.as_deref(), payload_ty) {
             (None, None) => None,
             (Some(arg), Some(ty)) => {
-                let integer_or_bool =
-                    ty == Type::Bool || ty.is_numeric() && !ir_type_of(&ty).is_float();
-                if !integer_or_bool && !self.is_unit_only_enum(&ty) {
+                let comparable = matches!(ty, Type::Bool | Type::Unit)
+                    || ty.is_numeric() && !ir_type_of(&ty).is_float();
+                if !comparable && !self.is_unit_only_enum(&ty) {
                     return Err(format!(
                         "lower: E_TYPE_MISMATCH: cannot compare the `{}` payload of {}::{}; use `match`",
                         ty.display(),
@@ -445,7 +445,7 @@ impl<'a> FnLowerCtx<'a> {
         let tag = self.load_enum_tag(addr);
         let want = self.emit_const_int(disc, IrType::I64);
         let mut equal = self.emit_binop(IrBinOp::Eq, tag, want, IrType::Bool);
-        if let Some((expected, fty)) = field {
+        if let Some((expected, fty)) = field.filter(|(_, t)| *t != Type::Unit) {
             let payload_bb = self.new_block();
             let (merge_bb, params) = self.new_block_with_params(&[IrType::Bool]);
             let mismatch = self.emit_const_int(0, IrType::Bool);
@@ -662,6 +662,81 @@ impl<'a> FnLowerCtx<'a> {
         Ok((lv, rv))
     }
 
+    fn equality_fields(
+        &self,
+        ty: &Type,
+        offset: i32,
+        fields: &mut Vec<(i32, Type)>,
+    ) -> Result<(), String> {
+        if ty.is_numeric() || *ty == Type::Bool || self.is_unit_only_enum(ty) {
+            fields.push((offset, ty.clone()));
+            return Ok(());
+        }
+        let unsupported = || format!("lower: E_TYPE_MISMATCH: cannot compare '{}'", ty.display());
+        let Type::Struct(name) = ty else {
+            return Err(unsupported());
+        };
+        if self.mod_ctx.drops.is_move_only(ty)
+            || self.types.struct_decl(name).is_none_or(|s| s.is_opaque)
+        {
+            return Err(unsupported());
+        }
+        let layout = self
+            .mod_ctx
+            .layouts
+            .structs
+            .get(name)
+            .ok_or_else(unsupported)?;
+        for (_, off, field) in &layout.fields {
+            self.equality_fields(
+                field,
+                offset.checked_add(*off).ok_or_else(unsupported)?,
+                fields,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn lower_struct_equality(
+        &mut self,
+        op: BinOp,
+        ty: &Type,
+        lhs: &Expr,
+        rhs: &Expr,
+    ) -> Result<ValueId, String> {
+        if self.ty_of(rhs).as_ref() != Some(ty) {
+            return Err("lower: E_TYPE_MISMATCH: incompatible struct operands".into());
+        }
+        let mut fields = Vec::new();
+        self.equality_fields(ty, 0, &mut fields)?;
+        let left = self.lower_agg_addr(lhs)?;
+        let values: Vec<_> = fields
+            .iter()
+            .map(|(off, field)| self.emit_load(left, *off, mem_width_of(field), ir_type_of(field)))
+            .collect();
+        let right = self.lower_agg_addr(rhs)?;
+        let mut equal = None;
+        for ((off, field), a) in fields.into_iter().zip(values) {
+            let b = self.emit_load(right, off, mem_width_of(&field), ir_type_of(&field));
+            let cmp = if field.is_float() {
+                IrBinOp::FEq
+            } else {
+                IrBinOp::Eq
+            };
+            let same = self.emit_binop(cmp, a, b, IrType::Bool);
+            equal = Some(match equal {
+                Some(acc) => self.emit_binop(IrBinOp::BitAnd, acc, same, IrType::Bool),
+                None => same,
+            });
+        }
+        let equal = equal.unwrap_or_else(|| self.emit_const_int(1, IrType::Bool));
+        Ok(if op == BinOp::Ne {
+            self.emit_unop(IrUnOp::Not, equal, IrType::Bool)
+        } else {
+            equal
+        })
+    }
+
     fn lower_binop(
         &mut self,
         expr: &Expr,
@@ -677,6 +752,12 @@ impl<'a> FnLowerCtx<'a> {
         if compare {
             if let Some(result) = self.lower_enum_compare(op, lhs, rhs)? {
                 return Ok(result);
+            }
+            if let Some(ty @ Type::Struct(_)) = self.aggregate_type_of(lhs) {
+                if !matches!(op, BinOp::Eq | BinOp::Ne) {
+                    return Err("lower: E_TYPE_MISMATCH: structs have no ordering".into());
+                }
+                return self.lower_struct_equality(op, &ty, lhs, rhs);
             }
         }
         let (mut lv, mut rv) = self.lower_operands(lhs, rhs, shift)?;

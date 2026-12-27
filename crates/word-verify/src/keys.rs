@@ -78,7 +78,7 @@ impl Frozen<'_> {
             "solver:bounded-v1",
             "synthesis:affine-v1",
             "intrinsics:checked-v2",
-            "loans:lexical-v1",
+            "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
             target_data_model(&self.target),

@@ -260,6 +260,8 @@ impl SurfaceResolver {
                         return self.infer_expr_ty(first, env).filter(Type::is_integer);
                     }
                     "bits_i64_to_u64" => return Some(Type::U64),
+                    "math.sqrt_f64" => return Some(Type::F64),
+                    "bits.popcount" | "bits.clz" | "bits.ctz" => return Some(Type::I64),
                     "bits_u64_to_i64" | "fmt.float_byte" | "slice.len" | "slice.load_i64" => {
                         return Some(Type::I64)
                     }

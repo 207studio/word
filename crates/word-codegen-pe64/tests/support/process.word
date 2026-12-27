@@ -1,0 +1,28 @@
+fn main() -> i64 eff { io, os, mem, raw_mem, clock } {
+    let argc = os.argc();
+    if argc != 5 { ret 1; }
+    let a: Slice<u8> = os.argv(1);
+    let b: Slice<u8> = os.argv(2);
+    if os.argv(0).len == 0 || os.argv(3).len != 0 { ret 2; }
+    let _ = io.println(a);
+    let _ = io.println(b);
+    let _ = io.println(os.argv(4));
+    if os.env_len("WK") != 5 || os.env_len("WE") != 0 || os.env_len("MISSING") != -1 { ret 3; }
+    let _ = io.println(os.env("WK"));
+    if os.env_len("키🦀") != 10 || os.env_len("빈값") != 0 || os.env_len("없는키") != -1 { ret 10; }
+    if os.env_len("키🦀\0bad") != -1 || os.env_len("키🦀=") != -1 { ret 11; }
+    let _ = io.println(os.env("키🦀"));
+    let buf: [u8; 16] = [0; 16];
+    let s: Slice<u8> = slice.from_array(buf, 0, 16);
+    if io.read_line(s) != 3 || slice.load_u8(s, 2) != 10 { ret 4; }
+    if io.read(s) != 1 || slice.load_u8(s, 0) != 90 { ret 5; }
+    if io.read(s) != 0 || io.read_line(s) != 0 { ret 6; }
+    if time.sleep_ms(1) != 0 { ret 7; }
+    let p = mem.try_alloc(32);
+    if p == 0 { ret 8; }
+    mem.store_u8(p, 31, 42);
+    let n = mem.load_u8(p, 31);
+    mem.free(p, 32);
+    if n != 42 { ret 9; }
+    ret 0;
+}

@@ -333,13 +333,14 @@ impl<'a> UnitCx<'_, 'a> {
         };
 
         let mut ret_struct_field_ssas = BTreeMap::new();
+        let mut result_fields = HashMap::new();
         match &callee_ret_ty {
             Type::Struct(ret_sname) => {
                 self.create_ret_struct_field_ssas(
                     st,
                     RetFields {
                         ret_var: &ret_var,
-                        ens_subst: &mut *ens_subst,
+                        ens_subst: &mut result_fields,
                         out_field_ssas: &mut ret_struct_field_ssas,
                     },
                     "",
@@ -355,7 +356,7 @@ impl<'a> UnitCx<'_, 'a> {
                     st,
                     RetFields {
                         ret_var: &ret_var,
-                        ens_subst: &mut *ens_subst,
+                        ens_subst: &mut result_fields,
                         out_field_ssas: &mut ret_struct_field_ssas,
                     },
                     "",
@@ -367,6 +368,12 @@ impl<'a> UnitCx<'_, 'a> {
                 self.assume_invariants_of_generic(st, ret_sname, ret_sargs, &ret_struct_field_ssas);
             }
             _ => {}
+        }
+        for (key, value) in result_fields {
+            rr_subst.insert(key.clone(), value.clone());
+            if !sig_has_v_param || key.starts_with("ret.") {
+                ens_subst.insert(key, value);
+            }
         }
         (
             CallResult {

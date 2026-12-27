@@ -1,7 +1,7 @@
 use super::*;
 
 impl Pass<'_, '_> {
-    fn binding_id(&self, name: &str) -> Option<usize> {
+    pub(super) fn binding_id(&self, name: &str) -> Option<usize> {
         let (i, j) = self.find(name)?;
         Some(self.scopes[..i].iter().map(Vec::len).sum::<usize>() + j)
     }
@@ -14,18 +14,25 @@ impl Pass<'_, '_> {
             return;
         };
         let conflict = self.scopes.iter().flatten().find(|v| {
-            v.loans.iter().any(|loan| {
-                loan.root == id && (write || loan.exclusive) && overlaps(fields, &loan.fields)
-            })
+            v.lifetime.active
+                && v.loans.iter().any(|loan| {
+                    loan.root == id && (write || loan.exclusive) && overlaps(fields, &loan.fields)
+                })
         });
-        if let Some(v) = conflict {
+        let retained = self.var(name).and_then(|v| {
+            v.lifetime
+                .retained
+                .iter()
+                .find(|(_, held, exclusive)| (write || *exclusive) && overlaps(fields, held))
+        });
+        if let Some(borrower) = conflict.map(|v| &v.name).or_else(|| retained.map(|r| &r.0)) {
             self.diag(
                 "E_ALIAS_CONFLICT",
                 &span,
                 format!(
                     "cannot access `{}` while borrowed by `{}`",
                     path.join("."),
-                    v.name
+                    borrower
                 ),
                 "end the borrow before accessing the owner",
             );

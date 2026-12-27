@@ -402,6 +402,16 @@ impl Parser {
     #[inline(never)]
     fn parse_if_expr(&mut self, keyword: Token) -> Result<Expr, String> {
         let span = keyword.span;
+        if self.peek().kind == TokenKind::Let {
+            let (scrutinee, arms) = self.if_let(true)?;
+            return Ok(Expr {
+                span,
+                kind: ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                },
+            });
+        }
         let cond = self.parse_value_subject(keyword)?;
         let mut then_body = self.parse_block()?;
         promote_tail_value_stmt(&mut then_body);
@@ -442,9 +452,11 @@ impl Parser {
     }
 
     fn intrinsic_call_ahead(&self, name: &str) -> bool {
-        (matches!(name, "thread" | "atomic" | "sync" | "rt")
-            || (name == "fmt"
-                && matches!(self.kind_at(self.pos + 1),Some(TokenKind::Ident(s)) if s == "float_byte")))
+        (matches!(
+            name,
+            "thread" | "atomic" | "sync" | "rt" | "time" | "math" | "bits"
+        ) || (name == "fmt"
+            && matches!(self.kind_at(self.pos + 1),Some(TokenKind::Ident(s)) if s == "float_byte")))
             && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Ident(_)))
             && self.kind_at(self.pos + 2) == Some(&TokenKind::LParen)
     }

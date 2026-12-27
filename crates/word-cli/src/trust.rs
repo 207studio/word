@@ -1,11 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
+use word_hir::canonical_key;
+use word_manifest::manifest::CrateKind;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_verify::{audit_program_effects, has_recursive_calls, ProofOptions, SolverStats};
 
 use crate::audit;
 use crate::json::json_str_array;
+use crate::pipeline::{self, ArtifactKind, CheckedUnit, Roots};
 
 pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
     match arg {
@@ -33,13 +36,13 @@ pub fn solver_field(options: &ProofOptions) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
     raw_mem: bool,
     ffi: bool,
     diverge: bool,
     stack_bound: bool,
-    rt_trap: bool,
+    traps: TrapSites,
     runtime_checks: usize,
     crate_runtime_checks: usize,
     z3: bool,
@@ -67,7 +70,7 @@ impl Trust {
         let mut trust = Trust {
             ffi: !program.extern_fns.is_empty(),
             stack_bound: has_recursive_calls(program),
-            rt_trap: calls_trap(program),
+            traps: TrapSites::scan(program, None),
             ..Trust::default()
         };
         for effect in audited.chain(declared) {
@@ -88,13 +91,57 @@ impl Trust {
         Self::of_program(&audit::declarations(ws, crates))
     }
 
-    pub fn union(self, other: Self) -> Self {
+    pub fn for_unit(self, unit: &CheckedUnit) -> Self {
+        if self.traps.0.is_empty() {
+            return self;
+        }
+        self.with_traps(TrapSites::for_unit(unit))
+    }
+
+    pub fn for_workspace(
+        self,
+        ws: &ResolvedWorkspace,
+        selected: &[String],
+        filter: Option<&str>,
+        target: &str,
+    ) -> Self {
+        if self.traps.0.is_empty() {
+            return self;
+        }
+        let requested = filter.and_then(|name| ws.graph.resolve_crate_name(name));
+        let bins = selected
+            .iter()
+            .filter(|name| requested.is_none_or(|bin| *name == bin));
+        let traps = bins.map(|name| {
+            if ws.crates[name].kind != CrateKind::Bin {
+                return None;
+            }
+            let kind = ArtifactKind::build(target, false);
+            let (linked, _) = ws
+                .linked_program_for(name, target, |p| kind.declarations(p))
+                .ok()?;
+            let policy = audit::workspace_policy(ws, crate::ws::collect_all_budgets(ws));
+            let program = pipeline::elaborate_checked(&linked, &policy).ok()?;
+            TrapSites::rooted(&program, target, None)
+        });
+        self.with_traps(TrapSites::combine(traps))
+    }
+
+    pub fn with_traps(mut self, traps: Option<TrapSites>) -> Self {
+        if let Some(traps) = traps {
+            self.traps = traps;
+        }
+        self
+    }
+
+    pub fn union(&self, mut other: Self) -> Self {
+        other.traps.0.extend(self.traps.0.iter().cloned());
         Trust {
             raw_mem: self.raw_mem || other.raw_mem,
             ffi: self.ffi || other.ffi,
             diverge: self.diverge || other.diverge,
             stack_bound: self.stack_bound || other.stack_bound,
-            rt_trap: self.rt_trap || other.rt_trap,
+            traps: other.traps,
             runtime_checks: self.runtime_checks + other.runtime_checks,
             crate_runtime_checks: self.crate_runtime_checks + other.crate_runtime_checks,
             z3: self.z3 || other.z3,
@@ -142,7 +189,7 @@ impl Trust {
             (self.ffi, "ffi"),
             (self.diverge, "diverge"),
             (self.stack_bound, "stack_bound"),
-            (self.rt_trap, "rt.trap"),
+            (!self.traps.0.is_empty(), "rt.trap"),
             (self.has_guards(), "runtime_check"),
             (self.z3, "z3"),
             (self.unverified_generic, "unverified_generic"),
@@ -173,18 +220,22 @@ impl Trust {
     }
 
     pub fn json_field(&self) -> String {
-        let mut count = String::new();
+        let mut fields = String::new();
         if self.has_guards() {
-            count = format!("\"runtime_checks\": {}, ", self.runtime_checks);
+            fields = format!("\"runtime_checks\": {}, ", self.runtime_checks);
             if self.crate_runtime_checks > 0 {
-                count.push_str(&format!(
+                fields.push_str(&format!(
                     "\"crate_runtime_checks\": {}, ",
                     self.crate_runtime_checks
                 ));
             }
         }
+        if !self.traps.0.is_empty() {
+            let sites = self.traps.0.iter().map(TrapSite::json).collect::<Vec<_>>();
+            fields.push_str(&format!(r#""trap_sites": [{}], "#, sites.join(", ")));
+        }
         format!(
-            "{count}\"trust_assumptions\": {}",
+            "{fields}\"trust_assumptions\": {}",
             json_str_array(self.assumptions().into_iter())
         )
     }
@@ -206,124 +257,292 @@ impl Trust {
     }
 }
 
-fn calls_trap(program: &ast::Program) -> bool {
-    let opt = |e: &Option<Expr>| e.as_ref().is_some_and(expr_traps);
-    let any = |es: &[Expr]| es.iter().any(expr_traps);
-    let params = |ps: &[ast::Param]| ps.iter().any(|p| opt(&p.refinement));
-    program.consts.iter().any(|c| expr_traps(&c.value))
-        || program.type_aliases.iter().any(|a| opt(&a.refinement))
-        || program.structs.iter().any(|s| {
-            s.defaults.iter().any(opt)
-                || any(&s.invariants)
-                || s.models.iter().any(|m| expr_traps(&m.expr))
-        })
-        || program.functions.iter().any(|f| {
-            params(&f.params)
-                || opt(&f.ret_refinement)
-                || any(&f.requires)
-                || any(&f.ensures)
-                || opt(&f.decreases)
-                || stmts_trap(&f.body)
-        })
-        || program.ifaces.iter().flat_map(|i| &i.methods).any(|m| {
-            params(&m.params)
-                || opt(&m.ret_refinement)
-                || any(&m.requires)
-                || any(&m.ensures)
-                || opt(&m.decreases)
-        })
-        || program.drops.iter().any(|d| stmts_trap(&d.body))
-        || program.extern_fns.iter().any(|e| params(&e.params))
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TrapSite {
+    path: Vec<String>,
+    file_id: u32,
+    line: usize,
+    col: usize,
 }
 
-fn arms_trap(arms: &[MatchArm]) -> bool {
-    arms.iter()
-        .any(|a| a.pattern.as_ref().is_some_and(expr_traps) || stmts_trap(&a.body))
+impl TrapSite {
+    fn json(&self) -> String {
+        format!(
+            r#"{{"path": {}, "file_id": {}, "line": {}, "col": {}}}"#,
+            json_str_array(self.path.iter().map(String::as_str)),
+            self.file_id,
+            self.line,
+            self.col
+        )
+    }
 }
 
-fn stmts_trap(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match &s.kind {
-        StmtKind::Let {
-            refinement, value, ..
-        } => refinement.as_ref().is_some_and(expr_traps) || expr_traps(value),
-        StmtKind::LetMatch {
-            refinement,
-            scrutinee,
-            arms,
-            ..
-        } => {
-            refinement.as_ref().is_some_and(expr_traps) || expr_traps(scrutinee) || arms_trap(arms)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrapSites(BTreeSet<TrapSite>);
+
+impl TrapSites {
+    pub fn combine(mut sets: impl Iterator<Item = Option<Self>>) -> Option<Self> {
+        let mut combined = sets.next()??;
+        for set in sets {
+            combined.0.extend(set?.0);
         }
-        StmtKind::GhostLet { value, .. }
-        | StmtKind::Assign { value, .. }
-        | StmtKind::FieldAssign { value, .. } => expr_traps(value),
-        StmtKind::PlaceAssign { target, value } => expr_traps(target) || expr_traps(value),
-        StmtKind::IndexAssign { index, value, .. } => expr_traps(index) || expr_traps(value),
-        StmtKind::If {
-            cond,
-            then_body,
-            else_body,
-        } => expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body),
-        StmtKind::Match { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
-        StmtKind::While {
-            test_prefix,
-            cond,
-            invariants,
-            decreases,
-            body,
-        } => {
-            stmts_trap(test_prefix)
-                || expr_traps(cond)
-                || invariants.iter().any(expr_traps)
-                || decreases.as_ref().is_some_and(expr_traps)
-                || stmts_trap(body)
+        Some(combined)
+    }
+
+    fn scan(program: &ast::Program, roots: Option<&Roots>) -> Self {
+        let mut sites = Self::default();
+        let mut spans = TrapSpans::default();
+        let mut record = |key: String, spans: &mut TrapSpans| {
+            if spans.0.is_empty() {
+                return;
+            }
+            let mut path = Vec::new();
+            if let Some(roots) = roots {
+                if !roots.reason.contains_key(&key) && !roots.emit.contains(&key) {
+                    spans.0.clear();
+                    return;
+                }
+                let mut current = &key;
+                while let Some(parent) = roots.reason.get(current) {
+                    if (parent == "root" && roots.expose.values().any(|name| name == current))
+                        || (parent == "abi" && !roots.emit.contains(current))
+                        || path.len() >= roots.reason.len()
+                    {
+                        break;
+                    }
+                    path.push(parent.clone());
+                    current = parent;
+                }
+                path.reverse();
+            }
+            path.push(key);
+            sites.0.extend(spans.0.drain(..).map(|span| TrapSite {
+                path: path.clone(),
+                file_id: span.file_id,
+                line: span.line,
+                col: span.col,
+            }));
+        };
+        for c in &program.consts {
+            spans.expr(&c.value);
+            record(
+                format!("const {}", canonical_key(&c.crate_name, &c.name)),
+                &mut spans,
+            );
         }
-        StmtKind::Return(e) | StmtKind::Expr(e) => expr_traps(e),
-        StmtKind::Break
-        | StmtKind::Continue
-        | StmtKind::Transition { .. }
-        | StmtKind::Consume { .. } => false,
-    })
+        for a in &program.type_aliases {
+            spans.exprs(&a.refinement);
+            record(
+                format!("type {}", canonical_key(&a.crate_name, &a.name)),
+                &mut spans,
+            );
+        }
+        for s in &program.structs {
+            spans.exprs(s.defaults.iter().flatten());
+            spans.exprs(&s.invariants);
+            spans.exprs(s.models.iter().map(|m| &m.expr));
+            record(
+                format!("type {}", canonical_key(&s.crate_name, &s.name)),
+                &mut spans,
+            );
+        }
+        for f in &program.functions {
+            spans.params(&f.params);
+            spans.exprs(&f.ret_refinement);
+            spans.exprs(&f.requires);
+            spans.exprs(&f.ensures);
+            spans.exprs(&f.decreases);
+            spans.stmts(&f.body);
+            record(canonical_key(&f.crate_name, &f.name), &mut spans);
+        }
+        for i in &program.ifaces {
+            for m in &i.methods {
+                spans.params(&m.params);
+                spans.exprs(&m.ret_refinement);
+                spans.exprs(&m.requires);
+                spans.exprs(&m.ensures);
+                spans.exprs(&m.decreases);
+                record(
+                    format!("{}::{}", canonical_key(&i.crate_name, &i.name), m.name),
+                    &mut spans,
+                );
+            }
+        }
+        for d in &program.drops {
+            spans.stmts(&d.body);
+            record(
+                format!("drop {}", canonical_key(&d.crate_name, &d.type_name)),
+                &mut spans,
+            );
+        }
+        for e in &program.extern_fns {
+            spans.params(&e.params);
+            record(format!("extern {}", e.name), &mut spans);
+        }
+        sites
+    }
+
+    pub fn for_unit(unit: &CheckedUnit) -> Option<Self> {
+        #[cfg(unix)]
+        if unit.kind == ArtifactKind::TestHarness {
+            return None;
+        }
+        let roots = (unit.kind != ArtifactKind::CheckOnly).then_some(&unit.roots);
+        Self::rooted(unit.program(), unit.target(), roots)
+    }
+
+    fn rooted(program: &ast::Program, target: &str, roots: Option<&Roots>) -> Option<Self> {
+        if !program.functions.iter().any(|f| f.name == "main") {
+            return None;
+        }
+        if let Some(roots) = roots {
+            return Some(Self::scan(program, Some(roots)));
+        }
+        let mut planned = Roots::default();
+        planned
+            .select(program, ArtifactKind::build(target, false))
+            .ok()?;
+        Some(Self::scan(program, Some(&planned)))
+    }
 }
 
-fn expr_traps(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Quantifier {
-            lower, upper, body, ..
-        } => expr_traps(lower) || expr_traps(upper) || expr_traps(body),
-        ExprKind::Closure(closure) => match &closure.body {
-            ast::ClosureBody::Expr(body) => expr_traps(body),
-            ast::ClosureBody::Block(body) => stmts_trap(body),
-        },
-        ExprKind::Int(_)
-        | ExprKind::SpecInt(_)
-        | ExprKind::RefSubject(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Str(_)
-        | ExprKind::Unit
-        | ExprKind::Var(_)
-        | ExprKind::Float(_)
-        | ExprKind::NewResource { .. } => false,
-        ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => expr_traps(l) || expr_traps(r),
-        ExprKind::UnOp(_, e)
-        | ExprKind::Cast(e, _)
-        | ExprKind::Try(e)
-        | ExprKind::ArrayRepeat(e, _)
-        | ExprKind::ArrayRepeatConst(e, _)
-        | ExprKind::FieldAccess(e, _) => expr_traps(e),
-        ExprKind::Call { callee, args, .. } => callee == "rt.trap" || args.iter().any(expr_traps),
-        ExprKind::MethodCall { receiver, args, .. } => {
-            expr_traps(receiver) || args.iter().any(expr_traps)
+#[derive(Default)]
+struct TrapSpans(Vec<ast::Span>);
+
+impl TrapSpans {
+    fn params(&mut self, params: &[ast::Param]) {
+        self.exprs(params.iter().filter_map(|p| p.refinement.as_ref()));
+    }
+
+    fn arms(&mut self, arms: &[MatchArm]) {
+        for arm in arms {
+            self.exprs(&arm.pattern);
+            self.stmts(&arm.body);
         }
-        ExprKind::IfExpr {
-            cond,
-            then_body,
-            else_body,
-        } => expr_traps(cond) || stmts_trap(then_body) || stmts_trap(else_body),
-        ExprKind::MatchExpr { scrutinee, arms } => expr_traps(scrutinee) || arms_trap(arms),
-        ExprKind::ArrayLit(elems) => elems.iter().any(expr_traps),
-        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_traps(e)),
-        ExprKind::EnumVariant { payload, .. } => payload.as_deref().is_some_and(expr_traps),
+    }
+
+    fn stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match &stmt.kind {
+                StmtKind::Let {
+                    refinement, value, ..
+                } => {
+                    self.exprs(refinement);
+                    self.expr(value);
+                }
+                StmtKind::LetMatch {
+                    refinement,
+                    scrutinee,
+                    arms,
+                    ..
+                } => {
+                    self.exprs(refinement);
+                    self.expr(scrutinee);
+                    self.arms(arms);
+                }
+                StmtKind::GhostLet { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::FieldAssign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => self.expr(value),
+                StmtKind::PlaceAssign {
+                    target: index,
+                    value,
+                }
+                | StmtKind::IndexAssign { index, value, .. } => {
+                    self.expr(index);
+                    self.expr(value);
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => self.branch(cond, then_body, else_body),
+                StmtKind::Match { scrutinee, arms } => {
+                    self.expr(scrutinee);
+                    self.arms(arms);
+                }
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    invariants,
+                    decreases,
+                    body,
+                } => {
+                    self.stmts(test_prefix);
+                    self.expr(cond);
+                    self.exprs(invariants);
+                    self.exprs(decreases);
+                    self.stmts(body);
+                }
+                StmtKind::Break
+                | StmtKind::Continue
+                | StmtKind::Transition { .. }
+                | StmtKind::Consume { .. } => {}
+            }
+        }
+    }
+
+    fn branch(&mut self, cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) {
+        self.expr(cond);
+        self.stmts(then_body);
+        self.stmts(else_body);
+    }
+
+    fn exprs<'a>(&mut self, exprs: impl IntoIterator<Item = &'a Expr>) {
+        for expr in exprs {
+            self.expr(expr);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => self.exprs([&**lower, upper, body]),
+            ExprKind::Closure(closure) => match &closure.body {
+                ast::ClosureBody::Expr(body) => self.expr(body),
+                ast::ClosureBody::Block(body) => self.stmts(body),
+            },
+            ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::Float(_)
+            | ExprKind::NewResource { .. } => {}
+            ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => self.exprs([&**l, &**r]),
+            ExprKind::UnOp(_, e)
+            | ExprKind::Cast(e, _)
+            | ExprKind::Try(e)
+            | ExprKind::ArrayRepeat(e, _)
+            | ExprKind::ArrayRepeatConst(e, _)
+            | ExprKind::FieldAccess(e, _) => self.expr(e),
+            ExprKind::Call { callee, args, .. } => {
+                if callee == "rt.trap" {
+                    self.0.push(expr.span);
+                }
+                self.exprs(args);
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr(receiver);
+                self.exprs(args);
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => self.branch(cond, then_body, else_body),
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.expr(scrutinee);
+                self.arms(arms);
+            }
+            ExprKind::ArrayLit(elems) => self.exprs(elems),
+            ExprKind::StructLit { fields, .. } => self.exprs(fields.iter().map(|(_, e)| e)),
+            ExprKind::EnumVariant { payload, .. } => self.exprs(payload.as_deref()),
+        }
     }
 }
 
@@ -363,7 +582,7 @@ mod tests {
         assert_eq!(recursive.assumptions(), ["stack_bound"]);
         let diverging = Trust::of_program(&mutual);
         assert_eq!(diverging.assumptions(), ["diverge", "stack_bound"]);
-        assert_eq!(recursive.union(diverging), diverging);
+        assert_eq!(recursive.union(diverging.clone()), diverging);
         assert!(names("fn f() {} fn g() { f(); f(); }").is_empty());
     }
 

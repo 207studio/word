@@ -84,7 +84,9 @@ impl CodegenAArch64 {
                 self.emit_leaf_atom(ret_val, X0, &param_regs, &consts);
             }
             Some(Inst::UnOp { dst, op, val })
-                if *dst == ret_val && is_atom(*val) && *op != IrUnOp::FNeg =>
+                if *dst == ret_val
+                    && is_atom(*val)
+                    && !matches!(op, IrUnOp::FNeg | IrUnOp::SqrtF64) =>
             {
                 let Ok(ty) = value_ty(func, *val) else {
                     return false;
@@ -294,7 +296,9 @@ impl CodegenAArch64 {
                             let offset = self.gpr(lhs, X9, &layout)?;
                             let address = self.gpr(base, X10, &layout)?;
                             let result = load.map_or(dst, |(value, _)| value);
-                            let reg = layout.output(result, X9)?;
+                            let ty = value_ty(func, result)?;
+                            let reg =
+                                layout.output(result, if ty.is_float() { num::FT0 } else { X9 })?;
                             insts.next();
                             if let Some((_, width)) = load {
                                 insts.next();
@@ -320,7 +324,7 @@ impl CodegenAArch64 {
                                     encode(reg, address, offset) | (mode << 22) | (shift << 10),
                                 );
                             }
-                            self.emit_store_val(result, reg, &layout)?;
+                            self.emit_result(result, reg, ty, &layout)?;
                             continue;
                         }
                         None => {}

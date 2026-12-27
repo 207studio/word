@@ -125,7 +125,6 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                     && matches!(combine, Add | WrappingAdd)
                     && !right
                     && shift == width.bytes().trailing_zeros()
-                    && !func.value_types[result.0 as usize].is_float()
                     && uses[dst.0 as usize] == 1 =>
                 {
                     Some((*result, *width))

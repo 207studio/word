@@ -9,6 +9,13 @@ pub opaque struct File {
     h: File@Open
 }
 
+pub struct FileStat {
+    size: i64,
+    is_dir: bool,
+    is_file: bool,
+    mtime: i64
+}
+
 drop File(self) eff { fs } {
     let status = fs.close(self.h);
 }
@@ -23,20 +30,24 @@ fn errno(raw: i64) -> i64
     ret ERR_IO;
 }
 
+fn check_path(view path: Slice<u8>) -> i64
+    ens path.len >= 1 || ret == ERR_NOT_FOUND
+    ens path.len <= PATH_MAX || ret == ERR_NAME_TOO_LONG
+{
+    if path.len < 1 { ret ERR_NOT_FOUND; }
+    if path.len > PATH_MAX { ret ERR_NAME_TOO_LONG; }
+    if bytes_find(path, 0) >= 0 { ret ERR_INVALID; }
+    ret 0;
+}
+
 fn open_with(view path: Slice<u8>, flags: i64) -> Result<File, i64>
     ens path.len >= 1 || ret == Result::Err(ERR_NOT_FOUND)
     ens path.len <= PATH_MAX || ret == Result::Err(ERR_NAME_TOO_LONG)
     eff { fs }
 {
-    if path.len < 1 {
-        ret Result::Err(ERR_NOT_FOUND);
-    }
-    if path.len > PATH_MAX {
-        ret Result::Err(ERR_NAME_TOO_LONG);
-    }
-    let nul = bytes_find(path, 0);
-    if nul >= 0 {
-        ret Result::Err(ERR_INVALID);
+    let error = check_path(path);
+    if error != 0 {
+        ret Result::Err(error);
     }
     match fs.open(path, flags, 420) {
         FileResult::Ok(h) => {
@@ -46,6 +57,86 @@ fn open_with(view path: Slice<u8>, flags: i64) -> Result<File, i64>
             ret Result::Err(errno(raw));
         }
     }
+}
+
+pub fn stat(view path: Slice<u8>) -> Result<FileStat, i64>
+    eff { fs }
+{
+    let error = check_path(path);
+    if error != 0 { ret Result::Err(error); }
+    let info: [i64; 3] = [0; 3];
+    let status = fs.stat(path, slice.from_array(info, 0, 3));
+    if status < 0 { ret Result::Err(errno(status)); }
+    ret Result::Ok(FileStat { size: info[0], is_dir: info[1] == 2, is_file: info[1] == 1, mtime: info[2] });
+}
+
+pub fn remove_file(view path: Slice<u8>) -> Result<i64, i64>
+    eff { fs }
+{
+    let error = check_path(path);
+    if error != 0 { ret Result::Err(error); }
+    let status = fs.remove_file(path);
+    if status < 0 { ret Result::Err(errno(status)); }
+    ret Result::Ok(status);
+}
+
+pub fn file_seek_from(view f: File, offset: i64, origin: i64) -> Result<i64, i64>
+    eff { fs }
+{
+    if origin < 0 || origin > 2 { ret Result::Err(ERR_INVALID); }
+    let pos = fs.seek(f.h, offset, origin);
+    if pos < 0 { ret Result::Err(errno(pos)); }
+    ret Result::Ok(pos);
+}
+
+pub fn file_seek(view f: File, offset: i64) -> Result<i64, i64>
+    eff { fs }
+{
+    ret file_seek_from(f, offset, 0);
+}
+
+fn directory_names(view data: Slice<u8>) -> Vec<String>
+    eff { mem }
+{
+    let names: Vec<String> = vec_new();
+    let start = 0;
+    for i in 0..data.len
+        inv 0 <= start && start <= i
+    {
+        if data[i] == 0 {
+            let name = slice.sub(data, start, i);
+            if name.len > 0 && !bytes_eq(name, ".") && !bytes_eq(name, "..") {
+                vec_push(names, string_from_str(name));
+            }
+            start = i + 1;
+        }
+    }
+    ret names;
+}
+
+pub fn read_dir(view path: Slice<u8>) -> Result<Vec<String>, i64>
+    eff { fs, mem }
+{
+    let error = check_path(path);
+    if error != 0 { ret Result::Err(error); }
+    let size = CHUNK;
+    while size <= TEXT_MAX
+        inv size >= CHUNK && size <= TEXT_MAX * 2
+        dec TEXT_MAX * 2 - size
+    {
+        let ptr = mem.alloc(size);
+        let buf = slice.from_buf(ptr, 0, size);
+        let n = fs.read_dir(path, buf);
+        if n >= 0 {
+            let names = directory_names(slice.sub(buf, 0, n));
+            mem.free(ptr, size);
+            ret Result::Ok(names);
+        }
+        mem.free(ptr, size);
+        if n != -75 { ret Result::Err(errno(n)); }
+        size = size * 2;
+    }
+    ret Result::Err(ERR_TOO_LARGE);
 }
 
 pub fn file_open_read(view path: Slice<u8>) -> Result<File, i64>

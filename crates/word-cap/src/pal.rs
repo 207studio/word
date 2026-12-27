@@ -60,7 +60,7 @@ impl Constructor {
 pub(super) fn system_call(name: &str) -> bool {
     matches!(
         name.split_once('.'),
-        Some(("os" | "fs" | "net" | "clock" | "io", _))
+        Some(("os" | "fs" | "net" | "clock" | "time" | "io", _))
     )
 }
 

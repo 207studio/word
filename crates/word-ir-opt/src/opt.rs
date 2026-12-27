@@ -145,16 +145,18 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
     changed |= cse::simplify_params(func);
     let debug = matches!(func.blocks[0].insts.first(), Some(Inst::Debug(_)));
     let mut pinned = debug;
+    let mut indexed_writes = false;
     if !func.slots.is_empty() {
         changed |= promote::fold_addresses(func, &cfg);
         let slots = analyze_slots(func);
         pinned |= slots.crosses_boundary;
+        indexed_writes = slots.indexed_writes;
         if !pinned {
             changed |= promote::run(func, &cfg, slots);
         }
     }
     changed |= strength::run(func, &cfg);
-    if !pinned && !func.slots.is_empty() {
+    if !pinned && !indexed_writes && !func.slots.is_empty() {
         changed |= forward_local_stores(func);
         changed |= eliminate_dead_slot_stores(func);
     }
@@ -174,7 +176,9 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
         prune_unreachable_blocks(func);
     }
     if !pinned {
-        promote::compact_slots(func);
+        if !indexed_writes {
+            promote::compact_slots(func);
+        }
         if !changed {
             changed = thread::run(func, &cfg)
                 || reassociate::run(func)
@@ -480,7 +484,10 @@ fn fold_unop(op: IrUnOp, v: i64) -> Option<i64> {
     match op {
         IrUnOp::Neg => v.checked_neg(),
         IrUnOp::Not => Some(if v == 0 { 1 } else { 0 }),
-        IrUnOp::FNeg => None,
+        IrUnOp::Popcount => Some(i64::from(v.count_ones())),
+        IrUnOp::Clz => Some(i64::from(v.leading_zeros())),
+        IrUnOp::Ctz => Some(i64::from(v.trailing_zeros())),
+        IrUnOp::FNeg | IrUnOp::SqrtF64 => None,
     }
 }
 
@@ -793,6 +800,7 @@ struct SlotAnalysis {
     escaped: BTreeSet<SlotId>,
     read: BTreeSet<SlotId>,
     crosses_boundary: bool,
+    indexed_writes: bool,
 }
 
 fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
@@ -815,10 +823,12 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
             escaped,
             read,
             crosses_boundary,
+            indexed_writes: false,
         };
     }
 
     let mut remaining = BTreeMap::new();
+    let mut indexed = BTreeSet::new();
     let mut constants = None;
     for inst in func.blocks.iter().flat_map(|block| &block.insts) {
         let Inst::BinOp { dst, op, lhs, rhs } = *inst else {
@@ -837,9 +847,16 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
             (IrBinOp::Add | IrBinOp::WrappingAdd, Some(&n)) if (0..limit).contains(&n) => {
                 remaining.insert(dst, (limit - n) as i32);
             }
+            (IrBinOp::Add | IrBinOp::WrappingAdd, None)
+                if func.value_types[dst.0 as usize] == IrType::Ptr =>
+            {
+                indexed.insert(dst);
+            }
             _ => crosses_boundary = true,
         }
     }
+    let uses = (!indexed.is_empty()).then(|| func.use_counts());
+    let mut clobbers = Vec::new();
     let exceeds = |addr: &ValueId, offset: i32, size: i32| {
         let direct = val_to_slot.get(addr).map(|s| func.slots[s.0 as usize].size);
         direct
@@ -869,6 +886,11 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
                     width,
                 } => {
                     crosses_boundary |= exceeds(addr, *offset, width.bytes() as i32);
+                    if let Some(uses) = &uses {
+                        if uses[addr.0 as usize] == 1 && indexed.remove(addr) {
+                            clobbers.push(block.id.0 as usize);
+                        }
+                    }
                     if let Some(&slot) = val_to_slot.get(val) {
                         escaped.insert(slot);
                     }
@@ -896,11 +918,38 @@ fn analyze_slots(func: &IrFunc) -> SlotAnalysis {
         }
     }
 
-    SlotAnalysis {
+    let mut analysis = SlotAnalysis {
         val_to_slot,
         escaped,
         read,
-        crosses_boundary,
+        crosses_boundary: crosses_boundary || !indexed.is_empty(),
+        indexed_writes: !clobbers.is_empty(),
+    };
+    if analysis.indexed_writes && !analysis.crosses_boundary {
+        analysis.exclude_clobbered(func, clobbers);
+    }
+    analysis
+}
+
+impl SlotAnalysis {
+    fn pins_frame(&self) -> bool {
+        self.crosses_boundary || self.indexed_writes
+    }
+
+    fn exclude_clobbered(&mut self, func: &IrFunc, mut pending: Vec<usize>) {
+        let mut visited = vec![false; func.blocks.len()];
+        while let Some(b) = pending.pop() {
+            if std::mem::replace(&mut visited[b], true) {
+                continue;
+            }
+            let block = &func.blocks[b];
+            for inst in &block.insts {
+                if let Inst::Load { addr, .. } = inst {
+                    self.escaped.extend(self.val_to_slot.get(addr));
+                }
+            }
+            pending.extend(block.term.successors().into_iter().map(|id| id.0 as usize));
+        }
     }
 }
 
@@ -934,7 +983,7 @@ fn ranges_overlap(a_off: i32, a_width: MemWidth, b_off: i32, b_width: MemWidth) 
 
 fn forward_local_stores(func: &mut IrFunc) -> bool {
     let analysis = analyze_slots(func);
-    if analysis.crosses_boundary || analysis.val_to_slot.is_empty() {
+    if analysis.pins_frame() || analysis.val_to_slot.is_empty() {
         return false;
     }
 
@@ -1047,7 +1096,7 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
 
 fn eliminate_dead_slot_stores(func: &mut IrFunc) -> bool {
     let analysis = analyze_slots(func);
-    if analysis.crosses_boundary || analysis.val_to_slot.is_empty() {
+    if analysis.pins_frame() || analysis.val_to_slot.is_empty() {
         return false;
     }
 
@@ -1395,8 +1444,11 @@ pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModu
         promote::fold_addresses(func, &ControlFlow::new(func));
         let slots = analyze_slots(func);
         if !slots.crosses_boundary {
+            let compact = !slots.indexed_writes;
             promote::run(func, &ControlFlow::new(func), slots);
-            promote::compact_slots(func);
+            if compact {
+                promote::compact_slots(func);
+            }
         }
     }
     word_ir::live::reindex(&mut module).unwrap();

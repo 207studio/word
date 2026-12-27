@@ -47,6 +47,24 @@ pub fn vec_push<T>(inout xs: Vec<T>, own x: T)
     rawbuf_push(xs.buf, x);
 }
 
+pub fn vec_try_reserve<T>(inout xs: Vec<T>, need: i64) -> Result<(), AllocError>
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    ens ret != Result::Ok(()) || xs.cap >= need
+    ens ret == Result::Ok(()) || xs.cap == old(xs.cap)
+    eff { mem }
+{
+    ret rawbuf_try_reserve(xs.buf, need);
+}
+
+pub fn vec_try_push<T>(inout xs: Vec<T>, own x: T) -> Result<(), AllocError>
+    ens xs.cap >= old(xs.cap)
+    ens ret != Result::Ok(()) || xs.len == old(xs.len) + 1
+    ens ret == Result::Ok(()) || (xs.len == old(xs.len) && xs.cap == old(xs.cap))
+    eff { mem }
+{
+    ret rawbuf_try_push(xs.buf, x);
+}
+
 pub fn vec_pop<T>(inout xs: Vec<T>) -> Option<T>
     ens (old(xs.len) == 0 && xs.len == 0) || (old(xs.len) > 0 && xs.len == old(xs.len) - 1)
     ens xs.cap == old(xs.cap)
@@ -1011,42 +1029,10 @@ pub fn map_remove_str<V>(inout m: HashMap<String, V>, view k: Slice<u8>) -> Opti
 
 fn vec_swap<T>(inout xs: Vec<T>, a: i64, b: i64)
     req a >= 0 && a < b && b < xs.len
-    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
-    let tail: T = rawbuf_pop(xs.buf);
-    let left: T = rawbuf_replace(xs.buf, a, tail);
-    if b == xs.buf.init {
-        rawbuf_push(xs.buf, left);
-        ret;
-    }
-    let right: T = rawbuf_replace(xs.buf, b, left);
-    let last: T = rawbuf_replace(xs.buf, a, right);
-    rawbuf_push(xs.buf, last);
-}
-
-fn vec_sift_down<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, start: i64, end: i64, view compare: F)
-    req start >= 0 && start < end && end <= xs.len
-    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
-    eff { mem }
-{
-    let n = vec_len(xs);
-    let capacity = xs.buf.cap;
-    let root = start;
-    while root < end / 2
-        inv root >= 0 && root < end && end <= n && n == xs.len && n <= 268435456 && capacity <= xs.cap
-        dec end - root
-    {
-        let child = root * 2 + 1;
-        if child + 1 < end {
-            if compare(vec_at(xs, child), vec_at(xs, child + 1)) == Ordering::Less {
-                child = child + 1;
-            }
-        }
-        if compare(vec_at(xs, root), vec_at(xs, child)) != Ordering::Less { ret; }
-        vec_swap(xs, root, child);
-        root = child;
-    }
+    rawbuf_swap(xs.buf, a, b);
 }
 
 impl<T: Copy> Vec<T> {
@@ -1067,17 +1053,351 @@ impl<T: Copy> Vec<T> {
     }
 }
 
-fn first_sort_gap(n: i64{0..=268435456}) -> i64
-    ens ret == 1 || (ret > 1 && ret <= n)
+const SORT_INSERTION: i64 = 16;
+const SORT_MAX_DEPTH: i64 = 56;
+const SORT_STACK_SIZE: i64 = 57;
+
+fn sort_depth(n: i64{0..=268435456}) -> i64
+    ens 0 <= ret && ret <= SORT_MAX_DEPTH
 {
-    let gap = 1;
-    while gap * 3 + 1 <= n
-        inv gap == 1 || (gap > 1 && gap <= n)
-        dec n + 1 - gap
+    let size = n;
+    let depth = 0;
+    while size > 1 && depth <= SORT_MAX_DEPTH - 2
+        inv size >= 0 && 0 <= depth && depth <= SORT_MAX_DEPTH
+        dec SORT_MAX_DEPTH - depth
     {
-        gap = gap * 3 + 1;
+        size = size / 2;
+        depth = depth + 2;
     }
-    ret gap;
+    ret depth;
+}
+
+struct SortSplit {
+    left: i64,
+    right: i64
+}
+
+struct SortStack {
+    starts: [i64; SORT_STACK_SIZE],
+    ends: [i64; SORT_STACK_SIZE],
+    depths: [i64; SORT_STACK_SIZE],
+    count: i64
+}
+
+fn schedule(inout stack: SortStack, lo: i64, hi: i64, depth: i64)
+    req 0 <= stack.count && stack.count < SORT_STACK_SIZE
+    ens stack.count == old(stack.count) + 1
+{
+    let i = stack.count;
+    stack.starts[i] = lo;
+    stack.ends[i] = hi;
+    stack.depths[i] = depth;
+    stack.count = i + 1;
+}
+
+fn schedule_split(inout stack: SortStack, lo: i64, hi: i64, depth: i64, view split: SortSplit, cutoff: i64)
+    req 0 <= stack.count && stack.count <= SORT_MAX_DEPTH && 0 <= depth && depth <= SORT_MAX_DEPTH - stack.count
+    req 0 <= lo && lo <= split.left && split.left < split.right && split.right <= hi
+    ens 0 <= stack.count && stack.count <= SORT_STACK_SIZE
+{
+    if depth == 0 { ret; }
+    if split.left - lo > cutoff { schedule(stack, lo, split.left, depth - 1); }
+    if hi - split.right > cutoff { schedule(stack, split.right, hi, depth - 1); }
+}
+
+fn vec_sift_down<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, lo: i64, start: i64, end: i64, view compare: F)
+    req 0 <= lo && 0 <= start && start < end && end <= xs.len - lo
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    eff { mem }
+{
+    let n = vec_len(xs);
+    let capacity = xs.buf.cap;
+    let root = start;
+    while root < end / 2
+        inv 0 <= root && root < end && end <= n - lo && n == xs.len && n <= 268435456 && capacity <= xs.cap
+        dec end - root
+    {
+        let child = root * 2 + 1;
+        if child + 1 < end && compare(vec_at(xs, lo + child), vec_at(xs, lo + child + 1)) == Ordering::Less {
+            child = child + 1;
+        }
+        if compare(vec_at(xs, lo + root), vec_at(xs, lo + child)) != Ordering::Less { ret; }
+        vec_swap(xs, lo + root, lo + child);
+        root = child;
+    }
+}
+
+fn vec_heap<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, lo: i64, hi: i64, view compare: F)
+    req 0 <= lo && lo <= hi && hi <= xs.len
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    eff { mem }
+{
+    let n = vec_len(xs);
+    let capacity = xs.buf.cap;
+    let end = hi - lo;
+    let start = end / 2;
+    while start > 0
+        inv 0 <= start && start <= end && end == hi - lo && hi <= n && n == xs.len && capacity <= xs.cap
+        dec start
+    {
+        start = start - 1;
+        vec_sift_down(xs, lo, start, end, compare);
+    }
+    while end > 1
+        inv 0 <= end && end <= hi - lo && hi <= n && n == xs.len && capacity <= xs.cap
+        dec end
+    {
+        end = end - 1;
+        vec_swap(xs, lo, lo + end);
+        vec_sift_down(xs, lo, 0, end, compare);
+    }
+}
+
+fn vec_median<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: Vec<T>, lo: i64, last: i64, view compare: F) -> i64
+    req 0 <= lo && lo < last && last < xs.len
+    ens lo <= ret && ret <= last
+    eff { mem }
+{
+    let mid = (lo + last) / 2;
+    if compare(vec_at(xs, lo), vec_at(xs, mid)) == Ordering::Less {
+        if compare(vec_at(xs, mid), vec_at(xs, last)) == Ordering::Less { ret mid; }
+        if compare(vec_at(xs, lo), vec_at(xs, last)) == Ordering::Less { ret last; }
+        ret lo;
+    }
+    if compare(vec_at(xs, lo), vec_at(xs, last)) == Ordering::Less { ret lo; }
+    if compare(vec_at(xs, mid), vec_at(xs, last)) == Ordering::Less { ret last; }
+    ret mid;
+}
+
+fn vec_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, lo: i64, hi: i64, view compare: F)
+    req 0 <= lo && lo + 1 < hi && hi <= xs.len
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    eff { mem }
+{
+    let n = vec_len(xs);
+    let capacity = xs.buf.cap;
+    let end = lo + 1;
+    while end < hi
+        inv lo < end && end <= hi && hi <= n && n == xs.len && capacity <= xs.cap
+        dec hi - end
+    {
+        let j = end;
+        while j > lo && compare(vec_at(xs, j - 1), vec_at(xs, j)) == Ordering::Greater
+            inv lo <= j && j <= end && end < hi && hi <= n && n == xs.len && capacity <= xs.cap
+            dec j - lo
+        {
+            vec_swap(xs, j - 1, j);
+            j = j - 1;
+        }
+        end = end + 1;
+    }
+}
+
+fn vec_split<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Vec<T>, lo: i64, hi: i64, depth: i64, view compare: F) -> SortSplit
+    req 0 <= lo && lo + 1 < hi && hi <= xs.len
+    ens xs.len == old(xs.len) && xs.cap >= old(xs.cap)
+    ens lo <= ret.left && ret.left < ret.right && ret.right <= hi
+    eff { mem }
+{
+    let n = xs.buf.init;
+    let capacity = xs.buf.cap;
+    if hi - lo <= SORT_INSERTION {
+        vec_insertion(xs, lo, hi, compare);
+        ret SortSplit { left: lo, right: hi };
+    }
+    if depth == 0 {
+        vec_heap(xs, lo, hi, compare);
+        ret SortSplit { left: lo, right: hi };
+    }
+    let last = hi - 1;
+    let median = vec_median(xs, lo, last, compare);
+    if median < last { vec_swap(xs, median, last); }
+    let equal = lo > 0 && compare(rawbuf_at(xs.buf, lo - 1), rawbuf_at(xs.buf, last)) == Ordering::Equal;
+    let selected = Ordering::Less;
+    if equal { selected = Ordering::Equal; }
+    let cut = lo;
+    while cut < last
+        inv lo <= cut && cut <= last && last < n && n == xs.len && capacity <= xs.cap
+        dec last - cut
+    {
+        if compare(rawbuf_at(xs.buf, cut), rawbuf_at(xs.buf, last)) != selected { break; }
+        cut = cut + 1;
+    }
+    let i = cut + 1;
+    while i < last
+        inv lo <= cut && cut < i && i <= hi && last < n && n == xs.len && capacity <= xs.cap
+        dec last - i
+    {
+        let advance = (compare(rawbuf_at(xs.buf, i), rawbuf_at(xs.buf, last)) == selected) as i64;
+        vec_swap(xs, cut, i);
+        cut = cut + advance;
+        i = i + 1;
+    }
+    if cut < last { vec_swap(xs, cut, last); }
+    if equal { ret SortSplit { left: lo, right: cut + 1 }; }
+    ret SortSplit { left: cut, right: cut + 1 };
+}
+
+fn number_swap<T: Copy>(inout xs: RawBuf<T>, a: i64, b: i64)
+    req 0 <= a && a <= b && b < xs.len
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    let left = rawbuf_get(xs, a);
+    let right = rawbuf_replace(xs, b, left);
+    let previous = rawbuf_replace(xs, a, right);
+}
+
+fn number_sift<T: Copy>(inout xs: RawBuf<T>, lo: i64, start: i64, end: i64)
+    req 0 <= lo && 0 <= start && start < end && end <= xs.len - lo
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    ghost let before: Seq<T> = seq_view(xs);
+    let n = xs.init;
+    let capacity = xs.cap;
+    let root = start;
+    while root < end / 2
+        inv 0 <= root && root < end && end <= n - lo && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec end - root
+    {
+        let child = root * 2 + 1;
+        if child + 1 < end && rawbuf_get(xs, lo + child) < rawbuf_get(xs, lo + child + 1) {
+            child = child + 1;
+        }
+        if rawbuf_get(xs, lo + root) >= rawbuf_get(xs, lo + child) { ret; }
+        number_swap(xs, lo + root, lo + child);
+        root = child;
+    }
+}
+
+fn number_heap<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64)
+    req 0 <= lo && lo <= hi && hi <= xs.len
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    ghost let before: Seq<T> = seq_view(xs);
+    let n = xs.init;
+    let capacity = xs.cap;
+    let end = hi - lo;
+    let start = end / 2;
+    while start > 0
+        inv start >= 0 && start <= end && end == hi - lo && hi <= n && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec start
+    {
+        start = start - 1;
+        number_sift(xs, lo, start, end);
+    }
+    while end > 1
+        inv 0 <= end && end <= hi - lo && hi <= n && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec end
+    {
+        end = end - 1;
+        number_swap(xs, lo, lo + end);
+        number_sift(xs, lo, 0, end);
+    }
+}
+
+fn number_median<T: Copy>(view xs: RawBuf<T>, lo: i64, last: i64) -> i64
+    req 0 <= lo && lo < last && last < xs.len
+    ens lo <= ret && ret <= last
+    eff { mem }
+{
+    let mid = (lo + last) / 2;
+    let a = rawbuf_get(xs, lo);
+    let b = rawbuf_get(xs, mid);
+    let c = rawbuf_get(xs, last);
+    if a < b {
+        if b < c { ret mid; }
+        if a < c { ret last; }
+        ret lo;
+    }
+    if a < c { ret lo; }
+    if b < c { ret last; }
+    ret mid;
+}
+
+fn number_split<T: Copy>(inout xs: RawBuf<T>, lo: i64, hi: i64, depth: i64) -> SortSplit
+    req 0 <= lo && lo + 1 < hi && hi <= xs.len
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    ens lo <= ret.left && ret.left < ret.right && ret.right <= hi
+    eff { mem }
+{
+    if depth == 0 {
+        number_heap(xs, lo, hi);
+        ret SortSplit { left: lo, right: hi };
+    }
+    let last = hi - 1;
+    let median = number_median(xs, lo, last);
+    number_swap(xs, median, last);
+    let pivot = rawbuf_get(xs, last);
+    ghost let before: Seq<T> = seq_view(xs);
+    let n = xs.init;
+    let capacity = xs.cap;
+    let cut = lo;
+    let i = lo;
+    if lo > 0 && rawbuf_get(xs, lo - 1) == pivot {
+        while i < last
+            inv lo <= cut && cut <= i && i <= last && last < n && n == xs.len && capacity == xs.capacity
+            inv perm(xs, before)
+            dec last - i
+        {
+            let advance = (rawbuf_get(xs, i) == pivot) as i64;
+            number_swap(xs, cut, i);
+            cut = cut + advance;
+            i = i + 1;
+        }
+        number_swap(xs, cut, last);
+        ret SortSplit { left: lo, right: cut + 1 };
+    }
+    while i < last
+        inv lo <= cut && cut <= i && i <= last && last < n && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec last - i
+    {
+        let advance = (rawbuf_get(xs, i) < pivot) as i64;
+        number_swap(xs, cut, i);
+        cut = cut + advance;
+        i = i + 1;
+    }
+    number_swap(xs, cut, last);
+    ret SortSplit { left: cut, right: cut + 1 };
+}
+
+fn number_intro<T: Copy>(inout xs: RawBuf<T>)
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    ghost let before: Seq<T> = seq_view(xs);
+    let n = xs.init;
+    let capacity = xs.cap;
+    if n <= SORT_INSERTION { ret; }
+    let stack = SortStack { starts: [0; SORT_STACK_SIZE], ends: [0; SORT_STACK_SIZE], depths: [0; SORT_STACK_SIZE], count: 0 };
+    schedule(stack, 0, n, sort_depth(n));
+    let remaining = n;
+    while stack.count > 0 && remaining > 0
+        inv 0 <= stack.count && stack.count <= SORT_STACK_SIZE && remaining >= 0 && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec remaining
+    {
+        let top = stack.count - 1;
+        stack.count = top;
+        let lo = stack.starts[top];
+        let hi = stack.ends[top];
+        let depth = stack.depths[top];
+        if lo < 0 || lo > hi || hi > n || hi - lo <= SORT_INSERTION || depth < 0 || depth > SORT_MAX_DEPTH - top { ret; }
+        let split = number_split(xs, lo, hi, depth);
+        schedule_split(stack, lo, hi, depth, split, SORT_INSERTION);
+        remaining = remaining - 1;
+    }
 }
 
 impl Vec<i64> {
@@ -1090,33 +1410,7 @@ impl Vec<i64> {
         ghost let before: Seq<i64> = seq_view(self);
         let n = self.buf.init;
         let capacity = self.buf.cap;
-        let gap = first_sort_gap(n);
-        while gap > 1
-            inv 0 <= gap && gap <= n + 1 && n == self.len && capacity == self.cap
-            inv perm(self, before)
-            dec gap
-        {
-            let i = gap;
-            while i < n
-                inv gap <= i && i <= n + 1 && n == self.len && capacity == self.cap
-                inv perm(self, before)
-                dec n + 1 - i
-            {
-                let pos = i;
-                while pos >= gap && vec_get(self, pos - gap) > vec_get(self, pos)
-                    inv 0 <= pos && pos <= i && i < n && n == self.len && capacity == self.cap
-                    inv perm(self, before)
-                    dec pos
-                {
-                    let left = vec_get(self, pos - gap);
-                    let pivot = vec_replace(self, pos, left);
-                    vec_set(self, pos - gap, pivot);
-                    pos = pos - gap;
-                }
-                i = i + 1;
-            }
-            gap = gap / 3;
-        }
+        number_intro(self.buf);
         let end = 0;
         while end < n
             inv 0 <= end && end <= n && n == self.len && capacity == self.cap
@@ -1152,33 +1446,7 @@ impl Vec<u64> {
         ghost let before: Seq<u64> = seq_view(self);
         let n = self.buf.init;
         let capacity = self.buf.cap;
-        let gap = first_sort_gap(n);
-        while gap > 1
-            inv 0 <= gap && gap <= n + 1 && n == self.len && capacity == self.cap
-            inv perm(self, before)
-            dec gap
-        {
-            let i = gap;
-            while i < n
-                inv gap <= i && i <= n + 1 && n == self.len && capacity == self.cap
-                inv perm(self, before)
-                dec n + 1 - i
-            {
-                let pos = i;
-                while pos >= gap && vec_get(self, pos - gap) > vec_get(self, pos)
-                    inv 0 <= pos && pos <= i && i < n && n == self.len && capacity == self.cap
-                    inv perm(self, before)
-                    dec pos
-                {
-                    let left = vec_get(self, pos - gap);
-                    let pivot = vec_replace(self, pos, left);
-                    vec_set(self, pos - gap, pivot);
-                    pos = pos - gap;
-                }
-                i = i + 1;
-            }
-            gap = gap / 3;
-        }
+        number_intro(self.buf);
         let end = 0;
         while end < n
             inv 0 <= end && end <= n && n == self.len && capacity == self.cap
@@ -1263,20 +1531,23 @@ impl<T> Vec<T> {
     {
         let n = vec_len(self);
         let capacity = self.buf.cap;
-        let start = n / 2;
-        while start > 0
-            inv start >= 0 && start <= n && n == self.len && capacity <= self.cap
+        if n <= 1 { ret; }
+        let stack = SortStack { starts: [0; SORT_STACK_SIZE], ends: [0; SORT_STACK_SIZE], depths: [0; SORT_STACK_SIZE], count: 0 };
+        schedule(stack, 0, n, sort_depth(n));
+        let remaining = n;
+        while stack.count > 0 && remaining > 0
+            inv 0 <= stack.count && stack.count <= SORT_STACK_SIZE && remaining >= 0 && n == self.len && capacity <= self.cap
+            dec remaining
         {
-            start = start - 1;
-            vec_sift_down(self, start, n, compare);
-        }
-        let end = n;
-        while end > 1
-            inv end >= 0 && end <= n && n == self.len && capacity <= self.cap
-        {
-            end = end - 1;
-            vec_swap(self, 0, end);
-            vec_sift_down(self, 0, end, compare);
+            let top = stack.count - 1;
+            stack.count = top;
+            let lo = stack.starts[top];
+            let hi = stack.ends[top];
+            let depth = stack.depths[top];
+            if lo < 0 || lo > hi || hi > n || hi - lo <= 1 || depth < 0 || depth > SORT_MAX_DEPTH - top { ret; }
+            let split = vec_split(self, lo, hi, depth, compare);
+            schedule_split(stack, lo, hi, depth, split, 1);
+            remaining = remaining - 1;
         }
     }
 
@@ -1371,6 +1642,24 @@ impl<T> Vec<T> {
         eff { mem }
     {
         vec_clear(self);
+    }
+
+    pub fn try_reserve(inout self, need: i64) -> Result<(), AllocError>
+        ens self.len == old(self.len) && self.cap >= old(self.cap)
+        ens ret != Result::Ok(()) || self.cap >= need
+        ens ret == Result::Ok(()) || self.cap == old(self.cap)
+        eff { mem }
+    {
+        ret vec_try_reserve(self, need);
+    }
+
+    pub fn try_push(inout self, own x: T) -> Result<(), AllocError>
+        ens self.cap >= old(self.cap)
+        ens ret != Result::Ok(()) || self.len == old(self.len) + 1
+        ens ret == Result::Ok(()) || (self.len == old(self.len) && self.cap == old(self.cap))
+        eff { mem }
+    {
+        ret vec_try_push(self, x);
     }
 
     pub fn reserve(inout self, need: i64)
@@ -1683,6 +1972,8 @@ fn verify_instances() eff { mem } {
     let tail: Option<i64> = numbers.pop();
     numbers.clear();
     let cleared: bool = numbers.is_empty();
+    let reserve_result = numbers.try_reserve(64);
+    let push_result = numbers.try_push(8);
 
     let words: Vec<String> = vec_new();
     let word: String = string_new();

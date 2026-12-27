@@ -2,6 +2,9 @@ use super::{reject_reserved_ident, Parser, TokenKind};
 use std::collections::HashSet;
 use word_ast::ast::*;
 
+mod guards;
+use guards::Case;
+
 struct Pattern {
     expr: Option<Expr>,
     binding: Option<String>,
@@ -17,6 +20,18 @@ struct PatternSet {
 }
 
 impl PatternSet {
+    fn remove(&mut self, pattern: &Pattern) {
+        if let Some(expr) = &pattern.expr {
+            if let Some(value) = expr.pattern_integer() {
+                self.integers.remove(&value);
+            } else if let ExprKind::Bool(value) = expr.kind {
+                self.booleans.remove(&value);
+            }
+        } else {
+            self.wildcard = false;
+        }
+    }
+
     fn insert(&mut self, pattern: &Pattern, first: bool, more: bool) -> Result<(), &'static str> {
         if self.wildcard {
             return Err("unreachable match pattern after wildcard");
@@ -183,42 +198,107 @@ impl Parser {
         self.payload_expr(args, span)
     }
 
+    pub(super) fn if_let(&mut self, value: bool) -> Result<(Expr, Vec<MatchArm>), String> {
+        self.expect(TokenKind::Let)?;
+        let patterns = self.match_alternatives(false)?;
+        let wildcard = patterns[0].expr.is_none();
+        self.expect(TokenKind::Eq)?;
+        let scrutinee = self.parse_expr_no_struct()?;
+        let before = self.pos + self.expanded_pattern_tokens;
+        let mut then_body = self.with_move_binding(patterns[0].binds_move(), Self::parse_block)?;
+        self.charge_expansion(
+            scrutinee.span,
+            (self.pos + self.expanded_pattern_tokens - before).saturating_mul(patterns.len() - 1),
+        )?;
+        if wildcard && self.peek().kind == TokenKind::Else {
+            return Err(self.pattern_error(self.peek().span, "unreachable else after wildcard"));
+        }
+        if value && self.peek().kind != TokenKind::Else {
+            return Err(
+                self.pattern_error(self.peek().span, "expected 'else' in if let expression")
+            );
+        }
+        let mut else_body = self.else_block()?;
+        if value {
+            super::promote_tail_value_stmt(&mut then_body);
+            super::promote_tail_value_stmt(&mut else_body);
+        }
+        let mut arms = Vec::new();
+        Pattern::expand(patterns, then_body, false, &mut arms);
+        if !wildcard {
+            arms.push(MatchArm {
+                inout: false,
+                pattern: None,
+                binding: None,
+                body: else_body,
+            });
+        }
+        Ok((scrutinee, arms))
+    }
+
     pub(super) fn match_arms(
         &mut self,
+        scrutinee: &mut Expr,
         inout: bool,
+        value: bool,
         mut parse_body: impl FnMut(&mut Self) -> Result<Vec<Stmt>, String>,
     ) -> Result<Vec<MatchArm>, String> {
-        const MAX_EXPANDED_PATTERN_TOKENS: usize = 1 << 16;
         self.expect(TokenKind::LBrace)?;
-        let mut arms = Vec::new();
+        let mut cases = Vec::new();
         let mut seen = PatternSet::default();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let start = self.peek().span;
-            let alternatives = self.match_alternatives(inout, &mut seen)?;
-            self.expect(TokenKind::FatArrow)?;
-            let before = self.pos + self.expanded_pattern_tokens;
-            let body = self.with_move_binding(alternatives[0].binds_move(), &mut parse_body)?;
-            let size = self.pos + self.expanded_pattern_tokens - before;
-            self.expanded_pattern_tokens = self
-                .expanded_pattern_tokens
-                .saturating_add(size.saturating_mul(alternatives.len() - 1));
-            if self.expanded_pattern_tokens > MAX_EXPANDED_PATTERN_TOKENS {
-                return Err(self.pattern_error(start, "expanded match patterns exceed size limit"));
+            let alternatives = self.match_alternatives(inout)?;
+            let guarded = self.peek().kind == TokenKind::If;
+            for pat in &alternatives {
+                let at = pat.expr.as_ref().map_or(start, |e| e.span);
+                seen.insert(pat, true, false)
+                    .map_err(|message| self.pattern_error(at, message))?;
+                if guarded {
+                    seen.remove(pat);
+                }
             }
+            let before = self.pos + self.expanded_pattern_tokens;
+            let binds_move = alternatives[0].binds_move();
+            let guard = if guarded {
+                self.advance();
+                let saved = std::mem::replace(&mut self.allow_implies, false);
+                let expr = self.with_move_binding(binds_move, Self::parse_expr_allow_struct);
+                self.allow_implies = saved;
+                Some(expr?)
+            } else {
+                None
+            };
+            self.expect(TokenKind::FatArrow)?;
+            let body = self.with_move_binding(binds_move, &mut parse_body)?;
+            let size = self.pos + self.expanded_pattern_tokens - before;
+            self.charge_expansion(start, size.saturating_mul(alternatives.len() - 1))?;
+            let mut arms = Vec::new();
             Pattern::expand(alternatives, body, inout, &mut arms);
+            cases.extend(arms.into_iter().map(|arm| Case {
+                arm,
+                guard: guard.as_ref().map(crate::copy::copy_expr),
+                size,
+                start,
+            }));
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             }
         }
         self.expect(TokenKind::RBrace)?;
-        Ok(arms)
+        self.lower_guards(scrutinee, cases, value)
     }
 
-    fn match_alternatives(
-        &mut self,
-        inout: bool,
-        seen: &mut PatternSet,
-    ) -> Result<Vec<Pattern>, String> {
+    fn charge_expansion(&mut self, span: Span, size: usize) -> Result<(), String> {
+        self.expanded_pattern_tokens = self.expanded_pattern_tokens.saturating_add(size);
+        if self.expanded_pattern_tokens > 1 << 16 {
+            return Err(self.pattern_error(span, "expanded match patterns exceed size limit"));
+        }
+        Ok(())
+    }
+
+    fn match_alternatives(&mut self, inout: bool) -> Result<Vec<Pattern>, String> {
+        let mut seen = PatternSet::default();
         let mut patterns = Vec::new();
         loop {
             let at = self.peek().span;

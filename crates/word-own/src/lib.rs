@@ -6,6 +6,7 @@ use word_ast::NodeKey;
 mod environment;
 pub use environment::{Environment, Loan};
 mod exits;
+mod liveness;
 mod loans;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
 
@@ -439,6 +440,7 @@ impl<'a> TypeTable<'a> {
 
 #[derive(Clone)]
 struct Var {
+    lifetime: liveness::Lifetime,
     loans: Vec<Loan>,
     binding: Option<NodeKey>,
     name: String,
@@ -490,6 +492,7 @@ struct Pass<'t, 'a> {
     crate_name: String,
     copy_params: BTreeSet<String>,
     scopes: Scopes,
+    uses: Vec<liveness::Uses>,
     loops: Vec<LoopCtx>,
     self_name: Option<String>,
     report: OwnReport,
@@ -506,6 +509,9 @@ fn merge_scopes(into: &mut Scopes, other: &Scopes) {
             x.live |= y.live;
             x.moved |= y.moved;
             x.derived |= y.derived;
+            x.lifetime
+                .retained
+                .extend(y.lifetime.retained.iter().cloned());
         }
     }
 }
@@ -720,6 +726,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let borrow = view || inout;
         let live = !borrow;
         let v = Var {
+            lifetime: liveness::Lifetime::default(),
             loans: Vec::new(),
             binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
@@ -1222,6 +1229,19 @@ impl<'t, 'a> Pass<'t, 'a> {
             } else {
                 None
             };
+        let sinks: Vec<_> = sig
+            .params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                (p.ownership != Ownership::View
+                    && (self.contains_slice(Some(&p.ty)) && !matches!(p.ty, Type::Slice(_))
+                        || self
+                            .table
+                            .contains_slice_of_slice(&self.crate_name, &p.ty, 0)))
+                .then_some(i)
+            })
+            .collect();
         let mut mutable_aggregate = false;
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
@@ -1275,6 +1295,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Own | Ownership::Copy => Use::Read,
             };
             let v = self.value(arg, mode);
+            if sinks.iter().any(|sink| *sink != i) && self.contains_slice(v.ty.as_ref()) {
+                self.retain_sources(arg);
+            }
             let scoped = mode != Use::Move
                 && place_path(arg).is_some_and(|path| {
                     self.var(&path[0])
@@ -1460,23 +1483,24 @@ impl<'t, 'a> Pass<'t, 'a> {
             if callee == "thread.spawn" && i == 0 {
                 continue;
             }
-            if i == 0
-                && matches!(
-                    callee,
-                    "mem.free"
-                        | "mem.realloc"
-                        | "mem.put"
-                        | "mem.take"
-                        | "mem.store_i64"
-                        | "mem.store_u64"
-                        | "mem.store_u8"
-                        | "mem.move_bytes"
-                        | "slice.set"
-                        | "slice.store_u8"
-                        | "slice.store_i64"
-                        | "fs.close"
-                        | "net.close"
-                )
+            if (i + 1 == args.len() && word_ast::writes_output_slice(callee))
+                || i == 0
+                    && matches!(
+                        callee,
+                        "mem.free"
+                            | "mem.realloc"
+                            | "mem.put"
+                            | "mem.take"
+                            | "mem.store_i64"
+                            | "mem.store_u64"
+                            | "mem.store_u8"
+                            | "mem.move_bytes"
+                            | "slice.set"
+                            | "slice.store_u8"
+                            | "slice.store_i64"
+                            | "fs.close"
+                            | "net.close"
+                    )
             {
                 self.check_write(a);
                 if let Some(v) = place_path(a).and_then(|p| self.var(&p[0])) {
@@ -1508,7 +1532,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.lend(a, &mut lent);
             }
             if stored {
-                self.no_escape(&v, &a.span);
+                self.stored(a, &v, &a.span);
             }
             if consumes
                 && matches!(a.kind, ExprKind::FieldAccess(..))
@@ -1547,6 +1571,8 @@ impl<'t, 'a> Pass<'t, 'a> {
             },
             "slice.sub" | "slice.subslice" => vals.first().and_then(|v| v.ty.clone()),
             "slice.get" => first_elem,
+            "slice.len" | "slice.load_i64" => Some(Type::I64),
+            "slice.load_u8" => Some(Type::U8),
             "mem.slice" => typed.map(|t| Type::Slice(Box::new(t))),
             "mem.take" | "mem.copy" | "mem.place" => typed,
             "thread.spawn" => Some(Type::Resource {
@@ -1554,6 +1580,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 state: "Running".to_string(),
             }),
             "bits_i64_to_u64" => Some(Type::U64),
+            "math.sqrt_f64" => Some(Type::F64),
+            "bits.popcount" | "bits.clz" | "bits.ctz" => Some(Type::I64),
             "bits_u64_to_i64" | "fmt.float_byte" | "thread.join" => Some(Type::I64),
             "os.env" => Some(Type::Slice(Box::new(Type::U8))),
             "mem.alloc" | "mem.realloc" | "mem.size_of" => Some(Type::I64),
@@ -1655,7 +1683,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             return false;
         };
         let path = parent.child(prefix.len());
-        if self.stmts(prefix, parent) {
+        if self.sequence(body, prefix.len(), parent, None) {
             return true;
         }
         match &last.kind {
@@ -1664,7 +1692,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_position(e, false);
                 self.transfer = Some(Vec::new());
                 let v = self.value(e, Use::Move);
-                self.no_escape(&v, &e.span);
+                self.stored(e, &v, &e.span);
                 *derived |= v.derived;
                 if ty.is_none() {
                     *ty = v.ty;
@@ -1891,10 +1919,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 self.declare(self.index.at(&arm_path), b, payload, own, false, derived);
                 self.attach_loans(loans);
+                let payload = self.scopes.last_mut().unwrap().last_mut().unwrap();
+                payload.lifetime.implicit = inout;
                 if !inout && borrowed_payload && !on_self && !match_view {
-                    let v = self.scopes.last_mut().unwrap().last_mut().unwrap();
-                    v.binding = None;
-                    v.live = partial;
+                    payload.binding = None;
+                    payload.live = partial;
                 }
             } else if droppable && !borrowed_payload {
                 if arm.pattern.is_none() {
@@ -1988,7 +2017,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 continues: Vec::new(),
             });
             self.scopes.push(Vec::new());
-            let prefix_exits = self.stmts(prefix, &path.child(0));
+            let prefix_exits = self.sequence(prefix, prefix.len(), &path.child(0), Some(cond));
             if !prefix_exits {
                 self.check_inout_position(cond, true);
                 self.value(cond, Use::Read);
@@ -2010,6 +2039,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                         before.live = true;
                         changed = true;
                     }
+                    let held = &mut before.lifetime.retained;
+                    let prior = held.len();
+                    held.extend(back.lifetime.retained.iter().cloned());
+                    changed |= held.len() != prior;
                     if back.derived && !before.derived {
                         before.derived = true;
                         changed = true;
@@ -2073,10 +2106,7 @@ impl<'t, 'a> Pass<'t, 'a> {
     }
 
     fn stmts(&mut self, stmts: &[Stmt], parent: &HirPath) -> bool {
-        stmts
-            .iter()
-            .enumerate()
-            .any(|(i, s)| self.stmt(s, &parent.child(i)))
+        self.sequence(stmts, stmts.len(), parent, None)
     }
 
     fn stmt(&mut self, s: &Stmt, path: &HirPath) -> bool {
@@ -2176,7 +2206,17 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 self.check_unpack(name, ty.as_ref(), &s.span);
                 let derived = v.derived || borrowing && matches!(ty, Some(Type::Slice(_)));
+                let parents = if ty
+                    .as_ref()
+                    .is_some_and(|ty| self.table.contains_slice_or_tp(&self.crate_name, ty, 0))
+                    || matches!(value.kind, ExprKind::Closure(_))
+                {
+                    self.dependencies(value)
+                } else {
+                    Vec::new()
+                };
                 self.declare(self.index.at(path), name, ty, own, false, derived);
+                self.link_sources(parents);
                 self.attach_loans(loans);
                 false
             }
@@ -2206,7 +2246,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             StmtKind::Assign { name, value } => {
                 self.check_inout_position(value, false);
                 let v = self.value(value, Use::Move);
-                self.no_escape(&v, &s.span);
+                self.stored(value, &v, &s.span);
                 let Some((i, j)) = self.find(name) else {
                     return false;
                 };
@@ -2251,7 +2291,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             } => {
                 self.check_inout_position(value, false);
                 let v = self.value(value, Use::Move);
-                self.no_escape(&v, &s.span);
+                self.stored(value, &v, &s.span);
                 self.check_moved(target, &s.span);
                 let Some(root) = self.var(target).cloned() else {
                     return false;
@@ -2323,7 +2363,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_arg(target);
                 let old = self.value(target, Use::Read);
                 let v = self.value(value, Use::Move);
-                self.no_escape(&v, &s.span);
+                self.stored(value, &v, &s.span);
                 if let Some(root) = place_path(target).and_then(|p| p.into_iter().next()) {
                     self.check_moved(&root, &s.span);
                     let mut calls = Vec::new();
@@ -2385,7 +2425,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_inout_position(index, false);
                 self.value(index, Use::Read);
                 let v = self.value(value, Use::Move);
-                self.no_escape(&v, &s.span);
+                self.stored(value, &v, &s.span);
                 self.check_moved(array, &s.span);
                 if self.var(array).is_none() && self.table.consts.contains_key(array) {
                     self.diag(
@@ -2518,6 +2558,7 @@ fn analyze_bindings(
         crate_name: f.crate_name.clone(),
         copy_params,
         scopes: vec![Vec::new()],
+        uses: Vec::new(),
         loops: Vec::new(),
         self_name: self_name.map(str::to_string),
         report: OwnReport::default(),

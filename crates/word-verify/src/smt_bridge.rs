@@ -581,6 +581,11 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<(Formula, Formula)> {
         let negated = |f: Formula| (f.clone(), Formula::negation(f));
+        if let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) = &e.kind {
+            if let Some(result) = self.struct_comparison_meaning(*op, l, r, st, subst) {
+                return result;
+            }
+        }
         match &e.kind {
             ExprKind::Call { callee, args, .. } if callee == "perm" => {
                 let [a, b] = args.as_slice() else { return None };
@@ -890,6 +895,12 @@ impl<'a> UnitCx<'_, 'a> {
             } => {
                 for (at, a) in args.iter().enumerate() {
                     self.collect_expr_mutated_structs(f, a, child(at), out);
+                }
+                if matches!(&e.kind, ExprKind::Call { callee, .. } if writes_output_slice(callee)) {
+                    out.insert(written_marker("$memory"));
+                    if let Some(root) = args.last().and_then(crate::summary::buffer_root) {
+                        out.insert(written_marker(root));
+                    }
                 }
                 if matches!(&e.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "slice.store_u8" | "slice.store_i64" | "slice.set" | "mem.put"))
                 {

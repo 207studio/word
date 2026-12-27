@@ -80,7 +80,7 @@ impl SurfaceResolver {
                 .or_default()
                 .push(e.name.clone());
         }
-        let mut consts = HashMap::new();
+        let mut consts = super::LocalTypes::default();
         for c in &program.consts {
             bind_ty(&mut consts, &c.name, Some(c.ty.clone()));
         }
@@ -109,7 +109,7 @@ impl SurfaceResolver {
             )?;
         }
         for s in &mut program.structs {
-            let mut env = self.consts.clone();
+            let mut env = self.consts.in_proof();
             for (fname, fty) in &s.fields {
                 bind_ty(&mut env, fname, Some(fty.clone()));
             }
@@ -149,7 +149,7 @@ impl SurfaceResolver {
         }
         for iface in &mut program.ifaces {
             for m in &mut iface.methods {
-                let mut env = self.consts.clone();
+                let mut env = self.consts.in_proof();
                 let mut has_v_param = false;
                 for p in &m.params {
                     if p.name == "v" {
@@ -215,7 +215,7 @@ impl SurfaceResolver {
             }
         }
         for f in &mut program.functions {
-            let mut env = self.consts.clone();
+            let mut env = self.consts.in_proof();
             let mut has_v_param = false;
             for p in &f.params {
                 if p.name == "v" {
@@ -299,6 +299,7 @@ impl SurfaceResolver {
             if let Some(ref mut dec) = f.decreases {
                 self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
             }
+            env.proof = f.is_lemma;
             self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
         }
         for d in &mut program.drops {

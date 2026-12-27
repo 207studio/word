@@ -215,7 +215,7 @@ fn emit_float_binop(
 }
 
 pub(crate) fn emit_unop(out: &mut Vec<u8>, op: IrUnOp, ty: IrType, v: u32) -> Result<(), String> {
-    if (op == IrUnOp::FNeg) != ty.is_float() {
+    if !op.accepts(ty) {
         return Err(format!("wasm: operator {:?} on operand type {:?}", op, ty));
     }
     match op {
@@ -228,10 +228,22 @@ pub(crate) fn emit_unop(out: &mut Vec<u8>, op: IrUnOp, ty: IrType, v: u32) -> Re
             emit_local_get(out, v);
             out.extend_from_slice(&[0x50, 0xad]);
         }
-        IrUnOp::FNeg => {
+        IrUnOp::Clz | IrUnOp::Ctz | IrUnOp::Popcount => {
+            emit_local_get(out, v);
+            out.push(match op {
+                IrUnOp::Clz => 0x79,
+                IrUnOp::Ctz => 0x7a,
+                _ => 0x7b,
+            });
+        }
+        IrUnOp::FNeg | IrUnOp::SqrtF64 => {
             emit_local_get(out, v);
             emit_float_from_bits(out, ty);
-            out.push(if ty == IrType::F32 { 0x8c } else { 0x9a });
+            out.push(match (op, ty) {
+                (IrUnOp::SqrtF64, _) => 0x9f,
+                (_, IrType::F32) => 0x8c,
+                _ => 0x9a,
+            });
             emit_float_to_bits(out, ty);
         }
     }

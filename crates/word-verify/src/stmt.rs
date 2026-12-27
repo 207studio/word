@@ -553,12 +553,12 @@ impl<'a> UnitCx<'_, 'a> {
             } = fn_ret_ty
             {
                 if let Some((rname, own, status)) = st.linear_state.get(v).cloned() {
-                    if own == Ownership::View {
+                    if own != Ownership::Own {
                         self.emit_fn_diag(
                             f,
                             "E_RETURN_VIEW",
                             &stmt.span,
-                            format!("cannot transfer ownership of `view` resource '{}'", v),
+                            format!("cannot transfer ownership of borrowed resource '{}'", v),
                             Some(format!("own {}@{}", exp_r, exp_s)),
                             format!("change '{}' to `own`", v),
                         );
@@ -597,12 +597,15 @@ impl<'a> UnitCx<'_, 'a> {
                 Some(v.as_str())
             } else if matches!(fn_ret_ty, Type::Enum(en) if is_builtin_os_result_enum(en)) {
                 if let Some((rname, own, status)) = st.linear_state.get(v).cloned() {
-                    if own == Ownership::View {
+                    if own != Ownership::Own {
                         self.emit_fn_diag(
                             f,
                             "E_RETURN_VIEW",
                             &stmt.span,
-                            format!("cannot transfer ownership of `view` linear result '{}'", v),
+                            format!(
+                                "cannot transfer ownership of borrowed linear result '{}'",
+                                v
+                            ),
                             Some(format!("own {}", rname)),
                             format!("change '{}' to `own`", v),
                         );
@@ -642,14 +645,14 @@ impl<'a> UnitCx<'_, 'a> {
             return false;
         };
         if let Some((rname, own, status)) = st.linear_state.get(var).cloned() {
-            if own == Ownership::View {
+            if own != Ownership::Own {
                 self.emit_fn_diag(
                     f,
                     "E_VIEW_MUTATE",
                     &stmt.span,
-                    format!("cannot transition read-only `view` resource '{}'", var),
+                    format!("cannot transition borrowed resource '{}'", var),
                     Some(format!("own {}", var)),
-                    format!("change parameter '{}' from `view` to `own`", var),
+                    format!("change parameter '{}' to `own`", var),
                 );
             } else if let ResourceStatus::Consumed(line) = status {
                 self.emit_fn_diag(
@@ -722,12 +725,12 @@ impl<'a> UnitCx<'_, 'a> {
                     Some(format!("{} closed via OS close intrinsic", var)),
                     "close OS handles with `fs.close(...)` or `net.close(...)` (or `match` a Result enum)".to_string(),
                 );
-            } else if own == Ownership::View {
+            } else if own != Ownership::Own {
                 self.emit_fn_diag(
                     f,
                     "E_VIEW_CONSUME",
                     &stmt.span,
-                    format!("cannot consume read-only `view` resource '{}'", var),
+                    format!("cannot consume borrowed resource '{}'", var),
                     Some(format!("own {}", var)),
                     format!("require `own {}` to consume it", var),
                 );

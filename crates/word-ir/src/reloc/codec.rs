@@ -311,7 +311,15 @@ tags!(IrBinOp {
     FGt,
     FGe
 });
-tags!(IrUnOp { Neg, Not, FNeg });
+tags!(IrUnOp {
+    Neg,
+    Not,
+    FNeg,
+    SqrtF64,
+    Popcount,
+    Clz,
+    Ctz
+});
 tags!(IntrinsicKind {
     IoWriteStr,
     IoWrite,
@@ -350,7 +358,17 @@ tags!(IntrinsicKind {
     OsSyscall6,
     SyncWait,
     SyncWakeOne,
-    IoWriteFloat
+    IoWriteFloat,
+    TimeSleepMs,
+    OsCwd,
+    FsSeek,
+    FsRemoveFile,
+    FsStat,
+    FsReadDir,
+    NetSetReadTimeout,
+    NetSetWriteTimeout,
+    NetPollReadable,
+    MemTryAlloc
 });
 
 macro_rules! variants {

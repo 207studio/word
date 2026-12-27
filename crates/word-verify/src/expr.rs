@@ -1027,11 +1027,8 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let mut acc = self.with_expr(typed, |cx| cx.verify_expr_info(f, cur, st));
         for (op, node, l_expr, r_expr, parent) in steps.into_iter().rev() {
-            let ri = self.with_expr(crate::hir_view::child(parent, 1), |cx| {
-                cx.verify_expr_info(f, r_expr, st)
-            });
             acc = self.with_expr(parent, |cx| {
-                cx.verify_binop_evaluated(f, st, op, node, (acc, l_expr), (ri, r_expr))
+                cx.verify_binop_rhs(f, st, op, node, (acc, l_expr), r_expr)
             });
             acc.hir_ty = parent.map(|e| e.ty.clone());
         }

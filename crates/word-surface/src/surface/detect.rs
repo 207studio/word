@@ -110,7 +110,10 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         )?;
     }
     for (i, f) in program.functions.iter().enumerate() {
-        sites.needs_surface |= f.method_of.is_some();
+        sites.needs_surface |= f.method_of.is_some()
+            || f.type_bounds
+                .iter()
+                .any(|(_, bs)| bs.iter().any(|b| b.callable().is_some()));
         sites.specs(
             &f.params,
             f.requires
@@ -275,6 +278,7 @@ impl Sites {
                 }
                 ExprKind::Call { callee, args, .. } => {
                     self.needs_surface |= callee.contains("::")
+                        || super::receiver_or_intrinsic(callee).is_some()
                         || matches!(callee.as_str(), "io.print" | "io.println" | "io.write");
                     pending.extend(args.iter().rev());
                 }

@@ -514,7 +514,7 @@ impl<'a> UnitCx<'_, 'a> {
                         let dst_ssa = st.fresh(&dst_key);
                         st.bind_ssa(dst_key, dst_ssa.clone());
                         self.assume_range_for_type(st, &fty, &dst_ssa);
-                        st.equate(&dst_ssa, LinExpr::var(&src_ssa));
+                        st.bind_value(&dst_ssa, &LinExpr::var(&src_ssa));
                     }
                 }
             }
@@ -788,7 +788,7 @@ impl<'a> UnitCx<'_, 'a> {
                     } else {
                         self.assume_range_for_ssa_key(st, &dst_key, &fssa);
                     }
-                    st.equate(&fssa, LinExpr::var(ret_ssa));
+                    st.bind_value(&fssa, &LinExpr::var(ret_ssa));
                 }
             } else if let Some(src_path) = field_path(value) {
                 let mut visiting = Vec::new();
@@ -977,7 +977,7 @@ impl<'a> UnitCx<'_, 'a> {
             let ssa = st.fresh(&key);
             st.bind_ssa(key.clone(), ssa.clone());
             self.assume_range_for_ssa_key(st, &key, &ssa);
-            st.equate(&ssa, LinExpr::var(source));
+            st.bind_value(&ssa, &LinExpr::var(source));
         }
     }
 
@@ -995,7 +995,7 @@ impl<'a> UnitCx<'_, 'a> {
                     value: LinExpr,
                     out: &mut BTreeMap<String, String>| {
             let ssa = st.fresh("lit");
-            st.equate(&ssa, value);
+            st.bind_value(&ssa, &value);
             out.insert(key, ssa);
         };
         match ty {

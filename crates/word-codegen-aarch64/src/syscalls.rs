@@ -154,40 +154,23 @@ impl CodegenAArch64 {
 
     pub(super) fn emit_runtime_fs_open(&mut self) {
         self.begin_runtime("$rt_fs_open");
-        self.emit_u32(enc_cmp_imm(X1, 0));
-        let bge_nonneg = self.emit_b_cond_placeholder(COND_GE);
-        self.emit_mov_imm64(X0, (-22i64) as u64);
-        self.emit_u32(enc_ret());
-        let nonneg_off = self.code.len();
-        let _ = self.patch_b_cond(bge_nonneg, COND_GE, nonneg_off);
-        self.emit_u32(enc_cmp_imm(X1, 4095));
-        let ble_ok = self.emit_b_cond_placeholder(COND_LE);
-        self.emit_mov_imm64(X0, (-36i64) as u64);
-        self.emit_u32(enc_ret());
-        let ok_off = self.code.len();
-        let _ = self.patch_b_cond(ble_ok, COND_LE, ok_off);
-
-        self.emit_sp_sub(4096);
-
-        self.emit_u32(enc_mov_sp(X10, SP));
-        let skip_copy = self.emit_cbz_placeholder(X1);
-        self.emit_u32(enc_mov_reg(X9, X1));
-        let loop_pos = self.code.len();
-        self.emit_u32(enc_sub_imm(X9, X9, 1, false));
-        self.emit_u32(enc_ldrb_reg(X11, X0, X9));
-        self.emit_u32(enc_strb_reg(X11, X10, X9));
-        let back = ((loop_pos as isize - self.code.len() as isize) / 4) as i32;
-        self.emit_u32(enc_cbnz(X9, back));
-        let after_copy = self.code.len();
-        let _ = self.patch_cbz(skip_copy, X1, after_copy);
-        self.emit_u32(enc_strb_reg(XZR, X10, X1));
-
+        self.enter(4096);
+        self.emit_path_copy();
         self.emit_mov_imm64(X0, (-100i64) as u64);
-        self.emit_u32(enc_mov_reg(X1, X10));
+        self.emit_u32(enc_mov_sp(X1, SP));
         self.emit_u32(enc_movz(X8, SYS_OPENAT as u16, 0));
         self.emit_u32(enc_svc0());
-        self.emit_sp_add(4096);
-        self.emit_u32(enc_ret());
+        self.emit_epilogue();
+    }
+
+    pub(super) fn emit_linux_mmap(&mut self) {
+        self.emit_u32(enc_movz(X0, 0, 0));
+        self.emit_u32(enc_movz(X2, 3, 0));
+        self.emit_u32(enc_movz(X3, 0x22, 0));
+        self.emit_u32(enc_movn(X4, 0, 0));
+        self.emit_u32(enc_movz(X5, 0, 0));
+        self.emit_u32(enc_movz(X8, SYS_MMAP as u16, 0));
+        self.emit_u32(enc_svc0());
     }
 
     pub(super) fn emit_runtime_net_tcp_listen(&mut self) {

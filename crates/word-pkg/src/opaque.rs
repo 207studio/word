@@ -370,6 +370,8 @@ impl<'a> Env<'a> {
                 }
                 match callee.as_str() {
                     "bits_i64_to_u64" => return Type::U64,
+                    "math.sqrt_f64" => return Type::F64,
+                    "bits.popcount" | "bits.clz" | "bits.ctz" => return Type::I64,
                     "bits_u64_to_i64" => return Type::I64,
                     _ => {}
                 }

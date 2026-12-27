@@ -86,13 +86,13 @@ impl<'a> UnitCx<'_, 'a> {
                         .get(name)
                         .copied()
                         .unwrap_or(Ownership::Own);
-                    if sown == Ownership::View && target_own == Ownership::Own {
+                    if sown != Ownership::Own && target_own == Ownership::Own {
                         self.emit_fn_diag(
                             f,
                             "E_VIEW_MOVE",
                             &stmt.span,
                             format!(
-                                "cannot move `view` resource '{}' into `own` variable '{}'",
+                                "cannot move borrowed resource '{}' into `own` variable '{}'",
                                 src, name
                             ),
                             Some(format!("own {}", name)),

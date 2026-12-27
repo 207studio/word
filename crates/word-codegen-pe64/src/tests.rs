@@ -500,14 +500,28 @@ fn test_clock_import_conditional_and_linux_hw_fail_closed() {
             "KERNEL32.dll".to_string(),
             vec![
                 "ExitProcess".to_string(),
+                "QueryPerformanceFrequency".to_string(),
                 "QueryPerformanceCounter".to_string(),
             ]
         )]
     );
 
     let os_prog = parse("fn main() -> i64 { ret os.argc(); }");
-    let err = compile_to_pe64_bytes(&os_prog).unwrap_err();
-    assert!(err.contains("os.argc"), "unexpected error: {}", err);
+    let pe = compile_to_pe64_bytes(&os_prog).unwrap();
+    assert_eq!(
+        parse_pe_imports(&pe),
+        vec![
+            (
+                "KERNEL32.dll".into(),
+                vec![
+                    "GetCommandLineW".into(),
+                    "LocalFree".into(),
+                    "ExitProcess".into()
+                ]
+            ),
+            ("SHELL32.dll".into(), vec!["CommandLineToArgvW".into()]),
+        ]
+    );
 
     let hw_out_prog = parse("fn main() -> i64 { hw.out(96, 1); ret 0; }");
     let err_hw_out = compile_to_pe64_bytes(&hw_out_prog).unwrap_err();
@@ -518,8 +532,6 @@ fn test_clock_import_conditional_and_linux_hw_fail_closed() {
     );
 
     let forbidden_kinds = [
-        (IntrinsicKind::OsArgc, "os.argc"),
-        (IntrinsicKind::OsArgv, "os.argv"),
         (IntrinsicKind::OsExecSh, "os.exec_sh"),
         (IntrinsicKind::OsSyscall6, "os.syscall6"),
         (IntrinsicKind::HwOut, "hw.out"),

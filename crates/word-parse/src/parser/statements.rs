@@ -192,9 +192,11 @@ impl Parser {
     ) -> Result<(Expr, Vec<MatchArm>, Option<Type>), String> {
         let keyword = self.expect(TokenKind::Match)?;
         let inout = self.match_inout();
-        let scrutinee = self.parse_value_subject(keyword)?;
+        let mut scrutinee = self.parse_value_subject(keyword)?;
         let mut first_ty = None;
-        let arms = self.match_arms(inout, |parser| parser.parse_value_arm(&mut first_ty))?;
+        let arms = self.match_arms(&mut scrutinee, inout, true, |parser| {
+            parser.parse_value_arm(&mut first_ty)
+        })?;
         Ok((scrutinee, arms, first_ty))
     }
 
@@ -364,22 +366,16 @@ impl Parser {
 
     fn parse_if_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
+        if self.peek().kind == TokenKind::Let {
+            let (scrutinee, arms) = self.if_let(false)?;
+            return Ok(vec![Stmt {
+                span,
+                kind: StmtKind::Match { scrutinee, arms },
+            }]);
+        }
         let cond = self.parse_expr_no_struct()?;
         let then_body = self.parse_block()?;
-        let else_body = if self.peek().kind == TokenKind::Else {
-            self.advance();
-            if self.peek().kind == TokenKind::If {
-                let if_span = self.peek().span;
-                self.enter_depth(if_span)?;
-                let r = self.parse_stmts();
-                self.leave_depth();
-                r?
-            } else {
-                self.parse_block()?
-            }
-        } else {
-            Vec::new()
-        };
+        let else_body = self.else_block()?;
         Ok(vec![Stmt {
             kind: StmtKind::If {
                 cond,
@@ -390,11 +386,28 @@ impl Parser {
         }])
     }
 
+    pub(super) fn else_block(&mut self) -> Result<Vec<Stmt>, String> {
+        if self.peek().kind == TokenKind::Else {
+            self.advance();
+            if self.peek().kind == TokenKind::If {
+                let if_span = self.peek().span;
+                self.enter_depth(if_span)?;
+                let r = self.parse_stmts();
+                self.leave_depth();
+                r
+            } else {
+                self.parse_block()
+            }
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn parse_match_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
         let inout = self.match_inout();
-        let scrutinee = self.parse_expr_no_struct()?;
-        let arms = self.match_arms(inout, |parser| {
+        let mut scrutinee = self.parse_expr_no_struct()?;
+        let arms = self.match_arms(&mut scrutinee, inout, false, |parser| {
             if parser.peek().kind == TokenKind::LBrace {
                 return parser.parse_block();
             }
@@ -610,14 +623,21 @@ impl Parser {
             _ => {}
         }
         let target = self.parse_expr()?;
-        let kind = self.finish_place_stmt(target)?;
-        Ok(vec![Stmt { kind, span }])
+        self.finish_place_stmt(target, span)
     }
 
-    fn finish_place_stmt(&mut self, target: Expr) -> Result<StmtKind, String> {
-        if self.peek().kind != TokenKind::Eq {
-            return Ok(StmtKind::Expr(target));
-        }
+    fn finish_place_stmt(&mut self, mut target: Expr, span: Span) -> Result<Vec<Stmt>, String> {
+        let op = match self.peek().kind {
+            TokenKind::PlusEq => Some(BinOp::Add),
+            TokenKind::MinusEq => Some(BinOp::Sub),
+            TokenKind::Eq => None,
+            _ => {
+                return Ok(vec![Stmt {
+                    kind: StmtKind::Expr(target),
+                    span,
+                }])
+            }
+        };
         let mut root = &target;
         while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &root.kind {
             root = base;
@@ -629,11 +649,81 @@ impl Parser {
                 root.span.line, root.span.col
             ));
         }
-        self.advance();
-        Ok(StmtKind::PlaceAssign {
-            target,
-            value: self.parse_expr()?,
-        })
+        let operator = self.advance().span;
+        let rhs = self.parse_expr()?;
+        let mut out = Vec::new();
+        let kind = if let Some(op) = op {
+            self.capture_indices(&mut target, &mut out);
+            let value = Expr {
+                kind: ExprKind::BinOp(op, Box::new(copy_expr(&target)), Box::new(rhs)),
+                span: operator,
+            };
+            let mut base = &target;
+            let mut fields = Vec::new();
+            while let ExprKind::FieldAccess(inner, field) = &base.kind {
+                fields.push(field.clone());
+                base = inner;
+            }
+            fields.reverse();
+            match &base.kind {
+                ExprKind::Var(name) if fields.is_empty() => StmtKind::Assign {
+                    name: name.clone(),
+                    value,
+                },
+                ExprKind::Var(name) => StmtKind::FieldAssign {
+                    target: name.clone(),
+                    fields,
+                    value,
+                },
+                ExprKind::Index(array, index) if matches!(array.kind, ExprKind::Var(_)) => {
+                    let ExprKind::Var(name) = &array.kind else {
+                        unreachable!()
+                    };
+                    StmtKind::IndexAssign {
+                        array: name.clone(),
+                        index: copy_expr(index),
+                        fields,
+                        value,
+                    }
+                }
+                _ => StmtKind::PlaceAssign { target, value },
+            }
+        } else {
+            StmtKind::PlaceAssign { target, value: rhs }
+        };
+        out.push(Stmt { kind, span });
+        Ok(out)
+    }
+
+    fn capture_indices(&mut self, place: &mut Expr, out: &mut Vec<Stmt>) {
+        match &mut place.kind {
+            ExprKind::FieldAccess(base, _) => self.capture_indices(base, out),
+            ExprKind::Index(base, index) => {
+                self.capture_indices(base, out);
+                if index.pattern_integer().is_none() {
+                    let name = self.fresh_local("index");
+                    let span = index.span;
+                    let value = std::mem::replace(
+                        index.as_mut(),
+                        Expr {
+                            kind: ExprKind::Var(name.clone()),
+                            span,
+                        },
+                    );
+                    out.push(Stmt {
+                        span,
+                        kind: StmtKind::Let {
+                            name,
+                            ownership: Ownership::Copy,
+                            ty: Type::Infer,
+                            refinement: None,
+                            value,
+                        },
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     fn parse_expr_stmt(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -652,14 +742,17 @@ impl Parser {
         let bracket = self.advance().span;
         let index = self.parse_expr_allow_struct()?;
         self.expect(TokenKind::RBracket)?;
-        let kind = if let Some(fields) = self.assignment_fields(1)? {
+        let stmts = if let Some(fields) = self.assignment_fields(1)? {
             let value = self.parse_expr()?;
-            StmtKind::IndexAssign {
-                fields,
-                array: name,
-                index,
-                value,
-            }
+            vec![Stmt {
+                kind: StmtKind::IndexAssign {
+                    fields,
+                    array: name,
+                    index,
+                    value,
+                },
+                span,
+            }]
         } else {
             if matches!(name.as_str(), "iface" | "impl" | "drop" | "extern") {
                 self.record_failure(span);
@@ -679,10 +772,10 @@ impl Parser {
             let left = self.parse_cast_tail(place)?;
             let left = self.parse_binop_tail(left, origin)?;
             let target = self.parse_implies_tail(left)?;
-            self.finish_place_stmt(target)?
+            self.finish_place_stmt(target, span)?
         };
         self.expr_height.merge(siblings);
-        Ok(vec![Stmt { kind, span }])
+        Ok(stmts)
     }
 }
 

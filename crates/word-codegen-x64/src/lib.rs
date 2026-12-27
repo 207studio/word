@@ -31,6 +31,7 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 const EHDR_SIZE: u64 = 64;
 const PHDR_SIZE: u64 = 56;
 const PAGE_SIZE: u32 = 4096;
+const POPCOUNT_BSS_OFFSET: i32 = 8;
 const FUTEX_WAIT_PRIVATE: i64 = 128;
 const FUTEX_WAKE_PRIVATE: i64 = 129;
 const CLOCK_FORBIDDEN: &str = "E_TARGET_UNSUPPORTED: codegen (baremetal-x64): Linux-only intrinsic 'clock.now_ns' is forbidden on bare-metal target";
@@ -71,6 +72,16 @@ fn is_baremetal_forbidden_intrinsic(kind: IntrinsicKind) -> bool {
     matches!(
         kind,
         IntrinsicKind::IoWriteStr
+            | IntrinsicKind::TimeSleepMs
+            | IntrinsicKind::OsCwd
+            | IntrinsicKind::FsSeek
+            | IntrinsicKind::FsRemoveFile
+            | IntrinsicKind::FsStat
+            | IntrinsicKind::FsReadDir
+            | IntrinsicKind::NetSetReadTimeout
+            | IntrinsicKind::NetSetWriteTimeout
+            | IntrinsicKind::NetPollReadable
+            | IntrinsicKind::MemTryAlloc
             | IntrinsicKind::IoWriteFloat
             | IntrinsicKind::IoWrite
             | IntrinsicKind::IoPrintI64
@@ -218,8 +229,32 @@ struct FrameLayout {
 
 impl FrameLayout {
     fn build(func: &IrFunc) -> Result<Self, String> {
+        let has_back_edge = func.blocks.iter().any(|b| match b.term {
+            Terminator::Jump { target, .. } => target.0 <= b.id.0,
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => then_bb.0.min(else_bb.0) <= b.id.0,
+            _ => false,
+        });
+        let uses_string_regs = |inst: &Inst| {
+            matches!(inst,
+                Inst::MemCopy { size, .. } | Inst::MemZero { size, .. }
+                    if *size > 0 && CodegenX64::copy_width(*size).is_none()
+            )
+        };
+        let temporaries = if has_back_edge
+            && !func
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(uses_string_regs)
+        {
+            &[6, 7, 8, 9][..]
+        } else {
+            &CALLER_SAVED
+        };
         let allocation =
-            allocate_with_caller_saved(func, &CALLEE_SAVED, &[], &CALLER_SAVED, &XMM_POOL, |v| {
+            allocate_with_caller_saved(func, &CALLEE_SAVED, &[], temporaries, &XMM_POOL, |v| {
                 i32::try_from(v).is_ok()
             });
         let words = allocation.spills + allocation.used_gprs.len();
@@ -300,6 +335,17 @@ impl Encode for CodegenX64 {
 }
 
 impl Integer for CodegenX64 {}
+
+impl Scalar for CodegenX64 {
+    fn emit_popcount(&mut self) {
+        let helper = Helper::Popcount.name();
+        if self.fn_offsets.contains_key(helper) {
+            self.emit_call_placeholder(helper);
+        } else {
+            self.emit_popcount_swar();
+        }
+    }
+}
 
 impl CodegenX64 {
     fn new(module: &IrModule, is_baremetal: bool) -> Self {
@@ -414,6 +460,11 @@ impl CodegenX64 {
 
         let mut cg = Self::new(module, false);
         let needs = RuntimeNeeds::scan(module);
+        let popcount = needs.helpers.contains(&Helper::Popcount);
+        if popcount {
+            let pos = cg.emit_popcount_probe(POPCOUNT_BSS_OFFSET);
+            cg.bss_fixups.push(pos);
+        }
         if needs.initial_stack {
             let bss_pos = cg.emit_lea_rip(R11);
             cg.bss_fixups.push(bss_pos);
@@ -432,7 +483,7 @@ impl CodegenX64 {
 
         cg.patch_calls()?;
         cg.patch_strings_rip(cg.code.len());
-        wrap_elf64_pie_wx(cg, needs.initial_stack, &entry_fn.name, debug)
+        wrap_elf64_pie_wx(cg, needs.initial_stack || popcount, &entry_fn.name, debug)
     }
 
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
@@ -546,7 +597,8 @@ impl CodegenX64 {
 
     pub fn compile_ir_to_elf_object_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
         Self::validate_target_intrinsics(module, false)?;
-        let needs = RuntimeNeeds::scan(module);
+        let mut needs = RuntimeNeeds::scan(module);
+        needs.helpers.remove(&Helper::Popcount);
         if needs.initial_stack {
             return Err(
                 "E_TARGET_UNSUPPORTED: codegen (x64 object): os.argc/os.argv/os.env need the static executable entry point"
@@ -666,6 +718,10 @@ impl CodegenX64 {
             match helper {
                 Helper::PrintI64 => self.emit_runtime_print_i64(),
                 Helper::PrintlnStr => self.emit_runtime_println_str(),
+                Helper::OsCwd => self.emit_runtime_os_cwd(),
+                Helper::FsRemoveFile => self.emit_runtime_fs_remove_file(),
+                Helper::FsStat => self.emit_runtime_fs_stat(),
+                Helper::FsReadDir => self.emit_runtime_fs_read_dir(),
                 Helper::FsOpen => self.emit_runtime_fs_open(),
                 Helper::NetListen => self.emit_runtime_net_tcp_listen(),
                 Helper::NetConnect => self.emit_runtime_net_tcp_connect(),
@@ -673,6 +729,10 @@ impl CodegenX64 {
                 Helper::ThreadSpawn => self.emit_runtime_thread_spawn(),
                 Helper::ThreadJoin => self.emit_runtime_thread_join(),
                 Helper::Env => self.emit_runtime_env(),
+                Helper::Popcount => {
+                    let pos = self.emit_popcount_helper(POPCOUNT_BSS_OFFSET);
+                    self.bss_fixups.push(pos);
+                }
             }
             if let Some(plan) = &mut self.plan {
                 plan.span(

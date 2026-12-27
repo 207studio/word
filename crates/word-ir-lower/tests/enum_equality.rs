@@ -198,9 +198,27 @@ fn comparing_two_non_constructors_is_rejected() {
 }
 
 #[test]
+fn plain_structs_compare_fields_at_distinct_addresses() {
+    let (result, _) = run(&format!(
+        "{DECLS}
+        fn main() -> i64 {{
+            let a = S {{ a: 1 }};
+            let b = S {{ a: 1 }};
+            let c = S {{ a: 2 }};
+            if a == b && a != c {{ ret 1; }}
+            ret 0;
+        }}"
+    ));
+    assert_eq!(result, 1);
+    rejects_body(
+        "let a = S { a: 1 }; let b = S { a: 1 }; if a < b { }",
+        "structs have no ordering",
+    );
+}
+
+#[test]
 fn aggregates_never_reach_scalar_operations_as_addresses() {
     let cases = [
-        "let a = S { a: 1 }; let b = S { a: 1 }; if a == b { }",
         "let a = [1, 2]; let b = [1, 2]; if a != b { }",
         "let s = \"x\"; if s == \"x\" { }",
         "let x = mk(); let n = x + 1;",

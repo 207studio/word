@@ -1171,7 +1171,7 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
     use Target::*;
     const NONE: &[Target] = &[];
     const HOSTED: &[Target] = &[Wasm, Baremetal];
-    const INITIAL_STACK: &[Target] = &[X64Object, Windows, Wasm, Baremetal];
+    const INITIAL_STACK: &[Target] = &[X64Object, Wasm, Baremetal];
     const ENV: &[Target] = &[X64Object, Wasm, Baremetal];
     const EXEC: &[Target] = &[Ios, Windows, Wasm, Baremetal];
     const SYSCALL: &[Target] = &[MacOs, Ios, Windows, Wasm, Baremetal];
@@ -1181,6 +1181,10 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
         ("io.print(float)", "io.print(1.5); io.println(-2.25);", &[Baremetal]),
         ("fmt.float_byte", "let b = fmt.float_byte(-0.0, 0);", NONE),
         ("clock.now_ns", "let t = clock.now_ns();", HOSTED),
+        ("time.sleep_ms", "time.sleep_ms(1);", HOSTED),
+        ("io.stdin/read", "let buf: [u8; 4] = [0; 4]; io.read(io.stdin(), slice.from_array(buf, 0, 4));", HOSTED),
+        ("io.read_line", "let buf: [u8; 4] = [0; 4]; io.read_line(slice.from_array(buf, 0, 4));", HOSTED),
+        ("mem.try_alloc", "let q = mem.try_alloc(16);", &[Baremetal]),
         ("mem.alloc/free", "let p = mem.alloc(8); mem.free(p, 8);", &[Baremetal]),
         ("mem.realloc", "let q = mem.realloc(4096, 8, 24);", &[Baremetal]),
         ("mem.put/copy/take", "mem.put::<i64>(4096, 0, 1); let a = mem.copy::<i64>(4096, 0); let b = mem.take::<i64>(4096, 8);", NONE),
@@ -1199,14 +1203,22 @@ fn every_intrinsic_is_accepted_or_rejected_per_target() {
         ("fs.read", r#"fs.read(0, "ab");"#, HOSTED),
         ("fs.write", r#"fs.write(1, "ab");"#, HOSTED),
         ("fs.close", "fs.close(3);", HOSTED),
+        ("fs.seek", "fs.seek(3, 0, 0);", HOSTED),
+        ("fs.stat", r#"let a: [i64; 3] = [0; 3]; fs.stat(".", slice.from_array(a, 0, 3));"#, HOSTED),
+        ("fs.read_dir", r#"let a: [u8; 4] = [0; 4]; fs.read_dir(".", slice.from_array(a, 0, 4));"#, HOSTED),
+        ("fs.remove_file", r#"fs.remove_file("test.txt");"#, HOSTED),
         ("net.tcp_listen", "net.tcp_listen(8080);", HOSTED),
         ("net.tcp_accept", "net.tcp_accept(3);", HOSTED),
         ("net.tcp_connect", "net.tcp_connect(2130706433, 8080);", HOSTED),
         ("net.send", r#"net.send(3, "hi");"#, HOSTED),
         ("net.recv", r#"net.recv(3, "hi");"#, HOSTED),
         ("net.close", "net.close(3);", HOSTED),
+        ("net.set_read_timeout", "net.set_read_timeout(3, 100);", HOSTED),
+        ("net.set_write_timeout", "net.set_write_timeout(3, 100);", HOSTED),
+        ("net.poll_readable", "net.poll_readable(3, 0);", HOSTED),
         ("thread.spawn/join", "let t = thread.spawn(work, 1); let r = thread.join(t);", HOSTED),
         ("os.argc", "let n = os.argc();", INITIAL_STACK),
+        ("os.cwd", "let a: [u8; 4] = [0; 4]; os.cwd(slice.from_array(a, 0, 4));", HOSTED),
         ("os.argv", "let a = os.argv(0);", INITIAL_STACK),
         ("os.env", r#"let v = os.env("A");"#, ENV),
         ("os.env_len", r#"let n = os.env_len("A");"#, ENV),

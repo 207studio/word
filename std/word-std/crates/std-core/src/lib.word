@@ -1260,6 +1260,31 @@ pub fn hash_i64(x: i64) -> i64
     ret wrapping_add(h, h >> 32);
 }
 
+pub opaque struct Rng {
+    state: u64
+}
+
+pub fn rng_new(seed: u64) -> Rng {
+    ret Rng { state: seed };
+}
+
+pub fn rng_next_u64(inout rng: Rng) -> u64 {
+    let gamma: u64 = 11400714819323198485;
+    let mix1: u64 = 13787848793156543929;
+    let mix2: u64 = 10723151780598845931;
+    rng.state = wrapping_add(rng.state, gamma);
+    let z = rng.state;
+    z = wrapping_mul(z ^ (z >> 30), mix1);
+    z = wrapping_mul(z ^ (z >> 27), mix2);
+    ret z ^ (z >> 31);
+}
+
+impl Rng {
+    pub fn next_u64(inout self) -> u64 {
+        ret rng_next_u64(self);
+    }
+}
+
 pub fn parse_i64(view s: Slice<u8>) -> Option<i64>
     ens slice.len(s) != 0 || ret == Option::None
 {

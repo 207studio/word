@@ -116,6 +116,30 @@ fn linear_environments_must_be_consumed_on_all_exits() {
 }
 
 #[test]
+fn nested_value_reads_finish_before_the_outer_mutation() {
+    let helpers = "fn write(inout x:i64, n:i64) {x=n;} fn read(view a:i64)->i64 {ret a;}
+        fn copy_from(inout x:i64, view y:i64) {x=y;}
+        fn step(inout v:i64)->i64 {v=1; ret v;}
+        fn borrow(view v:i64)->view i64 {ret v;}";
+    let body = |call: &str| format!("{helpers} fn test<F:Fn()->i64>(n:i64, f:F) {{ {call}; }}");
+    ok(&body("write(n,read(n))"));
+    let callback = |mode: &str, result: &str| {
+        format!("fn store(inout x:i64, value:{result}) {{}} fn test<F:Fn({mode} i64)->{result}>(n:i64, f:F) {{store(n,f(n));}}")
+    };
+    ok(&callback("view", "i64"));
+    reject(&callback("inout", "i64"), "E_CLOSURE_ALIAS");
+    reject(&callback("view", "Slice<i64>"), "E_CLOSURE_ALIAS");
+    for call in [
+        "write(n,step(n))",
+        "copy_from(n,n)",
+        "copy_from(n,borrow(n))",
+        "write(n,read(step(n)))",
+    ] {
+        reject(&body(call), "E_CLOSURE_ALIAS");
+    }
+}
+
+#[test]
 fn fnmut_reentry_and_argument_aliases_are_rejected_in_both_orders() {
     reject(
         "fn test(n:i64)->i64 {let f = |v:i64| {n = v; ret v;}; ret f(f(2));}",

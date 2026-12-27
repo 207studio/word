@@ -244,8 +244,11 @@ pub(crate) fn collect_intrinsic_effects(callee: &str, effects: &mut BTreeSet<Str
         effects.extend(required.iter().map(|e| e.to_string()));
     } else if let Some(effect) = intrinsic_effect(callee) {
         effects.insert(effect.to_owned());
-        if callee == "mem.realloc" {
+        if matches!(callee, "mem.realloc" | "mem.try_alloc") {
             effects.insert("raw_mem".into());
+        }
+        if matches!(callee, "fs.read" | "net.recv") {
+            effects.insert("mem".into());
         }
     }
 }
@@ -253,6 +256,8 @@ pub(crate) fn collect_intrinsic_effects(callee: &str, effects: &mut BTreeSet<Str
 fn intrinsic_effect(callee: &str) -> Option<&'static str> {
     if callee.starts_with("io.") {
         Some("io")
+    } else if matches!(callee, "clock.now_ns" | "time.sleep_ms") {
+        Some("clock")
     } else if callee.starts_with("fs.") {
         Some("fs")
     } else if callee.starts_with("net.") {
@@ -263,7 +268,7 @@ fn intrinsic_effect(callee: &str) -> Option<&'static str> {
         Some("hw")
     } else if matches!(
         callee,
-        "mem.alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set"
+        "mem.alloc" | "mem.try_alloc" | "mem.realloc" | "mem.free" | "slice.store_u8" | "slice.set"
     ) {
         Some("mem")
     } else if matches!(

@@ -70,15 +70,29 @@ impl Flow {
         Ok(())
     }
 
-    pub(super) fn place(
+    pub(super) fn read_place(
         &self,
         name: &str,
         fields: &[String],
-        write: bool,
+        first_loan: usize,
         span: Span,
     ) -> Result<(), String> {
         if let Some(root) = self.find(name) {
-            self.access(root, fields, write, span)?;
+            self.check_loans(
+                root,
+                fields,
+                false,
+                span,
+                &BTreeMap::new(),
+                &self.arguments[first_loan..],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_place(&self, name: &str, fields: &[String], span: Span) -> Result<(), String> {
+        if let Some(root) = self.find(name) {
+            self.access(root, fields, true, span)?;
         }
         Ok(())
     }
@@ -90,7 +104,7 @@ impl Flow {
         write: bool,
         span: Span,
     ) -> Result<(), String> {
-        self.check_loans(root, fields, write, span, &BTreeMap::new())
+        self.check_loans(root, fields, write, span, &BTreeMap::new(), &self.arguments)
     }
 
     pub(super) fn check_loans(
@@ -100,6 +114,7 @@ impl Flow {
         write: bool,
         span: Span,
         reborrowed: &BTreeMap<usize, CallableKind>,
+        arguments: &[Loan],
     ) -> Result<(), String> {
         let local = &self.locals[root];
         if local.callback.is_some() {
@@ -108,7 +123,7 @@ impl Flow {
         if local.moved {
             return Err(error(span, "E_USE_AFTER_MOVE: value moved into a closure"));
         }
-        if self.arguments.iter().any(|loan| {
+        if arguments.iter().any(|loan| {
             loan.root == root && (write || loan.exclusive) && overlaps(&loan.fields, fields)
         }) {
             return Err(error(
@@ -301,7 +316,7 @@ impl Check<'_, '_> {
                 if let Some(root) = state.find(name) {
                     state.locals[root].moved = false;
                 }
-                state.place(name, &[], true, span)?;
+                state.write_place(name, &[], span)?;
             }
             StmtKind::FieldAssign {
                 target,
@@ -309,13 +324,13 @@ impl Check<'_, '_> {
                 value,
             } => {
                 self.expr(state, value)?;
-                state.place(target, fields, true, span)?;
+                state.write_place(target, fields, span)?;
             }
             StmtKind::PlaceAssign { target, value } => {
                 self.expr(state, target)?;
                 self.expr(state, value)?;
                 if let Some(root) = crate::summary::place_root_var(target) {
-                    state.place(root, &[], true, span)?;
+                    state.write_place(root, &[], span)?;
                 }
             }
             StmtKind::IndexAssign {
@@ -326,10 +341,10 @@ impl Check<'_, '_> {
             } => {
                 self.expr(state, index)?;
                 self.expr(state, value)?;
-                state.place(array, &[], true, span)?;
+                state.write_place(array, &[], span)?;
             }
             StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
-                state.place(var, &[], true, span)?
+                state.write_place(var, &[], span)?
             }
             StmtKind::If {
                 cond,

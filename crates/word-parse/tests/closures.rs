@@ -34,6 +34,17 @@ fn move_identifier_preserves_infix_operators_in_its_scope() {
 }
 
 #[test]
+fn callback_shorthand_requires_a_generic_parameter_scope() {
+    for source in [
+        r#"extern "C" fn apply(f: fn(i64) -> i64);"#,
+        "iface Mapper { fn apply(view self, f: fn(i64) -> i64); }",
+        "fn factory() -> fn(i64) -> i64 {}",
+    ] {
+        assert!(parse(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn callable_bounds_keep_modes_ranges_effects_and_legacy_interfaces() {
     let p = parse("fn apply<T: Copy + Fn + FnMut<T> + pkg::FnOnce, F: Fn(view T, inout i64{-9..-1}, own u64{0..=18446744073709551615}) -> i64{-9223372036854775808..=0} eff { io.read, net }, G: FnMut() -> (), H: FnOnce(T) -> T>() {}").unwrap();
     let bs = &p.functions[0].type_bounds;

@@ -455,14 +455,14 @@ fn a_borrowed_slice_stays_owned_while_indexes_and_offsets_are_evaluated() {
 }
 
 #[test]
-fn scoped_loans_lock_only_their_place_until_scope_exit() {
+fn scoped_loans_lock_only_their_place_through_last_use() {
     expect(&with_mutators("fn f(inout s: Pair) { if true { let inout a = s.left; let view b = s.right; mix(a, b); } two(s.left, s.right); }"), &[], &[]);
     for body in [
-        "let view a = s.left; s.left = make();",
-        "let inout a = s.left; peek(s.left);",
-        "let inout a = s.left; let view b = a; a = make();",
-        "let view a = s.left; two(s.left, s.right);",
-        "let inout a = s.left; let inout b = s.left;",
+        "let view a = s.left; s.left = make(); peek(a);",
+        "let inout a = s.left; peek(s.left); peek(a);",
+        "let inout a = s.left; let view b = a; a = make(); peek(b);",
+        "let view a = s.left; two(s.left, s.right); peek(a);",
+        "let inout a = s.left; let inout b = s.left; peek(a); peek(b);",
     ] {
         let report = with_mutators(&format!("fn f(inout s: Pair) {{ {body} }}"));
         assert!(
@@ -485,9 +485,9 @@ fn local_slice_reborrows_retain_the_owner() {
     );
     for body in [
         "let s = bytes(t); let v = s; ret v",
-        "let s = bytes(t); t = mk(); ret slice.from_str(\"\")",
+        "let s = bytes(t); t = mk(); slice.len(s); ret slice.from_str(\"\")",
         "let s = bytes(t); let xs = [s]; ret slice.from_str(\"\")",
-        "let view a = t; let other = t; ret slice.from_str(\"\")",
+        "let view a = t; let other = t; bytes(a); ret slice.from_str(\"\")",
     ] {
         let report = run(&format!(
             "{prefix} fn f() -> Slice<u8> {{ let t = mk(); {body} }}"

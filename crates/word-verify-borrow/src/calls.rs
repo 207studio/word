@@ -154,6 +154,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             };
             let full = format!("{rel}{path}");
             write(&mut self.st.var(v).prov, &full, &prov, is_exact(&full));
+            self.st.write_back(v);
         }
         (vals, ret)
     }
@@ -183,6 +184,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     for r in embedded {
                         if let Some(idx) = self.st.find(&r) {
                             self.st.var(idx).borrows(&all);
+                            self.st.write_back(idx);
                         }
                         self.st.propagate_aliases(&r, &all, None);
                     }
@@ -194,11 +196,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 match &p.ty {
                     _ if carries_sos => {
                         self.st.var(i).borrows(&all);
+                        self.st.write_back(i);
                         self.st.propagate_aliases(&root_name, &all, None);
                     }
                     Type::Slice(_) => {}
                     t if self.contains_slice(t) => {
                         self.st.var(i).borrows(&all);
+                        self.st.write_back(i);
                         self.st.propagate_aliases(&root_name, &all, None);
                     }
                     _ if p.ownership == Ownership::Inout => self.st.var(i).owner = false,
@@ -267,8 +271,8 @@ impl<'t, 'a> Flow<'t, 'a> {
             };
             self.st.push("", v);
         }
-        let allocation =
-            matches!(callee, "mem.alloc" | "mem.realloc").then(|| self.fresh(e.span, 0));
+        let allocation = matches!(callee, "mem.alloc" | "mem.try_alloc" | "mem.realloc")
+            .then(|| self.fresh(e.span, 0));
         let vals: Vec<Rc<Val>> = self
             .st
             .vars
@@ -280,7 +284,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         let val = |i: usize| vals.get(i).unwrap_or(&none).clone();
         let first = val(0);
         let pointers: &[usize] = match callee {
-            "mem.free" | "mem.alloc" | "mem.realloc" | "mem.size_of" => &[],
+            "mem.free" | "mem.alloc" | "mem.try_alloc" | "mem.realloc" | "mem.size_of" => &[],
             "mem.move_bytes" => &[0, 2],
             "slice.from_buf" | "sync.wait" | "sync.wake_one" => &[0],
             _ if callee.starts_with("mem.") || callee.starts_with("atomic.") => &[0],
@@ -395,6 +399,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                         prov: v.prov.clone(),
                         ..Val::default()
                     };
+                    self.st.write_back(i);
                     self.st.propagate_aliases(&name, &only, Some(ANY_INDEX));
                 }
                 Val::default()
@@ -454,6 +459,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             *paths = out;
         };
         for (_, v) in &mut self.st.vars {
+            if let Some((root, rel)) = &v.writeback {
+                if let Some(path) = reindexed(rel, name, step) {
+                    Rc::make_mut(v).writeback = Some((*root, path));
+                }
+            }
             if !v.prov.is_empty() {
                 shift(&mut Rc::make_mut(v).prov);
             }

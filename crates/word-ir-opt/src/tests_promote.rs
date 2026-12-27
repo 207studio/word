@@ -501,3 +501,30 @@ fn a_derived_pointer_can_reach_the_next_stack_local() {
     assert_eq!(opt.functions[0].slots.len(), 2);
     assert_eq!((loads(&opt), stores(&opt)), (1, 2));
 }
+
+#[test]
+fn indexed_write_may_clobber_a_later_read_across_blocks() {
+    let m = empty_module(vec![func(
+        &[WORD, WORD],
+        WORD,
+        &[8, 8],
+        vec![
+            block(
+                0,
+                vec![
+                    slot_addr(2),
+                    addr_of(3, 1),
+                    store(3, 0),
+                    bin(4, Add, 2, 1),
+                    store(4, 1),
+                ],
+                jump(1, &[]),
+            ),
+            block(1, vec![load(5, 3)], ret(5)),
+        ],
+        vec![WORD, WORD, PTR, PTR, PTR, WORD],
+    )]);
+    let opt = check(&m, &binary_args(&[1, 9], &[0, 8, 16]));
+    assert_eq!(run(&opt, &[1, 8]), scalar(8));
+    assert_eq!((loads(&opt), stores(&opt)), (1, 2));
+}

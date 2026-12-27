@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use word_ir::ir::{
     canonical_int, eval_cast, BasicBlock, BlockId, FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc,
@@ -44,6 +46,8 @@ pub type HostFn = Box<dyn Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String>>;
 pub struct HostRegistry {
     fns: BTreeMap<String, HostFn>,
     env: BTreeMap<Vec<u8>, Vec<u8>>,
+    stdin: Option<RefCell<Box<dyn Read>>>,
+    cwd: Option<Vec<u8>>,
     step_limit: Option<u64>,
 }
 
@@ -63,6 +67,14 @@ impl HostRegistry {
     /// the process environment is never read.
     pub fn set_env(&mut self, key: &[u8], value: &[u8]) {
         self.env.insert(key.to_vec(), value.to_vec());
+    }
+
+    pub fn set_stdin(&mut self, input: impl Read + 'static) {
+        self.stdin = Some(RefCell::new(Box::new(input)));
+    }
+
+    pub fn set_cwd(&mut self, path: &[u8]) {
+        self.cwd = Some(path.to_vec());
     }
 
     /// Instructions plus terminators after which execution fails (default 2e9).
@@ -1257,6 +1269,68 @@ impl<'a> Interpreter<'a> {
                     n
                 )),
             },
+            IntrinsicKind::FsRead if args.first() == Some(&0) => {
+                let [_, ptr, len] = expect_args::<3>("FsRead", args)?;
+                let input = self
+                    .hosts
+                    .and_then(|h| h.stdin.as_ref())
+                    .ok_or_else(|| "interpreter: no standard input provided".to_string())?;
+                let bytes = self
+                    .mem
+                    .write_slice_mut(ptr, checked_io_len(len, "FsRead")?)?;
+                let n = if bytes.is_empty() {
+                    0
+                } else {
+                    match input.borrow_mut().read(bytes) {
+                        Ok(n) if n <= bytes.len() => n as i64,
+                        Ok(_) => return Err("interpreter: input exceeded buffer".into()),
+                        Err(e) => -i64::from(
+                            e.raw_os_error()
+                                .filter(|n| (1..=4095).contains(n))
+                                .unwrap_or(5),
+                        ),
+                    }
+                };
+                if let Some(d) = dst {
+                    set_val(vals, d, n);
+                }
+                Ok(())
+            }
+            IntrinsicKind::OsCwd => {
+                let [ptr, len] = expect_args::<2>("OsCwd", args)?;
+                let path = self.hosts.and_then(|h| h.cwd.as_deref());
+                let n = match path {
+                    Some(path) if (path.len() as i64) <= len => {
+                        self.mem.write_bytes(ptr, path)?;
+                        path.len() as i64
+                    }
+                    Some(_) => -34,
+                    None => -2,
+                };
+                if let Some(d) = dst {
+                    set_val(vals, d, n);
+                }
+                Ok(())
+            }
+            IntrinsicKind::TimeSleepMs => {
+                let [ms] = expect_args::<1>("TimeSleepMs", args)?;
+                let valid = (0..=i64::from(i32::MAX)).contains(&ms);
+                if valid {
+                    self.clock_ns = self.clock_ns.saturating_add(ms * 1_000_000);
+                }
+                if let Some(d) = dst {
+                    set_val(vals, d, if valid { 0 } else { -22 });
+                }
+                Ok(())
+            }
+            IntrinsicKind::MemTryAlloc => {
+                let [size] = expect_args::<1>("MemTryAlloc", args)?;
+                let ptr = self.mem.alloc_heap(size, None).unwrap_or(0);
+                if let Some(d) = dst {
+                    set_val(vals, d, ptr);
+                }
+                Ok(())
+            }
             IntrinsicKind::MemAlloc => {
                 if args.len() != 1 {
                     return Err(format!(
@@ -1441,6 +1515,13 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             IntrinsicKind::OsSyscall6
+            | IntrinsicKind::FsSeek
+            | IntrinsicKind::FsRemoveFile
+            | IntrinsicKind::FsStat
+            | IntrinsicKind::FsReadDir
+            | IntrinsicKind::NetSetReadTimeout
+            | IntrinsicKind::NetSetWriteTimeout
+            | IntrinsicKind::NetPollReadable
             | IntrinsicKind::OsExecSh
             | IntrinsicKind::FsOpen
             | IntrinsicKind::FsRead
@@ -1637,6 +1718,10 @@ fn eval_unop(op: IrUnOp, val: i64) -> Result<i64, String> {
             .ok_or_else(|| "interpreter: integer overflow in Neg".to_string()),
         IrUnOp::Not => Ok(if val == 0 { 1 } else { 0 }),
         IrUnOp::FNeg => Err("interpreter: FNeg needs an operand type".to_string()),
+        IrUnOp::SqrtF64 => Ok(f64::from_bits(val as u64).sqrt().to_bits() as i64),
+        IrUnOp::Popcount => Ok(i64::from(val.count_ones())),
+        IrUnOp::Clz => Ok(i64::from(val.leading_zeros())),
+        IrUnOp::Ctz => Ok(i64::from(val.trailing_zeros())),
     }
 }
 

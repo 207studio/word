@@ -290,6 +290,13 @@ impl<'a> UnitCx<'_, 'a> {
                 let key = place_root_var(arg).map(str::to_string);
                 fx.mutated_container_args
                     .push((key, i, p_ty.clone(), arg.span, true));
+            } else if !arg_infos[i].struct_field_ssas.is_empty()
+                && self.equality_fields(&f.crate_name, p_ty).is_some()
+            {
+                for (path, ssa) in &arg_infos[i].struct_field_ssas {
+                    fx.subst
+                        .insert(format!("{}.{path}", param.name), LinExpr::var(ssa));
+                }
             }
         } else if matches!(&p_ty, Type::TypeParam(_)) {
             let is_mut_param = param.ownership != Ownership::View;
@@ -474,21 +481,41 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn check_linear_borrow(&mut self, f: &FnDecl, callee: &str, arg: &Expr, ty: &Type) {
+        if place_root_var(arg).is_none() {
+            self.emit_fn_diag(
+                f,
+                "E_RESOURCE_LEAK",
+                &arg.span,
+                format!(
+                    "linear resource leak: temporary `{}` is only borrowed by `{}`",
+                    arg.to_source(),
+                    callee
+                ),
+                Some(format!("linear value `{}` consumed", ty.display())),
+                "bind it with `let` and consume it".to_string(),
+            );
+        }
+    }
+
     fn judge_linear_arg(&mut self, call: &UserCall<'_>, st: &mut VerifyState, site: &ArgSite<'_>) {
         let CallCx { f, callee, .. } = *call.cx;
         let ArgSite {
             param, arg, p_ty, ..
         } = *site;
+        if p_ty.is_linear() && param.ownership != Ownership::Own {
+            self.check_linear_borrow(f, callee, arg, p_ty);
+        }
         if let Type::Enum(ref en) = p_ty {
             if is_builtin_os_result_enum(en) {
                 if let ExprKind::Var(vname) = &arg.kind {
                     if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
-                        if param.ownership == Ownership::Own && own == Ownership::View {
+                        if param.ownership == Ownership::Own && own != Ownership::Own {
                             self.emit_fn_diag(
                                 f,
                                 "E_VIEW_MOVE",
                                 &arg.span,
-                                format!("cannot move `view` linear result '{}' into `own` parameter '{}'", vname, param.name),
+                                format!("cannot move borrowed linear result '{}' into `own` parameter '{}'", vname, param.name),
                                 Some(format!("own {}", param.name)),
                                 format!("pass an `own` {} value", en),
                             );
@@ -510,31 +537,15 @@ impl<'a> UnitCx<'_, 'a> {
             state: exp_s,
         } = &p_ty
         {
-            if param.ownership != Ownership::Own
-                && !matches!(arg.kind, ExprKind::Var(_) | ExprKind::FieldAccess(..))
-            {
-                self.emit_fn_diag(
-                    f,
-                    "E_RESOURCE_LEAK",
-                    &arg.span,
-                    format!(
-                        "linear resource leak: temporary `{}` is only borrowed by `{}`",
-                        arg.to_source(),
-                        callee
-                    ),
-                    Some(format!("linear value `{}` consumed", p_ty.display())),
-                    "bind it with `let` and consume it".to_string(),
-                );
-            }
             if let ExprKind::Var(vname) = &arg.kind {
                 if let Some((rname, own, status)) = st.linear_state.get(vname).cloned() {
-                    if param.ownership == Ownership::Own && own == Ownership::View {
+                    if param.ownership == Ownership::Own && own != Ownership::Own {
                         self.emit_fn_diag(
                             f,
                             "E_VIEW_MOVE",
                             &arg.span,
                             format!(
-                                "cannot move `view` resource '{}' into `own` parameter '{}'",
+                                "cannot move borrowed resource '{}' into `own` parameter '{}'",
                                 vname, param.name
                             ),
                             Some(format!("own {}", param.name)),

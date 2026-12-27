@@ -180,7 +180,11 @@ impl Builder<'_, '_> {
             }
             HirCallTarget::Intrinsic(_, name, _) => {
                 crate::summary::collect_intrinsic_effects(name, &mut frame.effects);
-                if matches!(
+                if word_ast::writes_output_slice(name) {
+                    if let Some(arg) = args.last() {
+                        self.capture_expr(arg, Ownership::Inout);
+                    }
+                } else if matches!(
                     name.as_str(),
                     "slice.set"
                         | "slice.store_u8"

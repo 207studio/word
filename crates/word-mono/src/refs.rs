@@ -1,6 +1,13 @@
 use word_ast::ast::{
     DropDecl, Expr, ExprKind, FnDecl, MatchArm, Param, Stmt, StmtKind, StructDecl, Type,
 };
+use word_hir::IntrinsicKind;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypeUse {
+    Value,
+    Layout,
+}
 
 #[derive(Default)]
 pub(crate) struct Refs<'a> {
@@ -8,20 +15,24 @@ pub(crate) struct Refs<'a> {
     pub constants: Vec<String>,
     pub threads: Vec<String>,
     pub literals: Vec<String>,
-    pub types: Vec<String>,
+    pub types: Vec<(String, TypeUse)>,
     pub fns: Vec<String>,
     pub closure: Option<word_ast::Span>,
 }
 
 impl Refs<'_> {
     pub(crate) fn ty(&mut self, ty: &Type) {
+        self.type_use(ty, TypeUse::Value);
+    }
+
+    pub(crate) fn type_use(&mut self, ty: &Type, usage: TypeUse) {
         match ty {
-            Type::Struct(n) | Type::Enum(n) => self.types.push(n.clone()),
+            Type::Struct(n) | Type::Enum(n) => self.types.push((n.clone(), usage)),
             Type::NamedArray(e, n) => {
                 self.constants.push(n.clone());
-                self.ty(e);
+                self.type_use(e, usage);
             }
-            Type::Array(e, _) | Type::Slice(e) => self.ty(e),
+            Type::Array(e, _) | Type::Slice(e) => self.type_use(e, usage),
             _ => {}
         }
     }
@@ -89,17 +100,26 @@ impl Refs<'_> {
                     }
                 }
                 self.fns.push(callee.clone());
-                type_args.iter().for_each(|t| self.ty(t));
+                for ty in type_args {
+                    let usage = if self.runtime.is_some()
+                        && IntrinsicKind::from_name(callee) == IntrinsicKind::MemSizeOf
+                    {
+                        TypeUse::Layout
+                    } else {
+                        TypeUse::Value
+                    };
+                    self.type_use(ty, usage);
+                }
                 args.iter().for_each(|x| self.expr(x));
             }
             ExprKind::StructLit { name, fields, .. } => {
-                self.types.push(name.clone());
+                self.types.push((name.clone(), TypeUse::Value));
                 fields.iter().for_each(|(_, x)| self.expr(x));
             }
             ExprKind::EnumVariant {
                 enum_name, payload, ..
             } => {
-                self.types.push(enum_name.clone());
+                self.types.push((enum_name.clone(), TypeUse::Value));
                 if let Some(x) = payload {
                     self.expr(x);
                 }
@@ -131,8 +151,11 @@ impl Refs<'_> {
         }
     }
 
-    pub(crate) fn struct_decl(&mut self, s: &StructDecl) {
-        s.fields.iter().for_each(|(_, t)| self.ty(t));
+    pub(crate) fn struct_decl(&mut self, s: &StructDecl, usage: TypeUse) {
+        s.fields.iter().for_each(|(_, t)| self.type_use(t, usage));
+        if usage == TypeUse::Layout {
+            return;
+        }
         s.defaults.iter().flatten().for_each(|d| self.expr(d));
         if self.runtime.is_some() {
             return;

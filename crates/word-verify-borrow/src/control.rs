@@ -194,6 +194,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let payload = format!("{path}{field}");
                     if is_exact(&payload) {
                         write(&mut self.st.var(*root).prov, &payload, &Paths::new(), true);
+                        self.st.write_back(*root);
                     }
                 }
             }
@@ -444,7 +445,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if ownership == Ownership::Inout {
                     v.writeback = self.located(value);
                 }
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.try_alloc" | "mem.realloc"));
                 self.bind(name, ownership, ty, v);
                 self.alias_roots(name, value);
                 false
@@ -465,7 +466,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             StmtKind::Assign { name, value } => {
                 let mut v = self.consume(value);
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.realloc"));
+                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.try_alloc" | "mem.realloc"));
                 if let Some(i) = self.st.find(name) {
                     let old = self.st.vars[i].1.clone();
                     if v.ty.is_none() || !holds_pointer(old.ty.as_ref()) {
@@ -501,6 +502,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     v.writeback = old.writeback.clone();
                     let v = self.filtered(v);
                     *self.st.var(i) = v.clone();
+                    self.st.write_back(i);
                     self.st.propagate_aliases(name, &v, None);
                 }
                 self.alias_roots(name, value);
@@ -538,6 +540,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if holds_pointer(ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, true);
                     }
+                    self.st.write_back(i);
                     self.st.propagate_aliases(target, &v, None);
                     self.renamed(target, None);
                 }
@@ -568,6 +571,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if holds_pointer(old.ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, old.sweep == 0);
                     }
+                    self.st.write_back(i);
                     self.st.propagate_aliases(&name, &v, None);
                     self.renamed(&name, None);
                 }
@@ -624,6 +628,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                     let alias =
                         holds_pointer(elem.as_ref()).then(|| format!("{ANY_INDEX}{projection}"));
+                    self.st.write_back(i);
                     self.st.propagate_aliases(array, &v, alias.as_deref());
                 }
                 false

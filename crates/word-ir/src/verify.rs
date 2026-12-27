@@ -573,11 +573,12 @@ fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors:
         }
         Inst::UnOp { dst, op, val } => {
             if let (Some(v), Some(d)) = (type_of(func, *val), type_of(func, *dst)) {
-                let ok = if *op == IrUnOp::FNeg {
-                    v.is_float() && d == v
-                } else {
-                    !v.is_float() && !d.is_float()
-                };
+                let ok = op.accepts(v)
+                    && match op {
+                        IrUnOp::FNeg | IrUnOp::SqrtF64 => d == v,
+                        IrUnOp::Popcount | IrUnOp::Clz | IrUnOp::Ctz => d == IrType::I64,
+                        IrUnOp::Neg | IrUnOp::Not => !d.is_float(),
+                    };
                 if !ok {
                     errors.push(format!("{}: {:?} on {:?} -> {:?}", ctx, op, v, d));
                 }
@@ -776,6 +777,15 @@ fn intrinsic_shape(kind: IntrinsicKind) -> Option<IntrinsicShape> {
         IntrinsicKind::OsEnvLen => (2, word, None),
         IntrinsicKind::OsEnv => (2, Some(IrType::Ptr), word),
         IntrinsicKind::OsSyscall6 => (7, word, None),
+        IntrinsicKind::TimeSleepMs => (1, word, None),
+        IntrinsicKind::MemTryAlloc => (1, Some(IrType::Ptr), None),
+        IntrinsicKind::OsCwd
+        | IntrinsicKind::FsRemoveFile
+        | IntrinsicKind::NetSetReadTimeout
+        | IntrinsicKind::NetSetWriteTimeout
+        | IntrinsicKind::NetPollReadable => (2, word, None),
+        IntrinsicKind::FsSeek => (3, word, None),
+        IntrinsicKind::FsStat | IntrinsicKind::FsReadDir => (4, word, None),
         _ => return None,
     })
 }
@@ -1498,6 +1508,16 @@ mod tests {
             (K::OsEnvLen, 2, w, false),
             (K::OsEnv, 2, Some(IrType::Ptr), true),
             (K::OsSyscall6, 7, w, false),
+            (K::TimeSleepMs, 1, w, false),
+            (K::OsCwd, 2, w, false),
+            (K::FsSeek, 3, w, false),
+            (K::FsRemoveFile, 2, w, false),
+            (K::FsStat, 4, w, false),
+            (K::FsReadDir, 4, w, false),
+            (K::NetSetReadTimeout, 2, w, false),
+            (K::NetSetWriteTimeout, 2, w, false),
+            (K::NetPollReadable, 2, w, false),
+            (K::MemTryAlloc, 1, Some(IrType::Ptr), false),
         ];
         for (kind, argc, dst, len) in table {
             assert_eq!(

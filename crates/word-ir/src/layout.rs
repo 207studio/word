@@ -473,6 +473,20 @@ enum BuiltinRet {
 
 fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
     Some(match callee {
+        "math.sqrt_f64" | "bits.popcount" | "bits.clz" | "bits.ctz" => BuiltinRet::Fixed,
+        "io.stdin"
+        | "io.read"
+        | "io.read_line"
+        | "time.sleep_ms"
+        | "os.cwd"
+        | "fs.stat"
+        | "fs.read_dir"
+        | "fs.remove_file"
+        | "fs.seek"
+        | "net.set_read_timeout"
+        | "net.set_write_timeout"
+        | "net.poll_readable"
+        | "mem.try_alloc" => BuiltinRet::Fixed,
         "io.write_str" | "io.write_slice" | "io.write" | "io.print" | "io.println"
         | "fmt.float_byte" | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64"
         | "hw.rdtsc" | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len"

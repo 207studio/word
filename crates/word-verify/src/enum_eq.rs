@@ -36,7 +36,7 @@ impl<'a> UnitCx<'_, 'a> {
 
     pub(crate) fn is_comparable_payload(&self, ty: &Type) -> bool {
         ty.is_integer()
-            || *ty == Type::Bool
+            || matches!(ty, Type::Bool | Type::Unit)
             || matches!(ty, Type::Enum(n) if self.enums.contains_key(n) && !self.is_payload_enum(n))
     }
 
@@ -223,9 +223,9 @@ impl<'a> UnitCx<'_, 'a> {
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return Some(None);
         }
-        let has_args = [lc, rc]
-            .iter()
-            .any(|c| matches!(c, Some((_, _, Some(_), _))));
+        let has_args = [lc, rc].iter().any(
+            |c| matches!(c, Some((_, _, Some(arg), _)) if !matches!(arg.kind, ExprKind::Unit)),
+        );
         let side = |e: &Expr| -> Option<(LinExpr, PayloadValue)> {
             let tag = self.expr_to_lin(e, st, subst)?;
             if !has_args {

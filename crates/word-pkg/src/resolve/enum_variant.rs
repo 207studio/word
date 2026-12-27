@@ -67,7 +67,7 @@ impl<'a> ResolveCtx<'a> {
             && (norm_head == self.spec.ident || self.graph.resolve_crate_name(enum_name).is_some())
         {
             return self
-                .resolve_qualified_const(enum_name, variant, span)
+                .resolve_qualified_value(enum_name, variant, span)
                 .map(Some);
         }
 
@@ -212,13 +212,19 @@ impl<'a> ResolveCtx<'a> {
         Ok(false)
     }
 
-    fn resolve_qualified_const(
+    fn resolve_qualified_value(
         &self,
         enum_name: &str,
         variant: &str,
         span: Span,
     ) -> Result<ExprKind, PkgError> {
         let target_crate = self.resolve_target_crate(enum_name, span)?;
+        let catalog = &self.raw_catalogs[&target_crate];
+        if !catalog.consts.contains_key(variant) && catalog.fns.contains_key(variant) {
+            let mut name = format!("{enum_name}::{variant}");
+            self.resolve_callee(&mut name, span, false)?;
+            return Ok(ExprKind::Var(name));
+        }
         if target_crate == self.spec.name {
             if self.local.consts.contains_key(variant) {
                 let mangled = mangle(&self.spec.ident, variant);
@@ -236,8 +242,7 @@ impl<'a> ResolveCtx<'a> {
                 "check the constant name",
             ));
         }
-        let target_cat = &self.raw_catalogs[&target_crate];
-        if let Some(&is_pub) = target_cat.consts.get(variant) {
+        if let Some(&is_pub) = catalog.consts.get(variant) {
             if !is_pub {
                 return Err(self.vis_denied(&target_crate, variant, span));
             }

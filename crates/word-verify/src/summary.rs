@@ -19,6 +19,20 @@ fn push_loop_field(
     }
 }
 
+pub(crate) fn buffer_root(e: &Expr) -> Option<&str> {
+    let mut base = e;
+    while let ExprKind::Call { callee, args, .. } = &base.kind {
+        if !matches!(
+            callee.as_str(),
+            "slice.from_array" | "slice.sub" | "slice.subslice"
+        ) {
+            break;
+        }
+        base = args.first()?;
+    }
+    place_root_var(base)
+}
+
 pub(crate) fn place_root_var(e: &Expr) -> Option<&str> {
     match &e.kind {
         ExprKind::Var(v) => Some(v.as_str()),

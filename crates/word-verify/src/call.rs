@@ -101,7 +101,15 @@ impl<'a> UnitCx<'_, 'a> {
         if callee.contains('.')
             && !output
             && !callee.starts_with("slice.")
-            && !matches!(callee, "mem.put" | "fmt.float_byte")
+            && !matches!(
+                callee,
+                "mem.put"
+                    | "fmt.float_byte"
+                    | "math.sqrt_f64"
+                    | "bits.popcount"
+                    | "bits.clz"
+                    | "bits.ctz"
+            )
         {
             for (info, a) in arg_infos.iter().zip(args) {
                 if info.ty.as_ref().is_some_and(Type::is_float) {
@@ -154,6 +162,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if callee.contains('.') || matches!(callee, "bits_i64_to_u64" | "bits_u64_to_i64") {
             self.check_target(f, callee, &expr.span);
+            if let Some(result) = self.judge_runtime_call(cx, st) {
+                return result;
+            }
             if let Some(info) = self.verify_sys_intrinsic(
                 f,
                 expr,

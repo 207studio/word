@@ -8,7 +8,7 @@ use word_hir::{canonical_key, ConstTable};
 
 use crate::closure::{Closures, Specialization};
 use crate::mangle::{mangle_instance, mangle_static};
-use crate::refs::Refs;
+use crate::refs::{Refs, TypeUse};
 use crate::subst::{parametric, zip_subst, Subst};
 use crate::walk::{Probes, Slot};
 
@@ -169,6 +169,7 @@ pub(crate) struct Mono<'a> {
     pub in_proof: bool,
     proven_bounds: HashMap<BoundKey, Option<usize>>,
     queue: VecDeque<Work>,
+    deferred_layouts: BTreeMap<(usize, String), String>,
     states: HashMap<Work, State>,
     mode: PlanMode,
     rewrite_bodies: bool,
@@ -240,6 +241,7 @@ impl<'a> Mono<'a> {
             in_proof: false,
             proven_bounds: HashMap::new(),
             queue: VecDeque::new(),
+            deferred_layouts: BTreeMap::new(),
             states: HashMap::new(),
             mode: PlanMode::Check,
             rewrite_bodies: true,
@@ -583,18 +585,29 @@ impl<'a> Mono<'a> {
         true
     }
 
+    fn enqueue_type(&mut self, i: usize, name: String, usage: TypeUse) {
+        match usage {
+            TypeUse::Value => self.enqueue(Work::Layout(i, name)),
+            TypeUse::Layout => {
+                self.deferred_layouts
+                    .entry((i, name))
+                    .or_insert_with(|| self.current.clone());
+            }
+        }
+    }
+
     fn commit(&mut self, refs: Refs<'_>) -> Result<(), String> {
         if let Some(span) = refs.closure {
             return Self::escape(span);
         }
-        for name in refs.types {
+        for (name, usage) in refs.types {
             if let Some(inst) = self.instances.get(&name) {
-                self.enqueue(Work::Layout(inst.template, name));
+                self.enqueue_type(inst.template, name, usage);
             } else if let Some(i) = self.types.find(&name, &self.crate_name) {
                 if self.type_params(i).is_empty()
                     && i < self.program.structs.len() + self.program.enums.len()
                 {
-                    self.enqueue(Work::Layout(i, self.types.items[i].name.clone()));
+                    self.enqueue_type(i, self.types.items[i].name.clone(), usage);
                 }
             }
         }
@@ -739,7 +752,7 @@ impl<'a> Mono<'a> {
             .collect()
     }
 
-    fn expand_type(&mut self, i: usize, name: &str) -> Result<(), String> {
+    fn expand_type(&mut self, i: usize, name: &str, usage: TypeUse) -> Result<(), String> {
         let inst = self
             .instances
             .get(name)
@@ -773,7 +786,7 @@ impl<'a> Mono<'a> {
                     out.mono_origin = Some(origin.clone());
                 }
                 let mut refs = self.refs();
-                refs.struct_decl(&out);
+                refs.struct_decl(&out, usage);
                 self.commit(refs)?;
                 self.out_structs
                     .entry(i)
@@ -805,7 +818,7 @@ impl<'a> Mono<'a> {
                 out.variants
                     .iter()
                     .filter_map(|v| v.payload.as_ref())
-                    .for_each(|t| refs.ty(t));
+                    .for_each(|t| refs.type_use(t, usage));
                 self.commit(refs)?;
                 self.out_enums
                     .entry(i)
@@ -813,8 +826,10 @@ impl<'a> Mono<'a> {
                     .insert(name.to_string(), out);
             }
         }
-        for (slot, _) in self.drops_of(i) {
-            self.enqueue(Work::Drop(slot, name.to_owned()));
+        if usage == TypeUse::Value {
+            for (slot, _) in self.drops_of(i) {
+                self.enqueue(Work::Drop(slot, name.to_owned()));
+            }
         }
         Ok(())
     }
@@ -1450,7 +1465,7 @@ impl<'a> Mono<'a> {
         let mut constants = BTreeMap::new();
         let mut externs = BTreeMap::new();
         let mut bodies = Vec::new();
-        while !self.queue.is_empty() || !self.closures.pending.is_empty() {
+        loop {
             if let Some(body) = self.closures.pending.pop_front() {
                 self.enter(
                     &body.decl.crate_name,
@@ -1475,11 +1490,22 @@ impl<'a> Mono<'a> {
                 bodies.push(f);
                 continue;
             }
-            let work = self.queue.pop_front().unwrap();
+            let (work, usage) = if let Some(work) = self.queue.pop_front() {
+                (work, TypeUse::Value)
+            } else if let Some(((i, name), parent)) = self.deferred_layouts.pop_first() {
+                let work = Work::Layout(i, name);
+                if self.states.contains_key(&work) {
+                    continue;
+                }
+                self.reason.insert(self.key(&work), parent);
+                (work, TypeUse::Layout)
+            } else {
+                break;
+            };
             self.current = self.key(&work);
             self.states.insert(work.clone(), State::Expanding);
             match &work {
-                Work::Layout(i, name) => self.expand_type(*i, name)?,
+                Work::Layout(i, name) => self.expand_type(*i, name, usage)?,
                 Work::Body(i, name) => self.expand_fn(*i, name)?,
                 Work::Drop(i, name) => self.expand_drop(*i, name)?,
                 Work::Constant(i) => {

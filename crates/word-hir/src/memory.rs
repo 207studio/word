@@ -73,6 +73,7 @@ pub(crate) enum MemRule {
 const MEM_RULES: &[(&str, MemRule)] = &[
     ("mem.size_of", MemRule::Pure),
     ("mem.alloc", MemRule::Alloc),
+    ("mem.try_alloc", MemRule::Alloc),
     ("mem.realloc", MemRule::Realloc),
     ("mem.free", MemRule::Free),
     ("mem.slice", MemRule::Address),

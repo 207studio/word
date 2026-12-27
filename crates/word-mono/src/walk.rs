@@ -1670,6 +1670,7 @@ impl Mono<'_> {
             _ => None,
         };
         let ty = match callee {
+            "math.sqrt_f64" => Some(Type::F64),
             "slice.from_buf" | "slice.from_str" | "os.argv" => Some(bytes()),
             "slice.from_array" => element(first.as_ref()).map(|e| Type::Slice(Box::new(e))),
             "slice.sub" | "slice.subslice" => first,

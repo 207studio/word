@@ -1688,7 +1688,9 @@ impl<'a> Scan<'a> {
                     }),
                 )
             }
-            "fmt.float_byte" => self.intrinsic(callee, MemRule::Pure, args, type_args),
+            "fmt.float_byte" | "math.sqrt_f64" | "bits.popcount" | "bits.clz" | "bits.ctz" => {
+                self.intrinsic(callee, MemRule::Pure, args, type_args)
+            }
             "slice.set" | "slice.store_i64" => {
                 let vals: Vec<Val> = args
                     .iter()
@@ -1816,6 +1818,7 @@ impl<'a> Scan<'a> {
         let offset = |i: usize| args.get(i).and_then(const_offset);
         let elem = type_args.first().cloned();
         let out = match rule {
+            MemRule::Pure if callee == "math.sqrt_f64" => Val::scalar(Type::F64),
             MemRule::Pure => Val::scalar(Type::I64),
             MemRule::Synchronize => Val::scalar(Type::Unit),
             MemRule::Alloc => Val::holding(&Atoms::from([self.site()]), Some(Type::I64)),

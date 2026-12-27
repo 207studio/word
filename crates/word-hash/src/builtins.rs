@@ -7,6 +7,7 @@ pub fn is_builtin_callee(callee: &str) -> bool {
         || callee.starts_with("mem.")
         || callee.starts_with("str.")
         || callee.starts_with("clock.")
+        || callee == "time.sleep_ms"
         || callee.starts_with("hw.")
         || callee.starts_with("slice.")
         || callee.starts_with("fs.")
@@ -29,6 +30,10 @@ pub fn is_builtin_callee(callee: &str) -> bool {
                 | "assert"
                 | "map_value"
                 | "fmt.float_byte"
+                | "math.sqrt_f64"
+                | "bits.popcount"
+                | "bits.clz"
+                | "bits.ctz"
                 | "rt.trap"
                 | "atomic.load"
                 | "atomic.store"

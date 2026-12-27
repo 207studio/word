@@ -1,0 +1,25 @@
+use std_core::*;
+use std_collections::*;
+
+fn main() -> i64 eff { io, mem, clock } {
+    let xs: Vec<i64> = vec_with_capacity(3000000);
+    let x = 12345;
+    for i in 0..3000000 {
+        x = wrapping_add(wrapping_mul(x, 6364136223846793005), 1442695040888963407);
+        xs.push(x);
+    }
+    let start = clock.now_ns();
+    xs.sort();
+    let delta = wrapping_sub(clock.now_ns(), start);
+    if xs.len() != 3000000 { ret 2; }
+    let acc = 0;
+    let prev: i64 = -9223372036854775808;
+    for v in xs {
+        if v < prev { ret 1; }
+        prev = v;
+        acc = wrapping_add(wrapping_mul(acc, 31), v);
+    }
+    io.println(acc);
+    io.println(delta);
+    ret 0;
+}

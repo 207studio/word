@@ -185,7 +185,7 @@ impl CodegenPe64 {
             }
             Inst::UnOp { dst, op, val } => {
                 let ty = Self::value_type(func, *val)?;
-                if ty.is_float() != matches!(op, word_ir::IrUnOp::FNeg) {
+                if !op.accepts(ty) {
                     return Err(format!(
                         "codegen (pe64): UnOp {op:?} is invalid on operand of type {ty:?}"
                     ));

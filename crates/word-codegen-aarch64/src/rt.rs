@@ -56,7 +56,9 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         K::ClockNowNs | K::OsArgc | K::Trap => (0, 0),
         K::IoWrite => (1, 3),
         K::IoPrintI64 | K::IoPrintln => (1, 2),
-        K::MemAlloc
+        K::TimeSleepMs
+        | K::MemTryAlloc
+        | K::MemAlloc
         | K::OsArgv
         | K::FsClose
         | K::NetTcpListen
@@ -67,7 +69,12 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::SyncWakeOne
         | K::ThreadJoin
         | K::OsExit => (1, 1),
-        K::IoWriteStr
+        K::OsCwd
+        | K::NetSetReadTimeout
+        | K::NetSetWriteTimeout
+        | K::NetPollReadable
+        | K::FsRemoveFile
+        | K::IoWriteStr
         | K::IoWriteFloat
         | K::MemFree
         | K::OsExecSh
@@ -79,19 +86,62 @@ pub(crate) fn intrinsic_arity(kind: IntrinsicKind) -> (usize, usize) {
         | K::ThreadSpawn
         | K::OsEnvLen
         | K::OsEnv => (2, 2),
-        K::FsRead
+        K::FsSeek
+        | K::FsRead
         | K::FsWrite
         | K::NetSend
         | K::NetRecv
         | K::MemMove
         | K::MemRealloc
         | K::AtomicCas => (3, 3),
-        K::FsOpen => (4, 4),
+        K::FsStat | K::FsReadDir | K::FsOpen => (4, 4),
         K::OsSyscall6 => (7, 7),
     }
 }
 
 impl CodegenAArch64 {
+    pub(super) fn enter(&mut self, locals: u32) {
+        self.emit_u32(enc_stp_pre(FP, LR, SP, -2));
+        self.emit_u32(enc_mov_sp(FP, SP));
+        self.emit_sp_sub(locals);
+    }
+
+    pub(super) fn return_unless(&mut self, condition: u32, result: i64) {
+        let valid = self.emit_b_cond_placeholder(condition);
+        self.emit_mov_imm64(X0, result as u64);
+        self.emit_epilogue();
+        self.patch_b_cond(valid, condition, self.code.len())
+            .unwrap();
+    }
+
+    pub(super) fn emit_path_copy(&mut self) {
+        self.emit_c_string_copy(if self.apple_abi { -63 } else { -36 }, true);
+    }
+
+    pub(super) fn emit_c_string_copy(&mut self, too_long: i64, reject_nul: bool) {
+        self.emit_u32(enc_cmp_imm(X1, 0));
+        self.return_unless(COND_GE, -22);
+        self.emit_u32(enc_cmp_imm(X1, 4095));
+        self.return_unless(COND_LE, too_long);
+
+        self.emit_u32(enc_mov_sp(X10, SP));
+        self.emit_u32(enc_movz(X9, 0, 0));
+        let top = self.code.len();
+        self.emit_u32(enc_cmp_reg(X9, X1));
+        let done = self.emit_b_cond_placeholder(COND_GE);
+        self.emit_u32(enc_ldrb_reg(X11, X0, X9));
+        if reject_nul {
+            self.emit_u32(enc_cmp_imm(X11, 0));
+            self.return_unless(COND_NE, -22);
+        }
+        self.emit_u32(enc_strb_reg(X11, X10, X9));
+        self.emit_u32(enc_add_imm(X9, X9, 1, false));
+        self.emit_loop_back(top);
+        let done_off = self.code.len();
+        let _ = self.patch_b_cond(done, COND_GE, done_off);
+        self.emit_u32(enc_strb_reg(XZR, X10, X1));
+    }
+
     pub(crate) fn require_positive(&mut self, reg: u32) {
         self.emit_u32(enc_cmp_imm(reg, 0));
         self.emit_u32(enc_b_cond(COND_GT, 2));

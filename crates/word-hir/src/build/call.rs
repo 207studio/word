@@ -728,6 +728,7 @@ impl Builder<'_, '_> {
         let elem = || values.first().and_then(|v| typeck::element(&v.ty)).cloned();
         match rule {
             ResultRule::UnsignedWord => HirTy::U64,
+            ResultRule::Float64 => HirTy::F64,
             ResultRule::Word => HirTy::I64,
             ResultRule::Byte => HirTy::U8,
             ResultRule::Unit => HirTy::Unit,

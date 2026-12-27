@@ -193,21 +193,37 @@ impl CodegenAArch64 {
         reg: u32,
         src: u32,
     ) -> Result<(), String> {
+        if !op.accepts(ty) {
+            return Err(format!(
+                "codegen (aarch64): unary {:?} is not defined on {:?}",
+                op, ty
+            ));
+        }
         match op {
-            IrUnOp::Neg if !ty.is_float() => self.emit_u32(enc_sub_reg(reg, XZR, src)),
-            IrUnOp::Not if !ty.is_float() => {
+            IrUnOp::Neg => self.emit_u32(enc_sub_reg(reg, XZR, src)),
+            IrUnOp::Not => {
                 self.emit_u32(enc_cmp_imm(src, 0));
                 self.emit_u32(enc_cset(reg, COND_EQ));
             }
-            IrUnOp::FNeg if ty.is_float() => {
-                self.emit_u32(0x1E21_4000 | ftype(ty) | ((src & 31) << 5) | (reg & 31))
+            IrUnOp::SqrtF64 => {
+                self.emit_u32(0x1E61_C000 | (src << 5) | reg);
             }
-            _ => {
-                return Err(format!(
-                    "codegen (aarch64): unary {:?} is not defined on {:?}",
-                    op, ty
-                ))
+            IrUnOp::Popcount => {
+                self.emit_u32(enc_fmov_from_gpr(FT0, src, IrType::F64));
+                self.emit_u32(0x0E20_5800 | (FT0 << 5) | FT0);
+                self.emit_u32(0x0E31_B800 | (FT0 << 5) | FT0);
+                self.emit_u32(enc_fmov_to_gpr(reg, FT0, IrType::F64));
             }
+            IrUnOp::Clz | IrUnOp::Ctz => {
+                let input = if op == IrUnOp::Ctz {
+                    self.emit_u32(0xDAC0_0000 | (src << 5) | reg);
+                    reg
+                } else {
+                    src
+                };
+                self.emit_u32(0xDAC0_1000 | (input << 5) | reg);
+            }
+            IrUnOp::FNeg => self.emit_u32(0x1E21_4000 | ftype(ty) | ((src & 31) << 5) | (reg & 31)),
         }
         Ok(())
     }

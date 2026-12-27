@@ -258,6 +258,21 @@ pub enum IrUnOp {
     Not,
     /// Flips the sign bit of an `F32`/`F64` value (NaN included).
     FNeg,
+    SqrtF64,
+    Popcount,
+    Clz,
+    Ctz,
+}
+
+impl IrUnOp {
+    pub fn accepts(self, ty: IrType) -> bool {
+        match self {
+            Self::Neg | Self::Not => !ty.is_float(),
+            Self::FNeg => ty.is_float(),
+            Self::SqrtF64 => ty == IrType::F64,
+            Self::Popcount | Self::Clz | Self::Ctz => matches!(ty, IrType::I64 | IrType::U64),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -300,6 +315,16 @@ pub enum IntrinsicKind {
     SyncWait,
     SyncWakeOne,
     IoWriteFloat,
+    TimeSleepMs,
+    OsCwd,
+    FsSeek,
+    FsRemoveFile,
+    FsStat,
+    FsReadDir,
+    NetSetReadTimeout,
+    NetSetWriteTimeout,
+    NetPollReadable,
+    MemTryAlloc,
 }
 
 impl IntrinsicKind {

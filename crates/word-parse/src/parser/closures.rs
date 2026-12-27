@@ -54,35 +54,7 @@ impl Parser {
                     ));
                 }
             };
-            self.advance();
-            let mut inputs = Vec::new();
-            while self.peek().kind != TokenKind::RParen {
-                let ownership = self.parameter_mode(true);
-                let CallableResult { ty, refinement } = self.callable_type(false)?;
-                inputs.push(CallableParam {
-                    ownership,
-                    ty,
-                    refinement,
-                });
-                if self.peek().kind != TokenKind::Comma {
-                    break;
-                }
-                self.advance();
-            }
-            self.expect(TokenKind::RParen)?;
-            self.expect(TokenKind::Arrow)?;
-            let result = self.callable_type(false)?;
-            let mut allowed_effects = Vec::new();
-            if self.peek().kind == TokenKind::Eff {
-                self.parse_effect_clause(&mut allowed_effects)?;
-            }
-            return Ok(Bound::Callable(CallableBound {
-                kind,
-                inputs,
-                result,
-                allowed_effects,
-                span,
-            }));
+            return self.parse_callable_bound(kind, span);
         }
         let iface = self.finish_qualified_ident(first)?;
         let args = if self.peek().kind == TokenKind::Lt {
@@ -91,6 +63,42 @@ impl Parser {
             Vec::new()
         };
         Ok(Bound::Interface(TypeBound { iface, args, span }))
+    }
+
+    pub(super) fn parse_callable_bound(
+        &mut self,
+        kind: CallableKind,
+        span: Span,
+    ) -> Result<Bound, String> {
+        self.expect(TokenKind::LParen)?;
+        let mut inputs = Vec::new();
+        while self.peek().kind != TokenKind::RParen {
+            let ownership = self.parameter_mode(true);
+            let CallableResult { ty, refinement } = self.callable_type(false)?;
+            inputs.push(CallableParam {
+                ownership,
+                ty,
+                refinement,
+            });
+            if self.peek().kind != TokenKind::Comma {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(TokenKind::RParen)?;
+        self.expect(TokenKind::Arrow)?;
+        let result = self.callable_type(false)?;
+        let mut allowed_effects = Vec::new();
+        if self.peek().kind == TokenKind::Eff {
+            self.parse_effect_clause(&mut allowed_effects)?;
+        }
+        Ok(Bound::Callable(CallableBound {
+            kind,
+            inputs,
+            result,
+            allowed_effects,
+            span,
+        }))
     }
 
     pub(super) fn parameter_mode(&mut self, unnamed: bool) -> Ownership {

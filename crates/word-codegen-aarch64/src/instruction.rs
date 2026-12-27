@@ -430,13 +430,7 @@ impl CodegenAArch64 {
             }
             IntrinsicKind::MemAlloc => {
                 self.emit_load_val(X1, args[0], layout)?;
-                self.emit_u32(enc_movz(X0, 0, 0));
-                self.emit_u32(enc_movz(X2, 3, 0));
-                self.emit_u32(enc_movz(X3, 0x22, 0));
-                self.emit_u32(enc_movn(X4, 0, 0));
-                self.emit_u32(enc_movz(X5, 0, 0));
-                self.emit_u32(enc_movz(X8, SYS_MMAP as u16, 0));
-                self.emit_u32(enc_svc0());
+                self.emit_linux_mmap();
                 self.emit_u32(enc_adds_imm(XZR, X0, 4095, false));
                 self.emit_u32(enc_b_cond(COND_CC, 2));
                 self.emit_u32(enc_brk(1));
@@ -583,6 +577,21 @@ impl CodegenAArch64 {
                     self.emit_load_val(*reg, arg, layout)?;
                 }
                 self.emit_u32(enc_svc0());
+            }
+            IntrinsicKind::TimeSleepMs
+            | IntrinsicKind::OsCwd
+            | IntrinsicKind::FsSeek
+            | IntrinsicKind::FsRemoveFile
+            | IntrinsicKind::FsStat
+            | IntrinsicKind::FsReadDir
+            | IntrinsicKind::NetSetReadTimeout
+            | IntrinsicKind::NetSetWriteTimeout
+            | IntrinsicKind::NetPollReadable
+            | IntrinsicKind::MemTryAlloc => {
+                for (reg, &arg) in args.iter().enumerate() {
+                    self.emit_load_val(reg as u32, arg, layout)?;
+                }
+                self.emit_posix_call(kind);
             }
             IntrinsicKind::Trap
             | IntrinsicKind::AtomicLoad

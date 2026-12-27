@@ -293,7 +293,8 @@ fn fs_maps_linux_flags_and_reports_negative_win32_errors() {
                 "GetStdHandle",
                 "WriteFile",
                 "ReadFile",
-                "CreateFileA",
+                "CreateFileW",
+                "MultiByteToWideChar",
                 "CloseHandle",
                 "GetLastError"
             ]
@@ -535,10 +536,15 @@ fn main() -> i64 eff { io, os, mem } {
     show(os.env_len("NOPE"));
     show(os.env_len("WE"));
     show(os.env_len("A=B"));
+    show(os.env_len("키🦀"));
+    show(os.env_len("키🦀\0bad"));
+    show(os.env_len(slice.sub("키🦀", 0, 1)));
+    let _ = io.println(os.env("키🦀"));
     let _ = io.println(os.env("WK"));
     let _ = io.println(os.env("NOPE"));
     let _ = io.println(os.env("WE"));
     show(first_bytes(os.env("WK"), os.env("WL")));
+    show(first_bytes(os.env("키🦀"), os.env("WL")));
     let i: i64 = 0;
     let total: i64 = 0;
     while i < 3000 {
@@ -554,8 +560,11 @@ fn main() -> i64 eff { io, os, mem } {
 fn environment_lookups_keep_earlier_values_alive() {
     check(
         ENV,
-        "WK=value WL=zz WE=",
-        exited(0, "5\n-1\n0\n-1\nvalue\n\n\n118122\n21000\n"),
+        "WK=value WL=zz WE= 키🦀=한글🌍",
+        exited(
+            0,
+            "5\n-1\n0\n-1\n10\n-1\n-1\n한글🌍\nvalue\n\n\n118122\n237122\n21000\n",
+        ),
     );
     let pe = compile(ENV);
     assert_eq!(
@@ -568,7 +577,9 @@ fn environment_lookups_keep_earlier_values_alive() {
                 "WriteFile",
                 "VirtualAlloc",
                 "VirtualFree",
-                "GetEnvironmentVariableA"
+                "MultiByteToWideChar",
+                "GetEnvironmentVariableW",
+                "WideCharToMultiByte",
             ]
         )]
     );
@@ -705,7 +716,6 @@ fn imports_follow_each_network_operation_and_builds_are_deterministic() {
 #[test]
 fn linux_only_facilities_still_fail_closed() {
     for (src, needle) in [
-        ("fn main() -> i64 eff { os } { ret os.argc(); }", "os.argc"),
         (
             "fn main() -> i64 eff { os, raw_mem } { ret os.syscall6(39, 0, 0, 0, 0, 0, 0); }",
             "os.syscall6",
@@ -852,4 +862,152 @@ fn crt_flush_follows_calls_and_both_exit_paths() {
             .collect::<Vec<_>>();
         assert!(targets.ends_with(&["msvcrt.dll!fflush", "KERNEL32.dll!ExitProcess"]));
     }
+}
+
+const PROCESS: &str = include_str!("support/process.word");
+const FILES: &str = include_str!("support/files.word");
+const POLL: &str = include_str!("support/poll.word");
+
+#[test]
+fn runtime_imports_follow_live_windows_operations() {
+    for (src, required) in [
+        (
+            PROCESS,
+            &[
+                "GetCommandLineW",
+                "LocalFree",
+                "MultiByteToWideChar",
+                "GetEnvironmentVariableW",
+                "WideCharToMultiByte",
+                "GetStdHandle",
+                "ReadFile",
+                "Sleep",
+                "VirtualAlloc",
+                "VirtualFree",
+            ][..],
+        ),
+        (
+            FILES,
+            &[
+                "GetCurrentDirectoryW",
+                "SetFilePointerEx",
+                "GetFileAttributesExW",
+                "GetFileAttributesW",
+                "GetLastError",
+                "DeleteFileW",
+                "FindFirstFileW",
+                "FindNextFileW",
+                "FindClose",
+            ],
+        ),
+        (
+            POLL,
+            &["WSAStartup", "setsockopt", "select", "WSAGetLastError"],
+        ),
+    ] {
+        let plan = checked_plan(src);
+        let dll = if src == POLL {
+            "WS2_32.dll"
+        } else {
+            "KERNEL32.dll"
+        };
+        for name in required {
+            assert!(plan.imports.contains(&format!("{dll}!{name}")), "{name}");
+        }
+        assert_eq!(
+            plan.imports.contains("SHELL32.dll!CommandLineToArgvW"),
+            src == PROCESS
+        );
+        assert_disassembles(&compile(src));
+    }
+    let plan = checked_plan("fn main() -> i64 eff { mem } { ret mem.try_alloc(32); }");
+    assert_eq!(plan.planned, ["$win.WinTryAlloc".into()].into());
+    assert_eq!(
+        plan.imports,
+        [
+            "KERNEL32.dll!ExitProcess".into(),
+            "KERNEL32.dll!VirtualAlloc".into()
+        ]
+        .into()
+    );
+    let plan =
+        checked_plan("fn dead() -> i64 eff { os } { ret os.argc(); } fn main() -> i64 { ret 0; }");
+    assert_eq!(plan.imports, ["KERNEL32.dll!ExitProcess".into()].into());
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn native_process_arguments_stdin_and_environment() {
+    let dir = TempDir::new();
+    let exe = dir.0.join("quoted app.exe");
+    std::fs::write(&exe, compile(PROCESS)).unwrap();
+    let mut child = Command::new(exe)
+        .args(["two words", "a\"b", "", "한글🦀"])
+        .env("WK", "value")
+        .env("WE", "")
+        .env("키🦀", "한글🌍")
+        .env("빈값", "")
+        .env_remove("없는키")
+        .env_remove("MISSING")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"hi\nZ").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        out.stdout,
+        "two words\na\"b\n한글🦀\nvalue\n한글🌍\n".as_bytes()
+    );
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn native_file_metadata_seek_and_complete_directory_retry() {
+    let dir = TempDir::new();
+    let cwd = dir.0.join("작업");
+    std::fs::create_dir(&cwd).unwrap();
+    let exe = dir.0.join("files.exe");
+    std::fs::write(&exe, compile(FILES)).unwrap();
+    let path = cwd.join("한 글");
+    std::fs::write(&path, b"12345").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1700000000))
+        .unwrap();
+    std::fs::write(cwd.join("other"), b"").unwrap();
+    let out = Command::new(exe).current_dir(&cwd).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let (actual, entries) = stdout.split_once('\n').unwrap();
+    assert_eq!(
+        std::fs::canonicalize(actual).unwrap(),
+        cwd.canonicalize().unwrap()
+    );
+    let mut names = entries
+        .strip_suffix("\0\n")
+        .unwrap()
+        .split('\0')
+        .filter(|s| !matches!(*s, "." | ".."))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["other", "한 글"]);
+    assert!(!path.exists());
+    std::fs::remove_file(cwd.join("other")).unwrap();
+    std::fs::remove_dir(cwd).unwrap();
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+fn native_socket_timeouts_poll_and_eof() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = TempDir::new();
+    let exe = dir.0.join("poll.exe");
+    std::fs::write(&exe, compile(&POLL.replace("40381", &port.to_string()))).unwrap();
+    drop(listener);
+    assert_eq!(Command::new(exe).status().unwrap().code(), Some(0));
 }

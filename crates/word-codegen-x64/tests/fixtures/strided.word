@@ -1,0 +1,19 @@
+pub fn strided(view s: Slice<f64>, a: i64, b: i64, c: i64) -> f64
+    req s.len >= 1074 && 0 <= a && a <= 59 && 0 <= b && b <= 2 && 0 <= c && c < s.len
+{
+    let sum = 0.0;
+    for i in 0..64 {
+        sum = sum + s[a * 17 + i] * s[i * 17 + b];
+    }
+    ret sum + s[c];
+}
+
+fn main() -> i64 {
+    let values: [f64; 1074] = [0.0; 1074];
+    values[17] = 2.0;
+    values[2] = 3.0;
+    values[3] = 5.0;
+    let s = slice.from_array(values, 0, 1074);
+    if strided(s, 1, 2, 3) != 11.0 { ret 1; }
+    ret 42;
+}

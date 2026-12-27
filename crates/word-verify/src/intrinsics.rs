@@ -17,14 +17,12 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
     let hosted = linux || apple || windows;
     let module = callee.split('.').next().unwrap_or_default();
     match callee {
-        "mem.alloc" | "mem.realloc" | "mem.free" | "sync.wait" | "sync.wake_one" => {
-            hosted || target == "wasm32"
-        }
-        "os.argc" | "os.argv" => linux || apple,
-        "os.env" | "os.env_len" | "os.exit" => hosted,
+        "mem.alloc" | "mem.try_alloc" | "mem.realloc" | "mem.free" | "sync.wait"
+        | "sync.wake_one" => hosted || target == "wasm32",
+        "os.argc" | "os.argv" | "os.cwd" | "os.env" | "os.env_len" | "os.exit" => hosted,
         "os.exec_sh" => linux || target == "macos-arm64",
         "os.syscall6" => linux,
-        "clock.now_ns" => hosted,
+        "clock.now_ns" | "time.sleep_ms" => hosted,
         "thread.spawn" | "thread.join" => hosted,
         _ => !matches!(module, "io" | "fs" | "net") || hosted,
     }
@@ -33,8 +31,10 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
 fn arity_of(callee: &str) -> Option<(usize, usize)> {
     Some(match callee {
         "bits_i64_to_u64" | "bits_u64_to_i64" => (1, 0),
+        "math.sqrt_f64" | "bits.popcount" | "bits.clz" | "bits.ctz" => (1, 0),
         "fmt.float_byte" => (2, 0),
         "mem.size_of" => (0, 1),
+        "mem.try_alloc" => (1, 0),
         "mem.realloc" => (3, 0),
         "mem.take" | "mem.copy" | "mem.place" => (2, 1),
         "mem.put" => (3, 1),
@@ -423,6 +423,25 @@ impl<'a> UnitCx<'_, 'a> {
             }
             return Some(ExprInfo::with_lin(result, dst));
         }
+        if callee == "math.sqrt_f64" {
+            if infos[0].ty != Some(Type::F64) {
+                self.type_mismatch(f, &args[0].span, "math.sqrt_f64 expects f64".into());
+                return Some(ExprInfo::none());
+            }
+            return Some(ExprInfo::with_ty(Type::F64));
+        }
+        if matches!(callee, "bits.popcount" | "bits.clz" | "bits.ctz") {
+            if !matches!(infos[0].ty, Some(Type::I64 | Type::U64)) {
+                self.type_mismatch(f, &args[0].span, format!("{callee} expects i64 or u64"));
+                return Some(ExprInfo::none());
+            }
+            let count = LinExpr::var(st.fresh("bit_count"));
+            st.path_conds
+                .push(Formula::ge(count.clone(), LinExpr::constant(0)));
+            st.path_conds
+                .push(Formula::le(count.clone(), LinExpr::constant(64)));
+            return Some(ExprInfo::with_lin(count, Type::I64));
+        }
         if callee == "fmt.float_byte" {
             if !infos[0].ty.as_ref().is_some_and(Type::is_float) {
                 self.type_mismatch(f, &args[0].span, "fmt.float_byte expects f32 or f64".into());
@@ -446,8 +465,10 @@ impl<'a> UnitCx<'_, 'a> {
             let is_value = address
                 || (callee == "mem.put" && i == 2)
                 || matches!(callee, "os.env" | "os.env_len");
-            if matches!(callee, "mem.realloc" | "sync.wait" | "sync.wake_one")
-                && info.ty.as_ref() != Some(&Type::I64)
+            if matches!(
+                callee,
+                "mem.try_alloc" | "mem.realloc" | "sync.wait" | "sync.wake_one"
+            ) && info.ty.as_ref() != Some(&Type::I64)
             {
                 self.type_mismatch(
                     f,
@@ -469,6 +490,7 @@ impl<'a> UnitCx<'_, 'a> {
         let max = MAX_SLICE_LEN;
         let offset = |i: usize| (i, (0, None));
         let offsets: Vec<(usize, (i128, Option<i128>))> = match callee {
+            "mem.try_alloc" => vec![(0, (1, Some(max)))],
             "mem.realloc" => vec![(1, (1, Some(max))), (2, (1, Some(max)))],
             "mem.take" | "mem.copy" | "mem.place" | "mem.put" => vec![offset(1)],
             "mem.slice" => vec![offset(1), (2, (0, Some(max)))],
@@ -489,7 +511,7 @@ impl<'a> UnitCx<'_, 'a> {
                 },
             );
         }
-        if callee.starts_with("mem.") && arity > 0 {
+        if callee.starts_with("mem.") && arity > 0 && callee != "mem.try_alloc" {
             self.check_live_ptr(f, st, &args[0], callee);
             if callee == "mem.move_bytes" {
                 self.check_live_ptr(f, st, &args[2], callee);
@@ -503,6 +525,7 @@ impl<'a> UnitCx<'_, 'a> {
 
         let unit = ExprInfo::with_ty(Type::Unit);
         Some(match callee {
+            "mem.try_alloc" => self.value_of_type(st, &Type::I64, callee),
             "mem.realloc" => {
                 if let ExprKind::Var(name) = &args[0].kind {
                     if let (Some(cap), Some(old)) =

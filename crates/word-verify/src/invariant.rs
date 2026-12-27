@@ -189,7 +189,12 @@ impl<'a> UnitCx<'_, 'a> {
             expr,
             word_verify_contracts::privacy::Queries {
                 typed: &|e| self.place_type(st, e),
-                comparison: &|op, l, r| self.enum_comparison_error(&f.crate_name, op, l, r),
+                comparison: &|op, l, r| {
+                    if let Some(Err(why)) = self.struct_comparison(&f.crate_name, op, l.0, r.0) {
+                        return Some((why.into(), "compare supported fields explicitly"));
+                    }
+                    self.enum_comparison_error(&f.crate_name, op, l, r)
+                },
             },
         );
         for issue in issues {

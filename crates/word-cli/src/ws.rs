@@ -34,7 +34,7 @@ use crate::merge;
 use crate::pipeline::{self, ArtifactKind, CheckedUnit};
 use crate::run;
 use crate::scheduler::{Phase, Scheduler};
-use crate::trust::Trust;
+use crate::trust::{TrapSites, Trust};
 
 pub fn target_list() -> String {
     TARGET_NAMES.join(", ")
@@ -949,6 +949,7 @@ fn cmd_ws_verify(args: &[String]) {
     let unverified = summary.unverified_generics();
     let trust = ok.then(|| {
         Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name))
+            .for_workspace(&ws, &selected, crate_filter.as_deref(), &target)
             .with_unverified(&unverified)
             .with_proof(
                 &proof,
@@ -1035,6 +1036,7 @@ fn cmd_ws_verify(args: &[String]) {
 }
 
 struct Assembled {
+    traps: Option<TrapSites>,
     runtime_checks: usize,
     pal_fields: String,
     plan: Option<word_ir::live::RuntimePlan>,
@@ -1549,7 +1551,7 @@ fn cmd_ws_build(args: &[String]) {
             )
             .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
         })
-        .fold(Trust::default(), Trust::union)
+        .fold(Trust::default(), |a, b| a.union(b))
         .with_unverified(&unverified);
 
     let weights: Vec<_> = plan
@@ -1615,6 +1617,7 @@ fn cmd_ws_build(args: &[String]) {
             let header =
                 is_apple_object_target(target).then(|| c_header_source(&linked, bin_crate));
             Ok(Assembled {
+                traps: TrapSites::for_unit(&linked),
                 runtime_checks: linked.runtime_checks.len(),
                 pal_fields,
                 plan,
@@ -1628,14 +1631,17 @@ fn cmd_ws_build(args: &[String]) {
                 elapsed: t_cg.elapsed().as_micros(),
             })
         });
-    let ready: Vec<_> = assembled
+    let mut ready: Vec<_> = assembled
         .into_iter()
         .zip(&plan)
         .map(|(result, (name, _))| result.unwrap_or_else(|err| err.exit(name, agent_fmt, &proof)))
         .collect();
-    let trust = trust.with_proof(&proof, ready.iter().map(|a| a.runtime_checks).sum());
+    let trust = trust
+        .with_traps(TrapSites::combine(ready.iter_mut().map(|a| a.traps.take())))
+        .with_proof(&proof, ready.iter().map(|a| a.runtime_checks).sum());
     for ((bin_crate, target), artifact) in plan.iter().zip(ready) {
         let Assembled {
+            traps: _,
             runtime_checks: _,
             pal_fields,
             plan,

@@ -169,3 +169,100 @@ fn realloc_invalidates_only_the_old_pointer_across_calls() {
         )]
     );
 }
+
+#[test]
+fn inout_replacement_reaches_the_owner_before_its_next_use() {
+    use ExprKind::{Int, Var};
+    let check = |read: &str| {
+        let mut f = function(
+            "replace",
+            None,
+            call(6, "mem.load_i64", vec![Var(read.into()), Int(0)]),
+        );
+        let mut push = |line, kind| {
+            f.body.insert(
+                line - 1,
+                Stmt {
+                    span: Span::new(line, 1),
+                    kind,
+                },
+            )
+        };
+        push(
+            1,
+            StmtKind::Let {
+                name: "old".into(),
+                ty: Type::I64,
+                ownership: Ownership::Copy,
+                refinement: None,
+                value: Expr {
+                    kind: Var("p".into()),
+                    span: Span::new(1, 1),
+                },
+            },
+        );
+        push(
+            2,
+            StmtKind::Let {
+                name: "q".into(),
+                ty: Type::I64,
+                ownership: Ownership::Copy,
+                refinement: None,
+                value: call(1, "mem.alloc", vec![Int(8)]),
+            },
+        );
+        push(
+            3,
+            StmtKind::Let {
+                name: "alias".into(),
+                ty: Type::I64,
+                ownership: Ownership::Inout,
+                refinement: None,
+                value: Expr {
+                    kind: Var("p".into()),
+                    span: Span::new(2, 1),
+                },
+            },
+        );
+        push(
+            4,
+            StmtKind::Assign {
+                name: "alias".into(),
+                value: Expr {
+                    kind: Var("q".into()),
+                    span: Span::new(3, 1),
+                },
+            },
+        );
+        push(
+            5,
+            StmtKind::Expr(call(5, "mem.free", vec![Var("q".into()), Int(8)])),
+        );
+        let empty = BTreeMap::new();
+        let program = Program::default();
+        analyze(
+            Context {
+                table: &TypeTable::new(&program),
+                frees: &empty,
+                returns: &empty,
+                placements: &prov::Placements::new(),
+                drops: &BTreeMap::new(),
+                element_sweeps: &BTreeSet::new(),
+                explicit: &empty,
+                track: true,
+            },
+            &f,
+            false,
+        )
+        .0
+        .diags
+    };
+    assert!(check("old").is_empty());
+    let errors = check("p");
+    assert!(
+        errors
+            .iter()
+            .any(|(span, message)| span.line == 6 && message.contains("use-after-free")),
+        "{errors:?}"
+    );
+}

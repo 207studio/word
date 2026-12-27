@@ -136,7 +136,7 @@ impl<'a> ResolveCtx<'a> {
                     self.resolve_type(t, span)?;
                 }
                 for a in args {
-                    self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
+                    self.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
                 }
                 Ok(())
             }
@@ -282,6 +282,31 @@ impl<'a> ResolveCtx<'a> {
         Ok(())
     }
 
+    fn resolve_argument(
+        &self,
+        arg: &mut Expr,
+        locals: &BTreeSet<String>,
+        expanded: bool,
+    ) -> Result<(), PkgError> {
+        self.resolve_expr_inner(arg, locals, expanded)?;
+        if let ExprKind::Var(name) = &mut arg.kind {
+            if !locals.contains(name)
+                && (self.local.fns.contains_key(name)
+                    || self
+                        .scope
+                        .explicit
+                        .get(name)
+                        .into_iter()
+                        .chain(self.scope.wildcard.get(name))
+                        .flatten()
+                        .any(|(_, _, kind)| *kind == RawSymKind::Fn))
+            {
+                self.resolve_callee(name, arg.span, expanded)?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_call(
         &self,
         callee: &mut String,
@@ -310,7 +335,7 @@ impl<'a> ResolveCtx<'a> {
             }
         }
         for a in args.iter_mut().skip(skip) {
-            self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
+            self.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
         }
         if bound_locals.contains(callee.as_str()) || word_hash::is_builtin_callee(callee) {
             return Ok(());

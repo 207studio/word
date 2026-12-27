@@ -696,19 +696,44 @@ impl<'a> UnitCx<'_, 'a> {
         r: &Expr,
     ) -> ExprInfo {
         let li = self.with_child(0, |cx| cx.verify_expr_info(f, l, st));
-        let ri = self.with_child(1, |cx| cx.verify_expr_info(f, r, st));
-        self.verify_binop_evaluated(f, st, op, expr, (li, l), (ri, r))
+        self.verify_binop_rhs(f, st, op, expr, (li, l), r)
     }
 
-    pub(crate) fn verify_binop_evaluated(
+    pub(crate) fn verify_binop_rhs(
         &mut self,
         f: &FnDecl,
         st: &mut VerifyState,
         op: BinOp,
         expr: &Expr,
         (li, l): (ExprInfo, &Expr),
-        (ri, r): (ExprInfo, &Expr),
+        r: &Expr,
     ) -> ExprInfo {
+        let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+        let left_ssas = equality.then(|| st.ssa_map.clone());
+        let ri = self.with_child(1, |cx| cx.verify_expr_info(f, r, st));
+        if let Some(left_ssas) = left_ssas {
+            if let Some(fields) = self.struct_comparison(
+                &f.crate_name,
+                op,
+                self.known_type(f, &li, l).as_ref(),
+                self.known_type(f, &ri, r).as_ref(),
+            ) {
+                let meaning = match fields {
+                    Ok(fields) => self.evaluated_struct_equality(
+                        st,
+                        op,
+                        fields,
+                        [(&li, l), (&ri, r)],
+                        &left_ssas,
+                    ),
+                    Err(why) => {
+                        self.type_mismatch(f, &expr.span, why.into());
+                        None
+                    }
+                };
+                return ExprInfo::with_lin(self.fresh_bool(st, meaning), Type::Bool);
+            }
+        }
         if li.ty.as_ref().is_some_and(Type::is_float) || ri.ty.as_ref().is_some_and(Type::is_float)
         {
             return self.float_binop(f, st, op, expr, (&li, l), (&ri, r));
@@ -725,7 +750,7 @@ impl<'a> UnitCx<'_, 'a> {
                 (Some(a), Some(b)) if lc.is_some() || rc.is_some() => {
                     let has_args = [lc, rc]
                         .iter()
-                        .any(|c| matches!(c, Some((_, _, Some(_), _))));
+                        .any(|c| matches!(c, Some((_, _, Some(arg), _)) if !matches!(arg.kind, ExprKind::Unit)));
                     let side = |ctor: Option<(&str, &str, Option<&Expr>, &[Type])>,
                                 lin: &LinExpr| {
                         let tag = ctor

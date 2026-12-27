@@ -688,6 +688,8 @@ fn shifted_add_and_indexed_load_keep_the_original_operands() {
             let i = base + (delta >> 1);
             ret wrapping_add(s[i], base);
         }
+        pub extern "C" fn pick_float(view s: Slice<f32>, i: i64) -> f32 { ret s[i]; }
+        pub extern "C" fn pick_double(view s: Slice<f64>, i: i64) -> f64 { ret s[i]; }
         pub extern "C" fn shared(a: i64, b: i64) -> i64 {
             let half = b >> 1;
             ret wrapping_add(a, half) ^ half;
@@ -703,6 +705,12 @@ fn shifted_add_and_indexed_load_keep_the_original_operands() {
     let driver = r#"
 #include "w.h"
 int main(void) {
+    float floats[] = {-1.5f, 2.25f, -3.75f};
+    double doubles[] = {-2.125, 1.25, 9.875};
+    for (int i = 0; i < 3; i++) {
+        if (pick_float(floats, 3, i) != floats[i]) return 5;
+        if (pick_double(doubles, 3, i) != doubles[i]) return 6;
+    }
     int64_t words[] = {-17, 19, 23, -29, 31, -37, 41, 43};
     for (int base = 0; base < 4; base++) {
         for (int delta = 0; delta < 10; delta++) {
@@ -726,6 +734,8 @@ int main(void) {
     assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0x8B80_0400));
     assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0x8B40_0400));
     assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0xF860_7800));
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0xBC60_7800));
+    assert!(opcodes.iter().any(|w| w & 0xFFE0_FC00 == 0xFC60_7800));
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

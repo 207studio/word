@@ -174,6 +174,7 @@ pub fn check_plain(
     unit.roots.check.extend(modular_verified);
     let trust = Trust::of_program(&declared)
         .union(Trust::of_program(unit.program()))
+        .for_unit(&unit)
         .with_unverified(&unverified);
     Ok(Checked {
         trust,
@@ -285,6 +286,7 @@ pub(crate) fn check_std(
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
     let trust = Trust::of_crates(&ws, &closure)
+        .for_unit(&unit)
         .with_unverified(&unverified)
         .with_crate_checks(results.iter().map(|r| r.runtime_checks).sum());
     Ok(Checked {

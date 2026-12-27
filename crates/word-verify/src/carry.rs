@@ -21,13 +21,13 @@ impl<'a> UnitCx<'_, 'a> {
         let Some((rname, own, status)) = st.linear_state.get(name).cloned() else {
             return;
         };
-        if own == Ownership::View {
+        if own != Ownership::Own {
             self.emit_fn_diag(
                 f,
                 "E_VIEW_MOVE",
                 &value.span,
                 format!(
-                    "cannot move `view` linear value '{}' into a struct field",
+                    "cannot move borrowed linear value '{}' into a struct field",
                     name
                 ),
                 Some(format!("own {}", name)),

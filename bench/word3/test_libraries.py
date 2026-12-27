@@ -8,8 +8,12 @@ import word3_metrics as metrics
 
 class LibraryTests(unittest.TestCase):
     def test_target_matrix(self):
-        self.assertEqual(len(metrics.library_packages("macos-arm64")), 10)
-        self.assertEqual(len(metrics.library_packages("windows-x64")), 9)
+        hosted = [
+            "std-alloc", "std-collections", "std-core", "std-fmt", "std-fs",
+            "std-json", "std-net", "std-os", "std-path", "std-sync",
+        ]
+        for target in ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64"):
+            self.assertEqual(metrics.library_packages(target), hosted, target)
         self.assertEqual(metrics.library_packages("baremetal-x64"), ["std-core"])
         self.assertEqual(metrics.library_packages("wasm32"), [
             "std-alloc", "std-collections", "std-core", "std-fmt", "std-json", "std-path"

@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <iconv.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -14,7 +15,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define MS __attribute__((ms_abi, noinline))
+#define MS_ABI __attribute__((ms_abi))
+#define MS MS_ABI __attribute__((noinline))
 #define CLOBBER() \
     __asm__ volatile("mov $-1,%%rax; mov $-1,%%rcx; mov $-1,%%rdx; mov $-1,%%r8; mov $-1,%%r9; mov $-1,%%r10; mov $-1,%%r11" \
                      ::: "rax", "rcx", "rdx", "r8", "r9", "r10", "r11")
@@ -76,10 +78,45 @@ static MS uint64_t k_std_handle(uint32_t which) {
     return FILE_BASE + ((uint32_t)-10 - which);
 }
 
-static MS uint64_t k_create_file(const char *path, uint32_t access, uint32_t share, void *sec, uint32_t disp,
+static size_t convert(const char *to, const char *from, const void *src, size_t n, void *dst, size_t cap) {
+    iconv_t cd = iconv_open(to, from);
+    REQUIRE(cd != (iconv_t)-1);
+    char *in = (char *)src, *out = dst;
+    size_t left = cap;
+    size_t result = iconv(cd, &in, &n, &out, &left);
+    iconv_close(cd);
+    return result == (size_t)-1 ? 0 : cap - left;
+}
+
+static MS int k_wide(uint32_t cp, uint32_t flags, const char *src, int len, uint16_t *dst, int cap) {
+    ENTER();
+    REQUIRE(cp == 65001 && flags == 8 && len > 0 && cap > 0);
+    return (int)(convert("UTF-16LE", "UTF-8", src, len, dst, 2 * cap) / 2);
+}
+
+static size_t wide_len(const uint16_t *src) {
+    size_t n = 0;
+    while (src[n]) ++n;
+    return n;
+}
+
+static MS int k_utf8(uint32_t cp, uint32_t flags, const uint16_t *src, int len, char *dst, int cap,
+                     const char *fallback, int *used) {
+    ENTER();
+    REQUIRE(cp == 65001 && !flags && (len == -1 || len > 0) && cap > 0 && !fallback && !used);
+    size_t units = len == -1 ? wide_len(src) + 1 : (size_t)len;
+    size_t n = convert("UTF-8", "UTF-16LE", src, 2 * units, dst, cap);
+    if (!n) last_error = 122;
+    return (int)n;
+}
+
+static MS uint64_t k_create_file(const uint16_t *wide, uint32_t access, uint32_t share, void *sec, uint32_t disp,
                                  uint32_t attrs, void *template_file) {
     ENTER();
     REQUIRE(share == 7 && !sec && attrs == 0x80 && !template_file);
+    char path[4096];
+    size_t len = wide_len(wide);
+    REQUIRE(convert("UTF-8", "UTF-16LE", wide, (len + 1) * 2, path, sizeof(path)));
     int flags;
     switch (access) {
         case 0x80000000u: flags = O_RDONLY; break;
@@ -139,7 +176,7 @@ static MS uint32_t k_close(uint64_t h) {
 
 static void *thread_main(void *p) {
     struct thread *t = p;
-    typedef MS uint32_t (*start_fn)(void *);
+    typedef MS_ABI uint32_t (*start_fn)(void *);
     ((start_fn)t->start)(t->param);
     return 0;
 }
@@ -186,14 +223,21 @@ static MS uint32_t k_free(uint8_t *addr, uint64_t n, uint32_t type) {
     return munmap(addr - 4096, *(uint64_t *)(addr - 4096)) == 0;
 }
 
-static MS uint32_t k_env(const char *name, char *buf, uint32_t size) {
+static MS uint32_t k_env(const uint16_t *name, uint16_t *buf, uint32_t size) {
     ENTER();
-    const char *v = getenv(name);
+    char key[256];
+    REQUIRE(convert("UTF-8", "UTF-16LE", name, (wide_len(name) + 1) * 2, key, sizeof(key)));
+    const char *v = getenv(key);
     if (!v) { last_error = 203; return 0; }
-    size_t len = strlen(v);
-    if (size <= len) return (uint32_t)len + 1;
-    memcpy(buf, v, len + 1);
-    return (uint32_t)len;
+    size_t bytes = strlen(v) + 1;
+    uint16_t *wide = malloc(bytes * sizeof(*wide));
+    REQUIRE(wide);
+    size_t units = convert("UTF-16LE", "UTF-8", v, bytes, wide, 2 * bytes) / 2;
+    REQUIRE(units > 0);
+    if (size >= units) memcpy(buf, wide, 2 * units);
+    free(wide);
+    last_error = 0;
+    return (uint32_t)(size < units ? units : units - 1);
 }
 
 static MS int32_t w_startup(uint32_t version, uint8_t *data) {
@@ -284,9 +328,9 @@ struct sym { const char *dll, *name; void *fn; };
 #define W(n, f) {"WS2_32.dll", n, (void *)f}
 static const struct sym SYMS[] = {
     K("ExitProcess", k_exit), K("GetStdHandle", k_std_handle), K("WriteFile", k_write), K("ReadFile", k_read),
-    K("CreateFileA", k_create_file), K("CloseHandle", k_close), K("GetLastError", k_last_error),
+    K("MultiByteToWideChar", k_wide), K("CreateFileW", k_create_file), K("CloseHandle", k_close), K("GetLastError", k_last_error),
     K("CreateThread", k_create_thread), K("WaitForSingleObject", k_wait), K("VirtualAlloc", k_alloc),
-    K("VirtualFree", k_free), K("GetEnvironmentVariableA", k_env),
+    K("VirtualFree", k_free), K("GetEnvironmentVariableW", k_env), K("WideCharToMultiByte", k_utf8),
     {"msvcrt.dll", "fflush", (void *)c_fflush}, {"msvcrt.dll", "t_identity", (void *)c_identity},
     W("WSAStartup", w_startup), W("WSAGetLastError", w_last_error), W("socket", w_socket),
     W("setsockopt", w_setsockopt), W("bind", w_bind), W("listen", w_listen), W("accept", w_accept),

@@ -151,6 +151,7 @@ pub struct Parser {
     local_const_exprs: BTreeMap<String, ExprKind>,
     module_const_names: BTreeSet<String>,
     desugar_counter: usize,
+    generated_conflicts: Option<HashSet<String>>,
     expanded_pattern_tokens: usize,
     tuples: BTreeMap<usize, Span>,
     allow_struct_lit: bool,
@@ -272,6 +273,7 @@ impl Parser {
             local_const_exprs: BTreeMap::new(),
             module_const_names: BTreeSet::new(),
             desugar_counter: 0,
+            generated_conflicts: None,
             expanded_pattern_tokens: 0,
             tuples: BTreeMap::new(),
             allow_struct_lit: true,
@@ -286,6 +288,25 @@ impl Parser {
             expr_height: ExprHeight::default(),
             not_type_lists: HashSet::new(),
             opaque_names: false,
+        }
+    }
+
+    fn fresh_local(&mut self, role: &str) -> String {
+        let conflicts = self.generated_conflicts.get_or_insert_with(|| {
+            self.tokens
+                .iter()
+                .filter_map(|token| match &token.kind {
+                    TokenKind::Ident(name) if name.starts_with("word_local_") => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        loop {
+            let name = format!("word_local_{role}_{}", self.desugar_counter);
+            self.desugar_counter += 1;
+            if !conflicts.contains(&name) {
+                return name;
+            }
         }
     }
 

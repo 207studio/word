@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use word_ir::{Inst, IntrinsicKind, IrModule, ValueId};
+use word_ir::{Inst, IntrinsicKind, IrModule, IrUnOp, ValueId};
 
 use super::{Alu, CodegenX64, Encode, FrameLayout, Integer, Reg, PAGE_SIZE, R10, R8, RSI, RSP};
 
@@ -14,6 +14,10 @@ const CLONE_THREAD_FLAGS: u32 =
 pub(super) enum Helper {
     PrintI64,
     PrintlnStr,
+    OsCwd,
+    FsRemoveFile,
+    FsStat,
+    FsReadDir,
     FsOpen,
     NetListen,
     NetConnect,
@@ -21,6 +25,7 @@ pub(super) enum Helper {
     ThreadSpawn,
     ThreadJoin,
     Env,
+    Popcount,
 }
 
 impl Helper {
@@ -28,6 +33,10 @@ impl Helper {
         match self {
             Self::PrintI64 => "__word_print_i64",
             Self::PrintlnStr => "__word_println_str",
+            Self::OsCwd => "__word_os_cwd",
+            Self::FsRemoveFile => "__word_fs_remove_file",
+            Self::FsStat => "__word_fs_stat",
+            Self::FsReadDir => "__word_fs_read_dir",
             Self::FsOpen => "__word_fs_open",
             Self::NetListen => "__word_net_tcp_listen",
             Self::NetConnect => "__word_net_tcp_connect",
@@ -35,6 +44,7 @@ impl Helper {
             Self::ThreadSpawn => "__word_thread_spawn",
             Self::ThreadJoin => "__word_thread_join",
             Self::Env => "__word_env",
+            Self::Popcount => "$word.popcount",
         }
     }
 }
@@ -56,6 +66,14 @@ impl RuntimeNeeds {
             .flat_map(|f| &f.blocks)
             .flat_map(|b| &b.insts)
         {
+            if let Inst::UnOp {
+                op: IrUnOp::Popcount,
+                ..
+            } = inst
+            {
+                needs.helpers.insert(Helper::Popcount);
+                continue;
+            }
             let Inst::Intrinsic { kind, args, .. } = inst else {
                 continue;
             };
@@ -63,6 +81,10 @@ impl RuntimeNeeds {
             needs.helpers.insert(match (kind, args.len()) {
                 (IoPrintI64, 1 | 2) | (IoWrite | IoPrintln, 1) => Helper::PrintI64,
                 (IoPrintln, 2) => Helper::PrintlnStr,
+                (OsCwd, 2) => Helper::OsCwd,
+                (FsRemoveFile, 2) => Helper::FsRemoveFile,
+                (FsStat, 4) => Helper::FsStat,
+                (FsReadDir, 4) => Helper::FsReadDir,
                 (FsOpen, 4) => Helper::FsOpen,
                 (NetTcpListen, 1) => Helper::NetListen,
                 (NetTcpConnect, 2) => Helper::NetConnect,

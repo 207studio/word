@@ -177,7 +177,7 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
         if stmts_have_control(&f.body) {
             let mut used = HashSet::new();
             collect_ident_names_fn(f, &mut used);
-            let mut var_tys = HashMap::new();
+            let mut var_tys = LocalTypes::default();
             for p in &f.params {
                 bind_ty(&mut var_tys, &p.name, Some(p.ty.clone()));
             }
@@ -206,7 +206,7 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
         if stmts_have_control(&dcl.body) {
             let mut used = HashSet::new();
             collect_ident_names_drop(dcl, &mut used);
-            let mut var_tys = HashMap::new();
+            let mut var_tys = LocalTypes::default();
             bind_ty(&mut var_tys, &dcl.self_name, Some(drop_self_ty(dcl)));
             let mut d =
                 ControlDesugar::new(None, &place_map, &items, used, HashSet::new(), var_tys);
@@ -216,7 +216,32 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
     Ok(())
 }
 
-type LocalTypes = HashMap<String, LocalType>;
+#[derive(Clone, Default)]
+struct LocalTypes {
+    bindings: HashMap<String, LocalType>,
+    proof: bool,
+}
+
+impl LocalTypes {
+    fn in_proof(&self) -> Self {
+        Self {
+            proof: true,
+            bindings: self.bindings.clone(),
+        }
+    }
+
+    fn insert(&mut self, name: String, ty: LocalType) {
+        self.bindings.insert(name, ty);
+    }
+
+    fn get(&self, name: &str) -> Option<&LocalType> {
+        self.bindings.get(name)
+    }
+
+    fn contains_key(&self, name: &str) -> bool {
+        self.bindings.contains_key(name)
+    }
+}
 
 #[derive(Clone)]
 enum LocalType {
@@ -225,6 +250,19 @@ enum LocalType {
         inputs: Vec<Option<Type>>,
         result: Option<Type>,
     },
+}
+
+fn receiver_or_intrinsic(callee: &str) -> Option<(&str, &str)> {
+    callee
+        .split_once('.')
+        .filter(|(name, _)| matches!(*name, "bits" | "math" | "time"))
+}
+
+fn take_expr(expr: &mut Expr) -> Expr {
+    Expr {
+        kind: std::mem::replace(&mut expr.kind, ExprKind::Unit),
+        span: expr.span,
+    }
 }
 
 fn bind_ty(env: &mut LocalTypes, name: &str, ty: Option<Type>) {

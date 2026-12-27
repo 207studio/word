@@ -1,0 +1,34 @@
+use std_core::*;
+use std_collections::*;
+use std_sync::*;
+
+struct Job {
+    total: AtomicI64,
+    value: i64
+}
+
+fn worker(own job: Job) -> i64 eff { mem, sync } {
+    ret atomic_fetch_add(job.total, job.value);
+}
+
+fn run_workers(own total: AtomicI64, count: i64, stop: i64) eff { mem, sync, thread } {
+    let workers: Vec<ScopedThread> = vec_new();
+    for i in 0..count {
+        if i == stop { ret; }
+        let job = Job { total: atomic_clone(total), value: i + 1 };
+        workers.push(scoped_thread(thread.spawn(worker, job)));
+    }
+    if let Option::Some(worker) = workers.pop() {
+        scoped_join(worker);
+    }
+}
+
+fn main() -> i64 eff { mem, sync, thread, io } {
+    let total = atomic_new(0);
+    run_workers(atomic_clone(total), 17, -1);
+    io.println(atomic_load(total));
+    atomic_store(total, 0);
+    run_workers(atomic_clone(total), 17, 5);
+    io.println(atomic_load(total));
+    ret 0;
+}

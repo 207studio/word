@@ -94,23 +94,22 @@ impl CodegenX64 {
                     self.emit(&[0x48, 0x03, 0x44, 0x24, 0x08, 0x48, 0x83, 0xc4, 0x10]);
                 }
             }
-            IntrinsicKind::MemAlloc => {
-                if args.len() != 1 {
-                    return Err(format!(
-                        "codegen (x64): MemAlloc expects 1 arg, got {}",
-                        args.len()
-                    ));
+            IntrinsicKind::MemAlloc | IntrinsicKind::MemTryAlloc => {
+                self.load_args(frame, kind, args, &[RSI])?;
+                if kind == IntrinsicKind::MemTryAlloc {
+                    self.emit_mov_rax_imm64(0);
+                    self.emit_lea_reg_disp(RCX, RSI, -1);
+                    self.emit_alu(Alu::Cmp, RCX, Operand::Imm(268_435_456 - 1));
+                    let invalid = self.emit_jcc_placeholder(0x87);
+                    self.emit_mmap();
+                    self.emit_test(Operand::Reg(RAX));
+                    self.emit_cmov(RAX, Operand::Reg(RDI), 0x08);
+                    self.patch_rel32_unchecked(invalid, self.code.len());
+                } else {
+                    self.emit_nonzero_rsi();
+                    self.emit_mmap();
+                    self.emit_trap_on_errno();
                 }
-                self.emit_read(RSI, frame.value(args[0])?);
-                self.emit_nonzero_rsi();
-                self.emit(&[0x31, 0xff]);
-                self.emit(&[0x48, 0xc7, 0xc2, 0x03, 0x00, 0x00, 0x00]);
-                self.emit(&[0x49, 0xc7, 0xc2, 0x22, 0x00, 0x00, 0x00]);
-                self.emit(&[0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff]);
-                self.emit(&[
-                    0x4d, 0x31, 0xc9, 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05,
-                ]);
-                self.emit_trap_on_errno();
             }
             IntrinsicKind::MemRealloc => {
                 let [ptr, old, new] = args else {
@@ -371,6 +370,61 @@ impl CodegenX64 {
                 self.load_args(frame, kind, args, &[RDI, RSI])?;
                 self.emit_call_placeholder(Helper::Env.name());
                 self.emit(&[0x48, 0x85, 0xd2, 0x79, 0x02, 0x31, 0xd2]);
+            }
+            IntrinsicKind::OsCwd => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_call_placeholder(Helper::OsCwd.name());
+            }
+            IntrinsicKind::FsRemoveFile => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_call_placeholder(Helper::FsRemoveFile.name());
+            }
+            IntrinsicKind::FsStat => {
+                self.load_args(frame, kind, args, &[RDI, RSI, RDX, RCX])?;
+                self.emit_call_placeholder(Helper::FsStat.name());
+            }
+            IntrinsicKind::FsReadDir => {
+                self.load_args(frame, kind, args, &[RDI, RSI, RDX, RCX])?;
+                self.emit_call_placeholder(Helper::FsReadDir.name());
+            }
+            IntrinsicKind::FsSeek => {
+                self.load_args(frame, kind, args, &[RDI, RSI, RDX])?;
+                let invalid = self.emit_check_limit(RDX, 2);
+                self.emit_syscall(8);
+                self.patch_rel32_unchecked(invalid, self.code.len());
+            }
+            IntrinsicKind::TimeSleepMs => {
+                self.load_args(frame, kind, args, &[RSI])?;
+                let invalid = self.emit_check_limit(RSI, i32::MAX);
+                self.emit_time_pair(1_000_000);
+                self.emit_mov_reg_reg(RDI, RSP);
+                self.emit_mov_reg_imm64(RSI, 0);
+                self.emit_syscall(35);
+                self.emit_alu(Alu::Add, RSP, Operand::Imm(16));
+                self.patch_rel32_unchecked(invalid, self.code.len());
+            }
+            IntrinsicKind::NetSetReadTimeout | IntrinsicKind::NetSetWriteTimeout => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                let invalid = self.emit_check_limit(RSI, i32::MAX);
+                self.emit_time_pair(1_000);
+                self.emit_mov_imm32(RSI, 1);
+                self.emit_mov_imm32(
+                    RDX,
+                    if kind == IntrinsicKind::NetSetReadTimeout {
+                        20
+                    } else {
+                        21
+                    },
+                );
+                self.emit_mov_reg_reg(R10, RSP);
+                self.emit_mov_imm32(R8, 16);
+                self.emit_syscall(54);
+                self.emit_alu(Alu::Add, RSP, Operand::Imm(16));
+                self.patch_rel32_unchecked(invalid, self.code.len());
+            }
+            IntrinsicKind::NetPollReadable => {
+                self.load_args(frame, kind, args, &[RDI, RSI])?;
+                self.emit_poll_readable();
             }
             IntrinsicKind::OsSyscall6 => {
                 self.load_args(frame, kind, args, &[RAX, RDI, RSI, RDX, R10, R8, R9])?;

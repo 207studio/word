@@ -32,6 +32,20 @@ pub fn env(view key: Slice<u8>) -> Option<String>
     ret Option::Some(string_from_str(value));
 }
 
+pub fn cwd() -> Result<String, i64>
+    eff { os, mem }
+{
+    let buf: [u8; 4096] = [0; 4096];
+    let n = os.cwd(slice.from_array(buf, 0, 4096));
+    if n < -2147483647 {
+        ret Result::Err(5);
+    }
+    if n < 0 {
+        ret Result::Err(0 - n);
+    }
+    ret Result::Ok(string_from_str(slice.from_array(buf, 0, n)));
+}
+
 pub fn exit(code: i64)
     ens false
     eff { os }

@@ -281,3 +281,49 @@ fn test_x64_ir_compiles_all_ops_abi_overflow_aggregates_and_examples() {
         assert_eq!(&ex_elf[0..4], b"\x7fELF");
     }
 }
+
+#[test]
+fn register_pressure_uses_string_registers_only_outside_bulk_copies() {
+    use super::{FrameLayout, Inst, Location};
+    let program = parse(include_str!("../tests/fixtures/strided.word"));
+    let module = super::compile_to_ir(
+        &program,
+        super::LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .unwrap();
+    let mut f = module.functions[0].clone();
+    assert_eq!(f.name, "strided");
+    let frame = FrameLayout::build(&f).unwrap();
+    assert_eq!(frame.allocation.spills, 0);
+    let mut cg = CodegenX64::new(&module, false);
+    cg.compile_ir_fn(&module, &f).unwrap();
+    let addr = word_ir::ValueId(f.value_types.len() as u32);
+    f.value_types.push(word_ir::IrType::Ptr);
+    f.slots.push(word_ir::StackSlot {
+        id: word_ir::SlotId(0),
+        size: 32,
+        align: 8,
+    });
+    f.blocks[0].insts.splice(
+        0..0,
+        [
+            Inst::SlotAddr {
+                dst: addr,
+                slot: word_ir::SlotId(0),
+            },
+            Inst::MemZero {
+                dst: addr,
+                size: 32,
+            },
+        ],
+    );
+    let frame = FrameLayout::build(&f).unwrap();
+    assert!(f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .flat_map(Inst::defs)
+        .all(|v| !matches!(frame.allocation.location(v), Some(Location::Reg(6 | 7)))));
+}

@@ -1,5 +1,5 @@
 use word_ir::cfg::ControlFlow;
-use word_ir::{BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator};
+use word_ir::{BasicBlock, BlockId, Inst, IrBinOp, IrFunc, IrType, Terminator, ValueId};
 
 use super::{collect_consts, fold_binop, for_edges, prune_unreachable_blocks, strength};
 
@@ -94,6 +94,127 @@ fn plan(func: &IrFunc, cfg: &ControlFlow, join: usize) -> Option<Split> {
     })
 }
 
+fn comparison(b: &BasicBlock) -> Option<(ValueId, ValueId, ValueId, BlockId, BlockId)> {
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+        then_args,
+        else_args,
+    } = &b.term
+    else {
+        return None;
+    };
+    let Inst::BinOp { dst, op, lhs, rhs } = *b.insts.last()? else {
+        return None;
+    };
+    if dst != *cond || !then_args.is_empty() || !else_args.is_empty() {
+        return None;
+    }
+    let (a, b) = match op {
+        IrBinOp::Lt => (lhs, rhs),
+        IrBinOp::Gt => (rhs, lhs),
+        _ => return None,
+    };
+    Some((dst, a, b, *then_bb, *else_bb))
+}
+
+fn three_way(func: &mut IrFunc, cfg: &ControlFlow, root: usize) -> Option<()> {
+    let (first, a, b, low, next) = comparison(&func.blocks[root])?;
+    let middle = &func.blocks[next.0 as usize];
+    let (other, x, y, high, equal) = comparison(middle)?;
+    if (x, y) != (b, a)
+        || middle.insts.len() != 1
+        || cfg.preds[next.0 as usize] != [root]
+        || func.value_types[a.0 as usize] != func.value_types[b.0 as usize]
+        || func.value_types[first.0 as usize] != IrType::Bool
+        || func.value_types[other.0 as usize] != IrType::Bool
+    {
+        return None;
+    }
+    let arm = |id: BlockId, pred: usize| {
+        let block = &func.blocks[id.0 as usize];
+        let Terminator::Jump { target, args } = &block.term else {
+            return None;
+        };
+        let [v] = args.as_slice() else { return None };
+        (cfg.preds[id.0 as usize] == [pred]
+            && block
+                .insts
+                .iter()
+                .all(|i| matches!(i, Inst::ConstInt { .. }))
+            && func.value_types[v.0 as usize] == IrType::I64)
+            .then_some((*target, *v))
+    };
+    let (join, l) = arm(low, root)?;
+    let (j, h) = arm(high, next.0 as usize)?;
+    let (k, e) = arm(equal, next.0 as usize)?;
+    if join != j || join != k || !cfg.dominates(root, join.0 as usize) || join.0 as usize == root {
+        return None;
+    }
+    let constants = collect_consts(func);
+    let center = *constants.get(&e)?;
+    let steps = (
+        constants.get(&l)?.checked_sub(center)?,
+        constants.get(&h)?.checked_sub(center)?,
+    );
+    let mut new_value = |ty| {
+        let id = ValueId(func.value_types.len() as u32);
+        func.value_types.push(ty);
+        id
+    };
+    let second = match steps {
+        (-1, 1) | (1, -1) => new_value(IrType::Bool),
+        _ => return None,
+    };
+    let [u, v, delta, base, result] = std::array::from_fn(|_| new_value(IrType::I64));
+    let (lhs, rhs) = if steps.0 < 0 { (v, u) } else { (u, v) };
+    let block = &mut func.blocks[root];
+    block.insts.extend([
+        Inst::BinOp {
+            dst: second,
+            op: IrBinOp::Lt,
+            lhs: b,
+            rhs: a,
+        },
+        Inst::Cast {
+            dst: u,
+            val: first,
+            from: IrType::Bool,
+            to: IrType::I64,
+        },
+        Inst::Cast {
+            dst: v,
+            val: second,
+            from: IrType::Bool,
+            to: IrType::I64,
+        },
+        Inst::BinOp {
+            dst: delta,
+            op: IrBinOp::Sub,
+            lhs,
+            rhs,
+        },
+        Inst::ConstInt {
+            dst: base,
+            val: center,
+            ty: IrType::I64,
+        },
+        Inst::BinOp {
+            dst: result,
+            op: IrBinOp::Add,
+            lhs: base,
+            rhs: delta,
+        },
+    ]);
+    block.term = Terminator::Jump {
+        target: join,
+        args: vec![result],
+    };
+    prune_unreachable_blocks(func);
+    Some(())
+}
+
 fn short_circuit(func: &mut IrFunc, cfg: &ControlFlow, join: usize) -> bool {
     let block = &func.blocks[join];
     let (
@@ -137,6 +258,13 @@ fn short_circuit(func: &mut IrFunc, cfg: &ControlFlow, join: usize) -> bool {
 }
 
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow) -> bool {
+    if cfg
+        .rpo
+        .iter()
+        .any(|&root| three_way(func, cfg, root).is_some())
+    {
+        return true;
+    }
     for &join in cfg.rpo.iter().skip(1) {
         if cfg.preds[join].len() < 2 || func.blocks[join].params.is_empty() {
             continue;
@@ -212,6 +340,52 @@ mod tests {
             .iter()
             .filter(|b| matches!(b.term, Terminator::Branch { .. }))
             .count()
+    }
+
+    fn ordering(mid: i64) -> IrModule {
+        empty_module(vec![func(
+            &[WORD, WORD],
+            WORD,
+            &[],
+            vec![
+                block(0, vec![bin(2, Lt, 0, 1)], branch(2, 1, &[], 2, &[])),
+                block(1, vec![constant(3, mid - 1)], jump(5, &[3])),
+                block(2, vec![bin(4, Gt, 0, 1)], branch(4, 3, &[], 4, &[])),
+                block(3, vec![constant(5, mid + 1)], jump(5, &[5])),
+                block(4, vec![constant(6, mid)], jump(5, &[6])),
+                param_block(5, &[(7, WORD)], vec![], ret(7)),
+            ],
+            vec![WORD, WORD, Bool, WORD, Bool, WORD, WORD, WORD],
+        )])
+    }
+
+    #[test]
+    fn ordered_outcomes_need_no_branches() {
+        let args = binary_args(&EDGES, &EDGES);
+        for mid in [i64::MIN + 1, 0, 1, i64::MAX - 1] {
+            let mut m = ordering(mid);
+            assert_eq!(branches(&check(&m, &args)), 0);
+            m.functions[0].blocks[1].insts[0] = constant(3, mid + 1);
+            m.functions[0].blocks[3].insts[0] = constant(5, mid - 1);
+            assert_eq!(branches(&check(&m, &args)), 0);
+        }
+    }
+
+    #[test]
+    fn ordered_outcomes_require_exclusive_conditions_and_unit_steps() {
+        let args = binary_args(&EDGES, &EDGES);
+        let mut m = ordering(1);
+        m.functions[0].value_types[2] = WORD;
+        check(&m, &args);
+        let mut m = ordering(1);
+        m.functions[0].blocks[2].insts[0] = bin(4, Gt, 1, 0);
+        check(&m, &args);
+        let mut m = ordering(1);
+        m.functions[0].blocks[1].insts[0] = constant(3, 5);
+        check(&m, &args);
+        let mut m = ordering(1);
+        m.functions[0].blocks[3].insts[0] = bin(5, Div, 0, 1);
+        check(&m, &args);
     }
 
     #[test]

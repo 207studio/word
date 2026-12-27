@@ -10,6 +10,7 @@ pub mod macho64;
 mod native_tests;
 mod num;
 mod plan;
+mod posix;
 mod regs;
 mod rt;
 #[cfg(test)]
@@ -276,6 +277,7 @@ fn apple_codegen(
     for func in &module.functions {
         cg.compile_fn(func, module, true)?;
     }
+    cg.emit_posix_runtime();
     cg.emit_darwin_runtime()?;
     cg.patch_calls()?;
     cg.patch_func_addrs()?;
@@ -421,6 +423,7 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
         cg.compile_fn(func, module, false)?;
     }
 
+    cg.emit_posix_runtime();
     cg.patch_calls()?;
     cg.patch_func_addrs()?;
 

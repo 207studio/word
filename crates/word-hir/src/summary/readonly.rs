@@ -190,6 +190,8 @@ pub(super) fn infer_ro_expr_ty(
         ExprKind::Call { callee, args, .. } => match callee.as_str() {
             "slice.len" | "fmt.float_byte" | "bits_u64_to_i64" => Some(Type::I64),
             "bits_i64_to_u64" => Some(Type::U64),
+            "math.sqrt_f64" => Some(Type::F64),
+            "bits.popcount" | "bits.clz" | "bits.ctz" => Some(Type::I64),
             "slice.load_u8" => Some(Type::U8),
             "slice.from_str" => Some(Type::Slice(Box::new(Type::U8))),
             "slice.from_array" => {
