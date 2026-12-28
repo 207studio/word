@@ -12,6 +12,11 @@ use word_parse::parser::Parser;
 const SIGILL_STATUS: i32 = 132;
 const SIGSEGV_STATUS: i32 = 139;
 
+fn compile_to_elf_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    CodegenX64::compile_ir_to_elf_bytes(&module)
+}
+
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
         .parse_program()
@@ -170,7 +175,7 @@ fn run_elf(exe: &[u8], script: &str) -> Option<(i32, String)> {
 fn docker_ready() -> bool {
     static READY: OnceLock<bool> = OnceLock::new();
     let ready = *READY.get_or_init(|| {
-        CodegenX64::compile_to_elf_bytes(&parse("fn main() -> i64 { ret 42; }"))
+        compile_to_elf_bytes(&parse("fn main() -> i64 { ret 42; }"))
             .ok()
             .and_then(|exe| run_elf(&exe, "/tmp/t"))
             .is_some_and(|r| r.0 == 42)
@@ -402,7 +407,7 @@ fn env_value_slice_is_returned_and_empty_when_missing() {
         }
     "#;
     let program = parse(src);
-    let exe = CodegenX64::compile_to_elf_bytes(&program).expect("compile");
+    let exe = compile_to_elf_bytes(&program).expect("compile");
     if !docker_ready() {
         return;
     }
@@ -522,8 +527,8 @@ fn source_intrinsics_lower_and_run_with_four_threads() {
             ret 0;
         }
     "#;
-    let exe = CodegenX64::compile_to_elf_bytes(&parse(src)).expect("compile");
-    let trap = CodegenX64::compile_to_elf_bytes(&parse("fn main() -> i64 { rt.trap(); ret 0; }"))
+    let exe = compile_to_elf_bytes(&parse(src)).expect("compile");
+    let trap = compile_to_elf_bytes(&parse("fn main() -> i64 { rt.trap(); ret 0; }"))
         .expect("compile trap");
     if !docker_ready() {
         return;

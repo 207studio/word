@@ -16,7 +16,7 @@ fn int_bounds_f64(ty: IrType) -> Option<(f64, f64)> {
     }
 }
 
-pub(crate) trait Scalar: Integer {
+pub trait Scalar: Integer {
     fn emit_binop(
         &mut self,
         op: IrBinOp,

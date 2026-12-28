@@ -276,7 +276,7 @@ pub(super) fn enc_ldr_reg(rt: u32, rn: u32, rm: u32, scale_lsl3: bool) -> u32 {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn enc_str_reg(rt: u32, rn: u32, rm: u32, scale_lsl3: bool) -> u32 {
     let s_bit = if scale_lsl3 { 0x1000 } else { 0 };
     0xF820_6800 | s_bit | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31)
@@ -293,19 +293,19 @@ pub(super) fn enc_strb_reg(rt: u32, rn: u32, rm: u32) -> u32 {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn enc_push_16(rt: u32) -> u32 {
     0xF81F_0FE0 | (rt & 31)
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn enc_pop_16(rt: u32) -> u32 {
     0xF841_07E0 | (rt & 31)
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn enc_adr(rd: u32, simm21: i32) -> u32 {
     let u = simm21 as u32;
     let immlo = u & 3;
@@ -327,7 +327,7 @@ pub(super) fn enc_svc0() -> u32 {
 }
 
 #[inline]
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn enc_mrs_cntvct_el0(rd: u32) -> u32 {
     0xD53B_E040 | (rd & 31)
 }

@@ -83,6 +83,7 @@ dependencies = [
  "word-ir-interp",
  "word-ir-lower",
  "word-parse",
+ "word-x86-encode",
 ]
 
 [[package]]
@@ -107,6 +108,7 @@ dependencies = [
  "word-ir-interp",
  "word-ir-lower",
  "word-parse",
+ "word-x86-encode",
 ]
 
 [[package]]
@@ -260,4 +262,11 @@ version = "3.0.0-alpha"
 dependencies = [
  "word-ast",
  "word-smt",
+]
+
+[[package]]
+name = "word-x86-encode"
+version = "3.0.0-alpha"
+dependencies = [
+ "word-ir",
 ]

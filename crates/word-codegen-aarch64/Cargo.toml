@@ -4,11 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-word-ast = { path = "../word-ast" }
 word-ir = { path = "../word-ir" }
-word-ir-lower = { path = "../word-ir-lower" }
 
 [dev-dependencies]
+word-ast = { path = "../word-ast" }
+word-ir-lower = { path = "../word-ir-lower" }
 word-parse = { path = "../word-parse" }
 word-ir-interp = { path = "../word-ir-interp" }
 word-c-abi = { path = "../word-c-abi" }

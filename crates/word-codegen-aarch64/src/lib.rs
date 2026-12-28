@@ -21,19 +21,22 @@ mod syscalls;
 
 use encoding::*;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 
 use abi::{AbiArg, AbiAssigner, ArgLoc};
 use num::{enc_fmov_from_gpr, enc_fmov_to_gpr, enc_mem};
 use regs::{FnLayout, Fusion};
+#[cfg(test)]
 use word_ast::ast::Program;
 use word_ir::regalloc::Location;
 use word_ir::{
     BasicBlock, BlockId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrModule, IrParam, IrRetTy, IrType,
     IrUnOp, MemWidth, Terminator, ValueId,
 };
+#[cfg(test)]
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const EHDR_SIZE: u64 = 64;
@@ -223,6 +226,7 @@ struct CodegenAArch64 {
     frame_limit: Option<u32>,
 }
 
+#[cfg(test)]
 pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, String> {
     let module = compile_to_ir(
         prog,
@@ -231,10 +235,10 @@ pub fn compile_to_object_artifact(prog: &Program) -> Result<Arm64Artifact, Strin
         },
     )?;
 
-    object_artifact_from_module(&module)
+    compile_ir_to_object_artifact(&module)
 }
 
-fn object_artifact_from_module(module: &IrModule) -> Result<Arm64Artifact, String> {
+pub fn compile_ir_to_object_artifact(module: &IrModule) -> Result<Arm64Artifact, String> {
     apple_artifact(module, macho64::ApplePlatform::MacOS)
 }
 
@@ -348,6 +352,7 @@ fn finish_apple_artifact(module: &IrModule, cg: CodegenAArch64) -> Result<Arm64A
     })
 }
 
+#[cfg(test)]
 pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
     let module = compile_to_ir(
         prog,
@@ -356,7 +361,7 @@ pub fn compile_to_elf_arm64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
         },
     )?;
 
-    elf_from_module(&module)
+    compile_ir_to_elf_arm64_bytes(&module)
 }
 
 pub fn compile_ir_to_elf_arm64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
@@ -481,6 +486,7 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub fn compile_to_elf_arm64(prog: &Program, path: &str) -> Result<(), String> {
     let elf = compile_to_elf_arm64_bytes(prog)?;
     fs::write(path, &elf).map_err(|e| format!("failed to write {}: {}", path, e))?;

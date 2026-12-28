@@ -916,7 +916,12 @@ def profile_reference(run, archive, build):
     same(run.samples["word-cold"]["output_sha256"], run.samples["word-warm"]["output_sha256"], "profile artifact")
 
 
-VERIFIER_LEAVES = {"word-verify-borrow", "word-verify-logic", "word-verify-contracts"}
+VERIFIER_LEAVES = {
+    "word-verify-borrow",
+    "word-verify-logic",
+    "word-verify-contracts",
+    "word-x86-encode",
+}
 
 
 def stage_one_packages(frozen, graph):
@@ -1247,9 +1252,10 @@ PRODUCT = {
     "mono": "ast surface hir", "pkg": "manifest ast parse surface hash",
     "ir-interp": "ir", "ir-opt": "ir", "ir-lower": "ast mono ir ir-opt hir own",
     "c-abi": "ast mono ir",
-    "codegen-x64": "ast ir ir-lower", "codegen-aarch64": "ast ir ir-lower",
-    "codegen-pe64": "ast ir ir-lower", "codegen-wasm": "ast ir ir-lower c-abi",
-    "codegen": "ast ir c-abi codegen-x64 codegen-aarch64 codegen-pe64 codegen-wasm",
+    "x86-encode": "ir",
+    "codegen-x64": "ast ir x86-encode", "codegen-aarch64": "ir",
+    "codegen-pe64": "ir x86-encode", "codegen-wasm": "ast ir c-abi",
+    "codegen": "ast ir ir-lower c-abi codegen-x64 codegen-aarch64 codegen-pe64 codegen-wasm",
     "verify-borrow": "ast own", "verify-logic": "ast smt", "verify-contracts": "ast hir",
     "verify": "ast cap own hir smt hash ir verify-borrow verify-logic verify-contracts",
     "cli": "manifest ast parse surface cap hash hir ir ir-interp ir-lower ir-opt mono pkg verify codegen",
@@ -1259,8 +1265,8 @@ PRODUCT = {
 def product_graph(root):
     expected = {f"word-{name}": sorted(f"word-{dep}" for dep in deps.split())
                 for name, deps in PRODUCT.items()}
-    same(26, len(expected), "product nodes")
-    same(80, sum(map(len, expected.values())), "product edges")
+    same(27, len(expected), "product nodes")
+    same(78, sum(map(len, expected.values())), "product edges")
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     workspace = manifest["workspace"]
     same(sorted(f"crates/{name}" for name in expected), sorted(workspace["members"]), "members")

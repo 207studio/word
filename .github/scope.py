@@ -7,7 +7,7 @@ from pathlib import Path
 
 def affected(paths: list[str], packages: list[dict]) -> list[str]:
     graph = {p["name"]: {d["name"] for d in p["dependencies"]} for p in packages}
-    shared = {"word-ast", "word-hash", "word-hir", "word-ir", "word-codegen-x64"}
+    shared = {"word-ast", "word-hash", "word-hir", "word-ir"}
     selected = set()
     for path in paths:
         match = re.fullmatch(r"crates/(word-[a-z0-9-]+)/(src|tests)/(.+\.rs)", path)
@@ -18,7 +18,7 @@ def affected(paths: list[str], packages: list[dict]) -> list[str]:
             return ["--workspace"]
         selected.add(name)
         if area == "src":
-            selected.add("word-hash")
+            selected.add("word-cli")
 
     while more := {name for name, deps in graph.items() if deps & selected} - selected:
         selected.update(more)

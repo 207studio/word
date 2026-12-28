@@ -1,6 +1,6 @@
 use super::{Alu, Integer, MemWidth, Operand, Reg, RAX, RCX, RDX, XMM0};
 
-pub(crate) fn emit<C: Integer>(cg: &mut C, dst: Reg, src: Reg, size: i32, simd: bool) {
+pub fn emit<C: Integer>(cg: &mut C, dst: Reg, src: Reg, size: i32, simd: bool) {
     debug_assert!(size > 0);
     debug_assert!(![RAX, RCX, RDX].contains(&dst));
     debug_assert!(![RAX, RCX, RDX].contains(&src));

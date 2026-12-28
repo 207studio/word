@@ -14,13 +14,18 @@ class Selection(unittest.TestCase):
         package("word-pkg", "word-hash"),
         package("word-smt"),
         package("word-verify", "word-smt"),
+        package("word-codegen-x64"),
         package("word-cli", "word-verify", "word-pkg"),
     ]
 
     def test_includes_transitive_consumers_and_build_id(self):
         self.assertEqual(
             affected(["crates/word-smt/src/lib.rs"], self.packages),
-            ["-p", "word-cli", "-p", "word-hash", "-p", "word-pkg", "-p", "word-smt", "-p", "word-verify"],
+            ["-p", "word-cli", "-p", "word-smt", "-p", "word-verify"],
+        )
+        self.assertEqual(
+            affected(["crates/word-codegen-x64/src/lib.rs"], self.packages),
+            ["-p", "word-cli", "-p", "word-codegen-x64"],
         )
 
     def test_local_tests(self):
@@ -34,7 +39,6 @@ class Selection(unittest.TestCase):
             "Cargo.lock", ".github/workflows/ci.yml", "std/word-std/lib.word",
             "crates/word-ast/src/lib.rs", "crates/word-cli/src/release.rs",
             "crates/word-cli/Cargo.toml", "crates/removed/src/lib.rs",
-            "crates/word-codegen-x64/tests/fixtures/popcount.rs",
         ):
             with self.subTest(path=path):
                 self.assertEqual(

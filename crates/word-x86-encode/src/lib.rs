@@ -1,22 +1,22 @@
-pub(crate) mod integer;
-pub(crate) mod memcopy;
+pub mod integer;
+pub mod memcopy;
 mod scalar;
-pub(crate) mod sse2;
+pub mod sse2;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use integer::{Alu, Integer};
-pub(crate) use scalar::Scalar;
+pub use integer::{Alu, Integer};
+pub use scalar::Scalar;
 use word_ir::MemWidth;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Reg {
+pub struct Reg {
     code: u8,
     ext: bool,
 }
 
 impl Reg {
-    pub(crate) const fn new(id: u8) -> Self {
+    pub const fn new(id: u8) -> Self {
         Self {
             code: id & 7,
             ext: id >= 8,
@@ -24,24 +24,24 @@ impl Reg {
     }
 }
 
-pub(crate) const RAX: Reg = Reg::new(0);
-pub(crate) const RCX: Reg = Reg::new(1);
-pub(crate) const RDX: Reg = Reg::new(2);
-pub(crate) const RSP: Reg = Reg::new(4);
-pub(crate) const RSI: Reg = Reg::new(6);
-pub(crate) const RDI: Reg = Reg::new(7);
-pub(crate) const R8: Reg = Reg::new(8);
-pub(crate) const R9: Reg = Reg::new(9);
-pub(crate) const R10: Reg = Reg::new(10);
-pub(crate) const R11: Reg = Reg::new(11);
-pub(crate) const XMM0: Reg = Reg::new(0);
+pub const RAX: Reg = Reg::new(0);
+pub const RCX: Reg = Reg::new(1);
+pub const RDX: Reg = Reg::new(2);
+pub const RSP: Reg = Reg::new(4);
+pub const RSI: Reg = Reg::new(6);
+pub const RDI: Reg = Reg::new(7);
+pub const R8: Reg = Reg::new(8);
+pub const R9: Reg = Reg::new(9);
+pub const R10: Reg = Reg::new(10);
+pub const R11: Reg = Reg::new(11);
+pub const XMM0: Reg = Reg::new(0);
 
 fn rex(w: bool, r: bool, x: bool, b: bool) -> u8 {
     0x40 | ((w as u8) << 3) | ((r as u8) << 2) | ((x as u8) << 1) | (b as u8)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Operand {
+pub enum Operand {
     Reg(Reg),
     Xmm(Reg),
     Stack(i32),
@@ -49,7 +49,7 @@ pub(crate) enum Operand {
 }
 
 impl Operand {
-    pub(crate) fn output(self) -> Reg {
+    pub fn output(self) -> Reg {
         match self {
             Self::Reg(reg) => reg,
             Self::Stack(_) | Self::Xmm(_) => RAX,
@@ -57,14 +57,14 @@ impl Operand {
         }
     }
 
-    pub(crate) fn float(self) -> Result<Self, String> {
+    pub fn float(self) -> Result<Self, String> {
         match self {
             Self::Xmm(_) | Self::Stack(_) => Ok(self),
             _ => Err("codegen: expected a floating-point operand".to_string()),
         }
     }
 
-    pub(crate) fn xmm_output(self) -> Reg {
+    fn xmm_output(self) -> Reg {
         match self {
             Self::Xmm(reg) => reg,
             Self::Stack(_) => XMM0,
@@ -73,18 +73,14 @@ impl Operand {
     }
 }
 
-pub(crate) fn patch_table_address(
-    code: &mut [u8],
-    pos: usize,
-    target: usize,
-) -> Result<(), String> {
+pub fn patch_table_address(code: &mut [u8], pos: usize, target: usize) -> Result<(), String> {
     let delta =
         i32::try_from(target as i64 - (pos as i64 + 4)).map_err(|_| "call table out of range")?;
     code[pos..pos + 4].copy_from_slice(&delta.to_le_bytes());
     Ok(())
 }
 
-pub(crate) fn write_rel32(code: &mut [u8], pos: usize, target: usize) {
+pub fn write_rel32(code: &mut [u8], pos: usize, target: usize) {
     let rel = target.wrapping_sub(pos + 4) as i32;
     code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());
 }
@@ -101,7 +97,7 @@ fn load_encoding(width: MemWidth) -> (bool, &'static [u8]) {
     }
 }
 
-pub(crate) trait Encode {
+pub trait Encode {
     const STACK_BASE: Reg;
     const EXPLICIT_STORE_REX: bool = false;
 

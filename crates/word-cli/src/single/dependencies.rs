@@ -11,15 +11,13 @@ use crate::scheduler::Scheduler;
 use crate::ws::{verify_with_layers, CrateVerifyResult, ProofLayers};
 use crate::{audit, pipeline, ws};
 
-pub(super) fn hash_spec(
-    inputs: &mut DomainHasher,
-    graph: &word_pkg::WorkspaceGraph,
-    name: &str,
-) -> Option<()> {
+pub(super) fn hash_path(inputs: &mut DomainHasher, path: &Path) {
+    inputs.write_str(&path.to_string_lossy().replace('\\', "/"));
+}
+
+pub(super) fn hash_spec(inputs: &mut DomainHasher, graph: &word_pkg::WorkspaceGraph, name: &str) {
     let spec = &graph.crates[name];
     inputs.write_str(name);
-    let root = spec.root_dir.canonicalize().ok()?;
-    inputs.write_bytes(root.as_os_str().as_encoded_bytes());
     inputs.write_str(&cap_policy_hash(graph.model_sources.get(name)));
     inputs.write_bool(graph.is_kit(name));
     inputs.write_u64(spec.kind as u64);
@@ -32,9 +30,8 @@ pub(super) fn hash_spec(
     let target_entry = spec.target_entries.get(&graph.target);
     inputs.write_bool(target_entry.is_some());
     if let Some(entry) = target_entry {
-        inputs.write_bytes(entry.as_os_str().as_encoded_bytes());
+        hash_path(inputs, entry);
     }
-    Some(())
 }
 
 struct Dependencies {
@@ -50,12 +47,12 @@ impl Dependencies {
         for name in names {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
-            hash_spec(&mut inputs, &ws.graph, name)?;
+            hash_spec(&mut inputs, &ws.graph, name);
             inputs.write_str(&unit.crate_abi_hash);
             inputs.write_u64(unit.source_files.len() as u64);
             for (id, path) in &unit.source_files {
                 let path = path.strip_prefix(&spec.root_dir).ok()?;
-                inputs.write_bytes(path.as_os_str().as_encoded_bytes());
+                hash_path(&mut inputs, path);
                 inputs.write_str(ws.source_map.snapshot(*id)?.text());
             }
         }
@@ -112,6 +109,21 @@ impl Dependencies {
                 }
             }
         };
+        let instantiated = set()?;
+        let checked = set()?;
+        let instances = set()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let concrete_fns = unit
+            .resolved_program
+            .functions
+            .iter()
+            .filter(|f| f.type_params.is_empty())
+            .count();
+        if functions_verified < concrete_fns {
+            return None;
+        }
         let result = CrateVerifyResult {
             crate_name: name.to_owned(),
             abi_hash: unit.crate_abi_hash.clone(),
@@ -125,13 +137,10 @@ impl Dependencies {
             eliminated_div_checks,
             diagnostics: Vec::new(),
             templates: generic_templates(&unit.resolved_program),
-            instantiated: set()?,
-            checked: set()?,
-            instances: set()?,
+            instantiated,
+            checked,
+            instances,
         };
-        if fields.next().is_some() {
-            return None;
-        }
         if used_z3 {
             proof.reuse_z3_proof();
         }

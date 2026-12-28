@@ -3,7 +3,7 @@ use word_ir::{canonical_int, IrBinOp, IrType, MemWidth};
 use super::{load_encoding, rex, Encode, Operand, Reg, R10, R11, RAX, RCX, RDX};
 
 #[derive(Clone, Copy)]
-pub(crate) enum Alu {
+pub enum Alu {
     Add = 0,
     Or = 1,
     And = 4,
@@ -12,7 +12,7 @@ pub(crate) enum Alu {
     Cmp = 7,
 }
 
-pub(crate) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
+pub fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
     use IrBinOp::*;
     Some(match (op, unsigned) {
         (Eq, _) => 0x04,
@@ -29,7 +29,7 @@ pub(crate) fn condition(op: IrBinOp, unsigned: bool) -> Option<u8> {
     })
 }
 
-pub(crate) trait Integer: Encode {
+pub trait Integer: Encode {
     const REG_DST_IN_RM: bool = false;
     const BRANCHLESS_SAT_SUB: bool = true;
 

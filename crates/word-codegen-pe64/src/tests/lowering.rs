@@ -1,5 +1,6 @@
-#[path = "../../../word-codegen-x64/tests/fixtures/memcopy.rs"]
-mod memcopy;
+mod memcopy {
+    include!("../../../word-codegen-x64/tests/fixtures/memcopy.rs");
+}
 
 #[test]
 fn memcopy_preserves_overlap_and_guards() {

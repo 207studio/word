@@ -18,7 +18,7 @@ fn invalid_pal() -> String {
     )
 }
 
-pub(crate) fn validate_pal_source(program: &Program) -> Result<(), String> {
+pub fn validate_pal_source(program: &Program) -> Result<(), String> {
     for f in &program.functions {
         if !f.is_extern_c || f.name.rsplit("::").next() != Some(Pal::ENTRY) {
             continue;

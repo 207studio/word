@@ -1,5 +1,4 @@
 mod abi;
-mod encode;
 mod indexed;
 mod intrinsics;
 mod linux;
@@ -11,11 +10,13 @@ mod select;
 mod simd;
 
 use encode::*;
+use word_x86_encode as encode;
 
 use runtime::{Helper, RuntimeNeeds};
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 use std::os::unix::fs::PermissionsExt;
 
 use word_ast::ast::{Expr, ExprKind, Program, Stmt, StmtKind};
@@ -26,6 +27,7 @@ use word_ir::{
     align_up_i32, BasicBlock, Inst, IntrinsicKind, IrFunc, IrModule, IrRetTy, IrType, MemWidth,
     Terminator, ValueId,
 };
+#[cfg(test)]
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
 const EHDR_SIZE: u64 = 64;
@@ -408,6 +410,7 @@ impl CodegenX64 {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn compile_to_elf_bytes(program: &Program) -> Result<Vec<u8>, String> {
         let module = compile_to_ir(
             program,
@@ -499,6 +502,7 @@ impl CodegenX64 {
         wrap_elf64_pie_wx(cg, bss_size, &entry_fn.name, debug)
     }
 
+    #[cfg(test)]
     pub fn compile_to_elf(program: &Program, out_path: &str) -> Result<usize, String> {
         let elf = Self::compile_to_elf_bytes(program)?;
         fs::write(out_path, &elf).map_err(|e| format!("failed to write {}: {}", out_path, e))?;
@@ -508,6 +512,7 @@ impl CodegenX64 {
         Ok(elf.len())
     }
 
+    #[cfg(test)]
     pub fn compile_to_baremetal_bytes(
         program: &Program,
         load_addr: u64,
@@ -519,6 +524,7 @@ impl CodegenX64 {
         )
     }
 
+    #[cfg(test)]
     pub fn compile_to_baremetal_bytes_with_opt(
         program: &Program,
         _load_addr: u64,
@@ -588,6 +594,7 @@ impl CodegenX64 {
         Ok(raw)
     }
 
+    #[cfg(test)]
     pub fn compile_to_baremetal(
         program: &Program,
         out_path: &str,
@@ -598,6 +605,7 @@ impl CodegenX64 {
         Ok(raw.len())
     }
 
+    #[cfg(test)]
     pub fn compile_to_elf_object_bytes(program: &Program) -> Result<Vec<u8>, String> {
         let module = compile_to_ir(
             program,

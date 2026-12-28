@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SEED: &[&str] = &["ws", "verify", "--seed-std-cache", "std"];
@@ -46,6 +46,16 @@ impl Case {
     }
 
     fn run(&self, cache: &str, args: &[&str], flags: &[&str], exit: i32) -> String {
+        self.run_with_stderr(cache, args, flags, exit).0
+    }
+
+    fn run_with_stderr(
+        &self,
+        cache: &str,
+        args: &[&str],
+        flags: &[&str],
+        exit: i32,
+    ) -> (String, String) {
         let output = Command::new(env!("CARGO_BIN_EXE_wordc"))
             .current_dir(&self.0)
             .env_remove("WORD_STD")
@@ -56,7 +66,10 @@ impl Case {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(exit), "{output:?}");
-        String::from_utf8(output.stdout).unwrap()
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
     }
 
     fn seed(&self) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -116,6 +129,36 @@ fn cold_subsets_reuse_only_library_proofs() {
     hits(&seeded, 3);
     assert!(seeded.contains(&word_hash::sha256_hex(&bytes)), "{seeded}");
     assert_eq!(fs::read(case.0.join("app.wasm")).unwrap(), bytes);
+}
+
+#[test]
+fn relocated_std_directory_preserves_seeded_proof_hits() {
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    let case = Case::new("relocated");
+    case.run("user", SEED, &[], 0);
+    hits(&case.run("warm", VERIFY, &[], 0), 2);
+    let original = case.0.join("std");
+    copy_dir(&original, &case.0.join("relocated/std_copy"));
+    fs::remove_dir_all(original).unwrap();
+
+    let args = ["verify", "app.word", "--std=relocated/std_copy"];
+    let (report, stderr) = case.run_with_stderr("fresh", &args, &[], 0);
+    hits(&report, 2);
+    assert!(report.contains("\"fresh_queries\": 0,"), "{report}");
+    assert!(!stderr.contains("seeded stdlib cache"), "{stderr}");
+    hits(&case.run("warm", &args, &[], 0), 3);
 }
 
 #[test]
@@ -213,8 +256,8 @@ fn mismatched_build_or_corrupt_proofs_are_read_only_misses() {
     for (path, bytes) in &original {
         let mut bad = bytes.clone();
         let offset = bad
-            .windows(word_hash::record::build_id().len())
-            .position(|w| w == word_hash::record::build_id().as_bytes())
+            .windows(env!("WORD_BUILD_ID").len())
+            .position(|w| w == env!("WORD_BUILD_ID").as_bytes())
             .unwrap();
         bad[offset] ^= 1;
         let (contents, checksum) = bad.split_at_mut(bytes.len() - 32);
@@ -222,7 +265,11 @@ fn mismatched_build_or_corrupt_proofs_are_read_only_misses() {
         fs::write(path, bad).unwrap();
     }
     let foreign = case.seed();
-    hits(&case.run("foreign", VERIFY, &[], 0), 0);
+    let (report, stderr) = case.run_with_stderr("foreign", VERIFY, &[], 0);
+    hits(&report, 0);
+    let warning = "warning: seeded stdlib cache did not match current compiler/sources";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    assert!(!report.contains(warning), "{report}");
     assert_eq!(case.seed(), foreign);
     for path in original.keys() {
         fs::write(path, b"truncated").unwrap();

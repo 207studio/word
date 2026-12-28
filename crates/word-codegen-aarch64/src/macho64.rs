@@ -6,7 +6,9 @@
 //! projects alongside the header from `crate::c_header`.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use word_ast::ast::Program;
 
 #[cfg(test)]
@@ -14,6 +16,7 @@ use crate::apple_artifact;
 use crate::{apple_codegen, finish_apple_artifact, Arm64Artifact, CodegenAArch64};
 use word_ir::debug::{DebugFunction, DebugInfo, DwarfSection};
 use word_ir::IrModule;
+#[cfg(test)]
 use word_ir_lower::{compile_to_ir, LowerOptions};
 
 #[cfg(test)]
@@ -83,6 +86,7 @@ impl ApplePlatform {
 ///
 /// OS intrinsics are lowered to undefined libSystem symbols. Fail-closed: rejects
 /// `hw.*` and `os.syscall6`, and `os.exec_sh` on iOS.
+#[cfg(test)]
 pub fn compile_to_macho_arm64_bytes(
     prog: &Program,
     platform: ApplePlatform,
@@ -135,6 +139,7 @@ pub fn compile_ir_to_macho_arm64_debug(
 }
 
 /// Compiles a WORD v2.0 `Program` into a Mach-O 64-bit ARM64 relocatable object file at `path`.
+#[cfg(test)]
 pub fn compile_to_macho_arm64(
     prog: &Program,
     platform: ApplePlatform,

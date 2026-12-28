@@ -27,19 +27,26 @@ fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
         if !spec.supports_target(&graph.target) || spec.pal.is_some() {
             return None;
         }
-        dependencies::hash_spec(&mut hash, graph, name)?;
+        dependencies::hash_spec(&mut hash, graph, name);
         hash.write_str(&spec.ident);
         hash.write_bool(spec.entry.is_some());
         if let Some(entry) = &spec.entry {
-            hash.write_bytes(entry.as_os_str().as_encoded_bytes());
+            dependencies::hash_path(&mut hash, entry);
         }
     }
     Some(hash)
 }
 
-fn add_source(hash: &mut DomainHasher, path: &Path, text: &str) {
-    hash.write_bytes(path.as_os_str().as_encoded_bytes());
+fn add_source(
+    hash: &mut DomainHasher,
+    spec: &word_pkg::CrateSpec,
+    path: &Path,
+    text: &str,
+) -> Option<()> {
+    hash.write_str(&spec.name);
+    dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
     hash.write_str(text);
+    Some(())
 }
 
 fn lookup(req: &Request, start: Instant) -> Option<Verification> {
@@ -60,13 +67,26 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     if main.canonicalize().ok()? != canonical {
         return None;
     }
-    for path in paths {
-        if path.canonicalize().ok()? == canonical {
-            return None;
+    let (app, deps) = graph.topo_order.split_last()?;
+    let mut paths = paths.into_iter().peekable();
+    for name in deps {
+        let spec = &graph.crates[name];
+        while let Some(path) = paths.next_if(|p| p.starts_with(&spec.root_dir)) {
+            if path.canonicalize().ok()? == canonical {
+                return None;
+            }
+            add_source(
+                &mut hash,
+                spec,
+                &path,
+                &std::fs::read_to_string(&path).ok()?,
+            )?;
         }
-        add_source(&mut hash, &path, &std::fs::read_to_string(&path).ok()?);
     }
-    add_source(&mut hash, &main, &text);
+    if paths.next().is_some() {
+        return None;
+    }
+    add_source(&mut hash, &graph.crates[app], &main, &text)?;
     let parse_us = start.elapsed().as_micros();
     let record = record::read(
         &cache_root(true)?,
@@ -98,7 +118,12 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<String> {
     let mut hash = graph_inputs(&ws.graph)?;
     for name in &ws.graph.topo_order {
         for (id, path) in &ws.crates[name].source_files {
-            add_source(&mut hash, path, ws.source_map.snapshot(*id)?.text());
+            add_source(
+                &mut hash,
+                &ws.graph.crates[name],
+                path,
+                ws.source_map.snapshot(*id)?.text(),
+            )?;
         }
     }
     Some(hash.finish_hex())

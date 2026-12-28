@@ -1,4 +1,4 @@
-use crate::encode::{Alu, Encode, Integer, Operand, Reg, R10, R11, RAX, RCX, RDX, XMM0};
+use crate::{Alu, Encode, Integer, Operand, Reg, R10, R11, RAX, RCX, RDX, XMM0};
 use word_ir::simd::{Element, Kernel, Plan, Reduction};
 use word_ir::{IrBinOp, IrBinOp::*, ValueId};
 
@@ -130,7 +130,7 @@ fn step(cg: &mut impl Encode, plan: &Plan) {
     }
 }
 
-pub(crate) fn emit(
+pub fn emit(
     cg: &mut impl Integer,
     value: impl Fn(ValueId) -> Result<Operand, String>,
     plan: &Plan,

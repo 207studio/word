@@ -21,6 +21,7 @@ members = [
     "crates/word-ir-interp",
     "crates/word-c-abi",
     "crates/word-ir-lower",
+    "crates/word-x86-encode",
     "crates/word-codegen-x64",
     "crates/word-codegen-aarch64",
     "crates/word-codegen-pe64",

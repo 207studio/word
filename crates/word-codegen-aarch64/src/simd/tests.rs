@@ -30,7 +30,7 @@ fn native(module: &IrModule, driver: &str) {
 }
 
 fn run_native(module: &IrModule, driver: &str) {
-    let artifact = object_artifact_from_module(module).unwrap();
+    let artifact = compile_ir_to_object_artifact(module).unwrap();
     let object = wrap_macho64_arm64_object(&artifact, ApplePlatform::MacOS).unwrap();
     let base = std::env::temp_dir().join(format!(
         "word_vector_{}_{}",

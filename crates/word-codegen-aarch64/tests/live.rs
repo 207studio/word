@@ -1,9 +1,26 @@
 use word_ast::ast::Program;
-use word_codegen_aarch64::compile_to_elf_arm64_bytes;
+use word_codegen_aarch64::compile_ir_to_elf_arm64_bytes;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use word_codegen_aarch64::macho64;
+use word_ir_lower::{compile_to_ir, LowerOptions};
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
+
+fn compile_to_elf_arm64_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    compile_ir_to_elf_arm64_bytes(&module)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn lower_object(program: &Program) -> word_ir::IrModule {
+    compile_to_ir(
+        program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .expect("lower")
+}
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -51,8 +68,11 @@ fn link_and_run(prog: &Program, c_src: &str) -> String {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let (o, c, exe) = (dir.join("w.o"), dir.join("d.c"), dir.join("d"));
-    let obj = macho64::compile_to_macho_arm64_bytes(prog, macho64::ApplePlatform::MacOS)
-        .expect("macho codegen");
+    let obj = macho64::compile_ir_to_macho_arm64_bytes(
+        &lower_object(prog),
+        macho64::ApplePlatform::MacOS,
+    )
+    .expect("macho codegen");
     std::fs::write(&o, obj).unwrap();
     std::fs::write(&c, c_src).unwrap();
     std::fs::write(
@@ -595,13 +615,7 @@ fn source_programs_match_the_interpreter() {
     ];
 
     let prog = parse(src);
-    let module = word_ir_lower::compile_to_ir(
-        &prog,
-        word_ir_lower::LowerOptions {
-            keep_pub_exports: true,
-        },
-    )
-    .expect("lower");
+    let module = lower_object(&prog);
 
     let mut driver = String::from(
         "#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <string.h>\n\
@@ -726,7 +740,8 @@ int main(void) {
 }
 "#;
     assert!(link_and_run(&prog, driver).is_empty());
-    let artifact = word_codegen_aarch64::compile_to_object_artifact(&prog).unwrap();
+    let artifact =
+        word_codegen_aarch64::compile_ir_to_object_artifact(&lower_object(&prog)).unwrap();
     let words = artifact.code.as_chunks::<4>().0;
     let opcodes: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
     assert!(opcodes.iter().any(|w| w & 0xFFFF_FC00 == 0x9342_FC00));
@@ -770,7 +785,8 @@ int main(void) {
 }
 "#;
     assert!(link_and_run(&prog, driver).is_empty());
-    let artifact = word_codegen_aarch64::compile_to_object_artifact(&prog).unwrap();
+    let artifact =
+        word_codegen_aarch64::compile_ir_to_object_artifact(&lower_object(&prog)).unwrap();
     let words = artifact.code.as_chunks::<4>().0;
     let opcodes: Vec<_> = words.iter().copied().map(u32::from_le_bytes).collect();
     assert!(opcodes.iter().any(|w| w & 0xFFE0_0C00 == 0x9A80_0400));

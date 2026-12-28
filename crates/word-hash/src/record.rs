@@ -4,6 +4,7 @@ use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 mod batch;
 pub use batch::{ProofBundle, Store};
@@ -12,6 +13,8 @@ const SCHEMA: &[u8] = b"WORD-CACHE\x03";
 const SUCCESS: u8 = 1;
 const LIMIT: usize = 32 * 1024 * 1024;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+const DEFAULT_BUILD_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+static BUILD_ID: OnceLock<&'static str> = OnceLock::new();
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Record {
@@ -19,8 +22,20 @@ pub struct Record {
     pub payload: Vec<u8>,
 }
 
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn set_build_id(id: &'static str) {
+    assert!(valid_digest(id));
+    assert_eq!(*BUILD_ID.get_or_init(|| id), id);
+}
+
 pub fn build_id() -> &'static str {
-    env!("WORD_BUILD_ID")
+    BUILD_ID.get().copied().unwrap_or(DEFAULT_BUILD_ID)
 }
 
 pub fn digest(domain: &str, fields: &[&[u8]]) -> String {
@@ -197,12 +212,7 @@ fn location(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<Pa
 }
 
 fn record_path(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<PathBuf> {
-    if !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3")
-        || key.len() != 64
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3") || !valid_digest(key) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     directory(root, create)?;

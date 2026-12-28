@@ -9,8 +9,8 @@ use word_ir::{
 };
 use word_ir_interp::{interpret_fn, InterpVal};
 
+use crate::compile_ir_to_object_artifact;
 use crate::macho64::{wrap_macho64_arm64_object, ApplePlatform};
-use crate::object_artifact_from_module;
 
 const INTS: [IrType; 9] = [
     IrType::I8,
@@ -174,7 +174,7 @@ fn run_cases(mut cases: Vec<Case>) {
     main.push_str("return 0;}\n");
     c.push_str(&main);
 
-    let artifact = object_artifact_from_module(&module).expect("codegen");
+    let artifact = compile_ir_to_object_artifact(&module).expect("codegen");
     let obj = wrap_macho64_arm64_object(&artifact, ApplePlatform::MacOS).expect("macho");
     let base = std::env::temp_dir().join(format!(
         "word_a64_diff_{}_{}",
@@ -564,7 +564,7 @@ fn mismatched_operand_classes_fail_closed() {
             used_intrinsics: BTreeSet::new(),
             externs: Vec::new(),
         };
-        let err = object_artifact_from_module(&module).expect_err("must fail");
+        let err = compile_ir_to_object_artifact(&module).expect_err("must fail");
         assert!(err.contains("is not defined"), "{err}");
     }
 }
@@ -596,7 +596,7 @@ fn casts_to_bool_from_non_bool_fail_closed() {
             used_intrinsics: BTreeSet::new(),
             externs: Vec::new(),
         };
-        let err = object_artifact_from_module(&module).expect_err("must fail");
+        let err = compile_ir_to_object_artifact(&module).expect_err("must fail");
         assert!(err.contains("invalid cast"), "{err}");
     }
 }

@@ -1,5 +1,3 @@
-#[path = "../../word-codegen-x64/src/encode/mod.rs"]
-mod encode;
 mod frame;
 mod image;
 mod lower;
@@ -10,7 +8,9 @@ use encode::*;
 use frame::FnLayout;
 use image::SIZE_OF_HEADERS;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use word_ast::ast::Program;
 use word_ir::live::{self, RuntimePlan, SpanKind};
 use word_ir::regalloc::{allocate_with_immediates, Allocation, CopyOp, Location};
@@ -18,7 +18,9 @@ use word_ir::{
     FuncId, Inst, IntrinsicKind, IrExtern, IrFunc, IrModule, IrParam, IrRetTy, IrType, MemWidth,
     Terminator, ValueId,
 };
+#[cfg(test)]
 use word_ir_lower::{compile_to_ir, LowerOptions};
+use word_x86_encode as encode;
 
 const RBX: Reg = Reg::new(3);
 const R12: Reg = Reg::new(12);
@@ -193,6 +195,7 @@ fn forbidden_pe64_intrinsic(kind: IntrinsicKind) -> Option<(&'static str, &'stat
     }
 }
 
+#[cfg(test)]
 pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
     let module = compile_to_ir(
         prog,
@@ -200,7 +203,7 @@ pub fn compile_to_pe64_bytes(prog: &Program) -> Result<Vec<u8>, String> {
             keep_pub_exports: false,
         },
     )?;
-    CodegenPe64::compile_module(&module)
+    compile_ir_to_pe64_bytes(&module)
 }
 
 pub fn compile_ir_to_pe64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
@@ -209,6 +212,7 @@ pub fn compile_ir_to_pe64_bytes(module: &IrModule) -> Result<Vec<u8>, String> {
     CodegenPe64::compile_module(module)
 }
 
+#[cfg(test)]
 pub fn compile_to_pe64(prog: &Program, path: &str) -> Result<(), String> {
     let bytes = compile_to_pe64_bytes(prog)?;
     fs::write(path, &bytes).map_err(|e| format!("failed to write {}: {}", path, e))
@@ -488,8 +492,9 @@ impl CodegenPe64 {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/objdump.rs"]
-mod objdump;
+mod objdump {
+    include!("../tests/support/objdump.rs");
+}
 
 #[cfg(test)]
 mod tests;

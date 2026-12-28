@@ -14,6 +14,21 @@ use word_ir_lower::{compile_to_ir, LowerOptions};
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
 
+fn compile_to_elf_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    CodegenX64::compile_ir_to_elf_bytes(&module)
+}
+
+fn compile_to_elf_object_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(
+        program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )?;
+    CodegenX64::compile_ir_to_elf_object_bytes(&module)
+}
+
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
         .parse_program()
@@ -183,7 +198,7 @@ fn sync_wait_and_wake_use_private_futexes() {
         }
         "#,
     );
-    let elf = CodegenX64::compile_to_elf_bytes(&prog).unwrap();
+    let elf = compile_to_elf_bytes(&prog).unwrap();
     for prefix in [
         &[0x89, 0xd2, 0xbe, 128][..],
         &[0xba, 1, 0, 0, 0, 0xbe, 129][..],
@@ -209,7 +224,7 @@ fn find_toolchain() -> Result<Toolchain, String> {
         .map(|d| d.path().join("bin/gcc-ld/ld.lld"))
         .find(|p| p.exists())
         .ok_or("rust-lld not found")?;
-    let probe = CodegenX64::compile_to_elf_bytes(&parse("fn main() -> i64 { ret 42; }"))?;
+    let probe = compile_to_elf_bytes(&parse("fn main() -> i64 { ret 42; }"))?;
     match run_elf(&probe) {
         Some((42, _)) => Ok(Toolchain { lld }),
         other => Err(format!(
@@ -493,7 +508,7 @@ fn check_cases(extra_src: &str, cases: &[Case]) {
         src.push_str(&c.source);
     }
     let module = module_of(&src);
-    let object = CodegenX64::compile_to_elf_object_bytes(&parse(&src)).expect("object");
+    let object = compile_to_elf_object_bytes(&parse(&src)).expect("object");
 
     let mut decls = String::new();
     let mut body = String::new();
@@ -935,7 +950,7 @@ fn extern_calls_follow_the_c_abi_and_canonicalise_results() {
         EXTERNS
     );
     let module = module_of(&src);
-    let object = CodegenX64::compile_to_elf_object_bytes(&parse(&src)).expect("object");
+    let object = compile_to_elf_object_bytes(&parse(&src)).expect("object");
     let hosts = extern_hosts();
     let calls: [(&str, &str, u64); 9] = [
         ("e_ints", "put(e_ints(12345UL));", 12345),
@@ -995,7 +1010,7 @@ fn exported_functions_accept_c_pointers_and_preserve_callee_saved_registers() {
         }
         pub extern "C" fn busy(a: i64, b: f64) -> f64 { ret b + (a as f64); }
     "#;
-    let object = CodegenX64::compile_to_elf_object_bytes(&parse(src)).expect("object");
+    let object = compile_to_elf_object_bytes(&parse(src)).expect("object");
     let Some(tools) = toolchain() else { return };
     let decls = r#"
         struct P { int x; double y; };
@@ -1078,8 +1093,8 @@ fn static_executables_match_interpreter_for_floats_drops_and_unsigned_math() {
     let InterpVal::Scalar(ret) = expected.ret else {
         panic!("non-scalar")
     };
-    let exe = CodegenX64::compile_to_elf_bytes(&program).expect("elf");
-    let object = CodegenX64::compile_to_elf_object_bytes(&program).expect("object");
+    let exe = compile_to_elf_bytes(&program).expect("elf");
+    let object = compile_to_elf_object_bytes(&program).expect("object");
     assert_eq!(&object[..4], b"\x7fELF");
     let Some(_tools) = toolchain() else { return };
     let (code, out) = run_elf(&exe).expect("run");
@@ -1100,7 +1115,7 @@ fn linked_object_resolves_rodata_strings_and_slice_returns() {
             ret s.len;
         }
     "#;
-    let object = CodegenX64::compile_to_elf_object_bytes(&parse(src)).expect("object");
+    let object = compile_to_elf_object_bytes(&parse(src)).expect("object");
     let Some(tools) = toolchain() else { return };
     let (code, out) = link_and_run(
         tools,
@@ -1280,7 +1295,7 @@ fn float_spills_keep_nan_payloads_and_signed_zero() {
         pub extern "C" fn flip64(a: f64) -> f64 { ret -a; }
     "#,
     );
-    let object = CodegenX64::compile_to_elf_object_bytes(&program).unwrap();
+    let object = compile_to_elf_object_bytes(&program).unwrap();
     let decls = "extern float flip32(float); extern double flip64(double);";
     let body = r#"
         put(bf(flip32(f32_(0x7fc12345))));

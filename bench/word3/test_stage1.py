@@ -64,7 +64,7 @@ class StageOneTests(unittest.TestCase):
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 copy.write_bytes(path.read_bytes())
             graph, order = metrics.product_graph(root)
-            self.assertEqual((len(order), sum(map(len, graph.values()))), (26, 80))
+            self.assertEqual((len(order), sum(map(len, graph.values()))), (27, 78))
             self.assertIn("word-c-abi", graph["word-codegen-wasm"])
             self.assertEqual(graph["word-hir"], ["word-ast"])
             for owner, before, after, error in [

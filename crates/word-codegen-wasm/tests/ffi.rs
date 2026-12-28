@@ -18,8 +18,19 @@ fn parse(src: &str) -> Program {
         .expect("parse")
 }
 
+fn compile_to_wasm_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    word_codegen_wasm::validate_pal_source(program)?;
+    let module = compile_to_ir(
+        program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )?;
+    CodegenWasm::compile_ir_to_wasm_bytes(&module)
+}
+
 fn compile(src: &str) -> Vec<u8> {
-    CodegenWasm::compile_to_wasm_bytes(&parse(src)).expect("compile wasm")
+    compile_to_wasm_bytes(&parse(src)).expect("compile wasm")
 }
 
 fn node(wasm: &[u8], env: &str, body: &str) -> Option<String> {
@@ -376,7 +387,7 @@ fn scalar_imports_can_access_memory_even_without_stack_slots() {
 #[test]
 fn conflicting_export_names_are_rejected() {
     let program = parse("pub extern \"C\" fn memory(inout x: i64) { x = 1; }");
-    let error = CodegenWasm::compile_to_wasm_bytes(&program).expect_err("duplicate export");
+    let error = compile_to_wasm_bytes(&program).expect_err("duplicate export");
     assert!(
         error.contains("duplicate export name 'memory'"),
         "{}",

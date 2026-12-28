@@ -4,8 +4,29 @@ use word_codegen_x64::CodegenX64;
 use word_ir::debug::DebugInfo;
 use word_ir::live::{capture, RuntimePlan, SpanKind};
 use word_ir::{Inst, IntrinsicKind};
+use word_ir_lower::{compile_to_ir, LowerOptions};
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
+
+fn compile_to_elf_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    CodegenX64::compile_ir_to_elf_bytes(&module)
+}
+
+fn compile_to_elf_object_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(
+        program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )?;
+    CodegenX64::compile_ir_to_elf_object_bytes(&module)
+}
+
+fn compile_to_baremetal_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    CodegenX64::compile_ir_to_baremetal_bytes_for_program(&module, program)
+}
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
@@ -139,7 +160,7 @@ const FFI: &str = r#"
 #[test]
 fn object_has_the_required_sections_symbols_and_relocations() {
     let (obj, plan) = capture(true, || {
-        CodegenX64::compile_to_elf_object_bytes(&parse(FFI)).expect("object")
+        compile_to_elf_object_bytes(&parse(FFI)).expect("object")
     });
     let plan = plan.unwrap();
     assert_eq!(plan.imports, ["alpha".into(), "host_log".into()].into());
@@ -233,8 +254,8 @@ fn static_and_baremetal_targets_name_every_unresolved_extern() {
            fn main() -> i64 eff { ffi } { alpha(); beta(); ret 0; }"#,
     );
     for err in [
-        CodegenX64::compile_to_elf_bytes(&prog).unwrap_err(),
-        CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).unwrap_err(),
+        compile_to_elf_bytes(&prog).unwrap_err(),
+        compile_to_baremetal_bytes(&prog).unwrap_err(),
     ] {
         assert!(err.contains("alpha, beta"), "{}", err);
     }
@@ -243,7 +264,7 @@ fn static_and_baremetal_targets_name_every_unresolved_extern() {
 #[test]
 fn object_rejects_intrinsics_that_need_the_entry_stub() {
     let argc = parse("pub fn f() -> i64 eff { os } { ret os.argc(); }");
-    let err = CodegenX64::compile_to_elf_object_bytes(&argc).unwrap_err();
+    let err = compile_to_elf_object_bytes(&argc).unwrap_err();
     assert!(err.contains("os.argc"), "{}", err);
 }
 
@@ -258,11 +279,9 @@ fn baremetal_enables_sse_only_for_programs_using_floats() {
     let floats = parse("fn main() -> i64 { let a: f64 = 1.5; ret (a * 2.0) as i64; }");
     let ints = parse("fn main() -> i64 { ret 7; }");
     assert!(contains(
-        &CodegenX64::compile_to_baremetal_bytes(&floats, 0x100000).expect("floats")
+        &compile_to_baremetal_bytes(&floats).expect("floats")
     ));
-    assert!(!contains(
-        &CodegenX64::compile_to_baremetal_bytes(&ints, 0x100000).expect("ints")
-    ));
+    assert!(!contains(&compile_to_baremetal_bytes(&ints).expect("ints")));
 }
 
 fn program_with_helper() -> String {
@@ -274,7 +293,7 @@ fn program_with_helper() -> String {
 
 fn debug_elf(src: &str) -> Vec<u8> {
     let program = parse(src);
-    let module = word_ir_lower::compile_to_ir(&program, Default::default()).unwrap();
+    let module = compile_to_ir(&program, Default::default()).unwrap();
     let mut sources = SourceMap::new();
     sources.add_file("test", "fixture.word");
     let debug = DebugInfo::new(&program, &sources);
@@ -441,7 +460,7 @@ fn check_tools(elf: &[u8]) {
 }
 
 fn emitted_text(src: &str) -> Vec<u8> {
-    let obj = CodegenX64::compile_to_elf_object_bytes(&parse(src)).unwrap();
+    let obj = compile_to_elf_object_bytes(&parse(src)).unwrap();
     find(&sections(&obj, 1), ".text").data.clone()
 }
 
@@ -577,7 +596,7 @@ fn float_indexed_load_and_comparison_keep_their_scalar_width() {
 #[test]
 fn println_string_object_starts_with_its_only_call_target() {
     let program = parse(include_str!("../../../bench/word3/reach/println.word"));
-    let bytes = CodegenX64::compile_to_elf_object_bytes(&program).unwrap();
+    let bytes = compile_to_elf_object_bytes(&program).unwrap();
     let secs = sections(&bytes, 1);
     let main = symbols(&secs)
         .into_iter()
@@ -612,7 +631,7 @@ fn check_payload(bytes: &[u8], plan: &RuntimePlan, mut cursor: usize, end: usize
 fn runtime_selection_follows_ir_operand_count() {
     use IntrinsicKind::{IoPrintI64, IoPrintln, IoWrite};
     let program = parse("fn main() -> i64 eff { io, fs } { ret io.write(2, 42, 1); }");
-    let base = word_ir_lower::compile_to_ir(&program, Default::default()).unwrap();
+    let base = compile_to_ir(&program, Default::default()).unwrap();
     for (op, n, helper) in [
         (IoWrite, 1, Some("$stdio_integer")),
         (IoWrite, 2, Some("$stdio_write")),
@@ -675,9 +694,9 @@ fn flat_capture_accounts_for_literals_startup_and_stack() {
         let program = parse(src);
         let emit = || {
             if bare {
-                CodegenX64::compile_to_baremetal_bytes(&program, 0).unwrap()
+                compile_to_baremetal_bytes(&program).unwrap()
             } else {
-                CodegenX64::compile_to_elf_bytes(&program).unwrap()
+                compile_to_elf_bytes(&program).unwrap()
             }
         };
         let (bytes, plan) = capture(true, emit);
@@ -712,7 +731,7 @@ fn thread_address_and_calls_are_distinct_references() {
         }
     "#,
     );
-    let (elf, plan) = capture(true, || CodegenX64::compile_to_elf_bytes(&program).unwrap());
+    let (elf, plan) = capture(true, || compile_to_elf_bytes(&program).unwrap());
     let plan = plan.unwrap();
     check_payload(&elf, &plan, u64_at(&elf, 24) as usize, elf.len());
     assert_eq!(

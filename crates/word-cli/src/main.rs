@@ -404,6 +404,7 @@ fn restore_default_sigpipe() {}
 fn receive_sigpipe(_receive: bool) {}
 
 fn main() {
+    word_hash::record::set_build_id(env!("WORD_BUILD_ID"));
     restore_default_sigpipe();
     receive_sigpipe(false);
     let compiler = stack::compiler_thread().spawn(|| {

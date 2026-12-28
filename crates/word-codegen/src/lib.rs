@@ -44,15 +44,117 @@ pub fn compile_ir_with_debug(
     }
 }
 
-#[allow(unused_imports)]
-pub(crate) use word_ir::layout::{
-    align_up_i32, build_enum_map, build_scalar_enum_map, eval_checked_const_i64,
-    eval_program_consts, flatten_field_access, validate_program_ast, ConstEnv, EnumLayout,
-    StructLayout, TypeLayouts,
-};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use word_ast::ast::Program;
+use word_ir::IrModule;
+use word_ir_lower::{compile_to_ir, compile_to_ir_with_opt, LowerOptions, OptLevel};
 
-#[cfg(test)]
-use word_ast::ast::*;
+fn lower_executable(program: &Program) -> Result<IrModule, String> {
+    compile_to_ir(program, LowerOptions::default())
+}
+
+fn lower_library(program: &Program) -> Result<IrModule, String> {
+    compile_to_ir(
+        program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+}
+
+fn write_bytes(path: &str, bytes: &[u8]) -> Result<usize, String> {
+    fs::write(path, bytes).map_err(|e| format!("failed to write {path}: {e}"))?;
+    Ok(bytes.len())
+}
+
+fn write_elf(path: &str, bytes: &[u8]) -> Result<usize, String> {
+    let size = write_bytes(path, bytes)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(size)
+}
+
+pub fn compile_to_elf_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    x64::CodegenX64::compile_ir_to_elf_bytes(&lower_executable(program)?)
+}
+
+pub fn compile_to_elf(program: &Program, path: &str) -> Result<usize, String> {
+    write_elf(path, &compile_to_elf_bytes(program)?)
+}
+
+pub fn compile_to_elf_object_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    x64::CodegenX64::compile_ir_to_elf_object_bytes(&lower_library(program)?)
+}
+
+pub fn compile_to_baremetal_bytes(program: &Program, load_addr: u64) -> Result<Vec<u8>, String> {
+    compile_to_baremetal_bytes_with_opt(program, load_addr, OptLevel::Release)
+}
+
+pub fn compile_to_baremetal_bytes_with_opt(
+    program: &Program,
+    _load_addr: u64,
+    opt: OptLevel,
+) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir_with_opt(program, LowerOptions::default(), opt)?;
+    x64::CodegenX64::compile_ir_to_baremetal_bytes_for_program(&module, program)
+}
+
+pub fn compile_to_baremetal(
+    program: &Program,
+    path: &str,
+    load_addr: u64,
+) -> Result<usize, String> {
+    write_bytes(path, &compile_to_baremetal_bytes(program, load_addr)?)
+}
+
+pub fn compile_to_elf_arm64_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    aarch64::compile_ir_to_elf_arm64_bytes(&lower_executable(program)?)
+}
+
+pub fn compile_to_elf_arm64(program: &Program, path: &str) -> Result<(), String> {
+    write_elf(path, &compile_to_elf_arm64_bytes(program)?)?;
+    Ok(())
+}
+
+pub fn compile_to_object_artifact(program: &Program) -> Result<aarch64::Arm64Artifact, String> {
+    aarch64::compile_ir_to_object_artifact(&lower_library(program)?)
+}
+
+pub fn compile_to_macho_arm64_bytes(
+    program: &Program,
+    platform: macho64::ApplePlatform,
+) -> Result<Vec<u8>, String> {
+    macho64::compile_ir_to_macho_arm64_bytes(&lower_library(program)?, platform)
+}
+
+pub fn compile_to_macho_arm64(
+    program: &Program,
+    platform: macho64::ApplePlatform,
+    path: &str,
+) -> Result<(), String> {
+    write_bytes(path, &compile_to_macho_arm64_bytes(program, platform)?)?;
+    Ok(())
+}
+
+pub fn compile_to_pe64_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    pe64::compile_ir_to_pe64_bytes(&lower_executable(program)?)
+}
+
+pub fn compile_to_pe64(program: &Program, path: &str) -> Result<(), String> {
+    write_bytes(path, &compile_to_pe64_bytes(program)?)?;
+    Ok(())
+}
+
+pub fn compile_to_wasm_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    wasm::validate_pal_source(program)?;
+    wasm::CodegenWasm::compile_ir_to_wasm_bytes(&lower_library(program)?)
+}
+
+pub fn compile_to_wasm(program: &Program, path: &str) -> Result<usize, String> {
+    write_bytes(path, &compile_to_wasm_bytes(program)?)
+}
 
 #[cfg(test)]
 mod conformance;
@@ -60,12 +162,12 @@ mod conformance;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wasm::CodegenWasm;
-    use crate::x64::CodegenX64;
     use std::fs;
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
+    use word_ast::ast::*;
+    use word_ir::layout::TypeLayouts;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
     static EXEC_LOCK: Mutex<()> = Mutex::new(());
@@ -255,7 +357,7 @@ mod tests {
         {
             let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = format!("/tmp/word_codegen_test_{}_{}", std::process::id(), id);
-            CodegenX64::compile_to_elf(prog, &path).expect("compile_to_elf failed");
+            compile_to_elf(prog, &path).expect("compile_to_elf failed");
             let mut last_err = None;
             let mut output = None;
             for _ in 0..20 {
@@ -287,8 +389,8 @@ mod tests {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         {
-            let elf1 = CodegenX64::compile_to_elf_bytes(prog).expect("compile_to_elf_bytes failed");
-            let elf2 = CodegenX64::compile_to_elf_bytes(prog).expect("compile_to_elf_bytes failed");
+            let elf1 = compile_to_elf_bytes(prog).expect("compile_to_elf_bytes failed");
+            let elf2 = compile_to_elf_bytes(prog).expect("compile_to_elf_bytes failed");
             assert_eq!(&elf1[0..4], b"\x7fELF", "x64 ELF magic mismatch");
             assert_eq!(sha256(&elf1), sha256(&elf2), "x64 ELF not deterministic");
             let ir = word_ir_lower::compile_to_ir(
@@ -312,7 +414,7 @@ mod tests {
     fn run_wasm32(prog: &Program) -> i64 {
         let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = format!("/tmp/word_codegen_test_{}_{}.wasm", std::process::id(), id);
-        CodegenWasm::compile_to_wasm(prog, &path).expect("compile_to_wasm failed");
+        compile_to_wasm(prog, &path).expect("compile_to_wasm failed");
         let script = format!(
             "const fs = require('fs'); const buf = fs.readFileSync({:?}); \
              WebAssembly.instantiate(buf).then(r => console.log(r.instance.exports.main().toString()));",
@@ -343,8 +445,8 @@ mod tests {
         )]);
 
         // Linux x64 Static PIE
-        let elf1 = CodegenX64::compile_to_elf_bytes(&prog).unwrap();
-        let elf2 = CodegenX64::compile_to_elf_bytes(&prog).unwrap();
+        let elf1 = compile_to_elf_bytes(&prog).unwrap();
+        let elf2 = compile_to_elf_bytes(&prog).unwrap();
         assert!(
             elf1.len() <= 210,
             "Linux PIE ret 42 bloated: {} bytes (must be <= 210)",
@@ -353,8 +455,8 @@ mod tests {
         assert_eq!(sha256(&elf1), sha256(&elf2), "Linux PIE not bit-identical");
 
         // WASM32
-        let wasm1 = CodegenWasm::compile_to_wasm_bytes(&prog).unwrap();
-        let wasm2 = CodegenWasm::compile_to_wasm_bytes(&prog).unwrap();
+        let wasm1 = compile_to_wasm_bytes(&prog).unwrap();
+        let wasm2 = compile_to_wasm_bytes(&prog).unwrap();
         assert!(
             wasm1.len() <= 64,
             "WASM32 ret 42 bloated: {} bytes (must be <= 64)",
@@ -363,8 +465,8 @@ mod tests {
         assert_eq!(sha256(&wasm1), sha256(&wasm2), "WASM32 not bit-identical");
 
         // Bare-Metal x64
-        let bm1 = CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
-        let bm2 = CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
+        let bm1 = compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
+        let bm2 = compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
         assert!(
             bm1.len() <= 27,
             "Bare-Metal ret 42 bloated: {} bytes (must be <= 27)",
@@ -450,8 +552,8 @@ mod tests {
             value: bin(BinOp::Add, int(i64::MAX), int(1)),
             span: sp(),
         });
-        assert!(CodegenX64::compile_to_elf_bytes(&ovf).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&ovf).is_err());
+        assert!(compile_to_elf_bytes(&ovf).is_err());
+        assert!(compile_to_wasm_bytes(&ovf).is_err());
 
         // Shift >= 64 must error
         let mut shl = empty_prog(vec![func(
@@ -468,8 +570,8 @@ mod tests {
             value: bin(BinOp::Shl, int(1), int(64)),
             span: sp(),
         });
-        assert!(CodegenX64::compile_to_elf_bytes(&shl).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&shl).is_err());
+        assert!(compile_to_elf_bytes(&shl).is_err());
+        assert!(compile_to_wasm_bytes(&shl).is_err());
 
         // Div by 0 must error
         let mut div0 = empty_prog(vec![func(
@@ -486,8 +588,8 @@ mod tests {
             value: bin(BinOp::Div, int(10), int(0)),
             span: sp(),
         });
-        assert!(CodegenX64::compile_to_elf_bytes(&div0).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&div0).is_err());
+        assert!(compile_to_elf_bytes(&div0).is_err());
+        assert!(compile_to_wasm_bytes(&div0).is_err());
 
         // Cyclic const must error
         let mut cyc = empty_prog(vec![func(
@@ -514,8 +616,8 @@ mod tests {
                 span: sp(),
             },
         ];
-        assert!(CodegenX64::compile_to_elf_bytes(&cyc).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&cyc).is_err());
+        assert!(compile_to_elf_bytes(&cyc).is_err());
+        assert!(compile_to_wasm_bytes(&cyc).is_err());
 
         // Unresolved NamedArray and ArrayRepeatConst must error cleanly
         let named_arr = empty_prog(vec![func(
@@ -533,8 +635,8 @@ mod tests {
                 st(StmtKind::Return(int(0))),
             ],
         )]);
-        assert!(CodegenX64::compile_to_elf_bytes(&named_arr).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&named_arr).is_err());
+        assert!(compile_to_elf_bytes(&named_arr).is_err());
+        assert!(compile_to_wasm_bytes(&named_arr).is_err());
 
         let rep_const = empty_prog(vec![func(
             "main",
@@ -554,8 +656,8 @@ mod tests {
                 st(StmtKind::Return(int(0))),
             ],
         )]);
-        assert!(CodegenX64::compile_to_elf_bytes(&rep_const).is_err());
-        assert!(CodegenWasm::compile_to_wasm_bytes(&rep_const).is_err());
+        assert!(compile_to_elf_bytes(&rep_const).is_err());
+        assert!(compile_to_wasm_bytes(&rep_const).is_err());
     }
 
     #[test]
@@ -1006,7 +1108,7 @@ mod tests {
                     st(StmtKind::Return(int(0))),
                 ],
             )]);
-            let res = CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000);
+            let res = compile_to_baremetal_bytes(&prog, 0x100000);
             assert!(
                 res.is_err(),
                 "baremetal-x64 MUST reject Linux-only intrinsic '{}'",
@@ -1041,7 +1143,7 @@ mod tests {
                 ))),
             ],
         )]);
-        let raw = CodegenX64::compile_to_baremetal_bytes(&ok_prog, 0x100000).unwrap();
+        let raw = compile_to_baremetal_bytes(&ok_prog, 0x100000).unwrap();
         assert!(
             !raw.windows(2).any(|w| w == [0x0f, 0x05]),
             "baremetal-x64 emitted forbidden syscall (0f 05)"
@@ -1235,23 +1337,19 @@ mod tests {
         assert_eq!(run_wasm32(&prog), 24, "WASM32 LetMatch execution mismatch");
 
         // Compile cleanly on PE64, AArch64 ELF64, and Mach-O 64 (macOS & iOS)
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 LetMatch compile failed");
+        let pe = compile_to_pe64_bytes(&prog).expect("PE64 LetMatch compile failed");
         assert_eq!(&pe[0..2], b"MZ");
-        let arm_elf = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("AArch64 ELF64 LetMatch compile failed");
+        let arm_elf =
+            compile_to_elf_arm64_bytes(&prog).expect("AArch64 ELF64 LetMatch compile failed");
         assert_eq!(&arm_elf[0..4], b"\x7fELF");
-        let mac = crate::macho64::compile_to_macho_arm64_bytes(
-            &prog,
-            crate::macho64::ApplePlatform::MacOS,
-        )
-        .expect("Mach-O macOS LetMatch compile failed");
+        let mac = compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::MacOS)
+            .expect("Mach-O macOS LetMatch compile failed");
         assert_eq!(
             u32::from_le_bytes(mac[0..4].try_into().unwrap()),
             0xFEED_FACF
         );
-        let ios =
-            crate::macho64::compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::IOS)
-                .expect("Mach-O iOS LetMatch compile failed");
+        let ios = compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::IOS)
+            .expect("Mach-O iOS LetMatch compile failed");
         assert_eq!(
             u32::from_le_bytes(ios[0..4].try_into().unwrap()),
             0xFEED_FACF
@@ -1287,8 +1385,8 @@ mod tests {
         assert_eq!(stdout2, "-1230");
 
         // AArch64 Linux ELF64 also compiles io.print_i64 cleanly
-        let arm_bytes = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("aarch64 io.print_i64 compile failed");
+        let arm_bytes =
+            compile_to_elf_arm64_bytes(&prog).expect("aarch64 io.print_i64 compile failed");
         assert_eq!(&arm_bytes[0..4], b"\x7fELF");
     }
 
@@ -1301,16 +1399,13 @@ mod tests {
             vec![st(StmtKind::Return(int(42)))],
         )]);
 
-        let elf_x64 = CodegenX64::compile_to_elf_bytes(&prog).unwrap();
-        let elf_arm64 = crate::aarch64::compile_to_elf_arm64_bytes(&prog).unwrap();
-        let wasm = CodegenWasm::compile_to_wasm_bytes(&prog).unwrap();
-        let bare = CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog).unwrap();
-        let macho = crate::macho64::compile_to_macho_arm64_bytes(
-            &prog,
-            crate::macho64::ApplePlatform::MacOS,
-        )
-        .unwrap();
+        let elf_x64 = compile_to_elf_bytes(&prog).unwrap();
+        let elf_arm64 = compile_to_elf_arm64_bytes(&prog).unwrap();
+        let wasm = compile_to_wasm_bytes(&prog).unwrap();
+        let bare = compile_to_baremetal_bytes(&prog, 0x100000).unwrap();
+        let pe = compile_to_pe64_bytes(&prog).unwrap();
+        let macho =
+            compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::MacOS).unwrap();
 
         assert!(
             elf_x64.len() <= 206,
@@ -1386,15 +1481,12 @@ mod tests {
             "WASM32 untyped let inference mismatch"
         );
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 compile failed");
+        let pe = compile_to_pe64_bytes(&prog).expect("PE64 compile failed");
         assert_eq!(&pe[0..2], b"MZ");
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog).expect("ARM64 compile failed");
+        let arm = compile_to_elf_arm64_bytes(&prog).expect("ARM64 compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
-        let mac = crate::macho64::compile_to_macho_arm64_bytes(
-            &prog,
-            crate::macho64::ApplePlatform::MacOS,
-        )
-        .expect("Mach-O compile failed");
+        let mac = compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::MacOS)
+            .expect("Mach-O compile failed");
         assert_eq!(
             u32::from_le_bytes(mac[0..4].try_into().unwrap()),
             0xFEED_FACF
@@ -1489,17 +1581,12 @@ mod tests {
             "WASM32 payload union execution mismatch"
         );
 
-        let pe =
-            crate::pe64::compile_to_pe64_bytes(&prog).expect("PE64 payload union compile failed");
+        let pe = compile_to_pe64_bytes(&prog).expect("PE64 payload union compile failed");
         assert_eq!(&pe[0..2], b"MZ");
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("ARM64 payload union compile failed");
+        let arm = compile_to_elf_arm64_bytes(&prog).expect("ARM64 payload union compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
-        let mac = crate::macho64::compile_to_macho_arm64_bytes(
-            &prog,
-            crate::macho64::ApplePlatform::MacOS,
-        )
-        .expect("Mach-O payload union compile failed");
+        let mac = compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::MacOS)
+            .expect("Mach-O payload union compile failed");
         assert_eq!(
             u32::from_le_bytes(mac[0..4].try_into().unwrap()),
             0xFEED_FACF
@@ -1588,8 +1675,7 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes =
-            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX fs compile failed");
+        let x64_bytes = compile_to_elf_bytes(&prog).expect("x64 POSIX fs compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1598,8 +1684,7 @@ mod tests {
             assert_eq!(code, 42, "POSIX fs.open/write/read/close round-trip failed");
         }
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("ARM64 POSIX fs compile failed");
+        let arm = compile_to_elf_arm64_bytes(&prog).expect("ARM64 POSIX fs compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
     }
 
@@ -1615,8 +1700,7 @@ mod tests {
         "#;
         let prog = parse_word(src);
 
-        let x64_bytes =
-            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 os.exec_sh compile failed");
+        let x64_bytes = compile_to_elf_bytes(&prog).expect("x64 os.exec_sh compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1624,8 +1708,7 @@ mod tests {
             assert_eq!(code, 7, "os.exec_sh('exit 7') must return 7");
         }
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("ARM64 os.exec_sh compile failed");
+        let arm = compile_to_elf_arm64_bytes(&prog).expect("ARM64 os.exec_sh compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
     }
 
@@ -1675,8 +1758,7 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes =
-            CodegenX64::compile_to_elf_bytes(&prog).expect("x64 POSIX TCP compile failed");
+        let x64_bytes = compile_to_elf_bytes(&prog).expect("x64 POSIX TCP compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1687,8 +1769,7 @@ mod tests {
             );
         }
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("ARM64 POSIX TCP compile failed");
+        let arm = compile_to_elf_arm64_bytes(&prog).expect("ARM64 POSIX TCP compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
     }
 
@@ -1720,36 +1801,28 @@ mod tests {
             )]);
             let exec = *callee == "os.exec_sh";
             assert!(
-                CodegenX64::compile_to_baremetal_bytes(&prog, 0x100000).is_err(),
+                compile_to_baremetal_bytes(&prog, 0x100000).is_err(),
                 "baremetal-x64 must reject '{}'",
                 callee
             );
             assert!(
-                CodegenWasm::compile_to_wasm_bytes(&prog).is_err(),
+                compile_to_wasm_bytes(&prog).is_err(),
                 "wasm32 must reject '{}'",
                 callee
             );
             assert_eq!(
-                crate::pe64::compile_to_pe64_bytes(&prog).is_err(),
+                compile_to_pe64_bytes(&prog).is_err(),
                 exec,
                 "pe64 '{}'",
                 callee
             );
             assert!(
-                crate::macho64::compile_to_macho_arm64_bytes(
-                    &prog,
-                    crate::macho64::ApplePlatform::MacOS
-                )
-                .is_ok(),
+                compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::MacOS).is_ok(),
                 "macho64-macos must accept '{}'",
                 callee
             );
             assert_eq!(
-                crate::macho64::compile_to_macho_arm64_bytes(
-                    &prog,
-                    crate::macho64::ApplePlatform::IOS
-                )
-                .is_err(),
+                compile_to_macho_arm64_bytes(&prog, crate::macho64::ApplePlatform::IOS).is_err(),
                 exec,
                 "macho64-ios '{}'",
                 callee
@@ -1879,12 +1952,11 @@ mod tests {
         let wasm_res = run_wasm32(&prog);
         assert_eq!(wasm_res, 42, "wasm32 LetMatch shadowing failed");
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("aarch64 LetMatch shadowing compile failed");
+        let arm =
+            compile_to_elf_arm64_bytes(&prog).expect("aarch64 LetMatch shadowing compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
-            .expect("pe64 LetMatch shadowing compile failed");
+        let pe = compile_to_pe64_bytes(&prog).expect("pe64 LetMatch shadowing compile failed");
         assert_eq!(&pe[0..2], b"MZ");
     }
 
@@ -1947,12 +2019,12 @@ mod tests {
             "wasm32 aggregate self-assignment aliasing failed"
         );
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
+        let arm = compile_to_elf_arm64_bytes(&prog)
             .expect("aarch64 aggregate self-assignment compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
-            .expect("pe64 aggregate self-assignment compile failed");
+        let pe =
+            compile_to_pe64_bytes(&prog).expect("pe64 aggregate self-assignment compile failed");
         assert_eq!(&pe[0..2], b"MZ");
     }
 
@@ -1978,8 +2050,8 @@ mod tests {
         );
         let prog = parse_word(&src);
 
-        let x64_bytes = CodegenX64::compile_to_elf_bytes(&prog)
-            .expect("x64 os.exec_sh signal/len compile failed");
+        let x64_bytes =
+            compile_to_elf_bytes(&prog).expect("x64 os.exec_sh signal/len compile failed");
         assert_eq!(&x64_bytes[0..4], b"\x7fELF");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -1990,7 +2062,7 @@ mod tests {
             );
         }
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
+        let arm = compile_to_elf_arm64_bytes(&prog)
             .expect("aarch64 os.exec_sh signal/len compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
     }
@@ -2022,12 +2094,11 @@ mod tests {
         let wasm_res = run_wasm32(&prog);
         assert_eq!(wasm_res, 7, "wasm32 untyped str leaf fn failed");
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
-            .expect("aarch64 untyped str leaf fn compile failed");
+        let arm =
+            compile_to_elf_arm64_bytes(&prog).expect("aarch64 untyped str leaf fn compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
-            .expect("pe64 untyped str leaf fn compile failed");
+        let pe = compile_to_pe64_bytes(&prog).expect("pe64 untyped str leaf fn compile failed");
         assert_eq!(&pe[0..2], b"MZ");
     }
 
@@ -2072,11 +2143,11 @@ mod tests {
             "WASM32 shadow aggregate-to-scalar LetMatch mismatch"
         );
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
+        let pe = compile_to_pe64_bytes(&prog)
             .expect("PE64 shadow aggregate-to-scalar LetMatch compile failed");
         assert_eq!(&pe[0..2], b"MZ");
 
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog)
+        let arm = compile_to_elf_arm64_bytes(&prog)
             .expect("AArch64 shadow aggregate-to-scalar LetMatch compile failed");
         assert_eq!(&arm[0..4], b"\x7fELF");
     }

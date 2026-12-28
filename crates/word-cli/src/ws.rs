@@ -470,10 +470,14 @@ fn verify_single_crate(
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
     let fallback = layers.fallback(std::slice::from_ref(&rc.name));
-    if let Some(hit) =
-        fallback.and_then(|source| dependencies::seeded(ws, &rc.name, target, source))
-    {
-        return Ok(hit);
+    if let Some(source) = fallback {
+        if let Some(hit) = dependencies::seeded(ws, &rc.name, target, source) {
+            return Ok(hit);
+        }
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| {
+            eprintln!("warning: seeded stdlib cache did not match current compiler/sources for '{cname}'; verifying fresh (run 'wordc ws verify <std_dir> --seed-std-cache' to refresh)");
+        });
     }
     let use_cache = layers.dir.is_some();
     let cache = CrateProofCache::new(
@@ -721,13 +725,16 @@ impl ProofLayers {
             dir: crate::single::cache_root(enabled),
             ..Self::default()
         };
-        let Some(root) = std_used.filter(|_| layers.dir.is_some()).map(Path::new) else {
+        let Some(root) = std_used
+            .filter(|_| layers.dir.is_some())
+            .and_then(|path| fs::canonicalize(path).ok())
+        else {
             return layers;
         };
-        let Some(source) = ProofSource::open(root) else {
+        let Some(source) = ProofSource::open(&root) else {
             return layers;
         };
-        layers.eligible = Self::libraries(ws, root);
+        layers.eligible = Self::libraries(ws, &root);
         layers.source = Some(source);
         layers
     }

@@ -14,9 +14,14 @@ use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
 
 use crate::ir::IrModule;
-use crate::macho64::{compile_to_macho_arm64_bytes, ApplePlatform};
+use crate::macho64::ApplePlatform;
 use crate::wasm::CodegenWasm;
 use crate::x64::CodegenX64;
+use crate::{
+    compile_to_baremetal_bytes, compile_to_elf_arm64_bytes, compile_to_elf_bytes,
+    compile_to_elf_object_bytes, compile_to_macho_arm64_bytes, compile_to_pe64_bytes,
+    compile_to_wasm_bytes,
+};
 
 struct Group {
     name: &'static str,
@@ -868,7 +873,7 @@ fn node(wasm: &[u8], script: &str) -> std::process::Output {
 }
 
 fn run_wasm(g: &Group) -> Vec<String> {
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(&library_source(g)))
+    let wasm = compile_to_wasm_bytes(&parse(&library_source(g)))
         .unwrap_or_else(|e| panic!("{} wasm: {}", g.name, e));
     let names: Vec<&str> = g.probes.iter().map(|p| p.0).collect();
     let script = format!(
@@ -887,10 +892,6 @@ fn interpreter_native_and_wasm_agree_on_every_probe() {
     let mut failures = Vec::new();
     for g in GROUPS {
         let want = expected(g);
-        #[cfg_attr(
-            not(all(target_os = "macos", target_arch = "aarch64")),
-            allow(unused_mut)
-        )]
         let mut results = vec![("interpreter", run_interp(g))];
         if wasm_allowed(g) {
             results.push(("wasm", run_wasm(g)));
@@ -958,18 +959,17 @@ fn every_group_compiles_on_static_and_object_targets() {
             .unwrap_or_else(|e| panic!("{} main: {}", g.name, e));
         assert_eq!(out.ret, InterpVal::Scalar(0), "{}", g.name);
 
-        let pe = crate::pe64::compile_to_pe64_bytes(&prog)
-            .unwrap_or_else(|e| panic!("{} pe64: {}", g.name, e));
+        let pe = compile_to_pe64_bytes(&prog).unwrap_or_else(|e| panic!("{} pe64: {}", g.name, e));
         assert_pe64(&pe, g.name);
-        let object = CodegenX64::compile_to_elf_object_bytes(&prog)
+        let object = compile_to_elf_object_bytes(&prog)
             .unwrap_or_else(|e| panic!("{} x64 object: {}", g.name, e));
         assert_elf(&object, ET_REL, 62, g.name);
         let mac = compile_to_macho_arm64_bytes(&prog, ApplePlatform::MacOS)
             .unwrap_or_else(|e| panic!("{} macho: {}", g.name, e));
         assert_eq!(u32_at(&mac, 0), 0xFEED_FACF, "{}", g.name);
 
-        let x64 = CodegenX64::compile_to_elf_bytes(&prog);
-        let arm = crate::aarch64::compile_to_elf_arm64_bytes(&prog);
+        let x64 = compile_to_elf_bytes(&prog);
+        let arm = compile_to_elf_arm64_bytes(&prog);
         if uses_ffi(g) {
             for (what, result) in [("x64", x64), ("elf-arm64", arm)] {
                 let err = result.expect_err(what);
@@ -1021,7 +1021,7 @@ fn ffi_hosts_result() -> InterpVal {
 #[test]
 fn ffi_interpreter_and_wasm_imports() {
     assert_eq!(ffi_hosts_result(), InterpVal::Scalar(42));
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(FFI_SRC)).expect("wasm ffi");
+    let wasm = compile_to_wasm_bytes(&parse(FFI_SRC)).expect("wasm ffi");
     let out = node(
         &wasm,
         "const fs=require('fs');\
@@ -1055,7 +1055,7 @@ fn pe_has_import(pe: &[u8], symbol: &str) -> bool {
 
 #[test]
 fn ffi_pe64_lists_the_imports() {
-    let pe = crate::pe64::compile_to_pe64_bytes(&parse(FFI_SRC)).expect("pe64 ffi");
+    let pe = compile_to_pe64_bytes(&parse(FFI_SRC)).expect("pe64 ffi");
     assert_pe64(&pe, "ffi");
     for symbol in ["labs", "abs", "sqrt"] {
         assert!(pe_has_import(&pe, symbol), "missing import {}", symbol);
@@ -1092,7 +1092,7 @@ fn elf_relocs(obj: &[u8]) -> Vec<(String, u32)> {
 
 #[test]
 fn ffi_x64_object_uses_plt32_relocations() {
-    let obj = CodegenX64::compile_to_elf_object_bytes(&parse(FFI_SRC)).expect("x64 object");
+    let obj = compile_to_elf_object_bytes(&parse(FFI_SRC)).expect("x64 object");
     assert_elf(&obj, ET_REL, 62, "ffi");
     let relocs = elf_relocs(&obj);
     for symbol in ["labs", "abs", "sqrt"] {
@@ -1109,15 +1109,9 @@ fn ffi_x64_object_uses_plt32_relocations() {
 fn ffi_static_targets_fail_closed() {
     let prog = parse(FFI_SRC);
     let results = [
-        ("x64", CodegenX64::compile_to_elf_bytes(&prog)),
-        (
-            "baremetal",
-            CodegenX64::compile_to_baremetal_bytes(&prog, 0x10_0000),
-        ),
-        (
-            "elf-arm64",
-            crate::aarch64::compile_to_elf_arm64_bytes(&prog),
-        ),
+        ("x64", compile_to_elf_bytes(&prog)),
+        ("baremetal", compile_to_baremetal_bytes(&prog, 0x10_0000)),
+        ("elf-arm64", compile_to_elf_arm64_bytes(&prog)),
     ];
     for (what, result) in results {
         let err = result.expect_err(what);
@@ -1155,15 +1149,23 @@ const TARGETS: [Target; 8] = [
 
 fn compile_for(target: Target, prog: &Program) -> Result<Vec<u8>, String> {
     match target {
-        Target::X64 => CodegenX64::compile_to_elf_bytes(prog),
-        Target::X64Object => CodegenX64::compile_to_elf_object_bytes(prog),
-        Target::ElfArm64 => crate::aarch64::compile_to_elf_arm64_bytes(prog),
+        Target::X64 => compile_to_elf_bytes(prog),
+        Target::X64Object => compile_to_elf_object_bytes(prog),
+        Target::ElfArm64 => compile_to_elf_arm64_bytes(prog),
         Target::MacOs => compile_to_macho_arm64_bytes(prog, ApplePlatform::MacOS),
         Target::Ios => compile_to_macho_arm64_bytes(prog, ApplePlatform::IOS),
-        Target::Windows => crate::pe64::compile_to_pe64_bytes(prog),
-        Target::Wasm => CodegenWasm::compile_to_wasm_bytes(prog),
-        Target::Baremetal => CodegenX64::compile_to_baremetal_bytes(prog, 0x10_0000),
+        Target::Windows => compile_to_pe64_bytes(prog),
+        Target::Wasm => compile_to_wasm_bytes(prog),
+        Target::Baremetal => compile_to_baremetal_bytes(prog, 0x10_0000),
     }
+}
+
+#[test]
+fn wasm_rejects_a_read_only_pal_page_before_lowering() {
+    let program =
+        parse(r#"pub extern "C" fn word_pal_v1_step(view page: [i64; 8192]) -> i64 { ret 0; }"#);
+    let error = compile_to_wasm_bytes(&program).unwrap_err();
+    assert!(error.contains("E_FFI_TYPE") && error.contains("inout page"));
 }
 
 #[test]
@@ -1298,7 +1300,7 @@ fn os_hosts() -> HostRegistry {
 
 #[test]
 fn wasm_float_output_import_is_optional_and_returns_the_host_status() {
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse(
+    let wasm = compile_to_wasm_bytes(&parse(
         r#"
         fn main() -> i64 eff { io } {
             let x: f32 = -2.25;
@@ -1337,10 +1339,8 @@ fn wasm_float_output_import_is_optional_and_returns_the_host_status() {
     );
     assert_eq!(out.stdout, b"1.5|-2.25\n|-0.0\n");
 
-    let pure = CodegenWasm::compile_to_wasm_bytes(&parse(
-        "fn main() -> i64 { ret fmt.float_byte(1.5, 2); }",
-    ))
-    .unwrap();
+    let pure =
+        compile_to_wasm_bytes(&parse("fn main() -> i64 { ret fmt.float_byte(1.5, 2); }")).unwrap();
     let out = node(
         &pure,
         r#"
@@ -1378,8 +1378,8 @@ fn trap_is_abnormal_in_interpreter_and_wasm() {
     let err = interpret_entry_with_hosts(&lower(TRAP_SRC), &HostRegistry::new())
         .expect_err("interp trap");
     assert!(err.contains("trap"), "{}", err);
-    let wasm = CodegenWasm::compile_to_wasm_bytes(&parse("fn main() -> i64 { rt.trap(); ret 0; }"))
-        .expect("wasm trap");
+    let wasm =
+        compile_to_wasm_bytes(&parse("fn main() -> i64 { rt.trap(); ret 0; }")).expect("wasm trap");
     let out = node(
         &wasm,
         "const fs=require('fs');\
@@ -1630,10 +1630,10 @@ fn arm_and_wasm_minimal_and_println_ledgers() {
             assert!(!plan.planned.contains("$rt_print_i64"));
         }
     }
-    let unsupported = CodegenWasm::compile_to_wasm_bytes(&parse(println)).unwrap_err();
+    let unsupported = compile_to_wasm_bytes(&parse(println)).unwrap_err();
     assert!(unsupported.contains("E_TARGET_UNSUPPORTED"));
     let plan = checked_plan("wasm32", "wasm_module", || {
-        CodegenWasm::compile_to_wasm_bytes(&parse(minimal)).unwrap()
+        compile_to_wasm_bytes(&parse(minimal)).unwrap()
     });
     assert!(plan.planned.is_empty());
     assert!(!plan.exports.contains("memory"));

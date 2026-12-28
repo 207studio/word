@@ -264,7 +264,6 @@ fn corrupt_records_are_misses_even_with_stale_success_markers() {
     let case = Case::new("damage");
     case.write("app.word", PROGRAM);
     let (original, bytes) = case.build(BUILD, &["--jobs=1"]);
-    let mut producer = None;
     for (domain, metric) in [
         (PROOF, "cache_hits"),
         (LOWER, "lower_runs"),
@@ -281,10 +280,8 @@ fn corrupt_records_are_misses_even_with_stale_success_markers() {
         header.push(u8::try_from(domain.len()).unwrap());
         header.extend_from_slice(domain.as_bytes());
         header.extend_from_slice(key.as_bytes());
-        let id =
-            &good.strip_prefix(header.as_slice()).unwrap()[..word_hash::record::build_id().len()];
-        assert!(id.iter().all(u8::is_ascii_hexdigit));
-        assert_eq!(producer.get_or_insert_with(|| id.to_vec()), id);
+        let id = &good.strip_prefix(header.as_slice()).unwrap()[..env!("WORD_BUILD_ID").len()];
+        assert_eq!(id, env!("WORD_BUILD_ID").as_bytes());
         let offset = header.len();
         foreign[offset] = if foreign[offset] == b'a' { b'b' } else { b'a' };
         let (data, checksum) = foreign.split_at_mut(good.len() - 32);

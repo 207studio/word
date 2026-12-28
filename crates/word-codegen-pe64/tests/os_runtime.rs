@@ -1,5 +1,5 @@
-#[path = "support/objdump.rs"]
-mod objdump;
+mod support;
+use support::objdump;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -7,11 +7,17 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use word_ast::ast::Program;
-use word_codegen_pe64::compile_to_pe64_bytes;
+use word_codegen_pe64::compile_ir_to_pe64_bytes;
+use word_ir_lower::{compile_to_ir, LowerOptions};
 use word_parse::lexer::tokenize;
 use word_parse::parser::Parser;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn compile_to_pe64_bytes(program: &Program) -> Result<Vec<u8>, String> {
+    let module = compile_to_ir(program, LowerOptions::default())?;
+    compile_ir_to_pe64_bytes(&module)
+}
 
 fn parse(src: &str) -> Program {
     Parser::new(tokenize(src).expect("tokenize"))
