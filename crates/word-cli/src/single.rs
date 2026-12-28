@@ -13,6 +13,9 @@ use crate::trust::Trust;
 use crate::{load_source_with_imports, pipeline, LoadError};
 
 pub(crate) mod dependencies;
+mod imports;
+mod verification;
+pub use verification::{verify, Verification};
 
 pub struct Request<'a> {
     pub proof: word_verify::ProofOptions,
@@ -81,7 +84,7 @@ pub fn cache_root(enabled: bool) -> Option<std::path::PathBuf> {
 
 pub fn inspect(req: Request) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
-    match load::single_input(req.file, req.target, req.std_dir, None)? {
+    match imports::load_input(&req, None)? {
         Some(loaded) => check_std(&req, loaded, t_parse.elapsed().as_micros()),
         None => check_file(
             &Request {
@@ -96,7 +99,7 @@ pub fn inspect(req: Request) -> Result<Checked, Failure> {
 
 pub fn check_input(req: &Request, replacement: Option<&str>) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
-    match load::single_input(req.file, req.target, req.std_dir, replacement)? {
+    match imports::load_input(req, replacement)? {
         Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
         None => check_file(req, replacement, t_parse),
     }

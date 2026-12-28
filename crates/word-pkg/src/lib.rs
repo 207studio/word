@@ -1,5 +1,6 @@
 mod builtins;
 pub mod dce;
+mod diagnostic;
 mod ffi;
 mod opaque;
 pub mod resolve;
@@ -28,11 +29,11 @@ pub use dce::{eliminate_dead_code, DceStats};
 pub use resolve::{ResolvedCrate, ResolvedWorkspace};
 pub use word_manifest::{
     find_std_root, graph, is_valid_crate_name, manifest, normalize_crate_ident, CrateKind,
-    CrateSpec, DepSpec, KitRoots, ManifestFile, PackageManifest, PalManifest, PkgErrorCode,
-    WorkspaceGraph, WorkspaceManifest,
+    CrateSpec, DepSpec, KitRoots, ManifestFile, PackageManifest, PalManifest, WorkspaceGraph,
+    WorkspaceManifest,
 };
 
-pub type PkgError = word_manifest::PackageError<Vec<word_ast::EditCandidate>>;
+pub use diagnostic::{PkgError, PkgErrorCode};
 
 fn with_parse_issue(mut error: PkgError, issue: word_parse::ParseIssue) -> PkgError {
     error.line = Some(issue.span.line);

@@ -1057,11 +1057,11 @@ fn cmd_inspect(args: &[String]) {
     }
 }
 
-fn check_single(
-    result: Result<single::Checked, single::Failure>,
+fn check_single<T>(
+    result: Result<T, single::Failure>,
     format_agent: bool,
     proof: &word_verify::ProofOptions,
-) -> single::Checked {
+) -> T {
     match result {
         Ok(c) => c,
         Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
@@ -1432,25 +1432,17 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             _ => ArtifactKind::Executable,
         },
     };
-    let checked = check_single(
-        single::check_input(&request, None),
-        format_agent,
-        &request.proof,
-    );
-    let single::Checked {
-        mut unit,
-        source_map,
-        report,
-        unverified,
-        std_used,
-        parse_us,
-        verify_us,
-        trust,
-    } = checked;
-    let trust = trust.with_proof(&request.proof, unit.runtime_checks.len());
-    let solver_field = trust::solver_field(&request.proof);
 
     if cmd == "verify" {
+        let single::Verification {
+            report,
+            unverified,
+            std_used,
+            parse_us,
+            verify_us,
+            trust,
+        } = check_single(single::verify(&request), format_agent, &request.proof);
+        let solver_field = trust::solver_field(&request.proof);
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
@@ -1489,6 +1481,23 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
+    let checked = check_single(
+        single::check_input(&request, None),
+        format_agent,
+        &request.proof,
+    );
+    let single::Checked {
+        mut unit,
+        source_map,
+        report,
+        unverified,
+        std_used,
+        parse_us,
+        verify_us,
+        trust,
+    } = checked;
+    let trust = trust.with_proof(&request.proof, unit.runtime_checks.len());
+    let solver_field = trust::solver_field(&request.proof);
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
     let link_build =
         cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;

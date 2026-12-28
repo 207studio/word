@@ -48,6 +48,24 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn classification(&self) -> &'static str {
+        use DiagCause::*;
+        match (self.cause, self.code) {
+            (SolverBudgetExceeded, _) | (_, "E_VERIFICATION_BUDGET") => "budget_exceeded",
+            (RealCounterexample | ContractCounterexample, _) => "counterexample",
+            (InsufficientInvariant | UnsupportedTheory | UnconfirmedCounterexample, _)
+            | (_, "E_PROOF_UNKNOWN" | "E_BOUNDS_UNPROVEN" | "E_MEM_BOUNDS_UNPROVEN") => {
+                "solver_incomplete"
+            }
+            (Semantic, "E_CONTRACT_UNDECIDABLE" | "E_POSTCOND_UNPROVEN")
+                if self.violated_contract.is_some() =>
+            {
+                "solver_incomplete"
+            }
+            (Semantic, _) => "semantic",
+        }
+    }
+
     pub fn fn_name(&self) -> &str {
         &self.function
     }
@@ -87,7 +105,7 @@ impl Diagnostic {
         let message = json_escape(&self.message);
         format!(
             concat!(
-                r#"{{"schema": "word.diagnostic.v3", "code": "{}", "cause": "{}", "#,
+                r#"{{"schema": "word.diagnostic.v3", "code": "{}", "cause": "{}", "classification": "{}", "#,
                 r#""crate": "{}", "file": "{}", "fn": "{}", "line": {}, "col": {}, "#,
                 r#""message": "{}", "msg": "{}", "violated": {}, "counterexample": {}, "#,
                 r#""known": [{}], "missing": {}, "repair_hint": "{}", "fix_hint": {}, "#,
@@ -95,6 +113,7 @@ impl Diagnostic {
             ),
             json_escape(self.code),
             self.cause.as_str(),
+            self.classification(),
             json_escape(&self.crate_name),
             json_escape(&self.file),
             json_escape(&self.function),

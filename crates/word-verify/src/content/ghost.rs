@@ -256,7 +256,12 @@ impl UnitCx<'_, '_> {
         let ty = ty.as_ref().or(expected);
         let projected = match ty {
             Some(ty @ (Type::Struct(_) | Type::Generic { .. })) => {
-                self.key_model(&st.crate_name, ty).is_some()
+                match self.key_projection(&st.crate_name, ty) {
+                    Some(field) if field.ty.collection_kind().is_none() => {
+                        return self.scalar_key(e, ty, field, st, subst)
+                    }
+                    projection => projection.is_some(),
+                }
             }
             Some(Type::Slice(_)) => true,
             _ => matches!(e.kind, ExprKind::Str(_)),

@@ -437,9 +437,18 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<Formula> {
         *budget = budget.checked_sub(1)?;
         let (name, args) = enum_name_of(ty)?;
-        let mut active = vec![Formula::eq(x.clone(), y.clone())];
+        let mut active = vec![Formula::And(vec![
+            Formula::eq(a.clone(), b.clone()),
+            Formula::eq(x.clone(), y.clone()),
+        ])];
         for variant in self.enums.get(name)?.values() {
-            let chosen = || Formula::eq(a.clone(), LinExpr::constant(variant.discriminant.into()));
+            let chosen = || {
+                let tag = LinExpr::constant(variant.discriminant.into());
+                Formula::And(vec![
+                    Formula::eq(a.clone(), tag.clone()),
+                    Formula::eq(b.clone(), tag),
+                ])
+            };
             let Some(raw) = &variant.payload else {
                 active.push(chosen());
                 continue;
@@ -458,7 +467,7 @@ impl<'a> UnitCx<'_, 'a> {
                 active.push(Formula::And(vec![chosen(), equal]));
             }
         }
-        Some(Formula::And(vec![Formula::eq(a, b), Formula::Or(active)]))
+        Some(Formula::Or(active))
     }
 
     fn enum_relation(

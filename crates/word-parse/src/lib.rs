@@ -2760,9 +2760,17 @@ mod v3_tests {
             let before = pending.len();
             let mut errors = Vec::new();
             pending.retain(|&i| {
+                let mut local_aliases = aliases.clone();
+                for win in tokens[i].windows(2) {
+                    if matches!(win[0].kind, TokenKind::Struct | TokenKind::Enum) {
+                        if let TokenKind::Ident(name) = &win[1].kind {
+                            local_aliases.remove(name);
+                        }
+                    }
+                }
                 let mut p = Parser::with_known_types(
                     tokens[i].clone(),
-                    aliases.clone(),
+                    local_aliases,
                     structs.clone(),
                     enums.clone(),
                 );

@@ -48,7 +48,7 @@ fn tag(ty: &Type, i: usize) -> ExprKind {
     }
 }
 
-fn function(name: String, owner: &str, span: Span, sig: CallableBound) -> FnDecl {
+pub(super) fn function(name: String, owner: &str, span: Span, sig: CallableBound) -> FnDecl {
     FnDecl {
         name,
         crate_name: owner.into(),

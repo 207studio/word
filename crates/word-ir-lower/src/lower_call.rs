@@ -6,6 +6,11 @@ use crate::lower_ext::fn_ret_ty;
 use word_ir::ir::{Inst, IrExtern, IrRetTy, IrType, ValueId};
 use word_ir::layout::ir_type_of;
 
+struct CallArgs {
+    values: Vec<ValueId>,
+    temporaries: Vec<(ValueId, Type)>,
+}
+
 pub(crate) fn c_symbol(name: &str) -> &str {
     name.rsplit("::").next().unwrap_or(name)
 }
@@ -180,7 +185,7 @@ impl<'a> FnLowerCtx<'a> {
         params: &[Param],
         args: &[Expr],
         c_abi: bool,
-    ) -> Result<Vec<ValueId>, String> {
+    ) -> Result<CallArgs, String> {
         if args.len() != params.len() {
             return Err(format!(
                 "lower: call to '{}' expects {} args, got {}",
@@ -190,6 +195,7 @@ impl<'a> FnLowerCtx<'a> {
             ));
         }
         let mut out = Vec::with_capacity(args.len());
+        let mut temporaries = Vec::new();
         for (arg, param) in args.iter().zip(params) {
             let borrowed = matches!(param.ownership, Ownership::View | Ownership::Inout);
             let droppable = self.mod_ctx.drops.needs_drop(&param.ty);
@@ -199,7 +205,25 @@ impl<'a> FnLowerCtx<'a> {
                     param.name, callee
                 )
             };
-            if matches!(param.ty, Type::Slice(_)) {
+            if droppable
+                && param.ownership == Ownership::View
+                && !self.is_projection_expr(arg)
+                && !matches!(
+                    arg.kind,
+                    ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Index(..)
+                )
+            {
+                let slot = self.alloc_slot_for_type(&param.ty)?;
+                let addr = self.emit_slot_addr(slot);
+                self.lower_init_at_addr(addr, &param.ty, arg)?;
+                temporaries.push((addr, param.ty.clone()));
+                let value = if self.mod_ctx.layouts.is_aggregate_type(&param.ty) || c_abi {
+                    self.as_ptr(addr)
+                } else {
+                    self.load_element(addr, &param.ty)
+                };
+                out.push(value);
+            } else if matches!(param.ty, Type::Slice(_)) {
                 if param.ownership == Ownership::Inout {
                     let addr = self.lower_by_ref(arg, param)?;
                     out.push(self.as_ptr(addr));
@@ -246,25 +270,23 @@ impl<'a> FnLowerCtx<'a> {
                 out.push(self.as_ptr(addr));
             } else {
                 let val = self.lower_coerced(arg, &param.ty)?;
-                if droppable {
-                    if !borrowed {
-                        self.consume(arg)?;
-                    } else if !self.is_projection_expr(arg)
-                        && !matches!(
-                            arg.kind,
-                            ExprKind::Var(_) | ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _)
-                        )
-                    {
-                        return Err(format!(
-                            "lower: E_DROP_TEMP: bind '{}' before borrowing it",
-                            arg.to_source()
-                        ));
-                    }
+                if droppable && !borrowed {
+                    self.consume(arg)?;
                 }
                 out.push(val);
             }
         }
-        Ok(out)
+        Ok(CallArgs {
+            values: out,
+            temporaries,
+        })
+    }
+
+    fn drop_arguments(&mut self, temporaries: Vec<(ValueId, Type)>) -> Result<(), String> {
+        for (addr, ty) in temporaries.into_iter().rev() {
+            self.emit_drop(addr, &ty)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn lower_user_call(
@@ -284,7 +306,10 @@ impl<'a> FnLowerCtx<'a> {
             .types
             .callee(call)
             .ok_or_else(|| format!("lower: missing signature for function '{}'", callee))?;
-        let ir_args = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
+        let CallArgs {
+            values: ir_args,
+            temporaries,
+        } = self.lower_args(callee, &decl.params, args, decl.is_extern_c)?;
         self.guard_model_index(call, decl, &ir_args)?;
 
         let (dst, dst_len) = match fn_ret_ty(&self.mod_ctx.layouts, decl)? {
@@ -310,6 +335,7 @@ impl<'a> FnLowerCtx<'a> {
             sret,
         });
         self.emit_line();
+        self.drop_arguments(temporaries)?;
         Ok((dst, dst_len))
     }
 
@@ -329,7 +355,10 @@ impl<'a> FnLowerCtx<'a> {
                 callee
             ));
         }
-        let ir_args = self.lower_args(callee, &decl.params, args, true)?;
+        let CallArgs {
+            values: ir_args,
+            temporaries,
+        } = self.lower_args(callee, &decl.params, args, true)?;
         let arg_tys: Vec<IrType> = ir_args.iter().map(|&v| self.val_type(v)).collect();
         let ret_ty = ir_type_of(&decl.ret_ty);
         let name = c_symbol(&decl.name).to_string();
@@ -354,6 +383,7 @@ impl<'a> FnLowerCtx<'a> {
             arg_tys,
             ret_ty,
         });
+        self.drop_arguments(temporaries)?;
         Ok(match dst {
             Some(v) => v,
             None => self.emit_const_int(0, IrType::Unit),

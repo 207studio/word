@@ -124,6 +124,19 @@ impl SurfaceResolver {
         ret_ty: &Type,
         crate_name: &str,
     ) -> Result<(), String> {
+        env.begin_statement();
+        if self.projected_write(
+            stmt,
+            &super::CallSite {
+                fn_ret_ty: ret_ty,
+                env,
+                bounds,
+                crate_name,
+                span: stmt.span,
+            },
+        )? {
+            return Ok(());
+        }
         self.normalize_vec_write(stmt, env, crate_name)?;
         match &mut stmt.kind {
             StmtKind::GhostLet {
@@ -154,7 +167,9 @@ impl SurfaceResolver {
                 ownership,
             } => {
                 let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
-                if *ownership == Ownership::View && matches!(value.kind, ExprKind::Index(..)) {
+                if matches!(ownership, Ownership::View | Ownership::Inout)
+                    && matches!(value.kind, ExprKind::Index(..))
+                {
                     self.resolve_receiver(
                         value,
                         *ownership,
@@ -178,6 +193,9 @@ impl SurfaceResolver {
                     require_tuple(resolved_ty.as_ref(), n, stmt.span)?;
                 }
                 self.bind_initializer(env, name, value, resolved_ty.clone());
+                if *ownership == Ownership::Inout {
+                    self.bind_index_loan(env, name, value);
+                }
                 if *ownership == Ownership::View
                     || matches!(&value.kind, ExprKind::Call {callee, ..} if self.fn_sigs.get(callee).is_some_and(|sig| sig.ret_mode == Ownership::View))
                 {
@@ -247,6 +265,7 @@ impl SurfaceResolver {
                 }
             }
             StmtKind::Assign { name, value } => {
+                env.use_alias(name)?;
                 let expected = known_ty(env, name).cloned();
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
@@ -255,6 +274,7 @@ impl SurfaceResolver {
                 fields,
                 value,
             } => {
+                env.use_alias(target)?;
                 let expected = self.lookup_field_chain_ty(known_ty(env, target), fields);
                 self.resolve_expr(value, expected.as_ref(), ret_ty, env, bounds, crate_name)?;
             }
@@ -357,6 +377,7 @@ impl SurfaceResolver {
         let len = body.len();
         for (i, stmt) in body.iter_mut().enumerate() {
             if i + 1 == len {
+                env.begin_statement();
                 if let StmtKind::Expr(e) = &mut stmt.kind {
                     self.resolve_expr(e, expected_val, ret_ty, env, bounds, crate_name)?;
                     continue;

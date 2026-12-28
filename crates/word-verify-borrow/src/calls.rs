@@ -124,9 +124,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 .values()
                 .chain(placement.exits.values())
                 .chain(placement.cells.values())
+                .chain(placement.fresh_cells.values())
                 .map(BTreeMap::len)
                 .sum::<usize>();
-            let projections = placement.uses.len() + placement.kills.len() + placement.cells.len();
+            let projections = placement.uses.len()
+                + placement.kills.len()
+                + placement.cells.len()
+                + placement.fresh_cells.len();
             let cost = inputs
                 .saturating_mul(projections + 1)
                 .saturating_add(outputs);
@@ -216,6 +220,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                             .map(|o| (o, key.clone(), got.clone())),
                     );
                 }
+            }
+            for ((fresh_id, key), slot) in &callee_out.fresh_cells {
+                let holder = self.ids.id(Source::Site(e.span, *fresh_id + 1));
+                let got = self.import(slot, &before, e.span);
+                cells.push((holder, key.clone(), got));
             }
             for (path, slot) in &callee_out.rets {
                 let got = self.import(slot, &before, e.span);

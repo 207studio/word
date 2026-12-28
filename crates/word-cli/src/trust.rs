@@ -118,6 +118,81 @@ pub struct Trust {
 }
 
 impl Trust {
+    pub fn encode_strict(&self) -> Option<Vec<u8>> {
+        if self.has_guards() || self.z3 || self.unverified_generic {
+            return None;
+        }
+        let mut bytes = [
+            self.raw_mem,
+            self.trusted_model,
+            self.ffi,
+            self.diverge,
+            self.stack_bound,
+        ]
+        .map(u8::from)
+        .to_vec();
+        for site in &self.traps.0 {
+            bytes.extend_from_slice(&site.file_id.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(site.line).ok()?.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(site.col).ok()?.to_le_bytes());
+            for name in &site.path {
+                if name.is_empty() || name.contains('\0') {
+                    return None;
+                }
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+            }
+            bytes.push(0);
+        }
+        Some(bytes)
+    }
+
+    pub fn decode_strict(bytes: &[u8]) -> Option<Self> {
+        let (flags, mut data) = bytes.split_first_chunk::<5>()?;
+        if flags.iter().any(|&flag| flag > 1) {
+            return None;
+        }
+        let [raw_mem, trusted_model, ffi, diverge, stack_bound] = flags.map(|flag| flag != 0);
+        let mut traps = TrapSites::default();
+        while !data.is_empty() {
+            let mut next = || {
+                let (n, rest) = data.split_first_chunk::<4>()?;
+                data = rest;
+                Some(u32::from_le_bytes(*n))
+            };
+            let file_id = next()?;
+            let line = next()? as usize;
+            let col = next()? as usize;
+            let mut path = Vec::new();
+            loop {
+                let end = data.iter().position(|&b| b == 0)?;
+                let name = std::str::from_utf8(&data[..end]).ok()?;
+                data = &data[end + 1..];
+                if name.is_empty() {
+                    break;
+                }
+                path.push(name.to_owned());
+            }
+            if !traps.0.insert(TrapSite {
+                path,
+                file_id,
+                line,
+                col,
+            }) {
+                return None;
+            }
+        }
+        Some(Self {
+            raw_mem,
+            trusted_model,
+            ffi,
+            diverge,
+            stack_bound,
+            traps,
+            ..Self::default()
+        })
+    }
+
     pub fn of_program(program: &ast::Program) -> Self {
         let report = audit_program_effects(program, &BTreeMap::new());
         let audited = report

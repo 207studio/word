@@ -290,6 +290,18 @@ impl<'a> UnitCx<'_, 'a> {
                 track: bodies
                     .values()
                     .any(|(f, _)| f.effects.iter().any(|e| e == "raw_mem")),
+                track_fresh_cells: bodies.values().any(|(f, _)| {
+                    let in_scope = if root.is_empty() {
+                        !self
+                            .cap_policy
+                            .sealed
+                            .get(&f.crate_name)
+                            .is_some_and(|s| s.contains("raw_mem"))
+                    } else {
+                        f.crate_name == root
+                    };
+                    in_scope && f.effects.iter().any(|e| e == "raw_mem")
+                }),
             },
             &bodies,
         )

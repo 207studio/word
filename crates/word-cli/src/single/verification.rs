@@ -1,0 +1,167 @@
+use std::path::Path;
+use std::time::Instant;
+
+use word_hash::{record, DomainHasher, DOMAIN_PROOF};
+use word_pkg::resolve::{selected_sources, single_file_graph};
+use word_pkg::WorkspaceGraph;
+
+use super::{
+    cache_root, check_file, check_std, dependencies, load, Failure, Request, Stats, Trust,
+};
+
+pub struct Verification {
+    pub report: Stats,
+    pub unverified: Vec<String>,
+    pub std_used: Option<String>,
+    pub parse_us: u128,
+    pub verify_us: u128,
+    pub trust: Trust,
+}
+
+fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_3");
+    hash.write_str(&graph.target);
+    hash.write_u64(graph.topo_order.len() as u64);
+    for name in &graph.topo_order {
+        let spec = &graph.crates[name];
+        if !spec.supports_target(&graph.target) || spec.pal.is_some() {
+            return None;
+        }
+        dependencies::hash_spec(&mut hash, graph, name)?;
+        hash.write_str(&spec.ident);
+        hash.write_bool(spec.entry.is_some());
+        if let Some(entry) = &spec.entry {
+            hash.write_bytes(entry.as_os_str().as_encoded_bytes());
+        }
+    }
+    Some(hash)
+}
+
+fn add_source(hash: &mut DomainHasher, path: &Path, text: &str) {
+    hash.write_bytes(path.as_os_str().as_encoded_bytes());
+    hash.write_str(text);
+}
+
+fn lookup(req: &Request, start: Instant) -> Option<Verification> {
+    let entry = Path::new(req.file);
+    if !entry.is_file() {
+        return None;
+    }
+    let text = crate::source::read(entry).ok()?;
+    let root = load::std_root(entry.parent()?, req.std_dir).ok()??;
+    if !load::uses_std(&text, &root) {
+        return None;
+    }
+    let graph = single_file_graph(entry, req.target, &root, &text).ok()?;
+    let mut hash = graph_inputs(&graph)?;
+    let mut paths = selected_sources(&graph).ok()?;
+    let main = paths.pop()?;
+    let canonical = entry.canonicalize().ok()?;
+    if main.canonicalize().ok()? != canonical {
+        return None;
+    }
+    for path in paths {
+        if path.canonicalize().ok()? == canonical {
+            return None;
+        }
+        add_source(&mut hash, &path, &std::fs::read_to_string(&path).ok()?);
+    }
+    add_source(&mut hash, &main, &text);
+    let parse_us = start.elapsed().as_micros();
+    let record = record::read(
+        &cache_root(true)?,
+        DOMAIN_PROOF,
+        &hash.finish_hex(),
+        b"verify",
+    )?;
+    let [proven_obligations, eliminated_bounds_checks, eliminated_div_checks] = record.counts;
+    let (count, flags) = record.payload.split_first_chunk::<4>()?;
+    let total_functions = u32::from_le_bytes(*count) as usize;
+    Some(Verification {
+        report: Stats {
+            total_functions,
+            cached_hits: total_functions,
+            proven_obligations,
+            eliminated_bounds_checks,
+            eliminated_div_checks,
+            ..Stats::default()
+        },
+        unverified: Vec::new(),
+        std_used: Some(root.to_str()?.to_owned()),
+        parse_us,
+        verify_us: start.elapsed().as_micros() - parse_us,
+        trust: Trust::decode_strict(flags)?,
+    })
+}
+
+fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<String> {
+    let mut hash = graph_inputs(&ws.graph)?;
+    for name in &ws.graph.topo_order {
+        for (id, path) in &ws.crates[name].source_files {
+            add_source(&mut hash, path, ws.source_map.snapshot(*id)?.text());
+        }
+    }
+    Some(hash.finish_hex())
+}
+
+impl Verification {
+    fn save(&self, key: &str) -> Option<()> {
+        let report = &self.report;
+        if !self.unverified.is_empty() || report.hir_fallbacks != 0 {
+            return None;
+        }
+        let mut payload = u32::try_from(report.total_functions)
+            .ok()?
+            .to_le_bytes()
+            .to_vec();
+        payload.extend(self.trust.encode_strict()?);
+        let counts = [
+            report.proven_obligations,
+            report.eliminated_bounds_checks,
+            report.eliminated_div_checks,
+        ];
+        record::write(
+            &cache_root(true)?,
+            DOMAIN_PROOF,
+            key,
+            b"verify",
+            counts,
+            &payload,
+        )
+        .ok()
+    }
+}
+
+pub fn verify(req: &Request) -> Result<Verification, Failure> {
+    let start = Instant::now();
+    let reusable = req.use_cache && req.proof.is_default();
+    if reusable {
+        if let Some(hit) = lookup(req, start) {
+            return Ok(hit);
+        }
+    }
+    let mut key = None;
+    let checked = match super::imports::load_input(req, None)? {
+        Some(loaded) => {
+            if reusable {
+                key = resolved_key(&loaded.ws);
+            }
+            check_std(req, loaded, start.elapsed().as_micros())?
+        }
+        None => check_file(req, None, start)?,
+    };
+    let result = Verification {
+        report: checked.report,
+        unverified: checked.unverified,
+        std_used: checked.std_used,
+        parse_us: checked.parse_us,
+        verify_us: checked.verify_us,
+        trust: checked
+            .trust
+            .with_proof(&req.proof, checked.unit.runtime_checks.len()),
+    };
+    if let Some(key) = key {
+        result.save(&key);
+    }
+    Ok(result)
+}

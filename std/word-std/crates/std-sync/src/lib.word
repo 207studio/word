@@ -2,21 +2,23 @@ use std_core::*;
 use std_collections::*;
 use std_alloc::*;
 
-pub opaque struct ScopedThread {
+pub opaque struct ScopedWorker {
     handle: Thread@Running
 }
 
-drop ScopedThread(self) eff { thread } {
+pub type ScopedThread = ScopedWorker;
+
+drop ScopedWorker(self) eff { thread } {
     let _ = thread.join(self.handle);
 }
 
-pub fn scoped_thread(own handle: Thread@Running) -> ScopedThread {
-    ret ScopedThread { handle: handle };
+pub fn scoped_thread(own handle: Thread@Running) -> ScopedWorker {
+    ret ScopedWorker { handle: handle };
 }
 
-pub fn scoped_join(own worker: ScopedThread) eff { thread } {}
+pub fn scoped_join(own worker: ScopedWorker) eff { thread } {}
 
-pub fn scoped_join_value(own worker: ScopedThread) -> i64 eff { thread } {
+pub fn scoped_join_value(own worker: ScopedWorker) -> i64 eff { thread } {
     ret thread.wait(worker.handle);
 }
 
@@ -169,7 +171,7 @@ pub opaque struct WorkerReceiver<T> {
 
 pub opaque struct WorkerPool<T> {
     queue: WorkerReceiver<T>,
-    workers: Vec<ScopedThread>
+    workers: Vec<ScopedWorker>
 }
 model worker_count: i64 = workers.len
 
@@ -193,7 +195,7 @@ pub fn worker_pool<T>(capacity: i64) -> WorkerPool<T>
         ready: ready,
         space: mutex_new(0)
     };
-    let workers: Vec<ScopedThread> = vec_new();
+    let workers: Vec<ScopedWorker> = vec_new();
     ret WorkerPool { queue: receiver, workers: workers };
 }
 

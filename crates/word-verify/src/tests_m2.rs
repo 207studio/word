@@ -38,6 +38,120 @@ fn assert_rejects(src: &str, code: &str) {
     );
 }
 
+const KEY_INTERFACES: &str = "
+    iface Hash { fn hash(view self) -> i64 ens key_determined(self, ret) eff { mem }; }
+    iface Eq { fn eq(view self, view rhs:Self) -> bool ens ret == same_key(self, rhs) eff { mem }; }
+";
+
+#[test]
+fn key_laws_payload_enum() {
+    let src = format!(
+        "{KEY_INTERFACES}{}",
+        r#"
+        enum Key { Empty, Number(i64) }
+        impl Hash for Key {
+            fn hash(view self) -> i64 {
+                match self {
+                    Key::Empty => { ret 0; }
+                    Key::Number(x) => { ret x; }
+                }
+            }
+        }
+        impl Eq for Key {
+            fn eq(view self, view rhs: Key) -> bool {
+                match self {
+                    Key::Empty => { ret rhs == Key::Empty; }
+                    Key::Number(x) => {
+                        match rhs {
+                            Key::Empty => { ret false; }
+                            Key::Number(y) => { ret x == y; }
+                        }
+                    }
+                }
+            }
+        }
+    "#
+    );
+    assert_ok(&src);
+    assert_rejects(&src.replace("x == y", "true"), "E_POSTCOND_FAIL");
+}
+
+#[test]
+fn key_laws_scalar_projection() {
+    let src = format!(
+        "{KEY_INTERFACES}{}",
+        r#"
+        struct Key { id:i64, extra:i64 }
+        model key identity:i64 = id
+        impl Hash for Key {
+            fn hash(view self) -> i64 {
+                let h:i64 = self.id;
+                for i in 0..8 { h = wrapping_mul(h ^ i, 31); }
+                ret h;
+            }
+        }
+        impl Eq for Key {
+            fn eq(view self, view rhs: Key) -> bool { ret self.id == rhs.id; }
+        }
+        fn use_key(view a:Key, view b:Key) req a.id == b.id {
+            ghost let m:Map<Key,i64> = map_put(map_empty(), a, 9);
+            assert(map_get(m, b) == 9);
+        }
+    "#
+    );
+    assert_ok(&src);
+    assert_rejects(
+        &src.replace("h ^ i", "h ^ self.extra"),
+        "E_IFACE_LISKOV_ENS",
+    );
+    assert_rejects(&src.replace("rhs.id", "rhs.extra"), "E_POSTCOND_FAIL");
+}
+
+#[test]
+fn key_laws_sequence_field() {
+    let src = format!(
+        "{KEY_INTERFACES}{}",
+        r#"
+        opaque struct Bag { data:Slice<i64>, capacity:i64 }
+        model items:Seq<i64> = seq_view(data)
+        struct Key { values:Bag, tag:i64 }
+        impl Hash for Key {
+            fn hash(view self) -> i64 eff { mem } {
+                let h:i64 = self.tag;
+                for i in 0..self.values.data.len {
+                    h = wrapping_mul(h ^ self.values.data[i], 31);
+                }
+                ret h;
+            }
+        }
+        impl Eq for Key {
+            fn eq(view self, view rhs: Key) -> bool eff { mem } {
+                if self.tag != rhs.tag { ret false; }
+                let n = self.values.data.len;
+                if n != rhs.values.data.len { ret false; }
+                let i:i64 = 0;
+                while i < n
+                    inv forall j in 0..i => seq_get(self.values.items,j) == seq_get(rhs.values.items,j)
+                {
+                    if self.values.data[i] != rhs.values.data[i] { ret false; }
+                    i = i + 1;
+                }
+                ret true;
+            }
+        }
+    "#
+    );
+    assert_ok(&src);
+    assert_rejects(
+        &src.replace("h ^ self.values.data[i]", "h ^ self.values.capacity"),
+        "E_IFACE_LISKOV_ENS",
+    );
+    assert_rejects(
+        &src.replace("self.tag != rhs.tag", "false"),
+        "E_POSTCOND_FAIL",
+    );
+}
+
 #[test]
 fn m2a_implies_and_iff_in_contracts_and_match_no_conflict() {
     assert_ok(

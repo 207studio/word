@@ -328,6 +328,7 @@ pub struct Context<'t, 'a> {
     pub element_sweeps: &'t BTreeSet<String>,
     pub explicit: &'t BTreeMap<String, BTreeSet<usize>>,
     pub track: bool,
+    pub track_fresh_cells: bool,
 }
 
 #[derive(Default)]
@@ -632,7 +633,27 @@ impl<'t, 'a> Flow<'t, 'a> {
             .project(prov, holder, &self.st.freed, sweep)
             .remove("")
             .unwrap_or_default();
-        self.read_cells(slot, inside, sweep)
+        if !self.cx.track_fresh_cells || inside.starts_with('[') {
+            return self.read_cells(slot, inside, sweep);
+        }
+        let elem = format!("{ANY_INDEX}{inside}");
+        let mut out = Paths::new();
+        for o in slot.into_keys() {
+            if let Some(cell) = self.st.cells.get(&o).cloned() {
+                let got = self.project(&cell, &elem, sweep);
+                embed(&mut out, "", &got);
+                if inside.is_empty() {
+                    if let Some(root) = cell.get("") {
+                        embed(&mut out, "", &single_slot(root.clone()));
+                    }
+                }
+            } else {
+                let cell = content(&mut self.ids, o);
+                let got = self.project(&cell, inside, sweep);
+                embed(&mut out, "", &got);
+            }
+        }
+        out
     }
 
     fn read_cells(&mut self, slot: Slot, path: &str, sweep: Mask) -> Paths {
@@ -1412,12 +1433,25 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let Some(decl) = table.enum_decl(&self.crate_name, n) else {
                     return;
                 };
+                let mut payloads = BTreeMap::<_, Vec<_>>::new();
+                for variant in &decl.variants {
+                    payloads
+                        .entry(variant.payload.as_ref())
+                        .or_default()
+                        .push(variant.name.as_str());
+                }
                 let entry = self.st.clone();
                 let mut exits = None::<State>;
-                for variant in &decl.variants {
+                for (payload, variants) in payloads {
                     self.st = entry.clone();
-                    if let Some(ty) = &variant.payload {
-                        self.drop_at(0, &format!("?{}", variant.name), ty, span, "the payload");
+                    if let Some(ty) = payload {
+                        self.drop_at(
+                            0,
+                            &format!("?{}", variants.join(",")),
+                            ty,
+                            span,
+                            "the payload",
+                        );
                     }
                     exits = Some(match exits {
                         Some(prev) => prev.merge(std::mem::take(&mut self.st), &mut self.ids),
@@ -1596,7 +1630,12 @@ fn analyze_with(
         flow.leave(Val::default(), f.span);
     }
     flow.report.exhausted = work.exhausted();
-    flow.finish(&f.params, f.ret_ty.is_numeric())
+    let allow_deref = if flow.cx.track_fresh_cells {
+        f.ret_ownership != Ownership::Inout && !flow.needs_drop(Some(&f.ret_ty))
+    } else {
+        f.ret_ty.is_numeric()
+    };
+    flow.finish(&f.params, allow_deref)
 }
 
 pub const RECURSIVE_ROUND_WORK: usize = 65_536;

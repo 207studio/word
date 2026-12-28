@@ -179,9 +179,10 @@ pub fn diag_to_json(d: &Diagnostic) -> String {
         }
     };
     format!(
-        r#"{{"schema": "word.diagnostic.v3", "code": {}, "cause": {}, "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": {}, "counterexample": {}, "known": {}, "missing": {}, "fix_hint": {}, "trust_assumptions": [], "edits": {}}}"#,
+        r#"{{"schema": "word.diagnostic.v3", "code": {}, "cause": {}, "classification": {}, "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": {}, "counterexample": {}, "known": {}, "missing": {}, "fix_hint": {}, "trust_assumptions": [], "edits": {}}}"#,
         json_str(d.code),
         json_str(d.cause.as_str()),
+        json_str(d.classification()),
         nonempty(&d.crate_name),
         nonempty(relative_file(&d.file)),
         d.line,
@@ -283,7 +284,7 @@ impl<'a> Issue<'a> {
 
     pub fn fields(&self) -> String {
         format!(
-            r#""schema": "word.diagnostic.v3", "code": {}, "cause": "semantic", "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": null, "counterexample": null, "known": [], "missing": null, "fix_hint": {}, "trust_assumptions": [], "edits": {}"#,
+            r#""schema": "word.diagnostic.v3", "code": {}, "cause": "semantic", "classification": "semantic", "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": null, "counterexample": null, "known": [], "missing": null, "fix_hint": {}, "trust_assumptions": [], "edits": {}"#,
             json_str(diagnostic_code(self.code, self.message)),
             json_opt_str(self.crate_name),
             json_opt_str(self.file.map(relative_file)),

@@ -1461,27 +1461,7 @@ fn sort_run<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T
         if rises == 0 { ret true; }
     }
     if n >= 2048 { ret sparse_sort(xs, compare); }
-    let budget = n;
-    let end = 1;
-    while end < n
-        inv 1 <= end && end <= n && n == xs.len && capacity == xs.capacity && budget >= 0
-        inv perm(xs, before)
-        dec n - end
-    {
-        let j = end;
-        while j > 0 && compare(rawbuf_at(xs, j - 1), rawbuf_at(xs, j)) == Ordering::Greater
-            inv 0 <= j && j <= end && end < n && n == xs.len && capacity == xs.capacity && budget >= 0
-            inv perm(xs, before)
-            dec j
-        {
-            if budget == 0 { ret false; }
-            rawbuf_swap(xs, j - 1, j);
-            budget = budget - 1;
-            j = j - 1;
-        }
-        end = end + 1;
-    }
-    ret true;
+    ret try_insertion(xs, 0, n, n, compare);
 }
 
 fn sort_sift<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T>, lo: i64, start: i64, end: i64, view compare: F)
@@ -1569,7 +1549,7 @@ fn sort_pivot<T, F: Fn(view T, view T) -> Ordering eff { mem }>(view xs: RawBuf<
     ret sort_median(xs, a, b, c, compare);
 }
 
-fn sort_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T>, lo: i64, hi: i64, view compare: F)
+fn try_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T>, lo: i64, hi: i64, budget: i64, view compare: F) -> bool
     req 0 <= lo && lo + 1 < hi && hi <= xs.len
     ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
     ens perm(xs, old(xs))
@@ -1578,6 +1558,7 @@ fn sort_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Ra
     ghost let before: Seq<T> = seq_view(xs);
     let n = xs.init;
     let capacity = xs.cap;
+    let left = budget;
     let end = lo + 1;
     while end < hi
         inv lo < end && end <= hi && hi <= n && n == xs.len && capacity == xs.capacity
@@ -1590,11 +1571,24 @@ fn sort_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: Ra
             inv perm(xs, before)
             dec j - lo
         {
+            if left <= 0 { ret false; }
+            left = left - 1;
             rawbuf_swap(xs, j - 1, j);
             j = j - 1;
         }
         end = end + 1;
     }
+    ret true;
+}
+
+fn sort_insertion<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T>, lo: i64, hi: i64, view compare: F)
+    req 0 <= lo && lo <= hi && hi <= xs.len && hi - lo <= SORT_INSERTION
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    if hi - lo <= 1 { ret; }
+    let complete = try_insertion(xs, lo, hi, SORT_INSERTION * SORT_INSERTION, compare);
 }
 
 fn sort_split<T, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs: RawBuf<T>, lo: i64, hi: i64, depth: i64, view compare: F) -> SortSplit
@@ -1876,6 +1870,56 @@ fn number_intro<T: Copy, F: Fn(view T, view T) -> Ordering eff { mem }>(inout xs
     }
 }
 
+fn ordered_prefix(view xs: RawBuf<i64>) -> i64
+    req xs.len > 1
+    ens 1 <= ret && ret <= xs.len
+    eff { mem }
+{
+    let n = xs.init;
+    for i in 1..n {
+        if rawbuf_get(xs, i - 1) > rawbuf_get(xs, i) { ret i; }
+    }
+    ret n;
+}
+
+fn prepare_i64_sort(inout xs: RawBuf<i64>)
+    ens xs.len == old(xs.len) && xs.capacity == old(xs.capacity)
+    ens perm(xs, old(xs))
+    eff { mem }
+{
+    ghost let before: Seq<i64> = seq_view(xs);
+    let n = xs.init;
+    let capacity = xs.cap;
+    if n <= SORT_INSERTION { ret; }
+    let prefix = ordered_prefix(xs);
+    let width = n - prefix;
+    if width > SORT_INSERTION {
+        number_intro(xs, cmp_i64);
+        ret;
+    }
+    let end = prefix;
+    sort_insertion(xs, end, n, cmp_i64);
+    while width > 0 && end > 0
+        inv 0 <= end && 0 <= width && width <= SORT_INSERTION && end + width <= n && n == xs.len && capacity == xs.capacity
+        inv perm(xs, before)
+        dec width
+    {
+        let pivot = rawbuf_get(xs, end + width - 1);
+        let j = end;
+        while j > 0 && rawbuf_get(xs, j - 1) > pivot
+            inv 0 <= j && j <= end && 1 <= width && end + width <= n && n == xs.len && capacity == xs.capacity
+            inv perm(xs, before)
+            dec j
+        {
+            rawbuf_swap(xs, j - 1, j - 1 + width);
+            j = j - 1;
+        }
+        sort_insertion(xs, j, j + width, cmp_i64);
+        end = j;
+        width = width - 1;
+    }
+}
+
 impl Vec<i64> {
     pub fn sort(inout self)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
@@ -1886,7 +1930,7 @@ impl Vec<i64> {
         ghost let before: Seq<i64> = seq_view(self);
         let n = self.buf.init;
         let capacity = self.buf.cap;
-        number_intro(self.buf, cmp_i64);
+        prepare_i64_sort(self.buf);
         let end = 0;
         while end < n
             inv 0 <= end && end <= n && n == self.len && capacity == self.cap

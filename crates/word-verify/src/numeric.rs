@@ -93,15 +93,15 @@ fn bounds_of(ty: &Type) -> (i128, i128) {
         .unwrap_or((i64::MIN as i128, i64::MAX as i128))
 }
 
-/// Replaces a term the path conditions fix to one value, so `let k = 8; n * k` stays linear.
+pub(crate) fn fixed_int(st: &VerifyState, value: &LinExpr) -> Option<i128> {
+    value.as_const().or_else(|| {
+        let (lo, hi) = extract_lin_bounds(&st.path_conds, value)?;
+        (lo == hi).then_some(lo)
+    })
+}
+
 pub(crate) fn pinned(st: &VerifyState, value: LinExpr) -> LinExpr {
-    if value.as_const().is_some() {
-        return value;
-    }
-    match extract_lin_bounds(&st.path_conds, &value) {
-        Some((lo, hi)) if lo == hi => LinExpr::constant(lo),
-        _ => value,
-    }
+    fixed_int(st, &value).map_or(value, LinExpr::constant)
 }
 
 fn within(c: i128, ty: &Type) -> bool {

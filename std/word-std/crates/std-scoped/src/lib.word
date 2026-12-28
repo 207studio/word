@@ -16,7 +16,7 @@ pub opaque struct ReturnSlot<T> {
 }
 
 pub opaque struct ScopedThread<T> {
-    worker: std_sync::ScopedThread,
+    worker: std_sync::ScopedWorker,
     result: ReturnSlot<T>
 }
 

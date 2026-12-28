@@ -71,6 +71,12 @@ pub struct FnSummary {
 }
 
 impl FnSummary {
+    pub fn may_release(&self, index: usize) -> bool {
+        self.frees_params.contains(&index)
+            || self.memory.frees.contains(&index)
+            || self.opaque_inputs.contains(&index)
+    }
+
     pub fn returns_disjoint_fields(&self, index: usize) -> bool {
         if self.opaque_inputs.contains(&index) || self.memory.frees.contains(&index) {
             return false;
@@ -324,6 +330,13 @@ pub struct SummaryStore {
 }
 
 impl SummaryStore {
+    pub fn drop_summary(&self, crate_name: &str, type_name: &str) -> Option<&FnSummary> {
+        let key = drop_node_key(&canonical_key(crate_name, type_name));
+        self.by_key
+            .get(&key)
+            .or_else(|| self.by_key.get(&drop_node_key(type_name)))
+    }
+
     pub fn get_for_callee(&self, caller_crate: &str, callee: &str) -> Option<&FnSummary> {
         if !callee.contains("::") && !caller_crate.is_empty() {
             let same = format!("{}::{}", caller_crate, callee);

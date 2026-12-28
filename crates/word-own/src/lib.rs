@@ -1276,7 +1276,23 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Ownership::Own | Ownership::Copy if move_only => Use::Move,
                 Ownership::Own | Ownership::Copy => Use::Read,
             };
-            let v = self.value(arg, mode);
+            let temporary =
+                p.ownership == Ownership::View && !is_place(arg) && !self.is_borrow_call(arg);
+            let mut v = self.value(arg, if temporary { Use::Move } else { mode });
+            if temporary && self.needs_drop(v.ty.as_ref()) {
+                self.record_drop(v.ty.as_ref(), &arg.span);
+                v.from_drop = true;
+                if sig.projection != Ownership::Copy || self.contains_slice(Some(sig.ret_ty)) {
+                    self.diag(
+                        "E_STACK_ESCAPE",
+                        &arg.span,
+                        format!(
+                            "a borrow returned by `{callee}` could outlive its temporary argument"
+                        ),
+                        "bind the owner before borrowing it",
+                    );
+                }
+            }
             if sinks.iter().any(|sink| *sink != i) && self.contains_slice(v.ty.as_ref()) {
                 self.retain_sources(arg);
             }
@@ -1794,10 +1810,35 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             _ => (None, HashMap::new()),
         };
+        let payload_type = |arm: &MatchArm| {
+            let variant = arm.pattern.as_ref().and_then(|p| match &p.kind {
+                ExprKind::EnumVariant { variant, .. } => Some(variant.clone()),
+                _ => None,
+            });
+            enum_decl.and_then(|d| {
+                d.variants
+                    .iter()
+                    .find(|v| Some(&v.name) == variant.as_ref())
+                    .and_then(|v| v.payload.as_ref())
+                    .map(|p| {
+                        if enum_subst.is_empty() {
+                            p.clone()
+                        } else {
+                            subst_ty_own(p, &enum_subst)
+                        }
+                    })
+            })
+        };
         let custom_drop = matches!(
             peek.ty.as_ref(),
             Some(Type::Enum(n) | Type::Generic { name: n, .. }) if self.table.info.decl(n).is_some()
         );
+        let inspect = (is_place(scrutinee) || self.is_borrow_call(scrutinee))
+            && enum_decl.is_some()
+            && arms.iter().all(|arm| {
+                arm.binding.is_none()
+                    || (!custom_drop && !self.move_only(payload_type(arm).as_ref()))
+            });
         let match_view = self.move_only(peek.ty.as_ref())
             && !custom_drop
             && place_path(scrutinee).is_some_and(|p| self.var(&p[0]).is_some_and(|v| v.view))
@@ -1807,7 +1848,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     .all(|v| !v.payload.as_ref().is_some_and(Type::is_linear))
             });
         let borrowed_payload = inout || on_self || match_view || custom_drop;
-        if !inout && !on_self && !match_view && droppable {
+        if !inout && !on_self && !match_view && !inspect && droppable {
             if self.is_borrow_call(scrutinee) {
                 self.diag(
                     "E_STACK_ESCAPE",
@@ -1825,7 +1866,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 );
             }
         }
-        let owned_place = !inout
+        let owned_place = !inspect
+            && !inout
             && !on_self
             && !match_view
             && is_place(scrutinee)
@@ -1862,23 +1904,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             self.scopes.push(Vec::new());
-            let variant = arm.pattern.as_ref().and_then(|p| match &p.kind {
-                ExprKind::EnumVariant { variant, .. } => Some(variant.clone()),
-                _ => None,
-            });
-            let payload = enum_decl.and_then(|d| {
-                d.variants
-                    .iter()
-                    .find(|v| Some(&v.name) == variant.as_ref())
-                    .and_then(|v| v.payload.as_ref())
-                    .map(|p| {
-                        if enum_subst.is_empty() {
-                            p.clone()
-                        } else {
-                            subst_ty_own(p, &enum_subst)
-                        }
-                    })
-            });
+            let payload = payload_type(arm);
             if let Some(b) = &arm.binding {
                 let own = if inout {
                     Ownership::Inout
@@ -1901,7 +1927,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let payload = self.scopes.last_mut().unwrap().last_mut().unwrap();
                 payload.match_access = match_access.clone();
                 payload.lifetime.implicit = inout;
-            } else if droppable && !borrowed_payload {
+            } else if droppable && !borrowed_payload && !inspect {
                 if arm.pattern.is_none() && !owned_place {
                     let all: Vec<Type> = enum_decl
                         .map(|d| {

@@ -2,7 +2,6 @@ use super::{counts_valid, digest, header, read, sha256_bytes, write, ProofSource
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 const VERSION: &[u8] = b"WORD_BATCH_3";
 const ENTRY: usize = 64 + 32 + 3 * 4 + 4;
@@ -57,7 +56,6 @@ pub struct Batch {
     key: String,
     entries: Index,
     dirty: bool,
-    fallback: OnceLock<Index>,
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -107,7 +105,6 @@ impl Batch {
             key,
             entries,
             dirty: false,
-            fallback: OnceLock::new(),
         })
     }
 
@@ -213,7 +210,11 @@ impl Store {
         Self {
             root: root.into(),
             domain,
-            batch: Batch::open(root, domain, scope, count),
+            batch: if domain == super::DOMAIN_PROOF {
+                None
+            } else {
+                Batch::open(root, domain, scope, count)
+            },
             fallback: None,
         }
     }
@@ -227,16 +228,7 @@ impl Store {
 
     pub fn get(&self, key: &str, dependencies: &[u8]) -> Option<Record> {
         match &self.batch {
-            Some(batch) => batch.get(key, dependencies).or_else(|| {
-                let source = self.fallback.as_ref()?;
-                let entries = batch.fallback.get_or_init(|| {
-                    source
-                        .read(&batch.key, VERSION)
-                        .and_then(|record| unpack(self.domain, &record.payload))
-                        .unwrap_or_default()
-                });
-                Batch::lookup(entries, key, dependencies)
-            }),
+            Some(batch) => batch.get(key, dependencies),
             None => read(&self.root, self.domain, key, dependencies)
                 .or_else(|| self.fallback.as_ref()?.read(key, dependencies)),
         }

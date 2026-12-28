@@ -5,7 +5,7 @@ use crate::state::{single_var, ExprInfo, KeySource, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
 use std::collections::BTreeMap;
-use word_ast::{BinOp, Expr, ExprKind, ModelField, Type};
+use word_ast::{BinOp, CollectionKind, Expr, ExprKind, ModelField, Type};
 use word_smt::{Formula, LinExpr};
 use word_verify_logic::float::Width;
 
@@ -43,7 +43,38 @@ impl UnitCx<'_, '_> {
             return None;
         };
         let decl = self.types.struct_decl(krate, name)?;
-        decl.models.iter().find(|m| m.is_key)
+        decl.models
+            .iter()
+            .find(|m| m.is_key && m.ty.collection_kind() == Some(CollectionKind::Vector))
+    }
+
+    pub(crate) fn key_projection(&self, krate: &str, ty: &Type) -> Option<&ModelField> {
+        let (Type::Struct(name) | Type::Generic { name, .. }) = ty else {
+            return None;
+        };
+        let decl = self.types.struct_decl(krate, name)?;
+        decl.models.iter().find(|m| m.is_key).or_else(|| {
+            if !decl.is_opaque || decl.collection_kind() != Some(CollectionKind::Vector) {
+                return None;
+            }
+            decl.models
+                .iter()
+                .find(|m| !m.is_ghost && m.ty.collection_kind() == Some(CollectionKind::Vector))
+        })
+    }
+
+    pub(super) fn scalar_key(
+        &self,
+        e: &Expr,
+        ty: &Type,
+        field: &ModelField,
+        st: &VerifyState,
+        subst: &Subst,
+    ) -> Option<LinExpr> {
+        let (_, projected) =
+            self.contracts()
+                .expand_model_chain(&st.crate_name, ty, e, &[&field.name], 0)?;
+        self.expr_to_lin(&projected, st, subst)
     }
 
     pub(crate) fn same_key(
@@ -54,9 +85,14 @@ impl UnitCx<'_, '_> {
         subst: &Subst,
     ) -> Option<Formula> {
         let ty = self.place_type(st, a).or_else(|| self.place_type(st, b))?;
-        if self.key_model(&st.crate_name, &ty).is_some()
-            || matches!(ty, Type::Slice(_) | Type::Array(..))
-        {
+        if let Some(model) = self.key_projection(&st.crate_name, &ty) {
+            if model.ty.collection_kind().is_none() {
+                let project = |e| self.scalar_key(e, &ty, model, st, subst);
+                return Some(Formula::eq(project(a)?, project(b)?));
+            }
+            return self.sequence_equality(a, b, st, subst);
+        }
+        if matches!(ty, Type::Slice(_) | Type::Array(..)) {
             return self.sequence_equality(a, b, st, subst);
         }
         if matches!(ty, Type::TypeParam(_)) {

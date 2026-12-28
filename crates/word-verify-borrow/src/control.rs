@@ -212,9 +212,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 _ => None,
             };
             let field = format!("?{}", variant.as_deref().unwrap_or_default());
-            if let (Some(matched), Some(decl), Some((root, path))) = (&variant, decl, &location) {
+            if let (Some(decl), Some((root, path))) = (decl, &location) {
                 for other in &decl.variants {
-                    if &other.name != matched && other.payload.is_some() {
+                    let excluded = match &variant {
+                        Some(matched) => &other.name != matched,
+                        None => arm.pattern.is_none() && variants.contains(&other.name),
+                    };
+                    if excluded && other.payload.is_some() {
                         let inactive = format!("{path}?{}", other.name);
                         if is_exact(&inactive) {
                             write(&mut self.st.var(*root).prov, &inactive, &Paths::new(), true);
@@ -788,7 +792,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             let from = match self.ids.entry(*o) {
                 _ if *o == ZERO => Outside::Zero,
                 Some((i, path))
-                    if is_exact(&portable(path))
+                    if (is_exact(&portable(path))
+                        || (self.cx.track_fresh_cells
+                            && allow_deref
+                            && segments(path).contains(&"*")))
                         && (allow_deref || !segments(path).contains(&"*")) =>
                 {
                     Outside::Entry(i, portable(path))
@@ -806,42 +813,20 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn finish(
         mut self,
         params: &[Param],
-        scalar_ret: bool,
+        allow_deref: bool,
     ) -> (BorrowReport, Placement, BTreeSet<String>) {
         let mut fresh = BTreeMap::new();
         if let Some(exit) = self.exit.take() {
             self.export_counts(&exit.st.credits);
             for (k, slot) in &exit.ret {
-                let slot = self.outside(slot, &mut fresh, scalar_ret && k.is_empty());
+                let slot = self.outside(
+                    slot,
+                    &mut fresh,
+                    allow_deref && (self.cx.track_fresh_cells || k.is_empty()),
+                );
                 if !slot.is_empty() {
                     let into = self.out.rets.entry(portable(k)).or_default();
                     slot.into_iter()
-                        .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
-                }
-            }
-            for (o, held) in exit.st.cells.iter() {
-                let Some((i, path)) = self
-                    .ids
-                    .entry(*o)
-                    .filter(|(_, p)| !segments(p).contains(&"*"))
-                else {
-                    continue;
-                };
-                let path = portable(path);
-                for (k, slot) in held.iter().filter(|(k, _)| !k.is_empty()) {
-                    let key = portable(k);
-                    let mut out = self.outside(slot, &mut BTreeMap::new(), false);
-                    out.retain(|o, _| !matches!(o, Outside::Fresh(_)));
-                    if out.is_empty() && !is_exact(&key) {
-                        continue;
-                    }
-                    let key = if self.out.cells.len() < CELL_LIMIT {
-                        key
-                    } else {
-                        ANY_INDEX.to_string()
-                    };
-                    let into = self.out.cells.entry((i, path.clone(), key)).or_default();
-                    out.into_iter()
                         .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
                 }
             }
@@ -857,6 +842,61 @@ impl<'t, 'a> Flow<'t, 'a> {
                         let into = self.out.exits.entry((i, path)).or_default();
                         out.into_iter()
                             .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                    }
+                }
+            }
+            for (o, held) in exit.st.cells.iter() {
+                if let Some((i, path)) = self
+                    .ids
+                    .entry(*o)
+                    .filter(|(_, p)| !segments(p).contains(&"*"))
+                {
+                    let path = portable(path);
+                    for (k, slot) in held.iter().filter(|(k, _)| !k.is_empty()) {
+                        let key = portable(k);
+                        let mut out = self.outside(slot, &mut BTreeMap::new(), false);
+                        out.retain(|o, _| !matches!(o, Outside::Fresh(_)));
+                        if out.is_empty() && !is_exact(&key) {
+                            continue;
+                        }
+                        let key = if self.out.cells.len() < CELL_LIMIT {
+                            key
+                        } else {
+                            ANY_INDEX.to_string()
+                        };
+                        let into = self.out.cells.entry((i, path.clone(), key)).or_default();
+                        out.into_iter()
+                            .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                    }
+                } else if self.cx.track_fresh_cells {
+                    if let Some(&fresh_id) = fresh.get(o) {
+                        for (k, slot) in held.iter() {
+                            let key = if k.is_empty() {
+                                ANY_INDEX.to_string()
+                            } else {
+                                portable(k)
+                            };
+                            let mut out = self.outside(slot, &mut BTreeMap::new(), false);
+                            out.retain(|o, _| match o {
+                                Outside::Entry(idx, _) => params.get(*idx).is_some_and(|p| {
+                                    holds_pointer(Some(&p.ty))
+                                        && !self.needs_drop(Some(&p.ty))
+                                        && !self.contains_slice(&p.ty)
+                                }),
+                                _ => false,
+                            });
+                            if out.is_empty() {
+                                continue;
+                            }
+                            let key = if self.out.fresh_cells.len() < 8 {
+                                key
+                            } else {
+                                ANY_INDEX.to_string()
+                            };
+                            let into = self.out.fresh_cells.entry((fresh_id, key)).or_default();
+                            out.into_iter()
+                                .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
+                        }
                     }
                 }
             }

@@ -90,7 +90,7 @@ pub(super) fn resolve(
             sources,
             "use a literal with {}, {{ or }} and one i64, f32, f64 or Slice<u8> per placeholder",
         ),
-        None => PkgError::new(PkgErrorCode::UnresolvedSymbol, message).with_crate(owner),
+        None => super::errors::surface_error(message, owner, sources),
     })
 }
 

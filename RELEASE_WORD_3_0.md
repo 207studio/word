@@ -6,7 +6,7 @@ This document is an honest, evidence-backed release audit of **WORD 3.0** (`word
 
 | Property | Observed Value |
 |---|---|
-| Compiler binary (`release/wordc`) SHA-256 | `bb2591d9f421d87e1effe2f109651ebebd633cfd1bab3dbc2b081ad57427d154` |
+| Compiler binary (`release/wordc`) SHA-256 | `8ba6da1e2ff581e18517e451a67e82ce113558abaab35adb9c6ea39bcc3371fb` |
 | Rust workspace | 26 crates, acyclic dependency DAG, **0 external Rust crate dependencies** |
 | Native backends | Self-contained ELF x86_64/ARM64, Mach-O ARM64, PE64 x86_64, WASM32, bare-metal x64 (no LLVM, no C transpiler) |
 | Production stdlib matchers in `crates/word-verify*` | **0** across 109 production Rust files (`bench/wave_b1/matchers.py`: `crate=0, qualified=0, function=0, type=0`) |
@@ -95,9 +95,26 @@ Lexer, recursive-descent parser, `Box<Expr>`/`Vec<Expr>` AST with `dec e` struct
   - All **25 / 25** standalone `bench/word3_metrics.py` suites (including 8-target `library-targets`, `cache-matrix`, `ir-equivalence`, `dead-runtime`, `size-ledger`, and `pal-*`).
   - Independent Clean-Slate 6-Gate Verifications (`VERDICT: PASS`) on frozen read-only snapshots across Wave A-Seal, Wave B1, Wave B2 + Seal + Hardening (v4 + v6), and Stage 12.
 
-## 6. Known Limitations & WORD 3.1 Roadmap
+## 6. Stage 12-Seal Hardening Addendum (3-Model Cold Eval + AI-Agent-First)
 
-1. **Cold `--no-cache` stdlib verification latency**: Without a seeded `<std_root>/.wordcache`, verifying all reachable functions in `std/word-std` takes ~25 s (57 s for the full 11-crate workspace). Seeding once via `wordc ws verify --seed-std-cache std/word-std` cuts cold user builds to **1.23 s**, and WORD 3.1 will ship pre-seeded release artifacts alongside compiler releases.
-2. **Native codegen vs LLVM `-O2` on heavy allocation/string loops**: On the 50k JSONL+HashMap CLI, WORD's custom self-contained backend (24.90 ms, 65 KB binary, 1.80 MiB RSS) is ~2× slower than Blood's LLVM `-O2` build (12.38 ms, 229 KB binary, 4.55 MiB RSS). WORD 3.1 targets loop-invariant code motion, register allocation improvements, and SIMD byte scanning in `std-json` to close this gap without adopting LLVM.
-3. **Contract & generic ergonomics**: Direct `same_value` on `Option<String>` still requires `match`; `std-scoped` typed result-slot pairing remains a documented caller discipline (`std/word-std/README.md`); `async` functions and dynamic `dyn` trait dispatch are not yet supported.
-4. **Cross-platform UI, debug info & self-hosting**: Full macOS Metal / Web Canvas2D PAL ABI v1 widget polish, DWARF v4 struct/enum local-variable debug info, and expanding the self-hosted compiler subset are scheduled for WORD 3.1.
+All findings from the independent 3-model cold evaluation (`GPT-6.3 Astra`, `Claude Opus 5.6`, `Claude Mythos 5.2`) on `c59abf1` were resolved and verified on top of Stage 12:
+
+- **Guarantee Statement**: WORD 3.0 delivers **0 violations of proved specifications & memory/arithmetic safety under disclosed trust assumptions** (`trust_assumptions` ledger printed in both CLI banners and `--format=agent` JSON).
+- **[P0] Linear-per-arm synthesized recursive enum `drop` verification**: Eliminated cross-arm budget explosion on recursive `Box<Expr>` AST enums and attributed diagnostics to the enum's declaration span (never `std-core/lib.word:0:0`). Measured uncached release verification: 10 variants × 2 `Box<Expr>` **424 ms** median, 20 variants × 1 `Box<Expr>` **449 ms** median (previously >16.7M work units `E_VERIFICATION_BUDGET`).
+- **[P1] Sub-10 ms warm verify & caller `use` cache isolation**:
+  - 100%-hit single-file verification trimmed from **348.6 ms → 8.02 ms** (**43.5× faster**).
+  - Adding `use std_core::*;` or `use std_alloc::*;` produces **868/868** stdlib cache hits (**0** fresh stdlib proof queries); `WORD_CACHE_DIR` normalizes `..` segments; `--seed-std-cache` writes 22 clean `.v3` records and clears any legacy `.ok` markers.
+- **[P1] `raw_mem` container handle provenance (`Placement.fresh_cells`)**: Pure generic interprocedural heap-cell tracking across fresh allocations (`0` stdlib matchers) rejects **11/11** post-release container handle extractions (`Box`, `Vec<i64>`, `Vec<Struct>`, `HashMap`, `AtomicI64`, `Option`, `Slice`, `String`, double-free, and derived-pointer cases) while `std/word-std` verifies in **31.0 s** (`11 crates, 2,388 fns, WS PROVEN`).
+- **[P1] Accurate non-releasing `drop` facts**: `carry.rs` `drop_may_free` consults actual `FnSummary` release facts instead of `mem`/`raw_mem` effect presence alone, eliminating false rejections on non-releasing custom destructors while keeping releasing and pre-release destructors rejected.
+- **[P1] `Eq`/`Hash`, recursive tree `dec`/`inout`, and branch-push scaling**: Payload enums, structs with `Vec` fields, loop hashes, and scalar `model key` projections supported while keeping invalid `Eq`/`Hash` rejected; early-`ret` `dec` and `inout` tree insertion fixed; 24-branch loop `if/else if/else` + `push` + post-loop `out[0]` verifies cleanly.
+- **[P2] AI-Agent-First diagnostics & ergonomics**:
+  - Every `--format=agent` diagnostic emits `"classification"` (`"counterexample"`, `"solver_incomplete"`, `"budget_exceeded"`, or `"semantic"`).
+  - `WORD_Z3` env var honored before `PATH`; `f"..."` unsupported captures emit `E_TYPE_MISMATCH`; `Vec<fn>` effect mismatches emit `E_CLOSURE_EFFECT` with exact file spans.
+  - Indexed field assignment (`xs[i].field = v`, `xs.at_mut(0).field = v`), non-consuming wildcard/Copy `match`/`if let`, droppable temporaries passed to `view` parameters, `ScopedThread` dual-wildcard resolution, exact `7 / -2 == -3` and `wrapping_add(i64::MAX, 1) == i64::MIN`, and adaptive `Vec<i64>.sort()` tail-append (**30.0 ms → 2.08 ms**, 14.4× faster on 1M sorted + 10 unsorted tail).
+
+## 7. Known Limitations & WORD 3.1 AI-Agent-First Roadmap
+
+1. **Verified-Boundary Contracted `extern "C"` FFI**: Contracted `extern "C"` bindings checked at every WORD call site and tracked per-call-site in `--format=agent` `trust_assumptions` (`ffi_calls` ledger), enabling AI agents to call battle-tested C/Rust libraries (TLS, SQLite, HTTP/2, GPU, OS APIs) without leaving WORD's verified boundary.
+2. **Anti-Spec-Weakening Guardrails (`--spec-lock`)**: Optional contract-diff verification preventing autonomous coding agents from silently weakening `req`/`ens`/`inv` to force failing proofs green.
+3. **5,000+ LOC Autonomous Agent Stress Benchmark**: Public benchmark measuring first-shot pass rate, false-rejection rate, and edit-verify latency for autonomous AI agents authoring multi-thousand-LOC programs without compiler edits.
+4. **Native Codegen, UI & Debug Info**: Loop-invariant code motion, register allocation improvements, and SIMD byte scanning in `std-json` to close the 2× runtime gap vs LLVM `-O2` (without adopting LLVM); pre-seeded `.v3` stdlib cache bundles alongside compiler releases; full macOS Metal / Web Canvas2D PAL ABI v1 widget polish, DWARF v4 struct/enum local-variable debug info, and expanded self-hosting.

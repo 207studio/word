@@ -119,6 +119,34 @@ fn cold_subsets_reuse_only_library_proofs() {
 }
 
 #[test]
+fn reseeding_removes_only_legacy_markers() {
+    let case = Case::new("legacy");
+    for marker in ["stale.ok", "crates/std-left/old.ok", "WORD_PROOF_3/old.ok"] {
+        case.write(&format!("std/.wordcache/{marker}"), "ok");
+    }
+    case.write("std/.wordcache/crates/std-left/keep", "data");
+    #[cfg(unix)]
+    {
+        case.write("other/keep.ok", "other");
+        std::os::unix::fs::symlink(case.0.join("other"), case.0.join("std/.wordcache/link"))
+            .unwrap();
+    }
+    case.run("user", SEED, &[], 0);
+    let root = case.0.join("std/.wordcache");
+    assert!(!root.join("stale.ok").exists());
+    assert!(!root.join("crates/std-left/old.ok").exists());
+    assert_eq!(
+        fs::read(root.join("crates/std-left/keep")).unwrap(),
+        b"data"
+    );
+    #[cfg(unix)]
+    assert!(case.0.join("other/keep.ok").exists());
+    let files = case.seed();
+    assert!(!files.is_empty());
+    assert!(files.keys().all(|p| p.extension().unwrap() == "v3"));
+}
+
+#[test]
 fn seed_requires_explicit_strict_library_verification_and_a_writable_destination() {
     let case = Case::new("errors");
     for flag in ["--runtime-checks", "--solver=z3", "--no-cache"] {

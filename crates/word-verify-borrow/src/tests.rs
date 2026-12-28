@@ -104,6 +104,7 @@ fn only_a_backedge_exposes_freed_memory_to_the_next_iteration() {
                 element_sweeps: &BTreeSet::new(),
                 explicit: &empty,
                 track: true,
+                track_fresh_cells: true,
             },
             &f,
             false,
@@ -157,6 +158,7 @@ fn realloc_invalidates_only_the_old_pointer_across_calls() {
             element_sweeps: &BTreeSet::new(),
             explicit: &empty,
             track: true,
+            track_fresh_cells: true,
         },
         &bodies,
     );
@@ -257,6 +259,7 @@ fn inout_replacement_reaches_the_owner_before_its_next_use() {
                 element_sweeps: &BTreeSet::new(),
                 explicit: &empty,
                 track: true,
+                track_fresh_cells: true,
             },
             &f,
             false,

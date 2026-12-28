@@ -326,16 +326,16 @@ fn element_descent_does_not_prove_a_loop_in_the_same_drop() {
         .any(|d| d.code == "E_RECURSION_NON_TOTAL"));
 }
 
+const WRAP: &str = "
+pub fn wrap<T>(own v: T) -> std_alloc__Box<T> eff { mem, raw_mem } {
+    let ptr = mem.alloc(mem.size_of::<T>());
+    mem.put::<T>(ptr, 0, v);
+    ret std_alloc__Box { ptr: ptr };
+}";
+
 #[test]
 fn explicit_calls_can_reset_the_measure_across_a_sealed_drop() {
-    let alloc = format!(
-        "{BOX}
-        pub fn wrap<T>(own v: T) -> std_alloc__Box<T> eff {{ mem, raw_mem }} {{
-            let ptr = mem.alloc(mem.size_of::<T>());
-            mem.put::<T>(ptr, 0, v);
-            ret std_alloc__Box {{ ptr: ptr }};
-        }}"
-    );
+    let alloc = format!("{BOX}{WRAP}");
     let app = format!(
         "{NODE}
         drop Node(self) eff {{ mem }} {{ rebuild(); }}
@@ -494,6 +494,96 @@ fn updating_a_separate_accumulator_preserves_sibling_descent() {
         "E_RECURSION_DEC_FAIL",
         "visit",
     );
+}
+
+#[test]
+fn mutable_tree_insertion_keeps_descent_after_early_return() {
+    let alloc = format!("{BOX}{BORROW}{WRAP}");
+    let app = "enum Option<T> { Some(T), None }
+    struct Node { key: i64, left: Option<std_alloc__Box<Node>>, right: Option<std_alloc__Box<Node>> }
+    fn insert(inout t: Option<std_alloc__Box<Node>>, k: i64) -> bool dec t eff { mem } {
+        match inout t {
+            Option::Some(child) => {
+                let inout n = edit(child);
+                if k < n.key { ret insert(n.left, k); }
+                if k > n.key { ret insert(n.right, k); }
+                ret false;
+            }
+            _ => {
+                t = Option::Some(wrap(Node { key: k, left: Option::None, right: Option::None }));
+                ret true;
+            }
+        }
+    }
+    fn main() -> i64 eff { mem } {
+        let root: Option<std_alloc__Box<Node>> = Option::None;
+        insert(root, 2);
+        insert(root, 1);
+        insert(root, 3);
+        ret 0;
+    }";
+    let check = |s: &str| verify(&alloc, "arena", true, s);
+    for valid in [
+        app.replace("_ =>", "Option::None =>"),
+        app.replace("if k >", "else if k >"),
+        app.replace("ret insert(n.left, k);", "insert(n.left, k); ret true;"),
+        app.to_owned(),
+    ] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+    for invalid in [
+        app.replace("insert(n.left, k)", "insert(t, k)"),
+        app.replace("insert(n.right, k)", "insert(t, k)"),
+        app.replace("ret insert(n.left, k);", "n.right = Option::None;"),
+    ] {
+        expect_error(&check(&invalid), "E_RECURSION_DEC_FAIL", "insert");
+    }
+}
+
+#[test]
+fn synthesized_drop_exit_uses_the_enum_declaration() {
+    let source = "struct Buffer { ptr:i64 }
+        drop Buffer(self) eff { mem, raw_mem } { mem.free(self.ptr, 8); }
+        enum Choice { First(Buffer), Second(Buffer), Empty }";
+    let program = Parser::new(tokenize(source).unwrap())
+        .parse_program()
+        .unwrap();
+    let mut verifier = Verifier::new(&program);
+    let report = verifier.verify_uncached();
+    assert!(report.diagnostics.is_empty(), "{:#?}", report.diagnostics);
+    let (_, plans) = verifier.into_checked_parts();
+    let exits = &plans["drop$Choice"];
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits.values().next().unwrap().span, program.enums[0].span);
+}
+
+#[test]
+fn inout_wildcard_drops_only_unmatched_payloads() {
+    let app = "struct Buffer { ptr: i64 }
+    drop Buffer(self) eff { mem, raw_mem } { mem.free(self.ptr, 8); }
+    enum Choice { Keep(Buffer), Clear(Buffer), Empty }
+    fn clear(inout choice: Choice) eff { mem, raw_mem } {
+        match inout choice {
+            Choice::Keep(item) => { ret; }
+            _ => { choice = Choice::Empty; }
+        }
+    }
+    fn main() -> i64 eff { mem, raw_mem } {
+        let p = mem.alloc(8);
+        let choice = Choice::Keep(Buffer { ptr: p });
+        clear(choice);
+        ret 0;
+    }";
+    let diagnostics = verify("", "", false, app);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let invalid = app
+        .replace("Choice::Keep(Buffer", "Choice::Clear(Buffer")
+        .replace(
+            "clear(choice);",
+            "let alias = Buffer { ptr: p }; clear(choice);",
+        );
+    expect_error(&verify("", "", false, &invalid), "E_USE_AFTER_FREE", "main");
 }
 
 #[test]

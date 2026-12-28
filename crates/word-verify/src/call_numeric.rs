@@ -1,5 +1,5 @@
 use crate::call::CallCx;
-use crate::numeric::fold_builtin;
+use crate::numeric::{fixed_int, fold_builtin};
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, VerifyState};
 use crate::UnitCx;
@@ -33,7 +33,7 @@ impl<'a> UnitCx<'_, 'a> {
             (&arg_infos[1], &args[1]),
             &expr.span,
         );
-        let constant = |i: usize| arg_lins[i].as_ref().and_then(LinExpr::as_const);
+        let constant = |i: usize| fixed_int(st, arg_lins[i].as_ref()?);
         if let Some(value) = constant(0)
             .zip(constant(1))
             .and_then(|(a, b)| fold_builtin(callee, a, b, &ty))

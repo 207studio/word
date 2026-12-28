@@ -75,3 +75,38 @@ pub(crate) fn span_error(
     }
     err
 }
+
+pub(super) fn surface_error(message: String, owner: &str, sources: &SourceMap) -> PkgError {
+    let located = || {
+        let (text, file) = message.rsplit_once(" [file_id=")?;
+        let file = file.strip_suffix(']')?.parse().ok()?;
+        let (line, col) = extract_line_col(text)?;
+        let (_, reason) = text.split_once(": ")?;
+        let (code, detail) = reason.split_once(": ")?;
+        let (code, hint) = match code {
+            "E_TYPE_MISMATCH" => (
+                PkgErrorCode::TypeMismatch,
+                "use a value of the expected type",
+            ),
+            "E_ALIAS_CONFLICT" => (
+                PkgErrorCode::AliasConflict,
+                "end the exclusive borrow before indexing the owner",
+            ),
+            "E_CLOSURE_EFFECT" => (
+                PkgErrorCode::ClosureEffect,
+                "match the function effects to the callback signature",
+            ),
+            _ => return None,
+        };
+        Some(span_error(
+            code,
+            detail,
+            owner,
+            Span::with_file(file, line, col),
+            sources,
+            hint,
+        ))
+    };
+    located()
+        .unwrap_or_else(|| PkgError::new(PkgErrorCode::UnresolvedSymbol, message).with_crate(owner))
+}

@@ -11,7 +11,7 @@ fn nullary_tag_patterns_do_not_create_owners() {
     let report = run("fn f(view x: Msg) -> bool { ret x != Msg::Data(make()) }");
     assert!(report.diags.iter().any(|d| d.code == "E_DROP_TEMP"));
     let report = run("fn inspect(view x: Msg) {} fn f() { inspect(Msg::Empty) }");
-    assert!(report.diags.iter().any(|d| d.code == "E_DROP_TEMP"));
+    expect(&report, &[], &["Msg"]);
 }
 
 #[test]
@@ -232,16 +232,12 @@ fn inner_scopes_drop_first_and_returned_values_not_at_all() {
 }
 
 #[test]
-fn borrowed_temporaries_are_rejected_and_discarded_ones_dropped() {
+fn view_and_discarded_temporaries_drop_after_use() {
     let report = run("fn f() {\n make()\n}");
     expect(&report, &[], &["Buf"]);
     assert_eq!(report.drops()[0].1.line, 3);
     expect(&run("fn f() {\n take(make())\n}"), &[], &[]);
-    expect(
-        &run("fn f() {\n peek(make())\n}"),
-        &[("E_DROP_TEMP", 3, "make()")],
-        &[],
-    );
+    expect(&run("fn f() {\n peek(make())\n}"), &[], &["Buf"]);
 }
 
 #[test]
@@ -267,15 +263,15 @@ fn droppable_values_cannot_live_in_arrays_or_slices() {
 }
 
 #[test]
-fn an_enum_with_its_own_drop_cannot_be_destructured() {
+fn inspecting_tags_preserves_custom_drop() {
     let decl = "enum Own { A, B } drop Own(self) eff { mem } {}";
     expect(&run(&format!("{decl} fn f(o: Own) {{}}")), &[], &["Own"]);
     expect(
         &run(&format!(
             "{decl} fn f(o: Own) {{\n match o {{ Own::A => {{}} Own::B => {{}} }}\n}}"
         )),
-        &[("E_UNSUPPORTED_DROP", 3, "drop")],
         &[],
+        &["Own"],
     );
 }
 

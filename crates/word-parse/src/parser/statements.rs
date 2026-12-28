@@ -669,7 +669,10 @@ impl Parser {
         while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &root.kind {
             root = base;
         }
-        if !matches!(root.kind, ExprKind::Var(_)) {
+        let projected_field = op.is_none()
+            && matches!(target.kind, ExprKind::FieldAccess(..))
+            && matches!(&root.kind, ExprKind::MethodCall { args, .. } if args.len() == 1);
+        if !projected_field && !matches!(root.kind, ExprKind::Var(_)) {
             self.record_failure(root.span);
             return Err(format!(
                 "line {}:{}: invalid assignment target",

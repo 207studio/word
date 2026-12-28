@@ -609,13 +609,9 @@ impl<'a> Scan<'a> {
         if nodes.is_empty() {
             return true;
         }
-        nodes.iter().any(|n| {
-            self.summaries.get(n).is_none_or(|s| {
-                s.frees_params.contains(&0)
-                    || s.memory.frees.contains(&0)
-                    || s.opaque_inputs.contains(&0)
-            })
-        })
+        nodes
+            .iter()
+            .any(|n| self.summaries.get(n).is_none_or(|s| s.may_release(0)))
     }
 
     fn drop_derefs_anything(&self, ty: Option<&Type>) -> bool {

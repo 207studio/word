@@ -319,9 +319,10 @@ fn partial_moves_require_owned_structs_without_drop() {
 
 #[test]
 fn droppable_temporaries_cannot_be_borrowed() {
+    ok(&buf("fn f() -> i64 eff { mem } { ret peek(make()) }"));
     rejects(
-        &buf("fn f() -> i64 eff { mem } { ret peek(make()) }"),
-        "E_DROP_TEMP",
+        &buf("fn id(view b: Buf) -> view Buf { ret b } fn f() -> view Buf eff { mem } { ret id(make()) }"),
+        "E_STACK_ESCAPE",
     );
     ok(&buf(
         "fn f() -> i64 eff { mem } { let a = make(); ret peek(a) }",

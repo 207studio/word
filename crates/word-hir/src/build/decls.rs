@@ -396,17 +396,19 @@ impl<'p> Env<'p> {
             b.enter_proof();
             let mut keys = decl.models.iter().filter(|m| m.is_key);
             if let Some(key) = keys.next() {
+                let scalar = |ty: &HirTy| typeck::is_integer(ty) || *ty == HirTy::Bool;
+                let sequence = matches!(&key.ty, HirTy::Seq(t) if scalar(t));
                 if let Some(extra) = keys.next() {
                     b.error("E_PROOF_TYPE", extra.span, "multiple key models".into());
-                } else if key.is_ghost
-                    || !matches!(&key.ty, HirTy::Seq(t) if typeck::is_integer(t) || **t == HirTy::Bool)
-                {
+                } else if key.is_ghost || !(sequence || scalar(&key.ty)) {
                     b.error(
                         "E_PROOF_TYPE",
                         key.span,
-                        "key model must be a computed Seq of integers or bool".into(),
+                        "key model must project an integer, bool, or Seq of integers or bool"
+                            .into(),
                     );
-                } else if s.collection_kind() != Some(word_ast::CollectionKind::Vector) {
+                } else if sequence && s.collection_kind() != Some(word_ast::CollectionKind::Vector)
+                {
                     b.error(
                         "E_PROOF_TYPE",
                         key.span,
@@ -436,6 +438,20 @@ impl<'p> Env<'p> {
                     }
                 }
                 for (hir, m) in group.iter().zip(&mut source) {
+                    if hir.is_key && (typeck::is_integer(&hir.ty) || hir.ty == HirTy::Bool) {
+                        let mut root = &m.expr;
+                        while let ExprKind::FieldAccess(base, _) = &root.kind {
+                            root = base;
+                        }
+                        if !matches!(&root.kind, ExprKind::Var(name) if s.fields.iter().any(|(n, _)| n == name))
+                        {
+                            b.error(
+                                "E_PROOF_TYPE",
+                                hir.span,
+                                "scalar key must select a field".into(),
+                            );
+                        }
+                    }
                     let value = b.expr(&m.expr, Some(&hir.ty));
                     b.require_type(&value, &hir.ty);
                     models.push(value);

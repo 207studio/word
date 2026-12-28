@@ -15,6 +15,7 @@ mod lookup;
 mod mutation;
 mod param_places;
 mod patterns;
+mod projected_write;
 mod resolve_calls;
 mod resolve_expr;
 mod resolve_stmt;
@@ -81,6 +82,7 @@ struct SurfaceResolver {
     drops: DropInfo,
     static_calls: Option<static_call::StaticCalls>,
     stored: std::cell::RefCell<stored::Functions>,
+    setters: std::cell::RefCell<Vec<FnDecl>>,
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
     ifaces: BTreeMap<String, IfaceDecl>,
@@ -226,6 +228,7 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
 struct LocalTypes {
     bindings: HashMap<String, LocalType>,
     views: HashSet<String>,
+    indexed_loans: BTreeMap<String, projected_write::IndexLoan>,
     forbidden: HashSet<String>,
     proof: bool,
 }
@@ -241,6 +244,8 @@ impl LocalTypes {
     fn insert(&mut self, name: String, ty: LocalType) {
         self.forbidden.remove(&name);
         self.views.remove(&name);
+        self.indexed_loans
+            .retain(|alias, loan| alias != &name && loan.owner != name);
         self.bindings.insert(name, ty);
     }
 

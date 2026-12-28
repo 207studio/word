@@ -279,7 +279,7 @@ fn match_moves_droppable_enum_and_binding_owns_payload() {
 }
 
 #[test]
-fn unbound_payload_and_wildcard_drop_at_arm_end() {
+fn unbound_payload_keeps_places_and_drops_temporaries() {
     let (_, t) = traced(
         r#"enum E { One(T), Two(T) }
            fn f(e: E) eff { io } {
@@ -298,7 +298,7 @@ fn unbound_payload_and_wildcard_drop_at_arm_end() {
            }
            fn main() -> i64 eff { io } { f(E::One(mk(1))); f(E::Two(mk(2))); g(); ret 0; }"#,
     );
-    assert_eq!(t, [40, 1, 9, 41, 9, 2, 42, 3, 9]);
+    assert_eq!(t, [40, 9, 1, 41, 9, 2, 42, 3, 9]);
 }
 
 #[test]
@@ -808,12 +808,19 @@ fn moving_out_of_owners_and_borrows_fails_closed() {
 }
 
 #[test]
-fn droppable_temporaries_cannot_be_borrowed() {
-    let e = lower_err(&format!(
-        "{}fn look(view t: T) {{ }} fn main() -> i64 {{ look(mk(1)); ret 0; }}",
-        TRACED
-    ));
-    assert!(e.contains("E_DROP_TEMP"), "{e}");
+fn view_temporaries_drop_in_reverse_order_after_call() {
+    let (_, trace) = traced(
+        r#"fn look(view a: T, view b: T) -> i64 eff { io } {
+            io.println(a.id +% b.id);
+            ret 4;
+        }
+        fn main() -> i64 eff { io } {
+            let result = look(mk(1), mk(2));
+            io.println(result);
+            ret 0;
+        }"#,
+    );
+    assert_eq!(trace, [3, 2, 1, 4]);
 }
 
 #[test]

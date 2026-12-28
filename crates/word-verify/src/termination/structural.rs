@@ -2,7 +2,7 @@ use crate::UnitCx;
 use std::collections::{HashMap, HashSet};
 use word_ast::{FnDecl, Ownership};
 use word_hir::{
-    DefId, HirCallTarget, HirExpr, HirExprKind, HirFn, HirStmtKind, HirTy, HirVarRef,
+    DefId, HirCallTarget, HirExpr, HirExprKind, HirFn, HirStmt, HirStmtKind, HirTy, HirVarRef,
     IntrinsicKind, LocalId,
 };
 
@@ -179,7 +179,7 @@ impl UnitCx<'_, '_> {
             let index = steps.next()? as usize;
             for i in 0..index {
                 let stmt = self.facts.stmt(&parent.child(i))?;
-                if !self.stable_stmt(stmt, &separate) {
+                if !self.stable_stmt(stmt, &separate, false) {
                     let HirStmtKind::Expr(call) = stmt else {
                         return None;
                     };
@@ -239,7 +239,7 @@ impl UnitCx<'_, '_> {
             }
             match self.facts.stmt(&path)? {
                 HirStmtKind::If { .. } => {}
-                stmt @ HirStmtKind::While { .. } if self.stable_stmt(stmt, &separate) => {}
+                stmt @ HirStmtKind::While { .. } if self.stable_stmt(stmt, &separate, true) => {}
                 HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => {
                     let arm = arms.get(branch as usize)?;
                     if let Some((_, local, _)) = &arm.binding {
@@ -402,7 +402,16 @@ impl UnitCx<'_, '_> {
         }
     }
 
-    fn stable_stmt(&self, stmt: &HirStmtKind, separate: &[LocalId]) -> bool {
+    fn stable_stmt(&self, stmt: &HirStmtKind, separate: &[LocalId], in_loop: bool) -> bool {
+        let stable_branch = |body: &[HirStmt]| {
+            (!in_loop
+                && body
+                    .iter()
+                    .any(|s| matches!(s.kind, HirStmtKind::Return(_))))
+                || body
+                    .iter()
+                    .all(|s| self.stable_stmt(&s.kind, separate, in_loop))
+        };
         match stmt {
             HirStmtKind::Let {
                 ownership: Ownership::Inout,
@@ -426,10 +435,14 @@ impl UnitCx<'_, '_> {
             }
             HirStmtKind::If {
                 cond,
-                then_body: test_prefix,
-                else_body: body,
+                then_body,
+                else_body,
+            } => {
+                self.stable_expr(cond, None, separate)
+                    && stable_branch(then_body)
+                    && stable_branch(else_body)
             }
-            | HirStmtKind::While {
+            HirStmtKind::While {
                 test_prefix,
                 cond,
                 body,
@@ -439,16 +452,14 @@ impl UnitCx<'_, '_> {
                     && test_prefix
                         .iter()
                         .chain(body)
-                        .all(|s| self.stable_stmt(&s.kind, separate))
+                        .all(|s| self.stable_stmt(&s.kind, separate, true))
             }
             HirStmtKind::Match { scrutinee, arms }
             | HirStmtKind::LetMatch {
                 scrutinee, arms, ..
             } => {
                 self.stable_expr(scrutinee, None, separate)
-                    && arms
-                        .iter()
-                        .all(|arm| arm.body.iter().all(|s| self.stable_stmt(&s.kind, separate)))
+                    && arms.iter().all(|arm| stable_branch(&arm.body))
             }
             HirStmtKind::Continue | HirStmtKind::Break => true,
             _ => false,

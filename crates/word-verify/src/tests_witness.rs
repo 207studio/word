@@ -36,8 +36,16 @@ fn assert_real(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) {
         .find(|d| d.code == code)
         .unwrap_or_else(|| panic!("expected {code}: {diags:?}"));
     assert_eq!(d.cause, DiagCause::RealCounterexample, "{d:?}");
+    assert_eq!(d.classification(), "counterexample");
     let witness = d.counterexample.as_ref().expect("counterexample");
     assert!(falsifies(witness), "witness does not falsify: {witness:?}");
+}
+
+#[test]
+fn undefined_postcondition_name_is_a_semantic_error() {
+    let errors = verify("fn f() -> i64 ens ret == unknown { ret 0; }");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].classification(), "semantic", "{errors:?}");
 }
 
 #[test]
@@ -61,6 +69,7 @@ fn square_is_never_reported_with_an_impossible_model() {
         "{json}"
     );
     assert!(json.contains("\"counterexample\": null"), "{json}");
+    assert!(json.contains(r#""classification": "solver_incomplete""#));
     assert!(
         diags[0]
             .message
@@ -191,6 +200,35 @@ fn genuine_linear_bugs_keep_falsifying_witnesses() {
 }
 
 #[test]
+fn fixed_operands_prove_exact_quotients_and_wrapping_results() {
+    let diags = verify(
+        "fn div(x:i64) -> i64 req x == 7 ens ret == 7 / -2 {
+            assert(7 / -2 == -3);
+            assert(x % -2 == 1);
+            ret x / -2;
+        }
+        fn wrap() -> i64 ens ret == wrapping_add(9223372036854775807, 1) {
+            let x = 9223372036854775807;
+            assert(wrapping_add(x, 1) == -9223372036854775808);
+            ret wrapping_add(x, 1);
+        }",
+    );
+    assert!(diags.is_empty(), "{diags:?}");
+    assert_real(
+        "fn div(x:i64) -> i64 req x == 7 ens ret == -4 { ret x / -2; }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == 7,
+    );
+    assert_real(
+        "fn wrap(x:i64) -> i64 req x == 9223372036854775807 ens ret > 0 {
+            ret wrapping_add(x, 1);
+        }",
+        "E_POSTCOND_FAIL",
+        |w| w["x"] == i128::from(i64::MAX),
+    );
+}
+
+#[test]
 fn genuine_nonlinear_bugs_are_confirmed_by_recomputation() {
     assert_real(
         "fn bad_sq(x: i64) -> i64 req x >= -1000 && x <= 1000 ens ret > 0 { ret x * x; }",
@@ -279,6 +317,7 @@ fn assert_contract(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) 
     let d = &diags[0];
     assert_eq!(d.code, code, "{d:?}");
     assert_eq!(d.cause, DiagCause::ContractCounterexample, "{d:?}");
+    assert_eq!(d.classification(), "counterexample");
     assert_eq!(d.cause.as_str(), "contract_counterexample");
     assert!(
         falsifies(d.counterexample.as_ref().expect("counterexample")),
@@ -590,6 +629,7 @@ fn mutated_parameter_has_distinct_entry_and_loop_header_values() {
     assert_eq!(d.cause, DiagCause::InsufficientInvariant);
     assert!(d.message.contains("unconfirmed"));
     let w = d.counterexample.as_ref().unwrap();
+    assert_eq!(d.classification(), "solver_incomplete");
     assert_eq!((w["old(i)"], w["i"]), (41, 0));
 }
 

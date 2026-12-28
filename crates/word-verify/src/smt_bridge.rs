@@ -470,6 +470,20 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                if word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::Wrapping
+                    && self.view.sig_named(&st.crate_name, callee).is_none()
+                {
+                    let [l, r] = args.as_slice() else { return None };
+                    let ty = self.joined_integer_ty((l, r), st, subst)?;
+                    let (lo, hi) = ty.int_bounds()?;
+                    let operand = |arg| {
+                        let value = self.expr_to_lin_depth(arg, st, subst, depth + 1)?;
+                        let fixed = crate::numeric::fixed_int(st, &value)?;
+                        (lo..=hi).contains(&fixed).then_some(fixed)
+                    };
+                    return crate::numeric::fold_builtin(callee, operand(l)?, operand(r)?, &ty)
+                        .map(LinExpr::constant);
+                }
                 if callee == "old" {
                     if let [Expr {
                         kind: ExprKind::Index(base, index),

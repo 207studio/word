@@ -71,6 +71,9 @@ pub(crate) fn may_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    if let (Some(left), Some(right)) = (a.strip_prefix('?'), b.strip_prefix('?')) {
+        return left.split(',').any(|x| right.split(',').any(|y| x == y));
+    }
     if !a.starts_with('[') || !b.starts_with('[') {
         return false;
     }
@@ -81,6 +84,9 @@ pub(crate) fn may_match(a: &str, b: &str) -> bool {
 }
 
 fn same_start(a: &str, b: &str) -> bool {
+    if a.contains(',') || b.contains(',') {
+        return true;
+    }
     a.bytes()
         .zip(b.bytes())
         .take_while(|(x, y)| *x != b'[' && *y != b'[')
@@ -238,6 +244,27 @@ impl Ids {
             return paths.clone();
         }
         let want = segments(rel);
+        if rel.contains(',') {
+            for (depth, group) in want.iter().enumerate() {
+                if group.starts_with('?')
+                    && group.contains(',')
+                    && paths.keys().any(|k| {
+                        let have = segments(k);
+                        have.get(depth)
+                            .is_some_and(|v| v != group && may_match(v, group))
+                    })
+                {
+                    let mut joined = Paths::new();
+                    let prefix = want[..depth].concat();
+                    let tail = want[depth + 1..].concat();
+                    for name in group[1..].split(',') {
+                        let path = format!("{prefix}?{name}{tail}");
+                        embed(&mut joined, "", &self.project(paths, &path, freed, sweep));
+                    }
+                    return joined;
+                }
+            }
+        }
         let mut exact = Paths::new();
         let mut near = Paths::new();
         let mut parent: Option<(usize, bool, &str)> = None;
@@ -530,6 +557,7 @@ pub struct Placement {
     pub(crate) exits: BTreeMap<(usize, String), OutSlot>,
     pub(crate) rets: BTreeMap<String, OutSlot>,
     pub(crate) cells: BTreeMap<(usize, String, String), OutSlot>,
+    pub(crate) fresh_cells: BTreeMap<(u32, String), OutSlot>,
 }
 
 pub type Placements = BTreeMap<String, Placement>;
@@ -611,6 +639,7 @@ impl Placement {
             exits,
             rets,
             cells,
+            fresh_cells,
         } = self;
         let mut out = Vec::new();
         number(&mut out, kills.len());
@@ -650,6 +679,12 @@ impl Placement {
             text(&mut out, field);
             slot(&mut out, value);
         }
+        number(&mut out, fresh_cells.len());
+        for ((id, field), value) in fresh_cells {
+            out.extend_from_slice(&id.to_le_bytes());
+            text(&mut out, field);
+            slot(&mut out, value);
+        }
         out
     }
 
@@ -665,15 +700,19 @@ impl Placement {
                 }
             }
         }
-        let mut classes = BTreeMap::new();
+        let mut classes: BTreeMap<Vec<(usize, bool)>, (usize, u32)> = BTreeMap::new();
         let mut remap = vec![None; fresh];
+        let mut collapse_to = vec![0u32; fresh];
         let mut next = 0;
         for (id, positions) in occurrences.into_iter().enumerate() {
-            let count = classes.entry(positions).or_insert(0);
-            if *count < 2 {
-                *count += 1;
+            let entry = classes.entry(positions).or_insert((0, next));
+            if entry.0 < 2 {
+                entry.0 += 1;
                 remap[id] = Some(next);
+                collapse_to[id] = next;
                 next += 1;
+            } else {
+                collapse_to[id] = entry.1;
             }
         }
         if next as usize == fresh {
@@ -691,6 +730,16 @@ impl Placement {
                 })
                 .collect();
         }
+        let mut remapped_cells: BTreeMap<(u32, String), OutSlot> = BTreeMap::new();
+        for ((id, field), value) in std::mem::take(&mut self.fresh_cells) {
+            if let Some(&new_id) = collapse_to.get(id as usize) {
+                let into = remapped_cells.entry((new_id, field)).or_default();
+                for (o, dead) in value {
+                    *into.entry(o).or_default() |= dead;
+                }
+            }
+        }
+        self.fresh_cells = remapped_cells;
     }
 
     pub(crate) fn coarsen(&mut self, fresh: usize) {

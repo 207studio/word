@@ -492,7 +492,7 @@ fn checked_element(elem: &Type, value: i128) -> Option<i128> {
     (lo..=hi).contains(&value).then_some(value)
 }
 
-fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
+pub fn apply(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
     let (lo, hi) = ty.int_bounds()?;
     let fits = |v: i128| v >= lo && v <= hi;
     if !fits(a) {

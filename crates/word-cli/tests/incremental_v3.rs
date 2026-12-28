@@ -671,9 +671,14 @@ fn cache_layers_resolve_relative_directories_and_report_errors() {
             .output()
             .unwrap()
     };
-    let cold = checked(verify("cache", &[]), 0);
+    let cold = checked(verify("./missing/../cache", &[]), 0);
+    assert!(!case.0.join("missing").exists());
     assert_eq!(count(&cold, "cache_hits"), 0);
     assert!(case.0.join("cache").join(PROOF).is_dir());
+    assert_eq!(
+        count(&checked(verify("cache/../cache", &[]), 0), "cache_hits"),
+        4
+    );
     let warm = case.run(VERIFY, &[], 0);
     assert_eq!(count(&warm, "cache_hits"), 4);
     case.write("blocked/WORD_PROOF_3", "file");

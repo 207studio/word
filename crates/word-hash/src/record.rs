@@ -42,9 +42,29 @@ fn valid_root(root: &Path) -> bool {
         })
 }
 
+fn normalized_root(path: PathBuf) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(existing) => Ok(existing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut normalized = PathBuf::new();
+            for part in path.components() {
+                match part {
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    Component::CurDir => {}
+                    _ => normalized.push(part),
+                }
+            }
+            Ok(normalized)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn root() -> io::Result<PathBuf> {
     let path = if let Some(override_dir) = std::env::var_os("WORD_CACHE_DIR") {
-        std::path::absolute(override_dir)?
+        normalized_root(std::path::absolute(override_dir)?)?
     } else {
         #[cfg(windows)]
         let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?);
@@ -104,6 +124,27 @@ impl ProofSource {
 pub fn seed_proof(root: &Path, key: &str, dependencies: &[u8], payload: &[u8]) -> io::Result<()> {
     let path = record_path(&standard_cache(root)?, DOMAIN_PROOF, key, true)?;
     write_path(path, DOMAIN_PROOF, key, dependencies, [0; 3], payload)
+}
+
+pub fn clear_legacy_markers(root: &Path) -> io::Result<()> {
+    let mut pending = vec![standard_cache(root)?];
+    while let Some(dir) = pending.pop() {
+        directory(&dir, false)?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "ok") {
+                match fs::remove_file(path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    result => result?,
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

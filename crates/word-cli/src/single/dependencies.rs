@@ -11,6 +11,32 @@ use crate::scheduler::Scheduler;
 use crate::ws::{verify_with_layers, CrateVerifyResult, ProofLayers};
 use crate::{audit, pipeline, ws};
 
+pub(super) fn hash_spec(
+    inputs: &mut DomainHasher,
+    graph: &word_pkg::WorkspaceGraph,
+    name: &str,
+) -> Option<()> {
+    let spec = &graph.crates[name];
+    inputs.write_str(name);
+    let root = spec.root_dir.canonicalize().ok()?;
+    inputs.write_bytes(root.as_os_str().as_encoded_bytes());
+    inputs.write_str(&cap_policy_hash(graph.model_sources.get(name)));
+    inputs.write_bool(graph.is_kit(name));
+    inputs.write_u64(spec.kind as u64);
+    inputs.write_str(&cap_policy_hash(spec.allowed_effects.as_ref()));
+    inputs.write_str(&cap_policy_hash(Some(&spec.sealed_effects)));
+    inputs.write_u64(spec.deps.len() as u64);
+    for dep in &spec.deps {
+        inputs.write_str(dep);
+    }
+    let target_entry = spec.target_entries.get(&graph.target);
+    inputs.write_bool(target_entry.is_some());
+    if let Some(entry) = target_entry {
+        inputs.write_bytes(entry.as_os_str().as_encoded_bytes());
+    }
+    Some(())
+}
+
 struct Dependencies {
     inputs: String,
 }
@@ -24,24 +50,8 @@ impl Dependencies {
         for name in names {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
-            inputs.write_str(name);
-            let root = spec.root_dir.canonicalize().ok()?;
-            inputs.write_bytes(root.as_os_str().as_encoded_bytes());
+            hash_spec(&mut inputs, &ws.graph, name)?;
             inputs.write_str(&unit.crate_abi_hash);
-            inputs.write_str(&cap_policy_hash(ws.graph.model_sources.get(name)));
-            inputs.write_bool(ws.graph.is_kit(name));
-            inputs.write_u64(spec.kind as u64);
-            inputs.write_str(&cap_policy_hash(spec.allowed_effects.as_ref()));
-            inputs.write_str(&cap_policy_hash(Some(&spec.sealed_effects)));
-            inputs.write_u64(spec.deps.len() as u64);
-            for dep in &spec.deps {
-                inputs.write_str(dep);
-            }
-            let target_entry = spec.target_entries.get(&ws.graph.target);
-            inputs.write_bool(target_entry.is_some());
-            if let Some(entry) = target_entry {
-                inputs.write_bytes(entry.as_os_str().as_encoded_bytes());
-            }
             inputs.write_u64(unit.source_files.len() as u64);
             for (id, path) in &unit.source_files {
                 let path = path.strip_prefix(&spec.root_dir).ok()?;
@@ -66,9 +76,9 @@ impl Dependencies {
     fn decode(
         record: record::Record,
         ws: &ResolvedWorkspace,
-        names: &[String],
+        name: &str,
         proof: &ProofOptions,
-    ) -> Option<Vec<CrateVerifyResult>> {
+    ) -> Option<CrateVerifyResult> {
         if record.counts != [0; 3] {
             return None;
         }
@@ -80,83 +90,78 @@ impl Dependencies {
             "1" if proof.solver_stats().is_some() => true,
             _ => return None,
         };
-        let mut results = Vec::with_capacity(names.len());
-        for name in names {
-            let unit = &ws.crates[name];
-            let mut number = || fields.next()?.parse::<u32>().ok().map(|v| v as usize);
-            let functions_verified = number()?;
-            let runtime_checks = number()?;
-            if runtime_checks != 0 && !proof.runtime_checks {
-                return None;
-            }
-            let proven_obligations = number()?;
-            let eliminated_bounds_checks = number()?;
-            let eliminated_div_checks = number()?;
-            let mut set = || {
-                let mut entries = BTreeSet::new();
-                loop {
-                    let item = fields.next()?;
-                    if item.is_empty() {
-                        return Some(entries);
-                    }
-                    if !entries.insert(item.to_owned()) {
-                        return None;
-                    }
-                }
-            };
-            results.push(CrateVerifyResult {
-                crate_name: name.clone(),
-                abi_hash: unit.crate_abi_hash.clone(),
-                functions_verified,
-                cache_hits: functions_verified,
-                fresh_queries: 0,
-                verify_us: 0,
-                runtime_checks,
-                proven_obligations,
-                eliminated_bounds_checks,
-                eliminated_div_checks,
-                diagnostics: Vec::new(),
-                templates: generic_templates(&unit.resolved_program),
-                instantiated: set()?,
-                checked: set()?,
-                instances: set()?,
-            });
+        let unit = &ws.crates[name];
+        let mut number = || fields.next()?.parse::<u32>().ok().map(|v| v as usize);
+        let functions_verified = number()?;
+        let runtime_checks = number()?;
+        if runtime_checks != 0 && !proof.runtime_checks {
+            return None;
         }
+        let proven_obligations = number()?;
+        let eliminated_bounds_checks = number()?;
+        let eliminated_div_checks = number()?;
+        let mut set = || {
+            let mut entries = BTreeSet::new();
+            loop {
+                let item = fields.next()?;
+                if item.is_empty() {
+                    return Some(entries);
+                }
+                if !entries.insert(item.to_owned()) {
+                    return None;
+                }
+            }
+        };
+        let result = CrateVerifyResult {
+            crate_name: name.to_owned(),
+            abi_hash: unit.crate_abi_hash.clone(),
+            functions_verified,
+            cache_hits: functions_verified,
+            fresh_queries: 0,
+            verify_us: 0,
+            runtime_checks,
+            proven_obligations,
+            eliminated_bounds_checks,
+            eliminated_div_checks,
+            diagnostics: Vec::new(),
+            templates: generic_templates(&unit.resolved_program),
+            instantiated: set()?,
+            checked: set()?,
+            instances: set()?,
+        };
         if fields.next().is_some() {
             return None;
         }
         if used_z3 {
             proof.reuse_z3_proof();
         }
-        Some(results)
+        Some(result)
     }
 
-    fn encode(results: &[CrateVerifyResult], used_z3: bool) -> Option<Vec<u8>> {
+    fn encode(result: &CrateVerifyResult, used_z3: bool) -> Option<Vec<u8>> {
         let mut payload = vec![if used_z3 { b'1' } else { b'0' }, 0];
-        for result in results {
-            if !result.diagnostics.is_empty() {
-                return None;
-            }
-            for n in [
-                result.functions_verified,
-                result.runtime_checks,
-                result.proven_obligations,
-                result.eliminated_bounds_checks,
-                result.eliminated_div_checks,
-            ] {
-                payload.extend(n.to_string().bytes());
-                payload.push(0);
-            }
-            for set in [&result.instantiated, &result.checked, &result.instances] {
-                for item in set {
-                    if item.is_empty() || item.contains('\0') {
-                        return None;
-                    }
-                    payload.extend(item.as_bytes());
-                    payload.push(0);
+        if !result.diagnostics.is_empty() {
+            return None;
+        }
+        for n in [
+            result.functions_verified,
+            result.runtime_checks,
+            result.proven_obligations,
+            result.eliminated_bounds_checks,
+            result.eliminated_div_checks,
+        ] {
+            payload.extend(n.to_string().bytes());
+            payload.push(0);
+        }
+        for set in [&result.instantiated, &result.checked, &result.instances] {
+            for item in set {
+                if item.is_empty() || item.contains('\0') {
+                    return None;
                 }
+                payload.extend(item.as_bytes());
                 payload.push(0);
             }
+            payload.push(0);
         }
         Some(payload)
     }
@@ -164,19 +169,13 @@ impl Dependencies {
 
 pub(crate) fn seeded(
     ws: &ResolvedWorkspace,
-    name: &String,
+    name: &str,
     target: &str,
     source: &record::ProofSource,
 ) -> Option<CrateVerifyResult> {
     let (key, summary) = Dependencies::library(ws, name, target)?;
     let record = source.read(&key, summary.inputs.as_bytes())?;
-    Dependencies::decode(
-        record,
-        ws,
-        std::slice::from_ref(name),
-        &ProofOptions::default(),
-    )?
-    .pop()
+    Dependencies::decode(record, ws, name, &ProofOptions::default())
 }
 
 fn bundle_key(target: &str, name: &str) -> String {
@@ -262,7 +261,7 @@ pub(crate) fn seed(
     for result in results {
         let (key, summary) = Dependencies::library(ws, &result.crate_name, target)
             .ok_or(io::ErrorKind::InvalidData)?;
-        let payload = Dependencies::encode(std::slice::from_ref(result), false)
+        let payload = Dependencies::encode(result, false)
             .filter(|_| result.runtime_checks == 0)
             .ok_or(io::ErrorKind::InvalidData)?;
         record::seed_proof(root, &key, summary.inputs.as_bytes(), &payload)?;
@@ -274,7 +273,7 @@ pub(crate) fn seed(
             )?;
         }
     }
-    Ok(())
+    record::clear_legacy_markers(root)
 }
 
 pub(super) fn verify(
@@ -292,48 +291,68 @@ pub(super) fn verify(
     let Some(dir) = cache.dir.as_deref() else {
         return check(closure);
     };
-    let Some(summary) = Dependencies::new(ws, deps) else {
-        return check(closure);
-    };
-    let key = |proof: &ProofOptions| {
-        let mut scope = DomainHasher::new("WORD_STD_SCOPE_3");
-        scope.write_str(target);
-        scope.write_str(proof.solver_identity()?);
-        scope.write_bool(proof.runtime_checks);
-        for name in deps {
-            let spec = &ws.graph.crates[name];
-            scope.write_str(name);
-            scope.write_bytes(spec.root_dir.as_os_str().as_encoded_bytes());
-        }
-        Some(scope.finish_hex())
-    };
-    let inputs = summary.inputs.as_bytes();
-    let load = |key: &str, proof: &ProofOptions| {
-        let record = record::read(dir, DOMAIN_PROOF, key, inputs)
-            .or_else(|| cache.fallback(deps)?.read(key, inputs))?;
-        Dependencies::decode(record, ws, deps, proof)
-    };
     let proof = &scheduler.proof;
     let strict = ProofOptions::default();
-    let cached = (!proof.is_default())
-        .then(|| load(&key(&strict)?, &strict))
-        .flatten();
-    let mut results = if let Some(results) = cached {
-        results
-    } else {
-        let Some(key) = key(proof) else {
+    let mut cached = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut pending = BTreeMap::new();
+    for name in deps {
+        let Some((library, summary)) = Dependencies::library(ws, name, target) else {
             return check(closure);
         };
-        if let Some(results) = load(&key, proof) {
-            results
+        let key = |options: &ProofOptions| {
+            Some(record::digest(
+                "WORD_STD_SCOPE_3",
+                &[
+                    library.as_bytes(),
+                    summary.inputs.as_bytes(),
+                    options.solver_identity()?.as_bytes(),
+                    &[options.runtime_checks as u8],
+                ],
+            ))
+        };
+        let load = |options: &ProofOptions| {
+            let record =
+                record::read(dir, DOMAIN_PROOF, &key(options)?, summary.inputs.as_bytes())?;
+            Dependencies::decode(record, ws, name, options)
+        };
+        let hit = if proof.is_default() {
+            load(proof)
         } else {
-            let results = check(deps)?;
-            if let Some(payload) = Dependencies::encode(&results, proof.used_z3()) {
-                let _ = record::write(dir, DOMAIN_PROOF, &key, inputs, [0; 3], &payload);
+            load(&strict).or_else(|| load(proof))
+        };
+        if let Some(result) = hit {
+            cached.insert(name.clone(), result);
+        } else {
+            if let Some(key) = key(proof) {
+                pending.insert(name.clone(), (key, summary));
             }
-            results
+            missing.push(name.clone());
         }
-    };
+    }
+    for result in check(&missing)? {
+        if let Some((key, summary)) = pending.get(&result.crate_name) {
+            if let Some(payload) = Dependencies::encode(&result, proof.used_z3()) {
+                let _ = record::write(
+                    dir,
+                    DOMAIN_PROOF,
+                    key,
+                    summary.inputs.as_bytes(),
+                    [0; 3],
+                    &payload,
+                );
+            }
+        }
+        cached.insert(result.crate_name.clone(), result);
+    }
+    let mut results = deps
+        .iter()
+        .map(|name| {
+            cached
+                .remove(name)
+                .ok_or_else(|| format!("missing verification result for '{name}'"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     results.extend(check(std::slice::from_ref(root))?);
     Ok(results)
 }

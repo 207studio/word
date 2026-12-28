@@ -1,5 +1,6 @@
 use crate::confirm::Model;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,9 +146,23 @@ enum Answer {
     Unknown,
 }
 
+fn z3_executable(configured: Option<OsString>) -> OsString {
+    configured
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| "z3".into())
+}
+
+#[test]
+fn z3_path_defaults_only_when_unset_or_empty() {
+    assert_eq!(z3_executable(None), "z3");
+    assert_eq!(z3_executable(Some(OsString::new())), "z3");
+    let path = OsString::from("custom path/z3");
+    assert_eq!(z3_executable(Some(path.clone())), path);
+}
+
 fn run_z3(args: &[&str], query: Option<String>) -> io::Result<Vec<u8>> {
     const MAX_REPLY: u64 = 4 * 1024 * 1024;
-    let mut child = Command::new("z3")
+    let mut child = Command::new(z3_executable(std::env::var_os("WORD_Z3")))
         .args(args)
         .stdin(if query.is_some() {
             Stdio::piped()

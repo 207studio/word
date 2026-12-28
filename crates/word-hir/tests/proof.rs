@@ -763,13 +763,16 @@ fn map_lookup_accepts_only_matching_immutable_key_projections() {
 }
 
 #[test]
-fn key_models_require_one_computed_scalar_sequence() {
+fn key_models_require_one_scalar_projection_or_sequence() {
     let mut ast = parse(
         "struct Bytes { ghost items:Seq<u8> }
          struct K { bytes:Bytes, n:i64 }
          model key units:Seq<u8> = bytes.items
          model size:i64 = n
-         struct Flags { data:Slice<bool> } model key flags:Seq<bool> = seq_view(data)",
+         struct Flags { data:Slice<bool> } model key flags:Seq<bool> = seq_view(data)
+         struct Item { id:u32, metadata:i64 } model key identity:u32 = id
+         struct Info { enabled:bool }
+         struct Group { info:Info } model key active:bool = info.enabled",
     );
     let hir = checked(&ast);
     ast.structs[1].models[0].is_key = false;
@@ -781,6 +784,8 @@ fn key_models_require_one_computed_scalar_sequence() {
         .any(|e| e.code == "E_PROOF_TYPE"));
     for src in [
         "struct K {} model key a:i64 = 1",
+        "struct K { x:i64 } model key a:i64 = x - x",
+        "struct K { x:f64 } model key a:f64 = x",
         "struct K {} model key a:Map<i64,bool> = map_empty()",
         "struct K {} model key a:Seq<f64> = seq_empty()",
         "struct K {} model key a:Seq<K> = seq_empty()",

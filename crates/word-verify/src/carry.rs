@@ -106,9 +106,21 @@ impl<'a> UnitCx<'_, 'a> {
         if depth > 16 {
             return true;
         }
-        if let Type::Struct(n) | Type::Enum(n) = ty {
+        if let Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } = ty {
             if let Some(decl) = self.drop_info.decl(n) {
-                if decl.effects.iter().any(|e| e == "mem" || e == "raw_mem") {
+                if let Some(summary) = self
+                    .view
+                    .program
+                    .summaries
+                    .drop_summary(&decl.crate_name, &decl.type_name)
+                {
+                    if summary.frees_params.contains(&0)
+                        || summary.memory.frees.contains(&0)
+                        || summary.opaque_inputs.contains(&0)
+                    {
+                        return true;
+                    }
+                } else if decl.effects.iter().any(|e| e == "mem" || e == "raw_mem") {
                     return true;
                 }
             }

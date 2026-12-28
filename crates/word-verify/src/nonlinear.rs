@@ -354,6 +354,15 @@ impl<'a> UnitCx<'_, 'a> {
             self.resolve_operand(st, &num),
             self.resolve_operand(st, &divisor),
         ];
+        if let Some(value) = operands[0]
+            .as_const()
+            .zip(operands[1].as_const())
+            .and_then(|(a, b)| crate::confirm::apply(op, a, b, ty))
+        {
+            let result = LinExpr::constant(value);
+            self.record_op(st, op, ty, operands, &result);
+            return result;
+        }
         let known = self.find_op(st, op, ty, &operands);
         let name = match known.as_ref().and_then(crate::state::single_var) {
             Some(name) => {
@@ -715,7 +724,17 @@ impl<'a> UnitCx<'_, 'a> {
                 _ => Type::I64,
             });
         }
-        self.joined_ty((l, r), st, subst, 0).map(OperandTy::integer)
+        self.joined_integer_ty((l, r), st, subst)
+    }
+
+    pub(crate) fn joined_integer_ty(
+        &self,
+        operands: (&Expr, &Expr),
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Type> {
+        self.joined_ty(operands, st, subst, 0)
+            .map(OperandTy::integer)
     }
 
     pub(crate) fn comparison_operand(

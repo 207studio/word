@@ -2111,7 +2111,7 @@ fn cmd_ws_build(args: &[String]) {
     }
 }
 
-fn demangle_local<'a>(ident: &str, name: &'a str) -> &'a str {
+pub(crate) fn demangle_local<'a>(ident: &str, name: &'a str) -> &'a str {
     let prefix = format!("{}__", ident);
     name.strip_prefix(&prefix).unwrap_or(name)
 }

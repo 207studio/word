@@ -17,6 +17,7 @@ fn below(path: &str, root: &str) -> bool {
 
 #[derive(PartialEq, Eq)]
 enum Projection {
+    Scalar(String),
     Extent(String),
     View(String),
     Hidden,
@@ -25,7 +26,7 @@ enum Projection {
 impl Projection {
     fn permits(&self, path: &str) -> bool {
         match self {
-            Self::Extent(p) => path == p,
+            Self::Scalar(p) | Self::Extent(p) => path == p,
             Self::View(p) => below(path, p),
             Self::Hidden => false,
         }
@@ -75,7 +76,7 @@ impl UnitCx<'_, '_> {
     }
 
     fn key_inputs(&self, owner: &str, path: &str, ty: &Type, out: &mut Projections) -> Option<()> {
-        if let Some(model) = self.key_model(owner, ty) {
+        if let Some(model) = self.key_projection(owner, ty) {
             let vars = HashMap::from([("x".into(), ty.clone())]);
             let (_, expanded) = self.contracts().resolve_model_path(
                 owner,
@@ -86,7 +87,9 @@ impl UnitCx<'_, '_> {
             )?;
             let relative =
                 |e: &Expr| Some(format!("{path}.{}", field_path(e)?.strip_prefix("x.")?));
-            let projection = if let Some(size) = crate::content::trusted_clause(&expanded) {
+            let projection = if model.ty.collection_kind().is_none() {
+                Projection::Scalar(relative(&expanded)?)
+            } else if let Some(size) = crate::content::trusted_clause(&expanded) {
                 Projection::Extent(relative(size)?)
             } else if let ExprKind::Call { callee, args, .. } = &expanded.kind {
                 match (callee.as_str(), args.as_slice()) {

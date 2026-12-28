@@ -194,7 +194,21 @@ impl<'a> Verifier<'a> {
         hir: Cow<'a, word_hir::HirProgram>,
         target: &str,
     ) -> Self {
-        let (items, item_diags) = items::build(program);
+        let (mut items, item_diags) = items::build(program);
+        let types = TypeTable::new(program);
+        for unit in &mut items.units {
+            let f = &mut unit.function;
+            if f.span.line == 0 {
+                if let Some(decl) = types.enum_decl(&f.crate_name, &unit.type_name) {
+                    f.span = decl.span;
+                    f.params[0].span = decl.span;
+                    items.own.insert(
+                        fn_canonical_key(f),
+                        own::analyze(&types, f, Some(&f.params[0].name)),
+                    );
+                }
+            }
+        }
         let view = hir_view::HirView::new(program, items.externs.iter().cloned(), hir);
         let mut resource_states = HashMap::new();
         resource_states.insert(
@@ -359,7 +373,7 @@ impl<'a> Verifier<'a> {
                 const_env: BTreeMap::new(),
                 const_types: BTreeMap::new(),
                 const_arrays: BTreeMap::new(),
-                types: TypeTable::new(program),
+                types,
                 layouts: TypeLayouts::build(program).ok(),
                 placed: borrow::Placed::default(),
                 param_writes: array_alias::WriteTable::new(),

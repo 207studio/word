@@ -58,13 +58,13 @@ Use `cursor_get(cursor, line, root, key)` for object members and `cursor_at(curs
 
 `xs.try_reserve(need)` requests total element capacity. `xs.try_push(value)` consumes its argument, including on failure. Both return `Result<(), AllocError>`. On `CapacityOverflow` or `OutOfMemory`, length, capacity and initialized elements remain unchanged. See the [allocation examples](../../examples/alloc_test.word).
 
-The verifier rejects raw `Thread@Running` handles in vectors and arrays. Keep workers in a `Vec<ScopedThread>` by calling `workers.push(scoped_thread(thread.spawn(worker, job)))`. Use `scoped_join_value(worker)` to consume a popped owner and return its `i64` result. Use `scoped_join(worker)` to discard the result. Dropping the vector joins all remaining workers, including on early return. The [scoped worker example](../../examples/scoped_workers.word) shares an atomic total across jobs.
+The verifier rejects raw `Thread@Running` handles in vectors and arrays. Keep workers in a `Vec<ScopedWorker>` by calling `workers.push(scoped_thread(thread.spawn(worker, job)))`. Use `scoped_join_value(worker)` to consume a popped owner and return its `i64` result. Use `scoped_join(worker)` to discard the result. Dropping the vector joins all remaining workers, including on early return. The [scoped worker example](../../examples/scoped_workers.word) shares an atomic total across jobs.
 
 For a raw handle, `thread.wait(t)` waits for completion and caches the result. It borrows a named handle or field. The owner must still call `thread.join(t)` to release the handle. Only the first wait or join performs the native join.
 
 ### Typed thread results
 
-Import `std_scoped::*` for `ScopedThread<T>`. When you also use `std_sync`, select individual imports to keep its original `ScopedThread` name out of scope. Create a completion pair, move the sender into the worker and bind the matching handle to the return slot.
+Import `std_scoped::*` for `ScopedThread<T>`. Use `ScopedWorker` for a plain join handle. The alias `std_sync::ScopedThread` remains available for existing code. With both wildcard imports, use `std_scoped::ScopedThread<T>` to spell the result type explicitly in a workspace. Create a completion pair, move the sender into the worker and bind the matching handle to the return slot.
 
 ```word
 fn message(own output: Completion<String>) -> i64 eff { mem, sync, diverge } {

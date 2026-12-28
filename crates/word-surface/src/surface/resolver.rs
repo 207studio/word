@@ -94,6 +94,7 @@ impl SurfaceResolver {
             drops: DropInfo::new(program),
             static_calls: None,
             stored: Default::default(),
+            setters: Default::default(),
             structs,
             enums,
             ifaces,
@@ -249,6 +250,7 @@ impl SurfaceResolver {
             self.resolve_function(&mut f)?;
             program.functions.push(f);
         }
+        program.functions.extend(self.setters.take());
         self.stored.take().emit(program)
     }
 

@@ -375,9 +375,9 @@ impl SurfaceResolver {
                         "push_str"
                     }
                     _ => {
-                        return Err(format!(
-                            "line {}:{}: E_TYPE_MISMATCH: format capture requires i64 or String",
-                            span.line, span.col
+                        return Err(super::stored::error(
+                            arg.span,
+                            "E_TYPE_MISMATCH: format capture requires i64 or String",
                         ))
                     }
                 }

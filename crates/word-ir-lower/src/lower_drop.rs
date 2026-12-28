@@ -309,7 +309,14 @@ impl<'a> FnLowerCtx<'a> {
             .cloned();
         let inout = arms.first().is_some_and(|a| a.inout);
         let root = flatten_field_access(scrutinee).0;
+        let inspect = matches!(root.kind, ExprKind::Var(_))
+            && hir_arms.iter().all(|arm| {
+                self.types
+                    .binding(arm)
+                    .is_none_or(|(_, ty)| !self.mod_ctx.drops.is_move_only(&ty))
+            });
         let owned = !inout
+            && !inspect
             && droppable.is_some()
             && match &root.kind {
                 ExprKind::Var(n) => self.vars.get(n).is_some_and(|b| !b.borrowed()),

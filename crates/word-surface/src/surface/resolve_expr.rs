@@ -202,6 +202,9 @@ impl SurfaceResolver {
             crate_name,
             span,
         };
+        if let ExprKind::Var(name) = &expr.kind {
+            env.use_alias(name)?;
+        }
         if let ExprKind::Var(name) | ExprKind::Call { callee: name, .. } = &expr.kind {
             if env.forbidden.contains(name) {
                 return Err(super::stored::error(
@@ -414,6 +417,9 @@ impl SurfaceResolver {
                 }
             }
             ExprKind::Index(l, r) => {
+                if !env.proof {
+                    env.read_index(l)?;
+                }
                 self.resolve_receiver(l, Ownership::View, &site)?;
                 self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                 let ty = self.infer_expr_ty(l, env);

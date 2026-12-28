@@ -219,10 +219,31 @@ impl VerifyState {
     }
 
     fn offset_hull(key: &str, arms: &[&Self], shared: usize) -> Option<(LinExpr, LinExpr)> {
+        fn definition(fact: &Formula, name: &str) -> Option<LinExpr> {
+            let Formula::And(parts) = fact else {
+                return None;
+            };
+            if let [Formula::Le(left), Formula::Le(right)] = parts.as_slice() {
+                let coefficient = *left.coeffs.get(name)?;
+                if matches!(coefficient, -1 | 1) && left.checked_scale(-1)? == *right {
+                    let mut value = left.checked_scale(-coefficient)?;
+                    value.coeffs.remove(name);
+                    return Some(value);
+                }
+            }
+            parts.iter().find_map(|part| definition(part, name))
+        }
         let mut incoming = arms.iter().map(|arm| {
             let name = arm.current_ssa(key);
             arm.arm_assignment(&name, shared)
-                .map_or_else(|| LinExpr::var(name), |(value, _)| value)
+                .map(|(value, _)| value)
+                .or_else(|| {
+                    arm.path_conds
+                        .iter()
+                        .skip(shared)
+                        .find_map(|f| definition(f, &name))
+                })
+                .unwrap_or_else(|| LinExpr::var(name))
         });
         let mut lower = incoming.next()?;
         if lower.coeffs.is_empty() {
@@ -328,12 +349,20 @@ impl VerifyState {
         if let Some((lower, upper)) =
             Self::offset_hull(key, arms, shared).or_else(|| Self::offset_hull(key, arms, 0))
         {
-            self.path_conds.push(Formula::ge(merged.clone(), lower));
-            self.path_conds.push(Formula::le(merged.clone(), upper));
+            if lower == upper {
+                self.path_conds.push(Formula::eq(merged.clone(), lower));
+            } else {
+                self.path_conds.push(Formula::ge(merged.clone(), lower));
+                self.path_conds.push(Formula::le(merged.clone(), upper));
+            }
         }
         let bounds = arms.iter().try_fold((max, min), |(lo, hi), arm| {
-            let value = LinExpr::var(arm.current_ssa(key));
-            let (l, h) = extract_lin_bounds(&arm.path_conds, &value)?;
+            let incoming = arm.current_ssa(key);
+            let (l, h) = arm
+                .join_bounds
+                .get(&incoming)
+                .copied()
+                .or_else(|| extract_lin_bounds(&arm.path_conds, &LinExpr::var(incoming)))?;
             Some((lo.min(l), hi.max(h)))
         });
         if let Some((lo, hi)) = bounds.filter(|(lo, hi)| lo <= hi) {

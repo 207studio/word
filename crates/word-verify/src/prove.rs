@@ -150,15 +150,11 @@ impl<'a> UnitCx<'_, 'a> {
 
 #[test]
 fn quantified_fallback_records_only_unsat_as_a_proof() {
-    if !std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| out.status.success())
-    {
-        return;
-    }
     let mut options = crate::ProofOptions::default();
     options.enable_z3();
+    if options.solver_identity().is_none() {
+        return;
+    }
     let program = word_ast::ast::Program::default();
     let verifier = crate::Verifier::new(&program).with_options(&options);
     let cx = UnitCx::new(&verifier.frozen);
