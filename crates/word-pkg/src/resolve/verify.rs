@@ -41,7 +41,7 @@ pub(super) fn build_verify_program(
         if dep == target_crate {
             continue;
         }
-        let mut dep_own = resolved_crates[dep].resolved_program.clone();
+        let mut dep_own = resolved_crates[dep].composition_input().clone();
         let mangled_main = mangle(&graph.crates[dep].ident, "main");
         if dep_own.functions.iter().any(|f| f.name == "main") {
             rename_fn_in_program(&mut dep_own, "main", &mangled_main);
@@ -105,6 +105,7 @@ pub(super) fn build_verify_program(
         upstream.ifaces.extend(dep_own.ifaces);
         upstream.iface_impls.extend(dep_own.iface_impls);
         upstream.functions.extend(dep_own.functions);
+        upstream.dispatch_tables.extend(dep_own.dispatch_tables);
         upstream.drops.extend(dep_own.drops);
         upstream.extern_fns.extend(dep_own.extern_fns);
     }
@@ -156,6 +157,14 @@ pub(super) fn build_verify_program(
         ifaces: prog.ifaces[upstream_ifaces..].to_vec(),
         iface_impls: prog.iface_impls[upstream_impls..].to_vec(),
         functions: prog.functions[upstream_functions..].to_vec(),
+        dispatch_tables: prog.functions[upstream_functions..]
+            .iter()
+            .filter_map(|f| {
+                prog.dispatch_tables
+                    .get(&f.name)
+                    .map(|targets| (f.name.clone(), targets.clone()))
+            })
+            .collect(),
         drops: prog.drops[upstream_drops..].to_vec(),
         extern_fns: own_program.extern_fns.clone(),
     };

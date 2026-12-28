@@ -1090,7 +1090,7 @@ impl<'a> UnitCx<'_, 'a> {
             for var in to_merge {
                 let merged = st.fresh(&var);
                 st.bind_ssa(var.clone(), merged.clone());
-                merge_buf_cap(st, &surviving_arms.iter().collect::<Vec<_>>(), &var);
+                merge_buf_cap(st, &arm_refs, &var);
                 self.assume_range_for_ssa_key(st, &var, &merged);
                 st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
@@ -1099,19 +1099,7 @@ impl<'a> UnitCx<'_, 'a> {
             let joined = surviving_arms.len() <= 8 && (narrowed || !merged_pairs.is_empty());
             self.unmodeled_assumption |= !joined && (narrowed || !merged_pairs.is_empty());
             if joined {
-                let mut disj = Vec::new();
-                for arm_st in &surviving_arms {
-                    let mut branch = Vec::new();
-                    for (var, merged) in &merged_pairs {
-                        let a_ssa = arm_st.current_ssa(var);
-                        branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(&a_ssa)));
-                    }
-                    branch.extend(arm_st.path_conds.iter().skip(pre_path_len).cloned());
-                    disj.push(Formula::And(branch));
-                }
-                if !disj.is_empty() {
-                    st.path_conds.push(Formula::Or(disj));
-                }
+                st.assume_match_arms(&surviving_arms, &merged_pairs, pre_path_len);
             }
             for (var, _) in &merged_pairs {
                 self.join_range(st, var, &arm_refs);

@@ -118,7 +118,13 @@ pub fn compile_ir_to_macho_arm64_debug(
 ) -> Result<MachODebugObject, String> {
     let module = &word_ir::stdio::lower(module, word_ir::stdio::Backend::LibSystem)?;
     let cg = apple_codegen(module, platform)?;
-    let functions = debug.functions(&cg.fn_offsets, &cg.lines, "main", 0, cg.code.len())?;
+    let functions = debug.functions(
+        &cg.fn_offsets,
+        &cg.lines,
+        "main",
+        0,
+        cg.call_tables.text_end(cg.code.len()),
+    )?;
     let sections = word_ir::debug::dwarf_sections(&functions)?;
     let (bytes, entry_offset) = encode_module(module, cg, platform, &functions, &sections)?;
     Ok(MachODebugObject {

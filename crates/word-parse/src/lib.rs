@@ -2773,6 +2773,25 @@ mod v3_tests {
                 };
                 match parsed {
                     Ok(prog) => {
+                        let namespace = files[i]
+                            .ancestors()
+                            .find(|dir| dir.parent().is_some_and(|p| p.ends_with("crates")))
+                            .and_then(|dir| dir.file_name()?.to_str())
+                            .map(|name| name.replace('-', "_"));
+                        if let Some(ns) = namespace {
+                            for s in prog.structs.iter().filter(|s| s.is_pub) {
+                                structs.insert(format!("{ns}::{}", s.name));
+                            }
+                            for e in prog.enums.iter().filter(|e| e.is_pub) {
+                                enums.insert(format!("{ns}::{}", e.name));
+                            }
+                            for a in prog.type_aliases.iter().filter(|a| a.is_pub) {
+                                aliases.insert(
+                                    format!("{ns}::{}", a.name),
+                                    (a.base.clone(), a.refinement.clone()),
+                                );
+                            }
+                        }
                         structs.extend(prog.structs.iter().map(|s| s.name.clone()));
                         enums.extend(prog.enums.iter().map(|e| e.name.clone()));
                         for a in prog.type_aliases {

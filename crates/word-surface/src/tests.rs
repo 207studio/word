@@ -124,6 +124,7 @@ fn defaults_bind_module_consts_and_patterns_but_preserve_arm_locals() {
     let default = expr(ExprKind::MatchExpr {
         scrutinee: Box::new(var("ModeValue")),
         arms: vec![MatchArm {
+            origin: Default::default(),
             inout: false,
             pattern: Some(var("ModeValue")),
             binding: None,
@@ -239,6 +240,7 @@ fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
             refinement: None,
             scrutinee: int(0),
             arms: vec![MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: None,
                 binding: None,
@@ -252,6 +254,7 @@ fn inferred_match_and_block_tails_snapshot_array_before_index_effects() {
                 expr(ExprKind::MatchExpr {
                     scrutinee: Box::new(int(1)),
                     arms: vec![MatchArm {
+                        origin: Default::default(),
                         inout: false,
                         pattern: None,
                         binding: None,
@@ -366,18 +369,21 @@ fn match_pattern_control_runs_only_after_earlier_arms_miss() {
         scrutinee: expr(ExprKind::Bool(false)),
         arms: vec![
             MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: Some(expr(ExprKind::Bool(false))),
                 binding: None,
                 body: vec![],
             },
             MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: Some(pattern),
                 binding: None,
                 body: vec![],
             },
             MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: None,
                 binding: None,

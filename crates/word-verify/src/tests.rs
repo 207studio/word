@@ -352,6 +352,46 @@ fn test_all_16_v1_soundness_regressions_rejected() {
 // 2. Structured Diagnostics v2 + SourceMap Resolution
 // =========================================================================
 #[test]
+fn proof_work_limits_identify_the_first_unfinished_obligation() {
+    use crate::borrow::budget::{Budget, Limits};
+    let mut sm = SourceMap::new();
+    let id = sm.add_file("accounting", "totals.word");
+    let program = parse_with_file(
+        "fn total(n: i64) -> i64 {\n    ret n + 1;\n}",
+        id,
+        "accounting",
+    );
+    for runtime in [false, true] {
+        let mut options = ProofOptions::default();
+        options.runtime_checks = runtime;
+        let mut verifier = Verifier::new(&program)
+            .with_sourcemap(&sm)
+            .with_options(&options);
+        verifier.prepare();
+        for (scope, function, obligation) in [("obligation", 256, 2), ("function", 6, 256)] {
+            let mut cx = UnitCx::new(&verifier.frozen);
+            cx.work = std::rc::Rc::new(Budget::new(Limits {
+                function,
+                obligation,
+            }));
+            cx.verify_fn(crate::unit::UnitId::Function(0));
+            let [d] = cx.diagnostics.as_slice() else {
+                panic!("{:?}", cx.diagnostics)
+            };
+            assert_eq!(d.code, "E_VERIFICATION_BUDGET");
+            assert_eq!(d.cause, DiagCause::SolverBudgetExceeded);
+            assert_eq!(
+                (d.file.as_str(), d.function.as_str(), d.line),
+                ("totals.word", "total", 2)
+            );
+            assert_eq!(d.violated_contract.as_deref(), Some("E_INT_OVERFLOW"));
+            assert!(d.message.contains(scope), "{d:?}");
+            assert!(cx.runtime_checks.is_empty());
+        }
+    }
+}
+
+#[test]
 fn test_sourcemap_populates_crate_file_and_fix_hint() {
     let mut sm = SourceMap::new();
     let fid = sm.add_file("net_parser", "crates/net_parser/src/frame.word");

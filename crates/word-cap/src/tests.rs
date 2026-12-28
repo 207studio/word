@@ -709,6 +709,7 @@ fn variant(name: &str) -> Option<Expr> {
 
 fn arm(pattern: Option<Expr>, body: Vec<Stmt>) -> MatchArm {
     MatchArm {
+        origin: Default::default(),
         inout: false,
         pattern,
         binding: None,

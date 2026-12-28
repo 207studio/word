@@ -5,7 +5,10 @@ use word_ast::ast::*;
 use word_smt::LinExpr;
 use word_verify_contracts::iface::impl_bindings;
 
+mod dependency;
 mod liskov;
+
+pub(crate) use dependency::key_dependency;
 
 #[test]
 fn copy_bound_excludes_only_concrete_move_only_targets() {
@@ -161,6 +164,9 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {
+        if !pre_mono {
+            self.check_key_dependencies(only_crate);
+        }
         let mut seen_impls: Vec<(String, &IfaceImplDecl)> = Vec::new();
         let impls = &self.frozen.program.iface_impls;
 
@@ -289,7 +295,11 @@ impl<'a> UnitCx<'_, 'a> {
 
                 let mut cx = UnitCx::new(self.frozen);
                 cx.fresh_queries = self.fresh_queries.clone();
+                cx.work_span = impl_fn.span;
                 cx.verify_liskov_method(iface, im, imp, impl_fn, &ty_subst);
+                if let Some(stop) = cx.work.exhausted() {
+                    cx.report_limit(impl_fn, stop);
+                }
                 self.diagnostics.extend(cx.diagnostics);
             }
         }

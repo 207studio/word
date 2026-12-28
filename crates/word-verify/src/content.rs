@@ -1,6 +1,7 @@
 mod ghost;
 mod record;
 pub(crate) use record::model_comparison;
+pub(crate) use record::Slot;
 mod relation;
 mod state;
 use crate::old::old_path;
@@ -220,6 +221,12 @@ impl UnitCx<'_, '_> {
                         })
                         .collect();
                 }
+                _ if access(base).is_some() => {
+                    return match self.nested_model(base, st, subst) {
+                        Some((Type::Generic { args, .. }, _)) => args,
+                        _ => Vec::new(),
+                    }
+                }
                 _ => return Vec::new(),
             }
         }
@@ -265,7 +272,7 @@ impl UnitCx<'_, '_> {
         }
     }
 
-    fn storage_type(&self, st: &VerifyState, key: &str) -> Option<Type> {
+    pub(crate) fn storage_type(&self, st: &VerifyState, key: &str) -> Option<Type> {
         if let Some(ty) = self
             .resolve_ssa_key_type(st, key)
             .filter(|ty| ty.collection_kind().is_some())

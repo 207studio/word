@@ -1,0 +1,88 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+enum Expr {
+    Literal(i64),
+    Sum(Vec<Expr>)
+}
+
+fn eval(view expr: Expr) -> i64 eff { mem } {
+    match expr {
+        Expr::Literal(n) => { ret n; }
+        Expr::Sum(terms) => {
+            let value = 0;
+            for term in terms {
+                value = wrapping_add(value, eval(term));
+            }
+            ret value;
+        }
+    }
+}
+
+fn indexed(view expr: Expr) -> i64 eff { mem } {
+    match expr {
+        Expr::Literal(n) => { ret n; }
+        Expr::Sum(terms) => {
+            let value = 0;
+            for i in 0..terms.len() {
+                value = wrapping_add(value, indexed(terms[i]));
+            }
+            ret value;
+        }
+    }
+}
+
+struct Node {
+    weight: i64,
+    branches: Vec<Node>,
+    next: Option<Box<Node>>
+}
+
+fn leaf(weight: i64) -> Node eff { mem } {
+    ret Node { weight: weight, branches: vec_new::<Node>(), next: Option::None };
+}
+
+fn total(view node: Node) -> i64
+    dec node
+    eff { mem }
+{
+    let value = node.weight;
+    for i in 0..node.branches.len() {
+        let view branch = node.branches.at(i);
+        value = wrapping_add(value, total(branch));
+    }
+    match node.next {
+        Option::Some(boxed) => { ret wrapping_add(value, total(box_at(boxed))); }
+        Option::None => { ret value; }
+    }
+}
+
+fn test_enum_walk() -> i64 eff { mem } {
+    let inner: Vec<Expr> = vec_new();
+    inner.push(Expr::Literal(-5));
+    inner.push(Expr::Literal(32));
+    let outer: Vec<Expr> = vec_new();
+    outer.push(Expr::Sum(inner));
+    outer.push(Expr::Literal(15));
+    let root = Expr::Sum(outer);
+    if eval(root) != 42 || indexed(root) != 42 { ret 1; }
+    ret 0;
+}
+
+fn test_mixed_walk() -> i64 eff { mem } {
+    let root = leaf(1);
+    let fork = leaf(11);
+    fork.branches.push(leaf(3));
+    fork.next = Option::Some(box_new(leaf(5)));
+    root.branches.push(fork);
+    root.branches.push(leaf(9));
+    root.next = Option::Some(box_new(leaf(13)));
+    if total(root) != 42 || total(root) != 42 { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_enum_walk() != 0 { ret 1; }
+    ret test_mixed_walk();
+}

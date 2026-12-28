@@ -1,0 +1,24 @@
+use std_core::*;
+use std_alloc::*;
+enum Expr { Num(f64), Bin(Box<Expr>, Box<Expr>) }
+struct Output { count: i64 }
+fn eval(view e: Expr) -> Option<f64> dec e eff { mem } {
+    match e {
+        Expr::Num(v) => { ret .Some(v); }
+        Expr::Bin(a, b) => {
+            let marker = Output { count: 0 };
+            ret .Some(eval(box_at(a))? + eval(box_at(b))?);
+        }
+    }
+}
+fn show(view e: Expr, inout out: Output) dec e eff { mem } {
+    match e {
+        Expr::Num(v) => { out.count = wrapping_add(out.count, 1); }
+        Expr::Bin(l, r) => {
+            show(box_at(l), out);
+            out.count = wrapping_add(out.count, 1);
+            show(box_at(r), out);
+        }
+    }
+}
+fn main() -> i64 { ret 0; }

@@ -1,0 +1,79 @@
+use std_core::*;
+
+struct Pair {
+    a: i64,
+    b: i64
+}
+
+struct Entry {
+    pair: Pair,
+    position: (i64, i64)
+}
+
+fn test_destructure() -> i64 {
+    let p = Pair { a: 4, b: 7 };
+    let Pair { a, b } = p;
+    if a != 4 || b != 7 { ret 1; }
+    let Pair { a: first, .. } = p;
+    if first != 4 { ret 2; }
+    let row = Entry { pair: p, position: (8, 9) };
+    let Entry { pair: Pair { b: second, .. }, position: (_, y) } = row;
+    if second != 7 || y != 9 { ret 3; }
+    let (Pair { a: n, b: _ }, (x, _)) = (p, row.position);
+    if n != 4 || x != 8 { ret 4; }
+    ret 0;
+}
+
+fn read_nested(own item: Option<Option<i64>>) -> i64 {
+    ret match item {
+        Option::Some(Option::Some(x)) => x,
+        .Some(.None) => -1,
+        .None => -2
+    };
+}
+
+fn read_result(own item: Result<Option<i64>, i64>) -> i64 {
+    match item {
+        Result::Ok(Option::Some(v)) => { ret v; }
+        Result::Err(e) => { ret e; }
+        _ => { ret 0; }
+    }
+}
+
+fn test_nested_variants() -> i64 {
+    if read_nested(.Some(.Some(12))) != 12 { ret 1; }
+    if read_nested(.Some(.None)) != -1 { ret 2; }
+    if read_nested(.None) != -2 { ret 3; }
+    if read_result(.Ok(.Some(11))) != 11 { ret 4; }
+    if read_result(.Ok(.None)) != 0 { ret 5; }
+    if read_result(.Err(-5)) != -5 { ret 6; }
+    ret 0;
+}
+
+fn classify(n: i64) -> i64 {
+    ret match n {
+        -10..0 => -1,
+        0..10 => 1,
+        48..=57 => 2,
+        _ => 0
+    };
+}
+
+fn test_ranges_and_products() -> i64 {
+    if classify(-10) != -1 || classify(-1) != -1 { ret 1; }
+    if classify(0) != 1 || classify(9) != 1 || classify(10) != 0 { ret 2; }
+    if classify(48) != 2 || classify(57) != 2 || classify(58) != 0 { ret 3; }
+    let row = Entry { pair: Pair { a: 1, b: 2 }, position: (4, 8) };
+    let result = match row {
+        Entry { pair: Pair { a: 0..10, .. }, position: (x, y) } if y > x => y,
+        _ => 0
+    };
+    if result != 8 { ret 4; }
+    ret match row.position { (a, b) => { if a == 4 && b == 8 { 0 } else { 5 } } };
+}
+
+fn main() -> i64 {
+    if test_destructure() != 0 { ret 1; }
+    if test_nested_variants() != 0 { ret 2; }
+    ret test_ranges_and_products();
+}

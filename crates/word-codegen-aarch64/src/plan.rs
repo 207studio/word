@@ -48,7 +48,10 @@ impl CodegenAArch64 {
         }
         let mut spans = starts.into_iter().peekable();
         while let Some((start, (owner, kind))) = spans.next() {
-            let end = spans.peek().map_or(self.code.len(), |&(offset, _)| offset);
+            let end = spans.peek().map_or(
+                self.call_tables.text_end(self.code.len()),
+                |&(offset, _)| offset,
+            );
             plan.span(text, base + start, base + end, &local(owner), kind);
         }
         if self.apple_abi {
@@ -79,6 +82,9 @@ impl CodegenAArch64 {
                 &format!("L_.const.{}", fixup.rodata_offset),
             );
         }
+        self.call_tables.record(&mut plan, text, base, |id| {
+            local(&module.functions[id.0 as usize].name)
+        });
         for span in &mut plan.spans {
             span.relocations.sort_unstable_by_key(|r| r.offset);
         }

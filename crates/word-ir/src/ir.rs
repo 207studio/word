@@ -471,6 +471,14 @@ pub enum Inst {
         args: Vec<ValueId>,
         sret: Option<ValueId>,
     },
+    CallTable {
+        dst: Option<ValueId>,
+        dst_len: Option<ValueId>,
+        index: ValueId,
+        callees: Vec<FuncId>,
+        args: Vec<ValueId>,
+        sret: Option<ValueId>,
+    },
     Intrinsic {
         dst: Option<ValueId>,
         dst_len: Option<ValueId>,
@@ -480,6 +488,22 @@ pub enum Inst {
 }
 
 impl Inst {
+    pub fn callees(&self) -> &[FuncId] {
+        match self {
+            Self::Call { callee, .. } => std::slice::from_ref(callee),
+            Self::CallTable { callees, .. } => callees,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn callees_mut(&mut self) -> &mut [FuncId] {
+        match self {
+            Self::Call { callee, .. } => std::slice::from_mut(callee),
+            Self::CallTable { callees, .. } => callees,
+            _ => &mut [],
+        }
+    }
+
     pub fn defs(&self) -> Vec<ValueId> {
         match self {
             Inst::ConstInt { dst, .. }
@@ -499,7 +523,9 @@ impl Inst {
             | Inst::Store { .. }
             | Inst::MemCopy { .. }
             | Inst::MemZero { .. } => Vec::new(),
-            Inst::Call { dst, dst_len, .. } | Inst::Intrinsic { dst, dst_len, .. } => {
+            Inst::Call { dst, dst_len, .. }
+            | Inst::CallTable { dst, dst_len, .. }
+            | Inst::Intrinsic { dst, dst_len, .. } => {
                 let mut out = Vec::new();
                 if let Some(d) = dst {
                     out.push(*d);
@@ -530,6 +556,13 @@ impl Inst {
             Inst::Store { addr, val, .. } => vec![*addr, *val],
             Inst::MemCopy { dst, src, .. } => vec![*dst, *src],
             Inst::MemZero { dst, .. } => vec![*dst],
+            Inst::CallTable {
+                index, args, sret, ..
+            } => std::iter::once(index)
+                .chain(args)
+                .chain(sret)
+                .copied()
+                .collect(),
             Inst::Call { args, sret, .. } => {
                 let mut out = args.clone();
                 if let Some(s) = sret {

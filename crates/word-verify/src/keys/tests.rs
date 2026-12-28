@@ -45,6 +45,44 @@ fn policy(sealed: bool) -> CrateCapPolicy {
 }
 
 #[test]
+fn relaxed_modes_prefer_strict_proofs_without_sharing_their_own_entries() {
+    let dir = cache_dir("modes");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let source = (0..33)
+        .map(|i| format!("fn f{i}() -> i64 ens ret == {i} {{ ret {i}; }}"))
+        .collect::<String>();
+    let program = word_mono::elaborate_program(&parse(&source)).unwrap();
+    let mut run = |z3, runtime| {
+        let mut options = ProofOptions::default();
+        options.runtime_checks = runtime;
+        if z3 {
+            options.enable_z3();
+        }
+        let mut verifier = Verifier::new(&program).with_options(&options);
+        let report = verifier.verify_program(&mut cache, true);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert!(report.runtime_checks.is_empty());
+        assert!(!options.used_z3());
+        report
+    };
+    let modes = [(false, true), (true, false), (true, true)];
+    for (z3, runtime) in modes {
+        assert_eq!(run(z3, runtime).cached_hits, 0);
+    }
+    let strict = run(false, false);
+    assert_eq!(strict.cached_hits, 0);
+    assert!(strict.fresh_queries > 0);
+    for (z3, runtime) in modes {
+        let hit = run(z3, runtime);
+        assert_eq!(hit.cached_hits, 33);
+        assert_eq!(hit.fresh_queries, 0);
+        assert_eq!(hit.proven_obligations, strict.proven_obligations);
+        assert_eq!(hit.proof_hashes["f0"], strict.proof_hashes["f0"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn recursive_reader_rechecks_owned_projection_evidence() {
     let source = "
         pub opaque struct Link<T> { ptr:i64, spare:i64 }

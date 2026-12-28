@@ -47,7 +47,14 @@ impl Pass<'_, '_> {
         }
     }
 
-    fn readonly_field(&self, name: &str, fields: &[String]) -> bool {
+    pub(super) fn check_mutation(&mut self, path: &[String], span: Span) {
+        if let Some(access) = self.var(&path[0]).and_then(|v| v.match_access.as_ref()) {
+            access.written.set(true);
+        }
+        self.check_access(path, true, span);
+    }
+
+    pub(super) fn readonly_field(&self, name: &str, fields: &[String]) -> bool {
         let Some(mut ty) = self.var(name).and_then(|v| v.ty.as_ref()) else {
             return false;
         };

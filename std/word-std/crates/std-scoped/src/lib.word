@@ -1,0 +1,56 @@
+use std_core::*;
+use std_sync::Mutex;
+use std_sync::mutex_new;
+use std_sync::mutex_clone;
+use std_sync::mutex_lock;
+use std_sync::guard_at_mut;
+use std_sync::scoped_thread;
+use std_sync::scoped_join;
+
+pub opaque struct Completion<T> {
+    slot: Mutex<Option<T>>
+}
+
+pub opaque struct ReturnSlot<T> {
+    slot: Mutex<Option<T>>
+}
+
+pub opaque struct ScopedThread<T> {
+    worker: std_sync::ScopedThread,
+    result: ReturnSlot<T>
+}
+
+pub fn completion<T>() -> (Completion<T>, ReturnSlot<T>) eff { mem, sync } {
+    let empty: Option<T> = Option::None;
+    let slot = mutex_new(empty);
+    let sender = Completion { slot: mutex_clone(slot) };
+    ret (sender, ReturnSlot { slot: slot });
+}
+
+impl<T> Completion<T> {
+    pub fn send(own self, own value: T) eff { mem, sync, diverge } {
+        let guard = mutex_lock(self.slot);
+        let previous = replace(guard_at_mut(guard), Option::Some(value));
+    }
+}
+
+impl<T> ReturnSlot<T> {
+    pub fn bind(own self, own handle: Thread@Running) -> ScopedThread<T> {
+        ret ScopedThread { worker: scoped_thread(handle), result: self };
+    }
+}
+
+impl<T> ScopedThread<T> {
+    pub fn join(own self) -> Option<T> eff { mem, sync, thread, diverge } {
+        scoped_join(self.worker);
+        let guard = mutex_lock(self.result.slot);
+        ret replace(guard_at_mut(guard), Option::None);
+    }
+}
+
+fn verify_scoped(own handle: Thread@Running) -> Option<i64> eff { mem, sync, thread, diverge } {
+    let (sender, result) = completion::<i64>();
+    sender.send(42);
+    let worker = result.bind(handle);
+    ret worker.join();
+}

@@ -283,6 +283,49 @@ fn an_inout_call_cannot_share_an_expression_with_its_target() {
 }
 
 #[test]
+fn explicit_take_requires_initialized_inout_writebacks() {
+    let start = "fn f(inout b: Buf, cond: bool) -> Buf { let own prior: Buf = b;";
+    let check = |body: &str| run(&format!("{start} {body} ret prior; }}"));
+    expect(&check("b = make();"), &[], &[]);
+    expect(
+        &check("if cond { b = make(); } else { b = make(); }"),
+        &[],
+        &[],
+    );
+    expect(&check("if cond { b = make(); } b = make();"), &[], &["Buf"]);
+    for (body, code) in [
+        ("", "E_STACK_ESCAPE"),
+        ("if cond { b = make(); }", "E_STACK_ESCAPE"),
+        ("if cond { ret prior; } b = make();", "E_STACK_ESCAPE"),
+        ("peek(b); b = make();", "E_USE_AFTER_MOVE"),
+        ("b.ptr = 2; b = make();", "E_USE_AFTER_MOVE"),
+    ] {
+        let report = check(body);
+        assert!(report.diags.iter().any(|d| d.code == code), "{body}");
+    }
+    for (body, code) in [
+        (
+            "fn f(view b: Buf) { let own prior: Buf = b; }",
+            "E_STACK_ESCAPE",
+        ),
+        (
+            "fn f(inout b: Buf) { let view v = b; let own prior: Buf = b; b = make(); peek(v); }",
+            "E_ALIAS_CONFLICT",
+        ),
+        (
+            "fn f(inout b: Buf) { let inout v = b; let own prior: Buf = v; }",
+            "E_STACK_ESCAPE",
+        ),
+        (
+            "fn f(inout b: Buf) { let own prior: Buf = b; }",
+            "E_STACK_ESCAPE",
+        ),
+    ] {
+        assert!(run(body).diags.iter().any(|d| d.code == code), "{body}");
+    }
+}
+
+#[test]
 fn assignment_through_a_view_is_rejected_and_through_inout_drops_the_old_value() {
     expect(&run("fn f(inout b: Buf) {\n b = make()\n}"), &[], &["Buf"]);
     expect(
@@ -501,6 +544,35 @@ fn local_slice_reborrows_retain_the_owner() {
             diags(&report)
         );
     }
+}
+
+#[test]
+fn match_inout_hint_requires_a_write_to_the_borrowed_payload() {
+    for (body, suggests_inout) in [
+        ("b.ptr = 1", true),
+        ("inc(b.ptr)", true),
+        ("peek(b)", false),
+        ("take(b)", false),
+        ("b.ptr = 1; take(b)", false),
+        ("let other = make(); inc(other.ptr)", false),
+        ("if true { let b = make(); inc(b.ptr) }", false),
+    ] {
+        let report = with_mutators(&format!(
+            "fn f(inout m: Msg) {{ match m {{ Msg::Data(b) => {{ {body} }} Msg::Empty => {{}} }} }}"
+        ));
+        let diag = &report.diags[0];
+        assert_eq!(diag.code, "E_STACK_ESCAPE", "{body}");
+        assert_eq!(
+            diag.hint.contains("`match inout m`"),
+            suggests_inout,
+            "{body}"
+        );
+    }
+    let report = with_mutators(
+        "fn f(view m: Msg) { match m { Msg::Data(b) => { inc(b.ptr) } Msg::Empty => {} } }",
+    );
+    assert_eq!(report.diags[0].code, "E_VIEW_MUTATE");
+    assert!(!report.diags[0].hint.contains("match inout"));
 }
 
 #[test]

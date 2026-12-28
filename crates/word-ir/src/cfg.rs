@@ -12,10 +12,8 @@ pub fn recursive_functions(module: &IrModule) -> Vec<bool> {
             func.blocks
                 .iter()
                 .flat_map(|block| &block.insts)
-                .filter_map(|inst| match inst {
-                    Inst::Call { callee, .. } => Some(callee.0 as usize),
-                    _ => None,
-                })
+                .flat_map(Inst::callees)
+                .map(|callee| callee.0 as usize)
                 .collect()
         })
         .collect();

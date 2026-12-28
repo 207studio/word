@@ -7,6 +7,7 @@ pub(super) fn bool_if_arms(
 ) -> Vec<MatchArm> {
     vec![
         MatchArm {
+            origin: Default::default(),
             inout: false,
             pattern: Some(Expr {
                 kind: ExprKind::Bool(true),
@@ -16,6 +17,7 @@ pub(super) fn bool_if_arms(
             body: then_body,
         },
         MatchArm {
+            origin: Default::default(),
             inout: false,
             pattern: None,
             binding: None,

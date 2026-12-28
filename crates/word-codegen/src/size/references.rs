@@ -26,6 +26,9 @@ pub(super) fn validate(
         }
     }
     for span in &plan.spans {
+        if span.kind == SpanKind::CallTable && span.end - span.start != span.relocations.len() * 4 {
+            return Err(format!("incomplete call table '{}'", span.owner));
+        }
         for edge in &span.relocations {
             let at = edge.offset;
             if !(span.start..span.end).contains(&at) || !sites.insert(at) {
@@ -40,6 +43,13 @@ pub(super) fn validate(
                 wasm(file, image, at, name, target)?
             } else if at + 4 > span.end {
                 false
+            } else if span.kind == SpanKind::CallTable {
+                let address = span.start.checked_add_signed(file.u32(at)? as i32 as isize);
+                (at - span.start).is_multiple_of(4)
+                    && target.is_some_and(|s| {
+                        matches!(s.kind, SpanKind::Function | SpanKind::Helper)
+                            && Some(s.start) == address
+                    })
             } else if let Some(symbol) = image.import_sites.get(&at) {
                 symbol == name
             } else if let Some(address) = image.object_data.get(&at) {
@@ -61,6 +71,7 @@ pub(super) fn validate(
         .import_sites
         .keys()
         .chain(image.object_data.keys())
+        .chain(image.wasm_elements.keys())
         .all(|at| sites.contains(at))
     {
         return Err("unrecorded object relocation".into());
@@ -154,6 +165,9 @@ fn wasm(
     name: &str,
     target: Option<&ByteSpan>,
 ) -> Result<bool, String> {
+    if let Some(&index) = image.wasm_elements.get(&at) {
+        return Ok(image.wasm_indices.get(index).is_some_and(|s| s == name));
+    }
     let opcode = file.0[at];
     if opcode == 0x10 {
         let mut operand = at + 1;
@@ -168,6 +182,11 @@ fn wasm(
     let mut operand = at + 1;
     Ok(match (span.section.as_str(), opcode) {
         ("memory", 0x28..=0x40 | 0xfc) => true,
+        ("element", 0x41) => {
+            let base = file.sleb(&mut operand)? as u32;
+            image.wasm_tables.get(&base) == Some(&span.start)
+                && file.slice(operand, 2)? == [0x6a, 0x11]
+        }
         ("global", 0x23 | 0x24) => {
             image.wasm_globals.get(file.uleb(&mut operand)?) == Some(&span.start)
         }

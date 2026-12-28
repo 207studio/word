@@ -228,7 +228,11 @@ impl<'a> UnitCx<'_, 'a> {
             {
                 for (p, a) in sig.params.iter().zip(args) {
                     if self.writes_place(&sig, p) {
-                        out.extend(place_path(a));
+                        if let Some(path) = place_path(a) {
+                            out.push(path);
+                        } else if self.projection_kind(f, a) == Some(Ownership::Inout) {
+                            self.borrowed_places(f, a, out);
+                        }
                     }
                 }
             } else if callee == "mem.put" {

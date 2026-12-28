@@ -34,6 +34,7 @@ impl UnitCx<'_, '_> {
         self.call_graph.is_recursive(key)
             && !f.effects.iter().any(|e| e == "diverge")
             && !self.has_structural_drop(f, key)
+            && !self.inferred_descent(f)
     }
 
     pub(crate) fn has_structural_drop(&self, f: &FnDecl, key: &str) -> bool {
@@ -155,8 +156,8 @@ impl UnitCx<'_, '_> {
             .then_some(element)
     }
 
-    pub(crate) fn owned_projection(&self, getter: &HirFn) -> bool {
-        let [param] = getter.params.as_slice() else {
+    pub(super) fn projects_storage(&self, getter: &HirFn) -> bool {
+        let Some(param) = getter.params.first() else {
             return false;
         };
         let HirTy::Struct(id, args) = &param.ty else {
@@ -165,12 +166,7 @@ impl UnitCx<'_, '_> {
         let Some(owner) = self.view.program.struct_by_def(*id) else {
             return false;
         };
-        if !args.is_empty()
-            || getter.is_proof()
-            || getter.crate_name != owner.crate_name
-            || !matches!(param.ownership, Ownership::View | Ownership::Inout)
-            || getter.ret_ownership != param.ownership
-        {
+        if !args.is_empty() || getter.crate_name != owner.crate_name {
             return false;
         }
         let Some(unit) = self
@@ -190,6 +186,97 @@ impl UnitCx<'_, '_> {
             .get(&key)
             .and_then(|targets| self.owned_element(*id, &unit.function, &key, targets))
             .is_some_and(|element| element.projects(owner, param.local, getter))
+    }
+}
+
+impl crate::Frozen<'_> {
+    pub(crate) fn indexed_extent(&self, mut id: DefId) -> Option<String> {
+        use word_hir::{HirCallTarget, HirExpr, HirExprKind, HirStmt, HirStmtKind};
+        let hir = &self.view.program;
+        let mut path = Vec::new();
+        let mut seen = BTreeSet::new();
+        while seen.insert(id) {
+            let getter = hir.fn_by_def(id)?;
+            let [receiver, index] = getter.params.as_slice() else {
+                return None;
+            };
+            if !matches!(getter.ret_ownership, Ownership::Inout | Ownership::View)
+                || receiver.ownership != getter.ret_ownership
+                || index.ty != HirTy::I64
+            {
+                return None;
+            }
+            let HirTy::Struct(owner, _) = receiver.ty else {
+                return None;
+            };
+            let owner = hir.struct_by_def(owner)?;
+            if let [HirStmt {
+                kind:
+                    HirStmtKind::Return(HirExpr {
+                        kind:
+                            HirExprKind::Call {
+                                target: HirCallTarget::Direct(next, _),
+                                args,
+                            },
+                        ..
+                    }),
+                ..
+            }] = getter.body.as_slice()
+            {
+                let [base, at] = args.as_slice() else {
+                    return None;
+                };
+                if evidence::local(at)? != index.local {
+                    return None;
+                }
+                let mut root = base;
+                let start = path.len();
+                while let HirExprKind::FieldAccess(inner, field) = &root.kind {
+                    path.push(field.as_str());
+                    root = inner;
+                }
+                if evidence::local(root)? != receiver.local {
+                    return None;
+                }
+                path[start..].reverse();
+                id = *next;
+                continue;
+            }
+            if getter.crate_name != owner.crate_name
+                || !self
+                    .cap_policy
+                    .sealed
+                    .get(&owner.crate_name)
+                    .is_some_and(|effects| effects.contains("raw_mem"))
+            {
+                return None;
+            }
+            let extent = evidence::indexed_address(owner, hir.drop_for_type(owner.def)?, getter)?;
+            let decl = self.types.struct_decl(&owner.crate_name, &owner.name)?;
+            let storage = decl.models.iter().any(|model| {
+                let Type::Generic { name, args } = &model.ty else {
+                    return false;
+                };
+                let [element] = args.as_slice() else {
+                    return false;
+                };
+                name == "Seq"
+                    && HirTy::from_ast(element, &owner.crate_name, &hir.defs, &hir.consts)
+                        .ok()
+                        .as_ref()
+                        == Some(&getter.ret_ty)
+                    && crate::content::trusted_clause(&model.expr)
+                        .and_then(crate::summary::field_path)
+                        .as_deref()
+                        == Some(extent)
+            });
+            if !decl.is_opaque || !storage {
+                return None;
+            }
+            path.push(extent);
+            return Some(path.join("."));
+        }
+        None
     }
 }
 

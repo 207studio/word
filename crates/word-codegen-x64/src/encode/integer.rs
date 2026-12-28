@@ -33,6 +33,18 @@ pub(crate) trait Integer: Encode {
     const REG_DST_IN_RM: bool = false;
     const BRANCHLESS_SAT_SUB: bool = true;
 
+    fn emit_call_table(&mut self, index: Operand, count: usize) -> Result<usize, String> {
+        let count = i32::try_from(count).map_err(|_| "call table too large")?;
+        self.emit_read(R10, index);
+        self.emit_alu(Alu::Cmp, R10, Operand::Imm(count));
+        self.emit(&[0x72, 2, 0x0f, 0x0b]);
+        let site = self.emit_lea_rip(R11);
+        self.emit_value_load(Operand::Reg(R10), R11, Some((R10, 2)), 0, MemWidth::I32);
+        self.emit_alu(Alu::Add, R11, Operand::Reg(R10));
+        self.emit_group(0xff, 2, R11);
+        Ok(site)
+    }
+
     fn emit_cmp(&mut self, lhs: Operand, rhs: Operand) {
         let left = self.input_reg(lhs, R10);
         self.emit_alu(Alu::Cmp, left, rhs);

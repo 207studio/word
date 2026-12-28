@@ -25,6 +25,9 @@ impl SurfaceResolver {
         for param in &closure.params {
             let input = inputs.next().flatten();
             super::bind_ty(&mut local, &param.name, param.ty.clone().or(input));
+            if param.ownership == Ownership::View {
+                local.views.insert(param.name.clone());
+            }
         }
         let result = closure
             .result_hint
@@ -76,6 +79,84 @@ impl SurfaceResolver {
         }))
     }
 
+    pub(super) fn needs_index_borrow(&self, expr: &Expr, site: &CallSite) -> bool {
+        if !matches!(expr.kind, ExprKind::Index(..)) || site.env.proof {
+            return false;
+        }
+        self.infer_expr_ty(expr, site.env).is_some_and(|ty| {
+            if let Type::TypeParam(tp) = &ty {
+                return !site
+                    .bounds
+                    .get(tp)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Bound::interface)
+                    .any(|b| b.iface == "Copy");
+            }
+            self.drops.is_move_only(&ty)
+        })
+    }
+
+    pub(super) fn valid_element_view(&self, owner: &Type, callee: &str, mode: Ownership) -> bool {
+        let sig = &self.fn_sigs[callee];
+        if sig.ret_mode != mode
+            || sig.param_modes.first() != Some(&mode)
+            || sig.param_tys.len() != 2
+            || sig.param_tys[1] != Type::I64
+            || sig.is_proof
+        {
+            return false;
+        }
+        let model = self.collection_type(owner, CollectionKind::Vector);
+        if let Some(element) = SpecRead::Sequence.result(model) {
+            let subst = self.callee_param_subst(callee, Some(owner), &[]);
+            return substitute_type(&sig.ret_ty, &subst) == element;
+        }
+        true
+    }
+
+    pub(super) fn resolve_receiver(
+        &self,
+        expr: &mut Expr,
+        mode: Ownership,
+        site: &CallSite,
+    ) -> Result<(), String> {
+        let &CallSite {
+            fn_ret_ty,
+            env,
+            bounds,
+            crate_name,
+            ..
+        } = site;
+        if !env.proof && matches!(mode, Ownership::View | Ownership::Inout) {
+            if let ExprKind::Index(base, index) = &mut expr.kind {
+                let method = if mode == Ownership::Inout {
+                    "at_mut"
+                } else {
+                    "at"
+                };
+                let ty = self.infer_expr_ty(base, env);
+                if let Some(callee) = self
+                    .vec_accessor(ty.as_ref(), method, crate_name, expr.span)?
+                    .filter(|name| {
+                        ty.as_ref()
+                            .is_some_and(|owner| self.valid_element_view(owner, name, mode))
+                    })
+                {
+                    self.resolve_receiver(base, mode, site)?;
+                    self.resolve_expr(index, Some(&Type::I64), fn_ret_ty, env, bounds, crate_name)?;
+                    expr.kind = ExprKind::Call {
+                        callee,
+                        args: vec![super::take_expr(base), super::take_expr(index)],
+                        type_args: Vec::new(),
+                    };
+                    return Ok(());
+                }
+            }
+        }
+        self.resolve_expr(expr, None, fn_ret_ty, env, bounds, crate_name)
+    }
+
     pub(super) fn resolve_expr(
         &self,
         expr: &mut Expr,
@@ -93,6 +174,14 @@ impl SurfaceResolver {
             crate_name,
             span,
         };
+        if let ExprKind::Var(name) | ExprKind::Call { callee: name, .. } = &expr.kind {
+            if env.forbidden.contains(name) {
+                return Err(super::stored::error(
+                    span,
+                    "E_CLOSURE_ESCAPE: stored literal captures a local",
+                ));
+            }
+        }
         match &mut expr.kind {
             ExprKind::Quantifier {
                 binder,
@@ -116,7 +205,11 @@ impl SurfaceResolver {
                 )?;
             }
             ExprKind::Closure(closure) => {
-                self.resolve_closure(closure, &site, std::iter::empty(), None)?
+                if let Some(ty) = expected.filter(|t| t.is_stored_fn()) {
+                    expr.kind = self.store_literal(closure, ty, &site)?;
+                } else {
+                    self.resolve_closure(closure, &site, std::iter::empty(), None)?
+                }
             }
             ExprKind::MethodCall {
                 receiver,
@@ -132,9 +225,29 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
-                if let Some((name, method)) =
-                    super::receiver_or_intrinsic(callee).filter(|(name, _)| env.contains_key(name))
-                {
+                if let Some(ty) = super::known_ty(env, callee).filter(|ty| ty.is_stored_fn()) {
+                    let target = Expr {
+                        kind: ExprKind::Var(callee.clone()),
+                        span,
+                    };
+                    expr.kind = self.invoke_stored(target, ty, args, type_args, &site)?;
+                    return Ok(());
+                }
+                let receiver =
+                    super::receiver_or_intrinsic(callee).filter(|(name, _)| env.contains_key(name));
+                let receiver = match receiver {
+                    Some((name, method)) if !matches!(name, "bits" | "math" | "time") => {
+                        let ty = super::known_ty(env, name);
+                        let field = ty.and_then(|t| self.lookup_field_ty(t, method));
+                        (field.is_some_and(|t| t.is_stored_fn())
+                            || self
+                                .lookup_impl_method(ty, method, crate_name, span)?
+                                .is_some())
+                        .then_some((name, method))
+                    }
+                    other => other,
+                };
+                if let Some((name, method)) = receiver {
                     let mut receiver = Box::new(Expr {
                         kind: ExprKind::Var(name.into()),
                         span,
@@ -212,13 +325,22 @@ impl SurfaceResolver {
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut stack: Vec<&mut Expr> = vec![expr];
-                let mut has_add = false;
+                let mut has_string_op = false;
                 while let Some(cur) = stack.pop() {
                     if !matches!(&cur.kind, ExprKind::BinOp(_, _, _)) {
-                        self.resolve_expr(cur, None, fn_ret_ty, env, bounds, crate_name)?;
+                        if matches!(cur.kind, ExprKind::Index(..))
+                            && self.string_type(cur, env).is_some()
+                        {
+                            self.resolve_receiver(cur, Ownership::View, &site)?;
+                        } else {
+                            self.resolve_expr(cur, None, fn_ret_ty, env, bounds, crate_name)?;
+                        }
                         continue;
                     }
-                    has_add |= matches!(cur.kind, ExprKind::BinOp(BinOp::Add, _, _));
+                    has_string_op |= matches!(
+                        cur.kind,
+                        ExprKind::BinOp(BinOp::Add | BinOp::Eq | BinOp::Ne, _, _)
+                    );
                     let is_ctx_eq = matches!(
                         &cur.kind,
                         ExprKind::BinOp(BinOp::Eq | BinOp::Ne, l, r)
@@ -259,12 +381,12 @@ impl SurfaceResolver {
                         stack.push(l.as_mut());
                     }
                 }
-                if has_add {
-                    self.lower_string_adds(expr, env);
+                if has_string_op {
+                    self.lower_string_ops(expr, env);
                 }
             }
             ExprKind::Index(l, r) => {
-                self.resolve_expr(l, None, fn_ret_ty, env, bounds, crate_name)?;
+                self.resolve_receiver(l, Ownership::View, &site)?;
                 self.resolve_expr(r, None, fn_ret_ty, env, bounds, crate_name)?;
                 let ty = self.infer_expr_ty(l, env);
                 let get = if env.proof {
@@ -375,8 +497,14 @@ impl SurfaceResolver {
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
-            | ExprKind::Var(_)
             | ExprKind::NewResource { .. } => {}
+            ExprKind::Var(name) => {
+                if !env.contains_key(name) {
+                    if let Some(item) = self.fn_sigs.get(name) {
+                        expr.kind = self.store_item(name, item, expected, &site)?;
+                    }
+                }
+            }
             ExprKind::Try(inner) => {
                 let target = match fn_ret_ty {
                     Type::Generic { name, args }
@@ -423,7 +551,7 @@ impl SurfaceResolver {
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.resolve_expr(scrutinee, None, fn_ret_ty, env, bounds, crate_name)?;
-                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                let scr_ty = self.resolve_patterns(scrutinee, arms, env, true)?;
                 for arm in arms {
                     if let Some(pat) = &mut arm.pattern {
                         self.resolve_expr(
@@ -436,7 +564,7 @@ impl SurfaceResolver {
                         )?;
                     }
                     let mut arm_env = env.clone();
-                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
+                    self.resolve_arm_binding(&mut arm_env, arm, scrutinee, scr_ty.as_ref())?;
                     self.resolve_match_arm_body(
                         &mut arm.body,
                         &mut arm_env,

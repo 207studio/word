@@ -241,7 +241,6 @@ impl ParamPlaceMap {
             fn_not_inout,
             fn_inout,
             types: SurfaceResolver::new(program),
-            drops: DropInfo::new(program),
             method_not_inout,
             iface_view_tp_idx,
             iface_copy_tp_idx,

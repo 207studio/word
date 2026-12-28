@@ -381,8 +381,22 @@ impl<'a> UnitCx<'_, 'a> {
             Some(_) => LinExpr::constant(0),
             None => payload_var(&tag).unwrap_or_else(|| self.opaque_value()),
         };
+        Some(self.enum_token(tag, value))
+    }
+
+    fn enum_token(&self, tag: LinExpr, value: LinExpr) -> LinExpr {
         let id = self.theory.borrow_mut().vector(vec![tag, value]);
-        Some(LinExpr::var(format!("$enum:{id}")))
+        LinExpr::var(format!("$enum:{id}"))
+    }
+
+    pub(crate) fn observe_enum_value(&self, st: &mut VerifyState, tag: &LinExpr) -> LinExpr {
+        let value = payload_var(tag).unwrap_or_else(|| self.opaque_value());
+        let token = self.enum_token(tag.clone(), value.clone());
+        for (projection, field) in [("$enum_tag", tag.clone()), ("$enum_payload", value)] {
+            let selected = self.select(projection, token.clone());
+            st.path_conds.push(Formula::eq(selected, field));
+        }
+        token
     }
 
     fn enum_parts(
@@ -392,21 +406,59 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<(LinExpr, LinExpr)> {
         if let Some(token) = self.content_lin(e, st, subst) {
-            if let Some(id) = single_var(&token).and_then(|key| key.strip_prefix("$enum:")) {
-                let theory = self.theory.borrow();
-                let [tag, value] = theory.vector_values(id)? else {
-                    return None;
-                };
-                return Some((tag.clone(), value.clone()));
-            }
-            return Some((
-                self.select("$enum_tag", token.clone()),
-                self.select("$enum_payload", token),
-            ));
+            return self.token_parts(&token);
         }
         let tag = self.expr_to_lin(e, st, subst)?;
         let value = payload_var(&tag).unwrap_or_else(|| self.opaque_value());
         Some((tag, value))
+    }
+
+    fn token_parts(&self, token: &LinExpr) -> Option<(LinExpr, LinExpr)> {
+        if let Some(id) = single_var(token).and_then(|key| key.strip_prefix("$enum:")) {
+            let theory = self.theory.borrow();
+            let [tag, value] = theory.vector_values(id)? else {
+                return None;
+            };
+            return Some((tag.clone(), value.clone()));
+        }
+        Some((
+            self.select("$enum_tag", token.clone()),
+            self.select("$enum_payload", token.clone()),
+        ))
+    }
+
+    fn storage_identity(
+        &self,
+        krate: &str,
+        ty: &Type,
+        (a, x): (LinExpr, LinExpr),
+        (b, y): (LinExpr, LinExpr),
+        budget: &mut usize,
+    ) -> Option<Formula> {
+        *budget = budget.checked_sub(1)?;
+        let (name, args) = enum_name_of(ty)?;
+        let mut active = vec![Formula::eq(x.clone(), y.clone())];
+        for variant in self.enums.get(name)?.values() {
+            let chosen = || Formula::eq(a.clone(), LinExpr::constant(variant.discriminant.into()));
+            let Some(raw) = &variant.payload else {
+                active.push(chosen());
+                continue;
+            };
+            let inner = self.subst_enum_payload(krate, name, args, raw);
+            if inner == Type::Unit {
+                active.push(chosen());
+            } else if self.is_payload_enum_ty(&inner) {
+                let equal = self.storage_identity(
+                    krate,
+                    &inner,
+                    self.token_parts(&x)?,
+                    self.token_parts(&y)?,
+                    budget,
+                )?;
+                active.push(Formula::And(vec![chosen(), equal]));
+            }
+        }
+        Some(Formula::And(vec![Formula::eq(a, b), Formula::Or(active)]))
     }
 
     fn enum_relation(
@@ -433,19 +485,13 @@ impl<'a> UnitCx<'_, 'a> {
                 return Some(None);
             }
             let identity = || {
-                let (name, _) = enum_name_of(&ty)?;
-                let (a, x) = self.enum_parts(l, st, subst)?;
-                let (b, y) = self.enum_parts(r, st, subst)?;
-                let mut active = vec![Formula::eq(x, y)];
-                for variant in self.enums.get(name)?.values() {
-                    if matches!(variant.payload, None | Some(Type::Unit)) {
-                        active.push(Formula::eq(
-                            a.clone(),
-                            LinExpr::constant(variant.discriminant.into()),
-                        ));
-                    }
-                }
-                let same = Formula::And(vec![Formula::eq(a, b), Formula::Or(active)]);
+                let same = self.storage_identity(
+                    &st.crate_name,
+                    &ty,
+                    self.enum_parts(l, st, subst)?,
+                    self.enum_parts(r, st, subst)?,
+                    &mut 128,
+                )?;
                 Some((same.clone(), Formula::negation(same)))
             };
             return Some(identity());
@@ -473,6 +519,20 @@ impl<'a> UnitCx<'_, 'a> {
                 return Some((tag, PayloadValue::Unused));
             }
             let value = match self.payload_enum_ctor(e) {
+                Some((_, _, Some(arg), _)) if storage && self.payload_enum_ctor(arg).is_some() => {
+                    PayloadValue::Int(self.stored_enum(arg, st, subst)?)
+                }
+                Some((_, _, Some(arg), _))
+                    if storage
+                        && self.static_type_of(arg, st).is_some_and(|ty| {
+                            self.record_type(&ty)
+                                || self.is_payload_enum_ty(&ty)
+                                || matches!(ty, Type::Array(..))
+                        }) =>
+                {
+                    let ty = self.static_type_of(arg, st)?;
+                    PayloadValue::Int(self.model_value(arg, st, subst, Some(&ty))?)
+                }
                 Some((_, _, Some(arg), _)) if self.float_operand(arg, st, subst) => {
                     if !storage {
                         return None;
@@ -490,7 +550,29 @@ impl<'a> UnitCx<'_, 'a> {
             };
             Some((tag, value))
         };
-        let meaning = side(l).zip(side(r)).map(|(a, b)| self.enum_equality(a, b));
+        let meaning = side(l).zip(side(r)).and_then(|(a, b)| {
+            if storage {
+                if let (PayloadValue::Int(x), PayloadValue::Int(y)) = (&a.1, &b.1) {
+                    let (name, _, _, args) = lc.or(rc)?;
+                    let ty = self
+                        .payload_type(l, st, subst)
+                        .or_else(|| self.payload_type(r, st, subst))
+                        .unwrap_or_else(|| Type::Generic {
+                            name: name.into(),
+                            args: args.into(),
+                        });
+                    let same = self.storage_identity(
+                        &st.crate_name,
+                        &ty,
+                        (a.0, x.clone()),
+                        (b.0, y.clone()),
+                        &mut 128,
+                    )?;
+                    return Some((same.clone(), Formula::negation(same)));
+                }
+            }
+            Some(self.enum_equality(a, b))
+        });
         Some(meaning.map(|(y, n)| if op == BinOp::Eq { (y, n) } else { (n, y) }))
     }
 }

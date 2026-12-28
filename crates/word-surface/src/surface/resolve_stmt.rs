@@ -26,10 +26,15 @@ impl SurfaceResolver {
         &self,
         env: &mut super::LocalTypes,
         arm: &MatchArm,
+        subject: &Expr,
         scr_ty: Option<&Type>,
     ) -> Result<(), String> {
+        let shared = !arm.inout && env.view_of(subject);
         self.bind_arm(env, arm, scr_ty);
         if let (Some(name), Some(pattern)) = (&arm.binding, &arm.pattern) {
+            if shared {
+                env.views.insert(name.clone());
+            }
             if let Some(n) = unpack_arity(name) {
                 require_tuple(known_ty(env, name), n, pattern.span)?;
             }
@@ -146,10 +151,24 @@ impl SurfaceResolver {
                 ty,
                 refinement,
                 value,
-                ..
+                ownership,
             } => {
                 let expected = if *ty == Type::Infer { None } else { Some(&*ty) };
-                self.resolve_expr(value, expected, ret_ty, env, bounds, crate_name)?;
+                if *ownership == Ownership::View && matches!(value.kind, ExprKind::Index(..)) {
+                    self.resolve_receiver(
+                        value,
+                        *ownership,
+                        &super::CallSite {
+                            fn_ret_ty: ret_ty,
+                            env,
+                            bounds,
+                            crate_name,
+                            span: value.span,
+                        },
+                    )?;
+                } else {
+                    self.resolve_expr(value, expected, ret_ty, env, bounds, crate_name)?;
+                }
                 let resolved_ty = if *ty == Type::Infer {
                     self.infer_expr_ty(value, env)
                 } else {
@@ -159,6 +178,11 @@ impl SurfaceResolver {
                     require_tuple(resolved_ty.as_ref(), n, stmt.span)?;
                 }
                 self.bind_initializer(env, name, value, resolved_ty.clone());
+                if *ownership == Ownership::View
+                    || matches!(&value.kind, ExprKind::Call {callee, ..} if self.fn_sigs.get(callee).is_some_and(|sig| sig.ret_mode == Ownership::View))
+                {
+                    env.views.insert(name.clone());
+                }
                 if let Some(ref mut r) = refinement {
                     let mut r_env = env.in_proof();
                     bind_ty(&mut r_env, "v", resolved_ty);
@@ -174,7 +198,7 @@ impl SurfaceResolver {
                 ..
             } => {
                 self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
-                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                let scr_ty = self.resolve_patterns(scrutinee, arms, env, true)?;
                 let expected_arm = if *ty == Type::Infer {
                     None
                 } else {
@@ -193,7 +217,7 @@ impl SurfaceResolver {
                             crate_name,
                         )?;
                     }
-                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
+                    self.resolve_arm_binding(&mut arm_env, arm, scrutinee, scr_ty.as_ref())?;
                     self.resolve_match_arm_body(
                         &mut arm.body,
                         &mut arm_env,
@@ -263,7 +287,7 @@ impl SurfaceResolver {
             }
             StmtKind::Match { scrutinee, arms } => {
                 self.resolve_expr(scrutinee, None, ret_ty, env, bounds, crate_name)?;
-                let scr_ty = self.infer_expr_ty(scrutinee, env);
+                let scr_ty = self.resolve_patterns(scrutinee, arms, env, false)?;
                 for arm in arms {
                     let mut arm_env = env.clone();
                     if let Some(ref mut pat) = arm.pattern {
@@ -276,7 +300,7 @@ impl SurfaceResolver {
                             crate_name,
                         )?;
                     }
-                    self.resolve_arm_binding(&mut arm_env, arm, scr_ty.as_ref())?;
+                    self.resolve_arm_binding(&mut arm_env, arm, scrutinee, scr_ty.as_ref())?;
                     self.resolve_stmts(&mut arm.body, &mut arm_env, bounds, ret_ty, crate_name)?;
                 }
             }

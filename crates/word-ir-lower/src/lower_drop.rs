@@ -1,4 +1,4 @@
-use crate::nodes::{Expr, ExprKind, MatchArm, Stmt, StmtKind};
+use crate::nodes::{flatten_field_access, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_ast::ast::*;
 use word_ast::NodeKey;
 use word_hir::HirMatchArm;
@@ -6,7 +6,7 @@ use word_own::{DropAction, ExitKind, ExitPlans};
 
 use crate::exits::BodyExits;
 use crate::hir_types::BodyTypes;
-use crate::lower::{Binding, Droppable, FnLowerCtx, ModuleLowerCtx, Place};
+use crate::lower::{Binding, Droppable, FieldDrop, FnLowerCtx, ModuleLowerCtx, Place};
 use crate::lower_ext::{check_projection_positions, is_diverging_call};
 use word_ir::ir::{
     FuncId, Inst, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId,
@@ -14,6 +14,7 @@ use word_ir::ir::{
 use word_ir::layout::{is_numeric_literal, mem_width_of, EnumLayout};
 
 mod chain;
+mod fields;
 pub(crate) use chain::{box_elements, DropBody};
 
 fn is_diverging_stmt(stmt: &Stmt) -> bool {
@@ -60,34 +61,75 @@ impl<'a> FnLowerCtx<'a> {
         binding: NodeKey,
         name: &str,
     ) -> Result<usize, String> {
-        let (_, type_key) = nominal_name(&ty)
-            .and_then(|n| self.mod_ctx.drop_fns.get(n))
-            .ok_or_else(|| format!("lower: E_UNSUPPORTED_DROP: cannot drop '{}'", ty.display()))?;
-        let action = DropAction {
-            binding,
-            name: name.to_owned(),
-            type_key: type_key.clone(),
-        };
-        Ok(self.register_droppable(place, ty, Some(action)))
+        let parts = self
+            .exits
+            .index
+            .drop_parts(&binding, name, &ty, &self.mod_ctx.drops, |n| {
+                self.types.struct_decl(n)
+            });
+        let mut fields = Vec::new();
+        for part in parts {
+            let (_, type_key) = nominal_name(&part.ty)
+                .and_then(|n| self.mod_ctx.drop_fns.get(n))
+                .ok_or_else(|| {
+                    format!(
+                        "lower: E_UNSUPPORTED_DROP: cannot drop '{}'",
+                        part.ty.display()
+                    )
+                })?;
+            let action = DropAction {
+                name: part.name(name),
+                binding: part.binding,
+                type_key: type_key.clone(),
+            };
+            let field = if part.fields.is_empty() {
+                place
+            } else {
+                let (off, _) = self
+                    .mod_ctx
+                    .layouts
+                    .resolve_field_chain(&ty, &part.fields)?;
+                let base = self.place_addr(place);
+                Place::Ptr(self.add_const_offset(base, off))
+            };
+            fields.push(self.field_drop(field, part.ty, part.fields, Some(action)));
+        }
+        Ok(self.register_droppable(Some(binding), fields))
     }
 
-    fn register_droppable(&mut self, place: Place, ty: Type, action: Option<DropAction>) -> usize {
+    fn field_drop(
+        &mut self,
+        place: Place,
+        ty: Type,
+        path: Vec<String>,
+        action: Option<DropAction>,
+    ) -> FieldDrop {
         let flag = self.alloc_slot(8, 8);
-        let idx = self.droppables.len();
-        self.droppables.push(Droppable {
+        self.store_flag(flag, true);
+        FieldDrop {
             place,
             ty,
-            flag,
+            path,
             action,
-        });
-        self.store_flag(flag, true);
+            flag,
+        }
+    }
+
+    fn register_temp(&mut self, place: Place, ty: Type) {
+        let field = self.field_drop(place, ty, Vec::new(), None);
+        self.register_droppable(None, vec![field]);
+    }
+
+    fn register_droppable(&mut self, binding: Option<NodeKey>, fields: Vec<FieldDrop>) -> usize {
+        let idx = self.droppables.len();
+        self.droppables.push(Droppable { binding, fields });
         if let Some(scope) = self.scopes.last_mut() {
             scope.push(idx);
         }
         idx
     }
 
-    fn store_flag(&mut self, flag: SlotId, live: bool) {
+    pub(crate) fn store_flag(&mut self, flag: SlotId, live: bool) {
         self.exits.store_flag(self.cur_bb, flag, live);
         let addr = self.emit_slot_addr(flag);
         let v = self.emit_const_int(live as i64, IrType::I64);
@@ -95,12 +137,14 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn set_drop_flag(&mut self, binding: &Binding, live: bool) {
-        if let Some(i) = binding.drop {
-            if let (false, Some(a)) = (live, &self.droppables[i].action) {
-                self.exits.moved(&a.binding);
-            }
-            let flag = self.droppables[i].flag;
+        if let Some(flag) = binding.inout_live {
             self.store_flag(flag, live);
+        }
+        if let Some(i) = binding.drop {
+            if let (false, Some(key)) = (live, &self.droppables[i].binding) {
+                self.exits.moved(key);
+            }
+            self.set_field_flags(i, &[], live);
         }
     }
 
@@ -129,18 +173,19 @@ impl<'a> FnLowerCtx<'a> {
         let mismatch =
             || format!("lower: E_EXIT_PLAN: inconsistent cleanup on {kind:?} at {span:?}");
         for i in pending {
-            let entry = &self.droppables[i];
-            if let Some(action) = &entry.action {
-                if flags.next() != Some(&action.binding) {
-                    return Err(mismatch());
+            for field in self.droppables[i].fields.clone() {
+                if let Some(action) = &field.action {
+                    if flags.next() != Some(&action.binding) {
+                        return Err(mismatch());
+                    }
+                    let guarded = cleanup.next_if_eq(&action).is_some();
+                    self.exits.expect_flag(start, field.flag, guarded, span);
+                    if !guarded {
+                        continue;
+                    }
                 }
-                let guarded = cleanup.next_if_eq(&action).is_some();
-                self.exits.expect_flag(start, entry.flag, guarded, span);
-                if !guarded {
-                    continue;
-                }
+                self.emit_flagged_drop(field.flag, field.place, &field.ty)?;
             }
-            self.emit_flagged_drop(entry.flag, entry.place, &entry.ty.clone())?;
         }
         if flags.next().is_some() || cleanup.next().is_some() {
             return Err(mismatch());
@@ -173,11 +218,11 @@ impl<'a> FnLowerCtx<'a> {
     }
 
     pub(crate) fn drop_old_value(&mut self, binding: &Binding) -> Result<(), String> {
+        if let Some(flag) = binding.inout_live {
+            return self.emit_flagged_drop(flag, binding.place, &binding.ty);
+        }
         match binding.drop {
-            Some(i) => {
-                let flag = self.droppables[i].flag;
-                self.emit_flagged_drop(flag, binding.place, &binding.ty)
-            }
+            Some(i) => self.drop_registered(i, &[]),
             None => {
                 let addr = self.place_addr(binding.place);
                 self.emit_drop(addr, &binding.ty)
@@ -225,7 +270,8 @@ impl<'a> FnLowerCtx<'a> {
                 }
                 Ok(())
             }
-            ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => Err(format!(
+            ExprKind::FieldAccess(..) => self.consume_field(expr),
+            ExprKind::Index(_, _) => Err(format!(
                 "lower: E_PARTIAL_MOVE: cannot move '{}' out of its owner",
                 expr.to_source()
             )),
@@ -262,17 +308,21 @@ impl<'a> FnLowerCtx<'a> {
             .filter(|t| self.mod_ctx.drops.needs_drop(t))
             .cloned();
         let inout = arms.first().is_some_and(|a| a.inout);
+        let root = flatten_field_access(scrutinee).0;
         let owned = !inout
             && droppable.is_some()
-            && match &scrutinee.kind {
+            && match &root.kind {
                 ExprKind::Var(n) => self.vars.get(n).is_some_and(|b| !b.borrowed()),
-                ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => false,
-                _ => true,
+                ExprKind::Index(_, _) => false,
+                _ => !self.is_projection_expr(root),
             };
         let has_own_decl = droppable
             .as_ref()
             .and_then(nominal_name)
             .is_some_and(|n| self.mod_ctx.drops.decl(n).is_some());
+        let splits = owned && !has_own_decl;
+        let owned_place = splits && matches!(root.kind, ExprKind::Var(_));
+        let owned_temp = owned && !owned_place;
 
         let (scrut_addr, scrut_tag) = match &droppable {
             None if !inout && !is_payload && arms.iter().all(|arm| arm.pattern.is_none()) => {
@@ -292,7 +342,7 @@ impl<'a> FnLowerCtx<'a> {
                     (None, self.load_element(addr, &ty))
                 }
             }
-            Some(ty) if owned => {
+            Some(ty) if owned_temp => {
                 let size = self.mod_ctx.layouts.type_size(ty)?;
                 let tmp = self.alloc_slot(size, 8);
                 let addr = self.emit_slot_addr(tmp);
@@ -314,7 +364,6 @@ impl<'a> FnLowerCtx<'a> {
             _ => (None, self.lower_scalar_expr(scrutinee)?),
         };
         let tag_ty = self.val_type(scrut_tag);
-        let splits = owned && !has_own_decl;
 
         let saved_vars = self.vars.clone();
         let mut end_jumps = Vec::new();
@@ -351,12 +400,17 @@ impl<'a> FnLowerCtx<'a> {
 
             self.push_scope();
             if let (true, Some(ty), Some(addr)) = (owned && has_own_decl, &droppable, scrut_addr) {
-                self.register_droppable(Place::Ptr(addr), ty.clone(), None);
+                self.register_temp(Place::Ptr(addr), ty.clone());
             }
             if let (Some(_), Some(addr)) = (&arm.pattern, scrut_addr) {
+                if owned_place {
+                    self.consume(scrutinee)?;
+                }
                 self.bind_arm_payload(arm, hir_arm, addr, splits)?;
-            } else if let (true, Some(ty), Some(addr)) = (splits, &droppable, scrut_addr) {
-                self.register_droppable(Place::Ptr(addr), ty.clone(), None);
+            } else if let (true, Some(ty), Some(addr)) =
+                (owned_temp && splits, &droppable, scrut_addr)
+            {
+                self.register_temp(Place::Ptr(addr), ty.clone());
             }
             let body = match &arm.binding {
                 Some(name) => self.lower_unpack(name, &arm.body)?,
@@ -383,7 +437,7 @@ impl<'a> FnLowerCtx<'a> {
         if !saw_wildcard && exhaustive {
             self.terminate(Terminator::Unreachable);
         } else if !saw_wildcard && !self.cur_terminated {
-            if let (true, Some(ty), Some(addr)) = (owned, &droppable, scrut_addr) {
+            if let (true, Some(ty), Some(addr)) = (owned_temp, &droppable, scrut_addr) {
                 self.emit_drop(addr, ty)?;
             }
             end_jumps.push(self.cur_bb);
@@ -596,7 +650,7 @@ impl<'a> FnLowerCtx<'a> {
                 if let Some((layout, pty)) = self.arm_payload(arm) {
                     if self.mod_ctx.drops.needs_drop(&pty) {
                         let addr = self.enum_payload_addr(scrut_addr, &layout);
-                        self.register_droppable(Place::Ptr(addr), pty, None);
+                        self.register_temp(Place::Ptr(addr), pty);
                     }
                 }
             }

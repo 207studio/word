@@ -92,6 +92,7 @@ enum Clause {
     Residue(Place, i128, i128, Option<i128>),
     After(Value, Value),
     WhenZero(Value, Value),
+    Stored(Place, Value, String),
     Growth(Place, i128, Value),
     Suffix(Place, i128, Value),
 }
@@ -137,6 +138,11 @@ impl Plan {
         for clause in &self.clauses {
             let sequence;
             let (kind, first, second) = match clause {
+                Clause::Stored(p, index, field) => {
+                    h.write_str(field);
+                    sequence = Value::var(p.clone());
+                    ("stored", &sequence, Some(index))
+                }
                 Clause::Growth(p, k, v) | Clause::Suffix(p, k, v) => {
                     h.write_tag("sequence");
                     h.write_bytes(&k.to_le_bytes());
@@ -213,6 +219,14 @@ impl Plan {
     fn formula(&self, cx: &UnitCx<'_, '_>, c: &Clause, st: &mut VerifyState) -> Option<Formula> {
         let zero = LinExpr::constant(0);
         Some(match c {
+            Clause::Stored(p, index, field) => {
+                let (key, initial) = self.bindings.get(p)?;
+                let at = self.encode(index, st)?;
+                Formula::eq(
+                    cx.stored_field(st, initial, at.clone(), field),
+                    cx.stored_field(st, &st.current_ssa(key), at, field),
+                )
+            }
             Clause::Growth(p, k, v) | Clause::Suffix(p, k, v) => {
                 let (expr, initial) = self.sequences.get(p)?;
                 let (array, len) = cx.sequence_model(expr, st, &HashMap::new())?;
@@ -350,6 +364,8 @@ impl Plan {
 impl UnitCx<'_, '_> {
     pub(crate) fn isolated(&self) -> Self {
         Self {
+            work: self.work.clone(),
+            work_span: self.work_span,
             fresh_queries: self.fresh_queries.clone(),
             used_z3: self.used_z3.clone(),
             facts: self.facts.clone(),
@@ -396,7 +412,7 @@ impl UnitCx<'_, '_> {
     }
 
     pub(crate) fn exhausted(&self, limit: usize) -> bool {
-        self.discovery.used.get() >= limit
+        self.work.exhausted().is_some() || self.discovery.used.get() >= limit
     }
 
     pub(crate) fn check_candidates(
@@ -489,6 +505,19 @@ fn binary(op: BinOp, left: &Expr, right: &Expr) -> Expr {
 }
 
 impl Generator<'_, '_, '_> {
+    fn path_expr(&self, path: &str) -> Expr {
+        let mut parts = path.split('.');
+        let span = self.span;
+        let root = Expr {
+            kind: ExprKind::Var(parts.next().unwrap().into()),
+            span,
+        };
+        parts.fold(root, |e, field| Expr {
+            kind: ExprKind::FieldAccess(Box::new(e), field.into()),
+            span,
+        })
+    }
+
     fn place(&mut self, path: &str) -> Option<Value> {
         let mut parts = path.split('.');
         let root = parts.next()?;
@@ -643,7 +672,7 @@ impl Generator<'_, '_, '_> {
         }
     }
 
-    fn fields(&mut self) {
+    fn fields(&mut self) -> Vec<String> {
         let mut fields = self.writes.clone();
         for key in self.writes {
             let mut path = key.as_str();
@@ -664,9 +693,10 @@ impl Generator<'_, '_, '_> {
                 path = parent;
             }
         }
-        for field in fields {
-            self.place(&field);
-        }
+        fields
+            .into_iter()
+            .filter(|field| self.place(field).is_some())
+            .collect()
     }
 
     fn relations(&mut self) {
@@ -851,8 +881,35 @@ impl Generator<'_, '_, '_> {
     }
 
     fn infer(&mut self, graph: &cfg::Graph<'_>) -> Option<()> {
-        self.fields();
         graph.bind(self);
+        let lengths: BTreeMap<_, _> = self
+            .plan
+            .bindings
+            .iter()
+            .filter_map(|(p, (key, _))| {
+                if p.version != LoopVersion::Head || !transfer::affected(self.writes, key) {
+                    return None;
+                }
+                let Type::Generic { args, .. } = self.cx.storage_type(self.st, key)? else {
+                    return None;
+                };
+                let [element] = args.as_slice() else {
+                    return None;
+                };
+                self.cx
+                    .record_type(element)
+                    .then(|| (key.clone(), p.clone()))
+            })
+            .collect();
+        for (key, p) in lengths {
+            let now = Value::var(p.clone());
+            self.plan.add(Clause::Eq(now.checked_sub(&entry(&now)?)?));
+            for (_, index, field) in self.st.observed_fields.iter().filter(|(k, _, _)| *k == key) {
+                if let Some(at) = self.place(index).as_ref().and_then(entry) {
+                    self.plan.add(Clause::Stored(p.clone(), at, field.clone()));
+                }
+            }
+        }
         let places: BTreeMap<_, _> = self
             .plan
             .bindings
@@ -1041,7 +1098,7 @@ pub(crate) fn generate(
     cond: &Expr,
     body: &[Stmt],
     writes: &BTreeSet<String>,
-) -> Plan {
+) -> (Plan, Vec<Expr>) {
     let mut g = Generator {
         cx,
         f,
@@ -1052,8 +1109,19 @@ pub(crate) fn generate(
         plan: Plan::default(),
     };
     let graph = cfg::Graph::new(&g, cond, body, &cx.facts.path);
+    let fields = g.fields();
     g.infer(&graph);
-    g.plan
+    let mut candidates = Vec::new();
+    if g.plan.ranks.is_empty() && crate::summary::stmts_contain_break(body) {
+        candidates.extend(
+            fields
+                .iter()
+                .filter(|field| transfer::affected(writes, &g.key(field)))
+                .take(RANKS)
+                .map(|field| g.path_expr(field)),
+        );
+    }
+    (g.plan, candidates)
 }
 
 impl UnitCx<'_, '_> {

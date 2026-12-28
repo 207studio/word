@@ -54,6 +54,7 @@ fn collect_ident_names_exprs<'e>(
 
 fn collect_ident_names_arms(arms: &[MatchArm], out: &mut HashSet<String>) {
     for MatchArm {
+        origin: _,
         inout: _,
         pattern,
         binding,
@@ -397,6 +398,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         ifaces,
         iface_impls,
         functions,
+        dispatch_tables: _,
         drops,
         extern_fns,
     } = program;

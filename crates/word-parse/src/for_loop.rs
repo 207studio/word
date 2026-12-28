@@ -368,6 +368,13 @@ fn substitute(root: NodeMut, name: &str, to: &Expr) {
                 continue;
             }
             NodeMut::Arm(arm) => {
+                if arm.pattern.as_ref().is_some_and(|pat| {
+                    pat.pattern_bindings()
+                        .iter()
+                        .any(|(bound, _)| *bound == name)
+                }) {
+                    continue;
+                }
                 stack.extend(arm.pattern.iter_mut().map(NodeMut::Expr));
                 if arm.binding.as_deref() == Some(name) {
                     continue;

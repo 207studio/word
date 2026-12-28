@@ -1,0 +1,51 @@
+use std_core::*;
+use std_alloc::*;
+
+enum Tree { Leaf(i64), Neg(Box<Tree>), Plus(Box<Tree>, Box<Tree>) }
+
+fn number(view t: Tree) -> i64 {
+    ret match t { .Leaf(n) => n, .Neg(x) => 0, .Plus(l, r) => 0 };
+}
+
+fn fold(own t: Tree, fuel: i64) -> Tree req fuel >= 0 dec fuel eff { mem } {
+    if fuel == 0 { ret t; }
+    match t {
+        .Leaf(n) => { ret Tree::Leaf(n); }
+        .Neg(inner) => {
+            let a = fold(box_into(inner), fuel - 1);
+            if fuel > 0 && number(a) > 0 { ret Tree::Leaf(-number(a)); }
+            ret Tree::Neg(box_new(a));
+        }
+        .Plus(l, r) => {
+            let left = fold(box_into(l), fuel - 1);
+            let right = fold(box_into(r), fuel - 1);
+            if let .Some(sum) = checked_add_i64(number(left), number(right)) { ret Tree::Leaf(sum); }
+            ret Tree::Plus(box_new(left), box_new(right));
+        }
+    }
+}
+
+fn finish(own b: Box<i64>) eff { mem } {}
+
+fn choose(own b: Box<i64>, take: bool) -> i64 eff { mem } {
+    let local = box_new(8);
+    let result = 0;
+    if take {
+        finish(local);
+        result = box_into(b);
+    }
+    ret result;
+}
+
+fn main() -> i64 eff { mem, io } {
+    let a = Tree::Leaf(50);
+    let b = Tree::Neg(box_new(Tree::Leaf(8)));
+    let t = Tree::Plus(box_new(a), box_new(b));
+    let value = fold(t, 3);
+    io.println(number(value));
+    let remain = fold(Tree::Neg(box_new(Tree::Leaf(-1))), 2);
+    io.println(number(remain));
+    io.println(choose(box_new(21), true));
+    io.println(choose(box_new(21), false));
+    ret 0;
+}

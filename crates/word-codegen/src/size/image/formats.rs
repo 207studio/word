@@ -294,6 +294,8 @@ impl Image {
         let mut pal_global = None;
         let mut data_end = crate::wasm::WASM_RODATA_BASE as usize;
         let mut defined = 0;
+        let mut table_size = 0;
+        let mut elements = 0;
         let names = [
             "custom",
             "type",
@@ -336,6 +338,13 @@ impl Image {
                     }
                 }
                 3 => defined = count,
+                4 => {
+                    if count != 1 || f.slice(pos, 2)? != [0x70, 0] {
+                        return Err("unexpected WASM function table".into());
+                    }
+                    pos += 2;
+                    table_size = f.uleb(&mut pos)?;
+                }
                 5 => {
                     memory = Some(start);
                     for _ in 0..count {
@@ -404,6 +413,26 @@ impl Image {
                         }
                     }
                 }
+                9 => {
+                    for _ in 0..count {
+                        let record = pos;
+                        if f.slice(pos, 2)? != [0, 0x41] {
+                            return Err("unexpected WASM element segment".into());
+                        }
+                        pos += 2;
+                        let base = f.sleb(&mut pos)? as u32;
+                        if base as usize != elements || f.uleb(&mut pos)? != 0x0b {
+                            return Err("invalid WASM element offset".into());
+                        }
+                        self.wasm_tables.insert(base, record);
+                        let len = f.uleb(&mut pos)?;
+                        for _ in 0..len {
+                            self.wasm_elements.insert(pos, f.uleb(&mut pos)?);
+                        }
+                        elements += len;
+                        self.wasm_records.push((record..pos, SpanKind::Data));
+                    }
+                }
                 10 => {
                     if count != defined {
                         return Err("WASM body count mismatch".into());
@@ -436,10 +465,13 @@ impl Image {
                 }
                 _ => {}
             }
-            if pos > end || (matches!(id, 2 | 5 | 6 | 7 | 10 | 11) && pos != end) {
+            if pos > end || (matches!(id, 2 | 4 | 5 | 6 | 7 | 9 | 10 | 11) && pos != end) {
                 return Err("truncated WASM section".into());
             }
             pos = end;
+        }
+        if elements != table_size {
+            return Err("incomplete WASM function table".into());
         }
         if let Some((record, base)) = pal_global {
             if base < data_end || base - data_end >= Pal::WORD_BYTES as usize {

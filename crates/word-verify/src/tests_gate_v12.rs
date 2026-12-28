@@ -179,6 +179,57 @@ fn a_reference_count_shares_ownership_at_run_time() {
 }
 
 #[test]
+fn borrowed_owners_survive_balanced_reference_counts_only() {
+    let src = r#"
+struct Owner { cell: i64 }
+drop Owner(self) eff { mem, raw_mem, sync } {
+    let n = atomic.fetch_add(self.cell, 8, -1);
+    if n == 1 { mem.free(self.cell, 16); }
+}
+fn retain(view x: Owner) -> Owner eff { mem, raw_mem, sync } {
+    let prev = atomic.fetch_add(x.cell, 8, 1);
+    ret Owner { cell: x.cell };
+}
+fn observe(view x: Owner) -> i64 eff { mem, raw_mem, sync } {
+    let other = retain(x);
+    ret atomic.fetch_add(other.cell, 0, 1);
+}
+fn repeated(view x: Owner) eff { mem, raw_mem, sync } {
+    let a = observe(x);
+    let b = observe(x);
+}
+"#;
+    assert_ok(src);
+    assert_ok(&src.replace("n == 1", "1 == n").replace("8, -1", "8, 0 - 1"));
+    let after_retain = |stmt: &str| {
+        src.replace(
+            "let other = retain(x);",
+            &format!("let other = retain(x); {stmt}"),
+        )
+    };
+    assert_ok(&after_retain("atomic.store(x.cell, 0, 0);"));
+    for invalid in [
+        after_retain("atomic.store(x.cell, 8, 1);"),
+        format!("{} fn adjust(view x: Owner) eff {{ mem, raw_mem, sync }} {{ atomic.store(x.cell, 8, 1); }}", after_retain("adjust(x);")),
+        format!("{} fn adjust(view x: Owner) eff {{ mem, raw_mem, sync }} {{ let n = atomic.fetch_add(x.cell, 8, -1); }}", after_retain("adjust(x);")),
+        src.replace("let prev = atomic.fetch_add(x.cell, 8, 1);", ""),
+        src.replace("x.cell, 8, 1", "x.cell, 0, 1"),
+        src.replace("n == 1", "n == 2"),
+        src.replace("if n == 1", "if true"),
+        src.replace(
+            "let prev = atomic.fetch_add(x.cell, 8, 1);",
+            "if atomic.load(x.cell, 0) > 0 { let prev = atomic.fetch_add(x.cell, 8, 1); }",
+        ),
+        src.replace(
+            "let other = retain(x);",
+            "let other = retain(x); let extra = Owner { cell: x.cell };",
+        ),
+    ] {
+        assert_rejects(&invalid, "E_USE_AFTER_FREE");
+    }
+}
+
+#[test]
 fn a_drop_type_dag_is_walked_once_per_type() {
     let mut src =
         String::from("struct T0 { p: i64 }\ndrop T0(self) RAW { mem.free(self.p, 16); }\n");

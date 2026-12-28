@@ -585,3 +585,177 @@ fn changed_range_rechecks_its_users_and_preserves_trust() {
     assert_eq!(count(&reverted, "cache_hits"), 3);
     assert_eq!(original, bytes);
 }
+
+fn standard_case(name: &str, functions: usize) -> Case {
+    let case = Case::new(name);
+    case.write("std/Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    case.write(
+        "std/crates/std-example/Word.toml",
+        "[package]\nname = \"std-example\"\nkind = \"lib\"\nentry = \"entry.word\"\n",
+    );
+    let mut source = String::from("pub fn answer() -> i64 ens ret == 7 { ret 7; }\n");
+    for i in 1..functions {
+        source.push_str(&format!(
+            "fn lib{i}() -> i64 ens ret == {i} {{ ret {i}; }}\n"
+        ));
+    }
+    case.write("std/crates/std-example/entry.word", &source);
+    case.write(
+        "app.word",
+        "use std_example::*; fn main() -> i64 { ret answer(); }",
+    );
+    case
+}
+
+#[test]
+fn cache_layers_preserve_alternating_imports() {
+    let case = standard_case("alternating", 1);
+    for name in ["left", "right"] {
+        let mut source = String::from("use std_example::*; fn main() -> i64 { ret answer(); }\n");
+        for i in 0..40 {
+            source.push_str(&format!(
+                "fn {name}{i}() -> i64 ens ret == {i} {{ ret {i}; }}\n"
+            ));
+        }
+        case.write(&format!("{name}.word"), &source);
+    }
+    for (file, hits) in [
+        ("left.word", 0),
+        ("left.word", 42),
+        ("right.word", 2),
+        ("left.word", 42),
+        ("right.word", 42),
+    ] {
+        let report = case.run(&["verify", file], &["--std=std"], 0);
+        assert_eq!(count(&report, "cache_hits"), hits, "{report}");
+        if hits == 42 {
+            assert_eq!(count(&report, "fresh_queries"), 0, "{report}");
+        }
+    }
+}
+
+#[test]
+fn cache_layers_interp_shares_strict_proofs_and_respects_bypass() {
+    let case = Case::new("interp-cache");
+    let run = &["run", "--interp", "app.word"];
+    case.write("app.word", "fn main() -> i64 ens ret == 7 { ret 7; }");
+    case.run(run, &["--no-cache"], 7);
+    assert!(!case.0.join("cache").exists());
+    case.run(run, &[], 7);
+    let warm = case.run(VERIFY, &[], 0);
+    assert_eq!(count(&warm, "cache_hits"), 1, "{warm}");
+    assert_eq!(count(&warm, "fresh_queries"), 0, "{warm}");
+    let path = case.records(PROOF).pop().unwrap();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    case.run(run, &[], 7);
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+    fs::write(&path, b"invalid").unwrap();
+    case.run(run, &["--no-cache"], 7);
+    assert_eq!(fs::read(&path).unwrap(), b"invalid");
+    case.write(
+        "app.word",
+        "fn inc(x:i64) -> i64 { ret x+1; } fn main() -> i64 { ret inc(6); }",
+    );
+    case.run(run, &["--runtime-checks"], 7);
+    assert!(case.run(run, &[], 1).contains("E_INT_OVERFLOW"));
+}
+
+#[test]
+fn cache_layers_resolve_relative_directories_and_report_errors() {
+    let case = Case::new("relative-cache");
+    case.write("app.word", PROGRAM);
+    let verify = |dir: &str, flags: &[&str]| {
+        case.command(VERIFY)
+            .env("WORD_CACHE_DIR", dir)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let cold = checked(verify("cache", &[]), 0);
+    assert_eq!(count(&cold, "cache_hits"), 0);
+    assert!(case.0.join("cache").join(PROOF).is_dir());
+    let warm = case.run(VERIFY, &[], 0);
+    assert_eq!(count(&warm, "cache_hits"), 4);
+    case.write("blocked/WORD_PROOF_3", "file");
+    for dir in ["app.word/cache", "blocked", ".wordcache", ""] {
+        let invalid = verify(dir, &[]);
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("WORD_CACHE_DIR"),
+            "{invalid:?}"
+        );
+        assert_eq!(count(&checked(invalid, 0), "cache_hits"), 0);
+        let bypassed = verify(dir, &["--no-cache"]);
+        assert!(bypassed.stderr.is_empty(), "{bypassed:?}");
+        checked(bypassed, 0);
+    }
+}
+
+#[test]
+fn cache_layers_only_reuse_matching_standard_records_read_only() {
+    let case = standard_case("standard-cache", 40);
+    let flags = ["--std=std"];
+    assert_eq!(count(&case.run(VERIFY, &flags, 0), "cache_hits"), 0);
+    let seed = case.0.join("std/.wordcache");
+    fs::rename(case.0.join("cache"), &seed).unwrap();
+    let snapshot = || {
+        fs::read_dir(seed.join(PROOF))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (path.clone(), fs::read(path).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let valid = snapshot();
+    let run = |name: &str, flags: &[&str]| {
+        let mut cmd = case.command(VERIFY);
+        cmd.arg("--std=std").args(flags);
+        if name == "default" {
+            cmd.env_remove("WORD_CACHE_DIR")
+                .env("HOME", &case.0)
+                .env("LOCALAPPDATA", &case.0);
+        } else {
+            cmd.env("WORD_CACHE_DIR", case.0.join(name));
+        }
+        count(&checked(cmd.output().unwrap(), 0), "cache_hits")
+    };
+    assert_eq!(run("bypass", &["--no-cache"]), 0);
+    assert!(!case.0.join("bypass").exists());
+    assert_eq!(run("default", &[]), 40);
+    assert_eq!(run("cold", &[]), 40);
+    assert_eq!(run("cold", &[]), 41);
+    assert_eq!(run("relaxed", &["--runtime-checks"]), 40);
+    assert_eq!(run("target", &["--target=wasm32"]), 0);
+    assert_eq!(snapshot(), valid);
+    let offset = b"WORD-CACHE\x03".len() + 1 + PROOF.len() + 64;
+    for mode in ["foreign", "corrupt"] {
+        for (path, bytes) in &valid {
+            let mut record = bytes.clone();
+            match mode {
+                "foreign" => {
+                    record[offset] = if record[offset] == b'a' { b'b' } else { b'a' };
+                    let (body, checksum) = record.split_at_mut(bytes.len() - 32);
+                    checksum.copy_from_slice(&word_hash::sha256_bytes(body));
+                }
+                _ => *record.last_mut().unwrap() ^= 1,
+            }
+            fs::write(path, record).unwrap();
+        }
+        let before = snapshot();
+        assert_eq!(run(mode, &[]), 0);
+        assert_eq!(snapshot(), before);
+    }
+}
+
+#[test]
+fn cache_layers_read_standard_crate_proofs_without_a_summary() {
+    for functions in [2, 40] {
+        let case = standard_case(&format!("standard-crate-{functions}"), functions);
+        let cold = case.run(&["ws", "verify", "std"], &[], 0);
+        assert_eq!(count(&cold, "cache_hits"), 0);
+        let seed = case.0.join("std/.wordcache");
+        fs::rename(case.0.join("cache"), &seed).unwrap();
+        let warm = case.run(VERIFY, &["--std=std"], 0);
+        assert_eq!(count(&warm, "cache_hits"), functions, "{warm}");
+    }
+}

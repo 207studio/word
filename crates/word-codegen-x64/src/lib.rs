@@ -323,6 +323,7 @@ pub struct CodegenX64 {
     bss_fixups: Vec<usize>,
     fn_offsets: BTreeMap<String, usize>,
     lines: word_ir::debug::LineTable,
+    call_tables: word_ir::reloc::CallTables,
     call_fixups: Vec<(usize, String)>,
     extern_fixups: Vec<(usize, String)>,
     is_baremetal: bool,
@@ -368,6 +369,7 @@ impl CodegenX64 {
             bss_fixups: Vec::new(),
             fn_offsets: BTreeMap::new(),
             lines: word_ir::debug::LineTable::default(),
+            call_tables: Default::default(),
             call_fixups: Vec::new(),
             extern_fixups: Vec::new(),
             is_baremetal,
@@ -485,7 +487,7 @@ impl CodegenX64 {
             cg.compile_ir_fn(module, func)?;
         }
 
-        cg.patch_calls()?;
+        cg.patch_calls(module)?;
         cg.patch_strings_rip(cg.code.len());
         let bss_size = if module.uses_intrinsic(IntrinsicKind::IoState) {
             u64::from(word_ir::stdio::STATE_BYTES) + 16
@@ -573,7 +575,7 @@ impl CodegenX64 {
             cg.compile_ir_fn(module, func)?;
         }
 
-        cg.patch_calls()?;
+        cg.patch_calls(module)?;
         let code_len = cg.code.len();
         cg.patch_strings_rip(code_len);
 
@@ -632,7 +634,7 @@ impl CodegenX64 {
             cg.compile_ir_fn(module, func)?;
             ranges.push((start, cg.code.len()));
         }
-        cg.patch_calls()?;
+        cg.patch_calls(module)?;
 
         let funcs: Vec<object::FuncSym<'_>> = word_ir::stdio::emission_order(module)
             .zip(&ranges)
@@ -698,6 +700,9 @@ impl CodegenX64 {
         for span in &mut plan.spans {
             span.start += base;
             span.end += base;
+            for edge in &mut span.relocations {
+                edge.offset += base;
+            }
         }
         for (pos, name) in &self.call_fixups {
             plan.edge(base + pos, name);
@@ -774,7 +779,21 @@ impl CodegenX64 {
         self.emit(&[0x0f, 0x22, 0xe0]);
     }
 
-    fn patch_calls(&mut self) -> Result<(), String> {
+    fn patch_calls(&mut self, module: &IrModule) -> Result<(), String> {
+        self.call_tables.emit(
+            &mut self.code,
+            |id| {
+                self.fn_offsets
+                    .get(&module.functions.get(id.0 as usize)?.name)
+                    .copied()
+            },
+            encode::patch_table_address,
+        )?;
+        if let Some(plan) = &mut self.plan {
+            self.call_tables.record(plan, ".text", 0, |id| {
+                module.functions[id.0 as usize].name.clone()
+            });
+        }
         for (patch_pos, target) in &self.call_fixups {
             let target_off = *self
                 .fn_offsets
@@ -886,8 +905,13 @@ fn wrap_elf64_pie_wx(
 
     let plan = cg.finish_plan(out.len());
     if let Some(debug) = debug {
-        let functions =
-            debug.functions(&cg.fn_offsets, &cg.lines, entry, header_size, cg.code.len())?;
+        let functions = debug.functions(
+            &cg.fn_offsets,
+            &cg.lines,
+            entry,
+            header_size,
+            cg.call_tables.text_end(cg.code.len()),
+        )?;
         object::append_debug_sections(
             &mut out,
             cg.code,

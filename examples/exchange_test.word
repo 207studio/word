@@ -1,0 +1,82 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+struct Labels {
+    left: String,
+    right: String
+}
+
+fn rotate(inout labels: Labels, own incoming: String) -> String
+    eff { mem }
+{
+    swap(labels.left, labels.right);
+    ret replace(labels.left, incoming);
+}
+
+fn test_fields() -> i64 eff { mem } {
+    let labels = Labels {
+        left: string_from_str(slice.from_str("one")),
+        right: string_from_str(slice.from_str("two"))
+    };
+    let previous = rotate(labels, string_from_str(slice.from_str("three")));
+    if !previous.eq_bytes(slice.from_str("two")) { ret 1; }
+    if !labels.left.eq_bytes(slice.from_str("three")) { ret 2; }
+    if !labels.right.eq_bytes(slice.from_str("one")) { ret 3; }
+    ret 0;
+}
+
+fn test_owners() -> i64 eff { mem } {
+    let x = box_new(3);
+    let y = box_new(6);
+    swap(x, y);
+    let previous = replace(y, box_new(4));
+    if box_into(previous) != 3 { ret 1; }
+    if box_into(x) != 6 { ret 2; }
+    if box_into(y) != 4 { ret 3; }
+    let a: Vec<i64> = vec_new();
+    let b: Vec<i64> = vec_new();
+    a.push(32);
+    swap(a, b);
+    let saved = replace(b, a);
+    if saved.len() != 1 || b.len() != 0 { ret 4; }
+    if saved.pop().unwrap_or(0) != 32 { ret 5; }
+    ret 0;
+}
+
+fn test_options() -> i64 eff { mem } {
+    let text: Option<String> = Option::Some(string_from_str(slice.from_str("kept")));
+    if !text.is_some() || text.is_none() { ret 1; }
+    let kept = text.unwrap_or(string_from_str(slice.from_str("unused")));
+    if !kept.eq_bytes(slice.from_str("kept")) { ret 2; }
+    let empty: Option<String> = Option::None;
+    if !empty.is_none() || empty.is_some() { ret 3; }
+    let used = empty.unwrap_or(string_from_str(slice.from_str("fallback")));
+    if !used.eq_bytes(slice.from_str("fallback")) { ret 4; }
+    let present: Option<Box<i64>> = Option::Some(box_new(11));
+    if !option_is_some(present) { ret 5; }
+    let number = option_unwrap_or(present, box_new(12));
+    if box_into(number) != 11 { ret 6; }
+    let absent: Option<Box<i64>> = Option::None;
+    if !option_is_none(absent) { ret 7; }
+    let fallback = option_unwrap_or(absent, box_new(13));
+    if box_into(fallback) != 13 { ret 8; }
+    ret 0;
+}
+
+fn test_copy() -> i64 {
+    let a = 7;
+    let b = 4;
+    swap(a, b);
+    let previous = replace(a, 9);
+    assert(previous == 4 && a == 9 && b == 7);
+    if previous != 4 || a != 9 || b != 7 { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_copy() != 0 { ret 1; }
+    if test_fields() != 0 { ret 2; }
+    if test_owners() != 0 { ret 3; }
+    ret test_options();
+}

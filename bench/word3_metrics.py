@@ -2197,7 +2197,7 @@ def library_packages(target):
     if target != BAREMETAL:
         packages.extend(("std-alloc", "std-collections", *NEW_LIBRARIES))
         if target != "wasm32":
-            packages.extend(("std-fs", "std-net", "std-sync", "std-os"))
+            packages.extend(("std-fs", "std-net", "std-sync", "std-scoped", "std-os"))
     return sorted(packages)
 
 
@@ -2226,6 +2226,10 @@ def library_inputs(run, suite):
         if name in NEW_LIBRARIES:
             same(["std-collections", "std-core"], sorted(package["deps"]), name + " dependencies")
             same(["mem"], package["allowed_effects"], name + " effects")
+            same({}, manifest.get("target", {}), name + " target overrides")
+        if name == "std-scoped":
+            same(["std-core", "std-sync"], sorted(package["deps"]), name + " dependencies")
+            same(["diverge", "mem", "sync", "thread"], sorted(package["allowed_effects"]), name + " effects")
             same({}, manifest.get("target", {}), name + " target overrides")
     for part, expected in SEALED_ALLOCATOR.items():
         allocator = f"std/word-std/crates/std-alloc/{part}"

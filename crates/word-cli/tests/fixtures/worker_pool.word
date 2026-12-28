@@ -1,0 +1,61 @@
+use std_core::*;
+use std_collections::*;
+use std_sync::*;
+
+struct Job {
+    total: AtomicI64,
+    value: i64
+}
+
+fn worker(own q: WorkerReceiver<Job>) -> i64 eff { mem, sync, diverge } {
+    while true inv true {
+        match worker_recv(q) {
+            Option::Some(job) => { let prev = atomic_fetch_add(job.total, job.value); }
+            Option::None => { ret 0; }
+        }
+    }
+    ret 0;
+}
+
+fn register(inout pool: WorkerPool<Job>)
+    ens pool.worker_count == old(pool.worker_count) + 1 && pool.worker_count > 0
+    eff { mem, sync, thread, diverge }
+{
+    let receiver = worker_receiver(pool);
+    pool_add(pool, thread.spawn(worker, receiver));
+}
+
+fn idle_setup(early: bool) eff { mem, sync, thread, diverge } {
+    let pool: WorkerPool<Job> = worker_pool(1);
+    register(pool);
+    if early { ret; }
+    register(pool);
+}
+
+fn run_pool(view total: AtomicI64) eff { mem, sync, thread, diverge } {
+    let pool: WorkerPool<Job> = worker_pool(2);
+    register(pool);
+    register(pool);
+    for i in 0..100
+        inv pool.worker_count == 2
+    {
+        pool_submit(pool, Job { total: atomic_clone(total), value: i });
+    }
+}
+
+fn identity(x: i64) -> i64 { ret x; }
+
+fn main() -> i64 eff { mem, thread, sync, diverge, io } {
+    let results: Vec<ScopedThread> = vec_new();
+    results.push(scoped_thread(thread.spawn(identity, 7)));
+    results.push(scoped_thread(thread.spawn(identity, -1234567890123)));
+    if let Option::Some(worker) = results.pop() {
+        io.println(scoped_join_value(worker));
+    }
+    let total = atomic_new(0);
+    idle_setup(true);
+    idle_setup(false);
+    run_pool(total);
+    io.println(atomic_load(total));
+    ret 0;
+}

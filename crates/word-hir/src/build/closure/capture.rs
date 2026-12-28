@@ -178,6 +178,24 @@ impl Builder<'_, '_> {
                     }
                 }
             }
+            HirCallTarget::Iface {
+                iface, method_name, ..
+            } => {
+                let Some(method) = self
+                    .env
+                    .ifaces
+                    .get(iface)
+                    .and_then(|decl| decl.methods.iter().find(|m| m.name == *method_name))
+                else {
+                    return;
+                };
+                frame.effects.extend(method.effects.iter().cloned());
+                for (arg, p) in args.zip(&method.params) {
+                    if matches!(p.ownership, Ownership::Inout | Ownership::Own) {
+                        self.capture_expr(arg, p.ownership);
+                    }
+                }
+            }
             HirCallTarget::Intrinsic(_, name, _) => {
                 crate::summary::collect_intrinsic_effects(name, &mut frame.effects);
                 if word_ast::writes_output_slice(name) {

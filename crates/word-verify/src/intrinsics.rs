@@ -23,7 +23,7 @@ pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
         "os.exec_sh" => linux || target == "macos-arm64",
         "os.syscall6" => linux,
         "clock.now_ns" | "time.sleep_ms" => hosted,
-        "thread.spawn" | "thread.join" => hosted,
+        "thread.spawn" | "thread.join" | "thread.wait" => hosted,
         _ => !matches!(module, "io" | "fs" | "net") || hosted,
     }
 }

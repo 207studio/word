@@ -1,7 +1,8 @@
-use super::{counts_valid, digest, read, sha256_bytes, write, Record, LIMIT};
+use super::{counts_valid, digest, header, read, sha256_bytes, write, ProofSource, Record, LIMIT};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 const VERSION: &[u8] = b"WORD_BATCH_3";
 const ENTRY: usize = 64 + 32 + 3 * 4 + 4;
@@ -23,6 +24,7 @@ pub struct Batch {
     key: String,
     entries: Index,
     dirty: bool,
+    fallback: OnceLock<Index>,
 }
 
 fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
@@ -72,11 +74,16 @@ impl Batch {
             key,
             entries,
             dirty: false,
+            fallback: OnceLock::new(),
         })
     }
 
     pub fn get(&self, key: &str, dependencies: &[u8]) -> Option<Record> {
-        let entry = self.entries.get(key.as_bytes())?;
+        Self::lookup(&self.entries, key, dependencies)
+    }
+
+    fn lookup(entries: &Index, key: &str, dependencies: &[u8]) -> Option<Record> {
+        let entry = entries.get(key.as_bytes())?;
         if entry.dependencies != sha256_bytes(dependencies) {
             return None;
         }
@@ -110,20 +117,26 @@ impl Batch {
         if !self.dirty {
             return Ok(());
         }
+        let limit = LIMIT - header(self.domain, &self.key, VERSION).len() - 64;
         let mut bytes = Vec::new();
-        for (key, entry) in &mut self.entries {
-            if !*entry.used.get_mut() {
-                continue;
+        for active in [true, false] {
+            for (key, entry) in &mut self.entries {
+                if *entry.used.get_mut() != active {
+                    continue;
+                }
+                if bytes.len() + ENTRY + entry.payload.len() > limit {
+                    if active {
+                        return Err(io::ErrorKind::FileTooLarge.into());
+                    }
+                    continue;
+                }
+                bytes.extend(key);
+                bytes.extend(entry.dependencies);
+                for n in entry.counts.into_iter().chain([entry.payload.len()]) {
+                    bytes.extend((n as u32).to_le_bytes());
+                }
+                bytes.extend_from_slice(&entry.payload);
             }
-            if bytes.len() + ENTRY + entry.payload.len() > LIMIT {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            bytes.extend(key);
-            bytes.extend(entry.dependencies);
-            for n in entry.counts.into_iter().chain([entry.payload.len()]) {
-                bytes.extend((n as u32).to_le_bytes());
-            }
-            bytes.extend_from_slice(&entry.payload);
         }
         write(&self.root, self.domain, &self.key, VERSION, [0; 3], &bytes)?;
         self.dirty = false;
@@ -136,6 +149,7 @@ pub struct Store {
     root: PathBuf,
     domain: &'static str,
     batch: Option<Batch>,
+    fallback: Option<ProofSource>,
 }
 
 impl Store {
@@ -144,13 +158,31 @@ impl Store {
             root: root.into(),
             domain,
             batch: Batch::open(root, domain, scope, count),
+            fallback: None,
         }
+    }
+
+    pub fn with_fallback(mut self, source: Option<&ProofSource>) -> Self {
+        if self.domain == super::DOMAIN_PROOF {
+            self.fallback = source.cloned();
+        }
+        self
     }
 
     pub fn get(&self, key: &str, dependencies: &[u8]) -> Option<Record> {
         match &self.batch {
-            Some(batch) => batch.get(key, dependencies),
-            None => read(&self.root, self.domain, key, dependencies),
+            Some(batch) => batch.get(key, dependencies).or_else(|| {
+                let source = self.fallback.as_ref()?;
+                let entries = batch.fallback.get_or_init(|| {
+                    source
+                        .read(&batch.key, VERSION)
+                        .and_then(|record| unpack(self.domain, &record.payload))
+                        .unwrap_or_default()
+                });
+                Batch::lookup(entries, key, dependencies)
+            }),
+            None => read(&self.root, self.domain, key, dependencies)
+                .or_else(|| self.fallback.as_ref()?.read(key, dependencies)),
         }
     }
 

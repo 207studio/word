@@ -3,7 +3,8 @@ use word_ast::ast::*;
 use word_hir::DefId;
 
 use word_ir::ir::{
-    FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, Terminator, ValueId,
+    FuncId, Inst, IntrinsicKind, IrBinOp, IrFunc, IrParam, IrRetTy, IrType, MemWidth, Terminator,
+    ValueId,
 };
 use word_ir::layout::{ir_type_of, mem_width_of, TypeLayouts};
 
@@ -55,6 +56,7 @@ fn is_ext_intrinsic(callee: &str) -> bool {
             | "sync.wake_one"
             | "thread.spawn"
             | "thread.join"
+            | "thread.wait"
             | "os.exit"
             | "os.env"
             | "os.env_len"
@@ -620,9 +622,8 @@ impl<'a> FnLowerCtx<'a> {
                 self.intrinsic_unit(IntrinsicKind::SyncWakeOne, vec![addr])
             }
             ("thread.spawn", [f, arg]) => self.lower_thread_spawn(f, arg)?,
-            ("thread.join", [t]) => {
-                let handle = self.lower_word(t)?;
-                self.intrinsic_value(IntrinsicKind::ThreadJoin, vec![handle])?
+            ("thread.join" | "thread.wait", [t]) => {
+                self.lower_thread_result(t, callee == "thread.join")?
             }
             ("os.env_len", [key]) => {
                 let (ptr, len) = self.lower_slice_expr(key)?;
@@ -853,9 +854,47 @@ impl<'a> FnLowerCtx<'a> {
         self.switch_to(fail_bb);
         self.diverge(IntrinsicKind::Trap, Vec::new());
         self.switch_to(ok_bb);
-        Ok(handle)
+        let bytes = self.emit_const_int(THREAD_RECORD_BYTES, IrType::I64);
+        let record = self.intrinsic_value(IntrinsicKind::MemAlloc, vec![bytes])?;
+        let ptr = self.emit_cast(record, IrType::Ptr);
+        self.emit_store(ptr, 0, handle, MemWidth::I64);
+        Ok(record)
+    }
+
+    fn lower_thread_result(&mut self, thread: &Expr, consume: bool) -> Result<ValueId, String> {
+        let record = self.lower_word(thread)?;
+        let ptr = self.emit_cast(record, IrType::Ptr);
+        let handle = self.emit_load(ptr, 0, MemWidth::I64, IrType::I64);
+        let joined = self.emit_const_int(-1, IrType::I64);
+        let cached = self.emit_binop(IrBinOp::Eq, handle, joined, IrType::Bool);
+        let join = self.new_block();
+        let ready = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: cached,
+            then_bb: ready,
+            then_args: Vec::new(),
+            else_bb: join,
+            else_args: Vec::new(),
+        });
+        self.switch_to(join);
+        let value = self.intrinsic_value(IntrinsicKind::ThreadJoin, vec![handle])?;
+        self.emit_store(ptr, 8, value, MemWidth::I64);
+        self.emit_store(ptr, 0, joined, MemWidth::I64);
+        self.terminate(Terminator::Jump {
+            target: ready,
+            args: Vec::new(),
+        });
+        self.switch_to(ready);
+        let result = self.emit_load(ptr, 8, MemWidth::I64, IrType::I64);
+        if consume {
+            let bytes = self.emit_const_int(THREAD_RECORD_BYTES, IrType::I64);
+            self.intrinsic_unit(IntrinsicKind::MemFree, vec![ptr, bytes]);
+        }
+        Ok(result)
     }
 }
+
+const THREAD_RECORD_BYTES: i64 = 16;
 
 pub(crate) fn lower_trampoline<'a>(
     id: FuncId,

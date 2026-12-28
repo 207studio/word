@@ -59,7 +59,9 @@ impl<'a> ResolveCtx<'a> {
                 for a in args {
                     self.resolve_type(a, span)?;
                 }
-                if self.proof && matches!(name.as_str(), "Seq" | "Map") {
+                if word_ast::ast::stored_family(name)
+                    || self.proof && matches!(name.as_str(), "Seq" | "Map")
+                {
                     return Ok(());
                 }
                 let is_enum = !self.local.has_type_name(name.as_str())

@@ -145,6 +145,7 @@ fn is_safe_path_segment(s: &str) -> bool {
 pub struct CrateProofCache {
     crate_name: String,
     crate_dir: PathBuf,
+    fallback: Option<record::ProofSource>,
     root: PathBuf,
 }
 
@@ -156,7 +157,17 @@ impl CrateProofCache {
             root: cache_dir.as_ref().into(),
             crate_name,
             crate_dir,
+            fallback: None,
         }
+    }
+
+    pub fn with_fallback(mut self, source: Option<&record::ProofSource>) -> Self {
+        self.fallback = source.cloned();
+        self
+    }
+
+    pub fn fallback(&self) -> Option<&record::ProofSource> {
+        self.fallback.as_ref()
     }
 
     pub fn crate_name(&self) -> &str {

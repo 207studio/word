@@ -1562,8 +1562,8 @@ fn test_m2b_gate_v4_regressions() {
         "#,
     );
     assert!(
-        steal_field.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
-        "Wrap<U>.val partial move must fail: {:#?}",
+        steal_field.iter().any(|d| d.code == "E_USE_AFTER_MOVE"),
+        "second move from Wrap<U>.val must fail: {:#?}",
         steal_field
     );
 

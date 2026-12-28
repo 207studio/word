@@ -218,26 +218,37 @@ impl<'a> UnitCx<'_, 'a> {
         &mut self,
         f: &FnDecl,
         expr: &Expr,
+        callee: &str,
         args: &[Expr],
         st: &mut VerifyState,
     ) -> ExprInfo {
-        self.check_target(f, "thread.join", &expr.span);
-        self.require_effect(f, "thread", "thread.join", &expr.span);
+        self.check_target(f, callee, &expr.span);
+        self.require_effect(f, "thread", callee, &expr.span);
         let value = st.fresh("join");
         st.assume_i64_range(&value);
         let result = ExprInfo::with_lin(LinExpr::var(value), Type::I64);
         let [handle] = args else {
-            let message = "`thread.join` expects one `Thread`".to_string();
+            let message = format!("`{callee}` expects one `Thread`");
             self.thread_error(
                 f,
                 "E_ARITY_MISMATCH",
                 &expr.span,
                 message,
-                "write `thread.join(t)`",
+                &format!("write `{callee}(t)`"),
             );
             return result;
         };
-        if matches!(handle.kind, ExprKind::FieldAccess(..) | ExprKind::Index(..))
+        if callee == "thread.wait" {
+            if field_path(handle).is_none() {
+                self.thread_error(
+                    f,
+                    "E_RESOURCE_LEAK",
+                    &handle.span,
+                    "`thread.wait` requires a named handle or field".to_string(),
+                    "bind the thread and consume it later with `thread.join`",
+                );
+            }
+        } else if matches!(handle.kind, ExprKind::FieldAccess(..) | ExprKind::Index(..))
             && field_path(handle).is_none_or(|p| !st.linear_state.contains_key(&p))
         {
             let message = format!(
@@ -255,7 +266,7 @@ impl<'a> UnitCx<'_, 'a> {
         let info = self.with_child(0, |cx| cx.verify_expr_info(f, handle, st));
         if info.ty != Some(running()) {
             let message = format!(
-                "`thread.join` expects a `Thread@Running`, got `{}`",
+                "`{callee}` expects a `Thread@Running`, got `{}`",
                 handle.to_source()
             );
             self.thread_error(
@@ -265,6 +276,9 @@ impl<'a> UnitCx<'_, 'a> {
                 message,
                 "pass the value returned by `thread.spawn`",
             );
+            return result;
+        }
+        if callee == "thread.wait" {
             return result;
         }
         if let ExprKind::Var(name) = &handle.kind {

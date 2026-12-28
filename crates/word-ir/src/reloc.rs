@@ -2,6 +2,8 @@ use crate::debug::{DebugEvent, SourceLocation};
 use crate::{FuncId, Inst, IrExtern, IrFunc, IrLiteral, IrParam, StrId};
 
 mod codec;
+mod tables;
+pub use tables::CallTables;
 
 pub const OPTIMIZATION_DOMAIN: &str = "WORD_OPT_3";
 
@@ -115,10 +117,10 @@ impl RelocFunc {
             intern(&mut literals, &strings[id.0 as usize]);
         }
         for inst in local_ir.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            for callee in inst.callees_mut() {
+                callee.0 = intern(&mut callee_keys, &names[callee.0 as usize]);
+            }
             match inst {
-                Inst::Call { callee, .. } => {
-                    callee.0 = intern(&mut callee_keys, &names[callee.0 as usize])
-                }
                 Inst::FuncAddr { func, .. } => {
                     func.0 = intern(&mut address_keys, &names[func.0 as usize])
                 }
@@ -158,10 +160,10 @@ impl RelocFunc {
         }
         f.id = id;
         for inst in f.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            for callee in inst.callees_mut() {
+                *callee = function(self.callee_keys.get(callee.0 as usize)?)?;
+            }
             match inst {
-                Inst::Call { callee, .. } => {
-                    *callee = function(self.callee_keys.get(callee.0 as usize)?)?
-                }
                 Inst::FuncAddr { func, .. } => {
                     *func = function(self.address_keys.get(func.0 as usize)?)?
                 }
@@ -208,8 +210,11 @@ impl RelocFunc {
                     && b.insts.iter().all(|inst| {
                         inst.defs().into_iter().chain(inst.uses()).all(value)
                             && match inst {
-                                Inst::Call { callee, .. } => {
-                                    (callee.0 as usize) < self.callee_keys.len()
+                                Inst::Call { .. } | Inst::CallTable { .. } => {
+                                    !inst.callees().is_empty()
+                                        && inst.callees().iter().all(|callee| {
+                                            (callee.0 as usize) < self.callee_keys.len()
+                                        })
                                 }
                                 Inst::FuncAddr { func, .. } => {
                                     (func.0 as usize) < self.address_keys.len()

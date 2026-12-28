@@ -21,6 +21,29 @@ pub(crate) struct ArgProv {
     pub(crate) any_freed_arg: bool,
 }
 
+fn released_fields(
+    fields: &BTreeSet<String>,
+    arg: &Expr,
+    info: &ExprInfo,
+    st: &VerifyState,
+) -> Option<BTreeSet<String>> {
+    let mut origins = BTreeSet::new();
+    for field in fields {
+        if let Some(buffer) = info.buffer_fields.get(field) {
+            origins.insert(buffer.clone());
+        } else {
+            let root = crate::summary::field_path(arg)?;
+            origins.extend(
+                st.slice_buf_origin
+                    .get(&format!("{root}.{field}"))?
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    (!origins.is_empty()).then_some(origins)
+}
+
 fn generated_callback_edge(caller: &FnDecl, callee: &FnDecl) -> bool {
     fn specialization(f: &FnDecl) -> bool {
         f.mono_origin.is_some() && is_static_instance_name(&f.name)
@@ -223,8 +246,20 @@ impl<'a> UnitCx<'_, 'a> {
         let cell = self.cell_writeback(call, st);
         let is_projection = sig.ret_ownership != Ownership::Copy;
         st.terms.borrow_mut().set_havocking(!is_projection);
+        let slot = is_projection
+            .then(|| self.project_slot(call, st, &pre_call))
+            .flatten();
+        let forward =
+            slot.is_some() && self.facts.inout_argument && sig.ret_ownership == Ownership::Inout;
+        if !forward {
+            for info in call.cx.arg_infos {
+                if let Some(source) = &info.projection {
+                    source.invalidate(st);
+                }
+            }
+        }
         if is_projection {
-            if sig.ret_ownership == Ownership::Inout {
+            if sig.ret_ownership == Ownership::Inout && !forward {
                 for (path, ..) in &mutated_struct_args {
                     self.forget_projected_contents(st, path, &sig.ret_ty);
                 }
@@ -256,6 +291,7 @@ impl<'a> UnitCx<'_, 'a> {
         self.havoc_inout_args(call, st, inout_args, &mut ens_subst, &mut mutated_paths);
         self.havoc_written_arrays(call, st, &mut ens_subst, cell);
 
+        let writebacks = self.projected_outputs(call, st, &mut ens_subst);
         let (ret, rr_subst) = self.bind_call_result(call, st, &mut ens_subst);
 
         st.terms.borrow_mut().set_havocking(false);
@@ -287,6 +323,9 @@ impl<'a> UnitCx<'_, 'a> {
                 is_projection,
             },
         );
+        for (source, update) in writebacks {
+            self.commit_slot(st, source, update);
+        }
         mutated_paths.sort();
         mutated_paths.dedup();
         for path in &mutated_paths {
@@ -297,7 +336,14 @@ impl<'a> UnitCx<'_, 'a> {
 
         let any_view_arg =
             any_view_slice_arg || any_view_struct_arg || any_view_enum_arg || any_view_tp_arg;
-        self.call_result_info(call, st, ret, prov, any_view_arg)
+        let mut info = self.call_result_info(call, st, ret, prov, any_view_arg);
+        if let Some(slot) = slot {
+            self.read_slot(st, &slot, &info);
+            if forward {
+                info.projection = Some(std::rc::Rc::new(slot));
+            }
+        }
+        info
     }
 
     fn check_call_preconditions(
@@ -443,8 +489,14 @@ impl<'a> UnitCx<'_, 'a> {
         } = *call.cx;
         let callee_key = call.callee_key;
         if let Some(summary) = self.view.program.summaries.by_key.get(callee_key) {
-            let mut freed_idxs = summary.frees_params.clone();
-            for &idx in &summary.opaque_inputs {
+            let opaque_inputs = summary.opaque_inputs.clone();
+            let frees_param_fields = summary.frees_param_fields.clone();
+            let mut freed_idxs = self
+                .fn_frees_params
+                .get(callee_key)
+                .unwrap_or(&summary.frees_params)
+                .clone();
+            for &idx in &opaque_inputs {
                 let has_origin = arg_infos
                     .get(idx)
                     .is_some_and(|info| !info.buf_origins.is_empty());
@@ -464,11 +516,21 @@ impl<'a> UnitCx<'_, 'a> {
             for idx in freed_idxs {
                 if let Some(arg_expr) = args.get(idx) {
                     let is_replaced = replaces.as_ref().is_some_and(|r| r.contains(&idx));
-                    let mut origs = BTreeSet::new();
-                    if let Some(ai) = arg_infos.get(idx) {
-                        origs.extend(ai.buf_origins.iter().cloned());
-                    }
-                    if let ExprKind::Var(bname) = &arg_expr.kind {
+                    let selected = frees_param_fields
+                        .get(&idx)
+                        .filter(|_| !is_replaced && !opaque_inputs.contains(&idx))
+                        .and_then(Option::as_ref)
+                        .and_then(|fields| {
+                            released_fields(fields, arg_expr, arg_infos.get(idx)?, st)
+                        });
+                    let whole = selected.is_none();
+                    let mut origs = selected.unwrap_or_else(|| {
+                        arg_infos
+                            .get(idx)
+                            .map(|ai| ai.buf_origins.clone())
+                            .unwrap_or_default()
+                    });
+                    if let (true, ExprKind::Var(bname)) = (whole, &arg_expr.kind) {
                         if let Some(s) = st.slice_buf_origin.get(bname) {
                             origs.extend(s.iter().cloned());
                         }

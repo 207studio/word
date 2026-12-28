@@ -516,6 +516,9 @@ impl Session<'_> {
             ]);
             s.params(&f.params, &f.ret_ty);
             s.strings(&f.effects);
+            if let Some(targets) = program.dispatch_tables.get(&f.name) {
+                s.strings(targets);
+            }
             self.signatures.insert(f.name.clone(), s.bytes);
         }
         for f in &program.extern_fns {
@@ -650,7 +653,7 @@ impl Session<'_> {
                 name.into(),
                 cache.digest(
                     LOWER,
-                    &[b"ir-v4", name.as_bytes(), layout.as_bytes(), dependencies],
+                    &[b"ir-v5", name.as_bytes(), layout.as_bytes(), dependencies],
                 ),
             );
         }

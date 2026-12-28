@@ -11,6 +11,16 @@ use word_smt::{Formula, LinExpr};
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
         let f = unit.declaration(self.frozen);
+        self.work_span = f.span;
+        let result = self.verify_body(unit);
+        if let Some(stop) = self.work.exhausted() {
+            self.report_limit(f, stop);
+        }
+        result
+    }
+
+    fn verify_body(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
+        let f = unit.declaration(self.frozen);
         self.defaults.clear();
         self.unmodeled_assumption = false;
 
@@ -219,7 +229,8 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        let returned = self.is_total_ghost(f, &st)
+        let returned = self.open_dispatch(f)
+            || self.is_total_ghost(f, &st)
             || self.verify_block(f, &body, &mut st, &fn_ret_ty, &Default::default());
 
         if !returned {
@@ -346,6 +357,10 @@ impl<'a> UnitCx<'_, 'a> {
         fn_ret_ty: &Type,
         path: word_own::HirPath,
     ) -> bool {
+        if !self.work.charge(stmt.span, "statement verification", 1) {
+            return true;
+        }
+        self.work_span = stmt.span;
         let expr = self.facts.root_expr(&path);
         let old = std::mem::replace(&mut self.facts.path, path);
         let result = self.with_expr(expr, |cx| cx.verify_stmt_inner(f, stmt, st, fn_ret_ty));
@@ -371,9 +386,15 @@ impl<'a> UnitCx<'_, 'a> {
                     self.assign_ghost(f, st, name, value, &stmt.span);
                     return false;
                 }
-                if let Some((id, _)) = self.facts.binding() {
+                let typed = self.facts.binding().map(|(id, ty)| {
                     st.locals.insert(name.clone(), id);
-                }
+                    ty
+                });
+                let inferred = match ty {
+                    Type::Infer => self.backend_type(&f.crate_name, None, typed),
+                    _ => None,
+                };
+                let ty = inferred.as_ref().unwrap_or(ty);
                 if matches!(ty, Type::Generic { name, .. } if matches!(name.as_str(), "Seq" | "Map"))
                 {
                     self.check_contract_opaque_privacy(f, st, fn_ret_ty, value);
@@ -387,7 +408,7 @@ impl<'a> UnitCx<'_, 'a> {
                     name,
                     Ownership::Copy,
                     ty,
-                    self.facts.binding().map(|(_, ty)| ty).cloned().as_ref(),
+                    typed,
                     (None, None),
                     value,
                     &stmt.span,

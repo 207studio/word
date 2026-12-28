@@ -360,6 +360,46 @@ mod tests {
     }
 
     #[test]
+    fn comparing_ordered_outcomes_keeps_the_original_comparison() {
+        let args = binary_args(&EDGES, &EDGES);
+        for ty in [WORD, word_ir::IrType::U64, word_ir::IrType::Usize] {
+            for (op, value, remaining) in [
+                (Eq, 12, 1),
+                (Eq, 13, 1),
+                (Ne, 13, 1),
+                (Lt, 14, 1),
+                (Le, 13, 1),
+                (Gt, 12, 1),
+                (Ge, 14, 1),
+                (Lt, 12, 0),
+                (Le, 14, 0),
+            ] {
+                let mut m = ordering(13);
+                let f = &mut m.functions[0];
+                for param in &mut f.params {
+                    let word_ir::IrParam::Scalar { ty: param_ty, .. } = param else {
+                        unreachable!()
+                    };
+                    *param_ty = ty;
+                }
+                f.value_types[..2].fill(ty);
+                f.value_types.extend([WORD, Bool, WORD]);
+                f.blocks[5].insts = vec![
+                    constant(8, value),
+                    bin(9, op, 7, 8),
+                    cast(10, 9, Bool, WORD),
+                ];
+                f.blocks[5].term = ret(10);
+                let reduced = check(&m, &args);
+                assert_eq!(binops(&reduced).len(), remaining, "{ty:?} {op:?} {value}");
+                m.functions[0].blocks[5].insts[1] = bin(9, op, 8, 7);
+                let reversed = check(&m, &args);
+                assert!(binops(&reversed).len() <= 1, "{ty:?} {value} {op:?}");
+            }
+        }
+    }
+
+    #[test]
     fn ordered_outcomes_need_no_branches() {
         let args = binary_args(&EDGES, &EDGES);
         for mid in [i64::MIN + 1, 0, 1, i64::MAX - 1] {

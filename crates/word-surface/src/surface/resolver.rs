@@ -31,6 +31,10 @@ impl SurfaceResolver {
         for f in &program.functions {
             let sig = FnSigInfo {
                 is_proof: f.is_proof(),
+                constrained: f.is_extern_c
+                    || !f.requires.is_empty()
+                    || f.params.iter().any(|p| p.refinement.is_some()),
+                effects: f.effects.clone(),
                 type_params: f.type_params.clone(),
                 type_bounds: f.type_bounds.clone(),
                 param_tys: f.params.iter().map(|p| p.ty.clone()).collect(),
@@ -65,6 +69,8 @@ impl SurfaceResolver {
                 e.name.clone(),
                 FnSigInfo {
                     is_proof: false,
+                    constrained: true,
+                    effects: e.effects.clone(),
                     type_params: Vec::new(),
                     type_bounds: Vec::new(),
                     param_tys: e.params.iter().map(|p| p.ty.clone()).collect(),
@@ -82,10 +88,12 @@ impl SurfaceResolver {
         }
         let mut consts = super::LocalTypes::default();
         for c in &program.consts {
-            bind_ty(&mut consts, &c.name, Some(c.ty.clone()));
+            consts.insert(c.name.clone(), super::LocalType::Constant(c.ty.clone()));
         }
         Self {
+            drops: DropInfo::new(program),
             static_calls: None,
+            stored: Default::default(),
             structs,
             enums,
             ifaces,
@@ -218,92 +226,7 @@ impl SurfaceResolver {
             }
         }
         for f in &mut program.functions {
-            let mut env = self.consts.in_proof();
-            let mut has_v_param = false;
-            for p in &f.params {
-                if p.name == "v" {
-                    has_v_param = true;
-                }
-                bind_ty(&mut env, &p.name, Some(p.ty.clone()));
-            }
-            let mut bounds_map: HashMap<String, Vec<Bound>> = HashMap::new();
-            for tp in &f.type_params {
-                bounds_map.entry(tp.clone()).or_default();
-            }
-            for (tp, bs) in &f.type_bounds {
-                bounds_map.entry(tp.clone()).or_default().extend(bs.clone());
-            }
-            for p in &mut f.params {
-                if let Type::TypeParam(tp) = &p.ty {
-                    if let Some(sig) = bounds_map
-                        .get(tp)
-                        .and_then(|bs| super::resolve_calls::unique_callable(bs))
-                    {
-                        env.insert(
-                            p.name.clone(),
-                            super::LocalType::Callback {
-                                inputs: sig.inputs.iter().map(|p| Some(p.ty.clone())).collect(),
-                                result: Some(sig.result.ty.clone()),
-                            },
-                        );
-                    }
-                }
-                if let Some(ref mut pref) = p.refinement {
-                    let mut p_env = env.clone();
-                    bind_ty(&mut p_env, "v", Some(p.ty.clone()));
-                    self.resolve_expr(
-                        pref,
-                        Some(&Type::Bool),
-                        &f.ret_ty,
-                        &p_env,
-                        &bounds_map,
-                        &f.crate_name,
-                    )?;
-                }
-            }
-            for r in &mut f.requires {
-                self.resolve_expr(
-                    r,
-                    Some(&Type::Bool),
-                    &f.ret_ty,
-                    &env,
-                    &bounds_map,
-                    &f.crate_name,
-                )?;
-            }
-            let mut ens_env = env.clone();
-            bind_ty(&mut ens_env, "ret", Some(f.ret_ty.clone()));
-            if !has_v_param {
-                bind_ty(&mut ens_env, "v", Some(f.ret_ty.clone()));
-            }
-            for e in &mut f.ensures {
-                self.resolve_expr(
-                    e,
-                    Some(&Type::Bool),
-                    &f.ret_ty,
-                    &ens_env,
-                    &bounds_map,
-                    &f.crate_name,
-                )?;
-            }
-            let mut rr_env = env.clone();
-            bind_ty(&mut rr_env, "ret", Some(f.ret_ty.clone()));
-            bind_ty(&mut rr_env, "v", Some(f.ret_ty.clone()));
-            if let Some(ref mut rr) = f.ret_refinement {
-                self.resolve_expr(
-                    rr,
-                    Some(&Type::Bool),
-                    &f.ret_ty,
-                    &rr_env,
-                    &bounds_map,
-                    &f.crate_name,
-                )?;
-            }
-            if let Some(ref mut dec) = f.decreases {
-                self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
-            }
-            env.proof = f.is_proof();
-            self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
+            self.resolve_function(f)?;
         }
         for d in &mut program.drops {
             let mut env = self.consts.clone();
@@ -316,6 +239,109 @@ impl SurfaceResolver {
                 &d.crate_name,
             )?;
         }
+        loop {
+            let next = self.stored.borrow_mut().pending.pop_first();
+            let Some((name, (source, params))) = next else {
+                break;
+            };
+            let original = program.functions.iter().find(|f| f.name == source).unwrap();
+            let mut f = super::stored::adapter(original, name, &params);
+            self.resolve_function(&mut f)?;
+            program.functions.push(f);
+        }
+        self.stored.take().emit(program)
+    }
+
+    fn resolve_function(&self, f: &mut FnDecl) -> Result<(), String> {
+        let mut env = self.consts.in_proof();
+        let mut has_v_param = false;
+        for p in &f.params {
+            if p.name == "v" {
+                has_v_param = true;
+            }
+            bind_ty(&mut env, &p.name, Some(p.ty.clone()));
+            if p.ownership == Ownership::View {
+                env.views.insert(p.name.clone());
+            }
+        }
+        let mut bounds_map: HashMap<String, Vec<Bound>> = HashMap::new();
+        for tp in &f.type_params {
+            bounds_map.entry(tp.clone()).or_default();
+        }
+        for (tp, bs) in &f.type_bounds {
+            bounds_map.entry(tp.clone()).or_default().extend(bs.clone());
+        }
+        for p in &mut f.params {
+            if let Type::TypeParam(tp) = &p.ty {
+                if let Some(sig) = bounds_map
+                    .get(tp)
+                    .and_then(|bs| super::resolve_calls::unique_callable(bs))
+                {
+                    env.insert(
+                        p.name.clone(),
+                        super::LocalType::Callback {
+                            inputs: sig.inputs.iter().map(|p| Some(p.ty.clone())).collect(),
+                            result: Some(sig.result.ty.clone()),
+                        },
+                    );
+                }
+            }
+            if let Some(ref mut pref) = p.refinement {
+                let mut p_env = env.clone();
+                bind_ty(&mut p_env, "v", Some(p.ty.clone()));
+                self.resolve_expr(
+                    pref,
+                    Some(&Type::Bool),
+                    &f.ret_ty,
+                    &p_env,
+                    &bounds_map,
+                    &f.crate_name,
+                )?;
+            }
+        }
+        for r in &mut f.requires {
+            self.resolve_expr(
+                r,
+                Some(&Type::Bool),
+                &f.ret_ty,
+                &env,
+                &bounds_map,
+                &f.crate_name,
+            )?;
+        }
+        let mut ens_env = env.clone();
+        bind_ty(&mut ens_env, "ret", Some(f.ret_ty.clone()));
+        if !has_v_param {
+            bind_ty(&mut ens_env, "v", Some(f.ret_ty.clone()));
+        }
+        for e in &mut f.ensures {
+            self.resolve_expr(
+                e,
+                Some(&Type::Bool),
+                &f.ret_ty,
+                &ens_env,
+                &bounds_map,
+                &f.crate_name,
+            )?;
+        }
+        let mut rr_env = env.clone();
+        bind_ty(&mut rr_env, "ret", Some(f.ret_ty.clone()));
+        bind_ty(&mut rr_env, "v", Some(f.ret_ty.clone()));
+        if let Some(ref mut rr) = f.ret_refinement {
+            self.resolve_expr(
+                rr,
+                Some(&Type::Bool),
+                &f.ret_ty,
+                &rr_env,
+                &bounds_map,
+                &f.crate_name,
+            )?;
+        }
+        if let Some(ref mut dec) = f.decreases {
+            self.resolve_expr(dec, None, &f.ret_ty, &env, &bounds_map, &f.crate_name)?;
+        }
+        env.proof = f.is_proof();
+        self.resolve_stmts(&mut f.body, &mut env, &bounds_map, &f.ret_ty, &f.crate_name)?;
         Ok(())
     }
 }

@@ -30,6 +30,7 @@ fn append(into: &mut ast::Program, from: ast::Program) {
     into.ifaces.extend(from.ifaces);
     into.iface_impls.extend(from.iface_impls);
     into.functions.extend(from.functions);
+    into.dispatch_tables.extend(from.dispatch_tables);
     into.drops.extend(from.drops);
     into.extern_fns.extend(from.extern_fns);
 }

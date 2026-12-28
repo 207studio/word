@@ -200,6 +200,9 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some(payload) = scr_value.and_then(crate::enum_eq::payload_var) {
             if self.is_comparable_payload(pty) {
                 st.equate(&ssa, payload);
+            } else if self.is_payload_enum_ty(pty) {
+                let token = self.observe_enum_value(st, &LinExpr::var(&ssa));
+                st.path_conds.push(Formula::eq(token, payload));
             }
         }
         st.var_types.insert(bname.to_string(), pty.clone());
@@ -283,6 +286,16 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             Type::Array(_, _) | Type::NamedArray(_, _) => {
+                self.track_array_param(st, bname, pty);
+                self.havoc_array(st, bname);
+                if let (Type::Array(_, n), Some(array), Some(payload)) = (
+                    pty,
+                    self.array_snapshot(st, bname),
+                    scr_value.and_then(crate::enum_eq::payload_var),
+                ) {
+                    let token = self.sequence_atom(st, &array, LinExpr::constant(*n as i128));
+                    st.path_conds.push(Formula::eq(token, payload));
+                }
                 if scr_is_view {
                     st.ro_enum_vars.insert(bname.to_string());
                 } else {
@@ -845,6 +858,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
         for rel in &val_info.stack_struct_fields {
             st.stack_slices.insert(format!("{}.{}", dst_prefix, rel));
+        }
+        for (field, buffer) in &val_info.buffer_fields {
+            st.slice_buf_origin.insert(
+                format!("{dst_prefix}.{field}"),
+                BTreeSet::from([buffer.clone()]),
+            );
         }
         if !val_info.buf_origins.is_empty() || val_info.is_freed_slice {
             if !val_info.buf_origins.is_empty() {

@@ -257,6 +257,9 @@ impl Theory {
         config: SolverConfig,
         resolve: impl Fn(&str) -> Option<Binding<'a>>,
     ) -> Result<(), ProveErr> {
+        let reduced = (facts.len() > config.coi_dead_branch_limit)
+            .then(|| self.relevant_facts(facts, goal, &resolve))
+            .flatten();
         let Some(bindings) = self.ground_bindings(facts, goal, resolve) else {
             return Err(ProveErr::Unknown(
                 "binder-dependent constructor or unsupported term".into(),
@@ -264,7 +267,7 @@ impl Theory {
         };
         let mut query = Query {
             bindings: &bindings,
-            facts,
+            facts: reduced.as_deref().unwrap_or(facts),
             goal,
             completed: Vec::new(),
             source: self,
@@ -283,7 +286,12 @@ impl Theory {
             distinct: HashSet::new(),
             equal: HashSet::new(),
         };
-        query.run(config)
+        match query.run(config) {
+            Err(ProveErr::Counterexample(_)) if reduced.is_some() => Err(ProveErr::Unknown(
+                "COI discarded assumptions exceed dead-branch limit".into(),
+            )),
+            result => result,
+        }
     }
 }
 
@@ -995,6 +1003,37 @@ mod tests {
                 Err(ProveErr::Unknown(_))
             ));
         }
+    }
+
+    #[test]
+    fn large_proofs_retain_indirect_array_and_quantifier_dependencies() {
+        let mut t = Theory::default();
+        let i = t.binder();
+        let k = LinExpr::var("k");
+        let zero = LinExpr::constant(0);
+        let one = LinExpr::constant(1);
+        let body = Formula::eq(t.select("xs", LinExpr::var(&i)), one.clone());
+        let all = t.quantify(true, i, interval(LinExpr::var("n")), body);
+        let config = SolverConfig {
+            coi_dead_branch_limit: 2,
+            ..Default::default()
+        };
+        let facts = [
+            all,
+            Formula::eq(LinExpr::var("n"), one.clone()),
+            Formula::eq(k.clone(), zero.clone()),
+            Formula::Le(LinExpr::var("unrelated")),
+        ];
+        let updated = t.store("xs", one.clone(), zero.clone());
+        let read = t.select(&updated, k);
+        assert_eq!(
+            t.prove(&facts, &Formula::eq(read.clone(), one), config),
+            Ok(())
+        );
+        assert!(matches!(
+            t.prove(&facts, &Formula::eq(read, zero), config),
+            Err(ProveErr::Unknown(_))
+        ));
     }
 
     #[test]

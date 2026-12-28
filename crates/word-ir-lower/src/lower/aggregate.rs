@@ -22,7 +22,8 @@ impl FnLowerCtx<'_> {
                     });
                     return self.consume(value);
                 }
-                ExprKind::FieldAccess(_, _) | ExprKind::Index(_, _) => return self.consume(value),
+                ExprKind::FieldAccess(..) => return self.move_field_to(dest_addr, ty, value),
+                ExprKind::Index(_, _) => return self.consume(value),
                 ExprKind::Call { callee, .. } if callee == "slice.get" => {
                     return self.consume(value)
                 }

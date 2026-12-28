@@ -148,6 +148,12 @@ impl Proofs {
             return;
         }
         verifier.prepare();
+        for d in &verifier.preparation_diags {
+            if d.code == "E_VERIFICATION_BUDGET" {
+                issues.push(error(d.span, &format!("{}: {}", d.code, d.message)));
+                return;
+            }
+        }
         for (i, f) in checks.functions.iter().enumerate() {
             let unit = if i >= start {
                 UnitId::Function(i)
@@ -162,7 +168,7 @@ impl Proofs {
                 if i >= start && d.code == "E_EFFECT_DENIED" {
                     issues.push(error(d.span, &format!("E_CLOSURE_EFFECT: {}", d.message)));
                 }
-                if d.code == "E_PRECOND_FAIL"
+                if matches!(d.code, "E_PRECOND_FAIL" | "E_VERIFICATION_BUDGET")
                     || i >= start
                         && matches!(
                             d.code,

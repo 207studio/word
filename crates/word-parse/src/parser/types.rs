@@ -4,6 +4,8 @@ enum OpenType {
     List { lt: usize, count: usize },
     Array,
     Tuple,
+    Inputs,
+    Output,
 }
 
 impl Parser {
@@ -40,7 +42,27 @@ impl Parser {
         let mut i = lt + 1;
         open.push(OpenType::List { lt, count: 1 });
         loop {
+            if matches!(open.last(), Some(OpenType::Inputs))
+                && (matches!(self.kind_at(i), Some(TokenKind::Own | TokenKind::View))
+                    || matches!(self.kind_at(i), Some(TokenKind::Ident(n)) if n == "inout" && !matches!(self.kind_at(i + 1), Some(TokenKind::Comma | TokenKind::RParen))))
+            {
+                i += 1;
+            }
             match self.kind_at(i)? {
+                TokenKind::Fn if self.kind_at(i + 1) == Some(&TokenKind::LParen) => {
+                    keyword = true;
+                    i += 2;
+                    if self.kind_at(i) == Some(&TokenKind::RParen) {
+                        if self.kind_at(i + 1) != Some(&TokenKind::Arrow) {
+                            return None;
+                        }
+                        open.push(OpenType::Output);
+                        i += 2;
+                    } else {
+                        open.push(OpenType::Inputs);
+                    }
+                    continue;
+                }
                 TokenKind::LBracket => {
                     open.push(OpenType::Array);
                     i += 1;
@@ -67,7 +89,27 @@ impl Parser {
                 _ => return None,
             }
             loop {
-                if matches!(open.last(), Some(OpenType::Tuple)) {
+                if matches!(open.last(), Some(OpenType::Output)) {
+                    open.pop();
+                    if self.kind_at(i) == Some(&TokenKind::Eff) {
+                        if self.kind_at(i + 1) != Some(&TokenKind::LBrace) {
+                            return None;
+                        }
+                        i += 2;
+                        while matches!(
+                            self.kind_at(i),
+                            Some(TokenKind::Ident(_) | TokenKind::Dot | TokenKind::Comma)
+                        ) {
+                            i += 1;
+                        }
+                        if self.kind_at(i) != Some(&TokenKind::RBrace) {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if matches!(open.last(), Some(OpenType::Tuple | OpenType::Inputs)) {
                     if self.kind_at(i) == Some(&TokenKind::Comma) {
                         i += 1;
                         if self.kind_at(i) != Some(&TokenKind::RParen) {
@@ -78,7 +120,14 @@ impl Parser {
                         return None;
                     }
                     i += 1;
-                    open.pop();
+                    if matches!(open.pop(), Some(OpenType::Inputs)) {
+                        if self.kind_at(i) != Some(&TokenKind::Arrow) {
+                            return None;
+                        }
+                        i += 1;
+                        open.push(OpenType::Output);
+                        break;
+                    }
                     continue;
                 }
                 let Some(OpenType::List { count, .. }) = open.last_mut() else {
@@ -98,6 +147,9 @@ impl Parser {
                 };
                 i += 1;
                 for left in (0..closes).rev() {
+                    while matches!(open.last(), Some(OpenType::Output)) {
+                        open.pop();
+                    }
                     let Some(OpenType::List { count, .. }) =
                         open.pop_if(|o| matches!(o, OpenType::List { .. }))
                     else {
@@ -331,6 +383,27 @@ impl Parser {
 
     fn parse_type_with_refinement_inner(&mut self) -> Result<(Type, Option<Expr>), String> {
         let (ty, alias_ref) = match self.peek().kind.clone() {
+            TokenKind::Fn => {
+                self.advance();
+                self.expect(TokenKind::LParen)?;
+                let mut inputs = Vec::new();
+                while self.peek().kind != TokenKind::RParen {
+                    let mode = self.parameter_mode(true);
+                    inputs.push((mode, self.parse_unrefined_type("function input")?));
+                    if self.peek().kind != TokenKind::Comma {
+                        break;
+                    }
+                    self.advance();
+                }
+                self.expect(TokenKind::RParen)?;
+                self.expect(TokenKind::Arrow)?;
+                let result = self.parse_unrefined_type("function result")?;
+                let mut effects = Vec::new();
+                if self.peek().kind == TokenKind::Eff {
+                    self.parse_effect_clause(&mut effects)?;
+                }
+                (Type::stored_fn(&inputs, result, effects), None)
+            }
             TokenKind::I64 => {
                 self.advance();
                 (Type::I64, None)

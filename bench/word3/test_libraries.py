@@ -10,7 +10,7 @@ class LibraryTests(unittest.TestCase):
     def test_target_matrix(self):
         hosted = [
             "std-alloc", "std-collections", "std-core", "std-fmt", "std-fs",
-            "std-json", "std-net", "std-os", "std-path", "std-sync",
+            "std-json", "std-net", "std-os", "std-path", "std-scoped", "std-sync",
         ]
         for target in ("macos-arm64", "linux-x64", "linux-arm64", "windows-x64"):
             self.assertEqual(metrics.library_packages(target), hosted, target)

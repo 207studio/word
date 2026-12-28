@@ -16,6 +16,7 @@ pub(crate) struct FnFacts<'s> {
     checks: Option<std::rc::Rc<CheckSites>>,
     pub(crate) exits: Option<std::rc::Rc<word_own::ExitIndex>>,
     pub(crate) params: HashMap<String, word_hir::LocalId>,
+    pub(crate) inout_argument: bool,
     pub(crate) path: word_own::HirPath,
     body: &'s [HirStmt],
     pub(crate) expr: Option<&'s HirExpr>,

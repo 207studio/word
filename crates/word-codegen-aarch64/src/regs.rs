@@ -167,7 +167,10 @@ fn integer_leaf(func: &IrFunc, incoming: &[AbiArg]) -> Option<Allocation> {
             .iter()
             .flat_map(|b| &b.insts)
             .any(|inst| match inst {
-                Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Debug(_) => true,
+                Inst::Call { .. }
+                | Inst::CallTable { .. }
+                | Inst::ExternCall { .. }
+                | Inst::Debug(_) => true,
                 Inst::Intrinsic { kind, .. } => *kind != IntrinsicKind::Trap,
                 _ => false,
             })

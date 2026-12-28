@@ -64,7 +64,19 @@ impl From<PkgError> for Failure {
 }
 
 pub fn cache_root(enabled: bool) -> Option<std::path::PathBuf> {
-    enabled.then(word_hash::record::root).flatten()
+    if !enabled {
+        return None;
+    }
+    word_hash::record::root()
+        .inspect_err(|error| {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                let path = std::env::var_os("WORD_CACHE_DIR")
+                    .map_or_else(|| "default".into(), |p| p.to_string_lossy().into_owned());
+                eprintln!("warning: cannot use WORD_CACHE_DIR '{path}' ({error}), continuing without cache");
+            });
+        })
+        .ok()
 }
 
 pub fn inspect(req: Request) -> Result<Checked, Failure> {
@@ -221,10 +233,10 @@ pub(crate) fn check_std(
         .with_crate(dep)
         .into());
     }
-    let cache = cache_root(req.use_cache);
+    let cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
     let scheduler = Scheduler::new(req.jobs).with_proof(&req.proof);
-    let results = dependencies::verify(&ws, &closure, req.target, &scheduler, cache.as_deref())
-        .map_err(|message| {
+    let results =
+        dependencies::verify(&ws, &closure, req.target, &scheduler, &cache).map_err(|message| {
             Failure::Load(LoadError::Io {
                 file: req.file.into(),
                 message,

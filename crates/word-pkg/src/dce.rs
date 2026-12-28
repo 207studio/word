@@ -124,6 +124,8 @@ pub fn eliminate_dead_code(prog: &mut Program, roots: &[&str]) -> DceStats {
 
 pub(crate) fn retain_live(prog: &mut Program, live: &Live) {
     prog.functions.retain(|f| live.fns.contains(&f.name));
+    prog.dispatch_tables
+        .retain(|name, _| live.fns.contains(name));
     prog.structs.retain(|s| live.structs.contains(&s.name));
     prog.enums.retain(|e| live.enums.contains(&e.name));
     prog.consts.retain(|c| live.consts.contains(&c.name));
@@ -213,6 +215,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
     }
 
     let mut state = DceState {
+        dispatch_tables: &prog.dispatch_tables,
         drop_index: &drop_index,
         extern_names: &extern_names,
         method_by_name: &method_by_name,
@@ -393,6 +396,7 @@ pub(crate) fn reachable(prog: &Program, roots: &[&str]) -> Live {
 }
 
 struct DceState<'a> {
+    dispatch_tables: &'a BTreeMap<String, Vec<String>>,
     fn_index: &'a BTreeMap<String, Vec<usize>>,
     struct_index: &'a BTreeMap<String, Vec<usize>>,
     enum_index: &'a BTreeMap<String, Vec<usize>>,
@@ -660,6 +664,7 @@ impl<'a> DceState<'a> {
             ExprKind::Var(name) => {
                 if !locals.contains(name) {
                     self.mark_const(name);
+                    self.mark_fn(name);
                 }
             }
             ExprKind::BinOp(_, l, r) => {
@@ -679,7 +684,11 @@ impl<'a> DceState<'a> {
                 for t in type_args {
                     self.visit_type(t);
                 }
-                if let Some(rest) = callee.strip_prefix("__iface::") {
+                if callee == word_ast::ast::INVOKE_METHOD {
+                    for name in self.dispatch_tables.keys() {
+                        self.mark_fn(name);
+                    }
+                } else if let Some(rest) = callee.strip_prefix("__iface::") {
                     if let Some((iname, _)) = rest.rsplit_once("::") {
                         self.mark_iface(iname);
                     }

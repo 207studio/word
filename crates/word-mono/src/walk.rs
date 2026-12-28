@@ -730,6 +730,7 @@ impl Mono<'_> {
             } => {
                 let cond = self.scan(cond, Some(&Type::Bool))?;
                 let branches = [then_body, else_body].map(|body| MatchArm {
+                    origin: Default::default(),
                     inout: false,
                     pattern: None,
                     binding: None,
@@ -1216,6 +1217,51 @@ impl Mono<'_> {
                 return self.fail("E_PROOF_PURITY", "shadowed proof operation");
             }
             return self.invoke_callback(callee, args, type_args, span);
+        }
+        if callee == word_ast::ast::INVOKE_METHOD {
+            if let [signature] = type_args {
+                let target = self.concrete_here(signature)?;
+                for f in &self.program.functions {
+                    if self.program.dispatch_tables.contains_key(&f.name)
+                        && self.concretize(&f.params[0].ty, &Subst::new(), &f.crate_name)? == target
+                    {
+                        return self.call_with_lookup_crate(
+                            &f.name,
+                            Some(&f.crate_name),
+                            args,
+                            &[],
+                            expected,
+                            span,
+                        );
+                    }
+                }
+                if let Some(mut sig) = signature
+                    .stored_signature()
+                    .filter(|s| s.inputs.len() + 1 == args.len())
+                {
+                    for p in &mut sig.inputs {
+                        p.ty = self.concrete_here(&p.ty)?;
+                    }
+                    sig.result.ty = self.concrete_here(&sig.result.ty)?;
+                    let mut values = Vec::with_capacity(args.len());
+                    let types = std::iter::once(&target).chain(sig.inputs.iter().map(|p| &p.ty));
+                    for (arg, want) in args.iter().zip(types) {
+                        values.extend(self.scan(arg, Some(want))?.expr);
+                    }
+                    self.span = span;
+                    let ret = sig.result.ty.clone();
+                    let callee = self.defer_dispatch(target, sig, span)?;
+                    return Ok(strong(
+                        ExprKind::Call {
+                            callee,
+                            args: values,
+                            type_args: Vec::new(),
+                        },
+                        Some(ret),
+                    ));
+                }
+            }
+            return self.fail("E_TYPE_MISMATCH", "no target for stored function signature");
         }
         if let Some(rest) = callee.strip_prefix("__iface::") {
             if let Some((iface_name, method_name)) = rest.rsplit_once("::") {
@@ -1893,6 +1939,11 @@ impl Mono<'_> {
                     let declared = self.annotation(ty)?;
                     let value = self.expr(value, declared.as_ref())?;
                     self.span = s.span;
+                    let declared = if *ty == Type::Infer {
+                        value.ty.clone()
+                    } else {
+                        declared
+                    };
                     let (ty, slot) = self.let_types(ty, declared, value.slot())?;
                     (self.bind_value(name, slot), ty, value.expr)
                 };
@@ -2302,6 +2353,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    origin: arm.origin,
                     inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
@@ -2325,6 +2377,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    origin: arm.origin,
                     inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
@@ -2351,6 +2404,7 @@ impl Mono<'_> {
                     );
                 }
                 out.push(MatchArm {
+                    origin: arm.origin,
                     inout: arm.inout,
                     pattern: pass.pattern,
                     binding: pass.binding,
@@ -2384,6 +2438,7 @@ impl Mono<'_> {
         }
         self.scopes.pop();
         Ok(MatchArm {
+            origin: arm.origin,
             inout: arm.inout,
             pattern,
             binding,

@@ -202,16 +202,34 @@ fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
 fn range_openings(pieces: &[Piece]) -> BTreeSet<usize> {
     let mut ranges = BTreeSet::new();
     let mut brace = None;
+    let mut has_bound = false;
+    let mut separator = false;
     for piece in pieces {
         match piece {
-            Piece::Token(TokenKind::LBrace, span) => brace = Some(span.start),
-            Piece::Token(TokenKind::In | TokenKind::RBrace, _) => brace = None,
-            Piece::Token(TokenKind::DotDot | TokenKind::DotDotEq, _) => {
-                if let Some(start) = brace.take() {
+            Piece::Token(TokenKind::LBrace, span) => {
+                brace = Some(span.start);
+                has_bound = false;
+                separator = false;
+            }
+            Piece::Token(TokenKind::RBrace, _) => {
+                if let Some(start) = brace.take().filter(|_| separator && has_bound) {
                     ranges.insert(start);
                 }
             }
-            _ => {}
+            Piece::Token(TokenKind::DotDot | TokenKind::DotDotEq, _) if has_bound => {
+                separator = true;
+                has_bound = false;
+            }
+            Piece::Token(
+                TokenKind::Int(_)
+                | TokenKind::IntMinMag
+                | TokenKind::WideMagnitude(_)
+                | TokenKind::Ident(_),
+                _,
+            ) => has_bound = true,
+            Piece::Token(TokenKind::Minus | TokenKind::ColonColon | TokenKind::Dot, _)
+            | Piece::Comment(_) => {}
+            _ => brace = None,
         }
     }
     ranges

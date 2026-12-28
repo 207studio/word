@@ -47,6 +47,7 @@ pub(crate) struct ExprInfo {
     pub(crate) hir_id: Option<word_hir::HirExprId>,
     pub(crate) hir_ty: Option<word_hir::HirTy>,
     pub(crate) lin: Option<LinExpr>,
+    pub(crate) projection: Option<Rc<crate::content::Slot>>,
     pub(crate) index_value: Option<LinExpr>,
     pub(crate) alloc_bytes: Option<LinExpr>,
     pub(crate) ty: Option<Type>,
@@ -56,6 +57,7 @@ pub(crate) struct ExprInfo {
     pub(crate) ro_struct_fields: BTreeSet<String>,
     /// Relative field paths within a returned struct expression (e.g. from a call) -> fresh SSA var.
     pub(crate) struct_field_ssas: BTreeMap<String, String>,
+    pub(crate) buffer_fields: BTreeMap<String, String>,
     /// Backing `mem.alloc` buffer variable(s) from which this slice expression was derived.
     pub(crate) buf_origins: BTreeSet<String>,
     /// True if this slice expression derives from a buffer that has already been freed (or may be freed).
@@ -130,6 +132,8 @@ pub(crate) struct VerifyState {
     pub(crate) slice_buf_origin: Shared<BTreeMap<String, BTreeSet<String>>>,
     pub(crate) arrays: Shared<BTreeMap<String, ArrayState>>,
     pub(crate) content: Shared<BTreeMap<String, String>>,
+    pub(crate) observed_fields: Shared<BTreeSet<(String, String, String)>>,
+    pub(crate) observations: Shared<BTreeMap<(word_hir::DefId, String), String>>,
     pub(crate) sequences: Shared<BTreeMap<String, (String, LinExpr)>>,
     pub(crate) key_sources: Shared<BTreeMap<Type, BTreeMap<String, KeySource>>>,
     pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
@@ -207,6 +211,8 @@ impl VerifyState {
             slice_buf_origin: Shared::default(),
             arrays: Shared::default(),
             content: Shared::default(),
+            observed_fields: Shared::default(),
+            observations: Shared::default(),
             sequences: Shared::default(),
             key_sources: Shared::default(),
             array_escapes: None,

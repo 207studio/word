@@ -72,6 +72,7 @@ fn copy_all(es: &[Expr]) -> Vec<Expr> {
 fn copy_arms(arms: &[MatchArm]) -> Vec<MatchArm> {
     arms.iter()
         .map(|a| MatchArm {
+            origin: a.origin,
             inout: a.inout,
             pattern: a.pattern.as_ref().map(copy_expr),
             binding: a.binding.clone(),

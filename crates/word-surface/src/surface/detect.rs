@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 
 use super::{expr_has_control, Expansions};
@@ -21,7 +22,9 @@ pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
         | StmtKind::Match { scrutinee, arms } => {
             expr_has_control(scrutinee)
                 || arms.iter().any(|a| {
-                    a.pattern.as_ref().is_some_and(expr_has_control) || stmts_have_control(&a.body)
+                    a.needs_pattern_compilation()
+                        || a.pattern.as_ref().is_some_and(expr_has_control)
+                        || stmts_have_control(&a.body)
                 })
         }
         StmtKind::If {
@@ -52,10 +55,18 @@ enum Context<'a> {
     Checked(Option<&'a Expansions>),
 }
 
+pub(super) type Parameter = (String, String);
+
 #[derive(Default)]
 pub(super) struct Sites {
     pub(super) needs_surface: bool,
     pub(super) has_try: bool,
+    items: HashSet<String>,
+    families: BTreeMap<String, (usize, Span)>,
+    shorthand: HashMap<String, Parameter>,
+    callbacks: HashMap<String, HashMap<usize, Parameter>>,
+    forwarded: HashMap<Parameter, Vec<Parameter>>,
+    pub(super) storage: BTreeSet<Parameter>,
 }
 
 pub(super) fn checked_expansion(
@@ -75,11 +86,52 @@ pub(super) fn checked_expansion(
 
 pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Sites, String> {
     use Context::Forbidden;
-    let mut sites = Sites::default();
+    let mut sites = Sites {
+        items: program.functions.iter().map(|f| f.name.clone()).collect(),
+        ..Sites::default()
+    };
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| !f.type_bounds.is_empty())
+    {
+        for (i, param) in f.params.iter().enumerate() {
+            let Type::TypeParam(tp) = &param.ty else {
+                continue;
+            };
+            if f.type_bounds
+                .iter()
+                .any(|(name, bounds)| name == tp && bounds.iter().any(|b| b.callable().is_some()))
+            {
+                let parameter = (f.name.clone(), tp.clone());
+                sites
+                    .callbacks
+                    .entry(f.name.clone())
+                    .or_default()
+                    .insert(i, parameter.clone());
+                if let Some(method) = &f.method_name {
+                    sites
+                        .callbacks
+                        .entry(method.clone())
+                        .or_default()
+                        .insert(i, parameter);
+                }
+            }
+        }
+    }
+    for e in &program.enums {
+        for ty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
+            sites.ty(ty, e.span);
+        }
+    }
     for c in &program.consts {
+        sites.ty(&c.ty, c.span);
         sites.expr(&c.value, Forbidden("a constant"))?;
     }
     for s in &program.structs {
+        for (_, ty) in &s.fields {
+            sites.ty(ty, s.span);
+        }
         sites.needs_surface |= s.collection_kind().is_some()
             || tuple_arity(&s.name).is_some()
             || super::strip_qualifier(&s.name) == "String";
@@ -95,6 +147,7 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         }
     }
     for alias in &program.type_aliases {
+        sites.ty(&alias.base, alias.span);
         sites.specs(&[], alias.refinement.iter())?;
     }
     for f in &program.extern_fns {
@@ -111,6 +164,7 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         )?;
     }
     for (i, f) in program.functions.iter().enumerate() {
+        sites.ty(&f.ret_ty, f.span);
         sites.needs_surface |= f.is_proof()
             || f.method_of.is_some()
             || f.type_bounds
@@ -133,10 +187,28 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         } else {
             Context::Pending
         };
+        for param in &f.params {
+            if let Type::TypeParam(tp) = &param.ty {
+                if tp.starts_with("$callback") {
+                    sites
+                        .shorthand
+                        .insert(param.name.clone(), (f.name.clone(), tp.clone()));
+                }
+            }
+        }
         sites.block(&f.body, ctx)?;
+        sites.shorthand.clear();
     }
     for d in &program.drops {
         sites.block(&d.body, Forbidden("a drop body"))?;
+    }
+    let mut pending = sites.storage.iter().cloned().collect::<Vec<_>>();
+    while let Some(key) = pending.pop() {
+        for source in sites.forwarded.remove(&key).unwrap_or_default() {
+            if sites.storage.insert(source.clone()) {
+                pending.push(source);
+            }
+        }
     }
     Ok(sites)
 }
@@ -146,11 +218,44 @@ pub(super) fn check_proof_argument(arg: &Expr) -> Result<(), String> {
 }
 
 impl Sites {
+    fn ty(&mut self, ty: &Type, span: Span) {
+        match ty {
+            Type::Generic { name, args } => {
+                if ty.is_stored_fn() {
+                    self.needs_surface = true;
+                    self.families
+                        .entry(name.clone())
+                        .or_insert((args.len(), span));
+                }
+                for arg in args {
+                    self.ty(arg, span);
+                }
+            }
+            Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem) => {
+                self.ty(elem, span)
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn declare(&self, program: &mut Program) {
+        for (name, &(arity, span)) in &self.families {
+            if !program.enums.iter().any(|e| e.name == *name) {
+                program
+                    .enums
+                    .push(super::stored::family(name, arity, "", span));
+            }
+        }
+    }
+
     fn specs<'a>(
         &mut self,
         params: &'a [Param],
         specs: impl Iterator<Item = &'a Expr>,
     ) -> Result<(), String> {
+        for param in params {
+            self.ty(&param.ty, param.span);
+        }
         for e in params
             .iter()
             .filter_map(|p| p.refinement.as_ref())
@@ -163,6 +268,7 @@ impl Sites {
 
     fn arms(&mut self, arms: &[MatchArm], ctx: Context<'_>) -> Result<(), String> {
         for arm in arms {
+            self.needs_surface |= arm.needs_pattern_compilation();
             if let Some(pattern) = &arm.pattern {
                 self.expr(pattern, ctx)?;
             }
@@ -179,8 +285,12 @@ impl Sites {
                     self.expr(value, Context::Forbidden("a ghost binding"))?
                 }
                 StmtKind::Let {
-                    value, refinement, ..
+                    value,
+                    refinement,
+                    ty,
+                    ..
                 } => {
+                    self.ty(ty, stmt.span);
                     self.specs(&[], refinement.iter())?;
                     self.expr(value, ctx)?;
                 }
@@ -188,8 +298,10 @@ impl Sites {
                     scrutinee,
                     arms,
                     refinement,
+                    ty,
                     ..
                 } => {
+                    self.ty(ty, stmt.span);
                     self.specs(&[], refinement.iter())?;
                     self.expr(scrutinee, ctx)?;
                     self.arms(arms, ctx)?;
@@ -238,6 +350,35 @@ impl Sites {
             }
         }
         Ok(())
+    }
+
+    fn arguments<'a>(
+        &mut self,
+        pending: &mut Vec<&'a Expr>,
+        callee: &str,
+        args: &'a [Expr],
+        offset: usize,
+    ) {
+        if self.shorthand.is_empty() {
+            pending.extend(args.iter().rev());
+            return;
+        }
+        let params = self.callbacks.get(callee);
+        for (i, arg) in args.iter().enumerate().rev() {
+            if let ExprKind::Var(name) = &arg.kind {
+                if let (Some(source), Some(dest)) = (
+                    self.shorthand.get(name),
+                    params.and_then(|p| p.get(&(i + offset))),
+                ) {
+                    self.forwarded
+                        .entry(dest.clone())
+                        .or_default()
+                        .push(source.clone());
+                    continue;
+                }
+            }
+            pending.push(arg);
+        }
     }
 
     fn expr(&mut self, expr: &Expr, ctx: Context<'_>) -> Result<(), String> {
@@ -289,11 +430,16 @@ impl Sites {
                     self.needs_surface |= callee.contains("::")
                         || super::receiver_or_intrinsic(callee).is_some()
                         || matches!(callee.as_str(), "io.print" | "io.println" | "io.write");
-                    pending.extend(args.iter().rev());
+                    self.arguments(&mut pending, callee, args, 0);
                 }
-                ExprKind::MethodCall { receiver, args, .. } => {
+                ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                } => {
                     self.needs_surface = true;
-                    pending.extend(args.iter().rev());
+                    self.arguments(&mut pending, method, args, 1);
                     pending.push(receiver);
                 }
                 ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
@@ -316,8 +462,13 @@ impl Sites {
                 | ExprKind::Bool(_)
                 | ExprKind::Str(_)
                 | ExprKind::Unit
-                | ExprKind::Var(_)
                 | ExprKind::NewResource { .. } => {}
+                ExprKind::Var(name) => {
+                    self.needs_surface |= self.items.contains(name);
+                    if let Some(key) = self.shorthand.get(name) {
+                        self.storage.insert(key.clone());
+                    }
+                }
             }
         }
         Ok(())

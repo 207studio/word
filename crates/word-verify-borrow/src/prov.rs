@@ -118,6 +118,10 @@ impl Ids {
         self.index.get(source).copied()
     }
 
+    pub(crate) fn source_count(&self) -> usize {
+        self.sources.len()
+    }
+
     pub(crate) fn split(&self, o: Origin) -> (Origin, &str) {
         match &self.sources[o.0] {
             Source::Field(root, path) => (*root, path),
@@ -194,7 +198,14 @@ impl Ids {
 
     pub(crate) fn below(&self, holder: Origin, killed: Origin) -> Option<String> {
         let ((root, at), (r, path)) = (self.split(holder), self.split(killed));
-        if root != r || path.len() <= at.len() || !path.starts_with(at) {
+        if root != r {
+            return None;
+        }
+        Self::suffix(at, path)
+    }
+
+    fn suffix(at: &str, path: &str) -> Option<String> {
+        if path.len() <= at.len() || !path.starts_with(at) {
             return None;
         }
         let (at, path) = (segments(at), segments(path));
@@ -268,19 +279,36 @@ impl Ids {
 
     pub(crate) fn join(&mut self, a: &Paths, af: &Freed, b: &Paths, bf: &Freed) -> Paths {
         let mut out = Paths::new();
-        for k in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
+        let mut keys: BTreeSet<_> = a.keys().chain(b.keys()).cloned().collect();
+        if af != bf {
+            for (side, other_freed) in [(a, bf), (b, af)] {
+                for (place, slot) in side {
+                    for origin in slot.keys() {
+                        let (root, prefix) = self.split(*origin);
+                        if let Some(paths) = other_freed.get(&root) {
+                            for released in paths.keys() {
+                                if let Some(rest) = Self::suffix(prefix, released) {
+                                    keys.insert(format!("{place}{rest}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for k in keys {
             let mut slot = Slot::new();
             for (side, freed) in [(a, af), (b, bf)] {
-                match side.get(k) {
+                match side.get(&k) {
                     Some(s) => join_slot(&mut slot, s),
                     None => {
-                        if let Some(s) = self.project(side, k, freed, 0).get("") {
+                        if let Some(s) = self.project(side, &k, freed, 0).get("") {
                             join_slot(&mut slot, s);
                         }
                     }
                 }
             }
-            out.insert(k.clone(), slot);
+            out.insert(k, slot);
         }
         out
     }
@@ -448,6 +476,10 @@ pub(crate) type OutSlot = BTreeMap<Outside, bool>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Placement {
     pub(crate) kills: BTreeMap<(usize, String), BTreeSet<(usize, String)>>,
+    pub(crate) counted: BTreeSet<crate::counts::Location>,
+    pub(crate) retains: BTreeSet<crate::counts::Location>,
+    pub(crate) balanced: BTreeSet<crate::counts::Location>,
+    pub(crate) overwrites: BTreeSet<(usize, String, Option<i64>)>,
     pub(crate) uses: BTreeSet<(usize, String)>,
     pub(crate) exits: BTreeMap<(usize, String), OutSlot>,
     pub(crate) rets: BTreeMap<String, OutSlot>,
@@ -456,7 +488,33 @@ pub struct Placement {
 
 pub type Placements = BTreeMap<String, Placement>;
 
+pub enum CountedOwner {
+    Preserved,
+    Replaced,
+}
+
 impl Placement {
+    pub fn counted_owner(&self, index: usize) -> Option<CountedOwner> {
+        if self.counted.iter().any(|key| key.0 == index)
+            || !self.balanced.iter().any(|key| key.0 == index)
+        {
+            return None;
+        }
+        let mut status = CountedOwner::Preserved;
+        for key in self.kills.keys().filter(|key| key.0 == index) {
+            let after = self.exits.get(key)?;
+            if key.1.is_empty()
+                || !is_exact(&key.1)
+                || after.values().any(|dead| *dead)
+                || !after.keys().any(|o| matches!(o, Outside::Fresh(_)))
+            {
+                return None;
+            }
+            status = CountedOwner::Replaced;
+        }
+        Some(status)
+    }
+
     pub fn canonical_bytes(&self) -> Vec<u8> {
         fn number(out: &mut Vec<u8>, value: usize) {
             out.extend_from_slice(&(value as u64).to_le_bytes());
@@ -499,6 +557,10 @@ impl Placement {
 
         let Self {
             kills,
+            counted,
+            retains,
+            balanced,
+            overwrites,
             uses,
             exits,
             rets,
@@ -511,6 +573,21 @@ impl Placement {
             places(&mut out, guards);
         }
         places(&mut out, uses);
+        for cells in [counted, retains, balanced] {
+            number(&mut out, cells.len());
+            for (index, path, offset) in cells {
+                place(&mut out, *index, path);
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
+        number(&mut out, overwrites.len());
+        for (index, path, offset) in overwrites {
+            place(&mut out, *index, path);
+            out.push(u8::from(offset.is_some()));
+            if let Some(offset) = offset {
+                out.extend_from_slice(&offset.to_le_bytes());
+            }
+        }
         number(&mut out, exits.len());
         for ((index, path), value) in exits {
             place(&mut out, *index, path);
@@ -530,7 +607,48 @@ impl Placement {
         out
     }
 
-    pub(crate) fn coarsen(&mut self) {
+    fn canonicalize_fresh(&mut self, fresh: usize) {
+        if fresh <= 2 {
+            return;
+        }
+        let mut occurrences = vec![Vec::new(); fresh];
+        for (index, slot) in self.rets.values().chain(self.exits.values()).enumerate() {
+            for (origin, dead) in slot {
+                if let Outside::Fresh(id) = origin {
+                    occurrences[*id as usize].push((index, *dead));
+                }
+            }
+        }
+        let mut classes = BTreeMap::new();
+        let mut remap = vec![None; fresh];
+        let mut next = 0;
+        for (id, positions) in occurrences.into_iter().enumerate() {
+            let count = classes.entry(positions).or_insert(0);
+            if *count < 2 {
+                *count += 1;
+                remap[id] = Some(next);
+                next += 1;
+            }
+        }
+        if next as usize == fresh {
+            return;
+        }
+        for slot in self.rets.values_mut().chain(self.exits.values_mut()) {
+            *slot = std::mem::take(slot)
+                .into_iter()
+                .filter_map(|(origin, dead)| {
+                    let origin = match origin {
+                        Outside::Fresh(id) => Outside::Fresh(remap[id as usize]?),
+                        other => other,
+                    };
+                    Some((origin, dead))
+                })
+                .collect();
+        }
+    }
+
+    pub(crate) fn coarsen(&mut self, fresh: usize) {
+        self.canonicalize_fresh(fresh);
         while self.kills.len() > KILL_LIMIT {
             let deepest = self
                 .kills

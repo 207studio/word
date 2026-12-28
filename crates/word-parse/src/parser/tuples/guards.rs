@@ -24,6 +24,7 @@ impl Case {
     fn copy_wildcard(&self) -> Self {
         Self {
             arm: MatchArm {
+                origin: Default::default(),
                 pattern: None,
                 binding: None,
                 inout: self.arm.inout,
@@ -90,6 +91,7 @@ fn borrowed_guard(cond: Expr, bindings: &[(String, String)]) -> Expr {
                 kind: ExprKind::Bool(true),
             }),
             arms: vec![MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: None,
                 binding: None,
@@ -232,6 +234,7 @@ impl Parser {
             let guard = case.guard.unwrap_or_else(|| boolean(true));
             let cond = if let Some(pat) = case.arm.pattern {
                 let branch = |pattern, result| MatchArm {
+                    origin: Default::default(),
                     inout: false,
                     binding: None,
                     pattern,
@@ -280,6 +283,7 @@ impl Parser {
             },
         );
         Ok(vec![MatchArm {
+            origin: Default::default(),
             pattern: None,
             binding: None,
             inout: false,
@@ -390,6 +394,7 @@ impl Parser {
         }
         projections.extend(body);
         Ok(MatchArm {
+            origin: Default::default(),
             inout,
             pattern,
             binding,

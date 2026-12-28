@@ -232,6 +232,8 @@ fn scoped_workers_remain_linear_and_charge_join_effects() {
     let source = r#"use std_sync::*;
         use std_collections::*;
         fn twice(own t: ScopedThread) eff { thread } { scoped_join(t); scoped_join(t); }
+        fn reuse_value(own t: ScopedThread) eff { thread } { let x = scoped_join_value(t); scoped_join(t); }
+        fn borrow_value(view t: ScopedThread) -> i64 eff { thread } { ret scoped_join_value(t); }
         fn missing(own ts: Vec<ScopedThread>) eff { mem } {}
         fn borrowed(view t: Thread@Running) -> ScopedThread { ret scoped_thread(t); }
         fn reborrow(inout t: Thread@Running) -> ScopedThread { ret scoped_thread(t); }
@@ -246,6 +248,9 @@ fn scoped_workers_remain_linear_and_charge_join_effects() {
     let errors = String::from_utf8_lossy(&out.stderr);
     for (name, code) in [
         ("twice", "E_USE_AFTER_MOVE"),
+        ("reuse_value", "E_USE_AFTER_MOVE"),
+        ("borrow_value", "E_STACK_ESCAPE"),
+        ("borrow_value", "E_VIEW_MUTATE"),
         ("missing", "E_EFFECT_DENIED"),
         ("borrowed", "E_VIEW_MOVE"),
         ("reborrow", "E_VIEW_MOVE"),
@@ -278,4 +283,78 @@ fn raw_thread_handles_require_an_owner_with_a_join_operation() {
         errors.contains("E_RESOURCE_LEAK") && errors.contains("Thread@Running"),
         "{errors}"
     );
+}
+
+#[test]
+fn scoped_join_values_and_pool_shutdown_release_all_jobs() {
+    let dir = Scratch::new();
+    let src = include_str!("fixtures/worker_pool.word");
+    let interp = compiler(&dir, src, &["run", "--interp", "--leak-check"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&interp.stderr).contains("live_heap_blocks=0"),
+        "{interp:?}"
+    );
+    let expected = b"-1234567890123\n4950\n";
+    assert_eq!(success(interp), expected);
+    let native = compiler(&dir, src, &["run"]).output().unwrap();
+    assert_eq!(success(native), expected);
+}
+
+#[test]
+fn typed_scoped_returns_move_owned_results_and_join_on_early_return() {
+    let dir = Scratch::new();
+    let src = include_str!("fixtures/scoped_return.word");
+    let interp = compiler(&dir, src, &["run", "--interp", "--leak-check"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&interp.stderr).contains("live_heap_blocks=0"),
+        "{interp:?}"
+    );
+    let expected = b"42\n0\n2\n";
+    assert_eq!(success(interp), expected);
+    let native = compiler(&dir, src, &["run"]).output().unwrap();
+    assert_eq!(success(native), expected);
+}
+
+#[test]
+fn typed_scoped_endpoints_require_ownership_and_the_thread_effect() {
+    let dir = Scratch::new();
+    let src = r#"use std_scoped::*;
+        fn twice(own worker: ScopedThread<i64>) eff { mem, sync, thread, diverge } {
+            let first = worker.join();
+            let second = worker.join();
+        }
+        fn resend(own sender: Completion<i64>) eff { mem, sync, diverge } {
+            sender.send(1);
+            sender.send(2);
+        }
+        fn missing(own worker: ScopedThread<i64>) eff { mem, sync } {}
+        fn work(own sender: Completion<i64>) -> i64 eff { mem, sync, diverge } {
+            sender.send(42);
+            ret 0;
+        }
+        fn borrowed(inout sender: Completion<i64>) eff { mem, sync, thread, diverge } {
+            let handle = thread.spawn(work, sender);
+            let code = thread.join(handle);
+        }
+        fn main() -> i64 { ret 0; }"#;
+    let out = compiler(&dir, src, &["verify", "--format=human"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let errors = String::from_utf8_lossy(&out.stderr);
+    for (name, code) in [
+        ("twice", "E_USE_AFTER_MOVE"),
+        ("resend", "E_USE_AFTER_MOVE"),
+        ("missing", "E_EFFECT_DENIED"),
+        ("borrowed", "E_THREAD_BORROW"),
+    ] {
+        assert!(
+            errors.lines().any(|l| l.contains(name) && l.contains(code)),
+            "{name} {code}\n{errors}"
+        );
+    }
 }

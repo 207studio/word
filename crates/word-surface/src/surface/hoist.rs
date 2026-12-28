@@ -192,7 +192,7 @@ impl<'a> ControlDesugar<'a> {
         if self.expansions.is_some() {
             if let Some(ty) = self
                 .infer_value_ty(expr)
-                .filter(|t| self.places.drops.is_move_only(t))
+                .filter(|t| self.places.types.drops.is_move_only(t))
             {
                 return (Ownership::Own, ty);
             }

@@ -118,6 +118,7 @@ impl Parser {
                         self.peek_next().map(|t| &t.kind),
                         Some(
                             TokenKind::I64
+                                | TokenKind::Fn
                                 | TokenKind::Bool
                                 | TokenKind::LBracket
                                 | TokenKind::LParen

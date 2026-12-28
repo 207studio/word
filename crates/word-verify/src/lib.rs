@@ -3,6 +3,7 @@ mod array_alias;
 mod array_ssa;
 mod bitwise;
 pub(crate) use word_verify_borrow as borrow;
+mod budget;
 mod call;
 mod call_args;
 mod call_fs_net;
@@ -100,7 +101,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "word-spec-v19";
+const RULES_VERSION: &str = "word-spec-v20";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,

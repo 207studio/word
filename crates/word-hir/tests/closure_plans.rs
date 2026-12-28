@@ -149,6 +149,23 @@ fn generic_owner_keeps_symbolic_types() {
 }
 
 #[test]
+fn generic_calls_capture_interface_method_effects_and_receiver_modes() {
+    let p = parse(
+        r#"
+        iface Step { fn step(inout self) -> i64 eff { io }; }
+        fn apply<T: Step>(x: T) -> i64 eff { io } {
+            let f = || x.step();
+            ret f()
+        }
+    "#,
+    );
+    let plans = plan_closures(&p).unwrap();
+    let f = plans.closures.values().next().unwrap();
+    assert_eq!(f.effects, ["io"]);
+    assert_eq!(f.captures[0].mode, CaptureMode::Unique);
+}
+
+#[test]
 fn invocation_charges_effects_without_charging_unused_bindings_or_shadowed_globals() {
     let p = parse(
         r#"

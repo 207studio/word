@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use word_ast::{
     unpack_arity, ExpansionRole, ExprKind, FnDecl, NodeKey, Ownership, Span, Stmt, StmtKind,
 };
@@ -53,6 +53,8 @@ impl HirPath {
 
 pub struct ExitIndex {
     root: NodeKey,
+    pub(super) bases: std::collections::BTreeSet<Vec<String>>,
+    takes: HashSet<String>,
     projections: HashMap<HirPath, bool>,
     incomplete: Vec<Span>,
 }
@@ -70,6 +72,8 @@ impl ExitIndex {
         };
         let mut index = Self {
             root,
+            bases: super::liveness::projected_bases(body),
+            takes: HashSet::new(),
             projections: HashMap::new(),
             incomplete: Vec::new(),
         };
@@ -79,6 +83,10 @@ impl ExitIndex {
 
     pub fn root(&self) -> NodeKey {
         self.root.clone()
+    }
+
+    pub fn taken(&self, name: &str) -> bool {
+        self.takes.contains(name)
     }
 
     pub fn param(&self, i: usize) -> NodeKey {
@@ -155,6 +163,16 @@ impl ExitIndex {
     fn block(&mut self, stmts: &[Stmt], parent: &HirPath) {
         for (i, stmt) in stmts.iter().enumerate() {
             let key = parent.child(i);
+            if let StmtKind::Let {
+                ownership: Ownership::Own,
+                value,
+                ..
+            } = &stmt.kind
+            {
+                if let ExprKind::Var(source) = &value.kind {
+                    self.takes.insert(source.clone());
+                }
+            }
             match &stmt.kind {
                 StmtKind::Let {
                     name, ownership, ..
@@ -209,13 +227,14 @@ impl super::Pass<'_, '_> {
     pub(super) fn exit(&mut self, edge: NodeKey, kind: ExitKind, depth: usize, span: Span) {
         let mut live_flags = Vec::new();
         let mut cleanup_lifo = Vec::new();
+        let mut remaining = Vec::new();
         for v in self.scopes[depth..]
             .iter()
             .rev()
             .flat_map(|s| s.iter().rev())
         {
             let Some(binding) = &v.binding else {
-                if v.live {
+                if v.live && !v.borrow {
                     if let Some(key) = self.drop_key(v.ty.as_ref()) {
                         self.report
                             .drop_sites
@@ -227,25 +246,45 @@ impl super::Pass<'_, '_> {
                 }
                 continue;
             };
-            live_flags.push(binding.clone());
-            if !v.live {
-                continue;
-            }
-            if let Some(type_key) = self.drop_key(v.ty.as_ref()) {
-                self.report
-                    .drop_sites
-                    .extend(self.tuple_components(v.ty.as_ref(), span));
-                cleanup_lifo.push(DropAction {
-                    binding: binding.clone(),
-                    name: v.name.clone(),
-                    type_key,
+            let ty = v.ty.as_ref().expect("droppable binding type");
+            let parts = self
+                .index
+                .drop_parts(binding, &v.name, ty, &self.table.info, |n| {
+                    self.table.struct_decl(&self.crate_name, n)
                 });
+            for part in parts {
+                live_flags.push(part.binding.clone());
+                if v.live && !v.fields.is_vacant(&part.fields) {
+                    if let Some(type_key) = self.drop_key(Some(&part.ty)) {
+                        cleanup_lifo.push(DropAction {
+                            name: part.name(&v.name),
+                            binding: part.binding,
+                            type_key,
+                        });
+                    }
+                }
+            }
+            if v.live {
+                remaining.push((v.ty.clone(), v.fields.clone()));
             }
         }
         let writebacks = if matches!(kind, ExitKind::Return | ExitKind::Fallthrough) {
+            let uninitialized: Vec<_> = self.scopes[0]
+                .iter()
+                .filter(|v| v.inout && v.moved)
+                .map(|v| v.name.clone())
+                .collect();
+            for name in uninitialized {
+                self.diag(
+                    "E_STACK_ESCAPE",
+                    &span,
+                    format!("cannot return with moved `inout` parameter `{name}`"),
+                    "assign a replacement on every returning path",
+                );
+            }
             self.scopes[0]
                 .iter()
-                .filter(|v| v.inout)
+                .filter(|v| v.inout && !v.moved)
                 .map(|v| v.name.clone())
                 .collect()
         } else {
@@ -261,10 +300,8 @@ impl super::Pass<'_, '_> {
             writebacks,
         };
         let key = (edge, kind);
-        if !plan.cleanup_lifo.is_empty() {
-            self.report
-                .drop_sites
-                .push(super::DropSite::Exit(key.clone()));
+        for (ty, fields) in remaining {
+            self.record_remaining(ty.as_ref(), &fields, &[], &span);
         }
         self.report.exits.insert(key, plan);
     }

@@ -3,6 +3,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
     let prog = Program {
         drops: Vec::new(),
         extern_fns: Vec::new(),
+        dispatch_tables: Default::default(),
         imports: vec![],
         uses: vec![],
         consts: vec![
@@ -192,6 +193,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
                         scrutinee: var("code"),
                         arms: vec![
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: Some(ex(ExprKind::EnumVariant {
                                     type_args: Vec::new(),
@@ -210,6 +212,7 @@ fn test_complex_program_determinism_elf_macho_and_c_header() {
                                 })],
                             },
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: None,
                                 binding: None,

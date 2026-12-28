@@ -15,11 +15,38 @@ pub(super) struct Uses {
     depth: usize,
 }
 
-fn names<'a>(body: &'a [Stmt], value: Option<&'a Expr>, mut visit: impl FnMut(&'a str)) {
+fn names<'a>(body: &'a [Stmt], value: Option<&'a Expr>, visit: impl FnMut(&'a str)) {
+    walk(body, value, visit, |_| {});
+}
+
+pub(super) fn projected_bases(body: &[Stmt]) -> BTreeSet<Vec<String>> {
+    let mut paths = BTreeSet::new();
+    walk(
+        body,
+        None,
+        |_| {},
+        |e| {
+            if let ExprKind::FieldAccess(base, _) = &e.kind {
+                if let Some(path) = place_path(base) {
+                    paths.insert(path);
+                }
+            }
+        },
+    );
+    paths
+}
+
+fn walk<'a>(
+    body: &'a [Stmt],
+    value: Option<&'a Expr>,
+    mut visit: impl FnMut(&'a str),
+    mut expression: impl FnMut(&'a Expr),
+) {
     let mut statements: Vec<_> = body.iter().collect();
     let mut expressions: Vec<_> = value.into_iter().collect();
     loop {
         while let Some(expr) = expressions.pop() {
+            expression(expr);
             match &expr.kind {
                 ExprKind::Var(name) => visit(name),
                 ExprKind::Call { callee, args, .. } => {

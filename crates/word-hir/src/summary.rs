@@ -60,6 +60,7 @@ pub struct FnSummary {
     pub replaces_params: BTreeSet<usize>,
     pub param_stores: BTreeMap<(usize, String), BTreeSet<usize>>,
     pub returns_params: BTreeSet<usize>,
+    pub(crate) return_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub(crate) return_sources: BTreeMap<String, BTreeSet<MemorySource>>,
     pub mutates_params: BTreeSet<usize>,
     pub memory: MemoryFlow,
@@ -70,6 +71,25 @@ pub struct FnSummary {
 }
 
 impl FnSummary {
+    pub fn returns_disjoint_fields(&self, index: usize) -> bool {
+        if self.opaque_inputs.contains(&index) || self.memory.frees.contains(&index) {
+            return false;
+        }
+        if !self.return_fields.contains_key(&index) {
+            return !self.explicit_frees.contains(&index) && self.returns_params.contains(&index);
+        }
+        let (Some(Some(returned)), Some(Some(freed))) = (
+            self.return_fields.get(&index),
+            self.frees_param_fields.get(&index),
+        ) else {
+            return false;
+        };
+        !returned.is_empty()
+            && returned
+                .iter()
+                .all(|r| freed.iter().all(|f| !crate::provenance::overlaps(r, f)))
+    }
+
     pub fn fallback_frees(&self) -> BTreeSet<usize> {
         let mut frees = self.explicit_frees.clone();
         if self.in_recursive_scc {
@@ -98,6 +118,9 @@ impl FnSummary {
             self.param_stores.entry(dst).or_default().extend(srcs);
         }
         self.returns_params.extend(facts.ret_params);
+        for (pi, fields) in &facts.ret_fields {
+            merge_param_fields(&mut self.return_fields, *pi, fields);
+        }
         for (path, sources) in facts.return_sources {
             self.return_sources.entry(path).or_default().extend(sources);
         }
@@ -119,6 +142,7 @@ impl FnSummary {
             unreplaced: BTreeSet::new(),
             param_stores: other.param_stores,
             ret_params: other.returns_params,
+            ret_fields: other.return_fields,
             return_sources: other.return_sources,
             memory: other.memory,
         });
@@ -137,6 +161,7 @@ impl FnSummary {
         push_usize_set(&mut out, &self.opaque_inputs);
         push_usize_set(&mut out, &self.replaces_params);
         push_memory(&mut out, &self.memory);
+        push_param_fields(&mut out, &self.return_fields);
         out
     }
 
@@ -154,6 +179,7 @@ impl FnSummary {
             replaces_params: _,
             param_stores,
             returns_params,
+            return_fields: _,
             return_sources,
             mutates_params,
             memory: _,

@@ -434,13 +434,13 @@ impl TypeTables {
         Some(substitute(fty, params, args))
     }
 
-    pub fn payload_ty(
+    pub fn variant_payload(
         &self,
         enum_name: &str,
         variant: &str,
         scrutinee: Option<&Type>,
         crate_name: &str,
-    ) -> Option<Type> {
+    ) -> Option<Option<Type>> {
         let (name, args): (&str, &[Type]) = match scrutinee {
             Some(Type::Generic { name, args }) => (name, args),
             Some(Type::Enum(n)) => (n, &[]),
@@ -449,9 +449,8 @@ impl TypeTables {
         let ty = self
             .variants
             .get(&(canonical_key(crate_name, name), variant.to_string()))
-            .or_else(|| self.variants.get(&(name.to_string(), variant.to_string())))?
-            .as_ref()?;
+            .or_else(|| self.variants.get(&(name.to_string(), variant.to_string())))?;
         let params = qualified(&self.enum_params, crate_name, name)?;
-        Some(substitute(ty, params, args))
+        Some(ty.as_ref().map(|ty| substitute(ty, params, args)))
     }
 }

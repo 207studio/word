@@ -189,6 +189,11 @@ fn matching_an_owned_enum_consumes_it_and_drops_unmoved_payloads() {
     );
     expect(
         &run("fn f(m: Msg) {\n match m { _ => {} }\n match m { _ => {} }\n}"),
+        &[],
+        &["Msg"],
+    );
+    expect(
+        &run("fn f(m: Msg) {\n match m { Msg::Data(b) => {} Msg::Empty => {} }\n match m { Msg::Data(b) => {} Msg::Empty => {} }\n}"),
         &[("E_USE_AFTER_MOVE", 4, "m")],
         &["Buf", "Buf"],
     );

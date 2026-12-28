@@ -48,6 +48,7 @@ fn empty_program() -> Program {
         functions: Vec::new(),
         drops: Vec::new(),
         extern_fns: Vec::new(),
+        dispatch_tables: Default::default(),
     }
 }
 
@@ -785,6 +786,7 @@ fn let_match_hashing_alpha_invariance_and_callee_collection() {
                         scrutinee: var_expr("x"),
                         arms: vec![
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: Some(int_expr(0)),
                                 binding: None,
@@ -801,6 +803,7 @@ fn let_match_hashing_alpha_invariance_and_callee_collection() {
                                 }],
                             },
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: None,
                                 binding: None,
@@ -1159,6 +1162,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
                         scrutinee: var_expr("ev_val"),
                         arms: vec![
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: Some(Expr {
                                     kind: ExprKind::EnumVariant {
@@ -1182,6 +1186,7 @@ fn payload_enum_abi_hash_and_transitive_proof_unit_hash() {
                                 }],
                             },
                             MatchArm {
+                                origin: Default::default(),
                                 inout: false,
                                 pattern: None,
                                 binding: None,

@@ -73,6 +73,17 @@ impl Operand {
     }
 }
 
+pub(crate) fn patch_table_address(
+    code: &mut [u8],
+    pos: usize,
+    target: usize,
+) -> Result<(), String> {
+    let delta =
+        i32::try_from(target as i64 - (pos as i64 + 4)).map_err(|_| "call table out of range")?;
+    code[pos..pos + 4].copy_from_slice(&delta.to_le_bytes());
+    Ok(())
+}
+
 pub(crate) fn write_rel32(code: &mut [u8], pos: usize, target: usize) {
     let rel = target.wrapping_sub(pos + 4) as i32;
     code[pos..pos + 4].copy_from_slice(&rel.to_le_bytes());

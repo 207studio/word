@@ -523,3 +523,85 @@ fn main() -> i64 eff { mem, io } {
     );
     assert_eq!(output.stdout, b"0\n");
 }
+
+#[test]
+fn key_equation_is_checked_against_every_return() {
+    let source = r#"use std_core::*;
+use std_collections::*;
+impl Hash for i32 { fn hash(view self) -> i64 { ret self as i64; } }
+impl Eq for i32 {
+    fn eq(view self, view rhs: i32) -> bool { ret self == rhs; }
+}
+fn main() -> i64 eff { mem } {
+    let k: i32 = 7;
+    let m: HashMap<i32, i64> = map_new();
+    m.insert(k, 42);
+    assert(map_has(m, k));
+    ret 0;
+}
+"#;
+    assert_eq!(failures(&program(source)), vec![]);
+    for body in [
+        "{ ret false; }",
+        "{ ret true; }",
+        "{ ret self <= rhs; }",
+        "ens ret == false { ret false; }",
+        "ens ret == (self == rhs) { ret false; }",
+        "ens true { if self == 0 { ret true; } ret self == rhs; }",
+    ] {
+        let invalid = source.replace("{ ret self == rhs; }", body);
+        let errors = failures(&program(&invalid));
+        assert!(
+            errors.iter().any(|(code, _, _)| matches!(
+                code.as_str(),
+                "E_IFACE_LISKOV_ENS" | "E_POSTCOND_FAIL"
+            )),
+            "{body}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn projected_keys_ignore_non_key_state_for_both_methods() {
+    let source = r#"use std_core::*;
+use std_collections::*;
+struct Entry { text: String, metadata: i64 }
+model key units: Seq<u8> = text.units
+impl Eq for Entry {
+    fn eq(view self, view other: Entry) -> bool eff { mem } {
+        ret string_eq(self.text, other.text);
+    }
+}
+impl Hash for Entry {
+    fn hash(view self) -> i64 { ret 17; }
+}
+fn main() -> i64 eff { mem } {
+    let m: HashMap<Entry, i64> = map_new();
+    let a = Entry { text: string_from_str(slice.from_str("abc")), metadata: 3 };
+    let b = Entry { text: string_from_str(slice.from_str("abc")), metadata: 9 };
+    m.insert(a, 42);
+    let found = m.get(b);
+    assert(found == Option::Some(42));
+    ret 0;
+}
+"#;
+    assert_eq!(failures(&program(source)), vec![]);
+    for invalid in [
+        source.replace("ret 17;", "ret self.metadata;"),
+        source.replace(
+            "ret string_eq",
+            "ret self.metadata == other.metadata && string_eq",
+        ),
+        source.replace("ret 17;", "ret read(self);")
+            + "fn read(view x: Entry) -> i64 { ret x.metadata; }",
+    ] {
+        let errors = failures(&program(&invalid));
+        assert!(
+            errors.iter().any(|(code, _, _)| matches!(
+                code.as_str(),
+                "E_IFACE_LISKOV_ENS" | "E_POSTCOND_FAIL"
+            )),
+            "{errors:?}"
+        );
+    }
+}

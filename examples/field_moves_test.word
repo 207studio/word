@@ -1,0 +1,101 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+struct Label {
+    name: String,
+    key: i64
+}
+
+struct Ticket {
+    code: i64
+}
+
+drop Ticket(self) {}
+
+struct Parcel {
+    label: Label,
+    items: Vec<i64>,
+    extra: Option<Box<Ticket>>,
+    count: Box<i64>
+}
+
+fn parcel() -> Parcel eff { mem } {
+    let items: Vec<i64> = vec_new();
+    vec_push(items, 19);
+    let label = Label { name: string_from_str("north"), key: 7 };
+    let ticket = box_new(Ticket { code: 41 });
+    ret Parcel { label: label, items: items, extra: Option::Some(ticket), count: box_new(1) };
+}
+
+fn code(view p: Parcel) -> i64 eff { mem } {
+    match p.extra {
+        Option::Some(b) => {
+            let view ticket = box_at(b);
+            ret ticket.code;
+        }
+        Option::None => { ret 0; }
+    }
+}
+
+fn name(own p: Parcel) -> String eff { mem } {
+    ret p.label.name;
+}
+
+fn check(replace: bool) -> i64 eff { mem } {
+    let p = parcel();
+    if code(p) != 41 || code(p) != 41 { ret 1; }
+    let k = p.label.key;
+    let s = p.label.name;
+    if k != p.label.key || string_len(s) != 5 { ret 2; }
+    let items = p.items;
+    if vec_len(items) != box_into(p.count) { ret 3; }
+    p.label.name = string_from_str("east");
+    p.items = items;
+    p.count = box_new(2);
+    if replace {
+        let old = p.label.name;
+        if string_len(old) != 4 { ret 4; }
+    }
+    p.label.name = string_from_str("west");
+    if code(p) != 41 { ret 5; }
+    match p.extra {
+        Option::Some(b) => {
+            let t = box_into(b);
+            if t.code != 41 { ret 6; }
+        }
+        Option::None => { ret 7; }
+    }
+    p = parcel();
+    let last = name(p);
+    if string_len(last) != 5 { ret 8; }
+    ret 0;
+}
+
+fn test_field_paths() -> i64 eff { mem } {
+    let first = check(true);
+    if first != 0 { ret first; }
+    let temp = parcel().label.name;
+    if string_len(temp) != 5 { ret 9; }
+    ret check(false);
+}
+
+fn test_destructured_owners() -> i64 eff { mem } {
+    let p = parcel();
+    let Parcel { label: Label { name: title, .. }, items, .. } = p;
+    if title != string_from_str("north") || p.label.key != 7 { ret 1; }
+    if items.len() != 1 { ret 2; }
+    p.label.name = string_from_str("south");
+    p.items = items;
+    if code(p) != 41 { ret 3; }
+    let Parcel { label, items: _, extra: _, count } = p;
+    if label.name != string_from_str("south") || box_into(count) != 1 { ret 4; }
+    let Label { name: first, key } = Label { name: title, key: 35 };
+    if key != 35 || first != string_from_str("north") { ret 5; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_field_paths() != 0 { ret 1; }
+    ret test_destructured_owners();
+}

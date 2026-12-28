@@ -278,6 +278,7 @@ impl UnitCx<'_, '_> {
         }
         let array = source
             .and_then(|path| st.ssa_map.get(&cells(&path)).cloned())
+            .or_else(|| info.struct_field_ssas.get("$cells").cloned())
             .or_else(|| self.byte_cells(expr))
             .or_else(|| self.literal_cells(info))
             .unwrap_or_else(|| st.fresh(&key));

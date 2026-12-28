@@ -1,0 +1,73 @@
+use std_core::*;
+use std_collections::*;
+use std_sync::*;
+use std_net::*;
+
+fn respond(own stream: TcpStream) -> i64 eff { mem, net } {
+    if !result_is_ok(set_read_timeout(stream, 5000)) { ret 1; }
+    if !result_is_ok(set_write_timeout(stream, 5000)) { ret 2; }
+    let data: [u8; 128] = [0; 128];
+    let buf = slice.from_array(data, 0, 128);
+    let used = 0;
+    while used < 128
+        inv used >= 0 && used <= 128
+        dec 128 - used
+    {
+        let remaining = slice.sub(buf, used, 128);
+        match stream_read_into(stream, remaining) {
+            Result::Err(e) => { ret 3; }
+            Result::Ok(n) => {
+                if n <= 0 || n > 128 - used { ret 4; }
+                used = used + n;
+            }
+        }
+        if used >= 4 && bytes_eq(slice.sub(buf, used - 4, used), slice.from_str("\r\n\r\n")) {
+            if used < 19 { ret 5; }
+            if !bytes_eq(slice.sub(buf, 0, 5), slice.from_str("GET /")) { ret 6; }
+            if !result_is_ok(stream_write_all(stream, slice.from_str("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"))) { ret 7; }
+            if !result_is_ok(stream_write_all(stream, slice.sub(buf, 5, 13))) { ret 8; }
+            ret 0;
+        }
+    }
+    ret 9;
+}
+
+fn serve(own receiver: WorkerReceiver<TcpStream>) -> i64 eff { mem, net, sync, diverge } {
+    while true inv true {
+        match worker_recv(receiver) {
+            Option::Some(stream) => { let status = respond(stream); }
+            Option::None => { ret 0; }
+        }
+    }
+    ret 0;
+}
+
+fn run(view listener: TcpListener, requests: i64) -> i64 eff { mem, net, sync, thread, diverge } {
+    let pool: WorkerPool<TcpStream> = worker_pool(8);
+    for i in 0..4 {
+        let receiver = worker_receiver(pool);
+        pool_add(pool, thread.spawn(serve, receiver));
+    }
+    if pool_size(pool) == 0 { ret 3; }
+    for i in 0..requests
+        inv pool.worker_count > 0
+    {
+        match listener_accept(listener) {
+            Result::Err(e) => { ret 4; }
+            Result::Ok(stream) => { pool_submit(pool, stream); }
+        }
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff { os, mem, net, sync, thread, diverge } {
+    let argc = os.argc();
+    if argc != 3 { ret 1; }
+    let port = option_unwrap_or(parse_i64(os.argv(1)), 0);
+    let requests = option_unwrap_or(parse_i64(os.argv(2)), 0);
+    if port < 1024 || port > 65535 || requests <= 0 { ret 1; }
+    match listener_bind(port) {
+        Result::Err(e) => { ret 2; }
+        Result::Ok(listener) => { ret run(listener, requests); }
+    }
+}

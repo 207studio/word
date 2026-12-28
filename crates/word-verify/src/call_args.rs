@@ -394,7 +394,7 @@ impl<'a> UnitCx<'_, 'a> {
             fx.mutated_container_args
                 .push((key, i, p_ty.clone(), arg.span, is_indexed));
         }
-        if container && arg_infos[i].is_view {
+        if container && arg_infos[i].is_view && !self.isolated_copy(call.sig, param) {
             fx.any_view_enum_arg = true;
             if param.ownership != Ownership::View {
                 self.emit_fn_diag(

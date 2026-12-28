@@ -251,11 +251,14 @@ impl<'a> UnitCx<'_, 'a> {
         } else if !st.join_bounds.is_empty() && st.proved_by_join_bounds(goal) {
             Ok(())
         } else {
-            match self.prove_internal(&st.path_conds, goal) {
+            match self.prove_at(&st.path_conds, goal, *span, code) {
                 Err(ProveErr::Unknown(reason)) => solve(reason),
                 other => other,
             }
         };
+        if self.work.exhausted().is_some() {
+            return false;
+        }
         let outcome = match proof {
             Err(ProveErr::Counterexample(_)) if self.mentions_float_atom(&st.path_conds, goal) => {
                 self.fallback(
@@ -606,7 +609,9 @@ impl<'a> UnitCx<'_, 'a> {
                         | BinOp::Ge
                 )
             }
-            ExprKind::Call { callee, .. } if matches!(callee.as_str(), "perm" | "same_value") => {
+            ExprKind::Call { callee, .. }
+                if matches!(callee.as_str(), "perm" | "same_value" | "same_key") =>
+            {
                 true
             }
             ExprKind::FieldAccess(..) if field_path(e).is_none() => self
@@ -690,6 +695,10 @@ impl<'a> UnitCx<'_, 'a> {
                     .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::Bool) =>
             {
                 self.spec_call_bool(e, st, subst)
+            }
+            ExprKind::Call { callee, args, .. } if callee == "same_key" => {
+                let [a, b] = args.as_slice() else { return None };
+                self.same_key(a, b, st, subst).map(negated)
             }
             ExprKind::Call { callee, args, .. } if callee == "same_value" => {
                 let [a, b] = args.as_slice() else { return None };

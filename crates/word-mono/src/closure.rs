@@ -190,15 +190,7 @@ pub(crate) fn validate_signature(
             "callback has a narrower input or weaker result range",
         ));
     }
-    if actual.effects.iter().any(|e| {
-        !expected.allowed_effects.iter().any(|allowed| {
-            e == allowed
-                || matches!(
-                    (e.as_str(), allowed.as_str()),
-                    ("io", "io.out") | ("io.out", "io")
-                )
-        })
-    }) {
+    if actual.effects.iter().any(|e| !expected.permits_effect(e)) {
         return Err(Mono::error(
             span,
             "E_CLOSURE_EFFECT",

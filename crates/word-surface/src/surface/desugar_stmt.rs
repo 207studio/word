@@ -80,6 +80,7 @@ impl<'a> ControlDesugar<'a> {
                 });
             }
             arms.push(MatchArm {
+                origin: Default::default(),
                 inout: arms.first().is_some_and(|a| a.inout),
                 pattern: None,
                 binding: None,
@@ -379,6 +380,7 @@ impl<'a> ControlDesugar<'a> {
         let value = residual.clone().map(|name| Box::new(var(name)));
         vec![
             MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: Some(variant(&plan.source_enum, &plan.success_variant, None)),
                 binding: Some(success.clone()),
@@ -392,6 +394,7 @@ impl<'a> ControlDesugar<'a> {
                 },
             },
             MatchArm {
+                origin: Default::default(),
                 inout: false,
                 pattern: Some(variant(&plan.source_enum, &plan.residual_variant, None)),
                 binding: residual,

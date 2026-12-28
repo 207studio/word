@@ -1,6 +1,7 @@
 use crate::unit::UnitId;
 use crate::{
-    cap_policy_hash, fn_canonical_key, loop_plan, CallGraph, Frozen, UnitCx, RULES_VERSION,
+    cap_policy_hash, fn_canonical_key, loop_plan, CallGraph, Frozen, ProofOptions, UnitCx,
+    RULES_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::{FnDecl, NodeKey};
@@ -10,12 +11,16 @@ use word_hash::{
 };
 use word_hir::{DefId, HirCallTarget, HirExprKind};
 
-#[derive(Clone)]
 pub(crate) struct ProofKey {
     pub unit: UnitId,
     pub order: usize,
     pub digest: String,
     pub dependencies: String,
+}
+
+pub(crate) struct ProofGroup<'a> {
+    members: Vec<(usize, Member<'a>)>,
+    pub weight: usize,
     pub reusable: bool,
 }
 
@@ -31,12 +36,14 @@ enum Projection {
     Incomplete,
 }
 
-struct Member {
+struct Member<'a> {
     unit: UnitId,
     name: String,
     body: String,
     interface: String,
-    env: String,
+    kind: &'static str,
+    owner: &'a str,
+    budget: String,
     dependencies: String,
     calls: BTreeSet<String>,
     reusable: bool,
@@ -169,14 +176,14 @@ impl UnitCx<'_, '_> {
 }
 
 impl Frozen<'_> {
-    fn environment(&self) -> String {
+    pub(crate) fn environment(&self, options: &ProofOptions) -> String {
         let mut env = DomainHasher::new("WORD_ENV_3");
         for version in [
             record::build_id(),
             SCHEMA_VERSION,
             RULES_VERSION,
             "solver:bounded-v2",
-            self.options.solver_identity().unwrap_or("z3-unavailable"),
+            options.solver_identity().unwrap_or("z3-unavailable"),
             "synthesis:cfg-v3",
             "intrinsics:checked-v3",
             "loans:last-use-v2",
@@ -209,10 +216,15 @@ impl Frozen<'_> {
             loop_plan::REMOVALS,
             loop_plan::LOOP_QUERIES,
             loop_plan::FUNCTION_QUERIES,
+            crate::budget::PROOF_LIMITS.function,
+            crate::budget::PROOF_LIMITS.obligation,
+            crate::borrow::PLACEMENT_LIMITS.function,
+            crate::borrow::PLACEMENT_LIMITS.obligation,
+            crate::borrow::RECURSIVE_ROUND_WORK,
         ] {
             env.write_u64(limit as u64);
         }
-        env.write_bool(self.options.runtime_checks);
+        env.write_bool(options.runtime_checks);
         env.write_bool(crate::loop_replay::enabled());
         env.write_bool(crate::loop_replay::written_only());
         env.write_bool(crate::loop_replay::force_unknown());
@@ -249,6 +261,16 @@ impl Frozen<'_> {
         h.write_bool(summary.is_some());
         if let Some(summary) = summary {
             h.write_bytes(&summary.canonical_bytes());
+        }
+        let (owner, name) = key.split_once("::").unwrap_or(("", key));
+        if let Some(getter) = self
+            .view
+            .program
+            .fn_by_name(owner, name)
+            .filter(|f| f.ret_ownership != word_ast::Ownership::Copy)
+        {
+            h.write_tag("IndexedExtent");
+            optional(&mut h, self.indexed_extent(getter.def_id).as_ref());
         }
         let placement = self.placed.placements.get(key);
         h.write_bool(placement.is_some());
@@ -290,7 +312,7 @@ impl Frozen<'_> {
         h.finish_hex()
     }
 
-    fn member(&self, unit: UnitId, base: &str, reads: &mut ProofReads) -> Member {
+    fn member(&self, unit: UnitId, reads: &mut ProofReads) -> Member<'_> {
         let f = unit.declaration(self);
         let name = fn_canonical_key(f);
         let owner = if f.crate_name.is_empty() {
@@ -311,15 +333,6 @@ impl Frozen<'_> {
             ),
             UnitId::Drop { .. } => ("drop", f.mono_origin.as_deref()),
         };
-        let env = record::digest(
-            "WORD_ENV_3",
-            &[
-                base.as_bytes(),
-                kind.as_bytes(),
-                owner.as_bytes(),
-                budget.as_bytes(),
-            ],
-        );
         let mut input = ProofBody::new(f, origin, &self.view.program.defs);
         let typed = self.typed_body(unit, &mut input).is_some();
         let mut edges = self
@@ -425,23 +438,24 @@ impl Frozen<'_> {
             name,
             body: body.finish_hex(),
             interface,
-            env,
+            kind,
+            owner,
+            budget,
             dependencies: deps.finish_hex(),
             calls: inputs.calls,
             reusable: typed && descent_complete && inputs.complete && valid_ownership,
         }
     }
 
-    pub(crate) fn proof_groups(&self, units: Vec<UnitId>) -> Vec<Vec<ProofKey>> {
-        let base = self.environment();
+    pub(crate) fn proof_groups(&self, units: Vec<UnitId>) -> Vec<ProofGroup<'_>> {
         let mut reads = ProofReads::default();
-        let members: Vec<_> = units
+        let mut members: Vec<_> = units
             .into_iter()
-            .map(|unit| self.member(unit, &base, &mut reads))
+            .map(|unit| self.member(unit, &mut reads))
             .collect();
         let graph: BTreeMap<_, _> = members
-            .iter()
-            .map(|m| (m.name.clone(), m.calls.clone()))
+            .iter_mut()
+            .map(|m| (m.name.clone(), std::mem::take(&mut m.calls)))
             .collect();
         let (components, _) = CallGraph::components(&graph);
         let mut groups = BTreeMap::<usize, Vec<_>>::new();
@@ -455,39 +469,60 @@ impl Frozen<'_> {
             .into_values()
             .map(|mut members| {
                 members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-                let mut group = DomainHasher::new("WORD_SCC_3");
-                group.write_u64(members.len() as u64);
-                for (_, m) in &members {
-                    group.write_str(&m.name);
-                    group.write_str(&m.body);
-                    group.write_str(&m.interface);
-                    group.write_str(&m.env);
-                    group.write_str(&m.dependencies);
+                ProofGroup {
+                    weight: members
+                        .iter()
+                        .map(|(_, m)| m.unit.declaration(self).body.len().max(1))
+                        .sum(),
+                    reusable: members.iter().all(|(_, m)| m.reusable),
+                    members,
                 }
-                let group = group.finish_hex();
-                members
-                    .into_iter()
-                    .map(|(order, m)| {
-                        let digest = record::digest(
-                            DOMAIN_PROOF,
-                            &[
-                                m.env.as_bytes(),
-                                m.name.as_bytes(),
-                                m.body.as_bytes(),
-                                m.interface.as_bytes(),
-                                group.as_bytes(),
-                                m.dependencies.as_bytes(),
-                            ],
-                        );
-                        ProofKey {
-                            order,
-                            unit: m.unit,
-                            digest,
-                            dependencies: m.dependencies,
-                            reusable: m.reusable,
-                        }
-                    })
-                    .collect()
+            })
+            .collect()
+    }
+}
+
+impl ProofGroup<'_> {
+    pub(crate) fn keys(&self, base: &str) -> Vec<ProofKey> {
+        let mut group = DomainHasher::new("WORD_SCC_3");
+        group.write_u64(self.members.len() as u64);
+        let mut environments = Vec::with_capacity(self.members.len());
+        for (_, m) in &self.members {
+            let env = record::digest(
+                "WORD_ENV_3",
+                &[
+                    base.as_bytes(),
+                    m.kind.as_bytes(),
+                    m.owner.as_bytes(),
+                    m.budget.as_bytes(),
+                ],
+            );
+            group.write_str(&m.name);
+            group.write_str(&m.body);
+            group.write_str(&m.interface);
+            group.write_str(&env);
+            group.write_str(&m.dependencies);
+            environments.push(env);
+        }
+        let group = group.finish_hex();
+        self.members
+            .iter()
+            .zip(environments)
+            .map(|((order, m), env)| ProofKey {
+                order: *order,
+                unit: m.unit,
+                digest: record::digest(
+                    DOMAIN_PROOF,
+                    &[
+                        env.as_bytes(),
+                        m.name.as_bytes(),
+                        m.body.as_bytes(),
+                        m.interface.as_bytes(),
+                        group.as_bytes(),
+                        m.dependencies.as_bytes(),
+                    ],
+                ),
+                dependencies: m.dependencies.clone(),
             })
             .collect()
     }

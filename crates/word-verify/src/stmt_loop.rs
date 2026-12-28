@@ -98,7 +98,7 @@ impl<'a> UnitCx<'_, 'a> {
             cond,
             body,
             decreases,
-            ..
+            invariants,
         } = &stmt.kind
         else {
             return false;
@@ -143,6 +143,10 @@ impl<'a> UnitCx<'_, 'a> {
             selected
         } else if crate::loop_replay::written_only() || guard_writes {
             Plan::default()
+        } else if self.written_first && !invariants.is_empty() && (decreases.is_some() || diverges)
+        {
+            self.deferred_discovery = true;
+            Plan::default()
         } else {
             let plan = self.discover(&context, st, cond, body, decreases.is_some() || diverges);
             self.discovery.remember(&self.facts.path, &plan);
@@ -167,7 +171,7 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Plan {
         let limit = self.discovery_limit();
         let entry = st.isolated();
-        let mut plan =
+        let (mut plan, candidates) =
             crate::loop_plan::generate(self, context.f, &entry, cond, body, &context.assigned);
         if self.exhausted(limit) {
             plan.discard_clauses();
@@ -183,13 +187,21 @@ impl<'a> UnitCx<'_, 'a> {
             }
             plan.ranks.clear();
         }
-        let ranks = std::mem::take(&mut plan.ranks);
+        let fallback = !pinned && !candidates.is_empty();
+        let ranks = if fallback {
+            candidates
+        } else {
+            std::mem::take(&mut plan.ranks)
+        };
         let mut removals = 0;
         for rank in 0..ranks.len().max(1) {
             plan.ranks = ranks.get(rank).cloned().into_iter().collect();
             loop {
                 if self.exhausted(limit) {
                     plan.discard_clauses();
+                    if fallback {
+                        plan.ranks.clear();
+                    }
                     return plan;
                 }
                 let mut trial = self.discovery_context(limit);
@@ -229,11 +241,17 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 if removals == crate::loop_plan::REMOVALS {
                     plan.discard_clauses();
+                    if fallback {
+                        plan.ranks.clear();
+                    }
                     return plan;
                 }
                 plan.prune(&trial.rejected);
                 removals += 1;
             }
+        }
+        if fallback {
+            plan.ranks.clear();
         }
         if pinned {
             Plan::default()
@@ -318,6 +336,28 @@ impl<'a> UnitCx<'_, 'a> {
         source.measure(name, cond, step)
     }
 
+    fn missing_loop_rank(&mut self, context: &Loop<'_>, st: &VerifyState) {
+        let Loop { f, stmt, .. } = *context;
+        self.emit_diag_structured(crate::Report {
+            code: "E_LOOP_NON_TOTAL",
+            cause: crate::DiagCause::InsufficientInvariant,
+            owner: crate::Owner {
+                function: &f.name,
+                crate_hint: &f.crate_name,
+            },
+            span: &stmt.span,
+            message: "while loop has no proved termination variant".into(),
+            violated_contract: Some("totality: dec >= 0 && dec' < dec".into()),
+            counterexample: None,
+            known: Vec::new(),
+            missing: Some("a non-negative decreasing expression".into()),
+            hint: "provide a decreasing `dec` and sufficient loop invariants".into(),
+        });
+        if let Some(edit) = self.replay_measure(context, st) {
+            self.diagnostics.last_mut().unwrap().edits.push(edit);
+        }
+    }
+
     #[inline(never)]
     fn check_loop(&mut self, context: &Loop<'_>, st: &mut VerifyState, plan: Rc<Plan>) -> bool {
         let Loop {
@@ -367,26 +407,9 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some(dec_expr) = decreases {
             self.check_contract_opaque_privacy(f, st, fn_ret_ty, dec_expr);
         }
-        if decreases.is_none() && !allows_diverge {
-            self.emit_diag_structured(crate::Report {
-                code: "E_LOOP_NON_TOTAL",
-                cause: crate::DiagCause::InsufficientInvariant,
-                owner: crate::Owner {
-                    function: &f.name,
-                    crate_hint: &f.crate_name,
-                },
-                span: &stmt.span,
-                message: "while loop has no proved termination variant".into(),
-                violated_contract: Some("totality: dec >= 0 && dec' < dec".into()),
-                counterexample: None,
-                known: Vec::new(),
-                missing: Some("a non-negative decreasing expression".into()),
-                hint: "provide a decreasing `dec` and sufficient loop invariants".into(),
-            });
-            if let Some(edit) = self.replay_measure(context, st) {
-                self.diagnostics.last_mut().unwrap().edits.push(edit);
-            }
-        }
+        let body_can_repeat =
+            !stmts_always_exit_loop(body) || has_continue(body) || has_continue(test_prefix);
+        let needs_rank = decreases.is_none() && !allows_diverge;
 
         let mut freed_in_cond = BTreeSet::new();
         let mut resized = BTreeSet::new();
@@ -394,9 +417,6 @@ impl<'a> UnitCx<'_, 'a> {
         self.collect_expr_freed_bufs(f, cond, &mut freed_in_cond);
         let mut freed_in_loop = freed_in_cond.clone();
         self.collect_freed_bufs_deep(f, body, &mut freed_in_loop, &mut resized);
-        let body_can_repeat =
-            !stmts_always_exit_loop(body) || has_continue(body) || has_continue(test_prefix);
-
         let pre_linear = st.linear_state.clone();
         let pre_linear_keys: HashSet<String> = pre_linear.keys().cloned().collect();
         let pre_loop_roots: HashSet<String> = st.var_types.keys().cloned().collect();
@@ -469,6 +489,9 @@ impl<'a> UnitCx<'_, 'a> {
             fn_ret_ty,
             &self.facts.path.child(0),
         ) {
+            if needs_rank && body_st.break_states.iter().any(|br| br.continuing) {
+                self.missing_loop_rank(context, st);
+            }
             self.loop_audit_end(f, &audit);
             body_st.active_loop_invs.pop();
             body_st.drop_scoped_locals(&pre_loop_roots);
@@ -502,6 +525,9 @@ impl<'a> UnitCx<'_, 'a> {
             fn_ret_ty,
             &self.facts.path.child(1),
         );
+        if needs_rank && (!body_returns || body_st.break_states.iter().any(|br| br.continuing)) {
+            self.missing_loop_rank(context, st);
+        }
         let mut exit_st = None;
         if let (Some(bottom), false) = (&bottom, body_returns) {
             let node = self
@@ -963,7 +989,8 @@ fn stmts_always_exit_loop(stmts: &[Stmt]) -> bool {
                 }
             }
             StmtKind::Match { arms, .. }
-                if !arms.is_empty() && arms.iter().all(|a| stmts_always_exit_loop(&a.body)) =>
+                if arms.iter().any(|a| a.pattern.is_none())
+                    && arms.iter().all(|a| stmts_always_exit_loop(&a.body)) =>
             {
                 return true;
             }

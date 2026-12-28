@@ -36,7 +36,21 @@ impl<'a> ResolveCtx<'a> {
                 self.resolve_expr_inner(x, bound_locals, allow_expanded_mangled)
             }
             ExprKind::Var(name) => {
-                self.resolve_var(name, bound_locals, allow_expanded_mangled, span)
+                self.resolve_var(name, bound_locals, allow_expanded_mangled, span)?;
+                if !bound_locals.contains(name)
+                    && (self.local.fns.contains_key(name)
+                        || self
+                            .scope
+                            .explicit
+                            .get(name)
+                            .into_iter()
+                            .chain(self.scope.wildcard.get(name))
+                            .flatten()
+                            .any(|(_, _, kind)| *kind == RawSymKind::Fn))
+                {
+                    self.resolve_callee(name, span, allow_expanded_mangled)?;
+                }
+                Ok(())
             }
             ExprKind::BinOp(_, _, _) => {
                 let mut stack: Vec<&mut Expr> = vec![expr];
@@ -136,7 +150,7 @@ impl<'a> ResolveCtx<'a> {
                     self.resolve_type(t, span)?;
                 }
                 for a in args {
-                    self.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
+                    self.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
                 }
                 Ok(())
             }
@@ -186,18 +200,30 @@ impl<'a> ResolveCtx<'a> {
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.resolve_expr_inner(scrutinee, bound_locals, allow_expanded_mangled)?;
                 for arm in arms {
-                    if let Some(ref mut pat) = arm.pattern {
-                        self.resolve_expr_inner(pat, bound_locals, allow_expanded_mangled)?;
-                    }
-                    let mut arm_locals = bound_locals.clone();
-                    if let Some(ref bind) = arm.binding {
-                        arm_locals.insert(bind.clone());
-                    }
-                    self.resolve_stmts(&mut arm.body, &mut arm_locals)?;
+                    self.resolve_arm(arm, bound_locals, allow_expanded_mangled)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn resolve_arm(
+        &self,
+        arm: &mut word_ast::MatchArm,
+        locals: &BTreeSet<String>,
+        expanded: bool,
+    ) -> Result<(), PkgError> {
+        let mut inner = locals.clone();
+        if let Some(pat) = &mut arm.pattern {
+            inner.extend(
+                pat.pattern_bindings()
+                    .into_iter()
+                    .map(|(s, _)| s.to_owned()),
+            );
+            self.resolve_expr_inner(pat, &inner, expanded)?;
+        }
+        inner.extend(arm.binding.iter().cloned());
+        self.resolve_stmts(&mut arm.body, &mut inner)
     }
 
     fn resolve_var(
@@ -282,31 +308,6 @@ impl<'a> ResolveCtx<'a> {
         Ok(())
     }
 
-    fn resolve_argument(
-        &self,
-        arg: &mut Expr,
-        locals: &BTreeSet<String>,
-        expanded: bool,
-    ) -> Result<(), PkgError> {
-        self.resolve_expr_inner(arg, locals, expanded)?;
-        if let ExprKind::Var(name) = &mut arg.kind {
-            if !locals.contains(name)
-                && (self.local.fns.contains_key(name)
-                    || self
-                        .scope
-                        .explicit
-                        .get(name)
-                        .into_iter()
-                        .chain(self.scope.wildcard.get(name))
-                        .flatten()
-                        .any(|(_, _, kind)| *kind == RawSymKind::Fn))
-            {
-                self.resolve_callee(name, arg.span, expanded)?;
-            }
-        }
-        Ok(())
-    }
-
     fn resolve_call(
         &self,
         callee: &mut String,
@@ -334,7 +335,10 @@ impl<'a> ResolveCtx<'a> {
                 }
             }
         }
-        let local = bound_locals.contains(callee.as_str());
+        let local = bound_locals.contains(callee.as_str())
+            || callee
+                .split_once('.')
+                .is_some_and(|(receiver, _)| bound_locals.contains(receiver));
         if !local
             && !word_hash::is_builtin_callee(callee)
             && !(self.proof && word_ast::SpecRead::runtime_alias(callee).is_some())
@@ -347,7 +351,7 @@ impl<'a> ResolveCtx<'a> {
             *self
         };
         for a in args.iter_mut().skip(skip) {
-            ctx.resolve_argument(a, bound_locals, allow_expanded_mangled)?;
+            ctx.resolve_expr_inner(a, bound_locals, allow_expanded_mangled)?;
         }
         Ok(())
     }

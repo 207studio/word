@@ -129,12 +129,13 @@ impl Builder<'_, '_> {
             } => {
                 let target = update.then(|| self.ghost_target(name, s.span));
                 let saved = self.enter_proof();
-                let (local, ty) = match target {
-                    Some((local, ty)) => (Some(local), ty),
-                    None => (None, self.ty(ty, s.span)),
+                let (local, declared) = match target {
+                    Some((local, ty)) => (Some(local), Some(ty)),
+                    None => (None, (*ty != Type::Infer).then(|| self.ty(ty, s.span))),
                 };
+                let value = self.expr(value, declared.as_ref());
+                let ty = declared.unwrap_or_else(|| value.ty.clone());
                 self.check_ghost_type(&ty, s.span);
-                let value = self.expr(value, Some(&ty));
                 self.site = saved;
                 self.require_type(&value, &ty);
                 let local = local.unwrap_or_else(|| {

@@ -309,12 +309,24 @@ impl CodegenPe64 {
             Inst::Call {
                 dst,
                 dst_len,
-                callee,
                 args,
                 sret,
+                ..
+            }
+            | Inst::CallTable {
+                dst,
+                dst_len,
+                args,
+                sret,
+                ..
             } => {
                 self.emit_call_args(func, args, *sret, layout)?;
-                self.emit_call_target(CallTarget::Func(*callee));
+                if let Inst::CallTable { index, callees, .. } = inst {
+                    let site = self.emit_call_table(layout.value(*index)?, callees.len())?;
+                    self.call_tables.reference(callees, site);
+                } else {
+                    self.emit_call_target(CallTarget::Func(inst.callees()[0]));
+                }
 
                 if let Some(d) = dst {
                     self.emit_store_val(*d, RAX, layout)?;

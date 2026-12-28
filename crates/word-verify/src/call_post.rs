@@ -8,7 +8,7 @@ use crate::summary::{enum_may_contain_slice, field_path};
 use crate::UnitCx;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
-use word_smt::LinExpr;
+use word_smt::{Formula, LinExpr};
 
 pub(crate) struct CallResult {
     sig_has_v_param: bool,
@@ -313,6 +313,43 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn observation_key(
+        &self,
+        call: &UserCall<'_>,
+        st: &VerifyState,
+    ) -> Option<(word_hir::DefId, String)> {
+        let crate::hir_view::Callee::Direct(id) = call.cx.target else {
+            return None;
+        };
+        let [param] = call.sig.params.as_slice() else {
+            return None;
+        };
+        let [Expr {
+            kind: ExprKind::Var(name),
+            ..
+        }] = call.cx.args
+        else {
+            return None;
+        };
+        if param.ownership != Ownership::View
+            || !matches!(param.ty, Type::Enum(_))
+            || !call.sig.ret_ty.is_integer()
+            || call.sig.ret_ownership != Ownership::Copy
+            || !call.sig.effects.is_empty()
+            || call.sig.is_extern_c
+            || self
+                .types
+                .contains_slice_or_tp(&call.sig.crate_name, &param.ty, 0)
+        {
+            return None;
+        }
+        let summary = self.view.program.summaries.by_key.get(call.callee_key)?;
+        if !summary.transitive_effects.is_empty() || !summary.mutates_params.is_empty() {
+            return None;
+        }
+        Some((*id, st.ssa_map.get(name)?.clone()))
+    }
+
     pub(crate) fn bind_call_result(
         &mut self,
         call: &UserCall<'_>,
@@ -325,6 +362,13 @@ impl<'a> UnitCx<'_, 'a> {
         let callee_ret_ty = self.resolve_type(&sig.ret_ty, &sig.name, &sig.crate_name, &sig.span);
         let ret_var = st.fresh(&format!("ret_{}", callee));
         self.assume_range_for_type(st, &callee_ret_ty, &ret_var);
+        if let Some(key) = self.observation_key(call, st) {
+            if let Some(previous) = st.observations.get(&key) {
+                st.equate(&ret_var, LinExpr::var(previous));
+            } else {
+                st.observations.insert(key, ret_var.clone());
+            }
+        }
         let mut rr_subst = ens_subst.clone();
         ens_subst.insert("ret".to_string(), LinExpr::var(&ret_var));
         rr_subst.insert("ret".to_string(), LinExpr::var(&ret_var));
@@ -350,6 +394,13 @@ impl<'a> UnitCx<'_, 'a> {
         let mut ret_struct_field_ssas = BTreeMap::new();
         let mut result_fields = HashMap::new();
         match &callee_ret_ty {
+            Type::Array(elem, _) if crate::array_ssa::flat_element(elem) => {
+                let array = crate::quantified::cells(&ret_var);
+                for name in ["ret", "v"] {
+                    result_fields.insert(crate::quantified::cells(name), LinExpr::var(&array));
+                }
+                ret_struct_field_ssas.insert("$cells".into(), array);
+            }
             Type::Struct(ret_sname) => {
                 self.create_ret_struct_field_ssas(
                     st,
@@ -402,6 +453,23 @@ impl<'a> UnitCx<'_, 'a> {
         )
     }
 
+    fn bind_ghost_result(&mut self, expr: &Expr, st: &mut VerifyState, ret: &CallResult) {
+        let subst = HashMap::new();
+        let value = match &ret.callee_ret_ty {
+            Type::Bool => self.contract_formula(expr, st, &subst).map(|yes| {
+                let no = Formula::negation(yes.clone());
+                self.fresh_bool(st, Some((yes, no)))
+            }),
+            ty if ty.is_integer() => self
+                .contract_measure_on(expr, st, &subst)
+                .filter(|value| self.in_type_range(st, value, ty)),
+            _ => None,
+        };
+        if let Some(value) = value {
+            st.bind_value(&ret.ret_var, &value);
+        }
+    }
+
     pub(crate) fn assume_call_postconditions(
         &mut self,
         call: &UserCall<'_>,
@@ -411,6 +479,9 @@ impl<'a> UnitCx<'_, 'a> {
     ) {
         let CallCx { expr, .. } = *call.cx;
         let sig = call.sig;
+        if sig.is_ghost {
+            self.bind_ghost_result(expr, st, ret);
+        }
         let CallResult {
             sig_has_v_param,
             ref callee_ret_ty,
@@ -453,6 +524,17 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         for ens in sig.ensures.iter().filter(|_| readable) {
+            if crate::iface::key_dependency(ens) {
+                if let (crate::hir_view::Callee::Direct(id), [arg], [param]) =
+                    (call.cx.target, call.cx.args, sig.params.as_slice())
+                {
+                    if let Some(key) = self.map_key(arg, st, &HashMap::new(), Some(&param.ty)) {
+                        let result = self.select(&format!("$key_result:{}", id.0), key);
+                        st.equate(&ret.ret_var, result);
+                    }
+                }
+                continue;
+            }
             let ens = crate::content::trusted_clause(ens).unwrap_or(ens);
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(ens, &mut old_paths);
@@ -627,7 +709,31 @@ impl<'a> UnitCx<'_, 'a> {
             all_arg_buf_origins
         } else if let Some(ret_idxs) = self.fn_returns_params.get(callee_key) {
             let mut out = BTreeSet::new();
+            let summary = self.view.program.summaries.by_key.get(callee_key);
             for &pidx in ret_idxs {
+                let safe_owned_transfer = !any_freed_arg
+                    && !is_iface_call
+                    && !sig.is_extern_c
+                    && !sig.effects.iter().any(|e| e == "raw_mem")
+                    && sig.params.get(pidx).is_some_and(|p| {
+                        matches!(p.ownership, Ownership::Own | Ownership::Copy)
+                            && self.drop_info.needs_drop(&p.ty)
+                    })
+                    && sig.ret_ownership == Ownership::Copy
+                    && self.drop_info.needs_drop(&callee_ret_ty)
+                    && summary.is_some_and(|s| {
+                        !s.opaque_inputs.contains(&pidx) && !s.memory.frees.contains(&pidx)
+                    });
+                let transferred_field = safe_owned_transfer
+                    || (sig.params.get(pidx).is_some_and(|p| {
+                        matches!(p.ownership, Ownership::Own | Ownership::Copy)
+                            && self.drop_info.needs_drop(&p.ty)
+                    }) && sig.ret_ownership == Ownership::Copy
+                        && self.drop_info.needs_drop(&callee_ret_ty)
+                        && summary.is_some_and(|s| s.returns_disjoint_fields(pidx)));
+                if safe_owned_transfer {
+                    continue;
+                }
                 if let Some(ai) = arg_infos.get(pidx) {
                     out.extend(ai.buf_origins.iter().cloned());
                 }
@@ -638,7 +744,8 @@ impl<'a> UnitCx<'_, 'a> {
                 {
                     if st.buf_caps.contains_key(bname)
                         || (st.freed_bufs.contains(bname)
-                            && !self.returns_owned_param_type(sig, pidx))
+                            && !self.returns_owned_param_type(sig, pidx)
+                            && !transferred_field)
                     {
                         out.insert(bname.clone());
                     }

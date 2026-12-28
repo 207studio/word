@@ -66,6 +66,7 @@ fn span_json(span: &ByteSpan) -> String {
     let owner = quote(&span.owner);
     let kind = match span.kind {
         SpanKind::Function => "function",
+        SpanKind::CallTable => "call_table",
         SpanKind::Helper => "helper",
         SpanKind::Startup => "startup",
         SpanKind::Data => "data",
@@ -91,7 +92,7 @@ fn span_json(span: &ByteSpan) -> String {
 fn code(kind: SpanKind) -> bool {
     matches!(
         kind,
-        SpanKind::Function | SpanKind::Startup | SpanKind::Helper
+        SpanKind::Function | SpanKind::Startup | SpanKind::Helper | SpanKind::CallTable
     )
 }
 

@@ -115,7 +115,10 @@ fn intervals(
             pos += 1;
             if matches!(
                 inst,
-                Inst::Call { .. } | Inst::ExternCall { .. } | Inst::Intrinsic { .. }
+                Inst::Call { .. }
+                    | Inst::CallTable { .. }
+                    | Inst::ExternCall { .. }
+                    | Inst::Intrinsic { .. }
             ) {
                 barriers.push(Barrier {
                     pos,

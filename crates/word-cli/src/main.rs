@@ -78,7 +78,7 @@ fn usage() {
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!(
-        "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>]"
+        "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
     );
     #[cfg(unix)]
     eprintln!("  wordc test           {}", test::USAGE);
@@ -1095,8 +1095,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut jobs = ws::default_jobs();
     let mut out_path = String::from("a.word.out");
     let mut out_explicit = false;
-    let mut target = String::from("linux-x64");
-    let mut target_explicit = false;
+    let mut target = link::default_target().to_owned();
     let mut emit_obj = false;
     let mut size_report = false;
     let mut release = false;
@@ -1209,7 +1208,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             emit_obj = true;
         } else if let Some(t) = arg.strip_prefix("--target=") {
             target = t.to_string();
-            target_explicit = true;
         } else if arg == "--target" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -1230,7 +1228,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             }
             i += 1;
             target = args[i].clone();
-            target_explicit = true;
         } else if cmd == "build" && arg == "-o" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -1339,9 +1336,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    if matches!(cmd, "verify" | "build" | "run") && !target_explicit && !interp {
-        target = link::default_target().to_string();
-    }
     let link_native = cmd == "run" && link::can_link_apple(&target);
     if cmd == "run" && !interp && link::host_target() != Some(target.as_str()) {
         emit_error(

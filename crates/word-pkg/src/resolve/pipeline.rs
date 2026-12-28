@@ -266,6 +266,7 @@ impl<'g> Workspace<'g> {
             ifaces,
             iface_impls,
             functions,
+            dispatch_tables: Default::default(),
             drops,
             extern_fns,
         };

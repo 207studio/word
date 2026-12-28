@@ -1009,3 +1009,28 @@ fn inferred_countdown_projects_an_opaque_field_through_a_public_model() {
 fn phase_b_tuple_payload_writeback() {
     ok("enum E { Pair(i64, i64), Empty } fn bump(inout e: E) { match inout e { E::Pair(x,y) => { x = 8; y = 7; } E::Empty => { e = E::Pair(1,2); } } }");
 }
+
+#[test]
+fn thread_wait_borrows_a_live_place_and_preserves_the_join_obligation() {
+    ok(&threads(&format!(
+        "fn f() -> i64 {TFX} {{ let t = thread.spawn(work, 1); let x = thread.wait(t); ret thread.join(t); }}"
+    )));
+    for (body, code) in [
+        ("ret thread.wait(thread.spawn(work, 1));", "E_RESOURCE_LEAK"),
+        (
+            "let t = thread.spawn(work, 1); ret thread.wait(t);",
+            "E_RESOURCE_LEAK",
+        ),
+        (
+            "let t = thread.spawn(work, 1); let x = thread.join(t); ret thread.wait(t);",
+            "E_USE_AFTER_CONSUME",
+        ),
+        ("let x = 1; ret thread.wait(x);", "E_TYPE_MISMATCH"),
+    ] {
+        rejects(&threads(&format!("fn f() -> i64 {TFX} {{ {body} }}")), code);
+    }
+    rejects(
+        "fn f(view t: Thread@Running) -> i64 { ret thread.wait(t); }",
+        "E_EFFECT_DENIED",
+    );
+}

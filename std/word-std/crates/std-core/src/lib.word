@@ -3,6 +3,26 @@ pub enum Option<T> {
     None
 }
 
+impl<T> Option<T> {
+    pub fn is_some(view self) -> bool
+        ens ret == (self != Option::None)
+    {
+        ret option_is_some(self);
+    }
+
+    pub fn is_none(view self) -> bool
+        ens ret == (self == Option::None)
+    {
+        ret option_is_none(self);
+    }
+
+    pub fn unwrap_or(own self, own fallback: T) -> T
+        ens same_value(self, Option::Some(ret)) || (self == Option::None && same_value(ret, fallback))
+    {
+        ret option_unwrap_or(self, fallback);
+    }
+}
+
 pub enum Result<T, E> {
     Ok(T),
     Err(E)
@@ -24,18 +44,19 @@ pub enum Ordering {
 }
 
 pub fn option_is_some<T>(view o: Option<T>) -> bool
-    ens (ret == true && o != Option::None) || (ret == false && o == Option::None)
+    ens ret == (o != Option::None)
 {
     ret o != Option::None;
 }
 
 pub fn option_is_none<T>(view o: Option<T>) -> bool
-    ens (ret == false && o != Option::None) || (ret == true && o == Option::None)
+    ens ret == (o == Option::None)
 {
     ret o == Option::None;
 }
 
 pub fn option_unwrap_or<T>(own o: Option<T>, own d: T) -> T
+    ens same_value(o, Option::Some(ret)) || (o == Option::None && same_value(ret, d))
 {
     match o {
         Option::Some(v) => {
@@ -45,6 +66,25 @@ pub fn option_unwrap_or<T>(own o: Option<T>, own d: T) -> T
             ret d;
         }
     }
+}
+
+pub fn replace<T>(inout slot: T, own next: T) -> T
+    ens same_value(ret, old(slot))
+    ens same_value(slot, next)
+{
+    let own previous: T = slot;
+    slot = next;
+    ret previous;
+}
+
+pub fn swap<T>(inout a: T, inout b: T)
+    ens same_value(a, old(b))
+    ens same_value(b, old(a))
+{
+    let own first: T = a;
+    let own second: T = b;
+    a = second;
+    b = first;
 }
 
 pub fn result_is_ok<T, E>(view r: Result<T, E>) -> bool
@@ -1335,6 +1375,14 @@ fn verify_generic_templates() -> i64
     let some: bool = option_is_some(a);
     let none: bool = option_is_none(a);
     let b: i64 = option_unwrap_or(a, 0);
+    let empty: Option<i64> = Option::None;
+    let present = a.is_some();
+    let absent = empty.is_none();
+    let selected = empty.unwrap_or(b);
+    assert(some && !none && present && absent && selected == 1);
+    let previous = replace(selected, 2);
+    swap(previous, selected);
+    assert(previous == 2 && selected == 1);
     let c: Result<i64, i64> = Result::Ok(2);
     let ok: bool = result_is_ok(c);
     let mapped: Result<i64, bool> = c.map_err(|e| e != 0);

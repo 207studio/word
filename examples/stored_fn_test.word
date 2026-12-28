@@ -1,0 +1,84 @@
+use std_core::*;
+use std_collections::*;
+
+struct Handler {
+    run: fn(i64) -> i64
+}
+
+fn increment(n: i64) -> i64 {
+    ret wrapping_add(n, 1);
+}
+
+fn twice(n: i64) -> i64 {
+    ret wrapping_mul(n, 2);
+}
+
+fn choose(double: bool) -> fn(i64) -> i64 {
+    ret if double { twice } else { increment };
+}
+
+fn apply(f: fn(i64) -> i64, n: i64) -> i64 {
+    ret f(n);
+}
+
+fn test_dispatch() -> i64 {
+    let f: fn(i64) -> i64 = choose(true);
+    let handler = Handler { run: f };
+    if handler.run(21) != 42 { ret 1; }
+    if apply(f, 7) != 14 { ret 2; }
+    let table: [fn(i64) -> i64; 2] = [increment, f];
+    if table[0](41) != 42 { ret 3; }
+    if table[1](9) != 18 { ret 4; }
+    if choose(false)(11) != 12 { ret 5; }
+    ret 0;
+}
+
+fn test_vector() -> i64 eff { mem } {
+    let actions: Vec<fn(i64) -> i64> = vec_new();
+    actions.push(increment);
+    actions.push(twice);
+    if actions[0](6) != 7 { ret 1; }
+    if actions[1](6) != 12 { ret 2; }
+    actions[0] = |x| wrapping_add(x, 3);
+    if actions[0](6) != 9 { ret 3; }
+    ret 0;
+}
+
+fn bump(inout n: i64) {
+    n = wrapping_add(n, 1);
+}
+
+fn suffix(own s: String) -> String eff { mem } {
+    s.push_str("!");
+    ret s;
+}
+
+fn test_owned_calls() -> i64 eff { mem } {
+    let edits: Vec<fn(own String) -> String eff { mem }> = vec_new();
+    edits.push(suffix);
+    edits.push(|own s| {
+        s.push_str("?");
+        ret s;
+    });
+    let message = string_from_str("ready");
+    let first = edits[0](message);
+    let result = edits[1](first);
+    if result != string_from_str("ready!?") { ret 1; }
+    ret 0;
+}
+
+fn test_modes() -> i64 {
+    let update: fn(inout i64) -> () eff {} = bump;
+    let read: fn(view i64) -> i64 = |view n| n;
+    let n = 41;
+    update(n);
+    if read(n) != 42 { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_dispatch() != 0 { ret 1; }
+    if test_vector() != 0 { ret 2; }
+    if test_modes() != 0 { ret 3; }
+    ret test_owned_calls();
+}

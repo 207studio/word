@@ -204,14 +204,26 @@ impl CodegenAArch64 {
             Inst::Call {
                 dst,
                 dst_len,
-                callee,
                 args,
                 sret,
+                ..
+            }
+            | Inst::CallTable {
+                dst,
+                dst_len,
+                args,
+                sret,
+                ..
             } => {
                 let call = CallOperands {
                     dst: *dst,
                     dst_len: *dst_len,
-                    callee: *callee,
+                    callees: inst.callees(),
+                    index: if let Inst::CallTable { index, .. } = inst {
+                        Some(*index)
+                    } else {
+                        None
+                    },
                     args,
                     sret: *sret,
                 };
@@ -325,10 +337,14 @@ impl CodegenAArch64 {
         let CallOperands {
             dst,
             dst_len,
-            callee,
+            callees,
+            index,
             args,
             sret,
         } = call;
+        let callee = callees
+            .first()
+            .ok_or("codegen (aarch64): empty call table")?;
         let callee_fn = module
             .functions
             .get(callee.0 as usize)
@@ -355,7 +371,21 @@ impl CodegenAArch64 {
 
         let stack = abi.stack_bytes();
         self.emit_args(&moves, stack, layout)?;
-        self.emit_bl_placeholder(&callee_fn.name);
+        if let Some(index) = index {
+            self.emit_load_val(X9, index, layout)?;
+            self.emit_mov_imm64(X10, callees.len() as u64);
+            self.emit_u32(enc_cmp_reg(X9, X10));
+            self.emit_u32(enc_b_cond(COND_CC, 2));
+            self.emit_u32(enc_brk(1));
+            self.call_tables.reference(callees, self.code.len());
+            self.code.extend_from_slice(&[0; 16]);
+            self.emit_u32(enc_add_reg(X9, X11, X9) | (2 << 10));
+            self.emit_u32(enc_ldr_w_uimm(X10, X9, 0));
+            self.emit_u32(rt::enc_add_sxtw(X11, X11, X10));
+            self.emit_u32(rt::enc_blr(X11));
+        } else {
+            self.emit_bl_placeholder(&callee_fn.name);
+        }
         self.emit_sp_add(stack);
 
         if let Some(d) = dst {

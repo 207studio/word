@@ -124,6 +124,26 @@ fn enum_payload_is_part_of_a_literal_snapshot() {
 }
 
 #[test]
+fn owned_variant_fields_retain_the_payload_until_the_next_write() {
+    let source = "struct Child { id: i64 }
+        enum Branch { Leaf, Link(Child) }
+        struct Parent { branch: Branch }
+        fn preserve(inout root: Parent, view other: Parent) {
+            ghost let xs: Seq<Parent> = seq_push(seq_empty(), root);
+            UPDATE
+            assert(same_value(seq_get(xs, 0), root));
+        }";
+    check(&source.replace("UPDATE", ""), true);
+    for mutation in [
+        "root.branch = Branch::Link(Child { id: 7 });",
+        "root = other;",
+        "match inout root.branch { Branch::Link(c) => { c.id = 2; } Branch::Leaf => {} }",
+    ] {
+        check(&source.replace("UPDATE", mutation), false);
+    }
+}
+
+#[test]
 fn aliased_enum_payload_cannot_use_tag_equality() {
     check(
         "enum Data { Items(Slice<i64>), Empty }

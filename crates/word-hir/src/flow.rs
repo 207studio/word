@@ -2,7 +2,8 @@ use crate::provenance::AllocationSiteId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::{
-    BinOp, DropDecl, Expr, ExprKind, FnDecl, MatchArm, Ownership, Stmt, StmtKind, Type, UnOp,
+    BinOp, DropDecl, Expr, ExprKind, FnDecl, IntegerTransform, MatchArm, Ownership, Stmt, StmtKind,
+    Type, UnOp,
 };
 
 use crate::alias::{place_path, storage_paths, SliceAliases};
@@ -59,6 +60,7 @@ pub(crate) struct MemoryFacts {
     pub unreplaced: Params,
     pub param_stores: BTreeMap<(usize, String), Params>,
     pub ret_params: Params,
+    pub ret_fields: BTreeMap<usize, Option<BTreeSet<String>>>,
     pub return_sources: BTreeMap<String, BTreeSet<MemorySource>>,
     pub memory: MemoryFlow,
 }
@@ -573,15 +575,19 @@ impl<'a> Scan<'a> {
             {
                 let key = crate::canonical_key(&d.crate_name, &d.type_name);
                 let drop = self.summaries.get(&crate::summary::drop_node_key(&key))?;
-                let fields = drop.frees_param_fields.get(&0)?.as_ref()?;
-                if fields.iter().any(|field| overlaps(field, path)) {
-                    return None;
+                if drop.frees_params.contains(&0) {
+                    let Some(Some(fields)) = drop.frees_param_fields.get(&0) else {
+                        return None;
+                    };
+                    if fields.iter().any(|field| overlaps(field, path)) {
+                        return None;
+                    }
                 }
             }
             let (part, rest) = path.split_once('.').unwrap_or((path, ""));
             current = if let Some(tag) = part.strip_prefix('@') {
                 self.types
-                    .payload_ty(name, tag, Some(&current), self.crate_name)?
+                    .variant_payload(name, tag, Some(&current), self.crate_name)??
             } else {
                 self.types.field_ty(&current, part, self.crate_name)?
             };
@@ -590,20 +596,61 @@ impl<'a> Scan<'a> {
         Some(current)
     }
 
+    fn drop_frees_anything(&self, ty: Option<&Type>) -> bool {
+        let Some(ty) = ty.filter(|t| **t != Type::Infer) else {
+            return true;
+        };
+        if !self.may_drop(Some(ty)) {
+            return false;
+        }
+        let mut nodes = BTreeSet::new();
+        self.types
+            .collect_drop_nodes(ty, self.crate_name, &mut Default::default(), &mut nodes);
+        if nodes.is_empty() {
+            return true;
+        }
+        nodes.iter().any(|n| {
+            self.summaries.get(n).is_none_or(|s| {
+                s.frees_params.contains(&0)
+                    || s.memory.frees.contains(&0)
+                    || s.opaque_inputs.contains(&0)
+            })
+        })
+    }
+
+    fn drop_derefs_anything(&self, ty: Option<&Type>) -> bool {
+        let Some(ty) = ty.filter(|t| **t != Type::Infer) else {
+            return false;
+        };
+        if !self.may_drop(Some(ty)) {
+            return false;
+        }
+        let mut nodes = BTreeSet::new();
+        self.types
+            .collect_drop_nodes(ty, self.crate_name, &mut Default::default(), &mut nodes);
+        nodes.iter().any(|n| {
+            self.summaries.get(n).is_some_and(|s| {
+                s.derefs_params.contains(&0)
+                    || s.memory.derefs.contains(&0)
+                    || s.opaque_inputs.contains(&0)
+            })
+        })
+    }
+
     fn drop_sources(&self, paths: &Paths, ty: Option<&Type>) -> Atoms {
         let mut sources = Atoms::new();
         for (path, atoms) in paths {
             if ty
                 .and_then(|ty| self.drop_path_ty(ty, path))
-                .is_some_and(|ty| ty.is_numeric() || matches!(ty, Type::Bool | Type::Unit))
+                .is_some_and(|ty| {
+                    ty.is_numeric()
+                        || matches!(ty, Type::Bool | Type::Unit)
+                        || !self.drop_frees_anything(Some(&ty))
+                })
             {
                 continue;
             }
-            if path.is_empty() {
-                join_atoms(&mut sources, atoms.iter().cloned());
-            } else {
-                join_atoms(&mut sources, blur(atoms));
-            }
+            join_atoms(&mut sources, atoms.iter().cloned());
         }
         sources
     }
@@ -612,11 +659,34 @@ impl<'a> Scan<'a> {
         if paths.is_empty() || !self.may_drop(ty) {
             return;
         }
+        let frees = self.drop_frees_anything(ty);
+        if self.drop_derefs_anything(ty) {
+            let inputs = flatten(paths);
+            self.dereference(&inputs);
+        }
+        if !frees {
+            return;
+        }
         let set = self.drop_sources(paths, ty);
         if set.is_empty() {
             return;
         }
-        self.free_whole(&set);
+        for atom in &set {
+            match atom {
+                Atom::Param {
+                    param,
+                    path,
+                    exact,
+                    current,
+                } => {
+                    self.free_place(*param, path, *exact && !path.is_empty(), *current);
+                }
+                Atom::Memory(param) => {
+                    self.facts.memory.frees.insert(*param);
+                }
+                Atom::Site { .. } | Atom::Saturated => {}
+            }
+        }
         if self.drop_frees_memory(ty) {
             self.free_whole(&self.reach(&set));
         }
@@ -644,25 +714,40 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn record_return(&mut self, prov: &Paths) {
-        for (path, atoms) in prov {
+    fn record_return(&mut self, prov: &Paths, ty: Option<&Type>) {
+        let owner = ty.filter(|t| self.types.drop_info.needs_drop(t));
+        for (field, atoms) in prov {
             for source in MemorySource::of(atoms) {
                 self.facts
                     .return_sources
-                    .entry(path.clone())
+                    .entry(field.clone())
                     .or_default()
                     .insert(source);
             }
-        }
-        let all = flatten(prov);
-        self.facts.ret_params.extend(params_of(&all));
-        for atom in &all {
-            if let Atom::Memory(src) = atom {
-                self.facts.memory.returns.insert(*src);
+            let scalar = owner
+                .and_then(|t| self.drop_path_ty(t, field))
+                .is_some_and(|t| t.is_numeric() || t == Type::Bool);
+            for atom in atoms {
+                match atom {
+                    Atom::Memory(src) => {
+                        self.facts.memory.returns.insert(*src);
+                    }
+                    Atom::Param { param, path, .. } => {
+                        self.facts.ret_params.insert(*param);
+                        if !scalar {
+                            record_param_field(
+                                &mut self.facts.ret_fields,
+                                *param,
+                                Some(path.to_string()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        if !all.is_empty() && !self.state.buffers.is_empty() {
-            let held = self.reach(&all);
+        if !prov.is_empty() && !self.state.buffers.is_empty() {
+            let held = self.reach(&flatten(prov));
             self.facts.memory.result.extend(MemorySource::of(&held));
         }
     }
@@ -738,13 +823,20 @@ impl<'a> Scan<'a> {
 
     fn consume(&mut self, e: &'a Expr) -> Val {
         let val = self.eval(e);
-        self.mark_moved(e);
+        self.mark_moved(e, val.ty.as_ref());
         val
     }
 
-    fn mark_moved(&mut self, e: &Expr) {
+    fn mark_moved(&mut self, e: &Expr, ty: Option<&Type>) {
         if let ExprKind::Var(name) = &e.kind {
             self.take(name);
+        } else if ty.is_some_and(|t| self.types.drop_info.needs_drop(t)) {
+            if let Some(path) = place_path(e) {
+                let (name, rel) = split_root(path);
+                if self.var(&name).is_some_and(|v| v.owned) {
+                    self.vacate(&name, &rel);
+                }
+            }
         }
     }
 
@@ -872,7 +964,7 @@ impl<'a> Scan<'a> {
         };
         let (param, ty) = (var.param, var.ty.clone());
         let mut prov = var.prov.clone();
-        if param.is_none() {
+        if param.is_none() || var.owned {
             self.refine(&mut prov, ty.as_ref(), rel);
         }
         prov.retain(|k, _| under(k, rel).is_none());
@@ -892,6 +984,12 @@ impl<'a> Scan<'a> {
         field: &str,
     ) -> bool {
         if old.is_empty() || !self.may_drop(ty) {
+            return false;
+        }
+        if self.drop_derefs_anything(ty) {
+            self.dereference(old);
+        }
+        if !self.drop_frees_anything(ty) {
             return false;
         }
         let (own, other): (Atoms, Atoms) = old
@@ -1067,6 +1165,16 @@ impl<'a> Scan<'a> {
                     self.consume(value)
                 };
                 if self.live {
+                    if let (Ownership::Own, ExprKind::Var(source)) = (ownership, &value.kind) {
+                        if self.var(source).is_some_and(|v| {
+                            v.param.is_some_and(|i| self.inout.contains(&i))
+                                && v.ty
+                                    .as_ref()
+                                    .is_some_and(|ty| self.types.drop_info.needs_drop(ty))
+                        }) {
+                            self.var_mut(source).unwrap().prov.clear();
+                        }
+                    }
                     self.finish_unpack(value);
                     self.declare(name, *ownership, ty, val, Some(value));
                 }
@@ -1157,7 +1265,7 @@ impl<'a> Scan<'a> {
             StmtKind::Return(value) => {
                 let val = self.consume(value);
                 if self.live {
-                    self.record_return(&val.prov);
+                    self.record_return(&val.prov, val.ty.as_ref());
                     self.exit_function();
                     self.live = false;
                 }
@@ -1256,12 +1364,13 @@ impl<'a> Scan<'a> {
             self.state = base.clone();
             self.live = true;
             let mut scope = BTreeMap::new();
-            let payload = arm.pattern.as_ref().and_then(|p| match &p.kind {
+            let variant_payload = arm.pattern.as_ref().and_then(|p| match &p.kind {
                 ExprKind::EnumVariant {
                     enum_name, variant, ..
-                } => self
-                    .types
-                    .payload_ty(enum_name, variant, scr.ty.as_ref(), self.crate_name),
+                } => {
+                    self.types
+                        .variant_payload(enum_name, variant, scr.ty.as_ref(), self.crate_name)
+                }
                 _ => None,
             });
             let can_transfer = match scr.ty.as_ref() {
@@ -1275,18 +1384,26 @@ impl<'a> Scan<'a> {
                 }
                 _ => false,
             };
-            let transfer = !arm.inout
-                && arm.binding.is_some()
-                && payload.is_some()
+            let payload_free = can_transfer && matches!(variant_payload, Some(None));
+            let payload = variant_payload.flatten();
+            let owned = !arm.inout
                 && can_transfer
                 && !scr.borrowed
-                && match &scrutinee.kind {
-                    ExprKind::Var(name) => self.var(name).is_some_and(|v| v.owned),
-                    _ => scr.temp,
-                };
-            if transfer {
-                self.mark_moved(scrutinee);
-            } else if scr.temp {
+                && (scr.temp
+                    || place_path(scrutinee).is_some_and(|path| {
+                        self.var(&split_root(path).0).is_some_and(|v| v.owned)
+                    }));
+            let transfer = owned && arm.binding.is_some() && payload.is_some();
+            let consumes = owned
+                && arm.pattern.is_some()
+                && scr
+                    .ty
+                    .as_ref()
+                    .is_some_and(|t| self.types.drop_info.needs_drop(t));
+            if transfer || consumes {
+                self.mark_moved(scrutinee, scr.ty.as_ref());
+            }
+            if !transfer && !payload_free && (scr.temp || consumes) {
                 let hidden = format!("{}{}", SCRUTINEE, self.state.scopes.len());
                 scope.insert(
                     hidden,
@@ -1435,17 +1552,26 @@ impl<'a> Scan<'a> {
                     .unwrap_or_default(),
             },
             ExprKind::FieldAccess(base, field) => {
-                let b = self.eval(base);
+                let mut b = self.eval(base);
+                let ty =
+                    b.ty.as_ref()
+                        .and_then(|t| self.types.field_ty(t, field, self.crate_name));
+                let prov = project(&b.prov, field);
+                let temp = b.temp
+                    && ty
+                        .as_ref()
+                        .is_some_and(|t| self.types.drop_info.needs_drop(t));
+                if temp {
+                    self.refine(&mut b.prov, b.ty.as_ref(), field);
+                    b.prov.retain(|path, _| under(path, field).is_none());
+                }
                 self.discard_temp(&b);
                 Val {
-                    prov: project(&b.prov, field),
-                    ty: b
-                        .ty
-                        .as_ref()
-                        .and_then(|t| self.types.field_ty(t, field, self.crate_name)),
+                    prov,
+                    ty,
+                    temp,
                     borrowed: b.borrowed,
                     cell: b.cell,
-                    ..Val::default()
                 }
             }
             ExprKind::Index(base, index) => {
@@ -1515,10 +1641,10 @@ impl<'a> Scan<'a> {
                     Some(Type::Generic { args, .. }) => match args.as_slice() {
                         [ok, _] => {
                             if self.live {
-                                self.record_return(&variant_paths(
-                                    "Err",
-                                    &payload_paths(&v.prov, "Err"),
-                                ));
+                                self.record_return(
+                                    &variant_paths("Err", &payload_paths(&v.prov, "Err")),
+                                    v.ty.as_ref(),
+                                );
                             }
                             (Some(ok.clone()), payload_paths(&v.prov, "Ok"))
                         }
@@ -1697,24 +1823,21 @@ impl<'a> Scan<'a> {
         if let Some(rule) = mem_rule(callee) {
             return self.intrinsic(callee, rule, args, type_args);
         }
-        match callee {
-            "bits_i64_to_u64" | "bits_u64_to_i64" => {
-                let mut set = Atoms::new();
-                for a in args {
-                    let val = self.eval(a);
-                    self.discard_temp(&val);
-                    join_atoms(&mut set, val.all());
-                }
-                Val::whole(
-                    &set,
-                    Some(if callee == "bits_i64_to_u64" {
-                        Type::U64
-                    } else {
-                        Type::I64
-                    }),
-                )
+        if let Some(transform) =
+            IntegerTransform::from_name(callee).filter(|_| self.resolve(callee).is_none())
+        {
+            let mut set = Atoms::new();
+            let mut operand = None;
+            for a in args {
+                let val = self.eval(a);
+                self.discard_temp(&val);
+                join_atoms(&mut set, val.all());
+                operand = operand.or(val.ty);
             }
-            "fmt.float_byte" | "math.sqrt_f64" | "bits.popcount" | "bits.clz" | "bits.ctz" => {
+            return Val::whole(&set, Some(transform.result(operand)));
+        }
+        match callee {
+            "fmt.float_byte" | "math.sqrt_f64" => {
                 self.intrinsic(callee, MemRule::Pure, args, type_args)
             }
             "slice.set" | "slice.store_i64" => {
@@ -2183,7 +2306,7 @@ impl<'a> Scan<'a> {
                     .and_then(|f| f.params.get(i))
                     .is_some_and(|p| !has_type_param(&p.ty) && self.may_drop(Some(&p.ty)));
             if takes {
-                self.mark_moved(arg);
+                self.mark_moved(arg, val.ty.as_ref());
             } else {
                 self.discard_temp(val);
             }

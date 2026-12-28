@@ -56,14 +56,7 @@ impl<'a> ResolveCtx<'a> {
                     self.resolve_type(ty, span)?;
                     self.resolve_expr(scrutinee, bound_locals)?;
                     for arm in arms {
-                        if let Some(ref mut pat) = arm.pattern {
-                            self.resolve_expr(pat, bound_locals)?;
-                        }
-                        let mut arm_locals = bound_locals.clone();
-                        if let Some(ref bind) = arm.binding {
-                            arm_locals.insert(bind.clone());
-                        }
-                        self.resolve_stmts(&mut arm.body, &mut arm_locals)?;
+                        self.resolve_arm(arm, bound_locals, false)?;
                     }
                     if let Some(ref mut r) = refinement {
                         self.resolve_refinement_expr(r, bound_locals, Some(name))?;
@@ -95,14 +88,7 @@ impl<'a> ResolveCtx<'a> {
                 StmtKind::Match { scrutinee, arms } => {
                     self.resolve_expr(scrutinee, bound_locals)?;
                     for arm in arms {
-                        if let Some(ref mut pat) = arm.pattern {
-                            self.resolve_expr(pat, bound_locals)?;
-                        }
-                        let mut arm_locals = bound_locals.clone();
-                        if let Some(ref bind) = arm.binding {
-                            arm_locals.insert(bind.clone());
-                        }
-                        self.resolve_stmts(&mut arm.body, &mut arm_locals)?;
+                        self.resolve_arm(arm, bound_locals, false)?;
                     }
                 }
                 StmtKind::While {

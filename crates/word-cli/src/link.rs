@@ -450,6 +450,7 @@ mod tests {
             target,
             &Scheduler::new(1),
             true,
+            None,
         );
         assert!(summary.is_ok());
         let Ok((_, stats)) = linked_target_program(

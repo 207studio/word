@@ -24,6 +24,30 @@ fn rejects(src: &str, code: &str) {
 }
 
 #[test]
+fn pure_computations_agree_only_on_the_same_enum_version() {
+    let src = "enum E { A(i64), B(i64) }
+        fn value(view e: E) -> i64 { ret match e { E::A(n) => n, E::B(n) => 0 }; }
+        fn change(inout e: E) { e = E::A(-9223372036854775808); }
+        fn sign(own e: E, view other: E) -> i64 {
+            if value(e) > -1000000 { ret -value(e); }
+            ret 0;
+        }";
+    proves(src);
+    proves(&src.replace("if value(e)", "if true && value(e)"));
+    rejects(
+        &src.replace("if value(e)", "if true || value(e)"),
+        "E_INT_OVERFLOW",
+    );
+    for changed in [
+        "change(e); ret -value(e);",
+        "e = E::A(-9223372036854775808); ret -value(e);",
+        "ret -value(other);",
+    ] {
+        rejects(&src.replace("ret -value(e);", changed), "E_INT_OVERFLOW");
+    }
+}
+
+#[test]
 fn stored_enum_comparisons_include_the_active_payload() {
     let src = "enum Item { Number(i64), Missing }
         fn f(x:Item) {
@@ -41,6 +65,30 @@ fn stored_enum_comparisons_include_the_active_payload() {
     rejects(
         &src.replace("seq_get(s,1), x", "seq_get(s,0), x"),
         "E_ASSERT_FAIL",
+    );
+}
+
+#[test]
+fn nested_identity_uses_only_the_selected_payload() {
+    let source = "enum Cell { Present(i64), Empty }
+        enum Wrapper { Leaf(Cell), Missing }
+        struct One { first: Cell }
+        model items: Seq<Cell> = seq_push(seq_empty(), first)
+        fn get(view xs: One) -> Cell
+            ens same_value(ret, seq_get(xs.items, 0))
+        { ret xs.first; }
+        fn read(view xs: One) -> Wrapper
+            ens same_value(ret, Wrapper::Leaf(seq_get(xs.items, 0)))
+        { let c = get(xs); ret Wrapper::Leaf(c); }
+        fn compare(x: Cell, y: Cell) req same_value(x, y) {
+            let pair = Wrapper::Leaf(x);
+            assert(same_value(pair, Wrapper::Leaf(y)));
+        }";
+    proves(source);
+    rejects(&source.replace("req same_value(x, y)", ""), "E_ASSERT_FAIL");
+    rejects(
+        &source.replace("ret Wrapper::Leaf(c)", "ret Wrapper::Leaf(Cell::Empty)"),
+        "E_POSTCOND_FAIL",
     );
 }
 

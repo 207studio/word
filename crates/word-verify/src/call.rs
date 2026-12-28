@@ -30,11 +30,12 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> ExprInfo {
         match callee {
             "thread.spawn" => return self.verify_spawn(f, expr, args, st),
-            "thread.join" => return self.verify_join(f, expr, args, st),
+            "thread.join" | "thread.wait" => return self.verify_join(f, expr, callee, args, st),
             _ => {}
         }
         let target = self.callee_of(f, self.facts.expr, callee);
-        let mut expected: Vec<Type> = match self.target_sig(f, &target, callee, type_args) {
+        let signature = self.target_sig(f, &target, callee, type_args);
+        let mut expected: Vec<Type> = match &signature {
             Some(sig) => sig
                 .params
                 .iter()
@@ -55,12 +56,21 @@ impl<'a> UnitCx<'_, 'a> {
                 }) if callee.starts_with("slice.") => Some((**elem).clone()),
                 _ => None,
             };
+            let nested = matches!(target, Callee::Direct(_))
+                && matches!(a.kind, ExprKind::Call { .. })
+                && signature.as_ref().is_some_and(|sig| {
+                    sig.params
+                        .get(i)
+                        .is_some_and(|p| p.ownership == Ownership::Inout)
+                });
+            let previous = std::mem::replace(&mut self.facts.inout_argument, nested);
             arg_infos.push(
                 self.with_child(i, |cx| match expected.get(i).or(element.as_ref()) {
                     Some(ty) => cx.verify_value(f, a, ty, st),
                     None => cx.verify_expr_info(f, a, st),
                 }),
             );
+            self.facts.inout_argument = previous;
         }
         let arg_lins: Vec<Option<LinExpr>> = arg_infos.iter().map(|i| i.lin.clone()).collect();
         let cx = CallCx {
@@ -129,10 +139,7 @@ impl<'a> UnitCx<'_, 'a> {
             Callee::Builtin | Callee::Unresolved => {}
         }
 
-        if matches!(
-            callee,
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub"
-        ) && args.len() == 2
+        if IntegerTransform::from_name(callee) == Some(IntegerTransform::Binary) && args.len() == 2
         {
             return self.judge_numeric_call(cx, st);
         }

@@ -54,7 +54,7 @@ impl UnitCx<'_, '_> {
         Some(())
     }
 
-    fn declared_model(&self, st: &VerifyState, e: &Expr) -> Option<(Type, Expr)> {
+    pub(super) fn declared_model(&self, st: &VerifyState, e: &Expr) -> Option<(Type, Expr)> {
         let path = field_path(e)?;
         let path = old_path(&path).unwrap_or(&path);
         let ty = self.resolve_ssa_key_type(st, path);
@@ -132,6 +132,9 @@ impl UnitCx<'_, '_> {
     ) -> Option<(String, LinExpr)> {
         if let Some(inner) = previous(e) {
             return self.typed_sequence(inner, st, &entry_bindings(subst)?, element);
+        }
+        if super::access(e).is_some() {
+            return self.nested_sequence(e, st, subst);
         }
         if let Some(id) = self.byte_cells(e) {
             let n = self.theory.borrow().vector_values(&id)?.len();
@@ -241,7 +244,7 @@ impl UnitCx<'_, '_> {
         }
     }
 
-    pub(super) fn map_key(
+    pub(crate) fn map_key(
         &self,
         e: &Expr,
         st: &VerifyState,
@@ -262,8 +265,34 @@ impl UnitCx<'_, '_> {
             let (array, len) = self.sequence_model(e, st, subst)?;
             return Some(self.sequence_atom(st, &array, len));
         }
-        let value = self.model_value(e, st, subst, expected)?;
-        if let Some(ty @ (Type::Struct(_) | Type::Enum(_) | Type::Generic { .. })) = ty {
+        let value = if let Some(ty) = ty.filter(|t| self.record_type(t) && field_path(e).is_some())
+        {
+            let (name, args) = match ty {
+                Type::Struct(name) => (name, &[][..]),
+                Type::Generic { name, args } => (name, args.as_slice()),
+                _ => return None,
+            };
+            if !self.expands(name, args) {
+                return None;
+            }
+            let mut parts = Vec::new();
+            for (name, field_ty, _) in self.struct_fields_substituted(name, args)? {
+                let field = Expr {
+                    kind: ExprKind::FieldAccess(Box::new(e.clone()), name),
+                    span: e.span,
+                };
+                let value = self.map_key(&field, st, subst, Some(&field_ty))?;
+                parts.push(crate::numeric::pinned(st, value));
+            }
+            let id = self.theory.borrow_mut().vector(parts);
+            LinExpr::var(format!("$record:{}:{id}", ty.display()))
+        } else {
+            self.model_value(e, st, subst, expected)?
+        };
+        if let Some(
+            ty @ (Type::Struct(_) | Type::Enum(_) | Type::Generic { .. } | Type::TypeParam(_)),
+        ) = ty
+        {
             return Some(self.select(&format!("$key:{}", ty.display()), value));
         }
         Some(value)

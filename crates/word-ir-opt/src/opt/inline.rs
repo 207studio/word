@@ -175,7 +175,7 @@ impl Body {
                 }
             }
             for inst in &block.insts {
-                if matches!(inst, Inst::Call { .. }) {
+                if !inst.callees().is_empty() {
                     calls += 1;
                 } else if matches!(inst, Inst::ExternCall { .. }) {
                     external = true;
@@ -427,7 +427,9 @@ pub(super) fn remap_defs(inst: &mut Inst, mut remap: impl FnMut(&mut ValueId)) {
         | Inst::Load { dst, .. }
         | Inst::FuncAddr { dst, .. } => remap(dst),
         Inst::ExternCall { dst, .. } => dst.iter_mut().for_each(remap),
-        Inst::Call { dst, dst_len, .. } | Inst::Intrinsic { dst, dst_len, .. } => {
+        Inst::Call { dst, dst_len, .. }
+        | Inst::CallTable { dst, dst_len, .. }
+        | Inst::Intrinsic { dst, dst_len, .. } => {
             dst.iter_mut().chain(dst_len).for_each(remap);
         }
         Inst::Debug(_)
@@ -451,7 +453,7 @@ fn callee_order(module: &IrModule) -> Vec<usize> {
                 seen[id] = true;
                 pending.push((id, true));
                 for inst in module.functions[id].blocks.iter().flat_map(|b| &b.insts) {
-                    if let Inst::Call { callee, .. } = inst {
+                    for callee in inst.callees() {
                         pending.push((callee.0 as usize, false));
                     }
                 }
@@ -476,7 +478,7 @@ pub(super) fn order(module: &IrModule) -> Order {
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
     {
-        if let Inst::Call { callee, .. } = inst {
+        for callee in inst.callees() {
             calls[callee.0 as usize] += 1;
         }
     }

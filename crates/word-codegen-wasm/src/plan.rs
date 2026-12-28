@@ -5,6 +5,7 @@ use word_ir::live::{self, RuntimePlan, SpanKind};
 #[derive(Default)]
 pub(super) struct Needs<'a> {
     pub strings: BTreeSet<u32>,
+    pub tables: BTreeSet<&'a [word_ir::FuncId]>,
     pub imports: BTreeSet<&'a str>,
     pub writer: bool,
     pub memory: bool,
@@ -33,6 +34,12 @@ impl<'a> Needs<'a> {
                         Inst::Load { .. } | Inst::Store { .. } => needs.memory = true,
                         Inst::MemCopy { size, .. } | Inst::MemZero { size, .. } => {
                             needs.memory |= *size > 0
+                        }
+                        Inst::CallTable {
+                            callees, dst_len, ..
+                        } => {
+                            needs.tables.insert(callees);
+                            needs.ret1 |= dst_len.is_some();
                         }
                         Inst::Call {
                             dst_len: Some(_), ..
@@ -63,6 +70,7 @@ impl<'a> Needs<'a> {
 
 pub(super) enum Reference {
     Call(u32),
+    Table(u32),
     Global(u32),
     String(u32),
     Memory,
@@ -203,6 +211,21 @@ impl Recorder {
         }
     }
 
+    pub fn elements(&mut self, start: usize, end: usize, base: u32, entries: &[(usize, u32)]) {
+        if live::recording() {
+            self.plan.span(
+                "element",
+                start,
+                end,
+                &format!("$table.{base}"),
+                SpanKind::Data,
+            );
+            for &(at, index) in entries {
+                self.plan.edge(at, &self.names[index as usize].0);
+            }
+        }
+    }
+
     pub fn body(&mut self, index: usize, start: usize, body: &Body) {
         if !live::recording() {
             return;
@@ -212,6 +235,7 @@ impl Recorder {
             .span("code", start, start + body.len(), owner, *kind);
         for (offset, target) in &body.refs {
             let target = match *target {
+                Reference::Table(base) => &format!("$table.{base}"),
                 Reference::Call(index) => &self.names[index as usize].0,
                 Reference::Global(index) => self.globals[index as usize],
                 Reference::String(id) => &format!("$str.{id}"),

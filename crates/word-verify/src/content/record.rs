@@ -46,6 +46,45 @@ impl UnitCx<'_, '_> {
         decl.models.iter().find(|m| m.is_key)
     }
 
+    pub(crate) fn same_key(
+        &self,
+        a: &Expr,
+        b: &Expr,
+        st: &VerifyState,
+        subst: &Subst,
+    ) -> Option<Formula> {
+        let ty = self.place_type(st, a).or_else(|| self.place_type(st, b))?;
+        if self.key_model(&st.crate_name, &ty).is_some()
+            || matches!(ty, Type::Slice(_) | Type::Array(..))
+        {
+            return self.sequence_equality(a, b, st, subst);
+        }
+        if matches!(ty, Type::TypeParam(_)) {
+            let key = |e| self.map_key(e, st, subst, Some(&ty));
+            return Some(Formula::eq(key(a)?, key(b)?));
+        }
+        if !self.record_type(&ty) {
+            return self.same_value(a, b, st, subst);
+        }
+        let (name, args) = match &ty {
+            Type::Struct(name) => (name, &[][..]),
+            Type::Generic { name, args } => (name, args.as_slice()),
+            _ => return None,
+        };
+        if !self.expands(name, args) {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (name, _, _) in self.struct_fields_substituted(name, args)? {
+            let field = |base: &Expr| Expr {
+                kind: ExprKind::FieldAccess(Box::new(base.clone()), name.clone()),
+                span: base.span,
+            };
+            parts.push(self.same_key(&field(a), &field(b), st, subst)?);
+        }
+        Some(Formula::And(parts))
+    }
+
     fn key_path(&self, st: &VerifyState, ty: &Type, field: &ModelField) -> Option<KeyPath> {
         let mut view = st.clone();
         view.var_types.insert("$item".into(), ty.clone());
@@ -59,7 +98,7 @@ impl UnitCx<'_, '_> {
         Some(KeyPath { extent, storage })
     }
 
-    pub(super) fn sequence_atom(&self, st: &VerifyState, array: &str, n: LinExpr) -> LinExpr {
+    pub(crate) fn sequence_atom(&self, st: &VerifyState, array: &str, n: LinExpr) -> LinExpr {
         let len = crate::numeric::pinned(st, n);
         let alias = single_var(&len).and_then(|id| st.content.get(&format!("$origin:{id}")));
         let len = alias.map_or(len, LinExpr::var);
@@ -128,26 +167,11 @@ impl UnitCx<'_, '_> {
             }
             let mut term = lookup(&path)?;
             if self.is_payload_enum_ty(&field_ty) {
-                let (name, args) = match &field_ty {
-                    Type::Enum(n) => (n, &[][..]),
-                    Type::Generic { name, args } => (name, args.as_slice()),
-                    _ => return None,
-                };
-                let scalar = self.enums.get(name)?.values().all(|variant| {
-                    variant.payload.as_ref().is_none_or(|ty| {
-                        self.is_comparable_payload(&self.subst_enum_payload(
-                            &st.crate_name,
-                            name,
-                            args,
-                            ty,
-                        ))
-                    })
-                });
                 let key = format!("{path}.$payload");
-                let payload = if scalar {
-                    lookup(&key).or_else(|| payload_var(&term))
-                } else {
+                let payload = if self.ty_can_carry_slice(&field_ty) {
                     None
+                } else {
+                    lookup(&key).or_else(|| payload_var(&term))
                 };
                 fields.insert(key, payload.unwrap_or_else(|| self.opaque_value()));
             }
@@ -248,6 +272,12 @@ impl UnitCx<'_, '_> {
             );
         }
         for (path, value) in &record.fields {
+            if let (Some(token), Some(id)) = (single_var(&record.value), single_var(value)) {
+                if st.sequences.contains_key(id) {
+                    st.content
+                        .insert(format!("$snapshot:{token}:{path}"), id.to_owned());
+                }
+            }
             let field = self.projection(&record.value, path);
             st.path_conds.push(Formula::eq(field, value.clone()));
         }
@@ -318,6 +348,22 @@ impl UnitCx<'_, '_> {
     ) {
         let mut pending = vec![e];
         while let Some(term) = pending.pop() {
+            if let ExprKind::EnumVariant {
+                payload: Some(value),
+                ..
+            } = &term.kind
+            {
+                if let Some(record) = self.record_at(value, view, subst) {
+                    self.observe_record(st, &record);
+                } else if self
+                    .place_type(view, value)
+                    .is_some_and(|ty| self.is_payload_enum_ty(&ty))
+                {
+                    if let Some(tag) = self.expr_to_lin(value, view, subst) {
+                        self.observe_enum_value(st, &tag);
+                    }
+                }
+            }
             if let ExprKind::Call { callee, args, .. } = &term.kind {
                 let operand = match (callee.as_str(), args.as_slice()) {
                     ("seq_push", [_, value])
@@ -395,7 +441,7 @@ impl UnitCx<'_, '_> {
             return self.stored_enum(e, st, subst);
         }
         if matches!(e.kind, ExprKind::Str(_))
-            || matches!(expected, Some(Type::Slice(_))) && !read(e)
+            || matches!(expected, Some(Type::Slice(_) | Type::Array(..))) && !read(e)
         {
             let (array, len) = self.sequence_model(e, st, subst)?;
             return Some(self.sequence_atom(st, &array, len));
@@ -515,7 +561,16 @@ impl UnitCx<'_, '_> {
                     .filter(|(key, _)| key != "$key")
                     .map(|(key, term)| Some(Formula::eq(term, r.fields.get(&key)?.clone())))
                     .collect::<Option<Vec<_>>>()?;
-                if l.key.is_some() {
+                let sequence = match &a {
+                    Type::Struct(name) | Type::Generic { name, .. } => {
+                        self.types
+                            .struct_decl(&st.crate_name, name)
+                            .and_then(word_ast::StructDecl::collection_kind)
+                            == Some(word_ast::CollectionKind::Vector)
+                    }
+                    _ => false,
+                };
+                if l.key.is_some() || storage && sequence {
                     parts.push(self.sequence_equality(left, right, st, subst)?);
                 }
                 let yes = Formula::And(parts);
@@ -609,6 +664,9 @@ impl UnitCx<'_, '_> {
         Some(equality())
     }
 }
+
+mod slot;
+pub(crate) use slot::Slot;
 
 #[cfg(test)]
 mod tests;

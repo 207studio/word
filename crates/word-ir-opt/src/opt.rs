@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod cache;
 pub use cache::{optimize_cached, optimize_cached_selected, OptReport};
+mod comparison;
 mod cse;
 mod inline;
 mod loops;
@@ -50,7 +51,7 @@ fn has_calls(module: &IrModule) -> bool {
         .iter()
         .flat_map(|f| &f.blocks)
         .flat_map(|b| &b.insts)
-        .any(|i| matches!(i, Inst::Call { .. }))
+        .any(|i| !i.callees().is_empty())
 }
 
 fn prepare(func: &mut IrFunc, stable: bool) {
@@ -181,6 +182,7 @@ fn simplify(func: &mut IrFunc, stable: bool) -> bool {
         }
         if !changed {
             changed = thread::run(func, &cfg)
+                || comparison::run(func, &cfg)
                 || reassociate::run(func)
                 || strength::induction(func, &cfg)
                 || unroll::run(func, &cfg);
@@ -266,6 +268,12 @@ fn visit_inst_uses(inst: &mut Inst, mut rw: impl FnMut(&mut ValueId)) {
         }
         Inst::MemZero { dst, .. } => {
             rw(dst);
+        }
+        Inst::CallTable {
+            index, args, sret, ..
+        } => {
+            rw(index);
+            args.iter_mut().chain(sret).for_each(rw);
         }
         Inst::Call { args, sret, .. } => {
             for arg in args {
@@ -1085,6 +1093,7 @@ fn forward_local_stores(func: &mut IrFunc) -> bool {
                 Inst::MemCopy { .. }
                 | Inst::MemZero { .. }
                 | Inst::Call { .. }
+                | Inst::CallTable { .. }
                 | Inst::Intrinsic { .. }
                 | Inst::ExternCall { .. } => {
                     slot_state.clear();
@@ -1483,6 +1492,10 @@ pub(crate) fn check_stages(input: &IrModule, mut check: impl FnMut(&str, &IrModu
         }
     }
     check("jump threading", &module);
+    for func in &mut module.functions {
+        comparison::run(func, &ControlFlow::new(func));
+    }
+    check("integer comparisons", &module);
     for func in &mut module.functions {
         if !analyze_slots(func).crosses_boundary {
             unroll::run(func, &ControlFlow::new(func));

@@ -14,16 +14,7 @@ impl Generator<'_, '_, '_> {
         {
             return;
         }
-        let mut parts = path.split('.');
-        let span = self.span;
-        let root = Expr {
-            kind: ExprKind::Var(parts.next().unwrap().into()),
-            span,
-        };
-        let expr = parts.fold(root, |e, field| Expr {
-            kind: ExprKind::FieldAccess(Box::new(e), field.into()),
-            span,
-        });
+        let expr = self.path_expr(path);
         if let Some((_, len)) = self.cx.sequence_model(&expr, self.st, &HashMap::new()) {
             self.plan.sequences.insert(p, (expr, len));
         }

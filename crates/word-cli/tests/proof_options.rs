@@ -28,6 +28,59 @@ fn hard(bound: i64) -> String {
 }
 
 #[test]
+fn missing_explicit_solver_warns_even_without_fallback_queries() {
+    let case = Scratch::new();
+    fs::write(case.0.join("main.word"), "fn main() -> i64 { ret 0; }").unwrap();
+    for flag in [None, Some("--solver=z3")] {
+        let output = case
+            .wordc(&["verify", "main.word", "--no-cache", "--format=agent"])
+            .env("PATH", &case.0)
+            .args(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains(r#""trust_assumptions": []"#), "{report}");
+        let warnings = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            warnings.contains("--solver=z3"),
+            flag.is_some(),
+            "{warnings}"
+        );
+        if flag.is_some() {
+            assert!(
+                warnings.contains("PATH") && warnings.contains("warning"),
+                "{warnings}"
+            );
+            assert!(report.contains(r#""queries": 0"#), "{report}");
+        }
+    }
+}
+
+#[test]
+fn ghost_call_bindings_keep_the_definition_at_the_call_site() {
+    let case = Scratch::new();
+    let src = "ghost fn twice(x:i64) -> i64 { ret x + x; }
+               ghost fn positive(x:i64) -> bool { ret x > 0; }
+               fn check(n:i64) req n >= 0 && n <= 100 {
+                   ghost let g = twice(n);
+                   ghost let p:bool = positive(n);
+                   n = n + 1;
+                   assert(g == n + n - 2);
+                   assert(p == (n > 1));
+               }
+               fn main() -> i64 { check(7); ret 0; }";
+    let path = case.0.join("main.word");
+    fs::write(&path, src).unwrap();
+    verify(&case, &[], 0);
+    for (before, after) in [("x + x", "x + x + x"), ("x > 0", "x >= 0")] {
+        fs::write(&path, src.replace(before, after)).unwrap();
+        let report = verify(&case, &[], 1);
+        assert!(report.contains("E_ASSERT_FAIL"), "{report}");
+    }
+}
+
+#[test]
 fn closure_errors_preserve_independent_diagnostics_and_block_emission() {
     let case = Scratch::new();
     fs::write(
@@ -121,6 +174,96 @@ fn solver_fallback_checks_quantified_array_updates_and_replays_products() {
 }
 
 #[test]
+fn strict_dependency_proofs_are_reusable_in_all_relaxed_modes() {
+    let case = Scratch::new();
+    let write = |path: &str, source: &str| {
+        let path = case.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    };
+    write("std/Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+    write(
+        "std/crates/std-example/Word.toml",
+        "[package]\nname = \"std-example\"\nkind = \"lib\"\nentry = \"lib.word\"\n",
+    );
+    let library = "std/crates/std-example/lib.word";
+    let good = "fn local() -> i64 ens ret == 7 { ret 7; }
+                pub fn answer() -> i64 ens ret == 7 { ret local(); }";
+    write(library, good);
+    write(
+        "Word.toml",
+        "[workspace]\nmembers = [\"std/crates/std-example\", \"app\"]\n",
+    );
+    write(
+        "app/Word.toml",
+        "[package]\nname = \"app\"\nkind = \"bin\"\nentry = \"main.word\"\n\
+         [dependencies]\nstd-example = { path = \"../std/crates/std-example\" }\n",
+    );
+    write(
+        "app/main.word",
+        "use std_example::*; fn main() -> i64 { ret answer(); }",
+    );
+    for args in [
+        ["verify", "app/main.word", "--std=std"],
+        ["ws", "verify", "."],
+    ] {
+        let run = |flags: &[&str], code| {
+            result(
+                case.wordc(&args)
+                    .env_remove("WORD_STD")
+                    .env("WORD_CACHE_DIR", case.0.join(args[0]))
+                    .arg("--format=agent")
+                    .args(flags),
+                code,
+            )
+        };
+        let cold = run(&[], 0);
+        assert!(cold.contains(r#""cache_hits": 0"#), "{cold}");
+        for flags in [
+            &["--solver=z3"][..],
+            &["--runtime-checks"],
+            &["--solver=z3", "--runtime-checks"],
+        ] {
+            let hit = run(flags, 0);
+            for field in [
+                r#""cache_hits": 3"#,
+                r#""fresh_queries": 0"#,
+                r#""status": "proven""#,
+                r#""trust_assumptions": []"#,
+            ] {
+                assert!(hit.contains(field), "{flags:?} {hit}");
+            }
+            if flags.contains(&"--solver=z3") {
+                assert!(hit.contains(r#""queries": 0"#), "{hit}");
+            }
+        }
+        write(library, &good.replace("ret 7;", "ret 8;"));
+        let invalid = run(&["--runtime-checks"], 1);
+        assert!(invalid.contains("E_POSTCOND_FAIL"), "{invalid}");
+        write(
+            library,
+            &format!("{good} fn inc(x:i64) -> i64 {{ ret x+1; }}"),
+        );
+        for hits in [3, 4] {
+            let guarded = run(&["--runtime-checks"], 0);
+            assert!(
+                guarded.contains(&format!(r#""cache_hits": {hits}"#)),
+                "{guarded}"
+            );
+            assert!(
+                guarded.contains(r#""trust_assumptions": ["runtime_check"]"#),
+                "{guarded}"
+            );
+        }
+        for flags in [&["--solver=z3"][..], &[]] {
+            let rejected = run(flags, 1);
+            assert!(rejected.contains("E_INT_OVERFLOW"), "{rejected}");
+        }
+        write(library, good);
+    }
+}
+
+#[test]
 fn cached_solver_proofs_keep_their_assumptions_and_mode() {
     let case = Scratch::new();
     let main = case.0.join("main.word");
@@ -145,6 +288,7 @@ fn cached_solver_proofs_keep_their_assumptions_and_mode() {
         .is_ok_and(|o| o.status.success())
     {
         let proof = verify(&case, &["--solver=z3"], 0);
+        assert!(proof.contains(r#""cache_hits": 1"#), "{proof}");
         assert!(
             proof.contains(r#""solver_fallback": {"name": "z3""#)
                 && proof.contains(r#""unsat": 1"#),

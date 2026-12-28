@@ -32,6 +32,7 @@ pub struct Relocation {
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub enum SpanKind {
     Function,
+    CallTable,
     Helper,
     Startup,
     Data,
@@ -111,10 +112,11 @@ pub fn targets(func: &IrFunc) -> impl Iterator<Item = FuncId> + '_ {
     func.blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .filter_map(|inst| match inst {
-            Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } => Some(*callee),
-            _ => None,
+        .flat_map(|inst| match inst {
+            Inst::FuncAddr { func, .. } => std::slice::from_ref(func),
+            _ => inst.callees(),
         })
+        .copied()
 }
 
 pub fn compact(module: &mut IrModule, excluded: &BTreeSet<String>) -> Result<(), String> {
@@ -177,10 +179,11 @@ pub fn reindex(module: &mut IrModule) -> Result<(), String> {
         .flat_map(|f| &mut f.blocks)
         .flat_map(|b| &mut b.insts)
     {
+        for callee in inst.callees_mut() {
+            *callee = resolve(*callee)?;
+        }
         match inst {
-            Inst::Call { callee, .. } | Inst::FuncAddr { func: callee, .. } => {
-                *callee = resolve(*callee)?
-            }
+            Inst::FuncAddr { func, .. } => *func = resolve(*func)?,
             Inst::StrPtr { str_id, .. } => {
                 *literals
                     .get_mut(str_id.0 as usize)

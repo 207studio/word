@@ -1,0 +1,117 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn rejects(inout cursor: JsonCursor, view line: Slice<u8>, limits: Limits, offset: i64, kind: i64) -> bool eff { mem } {
+    match parse_into(cursor, line, limits) {
+        .Ok(_) => { ret false; }
+        .Err(e) => { ret e.offset == offset && e.kind == kind; }
+    }
+}
+
+fn test_stream_reuse() -> i64 eff { mem } {
+    let cursor = json_cursor();
+    let limits = default_limits();
+    let text = string_new();
+    let line = string_from_str("{\"it\\u0065ms\":[{\"\\u0000\":\"한\\/\\ud83d\\ude00\"},false,null]}\r\n");
+    let top = result_unwrap_or(parse_into(cursor, line.as_slice(), limits), -1);
+    if top != 0 { ret 1; }
+    let items = option_unwrap_or(cursor_get(cursor, line.as_slice(), top, "items"), -1);
+    let obj = option_unwrap_or(cursor_at(cursor, items, 0), -1);
+    let key = option_unwrap_or(cursor_get(cursor, line.as_slice(), obj, "\0"), -1);
+    if cursor_string_into(cursor, line.as_slice(), key, text) == false { ret 2; }
+    if text.eq_bytes("한/😀") == false { ret 3; }
+    let flag = option_unwrap_or(cursor_at(cursor, items, 1), -1);
+    if option_unwrap_or(cursor_bool_value(cursor, line.as_slice(), flag), true) { ret 4; }
+    let last = option_unwrap_or(cursor_at(cursor, items, 2), -1);
+    if last < 0 || option_is_some(cursor_bool_value(cursor, line.as_slice(), last)) { ret 5; }
+    if option_is_some(cursor_at(cursor, items, 3)) { ret 6; }
+    if option_is_some(cursor_get(cursor, "{}", top, "items")) { ret 7; }
+    line.clear();
+    line.push_str("{\"x\":[1]}!");
+    if rejects(cursor, line.as_slice(), limits, 9, JSON_TRAILING) == false { ret 8; }
+    if option_is_some(cursor_get(cursor, line.as_slice(), 0, "x")) { ret 9; }
+    if option_is_some(cursor_at(cursor, 1, 0)) { ret 10; }
+    if option_is_some(cursor_i64_value(cursor, line.as_slice(), 2)) { ret 11; }
+    line.clear();
+    line.push_str("{\"\":\"plain\"}");
+    if result_unwrap_or(parse_into(cursor, line.as_slice(), limits), -1) != 0 { ret 12; }
+    let index = option_unwrap_or(cursor_get(cursor, line.as_slice(), 0, ""), -1);
+    if cursor_string_into(cursor, line.as_slice(), index, text) == false { ret 13; }
+    if text.eq_bytes("plain") == false { ret 14; }
+    if cursor_string_into(cursor, line.as_slice(), 0, text) { ret 15; }
+    if text.len() != 0 { ret 16; }
+    if rejects(cursor, " \t\r\n", limits, 4, JSON_SYNTAX) == false { ret 17; }
+    if option_is_some(cursor_get(cursor, line.as_slice(), 0, "")) { ret 18; }
+    if rejects(cursor, "", limits, 0, JSON_SYNTAX) == false { ret 19; }
+    line.clear();
+    line.push_str("{\"first\":0,\"\":\"again\"}");
+    if result_unwrap_or(parse_into(cursor, line.as_slice(), limits), -1) != 0 { ret 20; }
+    let current = option_unwrap_or(cursor_get(cursor, line.as_slice(), 0, ""), -1);
+    if cursor_string_into(cursor, line.as_slice(), current, text) == false { ret 21; }
+    if text.eq_bytes("again") == false { ret 22; }
+    ret 0;
+}
+
+fn test_stream_keys() -> i64 eff { mem } {
+    let cursor = json_cursor();
+    let limits = default_limits();
+    if rejects(cursor, "{\"\\u0061\":1,\"a\":2}", limits, 12, JSON_DUPLICATE) == false { ret 1; }
+    if rejects(cursor, "{\"😀\":0,\"\\uD83D\\uDE00\":1}", limits, 10, JSON_DUPLICATE) == false { ret 2; }
+    if rejects(cursor, "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"\\u0061\":9}", limits, 49, JSON_DUPLICATE) == false { ret 3; }
+    if rejects(cursor, "{\"\\u0061\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"a\":10}", limits, 60, JSON_DUPLICATE) == false { ret 4; }
+    let line = slice.from_str("{\"\\u0061\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"x\":{\"a\":0},\"\\u006a\":10}");
+    if result_unwrap_or(parse_into(cursor, line, limits), -1) != 0 { ret 5; }
+    let x = option_unwrap_or(cursor_get(cursor, line, 0, "x"), -1);
+    let inner = option_unwrap_or(cursor_get(cursor, line, x, "a"), -1);
+    if option_unwrap_or(cursor_i64_value(cursor, line, inner), -1) != 0 { ret 6; }
+    let j = option_unwrap_or(cursor_get(cursor, line, 0, "j"), -1);
+    if option_unwrap_or(cursor_i64_value(cursor, line, j), -1) != 10 { ret 7; }
+    ret 0;
+}
+
+fn test_stream_errors() -> i64 eff { mem } {
+    let cursor = json_cursor();
+    let limits = default_limits();
+    let bad: [u8; 5] = [34, 237, 160, 128, 34];
+    if rejects(cursor, slice.from_array(bad, 0, 5), limits, 1, JSON_UTF8) == false { ret 1; }
+    bad[0] = 93;
+    if rejects(cursor, slice.from_array(bad, 0, 5), limits, 1, JSON_UTF8) == false { ret 2; }
+    if rejects(cursor, "{\"k\":\"\\uDC00\"}", limits, 12, JSON_ESCAPE) == false { ret 3; }
+    if rejects(cursor, "{\"k\":1e+}", limits, 8, JSON_SYNTAX) == false { ret 4; }
+    if rejects(cursor, "{\"é\":[1,", limits, 9, JSON_SYNTAX) == false { ret 5; }
+    let line = slice.from_str("{\"x\":[0]}");
+    if rejects(cursor, line, Limits { max_bytes: 8, max_depth: 2, max_tokens: 4 }, 8, JSON_BYTES) == false { ret 6; }
+    if rejects(cursor, line, Limits { max_bytes: 9, max_depth: 1, max_tokens: 4 }, 5, JSON_DEPTH) == false { ret 7; }
+    if rejects(cursor, line, Limits { max_bytes: 9, max_depth: 2, max_tokens: 3 }, 6, JSON_TOKENS) == false { ret 8; }
+    if rejects(cursor, line, Limits { max_bytes: 9, max_depth: 2, max_tokens: -1 }, 0, JSON_CAPACITY) == false { ret 9; }
+    let exact = Limits { max_bytes: 9, max_depth: 2, max_tokens: 4 };
+    if result_unwrap_or(parse_into(cursor, line, exact), -1) != 0 { ret 10; }
+    ret 0;
+}
+
+fn test_stream_numbers() -> i64 eff { mem } {
+    let cursor = json_cursor();
+    let line = slice.from_str("[-9223372036854775808,9223372036854775808,1.25e-1,-0,1e9999]");
+    if result_unwrap_or(parse_into(cursor, line, default_limits()), -1) != 0 { ret 1; }
+    let low = option_unwrap_or(cursor_at(cursor, 0, 0), -1);
+    let high = option_unwrap_or(cursor_at(cursor, 0, 1), -1);
+    let fraction = option_unwrap_or(cursor_at(cursor, 0, 2), -1);
+    let zero = option_unwrap_or(cursor_at(cursor, 0, 3), -1);
+    let huge = option_unwrap_or(cursor_at(cursor, 0, 4), -1);
+    if option_unwrap_or(cursor_i64_value(cursor, line, low), 0) != -9223372036854775808 { ret 2; }
+    if option_is_some(cursor_i64_value(cursor, line, high)) { ret 3; }
+    if option_is_some(cursor_i64_value(cursor, line, fraction)) { ret 4; }
+    if option_unwrap_or(cursor_f64_value(cursor, line, fraction), 0.0) != 0.125 { ret 5; }
+    if 1.0 / option_unwrap_or(cursor_f64_value(cursor, line, zero), 1.0) != 1.0 / -0.0 { ret 6; }
+    if option_is_some(cursor_f64_value(cursor, line, huge)) { ret 7; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_stream_reuse() != 0 { ret 1; }
+    if test_stream_keys() != 0 { ret 2; }
+    if test_stream_errors() != 0 { ret 3; }
+    if test_stream_numbers() != 0 { ret 4; }
+    ret 0;
+}

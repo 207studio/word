@@ -414,6 +414,18 @@ fn check_use_defined(
     }
 }
 
+fn same_signature(a: &IrFunc, b: &IrFunc) -> bool {
+    a.is_extern_c == b.is_extern_c
+        && a.ret_ty == b.ret_ty
+        && a.params.len() == b.params.len()
+        && a.params.iter().zip(&b.params).all(|(a, b)| match (a, b) {
+            (IrParam::Scalar { ty: x, .. }, IrParam::Scalar { ty: y, .. }) => x == y,
+            (IrParam::AggPtr { size: x, .. }, IrParam::AggPtr { size: y, .. }) => x == y,
+            (IrParam::Slice { .. }, IrParam::Slice { .. }) => true,
+            _ => false,
+        })
+}
+
 fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors: &mut Vec<String>) {
     match inst {
         Inst::Debug(event) => match event.as_ref() {
@@ -466,10 +478,21 @@ fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors:
         Inst::Call {
             dst,
             dst_len,
-            callee,
             args,
             sret,
+            ..
+        }
+        | Inst::CallTable {
+            dst,
+            dst_len,
+            args,
+            sret,
+            ..
         } => {
+            let Some((callee, rest)) = inst.callees().split_first() else {
+                errors.push(format!("{ctx}: CallTable requires at least one target"));
+                return;
+            };
             let cid = callee.0 as usize;
             if cid >= module.functions.len() {
                 errors.push(format!(
@@ -481,6 +504,44 @@ fn verify_inst(module: &IrModule, func: &IrFunc, inst: &Inst, ctx: &str, errors:
                 return;
             }
             let target = &module.functions[cid];
+            if let Inst::CallTable { index, .. } = inst {
+                if type_of(func, *index)
+                    .is_some_and(|ty| !matches!(ty, IrType::I64 | IrType::U64 | IrType::Usize))
+                {
+                    errors.push(format!("{ctx}: CallTable index must be an integer word"));
+                }
+                for id in rest {
+                    match module.functions.get(id.0 as usize) {
+                        None => {
+                            errors.push(format!("{ctx}: CallTable target {id:?} out of bounds"))
+                        }
+                        Some(other) if !same_signature(target, other) => errors.push(format!(
+                            "{ctx}: incompatible CallTable signatures for '{}' and '{}'",
+                            target.name, other.name
+                        )),
+                        Some(_) => {}
+                    }
+                }
+                let result = match target.ret_ty {
+                    IrRetTy::Scalar(ty) => Some(ty),
+                    IrRetTy::Slice => Some(IrType::Ptr),
+                    IrRetTy::Unit | IrRetTy::SRet(_) => None,
+                };
+                for (operand, expected) in [
+                    (*dst, result),
+                    (*dst_len, Some(IrType::I64)),
+                    (*sret, Some(IrType::Ptr)),
+                ] {
+                    if let Some(id) = operand {
+                        if type_of(func, id) != expected {
+                            errors.push(format!(
+                                "{ctx}: CallTable value {id:?} incompatible with return type {:?}",
+                                target.ret_ty
+                            ));
+                        }
+                    }
+                }
+            }
             let callee_is_sret = matches!(target.ret_ty, IrRetTy::SRet(_));
             if sret.is_some() != callee_is_sret {
                 errors.push(format!(
@@ -945,6 +1006,83 @@ mod tests {
             is_extern_c: false,
             export_name: None,
         }
+    }
+
+    #[test]
+    fn call_table_checks_all_targets_and_the_selector() {
+        let mut module = empty_module();
+        for (id, name) in [(0, "caller"), (1, "first"), (2, "second")] {
+            let mut f = base_func(id, name, IrRetTy::Unit);
+            f.params.push(IrParam::Scalar {
+                name: name.into(),
+                val: ValueId(0),
+                ty: IrType::I64,
+            });
+            f.value_types.push(IrType::I64);
+            module.fn_index.insert(name.into(), f.id);
+            module.functions.push(f);
+        }
+        module.functions[0].blocks[0].insts.push(Inst::CallTable {
+            dst: None,
+            dst_len: None,
+            sret: None,
+            args: vec![ValueId(0)],
+            index: ValueId(0),
+            callees: vec![FuncId(1), FuncId(2)],
+        });
+        verify_module(&module).unwrap();
+        let reject = |edit: fn(&mut [IrFunc]), expected: &str| {
+            let mut m = module.clone();
+            edit(&mut m.functions);
+            let errors = verify_module(&m).unwrap_err().join("\n");
+            assert!(errors.contains(expected), "{errors}");
+        };
+        reject(
+            |fs| {
+                if let Inst::CallTable { callees, .. } = &mut fs[0].blocks[0].insts[0] {
+                    callees.clear()
+                }
+            },
+            "at least one target",
+        );
+        reject(
+            |fs| {
+                if let Inst::CallTable { callees, .. } = &mut fs[0].blocks[0].insts[0] {
+                    callees[1] = FuncId(3)
+                }
+            },
+            "out of bounds",
+        );
+        reject(|fs| fs[0].value_types[0] = IrType::Ptr, "integer word");
+        reject(
+            |fs| {
+                fs[2].is_extern_c = true;
+                fs[2].export_name = Some("second".into());
+            },
+            "incompatible CallTable signatures",
+        );
+        reject(
+            |fs| fs[2].ret_ty = IrRetTy::Slice,
+            "incompatible CallTable signatures",
+        );
+        reject(
+            |fs| {
+                if let IrParam::Scalar { ty, .. } = &mut fs[2].params[0] {
+                    *ty = IrType::U64;
+                }
+            },
+            "incompatible CallTable signatures",
+        );
+        reject(
+            |fs| {
+                fs[2].params[0] = IrParam::AggPtr {
+                    name: "p".into(),
+                    ptr: ValueId(0),
+                    size: 8,
+                }
+            },
+            "incompatible CallTable signatures",
+        );
     }
 
     #[test]

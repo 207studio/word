@@ -78,6 +78,11 @@ impl UnitCx<'_, '_> {
         if let Some(result) = self.record_identity(a, b, st, subst) {
             return result;
         }
+        if matches!(self.place_type(st, a), Some(Type::Array(..)))
+            || matches!(self.place_type(st, b), Some(Type::Array(..)))
+        {
+            return self.sequence_equality(a, b, st, subst);
+        }
         if let Some(ty @ Type::Slice(_)) = self
             .content_type(a, st, subst)
             .or_else(|| self.content_type(b, st, subst))
@@ -105,7 +110,7 @@ impl UnitCx<'_, '_> {
                 .content_type(e, st, subst)
                 .or_else(|| self.place_type(st, e))
             {
-                if !ty.is_integer() && !matches!(ty, Type::Enum(_)) {
+                if !ty.is_integer() && !matches!(ty, Type::Enum(_) | Type::TypeParam(_)) {
                     return None;
                 }
             }

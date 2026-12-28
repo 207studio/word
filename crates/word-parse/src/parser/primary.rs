@@ -169,7 +169,10 @@ impl Parser {
         })
     }
 
-    fn parse_path_head(&mut self, name: String) -> Result<(Vec<String>, Vec<Type>, usize), String> {
+    pub(super) fn parse_path_head(
+        &mut self,
+        name: String,
+    ) -> Result<(Vec<String>, Vec<Type>, usize), String> {
         let mut segments = vec![if name == "Self" {
             if let Some(ref self_ty) = self.self_ty {
                 match self_ty {

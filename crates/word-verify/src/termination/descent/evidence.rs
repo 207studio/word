@@ -28,7 +28,7 @@ enum Value {
     Offset(HirTy),
 }
 
-fn local(expr: &HirExpr) -> Option<LocalId> {
+pub(super) fn local(expr: &HirExpr) -> Option<LocalId> {
     match expr.kind {
         HirExprKind::Var {
             res: HirVarRef::Local(id),
@@ -137,6 +137,23 @@ impl<'a> Values<'a> {
         })
     }
 
+    fn bounded(&self, clauses: &[HirExpr], subject: Value, limit: Field, strict: bool) -> bool {
+        let mut lower = false;
+        let mut upper = false;
+        let mut pending: Vec<_> = clauses.iter().collect();
+        while let Some(expr) = pending.pop() {
+            if let HirExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
+                pending.extend([left.as_ref(), right.as_ref()]);
+            } else if let Some((left, op @ (BinOp::Le | BinOp::Lt), right)) = self.comparison(expr)
+            {
+                lower |= left == Value::Int(0) && right == subject;
+                upper |=
+                    left == subject && (!strict || op == BinOp::Lt) && right == Value::Field(limit);
+            }
+        }
+        lower && upper
+    }
+
     fn prefix_bounded(&self, count: Field, capacity: Field) -> bool {
         let mut specs = Self::new(self.owner, self.receiver);
         for var in &self.owner.locals {
@@ -152,27 +169,103 @@ impl<'a> Values<'a> {
                 specs.bind(var.id, expr);
             }
         }
-        let mut lower = false;
-        let mut upper = false;
-        let mut pending: Vec<_> = self.owner.invariants.iter().collect();
-        while let Some(expr) = pending.pop() {
-            if let HirExprKind::BinOp(BinOp::And, left, right) = &expr.kind {
-                pending.extend([left.as_ref(), right.as_ref()]);
-            } else if let Some((left, BinOp::Le | BinOp::Lt, right)) = specs.comparison(expr) {
-                lower |= left == Value::Int(0) && right == Value::Field(count);
-                upper |= left == Value::Field(count) && right == Value::Field(capacity);
-            }
-        }
-        lower && upper
+        specs.bounded(&self.owner.invariants, Value::Field(count), capacity, false)
     }
 }
 
 impl Element {
     pub(super) fn projects(&self, owner: &HirStruct, receiver: LocalId, getter: &HirFn) -> bool {
-        if self.count.is_some() || getter.ret_ty != self.ty {
+        if getter.ret_ty != self.ty {
             return false;
         }
+        let Some(first) = getter.params.first() else {
+            return false;
+        };
         let mut values = Values::new(owner, receiver);
+        if first.ownership == Ownership::Own {
+            if self.count.is_some() || getter.params.len() != 1 {
+                return false;
+            }
+            let mut taken: Option<LocalId> = None;
+            for stmt in &getter.body {
+                match &stmt.kind {
+                    HirStmtKind::Let {
+                        local,
+                        value,
+                        ownership: Ownership::Copy | Ownership::Own,
+                        ..
+                    } => {
+                        if taken.is_none()
+                            && matches!(
+                                &value.kind,
+                                HirExprKind::Call {
+                                    target: HirCallTarget::Intrinsic(
+                                        IntrinsicKind::MemTake,
+                                        _,
+                                        types
+                                    ),
+                                    args,
+                                } if types == std::slice::from_ref(&self.ty)
+                                    && value.ty == self.ty
+                                    && values.address(args)
+                                        == Some((self.pointer, Value::Int(0)))
+                            )
+                        {
+                            taken = Some(*local);
+                        } else if values.bind(*local, value).is_none() {
+                            return false;
+                        }
+                    }
+                    HirStmtKind::Expr(expr) if taken.is_some() => {
+                        let HirExprKind::Call {
+                            target: HirCallTarget::Intrinsic(IntrinsicKind::MemFree, _, _),
+                            args,
+                        } = &expr.kind
+                        else {
+                            return false;
+                        };
+                        if args.first().and_then(|arg| values.read(arg))
+                            != Some(Value::Field(self.pointer))
+                        {
+                            return false;
+                        }
+                    }
+                    HirStmtKind::FieldAssign {
+                        root: HirVarRef::Local(id),
+                        ..
+                    } if taken.is_some() && *id == receiver => {}
+                    HirStmtKind::Return(expr) => {
+                        if taken.is_some() && local(expr) == taken {
+                            return true;
+                        }
+                        let HirExprKind::Call {
+                            target: HirCallTarget::Intrinsic(IntrinsicKind::MemTake, _, types),
+                            args,
+                        } = &expr.kind
+                        else {
+                            return false;
+                        };
+                        return taken.is_none()
+                            && types == std::slice::from_ref(&self.ty)
+                            && expr.ty == self.ty
+                            && values.address(args) == Some((self.pointer, Value::Int(0)));
+                    }
+                    _ => return false,
+                }
+            }
+            return false;
+        }
+        let offset = match (self.count, getter.params.as_slice()) {
+            (None, [_]) => Value::Int(0),
+            (Some(count), [_, index]) if index.ty == HirTy::I64 => {
+                values.locals.insert(index.local, Value::Index);
+                if !values.bounded(&getter.requires, Value::Index, count, true) {
+                    return false;
+                }
+                Value::Offset(self.ty.clone())
+            }
+            _ => return false,
+        };
         for stmt in &getter.body {
             match &stmt.kind {
                 HirStmtKind::Let {
@@ -195,7 +288,7 @@ impl Element {
                     };
                     return types == std::slice::from_ref(&self.ty)
                         && expr.ty == self.ty
-                        && values.address(args) == Some((self.pointer, Value::Int(0)));
+                        && values.address(args) == Some((self.pointer, offset));
                 }
                 _ => return false,
             }
@@ -399,4 +492,45 @@ impl Cleanup<'_> {
         }
         Some(())
     }
+}
+
+pub(super) fn indexed_address<'a>(
+    owner: &'a HirStruct,
+    drop: &HirDrop,
+    getter: &HirFn,
+) -> Option<&'a str> {
+    let [receiver, index] = getter.params.as_slice() else {
+        return None;
+    };
+    let element = cleanup(owner, drop)?;
+    if getter.ret_ty != element.ty || index.ty != HirTy::I64 {
+        return None;
+    }
+    let mut values = Values::new(owner, receiver.local);
+    values.locals.insert(index.local, Value::Index);
+    for stmt in &getter.body {
+        match &stmt.kind {
+            HirStmtKind::Let {
+                local,
+                value,
+                ownership: Ownership::Copy,
+                ..
+            } => values.bind(*local, value)?,
+            HirStmtKind::Return(HirExpr {
+                kind:
+                    HirExprKind::Call {
+                        target: HirCallTarget::Intrinsic(IntrinsicKind::MemPlace, _, types),
+                        args,
+                    },
+                ..
+            }) if types == std::slice::from_ref(&element.ty)
+                && values.address(args)?
+                    == (element.pointer, Value::Offset(element.ty.clone())) =>
+            {
+                return Some(&owner.fields.get(element.count?)?.0);
+            }
+            _ => return None,
+        }
+    }
+    None
 }

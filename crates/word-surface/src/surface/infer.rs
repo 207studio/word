@@ -131,7 +131,12 @@ impl SurfaceResolver {
                 let elem = self.infer_expr_ty(e, env)?;
                 Some(Type::NamedArray(Box::new(elem), n.clone()))
             }
-            ExprKind::Index(a, _) => self.infer_expr_ty(a, env).and_then(|t| elem_ty(&t)),
+            ExprKind::Index(a, _) => {
+                let ty = self.infer_expr_ty(a, env)?;
+                elem_ty(&ty).or_else(|| {
+                    SpecRead::Sequence.result(self.collection_type(&ty, CollectionKind::Vector))
+                })
+            }
             ExprKind::FieldAccess(base, field) => {
                 let bty = self.infer_expr_ty(base, env)?;
                 self.lookup_field_ty(&bty, field)
@@ -235,10 +240,16 @@ impl SurfaceResolver {
                 args,
                 type_args,
             } => {
+                if callee == INVOKE_METHOD {
+                    return Some(type_args.first()?.stored_signature()?.result.ty);
+                }
+                if let Some(result) = self.stored.borrow().results.get(callee) {
+                    return Some(result.clone());
+                }
                 if let Some(local) = env.get(callee) {
                     return match local {
                         super::LocalType::Callback { result, .. } => result.clone(),
-                        super::LocalType::Value(_) => None,
+                        super::LocalType::Value(_) | super::LocalType::Constant(_) => None,
                     };
                 }
                 if env.proof && crate::proof::builtin(callee) {
@@ -305,7 +316,11 @@ impl SurfaceResolver {
                         return Some(substitute_type(&m.ret_ty, &subst));
                     }
                 }
-                let sig = self.fn_sigs.get(callee)?;
+                let registry = self.stored.borrow();
+                let sig = self
+                    .fn_sigs
+                    .get(callee)
+                    .or_else(|| registry.signatures.get(callee))?;
                 let mut subst = HashMap::new();
                 for (tp, ta) in sig.type_params.iter().zip(type_args.iter()) {
                     subst.insert(tp.clone(), ta.clone());

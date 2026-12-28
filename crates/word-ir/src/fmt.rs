@@ -254,12 +254,27 @@ fn fmt_inst(out: &mut String, module: &IrModule, func: &IrFunc, inst: &Inst) {
         Inst::Call {
             dst,
             dst_len,
-            callee,
             args,
             sret,
+            ..
+        }
+        | Inst::CallTable {
+            dst,
+            dst_len,
+            args,
+            sret,
+            ..
         } => {
             fmt_call_lhs(out, func, *dst, *dst_len);
-            let _ = write!(out, "call {}(", fn_label(module, *callee));
+            if let Inst::CallTable { index, callees, .. } = inst {
+                let names = callees
+                    .iter()
+                    .map(|&id| fn_label(module, id))
+                    .collect::<Vec<_>>();
+                let _ = write!(out, "call_table v{} [{}](", index.0, names.join(", "));
+            } else {
+                let _ = write!(out, "call {}(", fn_label(module, inst.callees()[0]));
+            }
             fmt_val_list(out, args);
             out.push(')');
             if let Some(s) = sret {

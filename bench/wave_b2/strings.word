@@ -1,0 +1,40 @@
+use std_core::*;
+use std_collections::*;
+
+fn trial(n: i64{1..=3000000}) -> i64 eff { mem, clock, io } {
+    let wall = clock.now_ns();
+    let xs: Vec<String> = vec_with_capacity(n);
+    let sum = 0;
+    for i in 0..n inv xs.len == i {
+        let value = 10000000 + (i * 15485863 + 761) % n;
+        let key = string_new();
+        key.push_i64(value);
+        xs.push(key);
+        sum = wrapping_add(sum, value);
+    }
+    let start = clock.now_ns();
+    xs.sort();
+    let elapsed = wrapping_sub(clock.now_ns(), start);
+    if xs.len() != n { ret 2; }
+    let digest = 0;
+    for i in 0..n {
+        let bytes = string_as_slice(xs.at(i));
+        if slice.len(bytes) != 8 { ret 3; }
+        let value = option_unwrap_or(parse_i64(bytes), -1);
+        if value != 10000000 + i { ret 4; }
+        if i > 0 && cmp_bytes(string_as_slice(xs.at(i - 1)), bytes) == Ordering::Greater { ret 5; }
+        digest = wrapping_add(wrapping_mul(digest, 31), value);
+        sum = wrapping_sub(sum, value);
+    }
+    if sum != 0 { ret 6; }
+    let total = wrapping_sub(clock.now_ns(), wall);
+    io.print(n); io.print(" 0 2 "); io.print(digest);
+    io.print(" "); io.print(elapsed); io.print(" "); io.println(total);
+    ret 0;
+}
+
+fn main() -> i64 eff { mem, clock, io } {
+    if trial(100000) != 0 { ret 1; }
+    if trial(500000) != 0 { ret 2; }
+    ret trial(3000000);
+}

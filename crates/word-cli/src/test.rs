@@ -274,7 +274,7 @@ impl Options<'_> {
             .collect();
         let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs());
         let mut summary =
-            ws::verify_workspace_crates(&workspace, &order, self.target, &scheduler, false);
+            ws::verify_workspace_crates(&workspace, &order, self.target, &scheduler, false, None);
         let mut rejected = BTreeSet::new();
         summary.results.retain_mut(|result| {
             if result.diagnostics.is_empty() {

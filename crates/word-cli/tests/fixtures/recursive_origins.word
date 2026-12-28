@@ -1,0 +1,24 @@
+enum Shape { Leaf, Unary, Pair, Group }
+struct Output { ptr: i64 }
+fn step(inout out: Output) eff { mem, raw_mem } {
+    out.ptr = mem.realloc(out.ptr, 8, 8);
+}
+fn write(view e: Shape, inout x: Output, inout y: Output) eff { mem, raw_mem, diverge } {
+    match e {
+        .Leaf => { step(x); step(y); }
+        .Unary => { write(e, x, y); }
+        .Pair => { write(e, x, y); write(e, x, y); }
+        .Group => { write(e, x, y); write(e, x, y); write(e, x, y); }
+    }
+}
+fn check(view e: Shape) -> i64 eff { mem, raw_mem, diverge } {
+    let x = Output { ptr: mem.alloc(8) };
+    let y = Output { ptr: mem.alloc(8) };
+    let old = x.ptr;
+    write(e, x, y);
+    mem.free(x.ptr, 8);
+    let value = mem.load_i64(y.ptr, 0);
+    mem.free(y.ptr, 8);
+    ret value;
+}
+fn main() -> i64 { ret 0; }

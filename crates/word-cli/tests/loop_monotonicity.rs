@@ -31,6 +31,35 @@ fn verify(case: &Scratch, source: &str, errors: &[(&str, &str)]) {
 }
 
 #[test]
+fn sequential_vector_loops_preserve_each_progress_measure() {
+    let case = Scratch::new();
+    let mut source = String::from(
+        "use std_core::*; use std_collections::*;
+         fn main() -> i64 eff { mem, io } {",
+    );
+    for i in 0..6 {
+        source.push_str(&format!(
+            "let v{i}: Vec<i64> = vec_new();
+             for i in 0..3 inv v{i}.len() == i {{ v{i}.push(i); }}
+             while let .Some(x) = v{i}.pop() dec v{i}.len {{ io.println(x); }}
+             "
+        ));
+    }
+    source.push_str("ret 0; }");
+    verify(&case, &source, &[]);
+    verify(
+        &case,
+        &source.replace("dec v0.len", "dec 1"),
+        &[("main", "E_LOOP_NO_PROGRESS")],
+    );
+    verify(
+        &case,
+        &source.replace("dec v5.len", "dec 1"),
+        &[("main", "termination measure `1` does not strictly decrease")],
+    );
+}
+
+#[test]
 fn written_properties_preserve_counter_inference() {
     let mut source = String::new();
     for start in [0, 1] {

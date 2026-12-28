@@ -17,13 +17,25 @@ pub(crate) fn drop_name(crate_name: &str, name: &str) -> String {
     word_own::drop_node_name(&word_hir::canonical_key(crate_name, name))
 }
 
-pub(crate) fn analyze(program: &Program) -> ExitPlans {
+fn checked_moves(report: word_own::OwnReport) -> Result<BodyPlan, String> {
+    if let Some(d) = report.diags.iter().find(|d| {
+        matches!(
+            d.code,
+            "E_USE_AFTER_MOVE" | "E_PARTIAL_MOVE" | "E_ALIAS_CONFLICT"
+        )
+    }) {
+        return Err(format!("lower: {}: {}", d.code, d.message));
+    }
+    Ok(report.exits)
+}
+
+pub(crate) fn analyze(program: &Program) -> Result<ExitPlans, String> {
     let table = TypeTable::new(program);
     let mut plans = ExitPlans::new();
     for f in &program.functions {
         plans.insert(
             key(&f.crate_name, &f.name),
-            word_own::analyze(&table, f, None).exits,
+            checked_moves(word_own::analyze(&table, f, None))?,
         );
     }
     for d in &program.drops {
@@ -64,9 +76,9 @@ pub(crate) fn analyze(program: &Program) -> ExitPlans {
             span: d.span,
         };
         let report = word_own::analyze(&table, &f, Some(&d.self_name));
-        plans.insert(key(owner, &f.name), report.exits);
+        plans.insert(key(owner, &f.name), checked_moves(report)?);
     }
-    plans
+    Ok(plans)
 }
 
 pub(crate) struct BodyExits<'a> {

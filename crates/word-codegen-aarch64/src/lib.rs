@@ -198,7 +198,8 @@ struct BranchFixup(usize, Branch, BlockId);
 struct CallOperands<'a> {
     dst: Option<ValueId>,
     dst_len: Option<ValueId>,
-    callee: word_ir::FuncId,
+    callees: &'a [word_ir::FuncId],
+    index: Option<ValueId>,
     args: &'a [ValueId],
     sret: Option<ValueId>,
 }
@@ -211,6 +212,7 @@ struct CodegenAArch64 {
     bss_relocs: Vec<(usize, u32)>,
     fn_offsets: BTreeMap<String, usize>,
     lines: word_ir::debug::LineTable,
+    call_tables: word_ir::reloc::CallTables,
     call_fixups: Vec<(usize, String)>,
     extern_relocs: Vec<Arm64ExternReloc>,
     apple_abi: bool,
@@ -302,7 +304,7 @@ fn apple_codegen(
     cg.emit_posix_runtime();
     cg.emit_darwin_runtime()?;
     cg.patch_calls()?;
-    cg.patch_func_addrs()?;
+    cg.patch_func_addrs(module)?;
     Ok(cg)
 }
 
@@ -449,7 +451,7 @@ fn elf_from_module(module: &IrModule) -> Result<Vec<u8>, String> {
 
     cg.emit_posix_runtime();
     cg.patch_calls()?;
-    cg.patch_func_addrs()?;
+    cg.patch_func_addrs(module)?;
 
     let stdio = module.uses_intrinsic(IntrinsicKind::IoState);
     let phdr_count: u64 = if needs.os_rsp || stdio { 3 } else { 2 };
@@ -521,6 +523,7 @@ impl CodegenAArch64 {
             bss_relocs: Vec::new(),
             fn_offsets: BTreeMap::new(),
             lines: word_ir::debug::LineTable::default(),
+            call_tables: Default::default(),
             call_fixups: Vec::new(),
             extern_relocs: Vec::new(),
             apple_abi: false,

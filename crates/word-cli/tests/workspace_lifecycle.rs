@@ -77,6 +77,95 @@ fn verify(ws: &Scratch, body: &str, valid: bool) -> String {
 }
 
 #[test]
+fn resource_arguments_follow_integer_transforms_and_require_distinct_storage() {
+    let helpers = "
+        pub struct Inputs { left:i64, right:i64 }
+        pub fn projected(pair:Inputs) -> i64 eff { mem, raw_mem } {
+            mem.free(pair.left, 16);
+            ret mem.load_i64(pair.right, 0);
+        }
+        pub fn derived(p:i64) -> i64 {
+            ret bits_u64_to_i64(bits_i64_to_u64(wrapping_add(0, p)));
+        }
+        pub fn release_read(a:i64, b:i64) -> i64 eff { mem, raw_mem } {
+            mem.free(a, 16);
+            ret mem.load_i64(b, 0);
+        }
+        pub fn release_both(a:i64, b:i64) eff { mem, raw_mem } {
+            mem.free(a, 16);
+            mem.free(b, 16);
+        }";
+    let ws = workspace();
+    reader(&ws, "mem.load_i64(p, 0)");
+    fs::write(ws.0.join("crates/storage/entry.word"), helpers).unwrap();
+    let both = |body: &str, valid: bool| {
+        let imported = verify(&ws, body, valid);
+        let source = format!(
+            "{helpers}
+            fn main() -> i64 eff {{ mem, raw_mem }} {{ let p = mem.alloc(16); {body} }}"
+        );
+        fs::write(ws.0.join("single.word"), source).unwrap();
+        let out = ws
+            .wordc(&["verify", "single.word", "--format=agent", "--no-cache"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(!valid)),
+            "{body}: {out:?}"
+        );
+        let local = String::from_utf8(out.stdout).unwrap();
+        if !valid {
+            assert!(local.contains("E_USE_AFTER_FREE"), "{body}: {local}");
+        }
+        [local, imported]
+    };
+    for value in [
+        "derived(p)",
+        "wrapping_add(p, 0)",
+        "wrapping_sub(p, 0)",
+        "wrapping_mul(1, p)",
+        "min(p, p)",
+        "max(0, p)",
+        "sat_sub(p, 0)",
+        "p << 0",
+        "p >> 0",
+        "bits_u64_to_i64(bits_i64_to_u64(p))",
+    ] {
+        both(
+            &format!("let q = {value}; mem.free(p, 16); ret mem.load_i64(q, 0);"),
+            false,
+        );
+    }
+    for body in [
+        "ret release_read(p, p);",
+        "let q = derived(p); ret release_read(q, p);",
+        "release_both(p, derived(p)); ret 0;",
+        "ret projected(Inputs { left:p, right:wrapping_add(p, 0) });",
+    ] {
+        for report in both(body, false) {
+            assert!(report.contains("same allocation"), "{body}: {report}");
+        }
+    }
+    both(
+        "let q = mem.alloc(16); release_both(p, derived(q)); ret 0;",
+        true,
+    );
+    both(
+        "let q = mem.alloc(16); let x = release_read(p, q); mem.free(q, 16); ret x;",
+        true,
+    );
+    for call in [
+        "let x = projected(Inputs { left:p, right:q });",
+        "let args = Inputs { left:p, right:q }; let x = projected(args);",
+    ] {
+        let prefix = format!("let q = mem.alloc(16); {call}");
+        both(&format!("{prefix} mem.free(q, 16); ret x;"), true);
+        both(&format!("{prefix} mem.free(p, 16); ret x;"), false);
+    }
+}
+
+#[test]
 fn imported_accesses_observe_reclamation_and_field_identity() {
     let ws = workspace();
     reader(&ws, "mem.load_i64(p, 0)");

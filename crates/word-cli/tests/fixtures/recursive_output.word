@@ -1,0 +1,42 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+enum Tree { Leaf(i64), Unary(Box<Tree>), Pair(Box<Tree>, Box<Tree>) }
+
+fn show(view e: Tree, inout text: String) dec e eff { mem } {
+    match e {
+        Tree::Leaf(n) => { text.push_i64(n); }
+        Tree::Unary(a) => { text.push_str("-"); show(box_at(a), text); }
+        Tree::Pair(l, r) => {
+            text.push_str("(");
+            show(box_at(l), text);
+            text.push_str("+");
+            show(box_at(r), text);
+            text.push_str(")");
+        }
+    }
+}
+
+fn collect(view e: Tree, inout items: Vec<i64>) eff { mem, diverge } {
+    match e {
+        Tree::Leaf(n) => { items.push(n); }
+        Tree::Unary(a) => { collect(box_at(a), items); }
+        Tree::Pair(l, r) => {
+            collect(box_at(l), items);
+            collect(box_at(r), items);
+        }
+    }
+}
+
+fn main() -> i64 eff { mem, io, diverge } {
+    let left = Tree::Unary(box_new(Tree::Leaf(7)));
+    let e = Tree::Pair(box_new(left), box_new(Tree::Leaf(8)));
+    let text = string_new();
+    let items: Vec<i64> = vec_new();
+    show(e, text);
+    collect(e, items);
+    io.println(text);
+    for i in 0..items.len() { io.println(items[i]); }
+    ret 0;
+}

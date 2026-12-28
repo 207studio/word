@@ -1,6 +1,7 @@
 use crate::nodes::{flatten_field_access, Expr, ExprKind, Origin, Stmt};
 mod aggregate;
 mod calls;
+mod dispatch;
 mod emit;
 mod guards;
 
@@ -45,7 +46,7 @@ pub fn lower_hir_program(
     program: &Program,
     opts: LowerOptions,
 ) -> Result<IrModule, String> {
-    let plans = exits::analyze(program);
+    let plans = exits::analyze(program)?;
     lower_typed(hir, program, &plans, opts, false, &BTreeSet::new())
 }
 
@@ -177,12 +178,13 @@ pub(crate) fn assemble(
         }
     }
 
+    let dispatch = dispatch::Dispatch::resolve(program, &mod_ctx.fn_index)?;
     let mut pending: BTreeSet<_> = roots.iter().map(|name| mod_ctx.fn_index[name]).collect();
     let entry = roots.contains("main").then(|| mod_ctx.fn_index["main"]);
     let mut functions = BTreeMap::new();
     while let Some(id) = pending.pop_first() {
         let idx = id.0 as usize;
-        let function = if let Some(&i) = ordinary.get(idx) {
+        let mut function = if let Some(&i) = ordinary.get(idx) {
             let f = &program.functions[i];
             let types = &bodies.functions[i];
             let exits = BodyExits::function(plans, f)?;
@@ -260,6 +262,7 @@ pub(crate) fn assemble(
             }
             function
         };
+        dispatch.link(&mut function)?;
         for target in word_ir::live::targets(&function) {
             if target != id && !functions.contains_key(&target) {
                 pending.insert(target);
@@ -422,6 +425,7 @@ pub(crate) struct Binding {
     pub(crate) place: Place,
     pub(crate) ty: Type,
     pub(crate) ownership: Ownership,
+    pub(crate) inout_live: Option<SlotId>,
     /// Index into `FnLowerCtx::droppables` when this binding owns a droppable value.
     pub(crate) drop: Option<usize>,
 }
@@ -436,6 +440,7 @@ impl Binding {
             place,
             ty,
             ownership,
+            inout_live: None,
             origin: BorrowOrigin::Local,
             drop: None,
         }
@@ -445,7 +450,14 @@ impl Binding {
 /// A scope-owned value and the slot holding its runtime liveness flag.
 #[derive(Debug, Clone)]
 pub(crate) struct Droppable {
+    pub(crate) binding: Option<word_ast::NodeKey>,
+    pub(crate) fields: Vec<FieldDrop>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FieldDrop {
     pub(crate) action: Option<DropAction>,
+    pub(crate) path: Vec<String>,
     pub(crate) place: Place,
     pub(crate) ty: Type,
     pub(crate) flag: SlotId,
@@ -767,6 +779,14 @@ impl<'a> FnLowerCtx<'a> {
         let mut binding = binding;
         if borrowed && matches!(binding.place, Place::Ptr(_)) {
             binding.origin = BorrowOrigin::Parameter;
+        }
+        if p.ownership == Ownership::Inout
+            && self.exits.index.taken(&p.name)
+            && self.mod_ctx.drops.needs_drop(&p.ty)
+        {
+            let flag = self.alloc_slot(8, 8);
+            self.store_flag(flag, true);
+            binding.inout_live = Some(flag);
         }
         if droppable {
             binding.drop = Some(self.register_owned(

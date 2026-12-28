@@ -114,11 +114,11 @@ impl<'a> UnitCx<'_, 'a> {
         let diags: Vec<_> = report
             .diags
             .iter()
-            .map(|d| (d.code, d.span, d.message.clone(), d.hint))
+            .map(|d| (d.code, d.span, d.message.clone(), d.hint.clone()))
             .collect();
         let drops = report.effect_drops();
         for (code, span, message, hint) in diags {
-            self.emit_fn_diag(f, code, &span, message, None, hint.to_string());
+            self.emit_fn_diag(f, code, &span, message, None, hint);
         }
         let mut seen = BTreeSet::new();
         for (type_key, span) in drops {
@@ -225,10 +225,21 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn open_dispatch(&self, f: &FnDecl) -> bool {
+        f.body.is_empty()
+            && f.params.first().is_some_and(|p| p.ty.is_stored_fn())
+            && self
+                .program
+                .dispatch_tables
+                .get(&f.name)
+                .is_some_and(Vec::is_empty)
+    }
+
     pub(crate) fn place_bodies(&self) -> borrow::Placed {
         let root = self.cap_policy.crate_name.as_str();
         let stub = |f: &FnDecl| {
             f.is_extern_c
+                || self.open_dispatch(f)
                 || f.body.is_empty()
                     && !root.is_empty()
                     && !f.crate_name.is_empty()
@@ -296,7 +307,7 @@ impl<'a> UnitCx<'_, 'a> {
                 &span,
                 message,
                 Some("backing buffer live".to_string()),
-                "keep the buffer alive for as long as any slice of it is used".to_string(),
+                "keep each allocation live until its last access and pass distinct allocations when a parameter may be released".to_string(),
             );
         }
     }
@@ -433,6 +444,13 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if let Some(path) = field_path(expr) {
             match self.resolve_ssa_key_type(st, &path) {
+                Some(Type::Array(..)) => {
+                    if let Some(array) = self.array_snapshot(st, &path) {
+                        for name in ["ret", "v"] {
+                            subst.insert(crate::quantified::cells(name), LinExpr::var(&array));
+                        }
+                    }
+                }
                 Some(Type::Struct(sname)) => {
                     self.bind_struct_arg_subst(st, &path, "ret", &sname, &mut subst);
                     self.bind_struct_arg_subst(st, &path, "v", &sname, &mut subst);
@@ -549,7 +567,9 @@ impl<'a> UnitCx<'_, 'a> {
                 .map(|(k, v)| (k.clone(), LinExpr::var(v)))
                 .collect();
             for ens in &f.ensures {
-                if crate::content::trusted_clause(ens).is_some() {
+                if crate::content::trusted_clause(ens).is_some()
+                    || crate::iface::key_dependency(ens)
+                {
                     continue;
                 }
                 let mut old_paths = Vec::new();

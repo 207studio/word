@@ -13,6 +13,10 @@ fn compound_updates_and_pattern_branches_round_trip_without_repeating_calls() {
         "match next() { .Pair(x, y) if x > 1 => y, .Pair(a, b) => a, _ => 0 }",
         "match next() { .A(x) if accept(x) => x, .A(y) => y, _ => 0 }",
         "match next() { 1 | 2 if ready => 3, _ if other => 4, _ => 5 }",
+        "match pair { Pair { a: x, .. } => x }",
+        "match pair { (-10..0, y) => y, _ => 0 }",
+        "(pair.0)(x)",
+        "(handler.run)(x)",
     ] {
         let text = parser(source).parse_complete_expr().unwrap().to_source();
         for call in ["index()", "rhs()", "row()", "col()", "next()", "second()"] {
@@ -26,6 +30,21 @@ fn compound_updates_and_pattern_branches_round_trip_without_repeating_calls() {
             parser(&text).parse_complete_expr().unwrap().to_source(),
             text
         );
+    }
+}
+
+#[test]
+fn invalid_record_heads_are_diagnosed_and_loop_patterns_are_not_result_refinements() {
+    let invalid = parser("fn f() { let _ { a } = p; }")
+        .parse_program_raw()
+        .unwrap_err();
+    assert!(invalid.contains("expected a struct name"), "{invalid}");
+    for effects in ["", "eff {}"] {
+        parser(&format!(
+            "fn pick(n: i64) -> fn() -> i64 {effects} {{ while let 0..10 = n {{ break; }} ret g; }}"
+        ))
+        .parse_program_raw()
+        .unwrap();
     }
 }
 

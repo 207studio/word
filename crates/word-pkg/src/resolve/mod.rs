@@ -60,6 +60,23 @@ pub struct ResolvedCrate {
     pub source_files: Vec<(u32, PathBuf)>,
 }
 
+impl ResolvedCrate {
+    pub fn has_stored_functions(&self) -> bool {
+        self.resolved_program
+            .enums
+            .iter()
+            .any(|e| word_ast::ast::stored_family(&e.name))
+    }
+
+    fn composition_input(&self) -> &Program {
+        if self.has_stored_functions() {
+            &self.own_program
+        } else {
+            &self.resolved_program
+        }
+    }
+}
+
 /// Complete resolved workspace containing all crates, shared `SourceMap`, and dependency graph.
 #[derive(Debug, Clone)]
 pub struct ResolvedWorkspace {

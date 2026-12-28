@@ -19,6 +19,172 @@ fn verify(name: &str, source: &str, code: i32) -> String {
 }
 
 #[test]
+fn exchange_and_option_owners_run_without_leaks() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = Command::new(env!("CARGO_BIN_EXE_wordc"))
+        .args(["run", "--interp", "--leak-check", "--no-cache"])
+        .arg(root.join("examples/exchange_test.word"))
+        .arg("--std")
+        .arg(root.join("std/word-std"))
+        .output()
+        .unwrap();
+    let errors = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{errors}");
+    assert!(
+        errors.lines().any(|l| l == "live_heap_blocks=0"),
+        "{errors}"
+    );
+}
+
+#[test]
+fn exchange_and_option_contracts_preserve_values() {
+    verify(
+        "exchange",
+        r#"
+use std_core::*;
+
+struct Item { id: i64 }
+drop Item(self) {}
+
+struct Buffer { id: i64, ghost values: Seq<i64> = seq_empty() }
+
+fn exchange_contents(inout a: Buffer, inout b: Buffer) {
+    ghost a.values = seq_push(seq_empty(), 9);
+    ghost b.values = seq_push(seq_empty(), 5);
+    swap(a, b);
+    assert(seq_get(b.values, 0) == 9);
+    assert(seq_get(a.values, 0) == 5);
+}
+
+fn rotate(inout a: Item, inout b: Item, own next: Item) -> Item
+    ens same_value(ret, old(b))
+    ens same_value(b, old(a))
+    ens same_value(a, next)
+{
+    swap(a, b);
+    ret replace(a, next);
+}
+
+fn payload(x: i64, y: i64) -> i64 ens ret == x {
+    let o: Option<Item> = Option::Some(Item { id: x });
+    let some = o.is_some();
+    let absent = option_is_none(o);
+    assert(some && !absent);
+    let result = o.unwrap_or(Item { id: y });
+    ret result.id;
+}
+
+fn fallback(y: i64) -> i64 ens ret == y {
+    let o: Option<Item> = Option::None;
+    let none = o.is_none();
+    let present = option_is_some(o);
+    assert(none && !present);
+    let result = option_unwrap_or(o, Item { id: y });
+    ret result.id;
+}
+
+fn nested(x: i64, y: i64) -> i64 ens ret == x {
+    let inner: Option<i64> = Option::Some(x);
+    let outer: Option<Option<i64>> = Option::Some(inner);
+    let other: Option<i64> = Option::Some(y);
+    let picked = outer.unwrap_or(other);
+    ret picked.unwrap_or(y);
+}
+
+fn arrays(inout a: [i64; 2], inout b: [i64; 2], c: [i64; 2]) -> [i64; 2]
+    ens same_value(ret, old(b))
+    ens same_value(a, c)
+    ens same_value(b, old(a))
+{
+    swap(a, b);
+    ret replace(a, c);
+}
+
+fn array_option(x: [i64; 2], y: [i64; 2]) -> [i64; 2] {
+    let some: Option<[i64; 2]> = Option::Some(x);
+    ret some.unwrap_or(y);
+}
+
+fn main() -> i64 {
+    let a = 7;
+    let b = 4;
+    swap(a, b);
+    let previous = replace(a, 9);
+    assert(previous == 4 && a == 9 && b == 7);
+    ret 0;
+}
+"#,
+        0,
+    );
+}
+
+#[test]
+fn exchange_and_option_contracts_reject_wrong_results() {
+    let errors = verify(
+        "wrong_exchange",
+        r#"
+use std_core::*;
+
+fn wrong_return(inout x: i64, y: i64) -> i64 ens ret == y { ret replace(x, y); }
+fn wrong_write(inout x: i64, y: i64) ens x == old(x) { let prior = replace(x, y); }
+fn wrong_swap(inout x: i64, inout y: i64) ens x == old(x) { swap(x, y); }
+struct Item { id: i64 }
+drop Item(self) {}
+fn wrong_record(x: i64, y: i64) -> i64 ens ret == y {
+    let o: Option<Item> = Option::Some(Item { id: x });
+    let picked = o.unwrap_or(Item { id: y });
+    ret picked.id;
+}
+fn wrong_some(x: i64, y: i64) -> i64 ens ret == y {
+    let o: Option<i64> = Option::Some(x);
+    ret o.unwrap_or(y);
+}
+fn wrong_none(y: i64) -> i64 ens ret != y {
+    let o: Option<i64> = Option::None;
+    ret option_unwrap_or(o, y);
+}
+fn wrong_tag() -> bool ens ret {
+    let o: Option<i64> = Option::None;
+    ret o.is_some();
+}
+fn wrong_nested(x: i64, y: i64) -> i64 ens ret == y {
+    let inner: Option<i64> = Option::Some(x);
+    let outer: Option<Option<i64>> = Option::Some(inner);
+    let other: Option<i64> = Option::Some(y);
+    let picked = outer.unwrap_or(other);
+    ret picked.unwrap_or(y);
+}
+fn wrong_array(inout a: [i64; 2], inout b: [i64; 2]) ens same_value(a, old(a)) {
+    swap(a, b);
+}
+fn aliased(inout x: i64) { swap(x, x); }
+fn main() -> i64 { ret 0; }
+"#,
+        1,
+    );
+    for owner in [
+        "wrong_return",
+        "wrong_write",
+        "wrong_swap",
+        "wrong_record",
+        "wrong_some",
+        "wrong_none",
+        "wrong_tag",
+        "wrong_nested",
+        "wrong_array",
+    ] {
+        let function = format!("in fn `root__{owner}`");
+        assert!(
+            errors
+                .lines()
+                .any(|line| line.contains("E_POSTCOND_FAIL") && line.contains(&function)),
+            "{errors}"
+        );
+    }
+    assert!(errors.lines().any(|line| line.contains("E_ALIAS_CONFLICT") && line.contains("in fn `root__aliased`")), "{errors}");
+}
+
+#[test]
 fn methods_and_functions_share_collection_contents() {
     verify(
         "shared",

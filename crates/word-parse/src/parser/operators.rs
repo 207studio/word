@@ -310,7 +310,7 @@ impl Parser {
     }
 
     pub(super) fn has_control_postfix(&self) -> bool {
-        self.peek().kind == TokenKind::Question
+        matches!(self.peek().kind, TokenKind::Question | TokenKind::LParen)
             || (self.peek().kind == TokenKind::Dot
                 && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_))))
     }
@@ -387,6 +387,22 @@ impl Parser {
                         span,
                     };
                 }
+            } else if self.peek().kind == TokenKind::LParen {
+                let span = self.peek().span;
+                count += 1;
+                self.check_chain(count, "postfix expression", span)?;
+                self.enter_depth(span)?;
+                let args = self.parse_call_args();
+                self.leave_depth();
+                expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        receiver: Box::new(expr),
+                        method: INVOKE_METHOD.into(),
+                        args: args?,
+                        type_args: Vec::new(),
+                    },
+                    span,
+                };
             } else if self.peek().kind == TokenKind::Question {
                 self.start_node();
                 let span = self.advance().span;

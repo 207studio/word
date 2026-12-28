@@ -291,9 +291,21 @@ fn resources_moved_into_structs_are_consumed() {
 }
 
 #[test]
-fn partial_moves_are_rejected() {
+fn partial_moves_require_owned_structs_without_drop() {
+    ok(&buf(
+        "struct W { b: Buf } fn f(w: W) eff { mem } { let x = w.b }",
+    ));
+    ok(&buf("struct W { b: Buf } fn f(w: W) -> Buf { ret w.b }"));
     rejects(
-        &buf("struct W { b: Buf } fn f(w: W) eff { mem } { let x = w.b }"),
+        &buf("struct W { b: Buf, c: Buf } fn f(w: W) -> Buf { ret w.b }"),
+        "E_EFFECT_DENIED",
+    );
+    rejects(
+        &buf("struct W { b: Buf } fn f(w: W) eff { mem } { let x = w.b; let y = w.b }"),
+        "E_USE_AFTER_MOVE",
+    );
+    rejects(
+        &buf("struct W { b: Buf } drop W(self) eff { mem } {} fn f(w: W) eff { mem } { let x = w.b }"),
         "E_PARTIAL_MOVE",
     );
     rejects(
@@ -1357,4 +1369,84 @@ fn phase_b_lexer_loans_and_parameter_projections() {
     );
     rejects("struct P { n: i64 } fn proj(inout p: P) -> inout i64 { ret p.n } fn f() -> i64 ens ret == 0 { let p = P { n: 0 }; if true { let inout x = proj(p); x = 7; } ret p.n }","E_POSTCOND_FAIL");
     ok("fn f() { let a = 3; if true { let inout x = a; x = 8; } }");
+}
+
+#[test]
+fn projected_match_payloads_follow_their_owner() {
+    let driver = |body: &str| {
+        buf(&format!(
+            "enum Choice {{ Item(Buf), None }}
+        struct Holder {{ value: Choice, n: i64 }}
+        fn edit(inout b: Buf) {{ b.ptr = 1 }}
+        fn take(b: Buf) eff {{ mem }} {{}}
+        {body}"
+        ))
+    };
+    ok(&driver(
+        "fn read(view h: Holder) -> i64 {
+        let a = match h.value { Choice::Item(b) => peek(b), Choice::None => 0 }
+        match h.value { Choice::Item(b) => { ret b.ptr } Choice::None => { ret a } }
+    }",
+    ));
+    ok(&driver(
+        "fn read(h: Holder) -> i64 eff { mem } {
+        match h.value { Choice::Item(b) => { take(b) } Choice::None => {} }
+        ret h.n
+    }",
+    ));
+    for (body, code) in [
+        ("take(b)", "E_STACK_ESCAPE"),
+        ("let x = b", "E_STACK_ESCAPE"),
+        ("edit(b)", "E_VIEW_MUTATE"),
+        ("b.ptr = 1", "E_VIEW_MUTATE"),
+    ] {
+        rejects(
+            &driver(&format!(
+                "fn bad(view h: Holder) eff {{ mem }} {{
+            match h.value {{ Choice::Item(b) => {{ {body} }} Choice::None => {{}} }}
+        }}"
+            )),
+            code,
+        );
+    }
+    rejects(
+        &driver(
+            "fn bad(view h: Holder) -> Buf {
+        ret match h.value { Choice::Item(b) => b, Choice::None => make() }
+    }",
+        ),
+        "E_STACK_ESCAPE",
+    );
+    rejects(
+        &driver(
+            "fn bad(h: Holder) eff { mem } {
+        match h.value { Choice::Item(b) => {} Choice::None => {} }
+        match h.value { _ => {} }
+    }",
+        ),
+        "E_USE_AFTER_MOVE",
+    );
+}
+
+#[test]
+fn returning_an_owned_field_releases_only_its_siblings() {
+    let program = buf("struct Pair { first: Buf, second: Buf }
+        fn select(own pair: Pair) -> Buf eff { mem } { ret pair.first; }
+        fn use_pair() -> i64 eff { mem } {
+            let pair = Pair { first: Buf { ptr: mem.alloc(8) }, second: Buf { ptr: mem.alloc(8) } };
+            let old = pair.second.ptr;
+            let kept = select(pair);
+            ret peek(kept);
+        }");
+    ok(&program);
+    rejects(
+        &program.replace("peek(kept)", "mem.load_i64(old, 0)"),
+        "E_USE_AFTER_FREE",
+    );
+    rejects(
+        &program
+            .replace("pair.second.ptr", "pair.first.ptr")
+            .replace("ret peek(kept);", "mem.free(old, 8); ret 0;"),
+        "E_USE_AFTER_FREE",
+    );
 }

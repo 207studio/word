@@ -157,6 +157,7 @@ pub fn rename_vars_in_expr(expr: &Expr, map: &HashMap<String, String>) -> Expr {
                         arm_map.remove(b);
                     }
                     MatchArm {
+                        origin: a.origin,
                         inout: a.inout,
                         pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, map)),
                         binding: a.binding.clone(),
@@ -242,6 +243,7 @@ fn rename_block(
                             arm_map.remove(b);
                         }
                         MatchArm {
+                            origin: a.origin,
                             inout: a.inout,
                             pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
                             binding: a.binding.clone(),
@@ -310,6 +312,7 @@ fn rename_block(
                             arm_map.remove(b);
                         }
                         MatchArm {
+                            origin: a.origin,
                             inout: a.inout,
                             pattern: a.pattern.as_ref().map(|p| rename_vars_in_expr(p, &cur)),
                             binding: a.binding.clone(),

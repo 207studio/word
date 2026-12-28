@@ -1,0 +1,39 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn number(view doc: Document, view key: Slice<u8>) -> i64 eff { mem } {
+    let at = option_unwrap_or(std_json::get(doc, root(doc), key), -1);
+    ret option_unwrap_or(i64_value(doc, at), -1);
+}
+
+fn main() -> i64 eff { mem, io, clock, diverge } {
+    let buffer: [u8; 65536] = [0; 65536];
+    let limits = default_limits();
+    let rows = 0;
+    let ids = 0;
+    let total = 0;
+    let start = clock.now_ns();
+    while true {
+        let n = io.read_line(slice.from_array(buffer, 0, 65536));
+        if n <= 0 { break; }
+        let line = slice.from_array(buffer, 0, n);
+        match parse(line, limits) {
+            .Err(_) => { ret 1; }
+            .Ok(doc) => {
+                let id = number(doc, "id");
+                let ms = number(doc, "ms");
+                if id < 0 || ms < 0 { ret 2; }
+                ids = wrapping_add(ids, id);
+                total = wrapping_add(total, wrapping_mul(id, ms));
+                rows = wrapping_add(rows, 1);
+            }
+        }
+    }
+    let elapsed = wrapping_sub(clock.now_ns(), start);
+    io.println(rows);
+    io.println(ids);
+    io.println(total);
+    io.println(elapsed);
+    ret 0;
+}

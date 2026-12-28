@@ -491,9 +491,9 @@ fn builtin_ret(callee: &str) -> Option<BuiltinRet> {
         | "fmt.float_byte" | "io.print_i64" | "clock.now_ns" | "hw.in" | "hw.mmio_read64"
         | "hw.rdtsc" | "slice.len" | "slice.ptr" | "slice.load_i64" | "str.ptr" | "str.len"
         | "mem.alloc" | "mem.realloc" | "mem.load_i64" | "mem.load_u64" | "mem.size_of"
-        | "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "thread.join" | "os.argc"
-        | "os.env_len" | "os.exec_sh" | "os.syscall6" | "fs.read" | "fs.write" | "fs.close"
-        | "net.send" | "net.recv" | "net.close" => BuiltinRet::Fixed,
+        | "atomic.load" | "atomic.cas" | "atomic.fetch_add" | "thread.join" | "thread.wait"
+        | "os.argc" | "os.env_len" | "os.exec_sh" | "os.syscall6" | "fs.read" | "fs.write"
+        | "fs.close" | "net.send" | "net.recv" | "net.close" => BuiltinRet::Fixed,
         "slice.load_u8" | "mem.load_u8" => BuiltinRet::Fixed,
         "hw.out" | "hw.mmio_write64" | "slice.set" | "slice.store_u8" | "slice.store_i64"
         | "mem.free" | "mem.store_u8" | "mem.store_i64" | "mem.store_u64" | "mem.put"

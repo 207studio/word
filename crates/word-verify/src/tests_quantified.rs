@@ -17,6 +17,17 @@ fn rejects(src: &str) {
 }
 
 #[test]
+fn inferred_sequence_calls_preserve_the_snapshot() {
+    let src = "fn f(xs: [i64; 2]) {
+        ghost let snap = seq_view(xs);
+        assert(seq_len(snap) == 2);
+        assert(seq_get(snap, 1) == xs[1]);
+    }";
+    proves(src);
+    rejects(&src.replace("== xs[1]", "!= xs[1]"));
+}
+
+#[test]
 fn old_content_requires_entry_keys_and_keeps_quantifier_bindings() {
     use crate::{state::VerifyState, UnitCx};
     use std::collections::HashMap;

@@ -18,7 +18,7 @@ pub(super) fn string(value: &str) -> String {
     text
 }
 
-fn mode(ownership: Ownership) -> &'static str {
+pub(super) fn mode(ownership: Ownership) -> &'static str {
     match ownership {
         Ownership::Copy => "",
         Ownership::Own => "own ",
@@ -179,7 +179,11 @@ fn statement(stmt: &StmtKind) -> String {
             if *update {
                 return format!("ghost {name} = {}", value.to_source());
             }
-            format!("ghost let {name}: {} = {}", ty.display(), value.to_source())
+            format!(
+                "ghost {} = {}",
+                binding(name, Ownership::Copy, ty, &None),
+                value.to_source()
+            )
         }
         StmtKind::Let {
             name,

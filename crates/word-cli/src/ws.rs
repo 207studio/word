@@ -14,7 +14,7 @@ use word_codegen::{
     wasm::CodegenWasm,
     x64::CodegenX64,
 };
-use word_hash::{contract_hash, sha256_hex, CrateProofCache};
+use word_hash::{contract_hash, record::ProofSource, sha256_hex, CrateProofCache};
 use word_manifest::manifest::{CrateKind, TARGET_NAMES};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
@@ -440,7 +440,9 @@ pub fn build_dag_waves(selected: &[String], ws: &ResolvedWorkspace) -> Vec<Vec<S
 
 pub(crate) fn prepare_verification(ws: &mut ResolvedWorkspace) {
     for unit in ws.crates.values_mut() {
-        unit.own_program = ast::Program::default();
+        if !unit.has_stored_functions() {
+            unit.own_program = ast::Program::default();
+        }
     }
 }
 
@@ -455,13 +457,17 @@ fn verify_single_crate(
     cname: &str,
     target: &str,
     all_budgets: &BTreeMap<String, BTreeSet<String>>,
-    cache_dir: Option<&Path>,
+    layers: &ProofLayers,
     scheduler: &Scheduler,
 ) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
-    let use_cache = cache_dir.is_some();
-    let cache = CrateProofCache::new(cache_dir.unwrap_or_else(|| Path::new("")), cname);
+    let use_cache = layers.dir.is_some();
+    let cache = CrateProofCache::new(
+        layers.dir.as_deref().unwrap_or_else(|| Path::new("")),
+        cname,
+    )
+    .with_fallback(layers.fallback(std::slice::from_ref(&rc.name)));
 
     let mut policy = match &rc.allowed_effects {
         Some(allowed) => CrateCapPolicy::for_crate(&rc.name, allowed.clone()),
@@ -678,15 +684,64 @@ fn target_source_hashes(
         .collect()
 }
 
+#[derive(Default)]
+pub(crate) struct ProofLayers {
+    pub dir: Option<PathBuf>,
+    source: Option<ProofSource>,
+    eligible: BTreeSet<String>,
+}
+
+impl ProofLayers {
+    pub fn new(ws: &ResolvedWorkspace, enabled: bool, std_used: Option<&str>) -> Self {
+        let mut layers = Self {
+            dir: crate::single::cache_root(enabled),
+            ..Self::default()
+        };
+        let Some(root) = std_used.filter(|_| layers.dir.is_some()).map(Path::new) else {
+            return layers;
+        };
+        let Some(source) = ProofSource::open(root) else {
+            return layers;
+        };
+        let crates = root.join("crates");
+        for name in &ws.graph.topo_order {
+            let spec = &ws.graph.crates[name];
+            let Ok(dir) = fs::canonicalize(&spec.root_dir) else {
+                continue;
+            };
+            if dir.parent() == Some(crates.as_path())
+                && fs::canonicalize(&spec.manifest_path).is_ok_and(|p| p == dir.join("Word.toml"))
+                && spec.deps.iter().all(|dep| layers.eligible.contains(dep))
+                && ws.crates.get(name).is_some_and(|unit| {
+                    unit.source_files
+                        .iter()
+                        .all(|(_, path)| fs::canonicalize(path).is_ok_and(|p| p.starts_with(&dir)))
+                })
+            {
+                layers.eligible.insert(name.clone());
+            }
+        }
+        layers.source = Some(source);
+        layers
+    }
+
+    pub fn fallback(&self, names: &[String]) -> Option<&ProofSource> {
+        self.source
+            .as_ref()
+            .filter(|_| names.iter().all(|n| self.eligible.contains(n)))
+    }
+}
+
 pub fn verify_workspace_crates(
     ws: &ResolvedWorkspace,
     selected: &[String],
     target: &str,
     scheduler: &Scheduler,
     use_cache: bool,
+    std_used: Option<&str>,
 ) -> WorkspaceVerifySummary {
-    let cache = crate::single::cache_root(use_cache);
-    try_verify_workspace_crates(ws, selected, target, scheduler, cache.as_deref())
+    let layers = ProofLayers::new(ws, use_cache, std_used);
+    verify_with_layers(ws, selected, target, scheduler, &layers)
         .unwrap_or_else(verification_io_error)
 }
 
@@ -696,6 +751,20 @@ pub(crate) fn try_verify_workspace_crates(
     target: &str,
     scheduler: &Scheduler,
     cache_dir: Option<&Path>,
+) -> Result<WorkspaceVerifySummary, String> {
+    let layers = ProofLayers {
+        dir: cache_dir.map(Path::to_owned),
+        ..ProofLayers::default()
+    };
+    verify_with_layers(ws, selected, target, scheduler, &layers)
+}
+
+pub(crate) fn verify_with_layers(
+    ws: &ResolvedWorkspace,
+    selected: &[String],
+    target: &str,
+    scheduler: &Scheduler,
+    layers: &ProofLayers,
 ) -> Result<WorkspaceVerifySummary, String> {
     let t_total = Instant::now();
     let all_budgets = collect_all_budgets(ws);
@@ -707,7 +776,7 @@ pub(crate) fn try_verify_workspace_crates(
             .map(|name| ws.crates[name].verify_program.functions.len())
             .collect();
         for result in scheduler.batch(Phase::Crate, &weights, |i, worker| {
-            verify_single_crate(ws, &wave[i], target, &all_budgets, cache_dir, worker)
+            verify_single_crate(ws, &wave[i], target, &all_budgets, layers, worker)
         }) {
             let res = result?;
             by_name.insert(res.crate_name.clone(), res);
@@ -956,6 +1025,7 @@ fn cmd_ws_verify(args: &[String]) {
         &target,
         &Scheduler::new(jobs).with_proof(&proof),
         use_cache,
+        std_used.as_deref(),
     );
     release_verification(&mut ws);
     let total_us = t0.elapsed().as_micros();
@@ -1510,7 +1580,14 @@ fn cmd_ws_build(args: &[String]) {
             .filter(|c| needed_set.contains(*c))
             .cloned()
             .collect();
-        let summary = verify_workspace_crates(ws, &ordered_needed, target, &scheduler, use_cache);
+        let summary = verify_workspace_crates(
+            ws,
+            &ordered_needed,
+            target,
+            &scheduler,
+            use_cache,
+            loads[target].std_used.as_deref(),
+        );
         if !summary.is_ok() {
             if agent_fmt {
                 let crates_json: Vec<String> = summary

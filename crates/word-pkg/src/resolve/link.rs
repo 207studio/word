@@ -79,10 +79,12 @@ impl ResolvedWorkspace {
         }
 
         let mut merged = Program::default();
+        let mut resolve_stored = false;
 
         for cname in &closure {
             let rc = &self.crates[cname];
-            let mut prog = rc.resolved_program.clone();
+            resolve_stored |= rc.has_stored_functions();
+            let mut prog = rc.composition_input().clone();
             let is_target_bin = cname == &canonical_bin;
             let mangled_main = mangle(&rc.ident, "main");
 
@@ -107,11 +109,15 @@ impl ResolvedWorkspace {
             merged.ifaces.extend(prog.ifaces);
             merged.iface_impls.extend(prog.iface_impls);
             merged.functions.extend(prog.functions);
+            merged.dispatch_tables.extend(prog.dispatch_tables);
             merged.drops.extend(prog.drops);
             merged.extern_fns.extend(prog.extern_fns);
         }
 
         unify_foreign_symbols(&mut merged, &BTreeSet::new())?;
+        if resolve_stored {
+            super::format::resolve(&mut merged, &canonical_bin, &self.source_map)?;
+        }
         Ok(merged)
     }
 
@@ -139,6 +145,11 @@ impl ResolvedWorkspace {
 }
 
 pub(super) fn rename_fn_in_program(prog: &mut Program, old_name: &str, new_name: &str) {
+    for target in prog.dispatch_tables.values_mut().flatten() {
+        if target == old_name {
+            new_name.clone_into(target);
+        }
+    }
     for f in &mut prog.functions {
         if f.name == old_name {
             f.name = new_name.to_string();

@@ -17,7 +17,7 @@ impl Fragments {
     pub(crate) fn new(target: &str, proofs: &BTreeMap<String, String>, enabled: bool) -> Self {
         Self {
             target: target.into(),
-            root: enabled.then(record::root).flatten(),
+            root: crate::single::cache_root(enabled),
             proofs: if enabled {
                 proofs.clone()
             } else {

@@ -23,6 +23,59 @@ fn exact(prefix: &str, expr: &str, result: i64) {
 }
 
 #[test]
+fn a_single_continuing_arm_preserves_its_guard_after_independent_disjunctions() {
+    let params = (0..12).map(|i| format!("p{i}:i64")).collect::<Vec<_>>();
+    let facts: String = (0..12)
+        .map(|i| format!("req p{i} == 0 || p{i} == 1\n"))
+        .collect();
+    let source = format!(
+        "enum Step {{ Full(i64), End }}
+         fn step(inout x:i64) -> Step req x >= 0 ens x >= 0
+             ens ret == Step::End || x == old(x) - 1 {{
+             if x == 0 {{ ret Step::End; }}
+             x -= 1;
+             ret Step::Full(x);
+         }}
+         fn drain({}) {facts} {{
+             let x = 3;
+             while let Step::Full(v) = step(x) inv x >= 0 dec x {{ let a = v; }}
+         }}",
+        params.join(", ")
+    );
+    check(&source, None);
+    check(
+        &source.replace("let a = v;", "x += 1;"),
+        Some("E_LOOP_NO_PROGRESS"),
+    );
+}
+
+#[test]
+fn decreasing_state_on_the_continuing_match_arms() {
+    let source = "enum Step { Yield(i64), End }
+        struct Stream { remaining: i64 }
+        fn advance(inout s: Stream) -> Step
+            req s.remaining >= 0
+            ens s.remaining >= 0
+            ens ret == Step::End || s.remaining == old(s.remaining) - 1
+        {
+            if s.remaining == 0 { ret Step::End; }
+            s.remaining -= 1;
+            ret Step::Yield(s.remaining);
+        }
+        fn drain() {
+            let s = Stream { remaining: 8 };
+            while let Step::Yield(item) = advance(s) inv s.remaining >= 0 {
+                if item > 2 { continue; }
+            }
+        }";
+    check(source, None);
+    check(
+        &source.replace("if item > 2", "s.remaining = 8; if item > 2"),
+        Some("E_LOOP_NON_TOTAL"),
+    );
+}
+
+#[test]
 fn multiple_affine_translations() {
     let source = "fn f(a: bool, b: bool) { let i = 0; let x = 0; while i < 8 {
         if a { i += 1; x += 2; } else { if b { i += 2; x += 4; } else { i += 3; x += 6; } }

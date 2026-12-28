@@ -1,13 +1,103 @@
 use super::{collect_from_array_roots, content, holds_pointer, root_var, single_slot, Flow, Val};
+use crate::counts::Counter;
 use crate::prov::{
-    embed, flatten, is_exact, join_slot, portable, reindexed, single, write, Mask, Outside, Paths,
-    Slot, Source, ANY_INDEX, ZERO,
+    embed, flatten, is_exact, is_zero, join_slot, portable, reindexed, single, write, Mask, Origin,
+    Outside, Paths, Placement, Slot, Source, ANY_INDEX, ZERO,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 
+#[derive(Clone, Copy)]
+struct Argument<'a> {
+    index: usize,
+    path: &'a str,
+}
+
+impl Argument<'_> {
+    fn separate(self, other: Self) -> bool {
+        if self.index != other.index {
+            return true;
+        }
+        let field = |p: &str| p.starts_with('.') && !p.contains(['?', '[', '*']);
+        field(self.path)
+            && field(other.path)
+            && self
+                .path
+                .split('.')
+                .zip(other.path.split('.'))
+                .any(|(l, r)| l != r)
+    }
+}
+
 impl<'t, 'a> Flow<'t, 'a> {
+    fn released_arguments<'p>(
+        &mut self,
+        base: usize,
+        key: &str,
+        known: Option<&'p Placement>,
+        span: Span,
+    ) -> BTreeMap<Origin, Argument<'p>> {
+        let mut releases = BTreeMap::new();
+        if !self.cx.track {
+            return releases;
+        }
+        let mut record = |flow: &mut Self, arg: Argument<'p>, origins: Slot| {
+            for origin in origins.into_keys().filter(|o| *o != ZERO) {
+                if let Some(previous) = releases.insert(origin, arg).filter(|p| p.separate(arg)) {
+                    flow.alias_conflict(span, key, previous, arg);
+                }
+            }
+        };
+        if let Some(placement) = known {
+            for ((i, path), guards) in &placement.kills {
+                if guards.iter().any(|(g, test)| {
+                    let Some((_, v)) = self.st.vars.get(base + g).cloned() else {
+                        return false;
+                    };
+                    is_zero(&self.project(&v.prov, test, v.sweep))
+                }) {
+                    continue;
+                }
+                if let Some((_, v)) = self.st.vars.get(base + i).cloned() {
+                    let projected = self.project(&v.prov, path, v.sweep);
+                    record(self, Argument { index: *i, path }, flatten(&projected));
+                }
+            }
+        } else if let Some(indices) = self.cx.explicit.get(key) {
+            for i in indices {
+                if let Some((_, v)) = self.st.vars.get(base + i) {
+                    record(
+                        self,
+                        Argument {
+                            index: *i,
+                            path: "",
+                        },
+                        flatten(&v.prov),
+                    );
+                }
+            }
+        }
+        releases
+    }
+
+    fn alias_conflict(
+        &mut self,
+        span: Span,
+        key: &str,
+        release: Argument<'_>,
+        other: Argument<'_>,
+    ) {
+        self.diag(
+            span,
+            format!(
+                "`{key}` may release argument {}{} and access or release argument {}{} from the same allocation",
+                release.index + 1, release.path,
+                other.index + 1, other.path
+            ),
+        );
+    }
+
     pub(super) fn user_call(
         &mut self,
         e: &Expr,
@@ -23,6 +113,32 @@ impl<'t, 'a> Flow<'t, 'a> {
         let key = self.callee_key(callee);
         self.asked.insert(key.to_owned());
         let known = self.cx.placements.get(key).filter(|_| self.cx.track);
+        if let Some(placement) = known {
+            let inputs = self.st.vars[base..]
+                .iter()
+                .flat_map(|(_, v)| v.prov.values())
+                .map(Slot::len)
+                .sum::<usize>();
+            let outputs = placement
+                .rets
+                .values()
+                .chain(placement.exits.values())
+                .chain(placement.cells.values())
+                .map(BTreeMap::len)
+                .sum::<usize>();
+            let projections = placement.uses.len() + placement.kills.len() + placement.cells.len();
+            let cost = inputs
+                .saturating_mul(projections + 1)
+                .saturating_add(outputs);
+            if !self
+                .work
+                .charge(e.span, "call argument and result origins", cost)
+            {
+                self.st.vars.truncate(base);
+                return (Vec::new(), Paths::new());
+            }
+        }
+        let releases = self.released_arguments(base, key, known, e.span);
         if let Some(freed) = self.cx.frees.get(key).filter(|_| known.is_none()) {
             for i in freed {
                 if let Some((_, v)) = self.st.vars.get(base + i) {
@@ -56,6 +172,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                         )
                     });
                     for o in slot.keys() {
+                        let arg = Argument { index: *i, path };
+                        if let Some(&release) = releases.get(o).filter(|p| p.separate(arg)) {
+                            self.alias_conflict(e.span, key, release, arg);
+                        }
                         if let Some((p, q)) = self.ids.entry(*o) {
                             self.out.uses.insert((p, portable(q)));
                         }
@@ -291,6 +411,19 @@ impl<'t, 'a> Flow<'t, 'a> {
         let none = Rc::new(Val::default());
         let val = |i: usize| vals.get(i).unwrap_or(&none).clone();
         let first = val(0);
+        if let Some(transform) = IntegerTransform::from_name(callee) {
+            let mut value = Val::of(Some(transform.result(first.ty.clone())));
+            let mut origins = Slot::new();
+            for arg in &vals {
+                join_slot(&mut origins, &arg.scalar());
+                value.sweep |= arg.sweep;
+                value.counted |= arg.counted;
+            }
+            if !origins.is_empty() {
+                value.prov = single_slot(origins);
+            }
+            return value;
+        }
         let pointers: &[usize] = match callee {
             "mem.free" | "mem.alloc" | "mem.try_alloc" | "mem.realloc" | "mem.size_of" => &[],
             "mem.move_bytes" => &[0, 2],
@@ -421,15 +554,28 @@ impl<'t, 'a> Flow<'t, 'a> {
                 out
             }
             "mem.put" | "mem.store_i64" | "mem.store_u64" | "atomic.store" => {
+                let offset = if callee == "mem.put" {
+                    Counter::Unknown
+                } else {
+                    val(1).counter
+                };
+                self.counter_write(&first, offset);
                 self.store(&first, args.get(1), &val(2));
                 Val::default()
             }
             "mem.move_bytes" => {
+                self.counter_write(&first, Counter::Unknown);
                 self.copy_cells(&first, &val(2));
                 Val::default()
             }
             "atomic.fetch_add" | "atomic.cas" => Val {
                 counted: true,
+                counter: if callee == "atomic.fetch_add" {
+                    self.counter_change(&first, val(1).counter, val(2).counter, e.span)
+                } else {
+                    self.counter_write(&first, val(1).counter);
+                    Counter::Unknown
+                },
                 ty: Some(Type::I64),
                 ..Val::default()
             },

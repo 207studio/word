@@ -147,6 +147,27 @@ fn call(view x: Row<i64>) -> i64 { ret read(x); }
 }
 
 #[test]
+fn copy_reads_agree_in_direct_and_indirect_view_arguments() {
+    let source = r#"pub struct Row<T> { first: T, second: T }
+model items: Seq<T> = seq_push(seq_empty(), first)
+impl<T: Copy> Row<T> {
+    pub fn get(view self, i: i64) -> T { ret self.first; }
+    pub fn at(view self, i: i64) -> view T { ret self.second; }
+}
+fn read(view n: i64) -> i64 { ret n; }
+fn main() -> i64 eff { io } {
+    let r = Row { first: 4, second: 9 };
+    let f: fn(view i64) -> i64 = read;
+    io.println(r[0]);
+    io.println(read(r[0]));
+    io.println(f(r[0]));
+    ret 0;
+}
+"#;
+    assert_eq!(check(source, "run", 0).0, b"4\n4\n4\n");
+}
+
+#[test]
 fn unrelated_vec_with_matching_methods_is_not_indexable() {
     let source = r#"struct Vec<T> { x: T }
 impl<T> Vec<T> {
@@ -299,4 +320,127 @@ fn main() -> i64 eff { io, mem } {
 }
 "#;
     assert_eq!(check(source, "run", 0).0, b"8\n3\n");
+}
+
+#[test]
+fn nested_indices_evaluate_once_from_left_to_right() {
+    let source = r#"use std_collections::*;
+fn mark(n: i64) -> i64 ens ret == 0 eff { io } {
+    io.println(n);
+    ret 0;
+}
+fn main() -> i64 eff { mem, io } {
+    let g: Vec<Vec<i64>> = vec_new();
+    let row: Vec<i64> = vec_new();
+    row.push(6);
+    g.push(row);
+    g[mark(1)][mark(2)] = mark(3);
+    g[mark(4)][mark(5)] += 1;
+    assert(g[0][0] == 1);
+    io.println(g[mark(6)][mark(7)]);
+    ret 0;
+}
+"#;
+    assert_eq!(check(source, "run", 0).0, b"1\n2\n3\n4\n5\n6\n7\n1\n");
+}
+
+#[test]
+fn nested_access_requires_live_disjoint_bounds_and_ownership() {
+    let source = r#"
+use std_core::*;
+use std_collections::*;
+
+fn invalid_cell(view g: Vec<Vec<i64>>) req g.len > 0 {
+    assert(g[0][0] == 1);
+}
+fn changed_cell() eff { mem } {
+    let row: Vec<i64> = vec_new();
+    row.push(3);
+    let g: Vec<Vec<i64>> = vec_new();
+    g.push(row);
+    g[0][0] = 4;
+    assert(g[0][0] == 3);
+}
+fn missing_outer(view g: Vec<Vec<i64>>, i: i64) -> i64 eff { mem } {
+    ret g[i][0];
+}
+fn missing_inner(inout g: Vec<Vec<i64>>, i: i64{0..g.len}, j: i64) eff { mem } {
+    g[i][j] = 1;
+}
+fn wrong_row(view g: Vec<Vec<i64>>) -> i64 req g.len >= 2 eff { mem } {
+    if g[0].len() > 0 { ret g[1][0]; }
+    ret 0;
+}
+fn stale(inout g: Vec<Vec<i64>>) req g.len > 0 eff { mem } {
+    if g[0].len() > 0 {
+        g[0].clear();
+        g[0][0] = 7;
+    }
+}
+fn readonly(view g: Vec<Vec<i64>>) req g.len > 0 eff { mem } {
+    if g[0].len() > 0 { g[0][0] = 1; }
+}
+fn held(inout g: Vec<Vec<i64>>) -> i64 req g.len > 0 eff { mem } {
+    let view r = g.at(0);
+    g[0].clear();
+    ret r.len();
+}
+fn overflow(inout g: Vec<Vec<i64>>) req g.len > 0 eff { mem } {
+    if g[0].len() > 0 { g[0][0] += 1; }
+}
+fn resize(inout g: Vec<Vec<i64>>) -> i64 eff { mem } {
+    g.clear();
+    ret 0;
+}
+fn overlap(inout g: Vec<Vec<i64>>) req g.len > 0 eff { mem } {
+    if g[0].len() > 0 { g[0][0] = resize(g); }
+}
+fn empty_both(inout a: Vec<i64>, inout b: Vec<i64>) eff { mem } {
+    a.clear();
+    b.clear();
+}
+fn parallel_rows(inout g: Vec<Vec<i64>>) req g.len >= 2 eff { mem } {
+    empty_both(g.at_mut(0), g.at_mut(1));
+}
+fn shortened() eff { mem } {
+    let row: Vec<i64> = vec_new();
+    row.push(7);
+    let rows: Vec<Vec<i64>> = vec_new();
+    rows.push(row);
+    let previous = replace(rows.at_mut(0), vec_new::<i64>());
+    let bad = rows[0][0];
+}
+fn stale_flag() eff { mem } {
+    let row: Vec<bool> = vec_new();
+    row.push(false);
+    let bits: Vec<Vec<bool>> = vec_new();
+    bits.push(row);
+    let previous = replace(bits.at_mut(0).at_mut(0), true);
+    assert(bits[0][0] == false);
+}
+fn main() -> i64 { ret 0; }
+"#;
+    let errors = check(source, "verify", 1).1;
+    for (name, code) in [
+        ("invalid_cell", "E_CONTRACT_UNDECIDABLE"),
+        ("changed_cell", "E_ASSERT_FAIL"),
+        ("missing_outer", "E_PRECOND_FAIL"),
+        ("missing_inner", "E_PRECOND_FAIL"),
+        ("wrong_row", "E_PRECOND_FAIL"),
+        ("stale", "E_PRECOND_FAIL"),
+        ("readonly", "E_VIEW_MUTATE"),
+        ("held", "E_ALIAS_CONFLICT"),
+        ("overflow", "E_INT_OVERFLOW"),
+        ("overlap", "E_ALIAS_CONFLICT"),
+        ("parallel_rows", "E_ALIAS_CONFLICT"),
+        ("shortened", "E_PRECOND_FAIL"),
+        ("stale_flag", "E_ASSERT_FAIL"),
+    ] {
+        assert!(
+            errors
+                .lines()
+                .any(|line| line.contains(&format!("in fn `root__{name}`")) && line.contains(code)),
+            "{name}: {errors}"
+        );
+    }
 }

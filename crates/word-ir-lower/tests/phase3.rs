@@ -1002,3 +1002,20 @@ fn array_constants_copy_into_writable_values() {
         fn main() -> i64 { ret update(LUT) + LUT[0]; }";
     assert_eq!(run(src).0, 42);
 }
+
+#[test]
+fn thread_wait_reuses_the_joined_value_until_consumption() {
+    let source = "fn id(v: i64) -> i64 { ret v; }
+        fn main() -> i64 eff { thread, mem, io } {
+            let h = thread.spawn(id, -1234567890123);
+            io.println(thread.wait(h));
+            io.println(thread.wait(h));
+            ret thread.join(h);
+        }";
+    let value = -1234567890123;
+    assert_eq!(run(source), (value, vec![value, value]));
+    assert_eq!(
+        interpret_entry(&verified(source)).unwrap().live_heap_blocks,
+        0
+    );
+}

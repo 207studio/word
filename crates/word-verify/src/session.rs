@@ -5,9 +5,13 @@ pub(crate) struct UnitCx<'s, 'p> {
     pub(crate) runtime_checks: word_hir::RuntimeChecks,
     pub(crate) frozen: &'s Frozen<'p>,
     pub(crate) fresh_queries: std::rc::Rc<std::cell::Cell<usize>>,
+    pub(crate) work: std::rc::Rc<borrow::budget::Budget>,
+    pub(crate) work_span: Span,
     pub(crate) used_z3: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) accepted_plans: Vec<String>,
     pub(crate) discovery: crate::loop_plan::Discovery,
+    pub(crate) written_first: bool,
+    pub(crate) deferred_discovery: bool,
     pub(crate) rejected: BTreeSet<usize>,
     pub(crate) facts: hir_view::FnFacts<'s>,
     pub(crate) fallbacks: usize,
@@ -39,9 +43,13 @@ impl<'s, 'p> UnitCx<'s, 'p> {
             frozen,
             runtime_checks: Default::default(),
             fresh_queries: Default::default(),
+            work: std::rc::Rc::new(borrow::budget::Budget::new(crate::budget::PROOF_LIMITS)),
+            work_span: Span::new(1, 1),
             used_z3: Default::default(),
             accepted_plans: Vec::new(),
             discovery: Default::default(),
+            written_first: false,
+            deferred_discovery: false,
             rejected: BTreeSet::new(),
             facts: hir_view::FnFacts::default(),
             fallbacks: 0,
@@ -70,6 +78,61 @@ impl Verifier<'_> {
         self.preparation_diags = self.frozen.prepare_constants();
         self.frozen.param_writes = UnitCx::new(&self.frozen).compute_param_writes();
         self.frozen.placed = UnitCx::new(&self.frozen).place_bodies();
+        let mut cx = UnitCx::new(&self.frozen);
+        for (f, _) in self.frozen.items.functions() {
+            if let Some(stop) = self
+                .frozen
+                .placed
+                .reports
+                .get(&fn_canonical_key(f))
+                .and_then(|r| r.exhausted)
+            {
+                cx.report_limit(f, stop);
+            }
+        }
+        self.preparation_diags.extend(cx.diagnostics);
+        self.frozen.refine_releases();
         self.prepared = true;
+    }
+}
+
+impl Frozen<'_> {
+    fn refine_releases(&mut self) {
+        use crate::borrow::prov::CountedOwner;
+
+        for f in &self.program.functions {
+            let key = fn_canonical_key(f);
+            let Some(freed) = self.fn_frees_params.get_mut(&key).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(effect) = self.placed.placements.get(&key) else {
+                continue;
+            };
+            let summary = &self.view.program.summaries.by_key[&key];
+            if summary.in_recursive_scc {
+                continue;
+            }
+            for (i, p) in f.params.iter().enumerate() {
+                if !freed.contains(&i)
+                    || !matches!(p.ownership, Ownership::View | Ownership::Inout)
+                    || !self.drop_info.needs_drop(&p.ty)
+                    || summary.opaque_inputs.contains(&i)
+                {
+                    continue;
+                }
+                match effect.counted_owner(i) {
+                    Some(CountedOwner::Preserved) if !summary.explicit_frees.contains(&i) => {
+                        freed.remove(&i);
+                    }
+                    Some(CountedOwner::Replaced) if p.ownership == Ownership::Inout => {
+                        self.fn_replaces_params
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(i);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

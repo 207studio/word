@@ -12,7 +12,13 @@ use crate::pipeline::{self, ArtifactKind, CheckedUnit, Roots};
 
 pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
     match arg {
-        "--solver=z3" => options.enable_z3(),
+        "--solver=z3" => {
+            let first = options.solver_stats().is_none();
+            options.enable_z3();
+            if first && options.solver_identity().is_none() {
+                eprintln!("warning[W_SOLVER_UNAVAILABLE]: --solver=z3 requested but the version of z3 could not be determined. Check that z3 is installed and on PATH.");
+            }
+        }
         "--runtime-checks" => options.runtime_checks = true,
         _ => return false,
     }

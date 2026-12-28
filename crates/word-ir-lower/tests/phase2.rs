@@ -289,9 +289,16 @@ fn unbound_payload_and_wildcard_drop_at_arm_end() {
                }
                io.println(9);
            }
-           fn main() -> i64 eff { io } { f(E::One(mk(1))); f(E::Two(mk(2))); ret 0; }"#,
+           fn g() eff { io } {
+               match E::Two(mk(3)) {
+                   E::One => { io.println(40); }
+                   _ => { io.println(42); }
+               }
+               io.println(9);
+           }
+           fn main() -> i64 eff { io } { f(E::One(mk(1))); f(E::Two(mk(2))); g(); ret 0; }"#,
     );
-    assert_eq!(t, [40, 1, 9, 41, 2, 9]);
+    assert_eq!(t, [40, 1, 9, 41, 9, 2, 42, 3, 9]);
 }
 
 #[test]
@@ -784,7 +791,7 @@ fn internal_call_to_export_passes_view_scalars_by_address() {
 
 #[test]
 fn moving_out_of_owners_and_borrows_fails_closed() {
-    let prefix = "struct T { id: i64 } drop T(self) { } struct W { t: T }\n";
+    let prefix = "struct T { id: i64 } drop T(self) { } struct W { t: T } drop W(self) {}\n";
     let cases = [
         "fn take(t: T) { } fn main() -> i64 { let w = W { t: T { id: 1 } }; take(w.t); ret 0; }",
         "fn steal(view t: T) -> T { ret t; } fn main() -> i64 { ret 0; }",
@@ -1193,4 +1200,101 @@ fn inout_payload_replacement_drops_each_owner_once() {
     );
     assert_eq!(result, 0);
     assert_eq!(drops, [1, 9, 3, 4]);
+}
+
+#[test]
+fn field_drop_flags_follow_control_flow_and_nested_replacements() {
+    let (_, t) = traced(
+        r#"
+        struct Pair { a: T, b: T }
+        struct W { p: Pair, c: T }
+        fn pair(a: i64, b: i64) -> Pair { ret Pair { a: mk(a), b: mk(b) } }
+        fn take(x: T) eff { io } {}
+        fn run(c: bool, early: bool) -> T eff { io } {
+            let w = W { p: pair(1, 2), c: mk(3) };
+            if c { take(w.p.a); }
+            if early { ret w.p.b; }
+            w.p.a = mk(4);
+            let b = w.p.b;
+            w.p = pair(5, 6);
+            w = W { p: pair(7, 8), c: b };
+            ret w.p.a;
+        }
+        fn main() -> i64 eff { io } {
+            take(run(true, true));
+            take(run(false, true));
+            take(run(true, false));
+            take(run(false, false));
+            ret 0;
+        }
+    "#,
+    );
+    assert_eq!(
+        t,
+        [1, 3, 2, 1, 3, 2, 1, 4, 5, 6, 3, 8, 2, 7, 1, 4, 5, 6, 3, 8, 2, 7]
+    );
+}
+
+#[test]
+fn field_moves_in_loops_and_temporary_receivers_drop_each_value_once() {
+    let (_, t) = traced(
+        r#"
+        struct Pair { a: T, b: T }
+        fn pair() -> Pair { io.println(0); ret Pair { a: mk(1), b: mk(2) }; }
+        fn take(own t: T) eff { io } {}
+        fn main() -> i64 eff { io } {
+            let p = pair();
+            let i = 0;
+            while i < 2 {
+                let b = p.b;
+                i = i + 1;
+                p.b = mk(2 + i);
+                if i == 1 { continue; }
+            }
+            take(pair().b);
+            let a = pair().a;
+            p.a = p.a;
+            ret a.id;
+        }
+    "#,
+    );
+    assert_eq!(t, [0, 2, 3, 0, 1, 2, 0, 2, 1, 1, 4]);
+}
+
+#[test]
+fn view_owned_and_inout_field_matches_have_distinct_drop_behavior() {
+    let (r, t) = traced(
+        r#"
+        enum M { Some(T), Empty }
+        struct W { m: M, other: T }
+        fn read(view w: W) -> i64 {
+            match w.m { M::Some(x) => { ret x.id; } M::Empty => { ret 0; } }
+        }
+        fn main() -> i64 eff { io } {
+            let w = W { m: M::Some(mk(1)), other: mk(2) };
+            let first = read(w);
+            match inout w.m { M::Some(x) => { x = mk(3); } M::Empty => {} }
+            let second = read(w);
+            match w.m { M::Some(x) => { io.println(4); } M::Empty => {} }
+            ret first + second;
+        }
+    "#,
+    );
+    assert_eq!((r, t), (4, vec![1, 4, 3, 2]));
+}
+
+#[test]
+fn lowering_rejects_reuse_of_a_moved_field_or_parent() {
+    for reuse in ["let second = w.a;", "let second = w;", "let id = w.a.id;"] {
+        let error = lower_err(&format!(
+            "{TRACED} struct W {{ a: T, b: T }}
+            fn main() -> i64 eff {{ io }} {{
+                let w = W {{ a: mk(1), b: mk(2) }};
+                let first = w.a;
+                {reuse}
+                ret 0;
+            }}"
+        ));
+        assert!(error.contains("E_USE_AFTER_MOVE"), "{error}");
+    }
 }

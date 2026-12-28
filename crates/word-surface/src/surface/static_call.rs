@@ -194,6 +194,7 @@ pub fn resolve_with_static_calls(
     lowering: Box<dyn StaticCallLowering>,
 ) -> Result<(), (Option<Span>, String)> {
     let sites = scan(program, None).map_err(|e| (None, e))?;
+    super::stored::promote(program, &sites.storage).map_err(|e| (None, e))?;
     let mut resolver = SurfaceResolver::new(program);
     let mut names = collect_ident_names_items(program);
     for f in &program.functions {
@@ -228,6 +229,7 @@ pub fn resolve_with_static_calls(
     program
         .functions
         .extend(calls.helpers.into_inner().into_values());
+    sites.declare(program);
     crate::defaults::prepare(program).map_err(|e| (None, e))?;
     if !sites.has_try {
         desugar(program, &[]).map_err(|e| (None, e))?;

@@ -1,5 +1,5 @@
 pub use crate::spec_read::SpecRead;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +79,8 @@ pub fn is_proof_collection_call(name: &str) -> bool {
                 | "map_update_at"
                 | "trusted_model"
                 | "same_value"
+                | "same_key"
+                | "key_determined"
                 | "perm"
         )
 }
@@ -101,8 +103,94 @@ pub fn unpack_arity(name: &str) -> Option<usize> {
     (n >= 2 && name == format!("__word_unpack{n}_{id}")).then_some(n)
 }
 
+pub const INVOKE_METHOD: &str = "$invoke";
+pub const DISPATCH_PREFIX: &str = "$dispatch";
+
+pub fn stored_family(name: &str) -> bool {
+    name.rsplit("::")
+        .next()
+        .is_some_and(|base| base.starts_with("$fn"))
+}
+
 impl Type {
+    pub fn stored_fn(inputs: &[(Ownership, Type)], result: Type, mut effects: Vec<String>) -> Self {
+        effects.sort();
+        effects.dedup();
+        let modes: String = inputs
+            .iter()
+            .map(|(mode, _)| match mode {
+                Ownership::Copy => 'c',
+                Ownership::Own => 'o',
+                Ownership::View => 'v',
+                Ownership::Inout => 'i',
+            })
+            .collect();
+        Type::Generic {
+            name: format!("$fn{modes}${}", effects.join("$")),
+            args: inputs
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .chain([result])
+                .collect(),
+        }
+    }
+
+    pub fn is_stored_fn(&self) -> bool {
+        matches!(self, Type::Generic { name, .. } | Type::Enum(name) if stored_family(name))
+    }
+
+    pub fn stored_signature(&self) -> Option<CallableBound> {
+        let Type::Generic { name, args } = self else {
+            return None;
+        };
+        let (modes, effects) = name
+            .rsplit("::")
+            .next()?
+            .strip_prefix("$fn")?
+            .split_once('$')?;
+        let (result, inputs) = args.split_last()?;
+        if inputs.len() != modes.len() {
+            return None;
+        }
+        let inputs = inputs
+            .iter()
+            .zip(modes.bytes())
+            .map(|(ty, mode)| {
+                let ownership = match mode {
+                    b'c' => Ownership::Copy,
+                    b'o' => Ownership::Own,
+                    b'v' => Ownership::View,
+                    b'i' => Ownership::Inout,
+                    _ => return None,
+                };
+                Some(CallableParam {
+                    ownership,
+                    ty: ty.clone(),
+                    refinement: None,
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(CallableBound {
+            kind: CallableKind::Fn,
+            inputs,
+            result: CallableResult {
+                ty: result.clone(),
+                refinement: None,
+            },
+            allowed_effects: effects
+                .split('$')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            span: Span::new(0, 0),
+        })
+    }
+
     pub fn display(&self) -> String {
+        self.display_before_effects(false)
+    }
+
+    fn display_before_effects(&self, followed_by_effects: bool) -> String {
         match self {
             Type::I64 => "i64".to_string(),
             Type::U8 => "u8".to_string(),
@@ -113,6 +201,24 @@ impl Type {
             Type::Slice(elem) => format!("Slice<{}>", elem.display()),
             Type::Struct(name) | Type::Enum(name) => name.clone(),
             Type::Resource { name, state } => format!("{}@{}", name, state),
+            Type::Generic { .. } if self.is_stored_fn() => {
+                let sig = self.stored_signature().unwrap();
+                let params = sig
+                    .inputs
+                    .iter()
+                    .map(|p| format!("{}{}", source::mode(p.ownership), p.ty.display()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let explicit = followed_by_effects || !sig.allowed_effects.is_empty();
+                let result = sig.result.ty.display_before_effects(explicit);
+                let mut text = format!("fn({params}) -> {result}");
+                if !sig.allowed_effects.is_empty() {
+                    text.push_str(&format!(" eff {{ {} }}", sig.allowed_effects.join(", ")));
+                } else if explicit {
+                    text.push_str(" eff {}");
+                }
+                text
+            }
             Type::Generic { name, args } if tuple_arity(name) == Some(args.len()) => {
                 format!("({})", display_list(args))
             }
@@ -305,6 +411,34 @@ impl BuiltinResource {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IntegerTransform {
+    Binary,
+    Signed,
+    Unsigned,
+}
+
+impl IntegerTransform {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "min" | "max" | "sat_sub" => {
+                Some(Self::Binary)
+            }
+            "bits_u64_to_i64" | "bits.popcount" | "bits.clz" | "bits.ctz" => Some(Self::Signed),
+            "bits_i64_to_u64" => Some(Self::Unsigned),
+            _ => None,
+        }
+    }
+
+    pub fn result(self, operand: Option<Type>) -> Type {
+        match self {
+            Self::Binary => operand.unwrap_or(Type::I64),
+            Self::Signed => Type::I64,
+            Self::Unsigned => Type::U64,
+        }
+    }
+}
+
 pub fn is_builtin_os_resource(name: &str) -> bool {
     BuiltinResource::from_name(name).is_some()
 }
@@ -318,7 +452,7 @@ pub fn is_builtin_os_result_enum(name: &str) -> bool {
 pub fn synchronization_effects(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "thread.spawn" => &["thread", "mem"],
-        "thread.join" => &["thread"],
+        "thread.join" | "thread.wait" => &["thread"],
         "sync.wait" => &["mem", "sync", "raw_mem", "diverge"],
         "sync.wake_one" => &["mem", "sync", "raw_mem"],
         n if n.starts_with("atomic.") => &["sync", "raw_mem"],
@@ -630,6 +764,18 @@ pub struct CallableBound {
     pub span: Span,
 }
 
+impl CallableBound {
+    pub fn permits_effect(&self, effect: &str) -> bool {
+        self.allowed_effects.iter().any(|allowed| {
+            effect == allowed
+                || matches!(
+                    (effect, allowed.as_str()),
+                    ("io", "io.out") | ("io.out", "io")
+                )
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ClosureParam {
     pub name: String,
@@ -757,6 +903,7 @@ pub struct Program {
     pub ifaces: Vec<IfaceDecl>,
     pub iface_impls: Vec<IfaceImplDecl>,
     pub functions: Vec<FnDecl>,
+    pub dispatch_tables: BTreeMap<String, Vec<String>>,
     pub drops: Vec<DropDecl>,
     pub extern_fns: Vec<ExternFnDecl>,
 }
@@ -1144,12 +1291,65 @@ pub struct TryExpansion {
     pub origin: Span,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ArmOrigin {
+    #[default]
+    Written,
+    Alternative,
+    Implicit,
+}
+
 #[derive(Debug, Clone)]
 pub struct MatchArm {
+    pub origin: ArmOrigin,
     pub inout: bool,
     pub pattern: Option<Expr>,   // None = wildcard `_`
     pub binding: Option<String>, // e.g. `Event::Delta(s) => ...` binds `s`
     pub body: Vec<Stmt>,
+}
+
+pub const PATTERN_GUARD: &str = "__word_guard";
+
+impl MatchArm {
+    pub fn needs_pattern_compilation(&self) -> bool {
+        let Some(pat) = &self.pattern else {
+            return false;
+        };
+        match &pat.kind {
+            ExprKind::StructLit { .. } => true,
+            ExprKind::EnumVariant {
+                payload: Some(arg), ..
+            } => match &arg.kind {
+                ExprKind::Var(_) => false,
+                ExprKind::StructLit { name, fields, .. } if tuple_arity(name).is_some() => fields
+                    .iter()
+                    .any(|(_, e)| !matches!(e.kind, ExprKind::Var(_))),
+                _ => true,
+            },
+            _ => pat.range_spec().is_some(),
+        }
+    }
+}
+
+impl Expr {
+    pub fn pattern_bindings(&self) -> Vec<(&str, Span)> {
+        let mut names = Vec::new();
+        if matches!(self.kind, ExprKind::Var(_)) {
+            return names;
+        }
+        let mut pending = vec![self];
+        while let Some(e) = pending.pop() {
+            match &e.kind {
+                ExprKind::EnumVariant { payload, .. } => pending.extend(payload.as_deref()),
+                ExprKind::StructLit { fields, .. } => {
+                    pending.extend(fields.iter().rev().map(|(_, e)| e))
+                }
+                ExprKind::Var(name) if name != "_" => names.push((name.as_str(), e.span)),
+                _ => {}
+            }
+        }
+        names
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1375,11 +1575,15 @@ impl Expr {
 
     pub fn to_source(&self) -> String {
         if let Some(spec) = self.range_spec() {
+            let bound = |e: &Expr| {
+                e.pattern_integer()
+                    .map_or_else(|| e.to_source(), |n| n.to_string())
+            };
             return format!(
                 "{}..{}{}",
-                spec.lower.to_source(),
+                bound(spec.lower),
                 if spec.upper_closed { "=" } else { "" },
-                spec.upper.to_source()
+                bound(spec.upper)
             );
         }
         match &self.kind {
@@ -1441,6 +1645,15 @@ impl Expr {
                 type_args,
             } => {
                 let a: Vec<String> = args.iter().map(|x| x.to_source()).collect();
+                if method == INVOKE_METHOD {
+                    if matches!(
+                        receiver.kind,
+                        ExprKind::FieldAccess(..) | ExprKind::Var(_) | ExprKind::Closure(_)
+                    ) {
+                        return format!("({})({})", receiver.to_source(), a.join(", "));
+                    }
+                    return format!("{}({})", receiver.to_source(), a.join(", "));
+                }
                 format!(
                     "{}.{}{}({})",
                     receiver.to_source(),
@@ -1480,7 +1693,13 @@ impl Expr {
                 }
                 let fs: Vec<String> = fields
                     .iter()
-                    .map(|(k, v)| format!("{}: {}", k, v.to_source()))
+                    .map(|(k, v)| {
+                        if k == ".." {
+                            k.clone()
+                        } else {
+                            format!("{}: {}", k, v.to_source())
+                        }
+                    })
                     .collect();
                 format!("{}{} {{ {} }}", name, turbofish(type_args), fs.join(", "))
             }

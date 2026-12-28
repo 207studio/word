@@ -141,9 +141,12 @@ impl<'a> Source<'a> {
                 | TokenKind::Const
                 | TokenKind::Struct
                 | TokenKind::Enum
-                | TokenKind::Fn
                 | TokenKind::Type
                 | TokenKind::Resource => true,
+                TokenKind::Fn => matches!(
+                    self.tokens.get(i + 1).map(|t| &t.kind),
+                    Some(TokenKind::Ident(_))
+                ),
                 TokenKind::Ident(word) => {
                     self.proof_modifier(i)
                         || matches!(
@@ -385,7 +388,11 @@ impl Document {
             .filter(|&i| match source.tokens[i].kind {
                 TokenKind::Pub => true,
                 TokenKind::Fn => {
-                    source.tokens[i - 1].kind != TokenKind::Pub && !source.proof_modifier(i - 1)
+                    matches!(
+                        source.tokens.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(_))
+                    ) && source.tokens[i - 1].kind != TokenKind::Pub
+                        && !source.proof_modifier(i - 1)
                 }
                 _ if source.proof_modifier(i) => source.tokens[i - 1].kind != TokenKind::Pub,
                 _ => false,

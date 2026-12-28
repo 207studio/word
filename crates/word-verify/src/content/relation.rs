@@ -115,7 +115,7 @@ impl UnitCx<'_, '_> {
         matches!(&ty,Type::Generic{name,..} if matches!(name.as_str(),"Seq"|"Map")).then_some(ty)
     }
 
-    pub(super) fn sequence_equality(
+    pub(crate) fn sequence_equality(
         &self,
         a: &Expr,
         b: &Expr,

@@ -42,34 +42,59 @@ fn valid_root(root: &Path) -> bool {
         })
 }
 
-pub fn root() -> Option<PathBuf> {
+pub fn root() -> io::Result<PathBuf> {
     let path = if let Some(override_dir) = std::env::var_os("WORD_CACHE_DIR") {
-        PathBuf::from(override_dir)
+        std::path::absolute(override_dir)?
     } else {
         #[cfg(windows)]
-        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+        let base = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?);
         #[cfg(not(windows))]
-        let base = std::env::home_dir()?.join(".cache");
+        let base = std::env::home_dir()
+            .ok_or(io::ErrorKind::NotFound)?
+            .join(".cache");
         base.join("word").join("v3")
     };
-    if !valid_root(&path) {
-        return None;
+    if !valid_root(&path) || path.to_str().is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     for dir in path.ancestors() {
         match fs::symlink_metadata(dir) {
             Ok(meta) => {
                 if !meta.is_dir() && !matches!(dir.to_str(), Some("/tmp" | "/var")) {
-                    return None;
+                    return Err(io::ErrorKind::NotADirectory.into());
                 }
-                if dir.join(".git").try_exists().ok()? {
-                    return None;
+                if dir.join(".git").try_exists()? {
+                    return Err(io::Error::other(
+                        "choose a private directory outside a checkout",
+                    ));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+            Err(e) => return Err(e),
         }
     }
-    Some(path)
+    directory(&path, true)?;
+    directory(&path.join(DOMAIN_PROOF), true)?;
+    Ok(path)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProofSource(PathBuf);
+
+impl ProofSource {
+    pub fn open(root: &Path) -> Option<Self> {
+        if !valid_root(root) || fs::canonicalize(root).ok()? != root {
+            return None;
+        }
+        let path = root.join(".wordcache");
+        directory(&path, false).ok()?;
+        Some(Self(path))
+    }
+
+    pub fn read(&self, key: &str, dependencies: &[u8]) -> Option<Record> {
+        let path = record_path(&self.0, DOMAIN_PROOF, key, false).ok()?;
+        read_path(path, DOMAIN_PROOF, key, dependencies)
+    }
 }
 
 #[cfg(unix)]
@@ -115,8 +140,14 @@ fn directory(path: &Path, create: bool) -> io::Result<()> {
 }
 
 fn location(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<PathBuf> {
-    if !valid_root(root)
-        || !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3")
+    if !valid_root(root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    record_path(root, domain, key, create)
+}
+
+fn record_path(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<PathBuf> {
+    if !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3")
         || key.len() != 64
         || !key
             .bytes()
@@ -151,6 +182,10 @@ fn counts_valid(domain: &str, counts: [usize; 3]) -> bool {
 
 pub fn read(root: &Path, domain: &str, key: &str, dependencies: &[u8]) -> Option<Record> {
     let path = location(root, domain, key, false).ok()?;
+    read_path(path, domain, key, dependencies)
+}
+
+fn read_path(path: PathBuf, domain: &str, key: &str, dependencies: &[u8]) -> Option<Record> {
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || !owned(&meta) || meta.len() > LIMIT as u64 {
         return None;

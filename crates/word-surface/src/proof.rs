@@ -68,7 +68,7 @@ pub fn argument<'a>(callee: &str, index: usize, source: Option<&'a Type>) -> Opt
     };
     match (callee, index) {
         ("trusted_model" | "assert", 0) => source.or(Some(&Type::Bool)),
-        (_, 0) | ("same_value", 1) => source,
+        (_, 0) | ("same_value" | "same_key", 1) => source,
         ("seq_push", 1) | ("seq_set", 2) => params.first(),
         ("map_put" | "map_put_if_absent" | "map_update_at" | "map_del", n) => {
             params.get(n - 1).filter(|ty| **ty != Type::Infer)
@@ -79,7 +79,7 @@ pub fn argument<'a>(callee: &str, index: usize, source: Option<&'a Type>) -> Opt
         {
             params.first().filter(|ty| **ty != Type::Infer)
         }
-        ("perm", _) => None,
+        ("perm" | "key_determined", _) => None,
         _ => Some(&Type::I64),
     }
 }
@@ -94,7 +94,7 @@ pub fn result(callee: &str, source: Option<Type>, expected: Option<&Type>) -> Op
         }
         "assert" => Some(Type::Unit),
         "seq_len" | "map_len_spec" => Some(Type::I64),
-        "perm" | "trusted_model" | "same_value" => Some(Type::Bool),
+        "perm" | "trusted_model" | "same_value" | "same_key" | "key_determined" => Some(Type::Bool),
         "seq_view" => match source? {
             Type::Array(t, _) | Type::NamedArray(t, _) | Type::Slice(t) => Some(seq(*t)),
             Type::Generic { name, args } if name == "Seq" && args.len() == 1 => {
@@ -103,5 +103,70 @@ pub fn result(callee: &str, source: Option<Type>, expected: Option<&Type>) -> Op
             _ => None,
         },
         _ => source,
+    }
+}
+
+pub(crate) fn inherit_key_laws(program: &mut word_ast::Program) {
+    use word_ast::{BinOp, Expr, ExprKind};
+
+    fn operands(expr: &mut Expr) -> Option<&mut [Expr]> {
+        match &mut expr.kind {
+            ExprKind::BinOp(BinOp::Eq, lhs, rhs) if matches!(&lhs.kind, ExprKind::Var(v) if v == "ret") => {
+                match &mut rhs.kind {
+                    ExprKind::Call { callee, args, .. } if callee == "same_key" => Some(args),
+                    _ => None,
+                }
+            }
+            ExprKind::Call { callee, args, .. } if callee == "key_determined" => Some(args),
+            _ => None,
+        }
+    }
+
+    let mut functions: std::collections::HashMap<_, _> = program
+        .functions
+        .iter_mut()
+        .map(|f| {
+            (
+                (&f.crate_name, &f.name),
+                (&f.params, &mut f.ensures, f.span),
+            )
+        })
+        .collect();
+    for imp in &program.iface_impls {
+        let Some(iface) = program.ifaces.iter().find(|i| i.name == imp.iface_name) else {
+            continue;
+        };
+        for (method, name) in &imp.method_fns {
+            let Some(decl) = iface.methods.iter().find(|m| m.name == *method) else {
+                continue;
+            };
+            let Some((params, ensures, span)) = functions.get_mut(&(&imp.crate_name, name)) else {
+                continue;
+            };
+            for mut inherited in decl.ensures.iter().cloned() {
+                let Some(args) = operands(&mut inherited) else {
+                    continue;
+                };
+                for arg in args {
+                    if let ExprKind::Var(v) = &mut arg.kind {
+                        if let Some((_, p)) = decl
+                            .params
+                            .iter()
+                            .zip(params.iter())
+                            .find(|(p, _)| p.name == *v)
+                        {
+                            v.clone_from(&p.name);
+                        }
+                    }
+                }
+                inherited.span = *span;
+                if !ensures
+                    .iter()
+                    .any(|ens| ens.to_source() == inherited.to_source())
+                {
+                    ensures.push(inherited);
+                }
+            }
+        }
     }
 }

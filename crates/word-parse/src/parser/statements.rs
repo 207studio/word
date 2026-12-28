@@ -121,55 +121,46 @@ impl Parser {
                 self.advance();
                 return Ok(None);
             }
-            let generic_path = matches!(self.peek_next().map(|t| &t.kind), Some(TokenKind::Lt))
+            if matches!(
+                self.peek_next().map(|t| &t.kind),
+                Some(TokenKind::ColonColon | TokenKind::LBrace)
+            ) || (self.kind_at(self.pos + 1) == Some(&TokenKind::Lt)
                 && self
                     .generic_args_end(self.pos + 1)
-                    .is_some_and(|(end, ..)| self.kind_at(end) == Some(&TokenKind::ColonColon));
-            if generic_path
-                || matches!(
-                    self.peek_next().map(|t| &t.kind),
-                    Some(TokenKind::ColonColon)
-                )
+                    .is_some_and(|(end, ..)| {
+                        matches!(
+                            self.kind_at(end),
+                            Some(TokenKind::ColonColon | TokenKind::LBrace)
+                        )
+                    }))
             {
-                let start_span = self.peek().span;
-                let (first, _) = self.expect_ident()?;
-                let mut segments = vec![first];
-                let mut type_args = Vec::new();
-                let mut generic_at = 0;
-                loop {
-                    let turbofish = self.peek().kind == TokenKind::ColonColon
-                        && self.peek_next().map(|t| &t.kind) == Some(&TokenKind::Lt);
-                    if turbofish {
-                        self.advance();
+                let (first, span) = self.expect_ident()?;
+                let (mut segments, type_args, generic_at) = self.parse_path_head(first)?;
+                if self.peek().kind == TokenKind::LBrace {
+                    if !type_args.is_empty() && generic_at != segments.len() {
+                        return Err(self
+                            .pattern_error(span, "misplaced generic arguments in struct pattern"));
                     }
-                    if type_args.is_empty() && self.peek().kind == TokenKind::Lt {
-                        type_args = self.parse_type_args()?;
-                        generic_at = segments.len();
-                    } else if self.peek().kind == TokenKind::ColonColon {
-                        self.advance();
-                        let (seg, _) = self.expect_ident()?;
-                        segments.push(seg);
-                    } else {
-                        break;
-                    }
+                    return self
+                        .record_pattern(segments.join("::"), type_args, span)
+                        .map(Some);
                 }
-                if !type_args.is_empty() && segments.len() != generic_at + 1 {
-                    self.record_failure(start_span);
-                    return Err(format!(
-                        "line {}:{}: expected one variant name after generic arguments in pattern",
-                        start_span.line, start_span.col
+                if segments.len() < 2 || (!type_args.is_empty() && segments.len() != generic_at + 1)
+                {
+                    return Err(self.pattern_error(
+                        span,
+                        "expected one variant name after generic arguments in pattern",
                     ));
                 }
                 let variant = segments.pop().unwrap();
-                let enum_name = segments.join("::");
                 return Ok(Some(Expr {
                     kind: ExprKind::EnumVariant {
-                        enum_name,
+                        enum_name: segments.join("::"),
                         variant,
                         payload: None,
                         type_args,
                     },
-                    span: start_span,
+                    span,
                 }));
             }
         }
@@ -292,12 +283,21 @@ impl Parser {
                 name.push_str(&field);
             }
             Type::Infer
+        } else if self.peek().kind == TokenKind::Eq {
+            Type::Infer
         } else {
             self.expect(TokenKind::Colon)?;
             self.parse_proof_type("ghost binding")?
         };
         self.expect(TokenKind::Eq)?;
         let value = self.parse_expr()?;
+        if !update && ty == Type::Infer && !matches!(value.kind, ExprKind::Call { .. }) {
+            self.record_failure(nspan);
+            return Err(format!(
+                "line {}:{}: a ghost binding needs a type annotation or a call initializer",
+                nspan.line, nspan.col
+            ));
+        }
         Ok(vec![Stmt {
             kind: StmtKind::GhostLet {
                 name,
@@ -312,7 +312,7 @@ impl Parser {
     fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
         let ownership = self.parameter_mode(true);
-        if self.peek().kind == TokenKind::LParen {
+        if self.peek().kind == TokenKind::LParen || self.record_ahead() {
             return self.unpack_let(span, ownership);
         }
         let (name, nspan) = self.expect_ident()?;
@@ -439,7 +439,25 @@ impl Parser {
 
     fn parse_while(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
+        if self.peek().kind == TokenKind::Let {
+            return self.while_let(span);
+        }
         let cond = self.parse_expr_no_struct()?;
+        let (invariants, decreases) = self.loop_clauses()?;
+        let body = self.parse_block()?;
+        Ok(vec![Stmt {
+            kind: StmtKind::While {
+                test_prefix: Vec::new(),
+                cond,
+                invariants,
+                decreases,
+                body,
+            },
+            span,
+        }])
+    }
+
+    pub(super) fn loop_clauses(&mut self) -> Result<(Vec<Expr>, Option<Expr>), String> {
         let mut invariants = Vec::new();
         let mut decreases = None;
         loop {
@@ -462,17 +480,7 @@ impl Parser {
                 _ => break,
             }
         }
-        let body = self.parse_block()?;
-        Ok(vec![Stmt {
-            kind: StmtKind::While {
-                test_prefix: Vec::new(),
-                cond,
-                invariants,
-                decreases,
-                body,
-            },
-            span,
-        }])
+        Ok((invariants, decreases))
     }
 
     fn parse_for(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
@@ -526,7 +534,8 @@ impl Parser {
         let val = if self.peek().kind == TokenKind::Match {
             let start = self.peek().span;
             let (scrutinee, mut arms, _) = self.parse_match_expr_arms()?;
-            if !self.has_control_postfix() {
+            if !self.has_control_postfix() && !arms.iter().any(MatchArm::needs_pattern_compilation)
+            {
                 for arm in &mut arms {
                     if let Some(Stmt {
                         kind: StmtKind::Expr(e),
@@ -643,6 +652,9 @@ impl Parser {
         let op = match self.peek().kind {
             TokenKind::PlusEq => Some(BinOp::Add),
             TokenKind::MinusEq => Some(BinOp::Sub),
+            TokenKind::StarEq => Some(BinOp::Mul),
+            TokenKind::SlashEq => Some(BinOp::Div),
+            TokenKind::PercentEq => Some(BinOp::Mod),
             TokenKind::Eq => None,
             _ => {
                 return Ok(vec![Stmt {
@@ -816,7 +828,7 @@ fn block_always_diverges(stmts: &[Stmt]) -> bool {
     false
 }
 
-fn block_produces_value_or_diverges(stmts: &[Stmt]) -> bool {
+pub(super) fn block_produces_value_or_diverges(stmts: &[Stmt]) -> bool {
     if block_always_diverges(stmts) {
         return true;
     }

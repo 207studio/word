@@ -72,7 +72,7 @@ impl<'a> UnitCx<'_, 'a> {
         replay: Option<&dyn Fn(&crate::confirm::Model) -> bool>,
     ) -> Result<(), ProveErr> {
         use crate::options::SolverVerdict;
-        if self.discovery.in_trial() {
+        if self.discovery.in_trial() || self.work.exhausted().is_some() {
             return Err(ProveErr::Unknown(reason));
         }
         match self.options.fallback(
@@ -100,8 +100,28 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn prove_internal(&self, conds: &Facts, goal: &Formula) -> Result<(), ProveErr> {
+        let span = self.facts.expr.map_or(self.work_span, |e| e.span);
+        self.prove_at(conds, goal, span, "logical implication")
+    }
+
+    pub(crate) fn prove_at(
+        &self,
+        conds: &Facts,
+        goal: &Formula,
+        span: word_ast::Span,
+        obligation: &'static str,
+    ) -> Result<(), ProveErr> {
         if !self.discovery_query() {
             return Err(ProveErr::Unknown("loop discovery budget".into()));
+        }
+        if !self.work.charge(
+            span,
+            obligation,
+            crate::budget::query_work(conds.len(), goal),
+        ) {
+            return Err(ProveErr::Unknown(
+                "verification work budget exceeded".into(),
+            ));
         }
         self.fresh_queries.set(self.fresh_queries.get() + 1);
         let config = SolverConfig::default();

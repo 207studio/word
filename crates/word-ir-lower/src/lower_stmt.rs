@@ -1084,7 +1084,26 @@ impl<'a> FnLowerCtx<'a> {
         let droppable = self.mod_ctx.drops.needs_drop(&eff_ty);
         let slot = self.alloc_slot_for_type(&eff_ty)?;
         let addr = self.emit_slot_addr(slot);
-        self.lower_init_at_addr(addr, &eff_ty, value)?;
+        let take = match &value.kind {
+            ExprKind::Var(source) if ownership == Ownership::Own => self
+                .vars
+                .get(source)
+                .filter(|b| b.ty == eff_ty)
+                .and_then(|b| Some((b.place, b.inout_live?))),
+            _ => None,
+        };
+        if let Some((place, flag)) = take {
+            let src = self.place_addr(place);
+            let size = self.mod_ctx.layouts.type_size(&eff_ty)?;
+            self.emit(Inst::MemCopy {
+                dst: addr,
+                src,
+                size,
+            });
+            self.store_flag(flag, false);
+        } else {
+            self.lower_init_at_addr(addr, &eff_ty, value)?;
+        }
         let mut binding = Binding::new(Place::Slot(slot), eff_ty.clone(), ownership);
         if droppable {
             binding.drop = Some(self.register_owned(
@@ -1165,7 +1184,7 @@ impl<'a> FnLowerCtx<'a> {
     ) -> Result<(), String> {
         let binding = self.writable_binding(target, "field-assign")?;
         let base_addr = self.place_addr(binding.place);
-        self.store_projected(base_addr, &binding.ty, fields, value)
+        self.store_projected(base_addr, &binding.ty, fields, value, binding.drop)
     }
 
     fn store_projected(
@@ -1174,6 +1193,7 @@ impl<'a> FnLowerCtx<'a> {
         base_ty: &Type,
         fields: &[String],
         value: &Expr,
+        owner: Option<usize>,
     ) -> Result<(), String> {
         if !self.writable_fields(base_ty, fields, false) {
             return Err("lower: E_VIEW_MUTATE: field is not writable".into());
@@ -1187,7 +1207,12 @@ impl<'a> FnLowerCtx<'a> {
             let tmp_addr = self.emit_slot_addr(tmp_slot);
             self.lower_init_at_addr(tmp_addr, &final_ty, value)?;
             if droppable {
-                self.emit_drop(field_addr, &final_ty)?;
+                if let Some(i) = owner.filter(|i| self.has_field_flags(*i, fields)) {
+                    self.drop_registered(i, fields)?;
+                    self.set_field_flags(i, fields, true);
+                } else {
+                    self.emit_drop(field_addr, &final_ty)?;
+                }
             }
             if sz > 0 {
                 self.emit(Inst::MemCopy {
@@ -1225,7 +1250,7 @@ impl<'a> FnLowerCtx<'a> {
             base_ptr = self.emit_load(base_ptr, 0, MemWidth::I64, IrType::Ptr);
         }
         let elem_addr = self.offset_ptr_scaled(base_ptr, idx_val, esize);
-        self.store_projected(elem_addr, &elem_ty, fields, value)
+        self.store_projected(elem_addr, &elem_ty, fields, value, None)
     }
 
     fn lower_if(
@@ -1533,7 +1558,7 @@ impl<'a> FnLowerCtx<'a> {
                 let (addr, ty) = self.lower_place(target)?.ok_or_else(|| {
                     format!("lower: invalid assignment target '{}'", target.to_source())
                 })?;
-                self.store_projected(addr, &ty, &[], value)
+                self.store_projected(addr, &ty, &[], value, None)
             }
             StmtKind::FieldAssign {
                 target,

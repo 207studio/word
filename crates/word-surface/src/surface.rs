@@ -14,12 +14,15 @@ mod infer;
 mod lookup;
 mod mutation;
 mod param_places;
+mod patterns;
 mod resolve_calls;
 mod resolve_expr;
 mod resolve_stmt;
 mod resolver;
 mod static_call;
 pub use static_call::{resolve_with_static_calls, StaticCall, StaticCallLowering};
+mod stored;
+pub use stored::dispatch_declaration;
 mod strings;
 mod type_ops;
 mod value_class;
@@ -49,7 +52,6 @@ struct ParamPlaceMap {
     fn_not_inout: HashMap<String, Vec<bool>>,
     fn_inout: HashMap<String, Vec<bool>>,
     types: SurfaceResolver,
-    drops: DropInfo,
     method_not_inout: HashMap<String, Vec<bool>>,
     iface_view_tp_idx: HashMap<String, Vec<Option<usize>>>,
     iface_copy_tp_idx: HashMap<String, Vec<Option<usize>>>,
@@ -76,7 +78,9 @@ struct ControlDesugar<'a> {
 type BoundMethod<'a> = (&'a IfaceDecl, Vec<Type>, &'a IfaceMethodDecl);
 
 struct SurfaceResolver {
+    drops: DropInfo,
     static_calls: Option<static_call::StaticCalls>,
+    stored: std::cell::RefCell<stored::Functions>,
     structs: BTreeMap<String, StructDecl>,
     enums: BTreeMap<String, EnumDecl>,
     ifaces: BTreeMap<String, IfaceDecl>,
@@ -89,6 +93,8 @@ struct SurfaceResolver {
 #[derive(Clone)]
 struct FnSigInfo {
     is_proof: bool,
+    constrained: bool,
+    effects: Vec<String>,
     type_params: Vec<String>,
     param_tys: Vec<Type>,
     type_bounds: Vec<(String, Vec<Bound>)>,
@@ -219,6 +225,8 @@ fn desugar(program: &mut Program, expansions: &[Expansions]) -> Result<(), Strin
 #[derive(Clone, Default)]
 struct LocalTypes {
     bindings: HashMap<String, LocalType>,
+    views: HashSet<String>,
+    forbidden: HashSet<String>,
     proof: bool,
 }
 
@@ -226,12 +234,18 @@ impl LocalTypes {
     fn in_proof(&self) -> Self {
         Self {
             proof: true,
-            bindings: self.bindings.clone(),
+            ..self.clone()
         }
     }
 
     fn insert(&mut self, name: String, ty: LocalType) {
+        self.forbidden.remove(&name);
+        self.views.remove(&name);
         self.bindings.insert(name, ty);
+    }
+
+    fn view_of(&self, place: &Expr) -> bool {
+        place_root_name(place).is_some_and(|root| self.views.contains(root))
     }
 
     fn get(&self, name: &str) -> Option<&LocalType> {
@@ -246,6 +260,7 @@ impl LocalTypes {
 #[derive(Clone)]
 enum LocalType {
     Value(Type),
+    Constant(Type),
     Callback {
         inputs: Vec<Option<Type>>,
         result: Option<Type>,
@@ -253,9 +268,7 @@ enum LocalType {
 }
 
 fn receiver_or_intrinsic(callee: &str) -> Option<(&str, &str)> {
-    callee
-        .split_once('.')
-        .filter(|(name, _)| matches!(*name, "bits" | "math" | "time"))
+    callee.split_once('.')
 }
 
 fn take_expr(expr: &mut Expr) -> Expr {
@@ -274,7 +287,7 @@ fn bind_ty(env: &mut LocalTypes, name: &str, ty: Option<Type>) {
 
 fn known_ty<'e>(env: &'e LocalTypes, name: &str) -> Option<&'e Type> {
     match env.get(name)? {
-        LocalType::Value(ty) if *ty != Type::Infer => Some(ty),
+        LocalType::Value(ty) | LocalType::Constant(ty) if *ty != Type::Infer => Some(ty),
         _ => None,
     }
 }
@@ -297,8 +310,11 @@ pub fn resolve_names_and_defaults(program: &mut Program) -> Result<(), String> {
 fn resolve(program: &mut Program) -> Result<bool, String> {
     let sites = scan(program, None)?;
     if sites.needs_surface {
+        stored::promote(program, &sites.storage)?;
         SurfaceResolver::new(program).resolve_program(program)?;
     }
+    sites.declare(program);
+    crate::proof::inherit_key_laws(program);
     crate::defaults::prepare(program)?;
     Ok(sites.has_try)
 }

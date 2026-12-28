@@ -38,6 +38,7 @@ struct ModuleEnv {
     ret1_global: Option<u32>,
     imports: BTreeMap<String, (u32, IrExtern)>,
     func_count: u32,
+    tables: BTreeMap<Vec<word_ir::FuncId>, (u32, u32)>,
     helpers: BTreeMap<IntrinsicKind, u32>,
 }
 
@@ -308,7 +309,8 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         .map(|(i, &kind)| (kind, (helper_base + i) as u32))
         .collect();
 
-    let env = ModuleEnv {
+    let mut env = ModuleEnv {
+        tables: BTreeMap::new(),
         str_addrs,
         sp_global,
         ret1_global,
@@ -316,12 +318,6 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
         func_count: module.functions.len() as u32,
         helpers,
     };
-
-    let mut recorder = Recorder::new(module, &externs, &env.helpers);
-    let mut compiled_bodies = Vec::with_capacity(module.functions.len());
-    for func in &module.functions {
-        compiled_bodies.push(compile_func(func, &env)?);
-    }
 
     let mut types = TypeTable::default();
     let mut import_type_indices = Vec::with_capacity(externs.len());
@@ -334,6 +330,25 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             params: vec![abi::VAL_I64; func.abi_param_count()],
             results: vec![abi::VAL_I64],
         }));
+    }
+
+    let mut table_size = 0u32;
+    for targets in needs.tables {
+        let first = targets.first().ok_or("wasm: empty call table")?;
+        let ty = *fn_type_indices
+            .get(first.0 as usize)
+            .ok_or("wasm: invalid call table target")?;
+        env.tables.insert(targets.to_vec(), (table_size, ty));
+        table_size = u32::try_from(targets.len())
+            .ok()
+            .and_then(|n| table_size.checked_add(n))
+            .ok_or("wasm: function table overflow")?;
+    }
+
+    let mut recorder = Recorder::new(module, &externs, &env.helpers);
+    let mut compiled_bodies = Vec::with_capacity(module.functions.len());
+    for func in &module.functions {
+        compiled_bodies.push(compile_func(func, &env)?);
     }
 
     for (&kind, &params) in &used_helpers {
@@ -411,6 +426,12 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
     }
     recorder.section(&mut wasm, 3, &func_sec);
 
+    if table_size > 0 {
+        let mut table = vec![1, 0x70, 0];
+        write_uleb(&mut table, table_size);
+        recorder.section(&mut wasm, 4, &table);
+    }
+
     if needs_memory {
         let total_bytes = match &heap {
             Some(h) => h.start as usize,
@@ -475,6 +496,28 @@ fn compile_ir_module(module: &IrModule) -> Result<Vec<u8>, String> {
             write_uleb(&mut exp_sec, idx);
         }
         recorder.section(&mut wasm, 7, &exp_sec);
+    }
+
+    if table_size > 0 {
+        let mut elements = Vec::new();
+        write_uleb(&mut elements, env.tables.len() as u32);
+        for (targets, &(base, _)) in &env.tables {
+            let start = elements.len();
+            elements.push(0);
+            emit_i32_const(&mut elements, base as i32);
+            elements.push(0x0b);
+            write_uleb(&mut elements, targets.len() as u32);
+            let mut entries = Vec::new();
+            for target in targets {
+                let index = env.func_index(target.0)?;
+                if word_ir::live::recording() {
+                    entries.push((elements.len(), index));
+                }
+                write_uleb(&mut elements, index);
+            }
+            recorder.elements(start, elements.len(), base, &entries);
+        }
+        recorder.section(&mut wasm, 9, &elements);
     }
 
     let mut code_sec = Vec::new();
@@ -946,9 +989,16 @@ fn emit_inst(
         Inst::Call {
             dst,
             dst_len,
-            callee,
             args,
             sret,
+            ..
+        }
+        | Inst::CallTable {
+            dst,
+            dst_len,
+            args,
+            sret,
+            ..
         } => {
             if let Some(sv) = sret {
                 emit_local_get(out, layout.local(*sv)?);
@@ -956,7 +1006,22 @@ fn emit_inst(
             for &arg in args {
                 emit_local_get(out, layout.local(arg)?);
             }
-            out.call(env.func_index(callee.0)?);
+            if let Inst::CallTable { index, callees, .. } = inst {
+                let (base, ty) = env.tables[callees];
+                let selector = layout.local(*index)?;
+                emit_local_get(out, selector);
+                emit_i64_const(out, callees.len() as i64);
+                out.extend_from_slice(&[0x5a, 0x04, 0x40, 0x00, 0x0b]);
+                emit_local_get(out, selector);
+                out.push(0xa7);
+                out.reference(Reference::Table(base));
+                emit_i32_const(out, base as i32);
+                out.extend_from_slice(&[0x6a, 0x11]);
+                write_uleb(out, ty);
+                out.push(0);
+            } else {
+                out.call(env.func_index(inst.callees()[0].0)?);
+            }
             if let Some(d) = dst {
                 emit_local_set(out, layout.local(*d)?);
             } else {

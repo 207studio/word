@@ -226,6 +226,7 @@ struct CodegenPe64 {
     popcount_offset: u32,
     args_offset: u32,
     targets: BTreeMap<CallTarget, usize>,
+    call_tables: word_ir::reloc::CallTables,
     call_fixups: Vec<(usize, CallTarget)>,
     uses_crt: bool,
 }
@@ -275,6 +276,7 @@ impl CodegenPe64 {
             popcount_offset: 0,
             args_offset: 0,
             targets: BTreeMap::new(),
+            call_tables: Default::default(),
             call_fixups: Vec::new(),
             uses_crt: false,
         }
@@ -401,7 +403,9 @@ impl CodegenPe64 {
         starts.sort_unstable();
         plan.span(".text", base, starts[0].0, "$start", SpanKind::Startup);
         for (i, &(start, target)) in starts.iter().enumerate() {
-            let end = starts.get(i + 1).map_or(base + self.code.len(), |t| t.0);
+            let end = starts
+                .get(i + 1)
+                .map_or(base + self.call_tables.text_end(self.code.len()), |t| t.0);
             let kind = match target {
                 CallTarget::Func(id)
                     if !word_ir::stdio::is_helper(&module.functions[id.0 as usize].name) =>
@@ -416,6 +420,9 @@ impl CodegenPe64 {
             };
             plan.span(".text", start, end, &target.owner(module), kind);
         }
+        self.call_tables.record(&mut plan, ".text", base, |id| {
+            CallTarget::Func(id).owner(module)
+        });
         for &(pos, target) in &self.call_fixups {
             plan.edge(base + pos, &target.owner(module));
         }
@@ -429,6 +436,11 @@ impl CodegenPe64 {
     }
 
     fn patch_calls(&mut self) -> Result<(), String> {
+        self.call_tables.emit(
+            &mut self.code,
+            |id| self.targets.get(&CallTarget::Func(id)).copied(),
+            encode::patch_table_address,
+        )?;
         for &(patch_pos, target) in &self.call_fixups {
             let target_off = *self
                 .targets

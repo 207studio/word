@@ -94,7 +94,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         &mut self,
         cond: &Expr,
         truth: bool,
-        counted: bool,
+        condition: &Val,
         body: &[Stmt],
         span: Span,
         depth: usize,
@@ -103,17 +103,44 @@ impl<'t, 'a> Flow<'t, 'a> {
         if feasible {
             self.end_test(depth, cond.span);
         }
-        let kills = counted.then(|| {
+        let kills = condition.counted.then(|| {
             (
                 self.out.kills.clone(),
                 self.log.len(),
                 self.st.freed.clone(),
+                self.out.counted.clone(),
+                self.out.balanced.clone(),
             )
         });
         let ended = feasible && !self.block(body, span);
         self.guards.truncate(self.guards.len() - pushed);
-        if let Some((kills, mark, freed)) = kills {
+        if let Some((kills, mark, freed, counted, balanced)) = kills {
             self.out.kills = kills;
+            let guard = condition.counter.release(truth);
+            let owner = guard.and_then(|((origin, _), _)| self.ids.entry(origin));
+            let protected = |i: usize, path: &str| {
+                owner.is_some_and(|(base, field)| {
+                    base == i && path.strip_prefix(field).is_some_and(|p| p.starts_with('*'))
+                })
+            };
+            self.out
+                .counted
+                .retain(|k| !protected(k.0, &k.1) || counted.contains(k));
+            self.out
+                .balanced
+                .retain(|k| !protected(k.0, &k.1) || balanced.contains(k));
+            for &o in &self.log[mark..] {
+                if let Some((i, path)) = self.ids.entry(o) {
+                    if let Some(delta @ ((_, offset), _)) =
+                        guard.filter(|((origin, _), _)| *origin == o)
+                    {
+                        self.decrements.remove(&delta);
+                        self.out.counted.insert((i, portable(path), offset));
+                    } else if self.unit.is_some() && !protected(i, path) {
+                        self.out.kills.entry((i, portable(path))).or_default();
+                    }
+                }
+            }
             let killed: Origins = self.log[mark..]
                 .iter()
                 .flat_map(|o| self.ids.covered_by(*o))
@@ -145,25 +172,24 @@ impl<'t, 'a> Flow<'t, 'a> {
             _ => None,
         };
         let outer = self.st.vars.len();
-        let mut source = self
-            .located(scrutinee)
-            .filter(|(_, rel)| rel.is_empty())
-            .map(|(i, _)| i);
         let droppable = self.needs_drop(scr.ty.as_ref());
         let inout = arms.iter().any(|a| a.inout);
         let location = self.located(scrutinee);
+        let mut source = location.clone();
         let take = !inout
             && droppable
-            && (scr.temp || source.is_some_and(|i| self.st.vars[i].1.owns))
+            && (scr.temp
+                || source
+                    .as_ref()
+                    .is_some_and(|(i, _)| self.st.vars[*i].1.owns))
             && decl.is_some_and(|d| self.cx.table.info.decl(&d.name).is_none());
         if take {
-            self.vacate(scrutinee);
             source = None;
         }
-        scr.owns = (scr.temp && droppable) || take;
+        scr.owns = scr.temp && droppable;
         scr.temp = false;
         if scr.owns && !take {
-            source = Some(outer);
+            source = Some((outer, String::new()));
         }
         self.st.push("", scr.clone());
         let pre = self.st.clone();
@@ -174,6 +200,9 @@ impl<'t, 'a> Flow<'t, 'a> {
         let mut wildcard = false;
         for arm in arms {
             self.st = pre.clone();
+            if take && arm.pattern.is_some() {
+                self.vacate(scrutinee);
+            }
             let variant = match arm.pattern.as_ref().map(|p| &p.kind) {
                 Some(ExprKind::EnumVariant { variant, .. }) => Some(variant.clone()),
                 None => {
@@ -214,7 +243,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                     owns: take && self.needs_drop(payload.as_ref()),
                     ty: payload,
                     sweep: scr.sweep,
-                    source: source.map(|i| (i, field.clone())),
+                    source: source
+                        .as_ref()
+                        .map(|(i, path)| (*i, format!("{path}{field}"))),
                     replaces: arm.inout,
                     writeback: location
                         .as_ref()
@@ -381,16 +412,24 @@ impl<'t, 'a> Flow<'t, 'a> {
             continues: Vec::new(),
         });
         loop {
+            if !self
+                .work
+                .charge(s.span, "loop ownership fixed point", 1 + depth)
+            {
+                self.loops.pop();
+                self.st = head;
+                return true;
+            }
             self.st = head.clone();
             let (exit, end) = if test_prefix.iter().any(|stmt| self.stmt(stmt)) {
                 (None, None)
             } else {
-                let counted = self.eval(cond).counted;
+                let condition = self.eval(cond);
                 let entered = self.st.clone();
                 self.refine_exit(cond);
                 self.end_test(depth, cond.span);
                 let exit = std::mem::replace(&mut self.st, entered);
-                let end = self.branch(cond, true, counted, body, cond.span, depth);
+                let end = self.branch(cond, true, &condition, body, cond.span, depth);
                 (Some(exit), end)
             };
             let frame = self.loops.last_mut().expect("active loop");
@@ -421,6 +460,12 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     pub(super) fn stmt(&mut self, s: &Stmt) -> bool {
+        if !self
+            .work
+            .charge(s.span, "ownership transfer", 1 + self.st.vars.len())
+        {
+            return true;
+        }
         match &s.kind {
             StmtKind::GhostLet { .. } => false,
             StmtKind::Let {
@@ -657,12 +702,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 then_body,
                 else_body,
             } => {
-                let counted = self.eval(cond).counted;
+                let condition = self.eval(cond);
                 let pre = self.st.clone();
                 let mut ends = Vec::new();
                 for (truth, body) in [(true, then_body), (false, else_body)] {
                     self.st = pre.clone();
-                    ends.extend(self.branch(cond, truth, counted, body, s.span, pre.vars.len()));
+                    ends.extend(self.branch(cond, truth, &condition, body, s.span, pre.vars.len()));
                 }
                 match self.join(ends) {
                     Some(st) => {
@@ -744,8 +789,9 @@ impl<'t, 'a> Flow<'t, 'a> {
         params: &[Param],
         scalar_ret: bool,
     ) -> (BorrowReport, Placement, BTreeSet<String>) {
+        let mut fresh = BTreeMap::new();
         if let Some(exit) = self.exit.take() {
-            let mut fresh = BTreeMap::new();
+            self.export_counts(&exit.st.credits);
             for (k, slot) in &exit.ret {
                 let slot = self.outside(slot, &mut fresh, scalar_ret && k.is_empty());
                 if !slot.is_empty() {
@@ -796,7 +842,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
         }
-        self.out.coarsen();
+        self.out.coarsen(fresh.len());
         (self.report, self.out, self.asked)
     }
 }

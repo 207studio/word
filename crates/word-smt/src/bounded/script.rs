@@ -70,6 +70,7 @@ impl Theory {
         facts: &'a [Formula],
         goal: &'a Formula,
         resolve: impl Fn(&str) -> Option<Binding<'a>>,
+        mut connect: impl FnMut(Key<'a>, &[Key<'a>]),
     ) -> Option<Plan<'a>> {
         let binders: HashSet<_> = self
             .quantifiers
@@ -177,10 +178,59 @@ impl Theory {
                     }
                 }
             }
+            connect(key, &deps);
             stack.push((key, Some(deps.clone())));
             stack.extend(deps.into_iter().map(|d| (d, None)));
         }
         Some(plan)
+    }
+
+    pub(super) fn relevant_facts<'a>(
+        &'a self,
+        facts: &'a [Formula],
+        goal: &'a Formula,
+        resolve: impl Fn(&str) -> Option<Binding<'a>>,
+    ) -> Option<Vec<Formula>> {
+        let mut edges = HashMap::<Key<'a>, Vec<Key<'a>>>::new();
+        let mut connect = |from, deps: &[Key<'a>]| {
+            for &to in deps {
+                edges.entry(from).or_default().push(to);
+                edges.entry(to).or_default().push(from);
+            }
+        };
+        self.plan(facts, goal, resolve, &mut connect)?;
+        let mut pending = Vec::new();
+        let mut roots = Vec::with_capacity(facts.len());
+        for fact in facts {
+            pending.clear();
+            variables(fact, &mut pending);
+            roots.push(pending.first().copied());
+            if let Some((&first, rest)) = pending.split_first() {
+                connect(first, rest);
+            }
+        }
+        pending.clear();
+        variables(goal, &mut pending);
+        let mut reached = HashSet::new();
+        while let Some(key) = pending.pop() {
+            if reached.insert(key) {
+                if let Some(next) = edges.get(&key) {
+                    pending.extend(next);
+                }
+            }
+        }
+        let keep = |root: &Option<Key>| root.is_none_or(|key| reached.contains(&key));
+        if roots.iter().all(keep) {
+            return None;
+        }
+        Some(
+            facts
+                .iter()
+                .zip(roots)
+                .filter(|(_, root)| keep(root))
+                .map(|(f, _)| f.clone())
+                .collect(),
+        )
     }
 
     pub(super) fn ground_bindings<'a>(
@@ -197,7 +247,7 @@ impl Theory {
         {
             return Some(HashMap::new());
         }
-        let plan = self.plan(facts, goal, resolve)?;
+        let plan = self.plan(facts, goal, resolve, |_, _| {})?;
         plan.params
             .iter()
             .all(|(key, params)| {
@@ -221,7 +271,7 @@ impl Theory {
         goal: &'a Formula,
         resolve: impl Fn(&str) -> Option<Binding<'a>>,
     ) -> Option<SmtQuery> {
-        let plan = self.plan(facts, goal, resolve)?;
+        let plan = self.plan(facts, goal, resolve, |_, _| {})?;
         let mut inputs = Vec::new();
         let mut out = String::from("(set-logic ALL)\n");
         let mut histograms = false;

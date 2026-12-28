@@ -146,6 +146,39 @@ fn argument_drop_effects_are_inherited_through_the_container() {
 }
 
 #[test]
+fn nested_owners_preserve_the_effect_of_the_innermost_type_argument() {
+    let lib = "pub struct Batch<T> { item: T }
+        pub struct Parcel<T> { group: T }
+        pub fn enclose<T>(own item: T) {
+            let nested = Batch { item: item };
+            let outer = Parcel { group: nested };
+        }";
+    let caller = "fn main() eff { mem, sync } { enclose(counter_new()); }";
+    let check = |source: &str, budget: &[&str]| {
+        run(
+            &[("alloc", BOXES), ("lib", lib), ("app", source)],
+            Some(budget),
+        )
+    };
+    let clean = check(caller, &["mem", "sync"]);
+    assert!(clean.is_empty(), "{:?}", summary(&clean));
+    let missing = check(&caller.replace("mem, sync", "mem"), &["mem", "sync"]);
+    assert!(denied(&missing, "main", "sync"), "{:?}", summary(&missing));
+    assert!(
+        missing.iter().all(|d| d.function == "main"),
+        "{:?}",
+        summary(&missing)
+    );
+    let over = check(caller, &["mem"]);
+    assert!(
+        over.iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED" && d.function == "main"),
+        "{:?}",
+        summary(&over)
+    );
+}
+
+#[test]
 fn inherited_effects_travel_through_callers_and_nesting() {
     let wrapped = "fn make() -> Cell<Cell<Bomb>> eff { mem } { ret cell_new::<Cell<Bomb>>(cell_new::<Bomb>(bomb())); }
         fn main() eff { mem } { let c = make(); }";
@@ -397,6 +430,7 @@ fn a_result_without_a_slice_is_not_a_borrow() {
 }
 
 const HOLDER: &str = "struct T { h: i64 }\ndrop T(self) eff { mem, raw_mem } { mem.store_i64(self.h, 0, 1); }\nfn mk(log: i64) -> T { ret T { h: log } }\nfn take(own t: T) eff { mem, raw_mem } {}\n";
+const OWNER: &str = "struct O { h: i64 }\ndrop O(self) eff { mem, raw_mem } { mem.free(self.h, 8); }\nfn mk_o(log: i64) -> O { ret O { h: log } }\nfn take_o(own o: O) eff { mem, raw_mem } {}\n";
 
 #[test]
 fn a_plain_integer_may_be_kept_by_two_droppable_structs() {
@@ -404,8 +438,11 @@ fn a_plain_integer_may_be_kept_by_two_droppable_structs() {
         "{HOLDER}fn f(log: i64) eff {{ mem, raw_mem }} {{ take(mk(log)); take(mk(log)); }}"
     ));
     ok(&format!("{HOLDER}fn f(log: i64) eff {{ mem, raw_mem }} {{ let a = T {{ h: log }}; let b = T {{ h: log }}; take(a); take(b); }}"));
-    rejects(&format!("{HOLDER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); take(mk(p)); take(mk(p)); }}"), "E_USE_AFTER_FREE");
-    rejects(&format!("{HOLDER}fn h(p: i64) eff {{ mem, raw_mem }} {{ take(mk(p)); }} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); h(p); mem.free(p, 8) }}"), "E_USE_AFTER_FREE");
+    ok(&format!("{HOLDER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); take(mk(p)); take(mk(p)); mem.free(p, 8); }}"));
+    rejects(&format!("{HOLDER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); mem.free(p, 8); take(mk(p)); }}"), "E_USE_AFTER_FREE");
+    rejects(&format!("{HOLDER}fn h(p: i64) eff {{ mem, raw_mem }} {{ take(mk(p)); }} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); mem.free(p, 8); h(p); }}"), "E_USE_AFTER_FREE");
+    rejects(&format!("{OWNER}fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); take_o(mk_o(p)); take_o(mk_o(p)); }}"), "E_USE_AFTER_FREE");
+    rejects(&format!("{OWNER}fn h(p: i64) eff {{ mem, raw_mem }} {{ take_o(mk_o(p)); }} fn f() eff {{ mem, raw_mem }} {{ let p = mem.alloc(8); h(p); mem.free(p, 8) }}"), "E_USE_AFTER_FREE");
     rejects("fn rel(p: i64) eff { mem, raw_mem } { mem.free(p, 8) } fn f(p: i64) eff { mem, raw_mem } { rel(p); rel(p) }", "E_USE_AFTER_FREE");
 }
 

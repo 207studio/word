@@ -173,12 +173,24 @@ impl<'a> UnitCx<'_, 'a> {
                     } else {
                         pty.clone()
                     };
-                    let record = if self.record_type(&resolved) {
+                    let aggregate = if self.record_type(&resolved) {
                         self.record_payload(st, pexpr, &pinfo, &resolved)
+                    } else if let Type::Array(_, n) = &resolved {
+                        crate::summary::field_path(pexpr)
+                            .and_then(|path| self.array_snapshot(st, &path))
+                            .or_else(|| self.literal_cells(&pinfo))
+                            .map(|array| {
+                                self.sequence_atom(st, &array, LinExpr::constant(*n as i128))
+                            })
+                    } else if self.is_payload_enum_ty(&resolved) {
+                        pinfo
+                            .lin
+                            .as_ref()
+                            .map(|tag| self.observe_enum_value(st, tag))
                     } else {
                         None
                     };
-                    let value = if self.is_comparable_payload(&resolved) || record.is_some() {
+                    let value = if self.is_comparable_payload(&resolved) || aggregate.is_some() {
                         let handle = st.fresh("en");
                         st.equate(&handle, disc);
                         let float =
@@ -188,7 +200,8 @@ impl<'a> UnitCx<'_, 'a> {
                                     Some(width),
                                 )
                             });
-                        if let Some(lin) = float.as_ref().or(record.as_ref()).or(pinfo.lin.as_ref())
+                        if let Some(lin) =
+                            float.as_ref().or(aggregate.as_ref()).or(pinfo.lin.as_ref())
                         {
                             st.bind_value(&format!("{}!p", handle), lin);
                         }
@@ -305,7 +318,7 @@ impl<'a> UnitCx<'_, 'a> {
             let mut ro_struct_fields = BTreeSet::new();
             let mut stack_struct_fields = BTreeSet::new();
             let mut buf_origins = BTreeSet::new();
-            let mut raw_fields = BTreeSet::new();
+            let mut raw_fields = BTreeMap::new();
             let mut is_freed_slice = false;
             let mut field_ssas = BTreeMap::new();
             let infer_tuple = type_args.is_empty() && tuple_arity(sname) == Some(decl_fields.len());
@@ -385,7 +398,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }) = source
                     {
                         if st.buf_caps.contains_key(bv) || st.freed_bufs.contains(bv) {
-                            raw_fields.insert(bv.clone());
+                            raw_fields.insert(dfname.clone(), bv.clone());
                         }
                     }
                     if finfo.is_freed_slice {
@@ -497,8 +510,9 @@ impl<'a> UnitCx<'_, 'a> {
             };
             if self.drop_info.needs_drop(&eff_ty) && self.drop_may_free(&eff_ty, 0) {
                 self.absorb_into_droppable(f, st, fields);
+                raw_fields.clear();
             } else {
-                buf_origins.extend(raw_fields);
+                buf_origins.extend(raw_fields.values().cloned());
             }
             self.init_ghost_fields(f, st, sname, &mut field_ssas);
             let what = "this struct literal".to_string();
@@ -506,6 +520,7 @@ impl<'a> UnitCx<'_, 'a> {
             self.prove_invariants(f, st, sname, &value, &what, &expr.span);
             ExprInfo {
                 struct_field_ssas: field_ssas,
+                buffer_fields: raw_fields,
                 ty: Some(eff_ty),
                 ro_struct_fields,
                 buf_origins,

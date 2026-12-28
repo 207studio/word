@@ -171,24 +171,38 @@ impl CodegenAArch64 {
         }
     }
 
-    pub(crate) fn patch_func_addrs(&mut self) -> Result<(), String> {
+    pub(crate) fn patch_func_addrs(&mut self, module: &IrModule) -> Result<(), String> {
+        self.call_tables.emit(
+            &mut self.code,
+            |id| {
+                self.fn_offsets
+                    .get(&module.functions.get(id.0 as usize)?.name)
+                    .copied()
+            },
+            |code, site, start| Self::patch_address(code, site, X11, start),
+        )?;
         for &(pos, rd, ref target) in &self.addr_fixups {
             let off = *self
                 .fn_offsets
                 .get(target)
                 .ok_or_else(|| format!("codegen (aarch64): unresolved function '{}'", target))?;
-            let delta = i32::try_from(off as i64 - pos as i64)
-                .map_err(|_| "codegen (aarch64): function address out of range".to_string())?
-                as u32;
-            let words = [
-                0x1000_0000 | (rd & 31),
-                enc_movz(X10, delta as u16, 0),
-                enc_movk(X10, (delta >> 16) as u16, 1),
-                enc_add_sxtw(rd, rd, X10),
-            ];
-            for (i, w) in words.iter().enumerate() {
-                self.code[pos + 4 * i..pos + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
-            }
+            Self::patch_address(&mut self.code, pos, rd, off)?;
+        }
+        Ok(())
+    }
+
+    fn patch_address(code: &mut [u8], pos: usize, rd: u32, off: usize) -> Result<(), String> {
+        let delta = i32::try_from(off as i64 - pos as i64)
+            .map_err(|_| "codegen (aarch64): function address out of range".to_string())?
+            as u32;
+        let words = [
+            0x1000_0000 | (rd & 31),
+            enc_movz(X10, delta as u16, 0),
+            enc_movk(X10, (delta >> 16) as u16, 1),
+            enc_add_sxtw(rd, rd, X10),
+        ];
+        for (i, w) in words.iter().enumerate() {
+            code[pos + 4 * i..pos + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         Ok(())
     }

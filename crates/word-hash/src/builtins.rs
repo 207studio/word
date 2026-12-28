@@ -43,6 +43,7 @@ pub fn is_builtin_callee(callee: &str) -> bool {
                 | "sync.wake_one"
                 | "thread.spawn"
                 | "thread.join"
+                | "thread.wait"
         )
 }
 

@@ -1,0 +1,70 @@
+use std_core::*;
+use std_collections::*;
+use std_scoped::*;
+use std_sync::AtomicI64;
+use std_sync::atomic_new;
+use std_sync::atomic_clone;
+use std_sync::atomic_load;
+use std_sync::atomic_fetch_add;
+
+struct Reply {
+    label: String,
+    value: i64
+}
+
+struct Job {
+    done: AtomicI64,
+    output: Completion<Reply>,
+    value: i64
+}
+
+fn produce(own job: Job) -> i64 eff { mem, sync, diverge } {
+    let Job { done, output, value } = job;
+    let label = string_from_str("reply ");
+    label.push_i64(value);
+    output.send(Reply { label: label, value: value });
+    let previous = atomic_fetch_add(done, 1);
+    ret 0;
+}
+
+fn scoped_reply(view done: AtomicI64, value: i64, early: bool) -> i64
+    eff { mem, sync, thread, diverge }
+{
+    let (output, result) = completion::<Reply>();
+    let job = Job { done: atomic_clone(done), output: output, value: value };
+    let worker: ScopedThread<Reply> = result.bind(thread.spawn(produce, job));
+    if early { ret 0; }
+    match worker.join() {
+        Option::Some(reply) => {
+            if !reply.label.eq_bytes("reply 42") { ret 1; }
+            ret reply.value;
+        }
+        Option::None => { ret 2; }
+    }
+}
+
+fn message(own output: Completion<String>) -> i64 eff { mem, sync, diverge } {
+    output.send(string_from_str("ready"));
+    ret 0;
+}
+
+fn skip(own output: Completion<String>) -> i64 eff { mem, sync } {
+    ret 0;
+}
+
+fn main() -> i64 eff { mem, sync, thread, diverge, io } {
+    let done = atomic_new(0);
+    io.println(scoped_reply(done, 42, false));
+    io.println(scoped_reply(done, 17, true));
+    io.println(atomic_load(done));
+    let (sender, slot) = completion::<String>();
+    let text = slot.bind(thread.spawn(message, sender));
+    match text.join() {
+        Option::Some(label) => { if !label.eq_bytes("ready") { ret 3; } }
+        Option::None => { ret 4; }
+    }
+    let (output, result) = completion::<String>();
+    let worker = result.bind(thread.spawn(skip, output));
+    if worker.join().is_some() { ret 5; }
+    ret 0;
+}

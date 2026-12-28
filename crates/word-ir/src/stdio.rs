@@ -558,8 +558,9 @@ pub fn lower(module: &IrModule, backend: Backend) -> Result<Cow<'_, IrModule>, S
     let write = write.then(|| writer(threaded, posix).add(&mut m));
     let numeric = write.filter(|_| integer).map(|id| number(id).add(&mut m));
     for f in &mut m.functions[..module.functions.len()] {
-        let entry = Some(f.id) == module.entry
-            || (module.entry.is_none() && (f.is_pub || f.is_extern_c || f.name == "main"));
+        let is_main = Some(f.id) == module.entry;
+        let flush_at_return =
+            is_main || f.is_extern_c || (module.entry.is_none() && (f.is_pub || f.name == "main"));
         for block in &mut f.blocks {
             let insts = &mut block.insts;
             let types = &mut f.value_types;
@@ -608,13 +609,9 @@ pub fn lower(module: &IrModule, backend: Backend) -> Result<Cow<'_, IrModule>, S
                 insts.push(inst);
             }
             if let Some(write) = write {
-                if entry && matches!(block.term, Terminator::Return { .. }) {
+                if flush_at_return && matches!(block.term, Terminator::Return { .. }) {
                     f.leaf_const_ret = None;
-                    let action = if module.entry.is_some() {
-                        Flush::Finish
-                    } else {
-                        Flush::Drain
-                    };
+                    let action = if is_main { Flush::Finish } else { Flush::Drain };
                     flush(write, types, insts, action);
                 }
             }

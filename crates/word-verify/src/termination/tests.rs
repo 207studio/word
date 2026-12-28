@@ -43,9 +43,18 @@ fn release(own t: Ast) eff { mem } {}";
 
 fn verify(alloc: &str, owner: &str, sealed: bool, app: &str) -> Vec<Diagnostic> {
     let source = format!("{alloc}\n{app}");
-    let mut program = Parser::new(tokenize(&source).unwrap())
+    let program = Parser::new(tokenize(&source).unwrap())
         .parse_program()
         .unwrap();
+    verify_program(alloc, owner, sealed, program)
+}
+
+fn verify_program(
+    alloc: &str,
+    owner: &str,
+    sealed: bool,
+    mut program: word_ast::Program,
+) -> Vec<Diagnostic> {
     let crate_at = |line| {
         if line <= alloc.lines().count() {
             owner
@@ -633,4 +642,213 @@ fn a_shift_of_a_checked_linear_expression_respects_the_operand_width() {
         ret h * h;
     }",
     );
+}
+
+const INDEXED: &str = "
+pub fn slot<T>(view storage: std_alloc__RawBuf<T>, k: i64) -> view T
+    req k >= 0 && k < storage.init
+    eff { mem, raw_mem }
+{
+    let offset = mem.size_of::<T>() * k;
+    ret mem.place::<T>(storage.ptr, offset);
+}";
+
+const CONTAINER: &str = "
+struct Vec<T> { buf: std_alloc__RawBuf<T> }
+fn vec_len<T>(view xs: Vec<T>) -> i64
+    ens ret == xs.buf.used && ret >= 0 && ret <= 268435456
+{ ret xs.buf.init; }
+fn vec_at<T>(view xs: Vec<T>, i: i64) -> view T
+    req i >= 0 && i < xs.buf.used
+    eff { mem }
+{ ret slot(xs.buf, i); }
+";
+
+const WALK: &str = "
+struct Node { children: Vec<Node> }
+fn walk(view tree: Node) dec tree eff { mem } {
+    let view xs = tree.children;
+    let n = vec_len(xs);
+    for i in 0..n {
+        let view child = vec_at(xs, i);
+        walk(child);
+    }
+    if n > 0 { walk(vec_at(xs, 0)); }
+}";
+
+fn indexed_storage() -> String {
+    format!("{RAW_BUF}{INDEXED}").replace("inv init", "model used: i64 = init\ninv init")
+}
+
+#[test]
+fn indexed_descent_follows_owned_storage_across_scopes() {
+    let alloc = indexed_storage();
+    let expr = "
+    enum Expr { Lit(i64), Terms(Vec<Expr>) }
+    fn visit(view expr: Expr) dec expr eff { mem } {
+        match expr {
+            Expr::Lit(value) => {}
+            Expr::Terms(items) => {
+                let i = 0;
+                while i < vec_len(items) inv i >= 0 dec vec_len(items) - i {
+                    visit(vec_at(items, i));
+                    i = i + 1;
+                }
+            }
+        }
+    }";
+    for traversal in [WALK, expr] {
+        let app = format!("{CONTAINER}{traversal}");
+        let diagnostics = verify(&alloc, "arena", true, &app);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+}
+
+#[test]
+fn indexed_projections_depend_on_the_live_prefix() {
+    let alloc = indexed_storage();
+    let app = format!("{CONTAINER}{WALK}");
+    for invalid in [
+        alloc.replace("k >= 0 && ", ""),
+        alloc.replace("k < storage.init", "k <= storage.init"),
+        alloc.replace("k < storage.init", "k < storage.cap"),
+        alloc.replace("storage.ptr, offset", "storage.cap, offset"),
+        alloc.replace("storage.ptr, offset", "storage.ptr, 0"),
+        alloc.replace("::<T>() * k", "::<i64>() * k"),
+        alloc.replace("::<T>() * k", "::<T>() * storage.init"),
+    ] {
+        expect_error(
+            &verify(&invalid, "arena", true, &app),
+            "E_RECURSION_DEC_FAIL",
+            "walk",
+        );
+    }
+    expect_error(
+        &verify(&alloc, "arena", false, &app),
+        "E_RECURSION_DEC_FAIL",
+        "walk",
+    );
+}
+
+#[test]
+fn renamed_indexed_accessors_can_forward_local_borrows() {
+    let rename = |s: &str| {
+        s.replace("std_alloc__RawBuf", "Region")
+            .replace("Vec", "Forest")
+            .replace("vec_at", "read")
+            .replace("vec_len", "size")
+            .replace("children", "branches")
+            .replace("slot", "select")
+            .replace("ptr", "address")
+            .replace("init", "live")
+            .replace("buf", "entries")
+    };
+    let app = format!("{CONTAINER}{WALK}").replace(
+        "ret slot(xs.buf, i);",
+        "let view b = xs.buf; let at = i; let view item = slot(b, at); ret item;",
+    );
+    let diagnostics = verify(&rename(&indexed_storage()), "pool", true, &rename(&app));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
+fn implicit_measure_requires_every_call_to_descend() {
+    for (alloc, app) in [
+        (
+            indexed_storage(),
+            format!("{CONTAINER}{WALK}").replace("dec tree", ""),
+        ),
+        (format!("{BOX}{BORROW}"), TRAVERSE.replace("dec t", "")),
+    ] {
+        let diagnostics = verify(&alloc, "arena", true, &app);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    }
+    let app = format!("{CONTAINER}{WALK}")
+        .replace("dec tree", "")
+        .replace("walk(child)", "walk(tree)");
+    expect_error(
+        &verify(&indexed_storage(), "arena", true, &app),
+        "E_RECURSION_NON_TOTAL",
+        "walk",
+    );
+    let cycle = "struct Item { k:i64 }
+        fn first(view x: Item) { second(x); }
+        fn second(view x: Item) { first(x); }";
+    for f in ["first", "second"] {
+        expect_error(&verify("", "", false, cycle), "E_RECURSION_NON_TOTAL", f);
+    }
+}
+
+#[test]
+fn entry_subterms_must_survive_loop_back_edges() {
+    let alloc = format!("{BOX}{BORROW}");
+    let app = "enum Option<T> { Some(T), None }
+    struct Node { next: Option<std_alloc__Box<Node>> }
+    fn walk(inout t: Option<std_alloc__Box<Node>>) dec t eff { mem } {
+        match inout t {
+            Option::None => {}
+            Option::Some(child) => {
+                let inout n = edit(child);
+                for i in 0..2 { n.next = Option::None; }
+                walk(n.next);
+            }
+        }
+    }";
+    for invalid in [
+        app.to_owned(),
+        app.replace(
+            "n.next = Option::None; }\n                walk(n.next);",
+            "walk(n.next); n.next = Option::None; }",
+        ),
+    ] {
+        expect_error(
+            &verify(&alloc, "arena", true, &invalid),
+            "E_RECURSION_DEC_FAIL",
+            "walk",
+        );
+    }
+}
+
+#[test]
+fn borrowed_index_and_iteration_retain_the_same_provenance() {
+    let alloc = indexed_storage();
+    let collection = CONTAINER.replace(
+        "RawBuf<T> }",
+        "RawBuf<T>, ghost data: Seq<T> = seq_empty() }",
+    );
+    let source = format!(
+        "{alloc}\n{collection}
+        impl<T> Vec<T> {{
+            pub fn len(view self) -> i64
+                ens ret == self.buf.used && ret >= 0 && ret <= 268435456
+            {{ ret vec_len(self); }}
+            pub fn at(view self, i: i64) -> view T
+                req i >= 0 && i < self.buf.used eff {{ mem }}
+            {{ ret vec_at(self, i); }}
+            pub fn index(view self, i: i64) -> view T
+                req i >= 0 && i < self.buf.used eff {{ mem }}
+            {{ ret self.at(i); }}
+        }}
+        struct Node {{ children: Vec<Node> }}
+        fn visit(view n: Node) eff {{ mem }} {{
+            for child in n.children {{ visit(child); }}
+            let view xs = n.children;
+            for i in 0..xs.len() {{ visit(xs[i]); }}
+        }}"
+    );
+    let check = |s: &str| {
+        let mut p = Parser::new(tokenize(s).unwrap()).parse_program().unwrap();
+        word_surface::resolve_surface(&mut p).unwrap();
+        verify_program(&alloc, "arena", true, p)
+    };
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let renamed = check(&source.replace("Vec", "Forest"));
+    assert!(renamed.is_empty(), "{renamed:#?}");
+    for invalid in [
+        source.replace("visit(child)", "visit(n)"),
+        source.replace("visit(xs[i])", "visit(n)"),
+    ] {
+        expect_error(&check(&invalid), "E_RECURSION_DEC_FAIL", "visit");
+    }
 }

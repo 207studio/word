@@ -1,0 +1,92 @@
+use std_core::*;
+use std_collections::*;
+
+fn equal(view a: String, view b: String) -> bool
+    ens ret == (a == b)
+    ens !ret == (a != b)
+    eff { mem }
+{
+    ret string_eq(a, b);
+}
+
+fn different(view a: String, view b: String) -> bool
+    ens ret == (a.units != b.units)
+    eff { mem }
+{
+    ret a != b;
+}
+
+fn test_byte_equality() -> i64 eff { mem } {
+    let a = string_from_str("한\0é");
+    let b = string_from_str("한\0é");
+    let c = string_from_str("한\0ê");
+    assert(a == b);
+    assert(a != c);
+    if a != b || c == b || !equal(a, b) || !different(a, c) { ret 1; }
+    if a != string_from_str("한\0é") || string_new() != string_new() { ret 2; }
+    if string_from_str("a") + "b" != string_from_str("ab") { ret 3; }
+    b.push_byte(33);
+    if a == b || a.len() >= b.len() { ret 4; }
+    ret 0;
+}
+
+fn inspect(view item: Option<String>) -> i64 eff { mem } {
+    while let .Some(value) = item {
+        if value.len() > 0 { ret value.len(); }
+        break;
+    }
+    ret 0;
+}
+
+fn test_while_payloads() -> i64 eff { mem } {
+    let xs: Vec<String> = vec_new();
+    xs.push(string_from_str("left"));
+    xs.push(string_from_str("stop"));
+    xs.push(string_from_str("skip"));
+    xs.push(string_from_str("ok"));
+    let count = 0;
+    while let Option::Some(s) = xs.pop()
+        inv xs.len >= 0
+        dec xs.len
+    {
+        if s.eq_bytes("skip") { continue; }
+        if s.eq_bytes("stop") { break; }
+        count = wrapping_add(count, s.len());
+    }
+    if count != 2 || xs.len() != 1 { ret 1; }
+    let item = xs.pop();
+    if inspect(item) != 4 || inspect(item) != 4 { ret 2; }
+    let numbers: Vec<i64> = vec_new();
+    numbers.push(7);
+    numbers.push(3);
+    while let .Some(n) = numbers.pop() {
+        count = wrapping_add(count, n);
+    }
+    if count != 12 || numbers.len() != 0 { ret 3; }
+    let batches: Vec<Option<String>> = vec_new();
+    batches.push(.None);
+    batches.push(.Some(string_from_str("file")));
+    while let .Some(.Some(s)) = batches.pop() dec batches.len {
+        count = wrapping_add(count, s.len());
+    }
+    if count != 16 || batches.len() != 0 { ret 4; }
+    ret 0;
+}
+
+fn test_compound() -> i64 {
+    let v: i64{0..=84} = 7;
+    v *= 12;
+    v /= 2;
+    v %= 8;
+    let w: u8 = 27;
+    w *= 3;
+    w /= 9;
+    if w != 9 || v != 2 { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_byte_equality() != 0 { ret 1; }
+    if test_while_payloads() != 0 { ret 2; }
+    ret test_compound();
+}

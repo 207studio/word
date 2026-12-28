@@ -1305,7 +1305,7 @@ fn effects_of<'p>(
                         continue;
                     }
                     let mut source = source.clone();
-                    if let Some(dropped) = argument {
+                    if let Some(dropped) = argument.filter(|_| !generics.inherited(k, &source)) {
                         source.via_type = Some(dropped.to_string());
                     }
                     additions.push((source, callee_key.clone()));

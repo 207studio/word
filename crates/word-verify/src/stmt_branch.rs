@@ -15,6 +15,30 @@ mod cells;
 mod join;
 
 impl VerifyState {
+    pub(crate) fn assume_match_arms(
+        &mut self,
+        arms: &[Self],
+        merged: &[(String, String)],
+        shared: usize,
+    ) {
+        let facts = |arm: &Self| {
+            merged
+                .iter()
+                .map(|(var, phi)| {
+                    Formula::eq(LinExpr::var(phi), LinExpr::var(arm.current_ssa(var)))
+                })
+                .chain(arm.path_conds.iter().skip(shared).cloned())
+                .collect::<Vec<_>>()
+        };
+        match arms {
+            [] => {}
+            [arm] => self.path_conds.extend(facts(arm)),
+            _ => self.path_conds.push(Formula::Or(
+                arms.iter().map(|arm| Formula::And(facts(arm))).collect(),
+            )),
+        }
+    }
+
     fn arm_assignment(&self, name: &str, shared: usize) -> Option<(LinExpr, Formula)> {
         let value = self.terms.borrow().alias_of(name)?;
         let equation = Formula::eq(LinExpr::var(name), value.clone());
@@ -264,7 +288,9 @@ impl VerifyState {
     ) {
         let name = self.current_ssa(key);
         let merged = LinExpr::var(&name);
-        let limits = self.var_types.get(key).and_then(Type::int_bounds);
+        let limits = cx
+            .resolve_ssa_key_type(self, key)
+            .and_then(|ty| ty.int_bounds());
         let inferred = linear.and_then(|v| {
             v.coeffs
                 .iter()
@@ -1022,28 +1048,17 @@ impl<'a> UnitCx<'_, 'a> {
                 st.define(&merged, joined_value(&guards, &surviving_arms, &var));
                 merged_pairs.push((var, merged));
             }
-            let joined = linear.is_none()
-                && surviving_arms.len() <= 8
-                && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()), narrowed);
+            let joined = surviving_arms.len() == 1
+                || linear.is_none()
+                    && surviving_arms.len() <= 8
+                    && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()), narrowed);
             if !joined && linear.is_none() && merged_pairs.len() > 1 {
                 st.common_differences(&merged_pairs, &arm_refs);
             }
             self.unmodeled_assumption |=
                 linear.is_none() && !joined && (narrowed || !merged_pairs.is_empty());
             if joined {
-                let mut disj = Vec::new();
-                for arm_st in &surviving_arms {
-                    let mut branch = Vec::new();
-                    for (var, merged) in &merged_pairs {
-                        let a_ssa = arm_st.current_ssa(var);
-                        branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(&a_ssa)));
-                    }
-                    branch.extend(arm_st.path_conds.iter().skip(pre_path_len).cloned());
-                    disj.push(Formula::And(branch));
-                }
-                if !disj.is_empty() {
-                    st.path_conds.push(Formula::Or(disj));
-                }
+                st.assume_match_arms(&surviving_arms, &merged_pairs, pre_path_len);
             }
             for (var, _) in &merged_pairs {
                 self.join_range(st, var, &arm_refs);

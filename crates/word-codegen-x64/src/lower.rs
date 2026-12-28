@@ -244,7 +244,7 @@ impl CodegenX64 {
                     self.emit(&[0xfc, 0xf3, 0xaa]);
                 }
             }
-            Inst::Call { .. } | Inst::ExternCall { .. } => {
+            Inst::Call { .. } | Inst::CallTable { .. } | Inst::ExternCall { .. } => {
                 self.emit_call(module, frame, inst)?;
             }
             Inst::Intrinsic {

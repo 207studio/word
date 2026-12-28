@@ -124,6 +124,29 @@ fn main() -> i64 { let t = Tok { v: 1 }; let w = wrapping_add { v: 2 }; ret t.mi
 }
 
 #[test]
+fn a_local_receiver_can_share_a_name_with_an_intrinsic_namespace() {
+    let dependency = "pub struct Buffer { n: i64 }
+        impl Buffer { pub fn read(view self) -> i64 { ret self.n; } }";
+    let source = "use a::Buffer
+        fn main() -> i64 {
+            let bits = Buffer { n: 42 };
+            ret bits.read();
+        }";
+    load(
+        "local_method",
+        &[("a", "", dependency), ("app", "\"a\"", source)],
+    )
+    .unwrap();
+    let bad = source.replace("bits.read()", "time.read()");
+    let err = load(
+        "missing_method",
+        &[("a", "", dependency), ("app", "\"a\"", &bad)],
+    )
+    .unwrap_err();
+    assert_eq!(err.code, PkgErrorCode::UnresolvedSymbol);
+}
+
+#[test]
 fn dotted_builtin_names_cannot_be_written_as_declarations() {
     for name in ["mem.alloc", "io.println", "thread.spawn", "rt.trap"] {
         let app = format!("fn {name}(x: i64) -> i64 {{ ret x; }}\nfn main() -> i64 {{ ret 0; }}");

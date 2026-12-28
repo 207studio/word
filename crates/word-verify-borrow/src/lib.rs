@@ -1,3 +1,4 @@
+use crate::budget::{Budget, Exhausted, Limits};
 use crate::prov::{
     embed, flatten, index_key, is_exact, is_zero, join_freed, join_slot, names_in, portable,
     segments, single, split_deref, write, Freed, Ids, Mask, Origin, Origins, OutSlot, Outside,
@@ -7,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_own::TypeTable;
+pub mod budget;
 mod calls;
 mod control;
+mod counts;
 pub mod prov;
 
 #[derive(Clone, Default, PartialEq)]
@@ -19,6 +22,7 @@ struct Val {
     ty: Option<Type>,
     sweep: Mask,
     counted: bool,
+    counter: counts::Counter,
     temp: bool,
     owns: bool,
     replaces: bool,
@@ -57,6 +61,7 @@ impl Val {
 
 #[derive(Clone, Default, PartialEq)]
 struct State {
+    credits: BTreeSet<counts::Cell>,
     vars: Vec<(Rc<str>, Rc<Val>)>,
     freed: Rc<Freed>,
     released: Rc<Origins>,
@@ -67,6 +72,7 @@ struct State {
 
 impl State {
     fn merge(mut self, other: State, ids: &mut Ids) -> State {
+        self.credits.retain(|c| other.credits.contains(c));
         for ((_, a), (_, b)) in self.vars.iter_mut().zip(&other.vars) {
             if Rc::ptr_eq(a, b) || a == b {
                 continue;
@@ -87,6 +93,9 @@ impl State {
             a.owner &= b.owner;
             a.sweep |= b.sweep;
             a.counted &= b.counted;
+            if a.counter != b.counter {
+                a.counter = counts::Counter::Unknown;
+            }
             if a.ty.is_none() {
                 a.ty = b.ty.clone();
             }
@@ -195,6 +204,7 @@ fn content(ids: &mut Ids, o: Origin) -> Paths {
 pub struct BorrowReport {
     pub diags: Vec<(Span, String)>,
     pub untracked: HashSet<Span>,
+    pub exhausted: Option<Exhausted>,
 }
 
 struct Loop {
@@ -244,6 +254,7 @@ struct Exit {
 
 struct Flow<'t, 'a> {
     cx: Context<'t, 'a>,
+    work: &'t Budget,
     crate_name: String,
     unit: Option<Type>,
     asked: BTreeSet<String>,
@@ -255,6 +266,7 @@ struct Flow<'t, 'a> {
     bits: HashMap<*const Stmt, Mask>,
     indexed: BTreeSet<String>,
     guards: Vec<(usize, String)>,
+    decrements: HashSet<counts::Decrement>,
     log: Vec<Origin>,
     exit: Option<Exit>,
     out: Placement,
@@ -552,6 +564,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                         ty: v.ty.clone(),
                         sweep: v.sweep,
                         counted: v.counted,
+                        counter: v.counter,
                         ..Val::default()
                     }
                 }
@@ -559,14 +572,22 @@ impl<'t, 'a> Flow<'t, 'a> {
             },
             ExprKind::FieldAccess(base, field) => {
                 let mut v = self.place(base);
-                let length = matches!(v.ty, Some(Type::Slice(_)));
-                v.ty = self.field_ty(v.ty.as_ref(), field);
-                v.prov = if length {
+                let path = format!(".{field}");
+                let ty = self.field_ty(v.ty.as_ref(), field);
+                let prov = if matches!(v.ty, Some(Type::Slice(_))) {
                     Paths::new()
                 } else {
-                    self.project(&v.prov, &format!(".{field}"), v.sweep)
+                    self.project(&v.prov, &path, v.sweep)
                 };
-                v.temp = false;
+                let temp = v.temp && self.needs_drop(ty.as_ref());
+                if temp {
+                    let mut rest = v.clone();
+                    write(&mut rest.prov, &path, &Paths::new(), true);
+                    self.drop_value(rest, e.span, "the rest of a temporary");
+                }
+                v.ty = ty;
+                v.prov = prov;
+                v.temp = temp;
                 self.filtered(v)
             }
             ExprKind::Index(base, index) => {
@@ -638,13 +659,20 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn inner(&mut self, e: &Expr) -> Val {
+        if !self.work.charge(e.span, "expression origins", 1) {
+            return Val::default();
+        }
         match &e.kind {
             ExprKind::Int(0) if self.cx.track => Val {
                 prov: single(ZERO),
+                counter: counts::Counter::Number(0),
                 ..Val::default()
             },
-            ExprKind::Int(_)
-            | ExprKind::SpecInt(_)
+            ExprKind::Int(n) => Val {
+                counter: counts::Counter::Number(*n),
+                ..Val::default()
+            },
+            ExprKind::SpecInt(_)
             | ExprKind::RefSubject(_)
             | ExprKind::Str(_)
             | ExprKind::Unit
@@ -664,12 +692,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                     prov: single_slot(out.scalar()),
                     sweep: out.sweep,
                     counted: out.counted,
+                    counter: out.counter,
                     ..Val::default()
                 };
                 for (op, r) in rights.into_iter().rev() {
                     let b = self.eval(r);
                     out.sweep |= b.sweep;
                     out.counted |= b.counted;
+                    out.counter = out.counter.binary(*op, b.counter);
                     let logical = matches!(
                         op,
                         BinOp::Eq
@@ -689,12 +719,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 out
             }
-            ExprKind::UnOp(_, x) => {
+            ExprKind::UnOp(op, x) => {
                 let v = self.eval(x);
                 Val {
                     prov: single_slot(v.scalar()),
                     sweep: v.sweep,
                     counted: v.counted,
+                    counter: v.counter.unary(*op),
                     ..Val::default()
                 }
             }
@@ -901,6 +932,13 @@ impl<'t, 'a> Flow<'t, 'a> {
             self.release(&set, span);
             return;
         }
+        let scan = self.ids.source_count() + self.st.vars.len() + self.st.cells.len();
+        if !self
+            .work
+            .charge(span, "resource lifetime", set.len().saturating_mul(scan))
+        {
+            return;
+        }
         self.check_escaped(&set, span);
         let bits = if sweep == 0 { KILLED } else { sweep };
         for o in set {
@@ -1018,6 +1056,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         span: Span,
         what: &dyn Fn(usize) -> String,
     ) {
+        self.count_effects(callee, at);
         let before: Vec<Option<Paths>> = (0..=callee.kills.keys().map(|k| k.0).max().unwrap_or(0))
             .map(|i| {
                 let (v, rel) = at(i)?;
@@ -1166,6 +1205,26 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.asked.extend(unit.clone());
                 let unit = unit.and_then(|k| self.cx.placements.get(&k));
                 if let Some(unit) = unit {
+                    if self.cx.track {
+                        for (i, path) in &unit.uses {
+                            if *i == 0 {
+                                let full = format!("{rel}{path}");
+                                let val = self.st.vars[v].1.clone();
+                                let mut projected = self.project(&val.prov, &full, val.sweep);
+                                let slot = projected.remove("").unwrap_or_default();
+                                self.live(&slot, span, || {
+                                    format!(
+                                        "use-after-free: dropping {what} accesses storage that was (or may have been) freed"
+                                    )
+                                });
+                                for o in slot.keys() {
+                                    if let Some((p, q)) = self.ids.entry(*o) {
+                                        self.out.uses.insert((p, portable(q)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let at = |i: usize| (i == 0).then(|| (v, rel.to_string()));
                     self.apply_kills(unit, &at, span, &|_| {
                         format!("double free: dropping {what} frees a buffer that was (or may have been) freed already")
@@ -1343,9 +1402,24 @@ pub fn analyze(
     f: &FnDecl,
     unit: bool,
 ) -> (BorrowReport, Placement, BTreeSet<String>) {
+    analyze_with(cx, f, unit, &Budget::new(PLACEMENT_LIMITS))
+}
+
+pub const PLACEMENT_LIMITS: Limits = Limits {
+    function: 16_777_216,
+    obligation: 1_048_576,
+};
+
+fn analyze_with(
+    cx: Context<'_, '_>,
+    f: &FnDecl,
+    unit: bool,
+    work: &Budget,
+) -> (BorrowReport, Placement, BTreeSet<String>) {
     let track = cx.track;
     let mut flow = Flow {
         cx,
+        work,
         crate_name: f.crate_name.clone(),
         unit: f.params.first().filter(|_| unit).map(|p| p.ty.clone()),
         asked: BTreeSet::new(),
@@ -1357,6 +1431,7 @@ pub fn analyze(
         bits: HashMap::new(),
         indexed: BTreeSet::new(),
         guards: Vec::new(),
+        decrements: HashSet::new(),
         log: Vec::new(),
         exit: None,
         out: Placement::default(),
@@ -1381,14 +1456,16 @@ pub fn analyze(
         flow.st.vars.truncate(f.params.len());
         flow.leave(Val::default(), f.span);
     }
+    flow.report.exhausted = work.exhausted();
     flow.finish(&f.params, f.ret_ty.is_numeric())
 }
 
-const CYCLE_ROUNDS: usize = 8;
+pub const RECURSIVE_ROUND_WORK: usize = 65_536;
 const CELL_LIMIT: usize = 32;
 
 pub fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>) -> Placed {
     let mut out = PlacementIndex::default();
+    let mut budgets = BTreeMap::new();
     let mut open: BTreeSet<&str> = BTreeSet::new();
     let mut again: BTreeSet<String> = BTreeSet::new();
     for start in bodies.keys() {
@@ -1401,13 +1478,16 @@ pub fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>
             open.insert(key);
             out.placements.entry(key.to_string()).or_default();
             let (f, unit) = bodies[key];
-            let (report, placement, mut asked) = analyze(
+            let (report, placement, mut asked) = analyze_with(
                 Context {
                     placements: &out.placements,
                     ..cx
                 },
                 f,
                 unit,
+                budgets
+                    .entry(key)
+                    .or_insert_with(|| Budget::new(PLACEMENT_LIMITS)),
             );
             asked.retain(|k| bodies.contains_key(k));
             let missing: Vec<&str> = asked
@@ -1435,18 +1515,24 @@ pub fn place_all(cx: Context<'_, '_>, bodies: &BTreeMap<String, (&FnDecl, bool)>
             users.entry(k.clone()).or_default().push(user.clone());
         }
     }
-    for _ in 0..CYCLE_ROUNDS {
+    while !again.is_empty() {
         for key in std::mem::take(&mut again) {
             let (f, unit) = bodies[key.as_str()];
-            let (report, placement, _) = analyze(
+            let work = &budgets[key.as_str()];
+            if !work.charge(f.span, "recursive ownership summary", RECURSIVE_ROUND_WORK) {
+                out.reports.get_mut(&key).unwrap().exhausted = work.exhausted();
+                continue;
+            }
+            let (report, placement, _) = analyze_with(
                 Context {
                     placements: &out.placements,
                     ..cx
                 },
                 f,
                 unit,
+                work,
             );
-            if out.placements[&key] != placement {
+            if report.exhausted.is_none() && out.placements[&key] != placement {
                 again.extend(users.get(&key).into_iter().flatten().cloned());
                 out.placements.insert(key.clone(), placement);
             }

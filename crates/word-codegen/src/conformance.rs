@@ -1709,3 +1709,171 @@ fn binary_constant_arrays_reach_every_data_section() {
         assert_eq!(binary.windows(data.len()).filter(|w| *w == data).count(), 1);
     }
 }
+
+#[test]
+fn call_tables_dispatch_across_abis_and_trap_before_narrowing() {
+    use word_ir::{Inst, IrParam};
+    let program = parse(
+        r#"
+        struct Pair { x: i64, y: i64 }
+        pub fn left(view p: Pair) -> Pair { ret Pair { x: p.x, y: p.y }; }
+        pub fn right(view p: Pair) -> Pair { ret Pair { x: p.y, y: p.x }; }
+        pub fn whole(s: Slice<u8>) -> Slice<u8> { ret s; }
+        pub fn tail(s: Slice<u8>) -> Slice<u8> { ret slice.sub(s, 1, s.len); }
+        pub fn inc(inout x: i64) { x = x + 1; }
+        pub fn step(inout x: i64) { x = x + 2; }
+        pub fn sum_a(x: f64, a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,k:i64) -> f64 { ret x + (k as f64); }
+        pub fn sum_b(x: f64, a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i64,h:i64,k:i64) -> f64 { ret x + (k as f64) + 1.0; }
+        pub fn dispatch(index: i64) -> i64 {
+            let p = Pair { x: 21, y: 31 };
+            let q = left(p);
+            let s = whole(slice.from_str("abcd"));
+            let n = 10;
+            inc(n);
+            inc(n);
+            let f = sum_a(1.0,1,2,3,4,5,6,7,8,4);
+            ret q.x + s.len + n + (f as i64);
+        }
+        fn main() -> i64 { ret dispatch(1); }
+    "#,
+    );
+    let mut module = word_ir_lower::lower_program(
+        &program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .unwrap();
+    let pairs = [
+        ("left", "right"),
+        ("whole", "tail"),
+        ("inc", "step"),
+        ("sum_a", "sum_b"),
+    ]
+    .map(|(a, b)| [module.fn_index[a], module.fn_index[b]]);
+    let caller = &mut module.functions[module.fn_index["dispatch"].0 as usize];
+    let IrParam::Scalar { val: index, .. } = caller.params[0] else {
+        unreachable!()
+    };
+    for inst in caller.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::Call {
+            dst,
+            dst_len,
+            callee,
+            args,
+            sret,
+        } = inst
+        {
+            let targets = pairs.iter().find(|p| p[0] == *callee).unwrap();
+            *inst = Inst::CallTable {
+                dst: *dst,
+                dst_len: *dst_len,
+                index,
+                callees: targets.to_vec(),
+                args: std::mem::take(args),
+                sret: *sret,
+            };
+        }
+    }
+    word_ir::verify_module(&module).unwrap();
+    let interpret = |i| interpret_fn_with_hosts(&module, "dispatch", &[i], &hosts());
+    for (i, want) in [(0, 42), (1, 54)] {
+        assert_eq!(interpret(i).unwrap().ret, InterpVal::Scalar(want));
+    }
+    for i in [-1, 2, 1 << 32] {
+        assert!(interpret(i).unwrap_err().contains("trap"));
+    }
+    let plan = checked_plan("linux-x64", "executable", || {
+        CodegenX64::compile_ir_to_elf_bytes(&module).unwrap()
+    });
+    let tables = plan
+        .spans
+        .iter()
+        .filter(|s| s.kind == word_ir::live::SpanKind::CallTable)
+        .collect::<Vec<_>>();
+    assert_eq!(tables.len(), pairs.len());
+    let mut damaged = CodegenX64::compile_ir_to_elf_bytes(&module).unwrap();
+    damaged[tables[0].start] ^= 1;
+    assert!(crate::size::report(&plan, "linux-x64", "executable", &damaged, None).is_err());
+    checked_plan("linux-x64", "object", || {
+        CodegenX64::compile_ir_to_elf_object_bytes(&module).unwrap()
+    });
+    checked_plan("windows-x64", "executable", || {
+        crate::pe64::compile_ir_to_pe64_bytes(&module).unwrap()
+    });
+    checked_plan("linux-arm64", "executable", || {
+        crate::aarch64::compile_ir_to_elf_arm64_bytes(&module).unwrap()
+    });
+    checked_plan("macos-arm64", "object", || {
+        crate::macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS).unwrap()
+    });
+    let plan = checked_plan("wasm32", "wasm_module", || {
+        CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap()
+    });
+    let tables = plan
+        .spans
+        .iter()
+        .filter(|s| s.section == "element")
+        .collect::<Vec<_>>();
+    assert_eq!(tables.len(), pairs.len());
+    let mut damaged = CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap();
+    damaged[tables[0].relocations[0].offset] ^= 1;
+    assert!(crate::size::report(&plan, "wasm32", "wasm_module", &damaged, None).is_err());
+    let mut sources = word_ast::SourceMap::new();
+    sources.add_file("test", "tables.word");
+    let debug = word_ir::debug::DebugInfo::new(&program, &sources);
+    for (target, kind) in [("macos-arm64", "object"), ("linux-x64", "executable")] {
+        checked_plan(target, kind, || {
+            crate::compile_ir_with_debug(&module, target, &debug)
+                .unwrap()
+                .into_bytes()
+        });
+    }
+    let wasm = CodegenWasm::compile_ir_to_wasm_bytes(&module).unwrap();
+    let out = node(
+        &wasm,
+        r#"
+        const {dispatch} = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;
+        if (dispatch(0n) !== 42n || dispatch(1n) !== 54n) throw Error("wrong target");
+        for (const i of [-1n, 2n, 4294967296n]) {
+            try { dispatch(i); throw Error("no trap"); }
+            catch (e) { if (!(e instanceof WebAssembly.RuntimeError)) throw e; }
+        }
+    "#,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        module.entry = None;
+        word_ir::live::compact(&mut module, &Default::default()).unwrap();
+        let obj =
+            crate::macho64::compile_ir_to_macho_arm64_bytes(&module, ApplePlatform::MacOS).unwrap();
+        let dir = TempDir::new();
+        let exe = link(
+            &dir,
+            &obj,
+            r#"
+            #include <stdlib.h>
+            long long dispatch(long long);
+            int main(int argc, char **argv) { return (int)dispatch(atoll(argv[1])); }
+        "#,
+        );
+        let run = |i: i64| {
+            Command::new(&exe)
+                .arg(i.to_string())
+                .output()
+                .unwrap()
+                .status
+        };
+        assert_eq!(run(0).code(), Some(42));
+        assert_eq!(run(1).code(), Some(54));
+        for i in [-1, 2, 1 << 32] {
+            assert_eq!(run(i).signal(), Some(5));
+        }
+    }
+}

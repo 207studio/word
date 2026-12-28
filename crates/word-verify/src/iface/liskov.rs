@@ -485,6 +485,9 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         for impl_ens in &impl_fn.ensures {
+            if super::key_dependency(impl_ens) {
+                continue;
+            }
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(impl_ens, &mut old_paths);
             let mut ens_subst = HashMap::new();
@@ -575,6 +578,10 @@ impl<'a> UnitCx<'_, 'a> {
 
         for iface_ens in &im.ensures {
             let renamed = rename_vars_in_expr(iface_ens, &param_rename);
+            if super::key_dependency(&renamed) && impl_fn.ensures.iter().any(super::key_dependency)
+            {
+                continue;
+            }
             let mut old_paths = Vec::new();
             let rewritten = rewrite_old(&renamed, &mut old_paths);
             let mut ens_subst = HashMap::new();

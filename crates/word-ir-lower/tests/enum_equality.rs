@@ -111,17 +111,30 @@ fn operands_evaluate_left_to_right_exactly_once() {
         enum M { A(i64), B }
         fn mk(n: i64) -> M eff { io } { io.println(n); ret M::A(n); }
         fn note(n: i64) -> i64 eff { io } { io.println(n); ret n; }
-        fn bump(inout x: M) -> i64 { x = M::A(2); ret 1; }
+        fn bump(inout x: M) -> i64 eff { io } { io.println(11); x = M::A(2); ret 1; }
         fn main() -> i64 eff { io } {
             io.println(mk(7) == M::A(note(7)));
             io.println(M::A(note(8)) == mk(9));
             let x = M::A(1);
-            io.println(x == M::A(bump(x)));
-            io.println(x == M::A(2));
+            let y = M::A(0);
+            io.println(x == M::A(bump(y)));
+            io.println(y == M::A(2));
             ret 0;
         }
     "#);
-    assert_eq!(out, [7, 7, 1, 8, 9, 0, 1, 1]);
+    assert_eq!(out, [7, 7, 1, 8, 9, 0, 11, 1, 1]);
+    rejects(
+        r#"
+        enum M { A(i64), B }
+        fn bump(inout x: M) -> i64 { x = M::A(2); ret 1; }
+        fn main() -> i64 eff { io } {
+            let x = M::A(1);
+            io.println(x == M::A(bump(x)));
+            ret 0;
+        }
+    "#,
+        "E_ALIAS_CONFLICT",
+    );
 }
 
 #[test]

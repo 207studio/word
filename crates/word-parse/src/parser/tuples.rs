@@ -3,18 +3,18 @@ use std::collections::HashSet;
 use word_ast::ast::*;
 
 mod guards;
+mod patterns;
 use guards::Case;
 
 struct Pattern {
     expr: Option<Expr>,
-    binding: Option<String>,
-    names_payload: bool,
-    projections: Vec<Stmt>,
+    names: HashSet<String>,
 }
 
 #[derive(Default)]
 struct PatternSet {
     integers: HashSet<i128>,
+    alternatives: std::collections::BTreeMap<i128, i128>,
     booleans: HashSet<bool>,
     wildcard: bool,
 }
@@ -37,7 +37,7 @@ impl PatternSet {
             return Err("unreachable match pattern after wildcard");
         }
         let grouped = !first || more;
-        if grouped && pattern.names_payload {
+        if grouped && !pattern.names.is_empty() {
             return Err("payload bindings are not supported in OR patterns");
         }
         let Some(expr) = &pattern.expr else {
@@ -47,18 +47,39 @@ impl PatternSet {
             self.wildcard = true;
             return Ok(());
         };
+        if grouped {
+            let bounds = expr.pattern_integer().map(|n| (n, n)).or_else(|| {
+                let range = expr.range_spec()?;
+                Some((
+                    range.lower.pattern_integer()?,
+                    range.upper.pattern_integer()? - i128::from(!range.upper_closed),
+                ))
+            });
+            if let Some((lo, hi)) = bounds {
+                if let Some((&a, &b)) = self.alternatives.range(..=hi).next_back() {
+                    if b >= lo {
+                        return Err(if (a, b) == (lo, hi) {
+                            "duplicate match pattern"
+                        } else {
+                            "overlapping alternatives in OR pattern"
+                        });
+                    }
+                }
+                self.alternatives.insert(lo, hi);
+            }
+        }
         let unique = if let Some(value) = expr.pattern_integer() {
             self.integers.insert(value)
         } else {
             match &expr.kind {
                 ExprKind::Bool(value) => self.booleans.insert(*value),
-                ExprKind::EnumVariant { payload: None, .. }
-                | ExprKind::Float(_)
-                | ExprKind::Var(_) => true,
+                ExprKind::EnumVariant { .. } | ExprKind::Float(_) | ExprKind::Var(_) => true,
                 ExprKind::UnOp(UnOp::Neg, value) if matches!(value.kind, ExprKind::Float(_)) => {
                     true
                 }
-                _ if grouped => return Err("expected a scalar or enum variant in OR pattern"),
+                _ if grouped && expr.range_spec().is_none() => {
+                    return Err("expected a scalar or enum variant in OR pattern")
+                }
                 _ => true,
             }
         };
@@ -68,28 +89,28 @@ impl PatternSet {
 
 impl Pattern {
     fn expand(mut patterns: Vec<Self>, body: Vec<Stmt>, inout: bool, arms: &mut Vec<MatchArm>) {
+        let first = arms.len();
         let last = patterns.pop().unwrap();
         for pattern in patterns {
             arms.push(pattern.arm(crate::copy::copy_block(&body), inout));
         }
         arms.push(last.arm(body, inout));
+        for arm in &mut arms[first + 1..] {
+            arm.origin = ArmOrigin::Alternative;
+        }
     }
 
     fn binds_move(&self) -> bool {
-        self.binding.as_deref() == Some("move")
-            || self
-                .projections
-                .iter()
-                .any(|s| matches!(&s.kind, StmtKind::Let {name, ..} if name == "move"))
+        self.names.contains("move")
     }
 
-    fn arm(mut self, body: Vec<Stmt>, inout: bool) -> MatchArm {
-        self.projections.extend(body);
+    fn arm(self, body: Vec<Stmt>, inout: bool) -> MatchArm {
         MatchArm {
+            origin: Default::default(),
             inout,
             pattern: self.expr,
-            binding: self.binding,
-            body: self.projections,
+            binding: None,
+            body,
         }
     }
 }
@@ -199,18 +220,69 @@ impl Parser {
         self.payload_expr(args, span)
     }
 
-    pub(super) fn if_let(&mut self, value: bool) -> Result<(Expr, Vec<MatchArm>), String> {
+    fn let_subject(&mut self) -> Result<(Vec<Pattern>, Expr), String> {
         self.expect(TokenKind::Let)?;
-        let patterns = self.match_alternatives(false)?;
-        let wildcard = patterns[0].expr.is_none();
+        let patterns = self.match_alternatives()?;
         self.expect(TokenKind::Eq)?;
         let scrutinee = self.parse_expr_no_struct()?;
+        Ok((patterns, scrutinee))
+    }
+
+    fn let_body(&mut self, patterns: &[Pattern], span: Span) -> Result<Vec<Stmt>, String> {
         let before = self.pos + self.expanded_pattern_tokens;
-        let mut then_body = self.with_move_binding(patterns[0].binds_move(), Self::parse_block)?;
+        let body = self.with_move_binding(patterns[0].binds_move(), Self::parse_block)?;
         self.charge_expansion(
-            scrutinee.span,
+            span,
             (self.pos + self.expanded_pattern_tokens - before).saturating_mul(patterns.len() - 1),
         )?;
+        Ok(body)
+    }
+
+    pub(super) fn while_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
+        let (patterns, scrutinee) = self.let_subject()?;
+        let (invariants, decreases) = self.loop_clauses()?;
+        let body = self.let_body(&patterns, scrutinee.span)?;
+        let refutable = patterns[0]
+            .expr
+            .as_ref()
+            .is_some_and(|pattern| !patterns::irrefutable_product(pattern));
+        let mut arms = Vec::new();
+        Pattern::expand(patterns, body, false, &mut arms);
+        if refutable {
+            arms.push(MatchArm {
+                origin: ArmOrigin::Implicit,
+                inout: false,
+                pattern: None,
+                binding: None,
+                body: vec![Stmt {
+                    kind: StmtKind::Break,
+                    span,
+                }],
+            });
+        }
+        self.lower_simple_payloads(&mut arms);
+        Ok(vec![Stmt {
+            kind: StmtKind::While {
+                test_prefix: Vec::new(),
+                cond: Expr {
+                    kind: ExprKind::Bool(true),
+                    span,
+                },
+                invariants,
+                decreases,
+                body: vec![Stmt {
+                    span: scrutinee.span,
+                    kind: StmtKind::Match { scrutinee, arms },
+                }],
+            },
+            span,
+        }])
+    }
+
+    pub(super) fn if_let(&mut self, value: bool) -> Result<(Expr, Vec<MatchArm>), String> {
+        let (patterns, scrutinee) = self.let_subject()?;
+        let wildcard = patterns[0].expr.is_none();
+        let mut then_body = self.let_body(&patterns, scrutinee.span)?;
         if wildcard && self.peek().kind == TokenKind::Else {
             return Err(self.pattern_error(self.peek().span, "unreachable else after wildcard"));
         }
@@ -219,6 +291,7 @@ impl Parser {
                 self.pattern_error(self.peek().span, "expected 'else' in if let expression")
             );
         }
+        let implicit = self.peek().kind != TokenKind::Else;
         let mut else_body = self.else_block()?;
         if value {
             super::promote_tail_value_stmt(&mut then_body);
@@ -226,15 +299,35 @@ impl Parser {
         }
         let mut arms = Vec::new();
         Pattern::expand(patterns, then_body, false, &mut arms);
-        if !wildcard {
+        if !wildcard
+            && !(implicit
+                && arms[0]
+                    .pattern
+                    .as_ref()
+                    .is_some_and(patterns::irrefutable_product))
+        {
             arms.push(MatchArm {
+                origin: if implicit {
+                    ArmOrigin::Implicit
+                } else {
+                    ArmOrigin::Written
+                },
                 inout: false,
                 pattern: None,
                 binding: None,
                 body: else_body,
             });
         }
+        self.lower_simple_payloads(&mut arms);
         Ok((scrutinee, arms))
+    }
+
+    fn lower_simple_payloads(&mut self, arms: &mut [MatchArm]) {
+        if !arms.iter().any(MatchArm::needs_pattern_compilation) {
+            for arm in arms {
+                self.simple_payload(arm);
+            }
+        }
     }
 
     pub(super) fn match_arms(
@@ -249,7 +342,7 @@ impl Parser {
         let mut seen = PatternSet::default();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let start = self.peek().span;
-            let alternatives = self.match_alternatives(inout)?;
+            let alternatives = self.match_alternatives()?;
             let guarded = self.peek().kind == TokenKind::If;
             for pat in &alternatives {
                 let at = pat.expr.as_ref().map_or(start, |e| e.span);
@@ -287,6 +380,29 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
+        if cases.iter().any(|c| c.arm.needs_pattern_compilation()) {
+            return Ok(cases
+                .into_iter()
+                .map(|mut case| {
+                    if let Some(guard) = case.guard {
+                        case.arm.body.insert(
+                            0,
+                            patterns::binding(
+                                PATTERN_GUARD.into(),
+                                Ownership::Copy,
+                                Type::Bool,
+                                guard,
+                                case.start,
+                            ),
+                        );
+                    }
+                    case.arm
+                })
+                .collect());
+        }
+        for case in &mut cases {
+            self.simple_payload(&mut case.arm);
+        }
         self.lower_guards(scrutinee, cases, value)
     }
 
@@ -298,12 +414,12 @@ impl Parser {
         Ok(())
     }
 
-    fn match_alternatives(&mut self, inout: bool) -> Result<Vec<Pattern>, String> {
+    fn match_alternatives(&mut self) -> Result<Vec<Pattern>, String> {
         let mut seen = PatternSet::default();
         let mut patterns = Vec::new();
         loop {
             let at = self.peek().span;
-            let pattern = self.match_pattern(inout)?;
+            let pattern = self.match_pattern()?;
             let more = self.peek().kind == TokenKind::Pipe;
             seen.insert(&pattern, patterns.is_empty(), more)
                 .map_err(|message| self.pattern_error(at, message))?;
@@ -315,143 +431,9 @@ impl Parser {
         }
     }
 
-    fn pattern_error(&mut self, span: Span, message: &str) -> String {
+    pub(super) fn pattern_error(&mut self, span: Span, message: &str) -> String {
         self.record_failure(span);
         format!("line {}:{}: {message}", span.line, span.col)
-    }
-
-    fn match_pattern(&mut self, inout: bool) -> Result<Pattern, String> {
-        let expr = self.parse_match_pattern()?;
-        let mut result = Pattern {
-            expr,
-            binding: None,
-            names_payload: false,
-            projections: Vec::new(),
-        };
-        if matches!(
-            result.expr.as_ref().map(|e| &e.kind),
-            Some(ExprKind::EnumVariant { .. })
-        ) && self.peek().kind == TokenKind::LParen
-        {
-            let (binding, projections, names_payload) = self.unpack_bindings(
-                true,
-                if inout {
-                    Ownership::Inout
-                } else {
-                    Ownership::Copy
-                },
-            )?;
-            result.binding = (binding != "_").then_some(binding);
-            result.names_payload = names_payload;
-            result.projections = projections;
-        }
-        Ok(result)
-    }
-
-    fn unpack_bindings(
-        &mut self,
-        pattern: bool,
-        ownership: Ownership,
-    ) -> Result<(String, Vec<Stmt>, bool), String> {
-        let span = self.expect(TokenKind::LParen)?.span;
-        let mut names = Vec::new();
-        let mut seen = HashSet::new();
-        loop {
-            let (name, at) = self.expect_ident()?;
-            reject_reserved_ident(&name, at)?;
-            if name != "_" && !seen.insert(name.clone()) {
-                self.record_failure(at);
-                return Err(format!(
-                    "line {}:{}: duplicate binding '{name}'",
-                    at.line, at.col
-                ));
-            }
-            names.push((name, at));
-            if self.peek().kind != TokenKind::Comma {
-                break;
-            }
-            self.advance();
-            if self.peek().kind == TokenKind::RParen {
-                break;
-            }
-        }
-        self.expect(TokenKind::RParen)?;
-        let n = names.len();
-        if n == 1 {
-            if pattern {
-                return Ok((names.remove(0).0, Vec::new(), !seen.is_empty()));
-            }
-            self.record_failure(span);
-            return Err(arity_error(span));
-        }
-        self.tuples.entry(n).or_insert(span);
-        let id = self.desugar_counter;
-        self.desugar_counter += 1;
-        let temp = format!("__word_unpack{n}_{id}");
-        let projections = names
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, span))| {
-                let base = Expr {
-                    kind: ExprKind::Var(temp.clone()),
-                    span,
-                };
-                let value = Expr {
-                    kind: ExprKind::FieldAccess(Box::new(base), i.to_string()),
-                    span,
-                };
-                let name = if name == "_" {
-                    format!("__word_ignore{id}_{i}")
-                } else {
-                    name
-                };
-                Stmt {
-                    kind: StmtKind::Let {
-                        name,
-                        ownership,
-                        ty: Type::Infer,
-                        refinement: None,
-                        value,
-                    },
-                    span,
-                }
-            })
-            .collect();
-        Ok((temp, projections, !seen.is_empty()))
-    }
-
-    pub(super) fn unpack_let(
-        &mut self,
-        span: Span,
-        ownership: Ownership,
-    ) -> Result<Vec<Stmt>, String> {
-        let (name, projections, _) = self.unpack_bindings(
-            false,
-            match ownership {
-                Ownership::View | Ownership::Inout => ownership,
-                _ => Ownership::Copy,
-            },
-        )?;
-        let ty = if self.peek().kind == TokenKind::Colon {
-            self.advance();
-            self.parse_unrefined_type("tuple binding")?
-        } else {
-            Type::Infer
-        };
-        self.expect(TokenKind::Eq)?;
-        let value = self.parse_expr()?;
-        let mut stmts = vec![Stmt {
-            kind: StmtKind::Let {
-                name,
-                ownership,
-                ty,
-                refinement: None,
-                value,
-            },
-            span,
-        }];
-        stmts.extend(projections);
-        Ok(stmts)
     }
 
     pub(super) fn field_name(&mut self) -> Result<(String, Span), String> {

@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use word_ir::stdio::CAPACITY;
 
@@ -494,6 +494,26 @@ struct Frame<'a> {
     thread: Option<i64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Address(i64),
+    Join(i64),
+}
+
+struct Suspended<'a> {
+    frames: Vec<Frame<'a>>,
+    stack: Vec<u8>,
+    wait: Option<Wait>,
+}
+
+enum Step<'a> {
+    Next,
+    Call(Frame<'a>),
+    Spawn(Vec<i64>, Option<ValueId>),
+    Block(Wait),
+    Wake(i64),
+}
+
 struct Interpreter<'a> {
     module: &'a IrModule,
     hosts: Option<&'a HostRegistry>,
@@ -502,7 +522,7 @@ struct Interpreter<'a> {
     steps: u64,
     step_limit: u64,
     clock_ns: i64,
-    threads: BTreeMap<i64, i64>,
+    threads: BTreeMap<i64, Option<i64>>,
     next_thread: i64,
     exit_code: Option<i64>,
 }
@@ -728,12 +748,25 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    fn resume(&mut self, tasks: &mut VecDeque<Suspended<'a>>) -> Result<Vec<Frame<'a>>, String> {
+        let index = tasks
+            .iter()
+            .position(|task| task.wait.is_none())
+            .ok_or_else(|| {
+                "interpreter: trap: sync.wait would block (no runnable threads)".to_string()
+            })?;
+        let task = tasks.remove(index).expect("runnable thread");
+        self.mem.stack = task.stack;
+        Ok(task.frames)
+    }
+
     fn exec_iterative(
         &mut self,
         root_func: &'a IrFunc,
         root_args: &[i64],
         root_sret: Option<i64>,
     ) -> Result<CallReturn, String> {
+        let mut tasks: VecDeque<Suspended> = VecDeque::new();
         let mut frames = Vec::with_capacity(16);
         frames.push(self.build_frame(root_func, root_args, root_sret, None, None, 0)?);
 
@@ -752,12 +785,47 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 self.tick()?;
-                if let Some(new_frame) = self.exec_inst(
+                match self.exec_inst(
                     inst,
                     frames.last_mut().expect("non-empty frame stack"),
                     depth,
                 )? {
-                    frames.push(new_frame);
+                    Step::Next => {}
+                    Step::Call(frame) => frames.push(frame),
+                    Step::Spawn(args, dst) => {
+                        let stack = std::mem::take(&mut self.mem.stack);
+                        let child = self.spawn_thread(&args)?;
+                        if let Some(dst) = dst {
+                            let parent = frames.last_mut().expect("spawning frame");
+                            set_val(&mut parent.vals, dst, child.thread.expect("thread handle"));
+                        }
+                        tasks.push_front(Suspended {
+                            frames,
+                            stack,
+                            wait: None,
+                        });
+                        frames = vec![child];
+                    }
+                    Step::Block(wait) => {
+                        if matches!(wait, Wait::Join(_)) {
+                            frames.last_mut().expect("joining frame").inst_idx -= 1;
+                        }
+                        let stack = std::mem::take(&mut self.mem.stack);
+                        tasks.push_back(Suspended {
+                            frames,
+                            stack,
+                            wait: Some(wait),
+                        });
+                        frames = self.resume(&mut tasks)?;
+                    }
+                    Step::Wake(ptr) => {
+                        if let Some(task) = tasks
+                            .iter_mut()
+                            .find(|task| task.wait == Some(Wait::Address(ptr)))
+                        {
+                            task.wait = None;
+                        }
+                    }
                 }
                 if let Some(code) = self.exit_code {
                     return Ok(CallReturn::Exit(code));
@@ -832,13 +900,16 @@ impl<'a> Interpreter<'a> {
                     };
                     self.mem.pop_stack(popped.frame_prev_stack);
 
-                    let call_ret = match (popped.thread, call_ret) {
-                        (Some(handle), CallReturn::Scalar(v)) => {
-                            self.threads.insert(handle, v);
-                            CallReturn::Scalar(handle)
+                    if let (Some(handle), CallReturn::Scalar(v)) = (popped.thread, &call_ret) {
+                        self.threads.insert(handle, Some(*v));
+                        for task in &mut tasks {
+                            if task.wait == Some(Wait::Join(handle)) {
+                                task.wait = None;
+                            }
                         }
-                        (_, other) => other,
-                    };
+                        frames = self.resume(&mut tasks)?;
+                        continue;
+                    }
 
                     if let Some(caller) = frames.last_mut() {
                         match call_ret {
@@ -908,7 +979,7 @@ impl<'a> Interpreter<'a> {
         inst: &Inst,
         frame: &mut Frame<'a>,
         depth: usize,
-    ) -> Result<Option<Frame<'a>>, String> {
+    ) -> Result<Step<'a>, String> {
         let func_name = &frame.func.name;
         let vals = &mut frame.vals;
         match inst {
@@ -1072,10 +1143,28 @@ impl<'a> Interpreter<'a> {
             Inst::Call {
                 dst,
                 dst_len,
-                callee,
                 args,
                 sret,
+                ..
+            }
+            | Inst::CallTable {
+                dst,
+                dst_len,
+                args,
+                sret,
+                ..
             } => {
+                let index = if let Inst::CallTable { index, .. } = inst {
+                    get_val(vals, *index, func_name)?
+                } else {
+                    0
+                };
+                let callee = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| inst.callees().get(i))
+                    .ok_or_else(|| {
+                        format!("interpreter: trap: call table index {index} out of bounds")
+                    })?;
                 let callee_fn = self.resolve_func(*callee)?;
                 let mut arg_vals = Vec::with_capacity(args.len());
                 for &a in args {
@@ -1103,7 +1192,7 @@ impl<'a> Interpreter<'a> {
                 }
                 let new_frame =
                     self.build_frame(callee_fn, &arg_vals, callee_sret, *dst, *dst_len, depth)?;
-                return Ok(Some(new_frame));
+                return Ok(Step::Call(new_frame));
             }
             Inst::Intrinsic {
                 dst,
@@ -1115,21 +1204,35 @@ impl<'a> Interpreter<'a> {
                 for &a in args {
                     arg_vals.push(get_val(vals, a, func_name)?);
                 }
-                if *kind == IntrinsicKind::ThreadSpawn {
-                    return self.spawn_thread(&arg_vals, *dst, depth).map(Some);
+                match kind {
+                    IntrinsicKind::ThreadSpawn => return Ok(Step::Spawn(arg_vals, *dst)),
+                    IntrinsicKind::SyncWait => {
+                        let [ptr, expected] = expect_args::<2>("SyncWait", &arg_vals)?;
+                        if self.atomic_read(ptr)? as u32 == expected as u32 {
+                            return Ok(Step::Block(Wait::Address(ptr)));
+                        }
+                        return Ok(Step::Next);
+                    }
+                    IntrinsicKind::SyncWakeOne => {
+                        let [ptr] = expect_args::<1>("SyncWakeOne", &arg_vals)?;
+                        check_atomic_align(ptr)?;
+                        return Ok(Step::Wake(ptr));
+                    }
+                    IntrinsicKind::ThreadJoin => {
+                        let [handle] = expect_args::<1>("ThreadJoin", &arg_vals)?;
+                        if self.threads.get(&handle) == Some(&None) {
+                            return Ok(Step::Block(Wait::Join(handle)));
+                        }
+                    }
+                    _ => {}
                 }
                 self.exec_intrinsic(*kind, &arg_vals, *dst, *dst_len, vals)?;
             }
         }
-        Ok(None)
+        Ok(Step::Next)
     }
 
-    fn spawn_thread(
-        &mut self,
-        args: &[i64],
-        dst: Option<ValueId>,
-        depth: usize,
-    ) -> Result<Frame<'a>, String> {
+    fn spawn_thread(&mut self, args: &[i64]) -> Result<Frame<'a>, String> {
         let [fn_ptr, cell] = expect_args::<2>("ThreadSpawn", args)?;
         let id = u32::try_from(fn_ptr ^ FUNC_TAG)
             .map_err(|_| format!("interpreter: ThreadSpawn of non-function value {}", fn_ptr))?;
@@ -1145,7 +1248,8 @@ impl<'a> Interpreter<'a> {
         }
         let handle = self.next_thread;
         self.next_thread += 1;
-        let mut frame = self.build_frame(target, &[cell], None, dst, None, depth)?;
+        self.threads.insert(handle, None);
+        let mut frame = self.build_frame(target, &[cell], None, None, None, 0)?;
         frame.thread = Some(handle);
         Ok(frame)
     }
@@ -1433,23 +1537,14 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(())
             }
-            IntrinsicKind::SyncWait => {
-                let [ptr, expected] = expect_args::<2>("SyncWait", args)?;
-                if self.atomic_read(ptr)? as u32 == expected as u32 {
-                    return Err("interpreter: trap: sync.wait would block".to_string());
-                }
-                Ok(())
-            }
-            IntrinsicKind::SyncWakeOne => {
-                let [ptr] = expect_args::<1>("SyncWakeOne", args)?;
-                check_atomic_align(ptr)
-            }
-            IntrinsicKind::ThreadSpawn => {
-                Err("interpreter: ThreadSpawn outside an instruction frame".to_string())
+            IntrinsicKind::SyncWait | IntrinsicKind::SyncWakeOne | IntrinsicKind::ThreadSpawn => {
+                Err(format!(
+                    "interpreter: {kind:?} outside an instruction frame"
+                ))
             }
             IntrinsicKind::ThreadJoin => {
                 let [handle] = expect_args::<1>("ThreadJoin", args)?;
-                let v = self.threads.remove(&handle).ok_or_else(|| {
+                let v = self.threads.remove(&handle).flatten().ok_or_else(|| {
                     format!(
                         "interpreter: ThreadJoin of unknown or already joined handle {}",
                         handle

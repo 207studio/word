@@ -1,5 +1,5 @@
 use super::*;
-use crate::keys::ProofKey;
+use crate::keys::{ProofGroup, ProofKey};
 use word_hir::{HirExprId, HirNodeIndex, RuntimeCheck, RuntimeChecks};
 
 pub trait UnitScheduler {
@@ -22,10 +22,16 @@ enum Cache<'c> {
 use word_hash::record::{digest, Store};
 
 impl Cache<'_> {
-    fn store(&self, frozen: &Frozen<'_>, modular: bool, count: usize) -> Option<Store> {
-        let (root, owner) = match self {
-            Self::File(c) => (c.as_ref()?.record_root(), ""),
-            Self::Crate(c) => (c.record_root()?, c.crate_name()),
+    fn store(
+        &self,
+        frozen: &Frozen<'_>,
+        options: &ProofOptions,
+        modular: bool,
+        count: usize,
+    ) -> Option<Store> {
+        let (root, owner, fallback) = match self {
+            Self::File(c) => (c.as_ref()?.record_root(), "", None),
+            Self::Crate(c) => (c.record_root()?, c.crate_name(), c.fallback()),
         };
         let owners: BTreeSet<_> = frozen
             .program
@@ -37,13 +43,13 @@ impl Cache<'_> {
             "WORD_PROOF_SCOPE_3",
             &[
                 frozen.target.as_bytes(),
-                frozen.options.solver_identity()?.as_bytes(),
+                options.solver_identity()?.as_bytes(),
                 owner.as_bytes(),
-                &[modular as u8, frozen.options.runtime_checks as u8],
+                &[modular as u8, options.runtime_checks as u8],
                 digest("WORD_OWNERS_3", &owners.into_iter().collect::<Vec<_>>()).as_bytes(),
             ],
         );
-        Some(Store::new(root, word_hash::DOMAIN_PROOF, &scope, count))
+        Some(Store::new(root, word_hash::DOMAIN_PROOF, &scope, count).with_fallback(fallback))
     }
 }
 
@@ -130,6 +136,12 @@ struct CachedPlan {
     used_z3: bool,
 }
 
+struct ProofMode {
+    options: ProofOptions,
+    environment: String,
+    store: Option<Store>,
+}
+
 impl Frozen<'_> {
     fn encode_plan(
         &self,
@@ -165,7 +177,12 @@ impl Frozen<'_> {
         Some(plan)
     }
 
-    fn decode_plan(&self, unit: UnitId, payload: &[u8]) -> Option<CachedPlan> {
+    fn decode_plan(
+        &self,
+        options: &ProofOptions,
+        unit: UnitId,
+        payload: &[u8],
+    ) -> Option<CachedPlan> {
         let mut checks = RuntimeChecks::new();
         let mut lines = std::str::from_utf8(payload).ok()?.split('\n');
         let mut header = lines.next()?.split(' ');
@@ -173,7 +190,7 @@ impl Frozen<'_> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let used_z3 = if self.options.z3_enabled() {
+        let used_z3 = if options.z3_enabled() {
             match header.next()? {
                 "0" => false,
                 "1" => true,
@@ -182,7 +199,7 @@ impl Frozen<'_> {
         } else {
             false
         };
-        let count = if self.options.runtime_checks {
+        let count = if options.runtime_checks {
             header.next()?.parse::<usize>().ok()?
         } else {
             0
@@ -227,21 +244,36 @@ impl Frozen<'_> {
         Some(CachedPlan { checks, used_z3 })
     }
 
-    fn verify_group(&self, group: &[ProofKey], store: Option<&Store>) -> Vec<Outcome> {
-        let reusable = store.is_some() && group.iter().all(|key| key.reusable);
-        let mut hits = if reusable {
-            group
-                .iter()
+    fn verify_group(
+        &self,
+        group: &ProofGroup<'_>,
+        mode: &ProofMode,
+        strict: Option<&ProofMode>,
+    ) -> Vec<Outcome> {
+        let lookup = |source: &ProofMode, keys: &[ProofKey]| {
+            let store = source.store.as_ref().filter(|_| group.reusable)?;
+            keys.iter()
                 .map(|key| {
-                    let entry = store?.get(&key.digest, key.dependencies.as_bytes())?;
-                    Some((entry.counts, self.decode_plan(key.unit, &entry.payload)?))
+                    let entry = store.get(&key.digest, key.dependencies.as_bytes())?;
+                    let plan = self.decode_plan(&source.options, key.unit, &entry.payload)?;
+                    Some((entry.counts, plan))
                 })
                 .collect::<Option<Vec<_>>>()
-        } else {
-            None
         };
-        group
-            .iter()
+        let (keys, mut hits) = strict
+            .filter(|_| group.reusable)
+            .and_then(|source| {
+                let keys = group.keys(&source.environment);
+                let hits = lookup(source, &keys)?;
+                Some((keys, Some(hits)))
+            })
+            .unwrap_or_else(|| {
+                let keys = group.keys(&mode.environment);
+                let hits = lookup(mode, &keys);
+                (keys, hits)
+            });
+        let reusable = mode.store.is_some() && group.reusable;
+        keys.into_iter()
             .enumerate()
             .map(|(i, key)| {
                 let mut cx = UnitCx::new(self);
@@ -259,7 +291,24 @@ impl Frozen<'_> {
                     cx.runtime_checks = std::mem::take(&mut hits[i].1.checks);
                     hits[i].0
                 } else {
-                    let (obligations, bounds, divisions) = cx.verify_fn(key.unit);
+                    cx.written_first = !crate::loop_replay::enabled();
+                    let mut result = cx.verify_fn(key.unit);
+                    if cx.work.exhausted().is_none()
+                        && cx.deferred_discovery
+                        && (!cx.diagnostics.is_empty()
+                            || !cx.runtime_checks.is_empty()
+                            || cx.unmodeled_assumption)
+                    {
+                        cx = UnitCx {
+                            work: cx.work,
+                            fresh_queries: cx.fresh_queries,
+                            used_z3: cx.used_z3,
+                            instance_drop: cx.instance_drop,
+                            ..UnitCx::new(self)
+                        };
+                        result = cx.verify_fn(key.unit);
+                    }
+                    let (obligations, bounds, divisions) = result;
                     [obligations, bounds, divisions]
                 };
                 let plan = if reusable && hits.is_none() && cx.diagnostics.is_empty() {
@@ -279,7 +328,7 @@ impl Frozen<'_> {
                 };
                 Outcome {
                     runtime_checks: cx.runtime_checks,
-                    key: key.clone(),
+                    key,
                     cached: hits.is_some(),
                     counts,
                     fresh_queries: cx.fresh_queries.get(),
@@ -426,11 +475,12 @@ impl Verifier<'_> {
         let mut cx = UnitCx::new(&self.frozen);
         cx.diagnostics = self.preparation_diags.clone();
         cx.emit_item_diags(filter);
-        let units = if cx
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d.code, "E_RECURSIVE_TYPE" | "E_HIR_DISAGREE"))
-        {
+        let units = if cx.diagnostics.iter().any(|d| {
+            matches!(
+                d.code,
+                "E_RECURSIVE_TYPE" | "E_HIR_DISAGREE" | "E_VERIFICATION_BUDGET"
+            )
+        }) {
             Vec::new()
         } else {
             cx.verify_iface_decls_and_bounds(filter);
@@ -448,22 +498,21 @@ impl Verifier<'_> {
         let reusable = use_cache
             && matches!(frozen.view.program, Cow::Owned(_))
             && !crate::loop_replay::enabled();
-        let mut store = reusable
-            .then(|| cache.store(frozen, modular, units.len()))
-            .flatten();
+        let mode = |options: ProofOptions| ProofMode {
+            store: reusable
+                .then(|| cache.store(frozen, &options, modular, units.len()))
+                .flatten(),
+            environment: frozen.environment(&options),
+            options,
+        };
+        let strict =
+            (reusable && !frozen.options.is_default()).then(|| mode(ProofOptions::default()));
+        let mut requested = mode(frozen.options.clone());
         let groups = frozen.proof_groups(units);
-        let weights: Vec<_> = groups
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|key| key.unit.declaration(frozen).body.len().max(1))
-                    .sum()
-            })
-            .collect();
+        let weights: Vec<_> = groups.iter().map(|group| group.weight).collect();
         let mut outcomes: Vec<_> = scheduler
             .map(&weights, |i| {
-                frozen.verify_group(&groups[i], store.as_ref())
+                frozen.verify_group(&groups[i], &requested, strict.as_ref())
             })
             .into_iter()
             .flatten()
@@ -473,7 +522,7 @@ impl Verifier<'_> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             assert_eq!(index, outcome.key.order);
             let f = outcome.key.unit.declaration(frozen);
-            if let (Some(store), Some(plan)) = (&mut store, &outcome.plan) {
+            if let (Some(store), Some(plan)) = (&mut requested.store, &outcome.plan) {
                 store.put(
                     &outcome.key.digest,
                     outcome.key.dependencies.as_bytes(),
@@ -502,7 +551,7 @@ impl Verifier<'_> {
             }
             report.diagnostics.extend(outcome.diagnostics);
         }
-        if let Some(store) = &mut store {
+        if let Some(store) = &mut requested.store {
             store.commit();
             if let Cache::File(Some(file)) = cache {
                 let _ = file.save();

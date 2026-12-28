@@ -32,6 +32,36 @@ fn kill_frees(body: &str) -> Vec<usize> {
 }
 
 #[test]
+fn transferring_an_owned_value_preserves_the_live_source() {
+    let src = format!(
+        "{D}
+        enum Maybe {{ Full(D), Empty }}
+        fn change(inout x: D, own y: D) -> D {{
+            let own saved: D = x;
+            x = y;
+            ret saved;
+        }}
+        fn choose(own m: Maybe, own d: D) -> D {{
+            match m {{
+                Maybe::Full(v) => {{ ret v; }}
+                Maybe::Empty => {{ ret d; }}
+            }}
+        }}
+        fn discard(own m: Maybe) {{
+            match m {{
+                Maybe::Full(v) => {{}}
+                Maybe::Empty => {{}}
+            }}
+        }}"
+    );
+    let change = summary(&src, "change");
+    assert!(change.frees_params.is_empty(), "{change:?}");
+    assert_eq!(change.returns_params, BTreeSet::from([0]));
+    assert_eq!(frees(&src, "choose"), vec![1]);
+    assert_eq!(frees(&src, "discard"), vec![0]);
+}
+
+#[test]
 fn putting_an_owner_transfers_it_and_preserves_its_provenance() {
     let src = format!(
         "{D}
@@ -361,6 +391,7 @@ fn canonical_bytes_cover_every_field() {
         |s, v, _| s.replaces_params = v,
         |s, v, _| s.param_stores = BTreeMap::from([((0, String::new()), v)]),
         |s, v, _| s.returns_params = v,
+        |s, _, n| s.return_fields = BTreeMap::from([(0, Some(n))]),
         |s, _, _| {
             s.return_sources =
                 BTreeMap::from([("@Ok".into(), BTreeSet::from([MemorySource::Param(1)]))])
@@ -1071,4 +1102,77 @@ fn recursive_forwarding_to_an_external_memory_stub_keeps_the_handle() {
         .unwrap()
         .opaque_inputs
         .is_empty());
+}
+
+#[test]
+fn struct_moves_only_release_the_remaining_fields() {
+    let src = format!(
+        "{D}
+        struct Pair {{ a: D, b: D }}
+        struct W {{ pair: Pair }}
+        fn select(w: W) -> D {{ ret w.pair.a; }}
+        fn extract(p: i64, q: i64) -> D {{
+            let w = W {{ pair: Pair {{ a: mk(p), b: mk(q) }} }};
+            ret w.pair.a;
+        }}
+        fn swap(p: i64, q: i64) -> D {{
+            let w = Pair {{ a: mk(p), b: mk(q) }};
+            let a = w.a;
+            w.a = w.b;
+            w.b = a;
+            ret w.b;
+        }}
+        fn temporary(p: i64, q: i64) -> D {{
+            ret Pair {{ a: mk(p), b: mk(q) }}.a;
+        }}"
+    );
+    let selected = summary(&src, "select");
+    assert!(selected.returns_disjoint_fields(0), "{selected:?}");
+    assert_eq!(
+        selected.frees_param_fields[&0],
+        Some(["pair.b".into()].into())
+    );
+    for name in ["extract", "swap", "temporary"] {
+        let s = summary(&src, name);
+        assert_eq!(s.frees_params, BTreeSet::from([1]), "{name}");
+        assert_eq!(s.returns_params, BTreeSet::from([0]), "{name}");
+    }
+}
+
+#[test]
+fn a_wildcard_forwards_an_owned_place_but_drops_a_temporary() {
+    let src = format!(
+        "{D}
+         enum Item {{ Full(D), Empty }}
+         struct Holder {{ item: Item }}
+         fn forward(own e: Item) -> Item {{ match e {{ _ => {{ ret e; }} }} }}
+         fn field(own h: Holder) -> Item {{
+             match h.item {{ Item::Empty => {{ ret Item::Empty; }} _ => {{ ret h.item; }} }}
+         }}
+         fn discard(p: i64) eff {{ mem, raw_mem }} {{ match Item::Full(mk(p)) {{ _ => {{}} }} }}"
+    );
+    for name in ["forward", "field"] {
+        let s = summary(&src, name);
+        assert_eq!(s.returns_params, BTreeSet::from([0]), "{s:?}");
+        assert!(s.frees_params.is_empty(), "{s:?}");
+    }
+    assert_eq!(frees(&src, "discard"), [0]);
+}
+
+#[test]
+fn non_freeing_drop_does_not_mark_pointer_field_as_freed() {
+    let src = r#"
+        struct Logger { log: i64, tag: i64 }
+        drop Logger(self) eff { raw_mem } {
+            mem.store_i64(self.log, 0, wrapping_add(mem.load_i64(self.log, 0), self.tag));
+        }
+        fn give(log: i64, k: i64) -> Logger eff { raw_mem } {
+            let spare = Logger { log: wrapping_add(log, 0), tag: 1 };
+            ret Logger { log: wrapping_add(log, 0), tag: k };
+        }
+    "#;
+    let s = summary(src, "give");
+    assert!(s.frees_params.is_empty(), "{s:?}");
+    assert!(s.opaque_inputs.is_empty(), "{s:?}");
+    assert_eq!(s.derefs_params, BTreeSet::from([0]), "{s:?}");
 }

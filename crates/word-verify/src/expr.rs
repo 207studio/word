@@ -76,6 +76,9 @@ impl<'a> UnitCx<'_, 'a> {
         expr: &Expr,
         st: &mut VerifyState,
     ) -> ExprInfo {
+        if !self.work.charge(expr.span, "expression verification", 1) {
+            return ExprInfo::none();
+        }
         let mut info = self.verify_expr_kind(f, expr, st);
         info.hir_id = self.facts.expr_id(expr.span);
         info.hir_ty = self.facts.expr.map(|e| e.ty.clone());
@@ -229,7 +232,7 @@ impl<'a> UnitCx<'_, 'a> {
                             self.push_undecidable(f, expr);
                             return ExprInfo::none();
                         }
-                        if matches!(callee.as_str(), "perm" | "same_value")
+                        if matches!(callee.as_str(), "perm" | "same_value" | "same_key")
                             || crate::content::is_membership(expr)
                             || self.boolean_content(expr, st, &subst)
                         {
@@ -806,6 +809,7 @@ impl<'a> UnitCx<'_, 'a> {
             st.eliminated_bounds_checks +=
                 rhs_st.eliminated_bounds_checks - st.eliminated_bounds_checks;
             st.eliminated_div_checks += rhs_st.eliminated_div_checks - st.eliminated_div_checks;
+            st.observations = rhs_st.observations;
         }
         let lin = self.fresh_bool(st, left);
         ExprInfo::with_lin(lin, Type::Bool)

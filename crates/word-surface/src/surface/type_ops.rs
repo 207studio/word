@@ -176,7 +176,7 @@ pub(super) fn nominal_type_name(ty: &Type) -> Option<&str> {
 pub(super) fn enum_name_and_args(ty: &Type) -> Option<(String, Vec<Type>)> {
     match ty {
         Type::Enum(n) => Some((n.clone(), Vec::new())),
-        Type::Generic { name, args } => Some((name.clone(), args.clone())),
+        Type::Generic { name, args } if !stored_family(name) => Some((name.clone(), args.clone())),
         _ => None,
     }
 }

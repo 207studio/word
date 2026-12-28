@@ -85,6 +85,11 @@ impl Parser {
                     names.push(name.clone());
                     bounds.push((name.clone(), vec![bound]));
                     (Type::TypeParam(name), None)
+                } else if self.peek().kind == TokenKind::Fn {
+                    return Err(format!(
+                        "line {}:{}: function parameters require a WORD function body",
+                        p_span.line, p_span.col
+                    ));
                 } else if proof && self.peek_proof_collection() {
                     (self.parse_proof_type("proof parameter")?, None)
                 } else {
@@ -207,6 +212,12 @@ impl Parser {
         self.integer_return = saved;
         self.move_bound = outer_move;
         let body = body?;
+        if ret_ty.is_stored_fn() && !super::statements::block_produces_value_or_diverges(&body) {
+            return Err(format!(
+                "line {}:{}: missing function result",
+                span.line, span.col
+            ));
+        }
         self.type_params.clear();
         Ok(FnDecl {
             is_lemma: false,

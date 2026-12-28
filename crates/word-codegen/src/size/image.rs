@@ -45,6 +45,8 @@ pub(super) struct Image {
     pub wasm_indices: Vec<String>,
     pub wasm_bodies: Vec<Range<usize>>,
     pub wasm_globals: Vec<usize>,
+    pub wasm_tables: BTreeMap<u32, usize>,
+    pub wasm_elements: BTreeMap<usize, usize>,
     pub wasm_data: Option<(usize, usize)>,
     wasm_records: Vec<(Range<usize>, SpanKind)>,
     pub object_data: BTreeMap<usize, usize>,

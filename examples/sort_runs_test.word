@@ -1,0 +1,131 @@
+use std_core::*;
+use std_collections::*;
+
+fn test_equal_prefix() -> i64 eff { mem } {
+    let xs: Vec<u64> = vec_new();
+    let keys: [u64; 4] = [0, 9223372036854775807, 9223372036854775808, 18446744073709551615];
+    for i in 0..256 {
+        xs.push(keys[3 - i / 64]);
+    }
+    xs.sort();
+    if xs.len() != 256 { ret 1; }
+    for i in 0..256 {
+        if xs[i] != keys[i / 64] { ret 2; }
+    }
+    xs.sort_by(|a, b| cmp_u64(b, a));
+    if xs.len() != 256 { ret 3; }
+    for i in 0..256 {
+        if xs[i] != keys[3 - i / 64] { ret 4; }
+    }
+    ret 0;
+}
+
+fn test_nearly_ordered() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    let by: Vec<i64> = vec_new();
+    for i in 0..257 {
+        let v = i;
+        if i % 64 == 0 && i < 256 { v = i + 1; }
+        if i % 64 == 1 { v = i - 1; }
+        xs.push(v);
+        by.push(v);
+    }
+    xs.sort();
+    by.sort_by(|a, b| cmp_i64(b, a));
+    if xs.len() != 257 || by.len() != 257 { ret 1; }
+    for i in 0..257 {
+        if xs[i] != i || by[i] != 256 - i { ret 2; }
+    }
+    ret 0;
+}
+
+fn test_rotated_runs() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    let by: Vec<i64> = vec_new();
+    for i in 0..129 {
+        let key = (i + 63) % 129;
+        xs.push(key);
+        by.push(key);
+    }
+    xs.sort();
+    by.sort_by(cmp_i64);
+    if xs.len() != 129 || by.len() != 129 { ret 1; }
+    for i in 0..129 {
+        if xs[i] != i || by[i] != i { ret 2; }
+    }
+    ret 0;
+}
+
+fn text(key: i64) -> String eff { mem } {
+    if key == 0 { ret string_new(); }
+    if key == 1 { ret string_from_str(slice.from_str("a")); }
+    if key == 2 { ret string_from_str(slice.from_str("a\0")); }
+    if key == 3 { ret string_from_str(slice.from_str("aa")); }
+    if key == 4 { ret string_from_str(slice.from_str("aé")); }
+    if key == 5 { ret string_from_str(slice.from_str("é")); }
+    if key == 6 { ret string_from_str(slice.from_str("한")); }
+    ret string_from_str(slice.from_str("😀"));
+}
+
+fn test_strings() -> i64 eff { mem } {
+    let words: Vec<String> = vec_new();
+    words.sort();
+    for i in 0..64 {
+        words.push(text(i * 5 % 8));
+    }
+    words.sort();
+    if words.len() != 64 { ret 1; }
+    for i in 0..64 {
+        let expected = text(i / 8);
+        if !string_eq(words.at(i), expected) { ret 2; }
+    }
+    words.sort_by(|a, b| cmp_bytes(string_as_slice(b), string_as_slice(a)));
+    if words.len() != 64 { ret 3; }
+    for i in 0..64 {
+        let expected = text(7 - i / 8);
+        if !string_eq(words.at(i), expected) { ret 4; }
+    }
+    words.sort();
+    if words.len() != 64 { ret 5; }
+    for i in 0..64 {
+        let expected = text(i / 8);
+        if !string_eq(words.at(i), expected) { ret 6; }
+    }
+    ret 0;
+}
+
+fn test_sparse_repair() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    let texts: Vec<String> = vec_new();
+    for i in 0..2056 {
+        let x = i;
+        if i == 8 { x = 2054; }
+        if i == 2054 { x = 8; }
+        if i == 999 { x = 1000; }
+        if i == 1000 { x = 999; }
+        if i == 120 { x = 1800; }
+        if i == 121 { x = 1801; }
+        if i == 122 { x = 1802; }
+        if i == 1800 { x = 120; }
+        if i == 1801 { x = 121; }
+        if i == 1802 { x = 122; }
+        xs.push(x);
+        texts.push(text(x / 257));
+    }
+    xs.sort_by(cmp_i64);
+    texts.sort();
+    if xs.len() != 2056 || texts.len() != 2056 { ret 1; }
+    for i in 0..2056 {
+        let expected = text(i / 257);
+        if xs[i] != i || texts[i] != expected { ret 2; }
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_equal_prefix() != 0 { ret 1; }
+    if test_nearly_ordered() != 0 { ret 2; }
+    if test_rotated_runs() != 0 { ret 3; }
+    if test_strings() != 0 { ret 4; }
+    ret test_sparse_repair();
+}

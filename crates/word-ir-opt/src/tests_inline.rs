@@ -1469,3 +1469,88 @@ fn repeated_indexed_replacements_return_each_snapshot_without_calls() {
     assert_eq!(calls(&opt), 0);
     assert_eq!(run(&opt, &[13]).map(|o| o.0), scalar(-11).map(|o| o.0));
 }
+
+#[test]
+fn inlined_table_dispatch_retains_order_and_traps_after_compaction() {
+    let target = |id, name, n| {
+        let mut f = named(
+            func(
+                &[WORD],
+                WORD,
+                &[],
+                vec![block(0, vec![constant(1, n), bin(2, Add, 0, 1)], ret(2))],
+                vec![WORD; 3],
+            ),
+            id,
+            name,
+        );
+        f.is_pub = false;
+        f
+    };
+    let mut dispatch = named(
+        func(
+            &[WORD],
+            WORD,
+            &[],
+            vec![block(
+                0,
+                vec![
+                    constant(1, 40),
+                    Inst::CallTable {
+                        index: ValueId(0),
+                        callees: vec![FuncId(4), FuncId(3)],
+                        args: vec![ValueId(1)],
+                        dst: Some(ValueId(2)),
+                        dst_len: None,
+                        sret: None,
+                    },
+                ],
+                ret(2),
+            )],
+            vec![WORD; 3],
+        ),
+        1,
+        "dispatch",
+    );
+    dispatch.is_pub = false;
+    let module = empty_module(vec![
+        unary_caller(),
+        dispatch,
+        target(2, "unused", 3),
+        target(3, "second", 2),
+        target(4, "first", 1),
+    ]);
+    let optimized = check(&module, &unary_args(&[0, 1, -1, 2, 1 << 32]));
+    assert!(!optimized.fn_index.contains_key("unused"));
+    assert!(word_ir::format_module(&optimized).contains("[@first, @second]"));
+    assert_eq!(run(&optimized, &[0]), scalar(41));
+    assert_eq!(run(&optimized, &[1]), scalar(42));
+    for index in [-1, 2, 1 << 32] {
+        assert!(run(&optimized, &[index]).unwrap_err().contains("trap"));
+    }
+}
+
+#[test]
+fn discarded_table_result_still_traps_for_invalid_selectors() {
+    let mut caller = unary_caller();
+    caller.blocks[0].insts[0] = Inst::CallTable {
+        dst: Some(ValueId(1)),
+        dst_len: None,
+        sret: None,
+        index: ValueId(0),
+        callees: vec![FuncId(1)],
+        args: vec![ValueId(0)],
+    };
+    caller.blocks[0].term = ret(0);
+    let id = func(
+        &[WORD],
+        WORD,
+        &[],
+        vec![block(0, vec![], ret(0))],
+        vec![WORD],
+    );
+    let m = empty_module(vec![caller, named(id, 1, "identity")]);
+    let optimized = check(&m, &unary_args(&[0, 1]));
+    assert_eq!(run(&optimized, &[0]), scalar(0));
+    assert!(run(&optimized, &[1]).unwrap_err().contains("trap"));
+}

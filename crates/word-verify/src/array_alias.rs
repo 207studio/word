@@ -29,6 +29,7 @@ pub(crate) struct CellWriteback<'a> {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Touch {
+    payload: bool,
     written: bool,
     bare: bool,
     copied: bool,
@@ -184,7 +185,11 @@ impl<'s> Scan<'s> {
     fn arms(&mut self, arms: &'s [MatchArm], stack: &mut Vec<Item<'s>>) {
         for arm in arms {
             if let Some(binding) = &arm.binding {
-                self.rebound.insert(binding);
+                if arm.inout {
+                    self.rebound.insert(binding);
+                } else {
+                    self.touch(binding).payload = true;
+                }
             }
             stack.extend(arm.body.iter().map(Item::Stmt));
         }
@@ -402,7 +407,7 @@ impl<'a> UnitCx<'_, 'a> {
             && !root.is_empty()
             && !f.crate_name.is_empty()
             && f.crate_name != *root;
-        !f.is_extern_c && !stripped
+        !f.is_extern_c && !stripped && !self.open_dispatch(f)
     }
 
     pub(crate) fn compute_param_writes(&self) -> WriteTable {
@@ -473,7 +478,7 @@ impl<'a> UnitCx<'_, 'a> {
         let mut out: BTreeSet<String> = scan
             .touched
             .iter()
-            .filter(|(_, t)| t.bare)
+            .filter(|(_, t)| t.bare || t.payload && t.written)
             .map(|(name, _)| name.to_string())
             .chain(scan.rebound.iter().map(|name| name.to_string()))
             .collect();

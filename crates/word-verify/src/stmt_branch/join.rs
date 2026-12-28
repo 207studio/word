@@ -14,6 +14,25 @@ fn proves(source: &str) {
     assert!(errors.is_empty(), "{errors:#?}");
 }
 
+#[test]
+fn independent_disjunctions_preserve_a_conditional_field_update() {
+    let params = (0..12).map(|i| format!(", p{i}: i64")).collect::<String>();
+    let choices = (0..12)
+        .map(|i| format!("req p{i} == 0 || p{i} == 1 "))
+        .collect::<String>();
+    let source = format!(
+        "struct Row {{ size: i64, data: i64 }}
+         fn update(inout r: Row) ens r.size == old(r.size) {{ r.data = 3; }}
+         fn f(flag: bool{params}) {choices} {{
+             let row = Row {{ size: 4, data: 0 }};
+             if flag {{ update(row); }}
+             assert(row.size == 4);
+         }}"
+    );
+    proves(&source);
+    assert!(!diagnostics(&source.replace("row.size == 4", "row.data == 0")).is_empty());
+}
+
 fn increments(count: usize, upper: usize, use_match: bool) -> String {
     let params = (0..count)
         .map(|i| format!("c{i}: bool"))

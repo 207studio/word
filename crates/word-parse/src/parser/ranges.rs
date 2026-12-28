@@ -17,7 +17,9 @@ impl Parser {
                     }
                     depth -= 1;
                 }
-                TokenKind::In if depth == 0 && separator.is_none() => return Ok(None),
+                TokenKind::In | TokenKind::Let if depth == 0 && separator.is_none() => {
+                    return Ok(None)
+                }
                 TokenKind::Question if question.is_none() => question = Some(token.span),
                 TokenKind::DotDot | TokenKind::DotDotEq if depth == 0 => {
                     if separator.replace(pos).is_some() {

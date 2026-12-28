@@ -1,3 +1,5 @@
+use std_core::*;
+use std_collections::*;
 use std_alloc::*;
 
 pub opaque struct ScopedThread {
@@ -13,6 +15,10 @@ pub fn scoped_thread(own handle: Thread@Running) -> ScopedThread {
 }
 
 pub fn scoped_join(own worker: ScopedThread) eff { thread } {}
+
+pub fn scoped_join_value(own worker: ScopedThread) -> i64 eff { thread } {
+    ret thread.wait(worker.handle);
+}
 
 pub opaque struct AtomicI64 {
     cell: AtomicCell
@@ -102,7 +108,7 @@ pub fn guard_at_mut<T>(inout g: MutexGuard<T>) -> inout T
     ret locked_at_mut(g.locked);
 }
 
-fn verify_instances() eff { mem, sync, diverge } {
+fn verify_instances() eff { mem, sync, thread, diverge } {
     let a = atomic_new(0);
     let b = atomic_clone(a);
     atomic_store(b, 1);
@@ -122,6 +128,13 @@ fn verify_instances() eff { mem, sync, diverge } {
     let buf_guard = mutex_lock(owned_again);
     let len = verify_len(guard_at(buf_guard));
     rawbuf_reserve(guard_at_mut(buf_guard), 1);
+
+    let pool: WorkerPool<i64> = worker_pool(1);
+    let receiver = worker_receiver(pool);
+    pool_add(pool, thread.spawn(verify_receiver, receiver));
+    let size = pool_size(pool);
+    assert(size == 1);
+    pool_submit(pool, 42);
 }
 
 fn verify_word(view x: i64) -> i64
@@ -138,4 +151,147 @@ fn verify_len(view b: RawBuf<i64>) -> i64
     ens ret == b.len
 {
     ret b.init;
+}
+
+pub opaque struct WorkerQueue<T> {
+    items: Vec<T>,
+    capacity: i64,
+    closed: bool,
+    empty: Option<MutexGuard<i64>>,
+    full: Option<MutexGuard<i64>>
+}
+
+pub opaque struct WorkerReceiver<T> {
+    pending: Mutex<WorkerQueue<T>>,
+    ready: Mutex<i64>,
+    space: Mutex<i64>
+}
+
+pub opaque struct WorkerPool<T> {
+    queue: WorkerReceiver<T>,
+    workers: Vec<ScopedThread>
+}
+model worker_count: i64 = workers.len
+
+pub fn worker_pool<T>(capacity: i64) -> WorkerPool<T>
+    req capacity > 0 && capacity <= 268435456
+    ens ret.worker_count == 0
+    eff { mem, sync, diverge }
+{
+    let items: Vec<T> = vec_with_capacity(capacity);
+    let ready = mutex_new(0);
+    let empty = mutex_lock(ready);
+    let pending = WorkerQueue {
+        items: items,
+        capacity: capacity,
+        closed: false,
+        empty: Option::Some(empty),
+        full: Option::None
+    };
+    let receiver = WorkerReceiver {
+        pending: mutex_new(pending),
+        ready: ready,
+        space: mutex_new(0)
+    };
+    let workers: Vec<ScopedThread> = vec_new();
+    ret WorkerPool { queue: receiver, workers: workers };
+}
+
+pub fn worker_receiver<T>(view pool: WorkerPool<T>) -> WorkerReceiver<T>
+    eff { mem, sync }
+{
+    ret WorkerReceiver {
+        pending: mutex_clone(pool.queue.pending),
+        ready: mutex_clone(pool.queue.ready),
+        space: mutex_clone(pool.queue.space)
+    };
+}
+
+pub fn pool_add<T>(inout pool: WorkerPool<T>, own handle: Thread@Running)
+    ens pool.worker_count == old(pool.worker_count) + 1 && pool.worker_count > 0
+    eff { mem, thread }
+{
+    pool.workers.push(scoped_thread(handle));
+}
+
+pub fn pool_size<T>(view pool: WorkerPool<T>) -> i64
+    ens ret == pool.worker_count && ret >= 0
+{
+    ret pool.workers.len();
+}
+
+fn close_queue<T>(inout pending: WorkerQueue<T>) eff { mem, sync } {
+    pending.closed = true;
+    pending.empty = Option::None;
+}
+
+drop WorkerPool<T>(self) eff { mem, sync, thread, diverge } {
+    let guard = mutex_lock(self.queue.pending);
+    close_queue(guard_at_mut(guard));
+}
+
+fn wait_available(view gate: Mutex<i64>) eff { mem, sync, diverge } {
+    let guard = mutex_lock(gate);
+}
+
+fn enqueue<T>(inout pending: WorkerQueue<T>, view space: Mutex<i64>, own item: T)
+    eff { mem, sync, diverge }
+{
+    pending.items.push(item);
+    if pending.items.len() >= pending.capacity {
+        pending.full = Option::Some(mutex_lock(space));
+    }
+    pending.empty = Option::None;
+}
+
+pub fn pool_submit<T>(inout pool: WorkerPool<T>, own item: T)
+    req pool.worker_count > 0
+    ens pool.worker_count == old(pool.worker_count)
+    eff { mem, sync, diverge }
+{
+    wait_available(pool.queue.space);
+    let guard = mutex_lock(pool.queue.pending);
+    enqueue(guard_at_mut(guard), pool.queue.space, item);
+}
+
+enum NextJob<T> {
+    Item(T),
+    Empty,
+    Closed
+}
+
+fn dequeue<T>(inout pending: WorkerQueue<T>, view ready: Mutex<i64>) -> NextJob<T>
+    eff { mem, sync, diverge }
+{
+    if pending.items.len() == 0 {
+        if pending.closed { ret NextJob::Closed; }
+        ret NextJob::Empty;
+    }
+    let item = pending.items.remove(0);
+    if pending.items.len() == 0 && !pending.closed {
+        pending.empty = Option::Some(mutex_lock(ready));
+    }
+    pending.full = Option::None;
+    ret NextJob::Item(item);
+}
+
+pub fn worker_recv<T>(view q: WorkerReceiver<T>) -> Option<T>
+    eff { mem, sync, diverge }
+{
+    while true
+        inv true
+    {
+        wait_available(q.ready);
+        let guard = mutex_lock(q.pending);
+        match dequeue(guard_at_mut(guard), q.ready) {
+            NextJob::Item(item) => { ret Option::Some(item); }
+            NextJob::Empty => {}
+            NextJob::Closed => { ret Option::None; }
+        }
+    }
+    ret Option::None;
+}
+
+fn verify_receiver(own receiver: WorkerReceiver<i64>) -> i64 eff { mem, sync, diverge } {
+    ret option_unwrap_or(worker_recv(receiver), 0);
 }

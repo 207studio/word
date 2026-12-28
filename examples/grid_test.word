@@ -1,0 +1,84 @@
+use std_core::*;
+use std_collections::*;
+
+fn assign(inout cell: i64, value: i64) ens cell == value {
+    cell = value;
+}
+
+fn test_cells() -> i64 eff { mem } {
+    let first: Vec<i64> = vec_new();
+    first.push(2);
+    first.push(3);
+    let second: Vec<i64> = vec_new();
+    second.push(5);
+    let grid: Vec<Vec<i64>> = vec_new();
+    grid.push(first);
+    grid.push(second);
+    assign(grid.at_mut(0).at_mut(1), 6);
+    if grid[0][1] != 6 { ret 5; }
+    grid[0][1] = 8;
+    grid[0][1] += 1;
+    assert(grid[0][1] == 9);
+    grid[1].push(7);
+    grid.at_mut(1).set(0, grid[0][1]);
+    if grid[0][0] != 2 || grid[0][1] != 9 { ret 1; }
+    if grid[1][0] != 9 || grid[1][1] != 7 { ret 2; }
+    let volume: Vec<Vec<Vec<i64>>> = vec_new();
+    volume.push(grid);
+    volume[0][1][0] = 13;
+    if volume[0][1][0] != 13 { ret 3; }
+    if volume.at(0).at(1).len() != 2 { ret 4; }
+    ret 0;
+}
+
+fn increment(inout grid: Vec<Vec<i64>>) eff { mem } {
+    for i in 0..grid.len() {
+        for j in 0..grid[i].len() {
+            if grid[i][j] < 9223372036854775807 {
+                grid[i][j] += 1;
+            }
+        }
+    }
+}
+
+fn test_rows() -> i64 eff { mem } {
+    let grid: Vec<Vec<i64>> = vec_new();
+    let empty: Vec<i64> = vec_new();
+    grid.push(empty);
+    let row: Vec<i64> = vec_new();
+    row.push(1);
+    row.push(2);
+    grid.push(row);
+    increment(grid);
+    if grid.len() != 2 { ret 1; }
+    if grid[0].len() != 0 || grid[1].len() != 2 { ret 2; }
+    if grid[1][0] != 2 || grid[1][1] != 3 { ret 3; }
+    let total = 0;
+    for value in grid[1] { total = wrapping_add(total, value); }
+    if total != 5 { ret 4; }
+    ret 0;
+}
+
+fn test_replace_cells() -> i64 eff { mem } {
+    let words: Vec<String> = vec_new();
+    words.push(string_from_str("old"));
+    let table: Vec<Vec<String>> = vec_new();
+    table.push(words);
+    let previous = replace(table.at_mut(0).at_mut(0), string_from_str("new"));
+    if previous != string_from_str("old") || table[0][0] != string_from_str("new") { ret 1; }
+    table[0][0] = string_from_str("replacement");
+    if table[0][0].len() != 11 { ret 2; }
+    let flags: Vec<bool> = vec_new();
+    flags.push(false);
+    let bits: Vec<Vec<bool>> = vec_new();
+    bits.push(flags);
+    let prior = replace(bits.at_mut(0).at_mut(0), true);
+    if prior || !bits[0][0] { ret 3; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_cells() != 0 { ret 1; }
+    if test_rows() != 0 { ret 2; }
+    ret test_replace_cells();
+}

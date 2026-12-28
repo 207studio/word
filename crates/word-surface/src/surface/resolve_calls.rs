@@ -11,7 +11,7 @@ pub(super) fn unique_callable(bounds: &[Bound]) -> Option<&CallableBound> {
 }
 
 impl FnSigInfo {
-    fn callback(&self, ty: &Type) -> Option<&CallableBound> {
+    pub(super) fn callback(&self, ty: &Type) -> Option<&CallableBound> {
         let Type::TypeParam(tp) = ty else { return None };
         let (_, bounds) = self.type_bounds.iter().find(|(name, _)| name == tp)?;
         unique_callable(bounds)
@@ -36,10 +36,33 @@ impl SurfaceResolver {
             let Some(bound) = sig.callback(ty) else {
                 continue;
             };
-            if site.env.contains_key(name) {
-                continue;
-            }
-            let Some(item) = self.fn_sigs.get(name) else {
+            let local;
+            let item = if site.env.contains_key(name) {
+                if matches!(ty, Type::TypeParam(tp) if tp.starts_with("$callback")) {
+                    continue;
+                }
+                let Some(signature) =
+                    super::known_ty(site.env, name).and_then(Type::stored_signature)
+                else {
+                    continue;
+                };
+                local = FnSigInfo {
+                    is_proof: false,
+                    constrained: false,
+                    effects: signature.allowed_effects,
+                    type_params: Vec::new(),
+                    type_bounds: Vec::new(),
+                    param_tys: signature.inputs.iter().map(|p| p.ty.clone()).collect(),
+                    param_modes: signature.inputs.iter().map(|p| p.ownership).collect(),
+                    ret_mode: Ownership::Copy,
+                    ret_ty: signature.result.ty,
+                    crate_name: site.crate_name.into(),
+                    is_pub: false,
+                };
+                &local
+            } else if let Some(item) = self.fn_sigs.get(name) {
+                item
+            } else {
                 continue;
             };
             let span = arg.span;
@@ -67,11 +90,13 @@ impl SurfaceResolver {
             for (i, input) in bound.inputs.iter().enumerate() {
                 let mode = item.param_modes[i];
                 if mode != input.ownership
-                    && !(mode == Ownership::Copy && input.ownership == Ownership::View)
+                    && !(mode == Ownership::Copy
+                        && input.ownership == Ownership::View
+                        && !site.env.contains_key(name))
                 {
                     return Err(error("E_CLOSURE_MODE: incompatible parameter ownership"));
                 }
-                let param = format!("__item_arg_{i}");
+                let param = format!("$item_arg_{i}");
                 values.push(Expr {
                     kind: ExprKind::Var(param.clone()),
                     span,
@@ -220,6 +245,11 @@ impl SurfaceResolver {
                 return self.resolve_closure(c, site, inputs, project(&callback.result.ty));
             }
         }
+        if sig.and_then(|s| s.param_modes.get(index)) == Some(&Ownership::View)
+            && self.needs_index_borrow(arg, site)
+        {
+            return self.resolve_receiver(arg, Ownership::View, site);
+        }
         let expected = param.and_then(project);
         self.resolve_expr(
             arg,
@@ -247,15 +277,53 @@ impl SurfaceResolver {
             crate_name,
             span,
         } = site;
-        self.resolve_expr(receiver, None, fn_ret_ty, env, bounds, crate_name)?;
+        let mode = if method == "__for_items" {
+            Ownership::View
+        } else if matches!(receiver.kind, ExprKind::Index(..)) && !env.proof {
+            let ty = self.infer_expr_ty(receiver, env);
+            self.lookup_method(ty.as_ref(), method, crate_name, span)?
+                .and_then(|name| self.fn_sigs.get(&name))
+                .and_then(|sig| sig.param_modes.first().copied())
+                .unwrap_or(Ownership::Copy)
+        } else {
+            Ownership::Copy
+        };
+        self.resolve_receiver(receiver, mode, site)?;
         let recv_ty = self.infer_expr_ty(receiver, env);
+        let field = if method == INVOKE_METHOD {
+            recv_ty.clone()
+        } else {
+            recv_ty
+                .as_ref()
+                .and_then(|ty| self.lookup_field_ty(ty, method))
+        };
+        if let Some(ty) = field.filter(|ty| ty.is_stored_fn()) {
+            let mut target = super::take_expr(receiver);
+            if method != INVOKE_METHOD {
+                target = Expr {
+                    kind: ExprKind::FieldAccess(Box::new(target), method.into()),
+                    span,
+                };
+            }
+            return self.invoke_stored(target, &ty, args, type_args, site);
+        }
         let method = match method {
             "__for_items" if args.is_empty() => {
-                if matches!(&recv_ty, Some(Type::Generic { name, .. }) if super::strip_qualifier(name) == "Vec")
+                if self
+                    .lookup_impl_method(recv_ty.as_ref(), "at", crate_name, span)?
+                    .is_some_and(|name| {
+                        recv_ty
+                            .as_ref()
+                            .is_some_and(|ty| self.valid_element_view(ty, &name, Ownership::View))
+                    })
                     && self
-                        .lookup_method(recv_ty.as_ref(), "at", crate_name, span)?
+                        .lookup_impl_method(recv_ty.as_ref(), "len", crate_name, span)?
                         .and_then(|name| self.fn_sigs.get(&name))
-                        .is_some_and(|sig| sig.ret_mode == Ownership::View)
+                        .is_some_and(|sig| {
+                            !sig.is_proof
+                                && sig.param_modes == [Ownership::View]
+                                && sig.ret_ty == Type::I64
+                        })
                 {
                     return Ok(std::mem::replace(&mut receiver.kind, ExprKind::Unit));
                 }
@@ -456,6 +524,7 @@ impl SurfaceResolver {
                 call_targs.append(type_args);
             }
         }
+        let callee = self.runtime_callee(&callee, &call_args, site)?;
         Ok(ExprKind::Call {
             callee,
             args: call_args,
@@ -484,7 +553,7 @@ impl SurfaceResolver {
                     super::LocalType::Callback { inputs, .. } => {
                         inputs.get(i).and_then(Option::as_ref)
                     }
-                    super::LocalType::Value(_) => None,
+                    super::LocalType::Value(_) | super::LocalType::Constant(_) => None,
                 };
                 self.resolve_expr(arg, ty, fn_ret_ty, env, bounds, crate_name)?;
             }
@@ -567,10 +636,11 @@ impl SurfaceResolver {
             }
         }
         for (i, a) in args.iter_mut().enumerate() {
-            if !settled[i] {
+            if !settled[i] && !(callee == "thread.spawn" && i == 0) {
                 self.resolve_argument(a, sig, i, &subst, site)?;
             }
         }
+        *callee = self.runtime_callee(callee, args, site)?;
         Ok(())
     }
 }

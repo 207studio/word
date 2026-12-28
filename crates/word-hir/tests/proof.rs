@@ -75,6 +75,29 @@ fn proof_bindings_have_scoped_identity() {
 }
 
 #[test]
+fn ghost_calls_infer_proof_binding_types() {
+    let ast = parse(
+        "ghost fn twice(n: i64) -> i64 { ret n + n; }
+         ghost fn positive(n: i64) -> bool { ret n > 0; }
+         fn f(n: i64) {
+             ghost let g = twice(n);
+             ghost let ok = positive(g);
+             assert(ok == (g > 0));
+         }",
+    );
+    let hir = build_hir(&ast);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    hir.validate_structure(&ast).unwrap();
+    hir.validate_complete().unwrap();
+    for (stmt, expected) in hir.fns[2].body.iter().zip([HirTy::I64, HirTy::Bool]) {
+        let S::GhostLet { ty, .. } = &stmt.kind else {
+            panic!()
+        };
+        assert_eq!(*ty, expected);
+    }
+}
+
+#[test]
 fn proof_values_do_not_escape() {
     for src in [
         "fn f() -> i64 { ghost let x: i64 = 1; ret x; }",

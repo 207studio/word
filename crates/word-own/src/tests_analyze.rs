@@ -145,9 +145,9 @@ fn a_callers_copy_bound_does_not_leak_into_a_same_named_callee_parameter() {
         expect(&run(body), &[("E_USE_AFTER_MOVE", 4, "b")], &[]);
     }
     expect(
-        &run("fn sink<T>(v: T) {} fn f<T: Copy>(p: Pair) {\n sink(p.left)\n}"),
-        &[("E_PARTIAL_MOVE", 3, "p.left")],
-        &["Pair"],
+        &run("fn sink<T>(v: T) {} fn f<T: Copy>(p: Pair) {\n sink(p.left)\n sink(p.left)\n}"),
+        &[("E_USE_AFTER_MOVE", 4, "p.left")],
+        &["Buf"],
     );
     expect(
         &run("fn sink<T>(v: T) {} fn f<T: Copy>(x: T) {\n sink(x)\n sink(x)\n}"),
@@ -182,11 +182,16 @@ fn repeating_a_move_only_value_is_rejected() {
 fn moving_a_field_out_of_its_owner_is_a_partial_move() {
     expect(
         &run("fn f(p: Pair) {\n take(p.left)\n keep(p)\n}"),
-        &[("E_PARTIAL_MOVE", 3, "p.left")],
+        &[("E_USE_AFTER_MOVE", 4, "p")],
         &[],
     );
     expect(
         &run("fn f(w: Wrap) {\n let x = w.inner.left\n}"),
+        &[],
+        &["Buf", "Buf"],
+    );
+    expect(
+        &run("drop Pair(self) eff { mem } {} fn f(w: Wrap) {\n let x = w.inner.left\n}"),
         &[("E_PARTIAL_MOVE", 3, "w.inner.left")],
         &["Buf", "Wrap"],
     );
@@ -220,13 +225,23 @@ fn matching_on_a_droppable_field_is_a_partial_move() {
     let decl = "struct Holder { m: Msg }";
     expect(
         &run(&format!("{decl} fn f(h: Holder) {{\n match h.m {{ Msg::Data(b) => {{}} Msg::Empty => {{}} }}\n}}")),
-        &[("E_PARTIAL_MOVE", 3, "match")],
-        &["Buf", "Holder"],
+        &[],
+        &["Buf"],
     );
     expect(
         &run(&format!("{decl} fn f(view h: Holder) {{\n match h.m {{ Msg::Data(b) => {{}} Msg::Empty => {{}} }}\n}}")),
-        &[("E_STACK_ESCAPE", 3, "")],
-        &["Buf"],
+        &[],
+        &[],
+    );
+    expect(
+        &run(&format!("{decl} fn f(view h: Holder) {{\n match h.m {{ Msg::Data(b) => {{ take(b) }} Msg::Empty => {{}} }}\n}}")),
+        &[("E_STACK_ESCAPE", 3, "b")],
+        &[],
+    );
+    expect(
+        &run(&format!("{decl} drop Holder(self) eff {{ mem }} {{}} fn f(h: Holder) {{\n match h.m {{ Msg::Data(b) => {{}} Msg::Empty => {{}} }}\n}}")),
+        &[("E_PARTIAL_MOVE", 3, "h.m")],
+        &["Buf", "Holder"],
     );
 }
 
@@ -280,4 +295,84 @@ fn proof_statements_neither_move_nor_drop_runtime_owners() {
         assert!(proof.exits.is_empty());
         assert!(proof.drops().is_empty());
     }
+}
+
+#[test]
+fn partial_move_paths_rejoin_and_restore() {
+    for body in [
+        "let a = w.inner.left; peek(w.inner.right); w.inner.left = make(); keep(w.inner)",
+        "if c { take(w.inner.left) } w.inner = other; keep(w.inner)",
+        "let view b = w.inner.right; take(w.inner.left); peek(b)",
+        "if c { take(w.inner.left); ret } keep(w.inner)",
+        "while c { take(w.inner.left); break } peek(w.inner.right)",
+        "while c { w.inner.left = make(); take(w.inner.left) } peek(w.inner.right)",
+        "while c { take(w.inner.left); w.inner.left = make() } keep(w.inner)",
+        "let a = w.inner.left; w.inner.left = w.inner.right; w.inner.right = a; keep(w.inner)",
+    ] {
+        let r = run(&format!("fn f(w: Wrap, other: Pair, c: bool) {{ {body} }}"));
+        assert!(r.diags.is_empty(), "{body}: {:?}", diags(&r));
+    }
+    for (body, code) in [
+        (
+            "if c { take(w.inner.left) } keep(w.inner)",
+            "E_USE_AFTER_MOVE",
+        ),
+        ("take(w.inner.left); peek(w.inner.left)", "E_USE_AFTER_MOVE"),
+        (
+            "take(w.inner.left); w.inner.left.ptr = 3",
+            "E_USE_AFTER_MOVE",
+        ),
+        ("keep(w.inner); w.inner.left = make()", "E_USE_AFTER_MOVE"),
+        (
+            "while c { take(w.inner.left); continue }",
+            "E_USE_AFTER_MOVE",
+        ),
+        (
+            "let view b = w.inner.left; take(w.inner.left); peek(b)",
+            "E_ALIAS_CONFLICT",
+        ),
+        (
+            "let view p = w.inner; take(w.inner.left); peek(p.right)",
+            "E_ALIAS_CONFLICT",
+        ),
+    ] {
+        let r = run(&format!("fn f(w: Wrap, c: bool) {{ {body} }}"));
+        assert!(
+            r.diags.iter().any(|d| d.code == code),
+            "{body}: {:?}",
+            diags(&r)
+        );
+    }
+}
+
+#[test]
+fn every_field_ancestor_must_permit_a_move() {
+    for decl in [
+        "drop Wrap(self) eff { mem } {} fn f(w: Wrap)",
+        "drop Pair(self) eff { mem } {} fn f(w: Wrap)",
+        "fn f(view w: Wrap)",
+        "fn f(inout w: Wrap)",
+    ] {
+        let report = run(&format!("{decl} {{ take(w.inner.left) }}"));
+        assert!(
+            report.diags.iter().any(|d| d.code == "E_PARTIAL_MOVE"),
+            "{decl}"
+        );
+    }
+}
+
+#[test]
+fn return_transfers_only_the_selected_field() {
+    let report = run("fn f(w: Wrap) -> Buf { ret w.inner.left }");
+    expect(&report, &[], &["Buf"]);
+    let plan = report
+        .exits
+        .values()
+        .find(|p| p.kind == ExitKind::Return)
+        .unwrap();
+    assert_eq!(plan.live_flags.len(), 2);
+    assert_eq!(plan.transfer, [plan.live_flags[0].clone()]);
+    assert_eq!(plan.cleanup_lifo.len(), 1);
+    assert_eq!(plan.cleanup_lifo[0].name, "w.inner.right");
+    assert_eq!(plan.cleanup_lifo[0].binding, plan.live_flags[1]);
 }

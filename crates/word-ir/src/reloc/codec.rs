@@ -429,6 +429,7 @@ variants!(Inst {
     16 => FuncAddr { dst, func },
     17 => Call { dst, dst_len, callee, args, sret },
     18 => Intrinsic { dst, dst_len, kind, args },
+    19 => CallTable { dst, dst_len, index, callees, args, sret },
 });
 
 impl RelocFunc {
@@ -481,4 +482,68 @@ impl Fragment {
         }
         Some(entry)
     }
+}
+
+#[test]
+fn table_targets_round_trip_by_name_in_selector_order() {
+    let func = IrFunc {
+        id: FuncId(3),
+        name: "caller".into(),
+        is_pub: false,
+        crate_name: String::new(),
+        params: vec![],
+        ret_ty: IrRetTy::Unit,
+        slots: vec![],
+        value_types: vec![IrType::I64],
+        blocks: vec![BasicBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                Inst::ConstInt {
+                    dst: ValueId(0),
+                    ty: IrType::I64,
+                    val: 1,
+                },
+                Inst::CallTable {
+                    dst: None,
+                    dst_len: None,
+                    index: ValueId(0),
+                    callees: vec![FuncId(1), FuncId(0), FuncId(1)],
+                    args: vec![],
+                    sret: None,
+                },
+            ],
+            term: Terminator::Return {
+                val: None,
+                len: None,
+            },
+        }],
+        leaf_const_ret: None,
+        is_extern_c: false,
+        export_name: None,
+    };
+    let bytes = RelocFunc::capture(&func, &["a".into(), "b".into()], &[], &[], &[], vec![]).bytes();
+    let mut reader = Reader {
+        rest: &bytes,
+        budget: MAX_BYTES,
+    };
+    let decoded = RelocFunc::get(&mut reader).unwrap();
+    assert!(decoded.valid() && reader.rest.is_empty());
+    let resolved = decoded
+        .resolve(
+            "caller",
+            FuncId(0),
+            |name| match name {
+                "a" => Some(FuncId(2)),
+                "b" => Some(FuncId(1)),
+                _ => None,
+            },
+            |_| None,
+            |_, _| None,
+        )
+        .unwrap();
+    assert_eq!(
+        resolved.blocks[0].insts[1].callees(),
+        &[FuncId(1), FuncId(2), FuncId(1)]
+    );
 }

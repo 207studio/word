@@ -39,7 +39,9 @@ fn stack_bytes(slots: usize) -> Result<u32, String> {
 
 fn call_slots(inst: &Inst) -> usize {
     match inst {
-        Inst::Call { args, sret, .. } => (args.len() + usize::from(sret.is_some())).max(4),
+        Inst::Call { args, sret, .. } | Inst::CallTable { args, sret, .. } => {
+            (args.len() + usize::from(sret.is_some())).max(4)
+        }
         Inst::ExternCall { args, .. } => args.len().max(4),
         Inst::Intrinsic {
             kind: IntrinsicKind::SyncWait,

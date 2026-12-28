@@ -3,39 +3,28 @@ use std::path::Path;
 
 use word_hash::{cap_policy_hash, record, DomainHasher, DOMAIN_PROOF};
 use word_pkg::resolve::ResolvedWorkspace;
+use word_verify::ProofOptions;
 
 use crate::pipeline::generic_templates;
 use crate::scheduler::Scheduler;
-use crate::ws::{try_verify_workspace_crates, CrateVerifyResult};
+use crate::ws::{verify_with_layers, CrateVerifyResult, ProofLayers};
 
 struct Dependencies<'a> {
     dir: &'a Path,
-    key: String,
+    fallback: Option<&'a record::ProofSource>,
     inputs: String,
 }
 
 impl<'a> Dependencies<'a> {
-    fn new(
-        ws: &ResolvedWorkspace,
-        names: &[String],
-        target: &str,
-        scheduler: &Scheduler,
-        cache: Option<&'a Path>,
-    ) -> Option<Self> {
-        let dir = cache?;
+    fn new(ws: &ResolvedWorkspace, names: &[String], cache: &'a ProofLayers) -> Option<Self> {
+        let dir = cache.dir.as_deref()?;
         if names.is_empty() {
             return None;
         }
-        let mut scope = DomainHasher::new("WORD_STD_SCOPE_3");
-        scope.write_str(target);
-        scope.write_str(scheduler.proof.solver_identity()?);
-        scope.write_bool(scheduler.proof.runtime_checks);
         let mut inputs = DomainHasher::new("WORD_STD_INPUTS_3");
         for name in names {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
-            scope.write_str(name);
-            scope.write_bytes(spec.root_dir.as_os_str().as_encoded_bytes());
             inputs.write_str(name);
             inputs.write_str(&unit.crate_abi_hash);
             inputs.write_u64(spec.kind as u64);
@@ -53,18 +42,23 @@ impl<'a> Dependencies<'a> {
         }
         Some(Self {
             dir,
-            key: scope.finish_hex(),
+            fallback: cache.fallback(names),
             inputs: inputs.finish_hex(),
         })
     }
 
     fn load(
         &self,
+        key: &str,
         ws: &ResolvedWorkspace,
         names: &[String],
-        proof: &word_verify::ProofOptions,
+        proof: &ProofOptions,
     ) -> Option<Vec<CrateVerifyResult>> {
-        let record = record::read(self.dir, DOMAIN_PROOF, &self.key, self.inputs.as_bytes())?;
+        let record = record::read(self.dir, DOMAIN_PROOF, key, self.inputs.as_bytes())
+            .or_else(|| self.fallback?.read(key, self.inputs.as_bytes()))?;
+        if record.counts != [0; 3] {
+            return None;
+        }
         let mut fields = std::str::from_utf8(&record.payload)
             .ok()?
             .split_terminator('\0');
@@ -79,6 +73,9 @@ impl<'a> Dependencies<'a> {
             let mut number = || fields.next()?.parse::<u32>().ok().map(|v| v as usize);
             let functions_verified = number()?;
             let runtime_checks = number()?;
+            if runtime_checks != 0 && !proof.runtime_checks {
+                return None;
+            }
             let proven_obligations = number()?;
             let eliminated_bounds_checks = number()?;
             let eliminated_div_checks = number()?;
@@ -121,7 +118,7 @@ impl<'a> Dependencies<'a> {
         Some(results)
     }
 
-    fn save(&self, results: &[CrateVerifyResult], used_z3: bool) {
+    fn save(&self, key: &str, results: &[CrateVerifyResult], used_z3: bool) {
         let mut payload = vec![if used_z3 { b'1' } else { b'0' }, 0];
         for result in results {
             if !result.diagnostics.is_empty() {
@@ -151,7 +148,7 @@ impl<'a> Dependencies<'a> {
         let _ = record::write(
             self.dir,
             DOMAIN_PROOF,
-            &self.key,
+            key,
             self.inputs.as_bytes(),
             [0; 3],
             &payload,
@@ -164,23 +161,46 @@ pub(super) fn verify(
     closure: &[String],
     target: &str,
     scheduler: &Scheduler,
-    cache: Option<&Path>,
+    cache: &ProofLayers,
 ) -> Result<Vec<CrateVerifyResult>, String> {
-    let check = |selected| {
-        try_verify_workspace_crates(ws, selected, target, scheduler, cache).map(|s| s.results)
-    };
+    let check =
+        |selected| verify_with_layers(ws, selected, target, scheduler, cache).map(|s| s.results);
     let Some((root, deps)) = closure.split_last().filter(|(name, _)| *name == "root") else {
         return check(closure);
     };
-    let Some(summary) = Dependencies::new(ws, deps, target, scheduler, cache) else {
+    let Some(summary) = Dependencies::new(ws, deps, cache) else {
         return check(closure);
     };
-    let mut results = if let Some(results) = summary.load(ws, deps, &scheduler.proof) {
+    let key = |proof: &ProofOptions| {
+        let mut scope = DomainHasher::new("WORD_STD_SCOPE_3");
+        scope.write_str(target);
+        scope.write_str(proof.solver_identity()?);
+        scope.write_bool(proof.runtime_checks);
+        for name in deps {
+            let spec = &ws.graph.crates[name];
+            scope.write_str(name);
+            scope.write_bytes(spec.root_dir.as_os_str().as_encoded_bytes());
+        }
+        Some(scope.finish_hex())
+    };
+    let proof = &scheduler.proof;
+    let strict = ProofOptions::default();
+    let cached = (!proof.is_default())
+        .then(|| summary.load(&key(&strict)?, ws, deps, &strict))
+        .flatten();
+    let mut results = if let Some(results) = cached {
         results
     } else {
-        let results = check(deps)?;
-        summary.save(&results, scheduler.proof.used_z3());
-        results
+        let Some(key) = key(proof) else {
+            return check(closure);
+        };
+        if let Some(results) = summary.load(&key, ws, deps, proof) {
+            results
+        } else {
+            let results = check(deps)?;
+            summary.save(&key, &results, proof.used_z3());
+            results
+        }
     };
     results.extend(check(std::slice::from_ref(root))?);
     Ok(results)

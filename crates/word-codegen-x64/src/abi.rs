@@ -153,10 +153,21 @@ impl CodegenX64 {
             Inst::Call {
                 dst,
                 dst_len,
-                callee,
                 args,
                 sret,
+                ..
+            }
+            | Inst::CallTable {
+                dst,
+                dst_len,
+                args,
+                sret,
+                ..
             } => {
+                let callee = inst
+                    .callees()
+                    .first()
+                    .ok_or("codegen (x64): empty call table")?;
                 let callee_fn = module
                     .functions
                     .get(callee.0 as usize)
@@ -174,7 +185,12 @@ impl CodegenX64 {
                     ));
                 }
                 let cleanup = self.emit_arg_setup(frame, &abi_args, &tys)?;
-                self.emit_call_placeholder(&callee_fn.name);
+                if let Inst::CallTable { index, callees, .. } = inst {
+                    let site = self.emit_call_table(frame.value(*index)?, callees.len())?;
+                    self.call_tables.reference(callees, site);
+                } else {
+                    self.emit_call_placeholder(&callee_fn.name);
+                }
                 self.emit_arg_cleanup(cleanup);
                 if let Some(d) = dst {
                     let dst = frame.value(*d)?;

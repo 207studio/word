@@ -1,16 +1,17 @@
 use crate::UnitCx;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use word_ast::{FnDecl, Ownership};
 use word_hir::{
-    HirCallTarget, HirExpr, HirExprKind, HirFn, HirStmtKind, HirTy, HirVarRef, IntrinsicKind,
-    LocalId,
+    DefId, HirCallTarget, HirExpr, HirExprKind, HirFn, HirStmtKind, HirTy, HirVarRef,
+    IntrinsicKind, LocalId,
 };
 
 #[derive(Clone, PartialEq, Eq)]
 enum Edge {
     Payload,
     Field(String),
-    Element,
+    Projection(DefId),
+    Index,
 }
 
 type Origin = Vec<Edge>;
@@ -23,35 +24,126 @@ fn disjoint(a: &Origin, b: &Origin) -> bool {
     )
 }
 
-fn measure(f: &HirFn) -> Option<usize> {
-    let HirExprKind::Var {
-        res: HirVarRef::Local(id),
-        ..
-    } = f.decreases.as_ref()?.kind
-    else {
-        return None;
-    };
-    f.params
-        .iter()
-        .position(|p| p.local == id && matches!(p.ty, HirTy::Enum(..) | HirTy::Struct(..)))
+fn scalar_alias(expr: &HirExpr) -> bool {
+    expr.ty.is_scalar()
+        && matches!(
+            expr.kind,
+            HirExprKind::Var {
+                res: HirVarRef::Local(_),
+                ..
+            } | HirExprKind::Int(_)
+                | HirExprKind::Bool(_)
+        )
 }
 
 impl UnitCx<'_, '_> {
+    fn measure(&self, f: &HirFn) -> Option<usize> {
+        if f.decreases.is_none() {
+            let key = word_hir::canonical_key(&f.crate_name, &f.name);
+            let edges = self.call_graph.edges.get(&key)?;
+            if f.is_proof()
+                || !edges.contains(&key)
+                || edges.iter().any(|other| {
+                    other != &key && self.call_graph.in_same_recursive_scc(&key, other)
+                })
+            {
+                return None;
+            }
+            let mut candidates = f.params.iter().enumerate().filter(|(_, p)| {
+                p.ownership == Ownership::View
+                    && matches!(p.ty, HirTy::Enum(..) | HirTy::Struct(..))
+            });
+            let (index, _) = candidates.next()?;
+            return candidates.next().is_none().then_some(index);
+        }
+        let HirExprKind::Var {
+            res: HirVarRef::Local(id),
+            ..
+        } = f.decreases.as_ref()?.kind
+        else {
+            return None;
+        };
+        f.params
+            .iter()
+            .position(|p| p.local == id && matches!(p.ty, HirTy::Enum(..) | HirTy::Struct(..)))
+    }
+
     pub(crate) fn structural_measure(&self, f: &FnDecl) -> bool {
         self.view
             .program
             .fn_by_name(&f.crate_name, &f.name)
-            .and_then(measure)
+            .and_then(|typed| self.measure(typed))
             .is_some()
     }
 
     pub(crate) fn structural_call(&self, caller: &FnDecl, callee: &FnDecl) -> bool {
-        self.descendant(caller, callee)
-            .is_some_and(|origin| !origin.is_empty())
+        self.facts.expr.is_some_and(|here| {
+            self.descendant(caller, callee, here, &self.facts.path)
+                .is_some_and(|origin| !origin.is_empty())
+        })
     }
 
-    fn descendant(&self, caller: &FnDecl, callee: &FnDecl) -> Option<Origin> {
-        let here = self.facts.expr?;
+    pub(super) fn inferred_descent(&self, f: &FnDecl) -> bool {
+        if f.decreases.is_some() || !self.structural_measure(f) {
+            return false;
+        }
+        let Some(typed) = self.view.program.fn_by_name(&f.crate_name, &f.name) else {
+            return false;
+        };
+        let mut found = false;
+        let mut blocks = vec![(word_own::HirPath::default(), typed.body.as_slice())];
+        while let Some((parent, body)) = blocks.pop() {
+            for (index, stmt) in body.iter().enumerate() {
+                let path = parent.child(index);
+                match &stmt.kind {
+                    HirStmtKind::If {
+                        then_body: a,
+                        else_body: b,
+                        ..
+                    }
+                    | HirStmtKind::While {
+                        test_prefix: a,
+                        body: b,
+                        ..
+                    } => {
+                        blocks.push((path.child(0), a));
+                        blocks.push((path.child(1), b));
+                    }
+                    HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => {
+                        blocks.extend(
+                            arms.iter()
+                                .enumerate()
+                                .map(|(i, arm)| (path.child(i), arm.body.as_slice())),
+                        );
+                    }
+                    _ => {}
+                }
+                let mut pending = Vec::from_iter(self.facts.root_expr(&path));
+                while let Some(node) = pending.pop() {
+                    if matches!(node.kind, HirExprKind::Call {target: HirCallTarget::Direct(id, _), ..} if id == typed.def_id)
+                    {
+                        if self
+                            .descendant(f, f, node, &path)
+                            .is_none_or(|origin| origin.is_empty())
+                        {
+                            return false;
+                        }
+                        found = true;
+                    }
+                    pending.extend((0..).map_while(|i| crate::hir_view::child(Some(node), i)));
+                }
+            }
+        }
+        found
+    }
+
+    fn descendant(
+        &self,
+        caller: &FnDecl,
+        callee: &FnDecl,
+        here: &HirExpr,
+        call_path: &word_own::HirPath,
+    ) -> Option<Origin> {
         let HirExprKind::Call {
             target: HirCallTarget::Direct(id, _),
             args,
@@ -63,23 +155,26 @@ impl UnitCx<'_, '_> {
         if typed.name != callee.name || typed.crate_name != callee.crate_name {
             return None;
         }
-        let actual = args.get(measure(typed)?)?;
+        let actual = args.get(self.measure(typed)?)?;
         let caller = self
             .view
             .program
             .fn_by_name(&caller.crate_name, &caller.name)?;
-        let measured = caller.params.get(measure(caller)?)?;
+        let measured = caller.params.get(self.measure(caller)?)?;
         let root = measured.local;
         let mut separate: Vec<_> = caller
             .params
             .iter()
-            .filter(|p| measured.ownership == Ownership::View && p.ownership == Ownership::Inout)
+            .filter(|p| {
+                matches!(measured.ownership, Ownership::View | Ownership::Own)
+                    && p.ownership == Ownership::Inout
+            })
             .map(|p| p.local)
             .collect();
         let mut origins = Origins::from([(root, Origin::new())]);
         let mut writes = Vec::new();
         let mut parent = word_own::HirPath::default();
-        let mut steps = self.facts.path.ordinals().iter().copied();
+        let mut steps = call_path.ordinals().iter().copied();
         loop {
             let index = steps.next()? as usize;
             for i in 0..index {
@@ -144,6 +239,7 @@ impl UnitCx<'_, '_> {
             }
             match self.facts.stmt(&path)? {
                 HirStmtKind::If { .. } => {}
+                stmt @ HirStmtKind::While { .. } if self.stable_stmt(stmt, &separate) => {}
                 HirStmtKind::Match { arms, .. } | HirStmtKind::LetMatch { arms, .. } => {
                     let arm = arms.get(branch as usize)?;
                     if let Some((_, local, _)) = &arm.binding {
@@ -161,14 +257,103 @@ impl UnitCx<'_, '_> {
         }
     }
 
+    pub(crate) fn owned_projection(&self, getter: &HirFn) -> bool {
+        let mut pending = vec![getter];
+        let mut checked = HashSet::new();
+        while let Some(f) = pending.pop() {
+            if !checked.insert(f.def_id) {
+                continue;
+            }
+            let Some((receiver, rest)) = f.params.split_first() else {
+                return false;
+            };
+            let valid_mode = match receiver.ownership {
+                Ownership::View | Ownership::Inout => f.ret_ownership == receiver.ownership,
+                Ownership::Own => matches!(f.ret_ownership, Ownership::Own | Ownership::Copy),
+                Ownership::Copy => false,
+            };
+            if !valid_mode
+                || f.is_proof()
+                || rest
+                    .iter()
+                    .any(|p| !p.ty.is_scalar() || p.ownership == Ownership::Inout)
+                || self
+                    .call_graph
+                    .is_recursive(&word_hir::canonical_key(&f.crate_name, &f.name))
+            {
+                return false;
+            }
+            if self.projects_storage(f) {
+                continue;
+            }
+            let Some((last, bindings)) = f.body.split_last() else {
+                return false;
+            };
+            let mut origins = Origins::from([(receiver.local, Origin::new())]);
+            let mut forward = |id, call: &HirExpr| {
+                if !(1..)
+                    .map_while(|i| crate::hir_view::child(Some(call), i))
+                    .all(scalar_alias)
+                {
+                    return false;
+                }
+                let Some(target) = self.view.program.fn_by_def(id) else {
+                    return false;
+                };
+                pending.push(target);
+                true
+            };
+            for stmt in bindings {
+                let HirStmtKind::Let {
+                    local, ty, value, ..
+                } = &stmt.kind
+                else {
+                    return false;
+                };
+                if ty.is_scalar() && scalar_alias(value) {
+                    continue;
+                }
+                let Some(path) = self.project(value, &origins, &mut forward) else {
+                    return false;
+                };
+                origins.insert(*local, path);
+            }
+            let HirStmtKind::Return(result) = &last.kind else {
+                return false;
+            };
+            if result.ty != f.ret_ty
+                || self
+                    .project(result, &origins, &mut forward)
+                    .is_none_or(|path| path.is_empty())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn origin(&self, expr: &HirExpr, origins: &Origins) -> Option<Origin> {
+        self.project(expr, origins, &mut |id, _| {
+            self.view
+                .program
+                .fn_by_def(id)
+                .is_some_and(|f| self.owned_projection(f))
+        })
+    }
+
+    fn project(
+        &self,
+        expr: &HirExpr,
+        origins: &Origins,
+        certify: &mut impl FnMut(DefId, &HirExpr) -> bool,
+    ) -> Option<Origin> {
         match &expr.kind {
             HirExprKind::Var {
                 res: HirVarRef::Local(local),
                 ..
             } => origins.get(local).cloned(),
             HirExprKind::FieldAccess(base, field) => {
-                let mut path = self.origin(base, origins)?;
+                let mut path = self.project(base, origins, certify)?;
                 let HirTy::Struct(id, _) = &base.ty else {
                     return None;
                 };
@@ -182,20 +367,35 @@ impl UnitCx<'_, '_> {
                 path.push(Edge::Field(field.clone()));
                 Some(path)
             }
+            HirExprKind::ElemLoad { container, index } => {
+                let HirTy::Array(item, _) = &container.ty else {
+                    return None;
+                };
+                if **item != expr.ty || !scalar_alias(index) {
+                    return None;
+                }
+                let mut path = self.project(container, origins, certify)?;
+                path.push(Edge::Index);
+                Some(path)
+            }
             HirExprKind::Call {
                 target: HirCallTarget::Direct(id, _),
-                args,
+                ..
+            }
+            | HirExprKind::MethodCall {
+                target: HirCallTarget::Direct(id, _),
+                ..
             } => {
-                let [base] = args.as_slice() else { return None };
-                let mut path = self.origin(base, origins)?;
+                let base = crate::hir_view::child(Some(expr), 0)?;
+                let mut path = self.project(base, origins, certify)?;
                 let getter = self.view.program.fn_by_def(*id)?;
-                if !self.owned_projection(getter)
-                    || getter.ret_ty != expr.ty
+                if getter.ret_ty != expr.ty
                     || getter.params.first()?.ty != base.ty
+                    || !certify(*id, expr)
                 {
                     return None;
                 }
-                path.push(Edge::Element);
+                path.push(Edge::Projection(*id));
                 Some(path)
             }
             _ => None,
@@ -204,23 +404,53 @@ impl UnitCx<'_, '_> {
 
     fn stable_stmt(&self, stmt: &HirStmtKind, separate: &[LocalId]) -> bool {
         match stmt {
+            HirStmtKind::Let {
+                ownership: Ownership::Inout,
+                ty,
+                ..
+            } if ty.is_scalar() => false,
             HirStmtKind::Let { value, .. }
+            | HirStmtKind::Return(value)
             | HirStmtKind::Expr(value)
             | HirStmtKind::GhostLet { value, .. } => self.stable_expr(value, None, separate),
             HirStmtKind::Assign { value, .. } if value.ty.is_scalar() => {
                 self.stable_expr(value, None, separate)
             }
+            HirStmtKind::FieldAssign {
+                root: HirVarRef::Local(id),
+                field_ty,
+                value,
+                ..
+            } if field_ty.is_scalar() && separate.contains(id) => {
+                self.stable_expr(value, None, separate)
+            }
             HirStmtKind::If {
                 cond,
-                then_body,
-                else_body,
+                then_body: test_prefix,
+                else_body: body,
+            }
+            | HirStmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
             } => {
                 self.stable_expr(cond, None, separate)
-                    && [then_body, else_body].iter().all(|body| {
-                        matches!(body.last().map(|s| &s.kind), Some(HirStmtKind::Return(_)))
-                            || body.iter().all(|s| self.stable_stmt(&s.kind, separate))
-                    })
+                    && test_prefix
+                        .iter()
+                        .chain(body)
+                        .all(|s| self.stable_stmt(&s.kind, separate))
             }
+            HirStmtKind::Match { scrutinee, arms }
+            | HirStmtKind::LetMatch {
+                scrutinee, arms, ..
+            } => {
+                self.stable_expr(scrutinee, None, separate)
+                    && arms
+                        .iter()
+                        .all(|arm| arm.body.iter().all(|s| self.stable_stmt(&s.kind, separate)))
+            }
+            HirStmtKind::Continue | HirStmtKind::Break => true,
             _ => false,
         }
     }
@@ -237,6 +467,8 @@ impl UnitCx<'_, '_> {
                         return false;
                     }
                 }
+                HirExprKind::StructLit { fields, .. }
+                    if fields.iter().all(|(_, field)| field.ty.is_scalar()) => {}
                 HirExprKind::Closure { .. }
                 | HirExprKind::Match { .. }
                 | HirExprKind::If { .. }

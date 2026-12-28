@@ -221,6 +221,11 @@ impl<'a> FnLowerCtx<'a> {
                 }
                 let addr = if borrowed {
                     self.lower_by_ref(arg, param)?
+                } else if droppable && matches!(arg.kind, ExprKind::FieldAccess(..)) {
+                    let slot = self.alloc_slot_for_type(&param.ty)?;
+                    let dst = self.emit_slot_addr(slot);
+                    self.move_field_to(dst, &param.ty, arg)?;
+                    dst
                 } else {
                     let addr = self.lower_agg_as(arg, &param.ty)?;
                     if droppable {

@@ -174,7 +174,9 @@ impl Privacy<'_, '_> {
                     return self.read_ty(&f.crate_name, read, args, type_args, infer);
                 }
                 match (callee.as_str(), args.as_slice()) {
-                    ("perm" | "same_value", [_, _]) => return Some(Type::Bool),
+                    ("perm" | "same_value" | "same_key" | "key_determined", [_, _]) => {
+                        return Some(Type::Bool)
+                    }
                     ("trusted_model", [_]) => return Some(Type::Bool),
                     ("seq_len" | "map_len_spec", [_]) => return Some(Type::I64),
                     ("seq_view", [base] | [base, _]) => {

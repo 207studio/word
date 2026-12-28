@@ -43,6 +43,39 @@ fn the_console_prefix_survives_a_guard_failure() {
 }
 
 #[test]
+fn strict_hits_and_cached_guards_keep_separate_provenance() {
+    let case = Scratch::new();
+    let path = case.0.join("main.word");
+    let main = "fn main() -> i64 ens ret == 0 { ret 0; }";
+    let strict = || {
+        let mut cmd = case.wordc(&["verify", "main.word"]);
+        cmd.env("WORD_CACHE_DIR", case.0.join("cache"));
+        cmd
+    };
+    fs::write(&path, main).unwrap();
+    let cold = report(&mut strict());
+    assert!(cold.contains(r#""cache_hits": 0"#), "{cold}");
+    fs::write(&path, format!("{main} fn inc(x:i64) -> i64 {{ ret x+1; }}")).unwrap();
+    for hits in [1, 2] {
+        let mixed = report(&mut checked(&case, "verify"));
+        assert!(
+            mixed.contains(&format!(r#""cache_hits": {hits}"#)),
+            "{mixed}"
+        );
+        assert!(mixed.contains(r#""runtime_checks": 1"#), "{mixed}");
+        assert!(
+            mixed.contains(r#""trust_assumptions": ["runtime_check"]"#),
+            "{mixed}"
+        );
+    }
+    for flags in [&["--solver=z3"][..], &[]] {
+        let out = strict().args(flags).arg("--format=agent").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("E_INT_OVERFLOW"));
+    }
+}
+
+#[test]
 fn cached_checks_rebind_to_the_current_owner_and_line() {
     let case = Scratch::new();
     let path = case.0.join("main.word");

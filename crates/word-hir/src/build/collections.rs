@@ -144,7 +144,12 @@ impl Builder<'_, '_> {
                 self.check_ghost_type(&ty, goal.span);
                 (vec![], ty)
             }
-            ("same_value", [a, b]) => {
+            ("key_determined", [a, b]) => {
+                let left = self.expr(a, None);
+                let right = self.expr(b, None);
+                (vec![left, right], Ty::Bool)
+            }
+            ("same_value" | "same_key", [a, b]) => {
                 let left = self.expr(a, None);
                 let right = self.checked_argument(b, &left.ty);
                 (vec![left, right], Ty::Bool)

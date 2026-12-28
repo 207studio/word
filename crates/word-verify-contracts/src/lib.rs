@@ -278,7 +278,7 @@ fn unify_inv_ty(pat: &Type, actual: &Type, map: &mut HashMap<String, Type>) {
     }
 }
 
-fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
+pub fn contract_stmt_exprs<'b>(stmts: &'b [Stmt], out: &mut Vec<&'b Expr>) {
     for s in stmts {
         match &s.kind {
             StmtKind::GhostLet { value, .. } => out.push(value),

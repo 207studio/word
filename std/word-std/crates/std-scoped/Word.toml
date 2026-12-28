@@ -1,0 +1,7 @@
+[package]
+name = "std-scoped"
+kind = "lib"
+entry = "src/lib.word"
+deps = ["std-core", "std-sync"]
+allowed_effects = ["mem", "sync", "thread", "diverge"]
+targets = ["linux-x64", "windows-x64", "linux-arm64", "android-arm64", "macos-arm64", "ios-arm64"]

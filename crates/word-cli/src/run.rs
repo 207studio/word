@@ -148,13 +148,14 @@ pub fn cmd_ws_run(args: &[String]) {
         );
     };
     let dir = Path::new(dir.unwrap_or("."));
-    let mut ws = match load::workspace(dir, target, std_dir.as_deref()) {
-        Ok(l) => l.ws,
-        Err(e) => {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        }
-    };
+    let load::LoadedWorkspace { mut ws, std_used } =
+        match load::workspace(dir, target, std_dir.as_deref()) {
+            Ok(l) => l,
+            Err(e) => {
+                emit_pkg_error(&e, agent_fmt);
+                process::exit(2);
+            }
+        };
 
     let bins: Vec<&str> = ws
         .graph
@@ -208,7 +209,14 @@ pub fn cmd_ws_run(args: &[String]) {
     }
     crate::ws::prepare_verification(&mut ws);
     let scheduler = crate::scheduler::Scheduler::new(jobs).with_proof(&proof);
-    let summary = verify_workspace_crates(&ws, &closure, target, &scheduler, use_cache);
+    let summary = verify_workspace_crates(
+        &ws,
+        &closure,
+        target,
+        &scheduler,
+        use_cache,
+        std_used.as_deref(),
+    );
     if !summary.is_ok() {
         let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
         if agent_fmt {

@@ -181,6 +181,7 @@ pub(crate) struct Mono<'a> {
     out_structs: HashMap<usize, BTreeMap<String, StructDecl>>,
     out_enums: HashMap<usize, BTreeMap<String, EnumDecl>>,
     out_fns: HashMap<usize, BTreeMap<String, FnDecl>>,
+    open_calls: BTreeMap<(String, Type), FnDecl>,
     out_drops: HashMap<usize, BTreeMap<String, DropDecl>>,
     pub scopes: Vec<HashMap<String, Slot>>,
     pub loop_entry: Vec<HashMap<String, Slot>>,
@@ -255,6 +256,7 @@ impl<'a> Mono<'a> {
             out_structs: HashMap::new(),
             out_enums: HashMap::new(),
             out_fns: HashMap::new(),
+            open_calls: BTreeMap::new(),
             out_drops: HashMap::new(),
             scopes: Vec::new(),
             loop_entry: Vec::new(),
@@ -619,6 +621,35 @@ impl<'a> Mono<'a> {
                     .or_insert_with(|| self.current.clone());
             }
         }
+    }
+
+    pub(crate) fn defer_dispatch(
+        &mut self,
+        selector: Type,
+        signature: word_ast::ast::CallableBound,
+        span: Span,
+    ) -> Result<String, String> {
+        let key = (self.crate_name.clone(), selector);
+        if let Some(decl) = self.open_calls.get(&key) {
+            return Ok(decl.name.clone());
+        }
+        let name = format!(
+            "{}_open{}",
+            word_ast::ast::DISPATCH_PREFIX,
+            self.open_calls.len()
+        );
+        if !self.probes.active {
+            let decl = word_surface::surface::dispatch_declaration(
+                name.clone(),
+                &key.0,
+                span,
+                key.1.clone(),
+                signature,
+            );
+            self.commit(|refs| refs.function(&decl))?;
+            self.open_calls.insert(key, decl);
+        }
+        Ok(name)
     }
 
     fn commit(&mut self, collect: impl FnOnce(&mut Refs)) -> Result<(), String> {
@@ -1397,6 +1428,7 @@ impl<'a> Mono<'a> {
         let program = self.program;
         let mut out = Program {
             imports: program.imports.clone(),
+            dispatch_tables: program.dispatch_tables.clone(),
             uses: program.uses.clone(),
             resources: program.resources.clone(),
             ifaces: program.ifaces.clone(),
@@ -1617,6 +1649,10 @@ impl<'a> Mono<'a> {
         }
         bodies.sort_by(|a, b| a.name.cmp(&b.name));
         out.functions.extend(bodies);
+        for decl in std::mem::take(&mut self.open_calls).into_values() {
+            out.dispatch_tables.insert(decl.name.clone(), Vec::new());
+            out.functions.push(decl);
+        }
         self.emit_owners(&mut out.functions);
         for slot in 0..program.drops.len() {
             out.drops.extend(

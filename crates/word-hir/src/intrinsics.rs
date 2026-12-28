@@ -99,6 +99,7 @@ const TABLE: &[(&str, Intrinsic)] = &[
     row("sync.wake_one", K::Atomic, R::Unit),
     row("thread.spawn", K::Thread, R::ThreadRunning),
     row("thread.join", K::Thread, R::Word),
+    row("thread.wait", K::Thread, R::Word),
     row("os.argc", K::Os, R::Word),
     row("os.cwd", K::Os, R::Word),
     row("os.argv", K::Os, R::Bytes),

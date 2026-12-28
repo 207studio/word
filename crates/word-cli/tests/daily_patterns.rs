@@ -24,7 +24,17 @@ fn wordc(source: &str, args: &[&str]) -> Output {
             assert!(out.status.success(), "{out:?}");
         }
         let formatted = fs::read_to_string(&path).unwrap();
-        for token in ["+=", "-=", "if let", " if ", "=>"] {
+        for token in [
+            "+=",
+            "-=",
+            "*=",
+            "/=",
+            "%=",
+            "if let",
+            "while let",
+            " if ",
+            "=>",
+        ] {
             assert_eq!(
                 source.matches(token).count(),
                 formatted.matches(token).count(),
@@ -95,9 +105,107 @@ fn compound_writes_keep_range_overflow_and_borrow_checks() {
     rejects("fn f() { let n: i64{0..=3} = 3; n += 1; }", "E_RANGE_WRITE");
     rejects("fn f() { let n: u8 = 0; n -= 1; }", "E_INT_OVERFLOW");
     rejects("fn f(x: i64) { x += 1; }", "E_INT_OVERFLOW");
+    rejects("fn f(x: i64) { x *= 2; }", "E_INT_OVERFLOW");
+    rejects("fn f() { let v: u8 = 129; v *= 2; }", "E_INT_OVERFLOW");
+    rejects("fn f() { let n: i64{0..=7} = 4; n *= 2; }", "E_RANGE_WRITE");
+    for operator in ["/=", "%="] {
+        for divisor in ["0", "-1"] {
+            rejects(
+                &format!("fn f(x: i64) {{ x {operator} {divisor}; }}"),
+                "E_DIV_BY_ZERO",
+            );
+        }
+    }
     rejects(
         "struct S { n: i64 } fn f(view s: S) { s.n -= 0; }",
         "E_VIEW_MUTATE",
+    );
+}
+
+#[test]
+fn while_let_preserves_iteration_scope_and_control_flow() {
+    runs(
+        r#"
+enum Item { Some(i64), None }
+fn next(inout n: i64) -> Item eff { io } {
+    io.print(n);
+    if n <= 0 { ret .None; }
+    n -= 1;
+    ret .Some(n);
+}
+fn main() -> i64 eff { io, diverge } {
+    let n = 4;
+    while let .Some(i) = next(n) {
+        if i == 3 { continue; }
+        if i == 1 { break; }
+        io.print("b");
+    }
+    while let Item::Some(i) = next(n) { io.print("a"); }
+    while let .Some(i) = next(n) { ret 1; }
+    io.println(n);
+    ret 0;
+}"#,
+        "43b21a000\n",
+    );
+    let decl = "enum Item { Some(i64), None }";
+    for pattern in ["Item::None(x)", "Other::Some(x)"] {
+        rejects(
+            &format!("{decl} enum Other {{ Some(i64), None }} fn f(v: Item) {{ while let {pattern} = v {{ break; }} }}"),
+            "E_TYPE_MISMATCH",
+        );
+    }
+    rejects(
+        &format!("{decl} fn f(v: i64) {{ while let Item::Some(x) = v {{ break; }} }}"),
+        "E_TYPE_MISMATCH",
+    );
+    rejects(
+        &format!("{decl} fn f(v: Item) -> i64 {{ while let .Some(x) = v {{ break; }} ret x; }}"),
+        "E_UNDEFINED_VAR",
+    );
+    rejects(
+        &format!("{decl} fn f(v: Item) {{ while let .Some(x) = v dec 4 {{ continue; }} }}"),
+        "E_LOOP_NO_PROGRESS",
+    );
+    rejects(
+        &format!("{decl} fn f(v: Item) {{ let n = 0; while let .Some(x) = v inv n == 0 dec 1 {{ n = 1; continue; }} }}"),
+        "E_LOOP_INV_PRESERVE",
+    );
+}
+
+#[test]
+fn only_loops_without_a_back_edge_are_trivially_total() {
+    runs(
+        r#"
+enum Item { Some(i64), None }
+fn read(view v: Item) -> i64 {
+    while let .Some(n) = v { if n > 0 { ret n; } break; }
+    ret 0;
+}
+fn finish(n: u8, b: bool, v: Item) {
+    while let 0..=255 = n { break; }
+    while true { match b { true => { break; } false => { break; } } }
+    while true { match v { .Some(x) => { break; } .None => { break; } } }
+}
+fn main() -> i64 eff { io } {
+    let v = Item::Some(8);
+    finish(255, true, v);
+    io.println(read(v));
+    ret 0;
+}
+"#,
+        "8\n",
+    );
+    rejects(
+        "fn f(n: i64) { while true { match n { 1 => { break; } } } }",
+        "E_LOOP_NON_TOTAL",
+    );
+    rejects(
+        "fn f(ok: bool) { while true { if ok { continue; } break; } }",
+        "E_LOOP_NON_TOTAL",
+    );
+    rejects(
+        "fn f(ok: bool) { while true { match ok { false => { break; } true => { continue; } } } }",
+        "E_LOOP_NON_TOTAL",
     );
 }
 
@@ -138,10 +246,83 @@ fn main() -> i64 eff { io } {
     ret 0;
 }
 "#;
-    for mode in ["--interp", "--release"] {
-        let out = wordc(source, &["run", mode]);
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(out.stdout, b"g7\ng7\n7\n");
+    for code in [
+        source.to_string(),
+        source.replace("_ => 7", "10..20 => 9, _ => 7"),
+    ] {
+        for mode in ["--interp", "--release"] {
+            let out = wordc(&code, &["run", mode]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, b"g7\ng7\n7\n");
+        }
+    }
+}
+
+#[test]
+fn false_guards_keep_the_original_value_for_later_patterns() {
+    runs(
+        r#"
+fn change(inout x: i64) -> bool { x = 1; ret false; }
+fn main() -> i64 eff { io } {
+    let n = 0;
+    let result = match n { _ if change(n) => 1, 0..=0 => 2, _ => 3 };
+    io.println(result);
+    io.println(n);
+    ret 0;
+}
+"#,
+        "2\n1\n",
+    );
+}
+
+#[test]
+fn borrowed_nested_patterns_reborrow_each_projection() {
+    let source = r#"
+struct Node { key: i64 }
+drop Node(self) eff { io } { io.println(self.key); }
+enum Leaf { Data(Node), End }
+enum Route { Via(Leaf), Skip }
+struct Record { arm: Route }
+fn key(view r: Record) -> i64 {
+    ret match r.arm {
+        .Via(.Data(node)) if node.key > 2 => node.key,
+        .Via(other) => match other { .Data(node) => node.key, _ => -1 },
+        .Skip => -2
+    };
+}
+fn inspect(view r: Record) -> i64 {
+    let view item = r.arm;
+    while let .Via(.Data(x)) = item { ret x.key; }
+    ret 0;
+}
+fn main() -> i64 eff { io } {
+    let r = Record { arm: .Via(.Data(Node { key: 42 })) };
+    let s = Record { arm: .Via(.Data(Node { key: 2 })) };
+    io.println(key(r));
+    io.println(key(s));
+    io.println(inspect(r));
+    ret 0;
+}
+"#;
+    for mode in [
+        &["run", "--interp", "--leak-check"][..],
+        &["run", "--release"],
+    ] {
+        let result = wordc(source, mode);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, b"42\n2\n42\n2\n42\n");
+    }
+    for (param, code) in [("own", "E_STACK_ESCAPE"), ("inout", "E_VIEW_MUTATE")] {
+        rejects(
+            &format!(
+                "{source}
+fn use_node({param} n: Node) eff {{ io }} {{}}
+fn change(view r: Record) eff {{ io }} {{
+    if let .Via(.Data(x)) = r.arm {{ use_node(x); }}
+}}"
+            ),
+            code,
+        );
     }
 }
 

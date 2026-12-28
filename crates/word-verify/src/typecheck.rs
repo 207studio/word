@@ -172,7 +172,7 @@ impl<'a> UnitCx<'_, 'a> {
     /// A number, or a payload-free enum, which is its discriminant.
     fn is_scalar(&self, ty: &Type) -> bool {
         ty.is_numeric()
-            || matches!(ty, Type::Enum(n) if self.enums.get(n).is_some_and(|v| v.values().all(|d| d.payload.is_none())))
+            || matches!(ty, Type::Enum(n) if !ty.is_stored_fn() && self.enums.get(n).is_some_and(|v| v.values().all(|d| d.payload.is_none())))
     }
 
     pub(crate) fn require_bool(&mut self, f: &FnDecl, info: &ExprInfo, expr: &Expr) {

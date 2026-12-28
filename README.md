@@ -40,7 +40,7 @@ Witness replay checks the active path, type ranges and invariants. For an `insuf
 
 ### Optional proof settings
 
-By default, WORD requires static proof and uses only the built-in solver. The following options apply to `verify`, `build`, `run`, `ir` and the workspace commands `ws verify`, `ws build` and `ws run`. Checked and strict modes use separate proof records. Z3 records are specific to the installed solver version. A cached Z3 proof retains its trust assumption and adds no new solver queries.
+By default, WORD requires static proof and uses only the built-in solver. The following options apply to `verify`, `build`, `run`, `ir` and the workspace commands `ws verify`, `ws build` and `ws run`. Each mode writes its own proof records. A request with either or both options first looks for a complete strict proof. Reusing it adds no Z3 or runtime-check assumptions. Otherwise the compiler consults only the requested mode. Strict verification reads only strict records. Z3 records are specific to the installed solver version. A cached Z3 proof retains its trust assumption and adds no new solver queries.
 
 - `--solver=z3` tries the installed `z3` on `PATH` when the built-in solver returns unknown or exact replay cannot confirm a candidate counterexample. Supported queries preserve arrays, stores, branch choices, bounded quantifiers, integer products, quotients and remainders. An `unsat` answer to the assumptions and negated goal proves the obligation. A `sat` answer supplies a candidate that must pass exact replay before WORD confirms a counterexample. Missing solvers, timeouts, malformed replies and incomplete models leave the obligation unproved. Agent JSON records query counts in `solver_fallback` and includes `z3` in `trust_assumptions` when a proof used Z3.
 - `--runtime-checks` permits explicit traps for unproved executable integer addition, subtraction, multiplication, negation, division, remainder, shift counts, narrowing conversions and array, slice or `Vec` indexing, including in closures. A failed check stops execution before the operation. Hosted executables and the interpreter report the source file, line and check kind on stderr. WASM32 and bare metal trap without a stderr dependency. Verification reports `runtime_checked` and adds `runtime_check` to `trust_assumptions` when any checks are needed. The `runtime_checks` field counts check sites in the selected unit. For linked programs, `crate_runtime_checks` also reports sites from the separate crate checks, including code omitted by reachability analysis. Contracts, effects, ownership, ghost code and out-of-range literals still require static validation.
@@ -64,6 +64,8 @@ fn classify(n: i64) -> i64 {
 `classify(1)` returns 10. In an expression, `|` is still bitwise OR, so `classify(1 | 2)` returns 20.
 
 Use `if let .Some(x) = item { io.println(x); }` for a single pattern. A guard such as `.Some(x) if x > 0 => x` runs once when the arm matches. A false guard continues with the next arm. Provide an unguarded fallback wherever the match must be exhaustive. See the [branch and evaluation-order examples](crates/word-cli/tests/daily_patterns.rs).
+
+`while let .Some(item) = items.pop() inv items.len >= 0 dec items.len { process_item(item); }` evaluates the subject once per iteration and stops on a mismatch. Put `inv` and `dec` between the subject and the opening brace. Normal iteration, `continue`, `break` and `ret` all clean up the payload. [Nested patterns](examples/patterns_test.word) can select an inner variant or unpack a tuple or struct. Write `48..=57` for a closed range and `48..58` for the same integers with an exclusive upper bound.
 
 ### Ghost collections and permutation
 
@@ -96,9 +98,13 @@ The [slice-backed stack](examples/stage98_user_stack.word) connects push, peek a
 
 ### Incremental verification and builds
 
-`wordc verify` and `wordc build` reuse successful function checks. Recursive functions share an invalidation group. If a callee changes its contract, effects, or memory behavior, the compiler rechecks the functions that depend on those facts. A successful caller check never excuses a failed callee. Single-file programs using `--std` can reuse a verified dependency summary when the dependency sources, ABI, effects, seals, target and proof settings match. The compiler still checks the root and linked program. Builds also reuse relocatable IR and check the assembled module before and after optimization.
+`wordc verify` and `wordc build` reuse successful function checks. Recursive functions share an invalidation group. If a callee changes its contract, effects, or memory behavior, the compiler rechecks the functions that depend on those facts. A successful caller check never excuses a failed callee. Single-file programs using `--std` can reuse a verified dependency summary when the dependency sources, ABI, effects, seals and target match. Summaries follow the same proof-mode rules as functions. The compiler still checks the root and linked program. Builds also reuse relocatable IR and check the assembled module before and after optimization.
 
-The default cache is `~/.cache/word/v3` on Unix and `%LOCALAPPDATA%\word\v3` on Windows. Set `WORD_CACHE_DIR` to an absolute, private directory outside a checkout to keep a separate cache. Old project-local `.wordcache` markers are ignored. Only use a cache whose writers you trust. Checksums detect damage, and the saved success records depend on the local compiler build. Pass `--no-cache` to bypass persistent reads and writes for both proofs and IR.
+Verification counts work per function and per obligation, including recursive ownership analysis and proof retries. If either limit is exceeded, `E_VERIFICATION_BUDGET` identifies the function, source location and unfinished obligation. The error remains active with `--runtime-checks`. Splitting large functions or simplifying a contract can reduce the work needed for a single check.
+
+The default cache is `~/.cache/word/v3` on Unix and `%LOCALAPPDATA%\word\v3` on Windows. Set `WORD_CACHE_DIR` to a private directory outside a checkout to keep a separate cache. Relative paths resolve from the process working directory. By default, `run --interp` uses the same target and strict proofs as `verify`.
+
+On a miss, the compiler can read matching standard library proofs from `<std_root>/.wordcache`. It writes new records only to the user cache. Old project-local markers are ignored. Only use a cache whose writers you trust. Checksums detect damage, and the saved records must match the compiler build. Pass `--no-cache` to bypass persistent reads and writes for both proofs and IR.
 
 `--jobs=N` sets the process-wide work limit for verification and builds. It defaults to the smaller of two and the available parallelism. `WORD_MEMORY_BUDGET_MB` sets the admission budget in MiB (default 1024). The scheduler samples unfamiliar workloads one at a time and can run a large unit alone. This budget limits concurrency and does not cap the memory required by an individual compilation.
 
@@ -111,9 +117,25 @@ python3 bench/word3_metrics.py check scheduler --wordc /path/to/wordc
 python3 bench/word3_metrics.py cache-bench --wordc /path/to/wordc --baseline-wordc /path/to/previous/wordc
 ```
 
-### Static closures
+### Stored functions and static closures
 
-Pass a named function or closure to a parameter with a callable bound, or bind a closure to a local and call it in the same scope. For a single parameter, `f: fn(i64) -> i64` is shorthand for a fresh static `F: Fn(i64) -> i64` bound and `f: F`. Each shorthand parameter gets its own type.
+A value of type `fn(i64) -> i64` can be returned, copied, stored in a field, array or vector and called by index. Each value selects a function with the declared parameter types, ownership modes, result and effects. An indirect call requires the declared effects even when the actual target is selected at runtime. A noncapturing literal can supply a function value. See [stored function examples](examples/stored_fn_test.word).
+
+```word
+fn plus_one(n: i64) -> i64 { ret wrapping_add(n, 1); }
+fn twice(n: i64) -> i64 { ret wrapping_mul(n, 2); }
+fn pick(double: bool) -> fn(i64) -> i64 {
+    ret if double { twice } else { plus_one };
+}
+fn main() -> i64 {
+    let update: fn(i64) -> i64 = pick(true);
+    ret update(21);
+}
+```
+
+Library code can invoke a handler field through a `view` parameter even if only the application constructs the handler. The linker must resolve every reachable indirect call to a nonempty table of compatible functions. Nested function results use an explicit empty effect set when necessary. For example, `fn() -> fn() -> i64 eff {} eff { io }` performs I/O and returns a pure function.
+
+Pass a named function or closure to a parameter with a callable bound, or bind a closure to a local and call it in the same scope. When used only as a static callback, a parameter such as `f: fn(i64) -> i64` still introduces a fresh `F: Fn(i64) -> i64` bound. Use an explicit callable bound to express capture and refinement requirements.
 
 ```word
 fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 {
@@ -133,11 +155,13 @@ Here `apply` supplies the type of `v`. A standalone local such as `adjust` needs
 
 Callable bounds default to pure. Include permitted effects after the result, as in `FnOnce(i64) -> i64 eff { io }`. For `Fn(i64{0..100}) -> i64{1..=100}`, each call must prove its input range and the body can safely compute `|x| x + 1`. An unrestricted `i64` input needs an overflow proof or an explicit operation such as `wrapping_add(x, 1)`.
 
-The compiler specializes calls and passes captures as ordinary arguments. Closures cannot be returned, stored in containers or globals, sent to threads, or passed as FFI callbacks. See the [release IR and WASM comparisons](bench/word3/README.md#stage-5-checks).
+The compiler specializes static calls and passes captures as ordinary arguments. Capturing closures cannot be returned, stored in containers or globals, sent to threads, or passed as FFI callbacks. See the [release IR and WASM comparisons](bench/word3/README.md#stage-5-checks).
 
 ### Tuples and enum payloads
 
-Tuples have at least two elements. Read them with zero-based projections such as `pair.0`, or bind every element in one step. Destructuring evaluates the source once. Each owned binding is then moved or dropped independently. Use a complete destructuring pattern to transfer ownership of a non-copyable element.
+Tuples have at least two elements. Read them with zero-based projections such as `pair.0`, or bind every element in one step. Destructuring evaluates the source once. Each owned binding is then moved or dropped independently.
+
+For a local struct, `let label = item.name;` transfers an owned field. Other fields remain available and are dropped on scope exit. Reinitialize the field before reading it again or using the whole struct. Use `let Pair { a, b } = p;` to bind both fields or `let Pair { a, .. } = p;` to select one. A custom destructor requires the complete value. Use `replace(item.name, incoming)` to take the previous field and leave a valid replacement. See [field moves](examples/field_moves_test.word) and [value exchange](examples/exchange_test.word).
 
 ```word
 enum Update { Paint(i64, i64, u8), Reset }
@@ -163,7 +187,9 @@ An untagged parameter of a copyable array, struct or enum type holds a local cop
 
 Use `let view name = place` to share a value and `let inout name = place` to borrow it exclusively. A call that returns a projection can supply the mode, as in `let path = argv.at(1)`. A shared borrow allows other reads, while an exclusive borrow directs both reads and writes through the new name. A local borrow can end after its [last use](crates/word-cli/tests/last_use.rs). Reborrows, stored slices, closure captures and another loop iteration can keep it live.
 
-`xs[i]` calls `xs.index(i)` and requires a copyable vector element. Use `xs.at(i)` to borrow a move-only element. For `Vec<String>`, `xs.get(i)` returns an independent copy of the string. Indexed writes and compound updates such as `xs[i] += 2` evaluate the index once before the right-hand side. The same bounds, overflow and range checks apply to `+=` and `-=` as to the expanded arithmetic.
+Reading `xs[i]` by value requires a copyable vector element. Use `xs.at(i)` to borrow a move-only element. In `grid[i][j]` the outer projection borrows the row. Writing through it requires exclusive access. Each index needs its own bounds proof. For `Vec<String>`, `xs.get(i)` returns an independent copy of the string. Indexed writes and compound updates evaluate each index once before the right-hand side. The same overflow, divisor and range checks apply to `+=`, `-=`, `*=`, `/=` and `%=` as to the expanded arithmetic. See the [grid](examples/grid_test.word) and [operator](examples/operators_test.word) examples.
+
+`String` equality compares UTF-8 bytes and borrows both operands. `a == b` agrees with `string_eq(a, b)` and `a != b` negates it. `Vec<String>.sort()` orders strings lexicographically by byte.
 
 `==` and `!=` compare fields of the same transparent, copyable struct, including nested structs with comparable fields. An `ens` clause can compare an updated struct with its entry value using `state == old(state)`. Numeric, Boolean and payload-free enum fields use their ordinary equality rules. Floating-point fields retain IEEE-754 behavior for NaNs and signed zero.
 
@@ -255,6 +281,8 @@ If inference cannot prove the loop, supply `inv` clauses and a `dec` expression.
 
 Use `dec t` on a recursive owned tree parameter to prove that each recursive argument is a strict subterm of its entry value. The [tree example](examples/stage98_tree.word) borrows a node through `Option<Box<Node>>` and recurses on its children to compute the sum, height and membership. Passing the unchanged root fails the decrease check.
 
+For a single borrowed recursive parameter the verifier can infer structural descent. [N-ary traversal](examples/adt_walk_test.word) follows owned fields, active payloads and borrowed elements of owned storage. Matching `node.next` through a shared borrow gives the arm a shared borrow of the payload. The arm cannot move or mutate it. Passing an unrelated tree or rebuilding a parent requires an independent termination argument.
+
 The verifier reports `stack_bound` for direct and mutual recursion in the checked call graph, including implicit drops. A decreasing measure proves termination but leaves the maximum stack depth open. Lowering can turn a [single linked chain](crates/word-cli/tests/fixtures/box_chains.word) through `Option<Box<Node>>` or an enum payload such as `Cons(i64, Box<List>)` into an iterative drop. It preserves the order of member cleanup and uses constant stack space along the chain.
 
 The verifier accepts automatic destruction of [binary trees](crates/word-cli/tests/fixtures/binary_tree.word), [n-ary trees](crates/word-cli/tests/fixtures/nary_tree.word) and [recursive enums](crates/word-cli/tests/fixtures/recursive_ast.word). Member cleanup descends into owned fields and variant payloads. The sealed `Box<T>` and `RawBuf<T>` destructors take their own elements and drop each one in scope. Each such step reduces the remaining depth of a finite owned value. User recursion still needs a decreasing measure or the `diverge` effect. Matching a named `view` parameter borrows a droppable enum payload for the arm. It cannot be moved or mutated through that borrow.
@@ -263,9 +291,11 @@ The verifier accepts automatic destruction of [binary trees](crates/word-cli/tes
 
 For a variable number of workers, move each handle into `scoped_thread` and push the resulting owner into a `Vec<ScopedThread>`. The [scoped worker example](examples/scoped_workers.word) joins one popped worker explicitly and the remaining workers when the vector drops. Early returns run the same cleanup. See the [standard library guide](std/word-std/README.md) for the I/O, JSON, allocation and numeric APIs.
 
+`scoped_join_value(worker)` consumes the handle and returns its `i64` result. For owned results, [`std_scoped::ScopedThread<T>`](std/word-std/README.md#typed-thread-results) pairs the worker with a single-use result slot. The [HTTP worker pool](examples/http_worker_pool.word) uses a fixed worker count and a bounded queue. Submission waits for a free slot when the queue is full. Dropping the pool closes the queue and joins its workers.
+
 `mutex_lock` tries a single compare-and-swap from 0 to 1. Contenders mark state 2 and wait in the OS. A woken contender acquires as state 2 so that dropping its guard wakes the next waiter. Dropping an uncontended guard needs no wake call.
 
-The raw intrinsics use an 8-byte aligned atomic slot at `ptr + offset` with a byte offset. `sync.wait(ptr, offset, expected)` compares the low 32 bits, may return spuriously and requires `mem, sync, raw_mem, diverge`. Recheck the condition on return. `sync.wake_one(ptr, offset)` requires `mem, sync, raw_mem` and wakes at most one waiter. Linux uses private futexes, Apple uses libSystem ulocks, and Windows uses the native address wait and wake functions. In the interpreter and WASM32, a matching wait traps, a mismatch returns immediately and wake has no effect.
+The raw intrinsics use an 8-byte aligned atomic slot at `ptr + offset` with a byte offset. `sync.wait(ptr, offset, expected)` compares the low 32 bits, may return spuriously and requires `mem, sync, raw_mem, diverge`. Recheck the condition on return. `sync.wake_one(ptr, offset)` requires `mem, sync, raw_mem` and wakes at most one waiter. Linux uses private futexes, Apple uses libSystem ulocks, and Windows uses the native address wait and wake functions. The interpreter schedules waiting workers cooperatively. On WASM32 a matching wait traps, a mismatch returns immediately and wake has no effect.
 
 ## Targets
 
@@ -280,6 +310,8 @@ The [Phase 7 benchmarks](bench/BENCHMARK_PHASE7.md) compare runtime inputs and c
 The [Wave A measurements](bench/BENCHMARK_WAVE_A.md) compare public map operations, buffered I/O, sorting, matrix multiplication, proof latency and four kernels against commit `2001660`.
 
 The [Wave B1 measurements](bench/BENCHMARK_WAVE_B1.md) cover five map key distributions, array proofs through 256 elements, and contract verification after changing the standard library implementation.
+
+The [Wave B2 measurements](bench/BENCHMARK_WAVE_B2.md) compare owned and reusable JSON parsing with CPython, report seven integer sort distributions and measure UTF-8 string sorting.
 
 The [Stage 9.9 measurements](bench/BENCHMARK_STAGE99.md) include 400³ matrix multiplication with owned and borrowed vectors, both integer sorting paths on three million elements and the four original kernels.
 
@@ -360,7 +392,7 @@ The [collection declarations](std/word-std/crates/std-collections/src/lib.word) 
 
 The raw buffer and hash table use explicit `trusted_model` declarations to connect the storage implementation to these contracts. The compiler lists this assumption in `trust_assumptions`. The [network library](std/word-std/crates/std-net/src/lib.word) uses a payload postcondition for `stream_read_into`, so callers can use `0 <= n && n <= buf.len` in the `Result::Ok(n)` arm.
 
-For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. Equal keys must produce the same hash. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
+For custom keys, implement `std_collections::Hash` and `std_collections::Eq`. The verifier checks that `eq` agrees with `same_key(self, other)` and that the hash depends only on the key. A `model key` declaration selects the key projection. Otherwise, struct keys compare field by field. Equal keys must produce the same hash, and distinct keys may collide. The [key examples](examples/keys_test.word) cover collisions, replacement, growth and deletion. The typed helpers for `i64`, `u64` and borrowed string queries remain available.
 
 ### Standard input and output
 

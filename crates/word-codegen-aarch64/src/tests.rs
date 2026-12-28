@@ -101,6 +101,7 @@ fn empty_prog(functions: Vec<FnDecl>) -> Program {
     Program {
         drops: Vec::new(),
         extern_fns: Vec::new(),
+        dispatch_tables: Default::default(),
         imports: Vec::new(),
         uses: Vec::new(),
         consts: Vec::new(),

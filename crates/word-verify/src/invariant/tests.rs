@@ -77,6 +77,23 @@ fn ghost_integer_and_boolean_calls_respect_congruence() {
 }
 
 #[test]
+fn ghost_call_results_are_checked_before_becoming_facts() {
+    let twice = "ghost fn twice(x: i64) -> i64 { ret x + x; }";
+    proves(&format!(
+        "{twice} fn f(x:i64) req x >= -100 && x <= 100 {{ ghost let g:i64 = twice(x); assert(g == x + x); }}"
+    ));
+    fails(
+        &format!("{twice} fn f(x:i64) req x == 9223372036854775807 {{ ghost let g:i64 = twice(x); assert(false); }}"),
+        "E_ASSERT_FAIL",
+    );
+    fails(
+        "ghost fn bounded(x:i64) -> i64 req x > 0 ens ret == x { ret x; }
+         fn f() { ghost let g:i64 = bounded(0); assert(g == 0); }",
+        "E_PRECOND_FAIL",
+    );
+}
+
+#[test]
 fn ghost_calls_cannot_bypass_requirements_or_unfold_cycles() {
     for source in [
         "ghost fn constant(n: i64) -> i64 { ret 1; } fn f(x: i64) req constant(1 / (x - x)) == 1 {}",

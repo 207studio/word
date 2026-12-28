@@ -66,7 +66,7 @@ pub fn compile_linked_hir(
     track_lines: bool,
     contract_only: &std::collections::BTreeSet<String>,
 ) -> Result<IrModule, String> {
-    let plans = exits::analyze(program);
+    let plans = exits::analyze(program)?;
     compile_checked(
         hir,
         program,
