@@ -59,6 +59,13 @@ impl Val {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AliasEdge {
+    peer: String,
+    src_prefix: String,
+    dst_prefix: String,
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct State {
     credits: BTreeSet<counts::Cell>,
@@ -67,7 +74,7 @@ struct State {
     released: Rc<Origins>,
     escaped: Rc<Origins>,
     cells: Rc<BTreeMap<Origin, Paths>>,
-    aliases: Rc<BTreeMap<String, BTreeSet<String>>>,
+    aliases: Rc<BTreeMap<String, BTreeSet<AliasEdge>>>,
 }
 
 impl State {
@@ -160,26 +167,120 @@ impl State {
         self.vars.push((name.into(), Rc::new(v)));
     }
 
-    fn add_alias(&mut self, a: &str, b: &str) {
+    fn add_alias(&mut self, a: &str, a_prefix: &str, b: &str, b_prefix: &str) {
         let all = Rc::make_mut(&mut self.aliases);
-        all.entry(a.to_string()).or_default().insert(b.to_string());
-        all.entry(b.to_string()).or_default().insert(a.to_string());
+        all.entry(a.to_string()).or_default().insert(AliasEdge {
+            peer: b.to_string(),
+            src_prefix: a_prefix.to_string(),
+            dst_prefix: b_prefix.to_string(),
+        });
+        all.entry(b.to_string()).or_default().insert(AliasEdge {
+            peer: a.to_string(),
+            src_prefix: b_prefix.to_string(),
+            dst_prefix: a_prefix.to_string(),
+        });
+    }
+
+    fn clear_alias_prefix(&mut self, name: &str, prefix: &str) {
+        let all = Rc::make_mut(&mut self.aliases);
+        let prefix_segs = segments(prefix);
+        let removed: Vec<AliasEdge> = all
+            .get_mut(name)
+            .map(|edges| {
+                let mut gone = Vec::new();
+                edges.retain(|e| {
+                    let drop_edge = segments(&e.src_prefix).starts_with(&prefix_segs);
+                    if drop_edge {
+                        gone.push(e.clone());
+                    }
+                    !drop_edge
+                });
+                gone
+            })
+            .unwrap_or_default();
+        for edge in &removed {
+            if let Some(rev) = all.get_mut(&edge.peer) {
+                rev.remove(&AliasEdge {
+                    peer: name.to_string(),
+                    src_prefix: edge.dst_prefix.clone(),
+                    dst_prefix: edge.src_prefix.clone(),
+                });
+            }
+        }
+        let mut anchors: BTreeMap<&str, &AliasEdge> = BTreeMap::new();
+        for edge in &removed {
+            if let Some(first) = anchors.get(edge.src_prefix.as_str()) {
+                if first.peer != edge.peer {
+                    self.add_alias(&first.peer, &first.dst_prefix, &edge.peer, &edge.dst_prefix);
+                }
+            } else {
+                anchors.insert(edge.src_prefix.as_str(), edge);
+            }
+        }
     }
 
     fn propagate_aliases(&mut self, name: &str, val: &Val, rel: Option<&str>) {
-        let mut queue = vec![name.to_string()];
-        let mut seen = BTreeSet::from([name.to_string()]);
-        while let Some(cur) = queue.pop() {
+        let initial = rel.map(|r| (r.to_string(), val.prov.clone()));
+        let mut queue = vec![(name.to_string(), initial)];
+        let mut seen = BTreeSet::from([(name.to_string(), rel.map(str::to_owned))]);
+        let mut visits: BTreeMap<String, usize> = BTreeMap::from([(name.to_string(), 1)]);
+        while let Some((cur, cur_write)) = queue.pop() {
             if let Some(peers) = self.aliases.get(&cur).cloned() {
-                for p in peers {
-                    if seen.insert(p.clone()) {
-                        let mut at = self.find(&p);
-                        let mut path = rel.map(str::to_owned);
+                for edge in peers {
+                    let next_write = match &cur_write {
+                        None => Some(None),
+                        Some((rel, prov)) => {
+                            let have = segments(rel);
+                            let src = segments(&edge.src_prefix);
+                            let n = have.len().min(src.len());
+                            if !have[..n]
+                                .iter()
+                                .zip(&src[..n])
+                                .all(|(a, b)| prov::may_match(a, b))
+                            {
+                                None
+                            } else if have.len() >= src.len() {
+                                let tail = generalize_indices(&have[src.len()..]);
+                                Some(Some((format!("{}{}", edge.dst_prefix, tail), prov.clone())))
+                            } else {
+                                let sub: String = src[have.len()..].concat();
+                                Some(Some((
+                                    edge.dst_prefix.clone(),
+                                    prov::slice_paths(prov, &sub),
+                                )))
+                            }
+                        }
+                    };
+                    let Some(next_write) = next_write else {
+                        continue;
+                    };
+                    let mut next_write = next_write;
+                    let count = visits.get(&edge.peer).copied().unwrap_or(0);
+                    let widened = count >= 16;
+                    if widened {
+                        next_write = next_write.map(|(_, prov)| {
+                            let merged = prov::flatten(&prov);
+                            let mut wide = Paths::new();
+                            if !merged.is_empty() {
+                                wide.insert(String::new(), merged);
+                            }
+                            (String::new(), wide)
+                        });
+                    }
+                    let next_key = next_write.as_ref().map(|(r, _)| r.clone());
+                    if seen.insert((edge.peer.clone(), next_key)) {
+                        visits.insert(edge.peer.clone(), count + 1);
+                        let mut at = self.find(&edge.peer);
+                        let mut path = next_write.as_ref().map(|(r, _)| r.clone());
                         while let Some(i) = at {
                             let peer = self.var(i);
                             peer.borrows(val);
-                            if let Some(rel) = &path {
-                                write(&mut peer.prov, rel, &val.prov, false);
+                            if let (Some(rel), Some((_, prov))) = (&path, &next_write) {
+                                if widened && rel.is_empty() {
+                                    prov::widen(&mut peer.prov, &prov::flatten(prov));
+                                } else {
+                                    write(&mut peer.prov, rel, prov, false);
+                                }
                             }
                             at = peer.writeback.as_ref().map(|(root, prefix)| {
                                 if let Some(rel) = &mut path {
@@ -188,7 +289,7 @@ impl State {
                                 *root
                             });
                         }
-                        queue.push(p);
+                        queue.push((edge.peer, next_write));
                     }
                 }
             }
@@ -287,51 +388,89 @@ fn root_var(e: &Expr) -> Option<&str> {
     }
 }
 
+fn generalize_indices(segs: &[&str]) -> String {
+    let mut out = String::new();
+    for &seg in segs {
+        if seg.starts_with('[') {
+            out.push_str(ANY_INDEX);
+        } else {
+            out.push_str(seg);
+        }
+    }
+    out
+}
+
+fn expr_alias_path(e: &Expr) -> Option<(String, String)> {
+    match &e.kind {
+        ExprKind::Var(n) => Some((n.clone(), String::new())),
+        ExprKind::FieldAccess(b, f) => {
+            let (root, mut path) = expr_alias_path(b)?;
+            path.push('.');
+            path.push_str(f);
+            Some((root, path))
+        }
+        ExprKind::Index(b, _) => {
+            let (root, mut path) = expr_alias_path(b)?;
+            path.push_str(ANY_INDEX);
+            Some((root, path))
+        }
+        _ => None,
+    }
+}
+
 fn collect_from_array_roots(
     e: &Expr,
-    aliases: &BTreeMap<String, BTreeSet<String>>,
-    out: &mut BTreeSet<String>,
+    aliases: &BTreeMap<String, BTreeSet<AliasEdge>>,
+    out: &mut BTreeSet<(String, String, String)>,
 ) {
-    let mut stack: Vec<&Expr> = vec![e];
-    while let Some(cur) = stack.pop() {
+    let mut stack: Vec<(&Expr, String)> = vec![(e, String::new())];
+    while let Some((cur, dst_prefix)) = stack.pop() {
         match &cur.kind {
             ExprKind::Var(v) => {
                 if aliases.contains_key(v) {
-                    out.insert(v.clone());
+                    out.insert((v.clone(), String::new(), dst_prefix));
                 }
+            }
+            ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => {
+                if let Some((root, src_path)) = expr_alias_path(cur) {
+                    if aliases.contains_key(&root) {
+                        out.insert((root, src_path, dst_prefix));
+                        continue;
+                    }
+                }
+                stack.push((b, dst_prefix));
             }
             ExprKind::Call { callee, args, .. } => {
                 if callee == "slice.from_array" {
-                    if let Some(r) = args.first().and_then(root_var) {
-                        out.insert(r.to_string());
+                    if let Some((root, src_path)) = args.first().and_then(expr_alias_path) {
+                        out.insert((root, src_path, dst_prefix));
                     }
                 } else if matches!(
                     callee.as_str(),
                     "slice.sub" | "slice.subslice" | "slice.get"
                 ) {
                     if let Some(a0) = args.first() {
-                        stack.push(a0);
+                        stack.push((a0, dst_prefix));
                     }
                 }
             }
             ExprKind::StructLit { fields, .. } => {
-                for (_, v) in fields {
-                    stack.push(v);
+                for (f, v) in fields {
+                    stack.push((v, format!("{dst_prefix}.{f}")));
                 }
             }
             ExprKind::ArrayLit(xs) => {
                 for x in xs {
-                    stack.push(x);
+                    stack.push((x, format!("{dst_prefix}{ANY_INDEX}")));
                 }
             }
-            ExprKind::ArrayRepeat(x, _)
-            | ExprKind::ArrayRepeatConst(x, _)
-            | ExprKind::FieldAccess(x, _)
-            | ExprKind::Index(x, _)
-            | ExprKind::Try(x) => stack.push(x),
+            ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
+                stack.push((x, format!("{dst_prefix}{ANY_INDEX}")));
+            }
+            ExprKind::Try(x) => stack.push((x, dst_prefix)),
             ExprKind::EnumVariant {
                 payload: Some(p), ..
-            } => stack.push(p),
+            } => stack.push((p, dst_prefix)),
             ExprKind::IfExpr {
                 then_body,
                 else_body,
@@ -343,7 +482,7 @@ fn collect_from_array_roots(
                         ..
                     }) = body.last()
                     {
-                        stack.push(ve);
+                        stack.push((ve, dst_prefix.clone()));
                     }
                 }
             }
@@ -354,7 +493,7 @@ fn collect_from_array_roots(
                         ..
                     }) = a.body.last()
                     {
-                        stack.push(ve);
+                        stack.push((ve, dst_prefix.clone()));
                     }
                 }
             }

@@ -1,0 +1,82 @@
+use std_core::*;
+use std_collections::*;
+
+fn test_borrowed_collisions() -> i64 eff { mem } {
+    let totals = map_new::<String, i64>();
+    let h = slice.from_str("h");
+    let p = slice.from_str("p");
+    let x = slice.from_str("x");
+    if option_is_some(totals.insert_str(string_from_str(h), 1)) { ret 1; }
+    map_update_str(totals, p, 10, |inout v| { v = wrapping_add(v, 2); });
+    totals.add_str(x, 3);
+    if option_unwrap_or(totals.remove_str(h), 0) != 1 { ret 2; }
+    let delta = 4;
+    totals.update_str(x, 100, |inout v| { v = wrapping_add(v, delta); });
+    map_add_str(totals, p, -2);
+    if totals.len() != 2 || totals.contains_str(h) { ret 3; }
+    totals.add_str(h, 9);
+    if totals.len() != 3 { ret 4; }
+    if option_unwrap_or(totals.get_str(h), 0) != 9 { ret 5; }
+    if option_unwrap_or(totals.get_str(p), 0) != 10 { ret 6; }
+    if option_unwrap_or(totals.get_str(x), 0) != 7 { ret 7; }
+    ret 0;
+}
+
+fn test_borrowed_growth() -> i64 eff { mem } {
+    let totals = map_new::<String, i64>();
+    let key = string_new();
+    for i in 0..64 {
+        key.clear();
+        key.push_i64(i);
+        totals.add_str(key.as_slice(), i);
+    }
+    if totals.len() != 64 { ret 1; }
+    for j in 0..64 {
+        key.clear();
+        key.push_i64(j);
+        totals.add_str(key.as_slice(), 1);
+        if option_unwrap_or(totals.get_str(key.as_slice()), 0) != j + 1 { ret 2; }
+    }
+    if totals.len() != 64 { ret 3; }
+    for k in 0..64 {
+        if map_find_str(totals, string_as_slice(totals.key_at(k))) != k { ret 4; }
+    }
+    ret 0;
+}
+
+fn test_move_only_fallback() -> i64 eff { mem } {
+    let rows = map_new::<String, Vec<i64>>();
+    let first: Vec<i64> = vec_new();
+    first.push(1);
+    let key = slice.from_str("row");
+    rows.update_str(key, first, |inout row| { row.push(2); });
+    let unused: Vec<i64> = vec_new();
+    unused.push(99);
+    map_update_str(rows, key, unused, |inout row| { row.push(3); });
+    if rows.len() != 1 { ret 1; }
+    match rows.remove_str(key) {
+        Option::Some(row) => {
+            if row.len() != 3 { ret 2; }
+            if row.get(0) != 1 || row.get(1) != 2 || row.get(2) != 3 { ret 3; }
+        }
+        Option::None => { ret 4; }
+    }
+    ret rows.len();
+}
+
+fn test_wrapping_total() -> i64 eff { mem } {
+    let totals = map_new::<String, i64>();
+    let key = slice.from_str("");
+    map_add_str(totals, key, 9223372036854775807);
+    totals.add_str(key, 1);
+    if option_unwrap_or(totals.get_str(key), 0) != -9223372036854775808 { ret 1; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_borrowed_collisions() != 0 { ret 1; }
+    if test_borrowed_growth() != 0 { ret 2; }
+    if test_move_only_fallback() != 0 { ret 3; }
+    if test_wrapping_total() != 0 { ret 4; }
+    ret 0;
+}

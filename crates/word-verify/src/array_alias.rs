@@ -627,16 +627,28 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &mut HashMap<String, LinExpr>,
         cell: Option<CellWriteback<'_>>,
     ) {
-        let CallCx { args, .. } = *call.cx;
+        let CallCx { args, f, .. } = *call.cx;
         let writes = |at, p: &Param| self.may_write_argument(call, at, p);
-        if !call
-            .sig
-            .params
-            .iter()
-            .enumerate()
-            .any(|(at, p)| writes(at, p))
-            && !call.sig.effects.iter().any(|e| e == "mem")
-        {
+        let independent = |at: usize, p: &Param| {
+            if !scalar(&p.ty) || !call.sig.effects.is_empty() {
+                return false;
+            }
+            let Some(ExprKind::Var(name)) = args.get(at).map(|a| &a.kind) else {
+                return false;
+            };
+            st.var_ownership.get(name) == Some(&Ownership::Copy)
+                || f.params
+                    .iter()
+                    .any(|arg| arg.name == *name && arg.ownership == Ownership::Inout)
+        };
+        let may_write_cells = call.sig.effects.iter().any(|e| e == "mem")
+            || call
+                .sig
+                .params
+                .iter()
+                .enumerate()
+                .any(|(at, p)| writes(at, p) && !independent(at, p));
+        if !may_write_cells {
             return;
         }
         self.invalidate_cells(st);

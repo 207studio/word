@@ -273,3 +273,33 @@ fn inout_replacement_reaches_the_owner_before_its_next_use() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn wildcard_write_updates_existing_exact_index_and_keeps_sibling_separate() {
+    let mut ids = prov::Ids::new();
+    let q = ids.id(prov::Source::Entry(0));
+    let p = ids.id(prov::Source::Entry(1));
+    let mut paths = prov::Paths::new();
+    prov::write(&mut paths, ".left[0]", &prov::single(q), true);
+    prov::write(&mut paths, ".right[0]", &prov::single(q), true);
+    prov::write(&mut paths, ".left[*]", &prov::single(p), false);
+
+    let freed = prov::Freed::new();
+    let left0 = ids.project(&paths, ".left[0]", &freed, 0);
+    let right0 = ids.project(&paths, ".right[0]", &freed, 0);
+    let left_origins = prov::flatten(&left0);
+    let right_origins = prov::flatten(&right0);
+    assert!(left_origins.contains_key(&p), "{left_origins:?}");
+    assert!(left_origins.contains_key(&q), "{left_origins:?}");
+    assert!(!right_origins.contains_key(&p), "{right_origins:?}");
+    assert!(right_origins.contains_key(&q), "{right_origins:?}");
+
+    let mut overflow = prov::Paths::new();
+    for idx in 0..520 {
+        prov::write(&mut overflow, &format!("[{idx}]"), &prov::single(q), true);
+    }
+    prov::write(&mut overflow, "[*]", &prov::single(p), false);
+    let collapsed = prov::flatten(&overflow);
+    assert!(collapsed.contains_key(&p), "{collapsed:?}");
+    assert!(collapsed.contains_key(&q), "{collapsed:?}");
+}

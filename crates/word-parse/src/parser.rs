@@ -10,6 +10,7 @@ use word_ast::ast::*;
 
 mod bindings;
 mod closures;
+mod formatting;
 mod functions;
 mod issue;
 mod items;
@@ -289,6 +290,12 @@ impl Parser {
             not_type_lists: HashSet::new(),
             opaque_names: false,
         }
+    }
+
+    fn internal_name(&mut self, role: &str) -> String {
+        let name = format!("__{role}_{}", self.desugar_counter);
+        self.desugar_counter += 1;
+        name
     }
 
     fn fresh_local(&mut self, role: &str) -> String {

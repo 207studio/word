@@ -34,6 +34,7 @@ use crate::merge;
 use crate::pipeline::{self, ArtifactKind, CheckedUnit};
 use crate::run;
 use crate::scheduler::{Phase, Scheduler};
+use crate::single::dependencies;
 use crate::trust::{TrapSites, Trust};
 
 pub fn target_list() -> String {
@@ -269,6 +270,12 @@ pub fn dispatch_ws(args: &[String]) {
 pub fn ws_usage() {
     eprintln!("WORD v{} Workspace Commands", env!("CARGO_PKG_VERSION"));
     eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]");
+    eprintln!("    Strictly verify a library workspace under <std_root>/crates and write proofs to <std_root>/.wordcache.");
+    eprintln!(
+        "    Seeding ignores WORD_CACHE_DIR and rejects --runtime-checks, --solver and --no-cache."
+    );
+    eprintln!("    Builds with --std=<std_root> read matching proofs for the same compiler and target. Only the user cache receives new entries.");
     eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
@@ -462,12 +469,18 @@ fn verify_single_crate(
 ) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
+    let fallback = layers.fallback(std::slice::from_ref(&rc.name));
+    if let Some(hit) =
+        fallback.and_then(|source| dependencies::seeded(ws, &rc.name, target, source))
+    {
+        return Ok(hit);
+    }
     let use_cache = layers.dir.is_some();
     let cache = CrateProofCache::new(
         layers.dir.as_deref().unwrap_or_else(|| Path::new("")),
         cname,
     )
-    .with_fallback(layers.fallback(std::slice::from_ref(&rc.name)));
+    .with_fallback(fallback);
 
     let mut policy = match &rc.allowed_effects {
         Some(allowed) => CrateCapPolicy::for_crate(&rc.name, allowed.clone()),
@@ -483,6 +496,17 @@ fn verify_single_crate(
     policy.pal_constructors = load::pal_constructors(ws);
 
     let mut proof_context = rc.dep_abi_hashes.clone();
+    if rc.kind == CrateKind::Bin {
+        for name in ws
+            .graph
+            .transitive_closure(cname)
+            .map_err(|e| e.to_string())?
+        {
+            if name != cname {
+                proof_context.insert(name.clone(), ws.crates[&name].crate_abi_hash.clone());
+            }
+        }
+    }
     proof_context.extend(target_source_hashes(ws, cname, target));
 
     let templates = pipeline::generic_templates(&rc.resolved_program);
@@ -703,26 +727,33 @@ impl ProofLayers {
         let Some(source) = ProofSource::open(root) else {
             return layers;
         };
+        layers.eligible = Self::libraries(ws, root);
+        layers.source = Some(source);
+        layers
+    }
+
+    fn libraries(ws: &ResolvedWorkspace, root: &Path) -> BTreeSet<String> {
+        let mut eligible = BTreeSet::new();
         let crates = root.join("crates");
         for name in &ws.graph.topo_order {
             let spec = &ws.graph.crates[name];
             let Ok(dir) = fs::canonicalize(&spec.root_dir) else {
                 continue;
             };
-            if dir.parent() == Some(crates.as_path())
+            if spec.kind == CrateKind::Lib
+                && dir.parent() == Some(crates.as_path())
                 && fs::canonicalize(&spec.manifest_path).is_ok_and(|p| p == dir.join("Word.toml"))
-                && spec.deps.iter().all(|dep| layers.eligible.contains(dep))
+                && spec.deps.iter().all(|dep| eligible.contains(dep))
                 && ws.crates.get(name).is_some_and(|unit| {
                     unit.source_files
                         .iter()
                         .all(|(_, path)| fs::canonicalize(path).is_ok_and(|p| p.starts_with(&dir)))
                 })
             {
-                layers.eligible.insert(name.clone());
+                eligible.insert(name.clone());
             }
         }
-        layers.source = Some(source);
-        layers
+        eligible
     }
 
     pub fn fallback(&self, names: &[String]) -> Option<&ProofSource> {
@@ -852,6 +883,10 @@ fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
 }
 
 fn cmd_ws_verify(args: &[String]) {
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        ws_usage();
+        return;
+    }
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
@@ -863,6 +898,21 @@ fn cmd_ws_verify(args: &[String]) {
 
     let (args, std_dir) = take_std_flag(args);
     let args = args.as_slice();
+    let seed = args.iter().any(|arg| arg == "--seed-std-cache");
+    let seed_usage = |message: &str| -> ! {
+        emit_error(
+            agent_fmt_early,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            message,
+            Some("use `wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N]`"),
+        );
+        process::exit(2);
+    };
 
     let mut i = 0;
     while i < args.len() {
@@ -905,6 +955,13 @@ fn cmd_ws_verify(args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if arg == "--seed-std-cache" {
+            use_cache = false;
+        } else if seed
+            && (matches!(arg, "--no-cache" | "--runtime-checks" | "--solver")
+                || arg.starts_with("--solver="))
+        {
+            seed_usage("--seed-std-cache requires strict verification and cannot be combined with --runtime-checks, --solver or --no-cache");
         } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
             use_cache &= arg != "--no-cache";
         } else if let Some(c) = arg.strip_prefix("--crate=") {
@@ -977,7 +1034,7 @@ fn cmd_ws_verify(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws verify`", arg),
-                Some("supported flags: --crate=<name>, --target=<t>, --jobs=N, --format=agent|human, --no-cache"),
+                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-cache, --seed-std-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -1004,7 +1061,31 @@ fn cmd_ws_verify(args: &[String]) {
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
     let t_parse = Instant::now();
-    let loaded = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
+    let loaded = if seed {
+        let Some(dir) = dir.as_deref() else {
+            seed_usage(
+                "--seed-std-cache requires an explicit standard library workspace directory",
+            );
+        };
+        let root = fs::canonicalize(dir)
+            .unwrap_or_else(|e| seed_usage(&format!("cannot open '{dir}': {e}")));
+        if std_dir
+            .as_ref()
+            .is_some_and(|p| fs::canonicalize(p).as_ref().ok() != Some(&root))
+        {
+            seed_usage("--std must match the --seed-std-cache workspace");
+        }
+        let ws = ResolvedWorkspace::load_for_target(&root, &target, None).unwrap_or_else(|e| {
+            emit_pkg_error(&e, agent_fmt);
+            process::exit(2);
+        });
+        LoadedWorkspace {
+            ws,
+            std_used: Some(root.display().to_string()),
+        }
+    } else {
+        load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt)
+    };
     let mut ws = loaded.ws;
     prepare_verification(&mut ws);
     let std_used = loaded.std_used;
@@ -1019,14 +1100,42 @@ fn cmd_ws_verify(args: &[String]) {
         }
     };
 
+    if seed && ProofLayers::libraries(&ws, &ws.graph.root_dir).len() != ws.graph.crates.len() {
+        seed_usage("--seed-std-cache requires a workspace containing only libraries under <std_root>/crates with local sources and dependencies");
+    }
+    let scheduler = Scheduler::new(jobs).with_proof(&proof);
     let summary = verify_workspace_crates(
         &ws,
         &selected,
         &target,
-        &Scheduler::new(jobs).with_proof(&proof),
+        &scheduler,
         use_cache,
         std_used.as_deref(),
     );
+    if seed && summary.is_ok() {
+        if let Err(error) = dependencies::seed(
+            &ws.graph.root_dir,
+            &ws,
+            &target,
+            &summary.results,
+            &scheduler,
+        ) {
+            emit_error(
+                agent_fmt,
+                "E_CACHE_IO",
+                None,
+                Some(ws_dir),
+                None,
+                None,
+                None,
+                &format!("cannot seed '{ws_dir}/.wordcache': {error}"),
+                Some(
+                    "use a writable, private .wordcache directory under the standard library root",
+                ),
+            );
+            process::exit(4);
+        }
+    }
     release_verification(&mut ws);
     let total_us = t0.elapsed().as_micros();
     let ok = summary.is_ok();
@@ -2436,13 +2545,14 @@ fn cmd_ws_inspect(args: &[String]) {
                 .collect();
 
             crates_json.push(format!(
-                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}], \"drops\": [{}], \"extern_fns\": [{}]}}",
+                "{{\"name\": {}, \"kind\": {}, \"deps\": {}, \"targets\": {}, \"allowed_effects\": {}, \"abi_hash\": {}, \"declaration_counts\": {}, \"pub_consts\": [{}], \"pub_structs\": [{}], \"pub_enums\": [{}], \"pub_resources\": [{}], \"pub_functions\": [{}], \"drops\": [{}], \"extern_fns\": [{}]}}",
                 json_str(&rc.name),
                 json_str(kind_str),
                 deps_j,
                 targets_j,
                 allowed_j,
                 json_str(&rc.crate_abi_hash),
+                crate::trust::declaration_counts(&rc.resolved_program),
                 pub_consts.join(", "),
                 pub_structs.join(", "),
                 pub_enums.join(", "),

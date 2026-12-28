@@ -40,6 +40,79 @@ fn postfail(src: &str) {
 const IDX2: &str = "req i >= 0 && i < 4 && j >= 0 && j < 4";
 
 #[test]
+fn writes_to_separate_scalars_preserve_array_fields() {
+    let source = r#"
+        struct Node { n: i64, keys: [i64; 2] }
+        fn step(inout i: i64) { i = 2; }
+        fn keep(view node: Node, inout i: i64)
+            req node.keys[0] < node.keys[1]
+        {
+            step(i);
+            assert(node.keys[0] < node.keys[1]);
+        }
+    "#;
+    ok(source);
+    ok(&source
+        .replace("req node.keys[0] < node.keys[1]", "")
+        .replace("fn step", "inv n == 1 || keys[0] < keys[1]\nfn step")
+        .replace("assert(node.keys", "assert(node.n == 1 || node.keys"));
+    rejects(
+        &source
+            .replace("view node", "inout node")
+            .replace("step(i)", "step(node.keys[0])"),
+        "E_ASSERT_FAIL",
+    );
+    rejects(
+        &format!(
+            "{source} fn call() {{ let a = Node {{ n: 2, keys: [1, 2] }}; keep(a, a.keys[0]); }}"
+        ),
+        "E_ALIAS_CONFLICT",
+    );
+}
+
+#[test]
+fn returned_struct_arrays_keep_separate_snapshots() {
+    let split = r#"
+        struct Node { keys: [i64; 2] }
+        struct Split { left: Node, right: Node }
+        fn single(x: i64) -> Node ens ret.keys[0] == x {
+            ret Node { keys: [x, 0] };
+        }
+        fn split(x: i64, y: i64) -> Split
+            ens ret.left.keys[0] == x && ret.right.keys[0] == y
+        {
+            ret Split { left: single(x), right: single(y) };
+        }
+        fn check() -> i64 ens ret == 3 {
+            let pair = split(3, 7);
+            ret pair.left.keys[0];
+        }
+    "#;
+    ok(split);
+    postfail(&split.replace("single(y)", "single(x)"));
+    postfail(&split.replace("pair.left", "pair.right"));
+    postfail(&split.replace("ret pair.left", "pair.left.keys[0] = 8; ret pair.left"));
+}
+
+#[test]
+fn array_fields_accept_places_and_array_results() {
+    let source = r#"
+        struct Node { keys: [i64; 32] }
+        fn pack(view a: [i64; 32]) -> Node ens ret.keys[15] == a[15] {
+            ret Node { keys: a };
+        }
+        fn keys(x: i64) -> [i64; 32] ens ret[0] == x {
+            let a: [i64; 32] = [x; 32];
+            ret a;
+        }
+        fn make(x: i64) -> Node ens ret.keys[0] == x { ret Node { keys: keys(x) }; }
+    "#;
+    ok(source);
+    postfail(&source.replace("== a[15]", "== a[14]"));
+    postfail(&source.replace("keys: keys(x)", "keys: keys(0)"));
+}
+
+#[test]
 fn literal_and_constant_writes_prove_reads() {
     ok("fn f() -> i64 ens ret == 7 { let a: [i64; 4] = [0, 0, 0, 0]; a[2] = 7; ret a[2] }");
     ok("fn f() -> i64 ens ret == 3 { let a: [i64; 4] = [0, 3, 0, 0]; ret a[1] }");

@@ -261,6 +261,23 @@ impl SurfaceResolver {
         )
     }
 
+    fn iteration_method(
+        &self,
+        owner: Option<&Type>,
+        crate_name: &str,
+        span: Span,
+    ) -> Result<Option<&'static str>, String> {
+        let Some(owner) = owner else { return Ok(None) };
+        for method in ["at", "key_at"] {
+            if let Some(callee) = self.lookup_impl_method(Some(owner), method, crate_name, span)? {
+                return Ok(self
+                    .valid_element_view(owner, &callee, Ownership::View)
+                    .then_some(method));
+            }
+        }
+        Ok(None)
+    }
+
     pub(super) fn resolve_method_call(
         &self,
         receiver: &mut Box<Expr>,
@@ -310,12 +327,8 @@ impl SurfaceResolver {
         let method = match method {
             "__for_items" if args.is_empty() => {
                 if self
-                    .lookup_impl_method(recv_ty.as_ref(), "at", crate_name, span)?
-                    .is_some_and(|name| {
-                        recv_ty
-                            .as_ref()
-                            .is_some_and(|ty| self.valid_element_view(ty, &name, Ownership::View))
-                    })
+                    .iteration_method(recv_ty.as_ref(), crate_name, span)?
+                    .is_some()
                     && self
                         .lookup_impl_method(recv_ty.as_ref(), "len", crate_name, span)?
                         .and_then(|name| self.fn_sigs.get(&name))
@@ -340,7 +353,34 @@ impl SurfaceResolver {
                     );
                     return Ok(ExprKind::Index(base, Box::new(args.remove(0))));
                 }
-                "at"
+                self.iteration_method(recv_ty.as_ref(), crate_name, span)?
+                    .ok_or_else(|| {
+                        format!(
+                            "line {}:{}: expected a view from at or key_at",
+                            span.line, span.col
+                        )
+                    })?
+            }
+            "__format_push" if args.len() == 1 => {
+                let arg = &mut args[0];
+                match self.infer_expr_ty(arg, env) {
+                    Some(Type::I64) => "push_i64",
+                    Some(ty @ Type::Struct(_)) if Some(&ty) == recv_ty.as_ref() => {
+                        arg.kind = ExprKind::MethodCall {
+                            receiver: Box::new(super::take_expr(arg)),
+                            method: "as_slice".into(),
+                            args: Vec::new(),
+                            type_args: Vec::new(),
+                        };
+                        "push_str"
+                    }
+                    _ => {
+                        return Err(format!(
+                            "line {}:{}: E_TYPE_MISMATCH: format capture requires i64 or String",
+                            span.line, span.col
+                        ))
+                    }
+                }
             }
             _ => method,
         };

@@ -649,12 +649,14 @@ impl Parser {
     }
 
     fn finish_place_stmt(&mut self, mut target: Expr, span: Span) -> Result<Vec<Stmt>, String> {
+        use super::operators::Infix;
         let op = match self.peek().kind {
-            TokenKind::PlusEq => Some(BinOp::Add),
-            TokenKind::MinusEq => Some(BinOp::Sub),
-            TokenKind::StarEq => Some(BinOp::Mul),
-            TokenKind::SlashEq => Some(BinOp::Div),
-            TokenKind::PercentEq => Some(BinOp::Mod),
+            TokenKind::WrapAddEq => Some(Infix::Wrapping("wrapping_add")),
+            TokenKind::PlusEq => Some(Infix::Binary(BinOp::Add)),
+            TokenKind::MinusEq => Some(Infix::Binary(BinOp::Sub)),
+            TokenKind::StarEq => Some(Infix::Binary(BinOp::Mul)),
+            TokenKind::SlashEq => Some(Infix::Binary(BinOp::Div)),
+            TokenKind::PercentEq => Some(Infix::Binary(BinOp::Mod)),
             TokenKind::Eq => None,
             _ => {
                 return Ok(vec![Stmt {
@@ -679,10 +681,7 @@ impl Parser {
         let mut out = Vec::new();
         let kind = if let Some(op) = op {
             self.capture_indices(&mut target, &mut out);
-            let value = Expr {
-                kind: ExprKind::BinOp(op, Box::new(copy_expr(&target)), Box::new(rhs)),
-                span: operator,
-            };
+            let value = op.lower(self, copy_expr(&target), rhs, operator);
             let mut base = &target;
             let mut fields = Vec::new();
             while let ExprKind::FieldAccess(inner, field) = &base.kind {

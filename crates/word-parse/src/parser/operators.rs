@@ -7,10 +7,60 @@ enum ExprMode {
     Pattern,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Infix {
+    Binary(BinOp),
+    Wrapping(&'static str),
+    Coalesce,
+}
+
+impl Infix {
+    pub(super) fn lower(self, parser: &mut Parser, left: Expr, right: Expr, span: Span) -> Expr {
+        let kind = match self {
+            Self::Binary(op) => ExprKind::BinOp(op, Box::new(left), Box::new(right)),
+            Self::Wrapping(callee) => ExprKind::Call {
+                callee: callee.into(),
+                args: vec![left, right],
+                type_args: Vec::new(),
+            },
+            Self::Coalesce => {
+                let name = parser.internal_name("coalesce");
+                let arm = |variant: &str, binding, value| MatchArm {
+                    origin: Default::default(),
+                    inout: false,
+                    pattern: Some(Expr {
+                        kind: ExprKind::EnumVariant {
+                            enum_name: String::new(),
+                            variant: variant.into(),
+                            payload: None,
+                            type_args: Vec::new(),
+                        },
+                        span,
+                    }),
+                    binding,
+                    body: vec![Stmt {
+                        kind: StmtKind::Expr(value),
+                        span,
+                    }],
+                };
+                let payload = Expr {
+                    kind: ExprKind::Var(name.clone()),
+                    span,
+                };
+                ExprKind::MatchExpr {
+                    scrutinee: Box::new(left),
+                    arms: vec![arm("Some", Some(name), payload), arm("None", None, right)],
+                }
+            }
+        };
+        Expr { kind, span }
+    }
+}
+
 struct PendingOp {
     left: Expr,
     origin: Option<Operand>,
-    op: BinOp,
+    op: Infix,
     prec: u8,
     height: ExprHeight,
     span: Span,
@@ -113,8 +163,42 @@ impl Parser {
         Ok(left)
     }
 
-    pub(super) fn peek_binop(&self) -> Option<(BinOp, u8)> {
-        match self.peek().kind {
+    fn coalesce_ahead(&self) -> bool {
+        let first = self.peek().span;
+        self.peek_next().is_some_and(|t| {
+            t.kind == TokenKind::Question
+                && t.span.line == first.line
+                && first.col.checked_add(1) == Some(t.span.col)
+        }) && matches!(
+            self.kind_at(self.pos + 2),
+            Some(
+                TokenKind::Ident(_)
+                    | TokenKind::Int(_)
+                    | TokenKind::IntMinMag
+                    | TokenKind::WideMagnitude(_)
+                    | TokenKind::Float(_)
+                    | TokenKind::Str(_)
+                    | TokenKind::Format(_)
+                    | TokenKind::True
+                    | TokenKind::False
+                    | TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::If
+                    | TokenKind::Match
+                    | TokenKind::New
+                    | TokenKind::Minus
+                    | TokenKind::Bang
+                    | TokenKind::Dot
+            )
+        )
+    }
+
+    pub(super) fn peek_binop(&self) -> Option<(Infix, u8)> {
+        let binary = match self.peek().kind {
+            TokenKind::Question if self.coalesce_ahead() => return Some((Infix::Coalesce, 0)),
+            TokenKind::WrapAdd => return Some((Infix::Wrapping("wrapping_add"), 8)),
+            TokenKind::WrapSub => return Some((Infix::Wrapping("wrapping_sub"), 8)),
+            TokenKind::WrapMul => return Some((Infix::Wrapping("wrapping_mul"), 9)),
             TokenKind::OrOr => Some((BinOp::Or, 1)),
             TokenKind::AndAnd => Some((BinOp::And, 2)),
             TokenKind::Pipe => Some((BinOp::BitOr, 3)),
@@ -134,7 +218,8 @@ impl Parser {
             TokenKind::Slash => Some((BinOp::Div, 9)),
             TokenKind::Percent => Some((BinOp::Mod, 9)),
             _ => None,
-        }
+        };
+        binary.map(|(op, prec)| (Infix::Binary(op), prec))
     }
 
     fn parse_binop(&mut self, mode: ExprMode) -> Result<Expr, String> {
@@ -164,7 +249,7 @@ impl Parser {
         let next_op = |parser: &Self| {
             parser
                 .peek_binop()
-                .filter(|(op, _)| mode != ExprMode::Pattern || *op != BinOp::BitOr)
+                .filter(|(op, _)| mode != ExprMode::Pattern || *op != Infix::Binary(BinOp::BitOr))
         };
         if next_op(self).is_some() {
             if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
@@ -174,7 +259,7 @@ impl Parser {
         let mut pending: Vec<PendingOp> = Vec::new();
         loop {
             let next = next_op(self);
-            let floor = next.map_or(0, |(_, prec)| prec);
+
             while let Some(PendingOp {
                 left,
                 origin: start,
@@ -182,25 +267,34 @@ impl Parser {
                 height,
                 span,
                 ..
-            }) = pending.pop_if(|p| p.prec >= floor)
-            {
-                self.expr_height.binary(height, span)?;
+            }) = pending.pop_if(|p| {
+                next.is_none_or(|(op, prec)| {
+                    p.prec > prec || (p.prec == prec && op != Infix::Coalesce)
+                })
+            }) {
+                if matches!(op, Infix::Binary(_)) {
+                    self.expr_height.binary(height, span)?;
+                } else {
+                    self.expr_height.merge(height);
+                    self.expr_height.extend(1, 1, span)?;
+                }
                 origin = start;
                 if next.is_some() || !pending.is_empty() {
                     if let (Some(t), Some(mark)) = (&mut self.tracking, origin) {
                         t.group(mark, self.pos);
                     }
                 }
-                right = Expr {
-                    kind: ExprKind::BinOp(op, Box::new(left), Box::new(right)),
-                    span,
-                };
+                right = op.lower(self, left, right, span);
             }
             let Some((op, prec)) = next else {
                 return Ok(right);
             };
             let span = self.advance().span;
             let height = std::mem::take(&mut self.expr_height);
+            if op == Infix::Coalesce {
+                self.advance();
+                self.check_chain(pending.len() + 1, "coalescing expression", span)?;
+            }
             pending.push(PendingOp {
                 left: right,
                 origin,
@@ -310,9 +404,15 @@ impl Parser {
     }
 
     pub(super) fn has_control_postfix(&self) -> bool {
-        matches!(self.peek().kind, TokenKind::Question | TokenKind::LParen)
-            || (self.peek().kind == TokenKind::Dot
-                && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_))))
+        matches!(
+            self.peek().kind,
+            TokenKind::Question
+                | TokenKind::LParen
+                | TokenKind::WrapAdd
+                | TokenKind::WrapSub
+                | TokenKind::WrapMul
+        ) || (self.peek().kind == TokenKind::Dot
+            && matches!(self.kind_at(self.pos + 1), Some(TokenKind::Int(_))))
     }
 
     pub(super) fn parse_control_tail(&mut self, expr: Expr) -> Result<Expr, String> {
@@ -403,7 +503,7 @@ impl Parser {
                     },
                     span,
                 };
-            } else if self.peek().kind == TokenKind::Question {
+            } else if self.peek().kind == TokenKind::Question && !self.coalesce_ahead() {
                 self.start_node();
                 let span = self.advance().span;
                 self.finish_node();

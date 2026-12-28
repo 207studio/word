@@ -7,9 +7,11 @@ use support::Scratch;
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stability");
 const STD: &str = concat!("--std=", env!("CARGO_MANIFEST_DIR"), "/../../std/word-std");
+const IMPORTING_PROGRAMS: [&str; 2] = ["cafe_orders.word", "listening_queue.word"];
+const VERIFY_FRESH: &[&str] = &["verify", "--no-cache", "--format=agent"];
 
 fn check(case: &Scratch, file: &Path, run: &[&str], expected: &[u8]) {
-    for args in [&["verify", "--no-cache", "--format=agent"][..], run] {
+    for args in [VERIFY_FRESH, run] {
         let result = case
             .wordc(args)
             .arg(file)
@@ -45,11 +47,80 @@ fn everyday_programs_prove_and_execute() {
         .filter(|p| p.extension().is_some_and(|e| e == "word"))
         .collect();
     files.sort();
-    assert!(files.len() >= 32);
+    assert!(files.len() >= 32 + IMPORTING_PROGRAMS.len());
+    for name in IMPORTING_PROGRAMS {
+        assert!(files.iter().any(|file| file.ends_with(name)), "{name}");
+    }
     for file in &files {
         check(&case, file, &["run", "--interp", "--leak-check"], b"");
     }
     eprintln!("{} everyday programs", files.len());
+}
+
+#[test]
+fn handling_fees_survive_doubling_and_stronger_postconditions() {
+    let case = Scratch::new();
+    for count in [8, 16, 32, 64] {
+        let steps: String = (0..count)
+            .map(|i| format!("    if items[{i}] >= 5 {{ total += 3; }} else {{ total += 1; }}\n"))
+            .collect();
+        let mixed: Vec<_> = (0..count).map(|i| (i * 7 + 2) % 10).collect();
+        let fee = 17 + count + 2 * mixed.iter().filter(|&&weight| weight >= 5).count();
+        let maximum = 3 * count;
+        let expected = format!("{fee}\n{}\n{count}\n", 1000 + maximum);
+        let source = |contract: &str| {
+            format!(
+                r#"fn handling(view items: Slice<u8>, start: i64{{0..=1000}}) -> i64
+    req items.len == {count}
+    {contract}
+{{
+    let total = start;
+{steps}    ret total;
+}}
+fn main() -> i64 eff {{ io }} {{
+    let mixed: [u8; {count}] = {mixed:?};
+    let heavy: [u8; {count}] = [5; {count}];
+    let light: [u8; {count}] = [4; {count}];
+    io.println(handling(slice.from_array(mixed, 0, {count}), 17));
+    io.println(handling(slice.from_array(heavy, 0, {count}), 1000));
+    io.println(handling(slice.from_array(light, 0, {count}), 0));
+    ret 0;
+}}
+"#
+            )
+        };
+        let lower = "ens ret >= start";
+        let bounded =
+            |limit| format!("{lower} ens start + {count} <= ret && ret <= start + {limit}");
+        for (level, contract) in [("base", ""), ("lower", lower), ("tight", &bounded(maximum))] {
+            let file = case.0.join(format!("handling_{count}_{level}.word"));
+            fs::write(&file, source(contract)).unwrap();
+            check(
+                &case,
+                &file,
+                &["run", "--interp", "--leak-check"],
+                expected.as_bytes(),
+            );
+        }
+        let file = case.0.join(format!("handling_{count}_invalid.word"));
+        fs::write(&file, source(&bounded(maximum - 1))).unwrap();
+        let result = case
+            .wordc(VERIFY_FRESH)
+            .arg(&file)
+            .args([STD, "--jobs=2"])
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{file:?}: {result:?}");
+        let report = String::from_utf8(result.stdout).unwrap();
+        for field in [
+            r#""status": "rejected""#,
+            r#""code": "E_POSTCOND_FAIL""#,
+            r#""cause": "real_counterexample""#,
+            r#""fn": "handling""#,
+        ] {
+            assert!(report.contains(field), "{file:?}: {report}");
+        }
+    }
 }
 
 #[test]

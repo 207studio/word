@@ -1,0 +1,122 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+use std_fmt::*;
+
+const MAX_RECORD: i64 = 16384;
+const TOP: i64 = 10;
+
+struct Stats {
+    ok: i64,
+    err: i64,
+    sum_ms: i64,
+    max_ms: i64,
+    malformed: i64,
+    truncated: i64,
+    oversized: i64
+}
+
+struct Service {
+    name: String,
+    sum_ms: i64
+}
+
+fn ingest(view line: Slice<u8>, ended: bool, inout cur: JsonCursor, inout decoded: String, inout totals: HashMap<String, i64>, inout stats: Stats) eff { mem } {
+    let root = result_unwrap_or(parse_into(cur, line, default_limits()), -1);
+    if root < 0 && !ended {
+        stats.truncated = wrapping_add(stats.truncated, 1);
+        ret;
+    }
+    let ms = cur.get_i64(line, root, "ms").unwrap_or(-1);
+    let ok = cur.get_i64(line, root, "ok").unwrap_or(-1);
+    if ms < 0 || ok < 0 || ok > 1 {
+        stats.malformed = wrapping_add(stats.malformed, 1);
+        ret;
+    }
+    if let .Some(key) = cur.get_str_slice(line, root, "svc") {
+        totals.add_str(key, ms);
+    } else {
+        if !cur.get_str_into(line, root, "svc", decoded) {
+            stats.malformed = wrapping_add(stats.malformed, 1);
+            ret;
+        }
+        totals.add_str(decoded.as_slice(), ms);
+    }
+    if ok == 1 {
+        stats.ok = wrapping_add(stats.ok, 1);
+    } else {
+        stats.err = wrapping_add(stats.err, 1);
+    }
+    stats.sum_ms = wrapping_add(stats.sum_ms, ms);
+    stats.max_ms = max(stats.max_ms, ms);
+}
+
+fn rank(view a: Service, view b: Service) -> Ordering eff { mem } {
+    if a.sum_ms != b.sum_ms { ret cmp_i64(b.sum_ms, a.sum_ms); }
+    ret cmp_bytes(a.name.as_slice(), b.name.as_slice());
+}
+
+fn report(view totals: HashMap<String, i64>, view stats: Stats) -> bool eff { mem, io } {
+    let services: Vec<Service> = vec_new();
+    for i in 0..totals.len() {
+        let name = string_clone(map_key_at(totals, i));
+        let ms: i64 = map_val_at(totals, i);
+        services.push(Service { name: name, sum_ms: ms });
+    }
+    services.sort_by(rank);
+    let out = string_from_str("{\"rows\":");
+    out.push_i64(wrapping_add(stats.ok, stats.err));
+    out.push_str(",\"ok\":");
+    out.push_i64(stats.ok);
+    out.push_str(",\"err\":");
+    out.push_i64(stats.err);
+    out.push_str(",\"sum_ms\":");
+    out.push_i64(stats.sum_ms);
+    out.push_str(",\"max_ms\":");
+    out.push_i64(stats.max_ms);
+    out.push_str(",\"malformed\":");
+    out.push_i64(stats.malformed);
+    out.push_str(",\"truncated\":");
+    out.push_i64(stats.truncated);
+    out.push_str(",\"oversized\":");
+    out.push_i64(stats.oversized);
+    out.push_str(",\"services\":");
+    out.push_i64(services.len());
+    out.push_str(",\"top\":[");
+    for i in 0..min(services.len(), TOP) {
+        let view service = services.at(i);
+        if i > 0 { out.push_byte(44); }
+        out.push_str("{\"svc\":\"");
+        write_escaped(out, service.name.as_slice());
+        out.push_str("\",\"sum_ms\":");
+        out.push_i64(service.sum_ms);
+        out.push_byte(125);
+    }
+    out.push_str("]}\n");
+    ret io.write(out.as_slice()) == out.len();
+}
+
+fn main() -> i64 eff { mem, io, diverge } {
+    let chunk: [u8; 16385] = [0; 16385];
+    let cur = json_cursor();
+    let decoded = string_new();
+    let totals: HashMap<String, i64> = map_new();
+    let stats = Stats { ok: 0, err: 0, sum_ms: 0, max_ms: 0, malformed: 0, truncated: 0, oversized: 0 };
+    let draining = false;
+    while true {
+        let n = io.read_line(slice.from_array(chunk, 0, MAX_RECORD + 1));
+        if n < 0 { ret 1; }
+        if n == 0 { break; }
+        let ended = chunk[n - 1] == 10;
+        if draining {
+            draining = !ended;
+        } else if n > MAX_RECORD && !ended {
+            stats.oversized = wrapping_add(stats.oversized, 1);
+            draining = true;
+        } else {
+            ingest(slice.from_array(chunk, 0, n), ended, cur, decoded, totals, stats);
+        }
+    }
+    if !report(totals, stats) { ret 2; }
+    ret 0;
+}

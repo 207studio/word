@@ -32,6 +32,57 @@ fn kill_frees(body: &str) -> Vec<usize> {
 }
 
 #[test]
+fn inline_array_writes_keep_sibling_ownership_separate() {
+    let src = r#"
+        struct Entry { p: i64 }
+        struct Row { entries: [Entry; 8], buf: i64 }
+        struct Data { row: Row }
+        fn write(inout data: Data, p: i64) {
+            for i in 0..8 { data.row.entries[i] = Entry { p: p }; }
+        }
+        fn release_buffer(inout data: Data, p: i64) eff { raw_mem, mem } {
+            write(data, p);
+            mem.free(data.row.buf, 8);
+        }
+        fn release_entry(inout data: Data, p: i64) eff { raw_mem, mem } {
+            write(data, p);
+            mem.free(data.row.entries[0].p, 8);
+        }
+    "#;
+    assert_eq!(frees(src, "release_buffer"), [0]);
+    assert_eq!(frees(src, "release_entry"), [0, 1]);
+}
+
+#[test]
+fn lengths_do_not_transfer_the_input_storage_to_a_copy() {
+    let src = r#"
+        struct Owned { ptr: i64, len: i64 }
+        drop Owned(self) eff { mem, raw_mem } { mem.free(self.ptr, self.len); }
+        fn copy(view bytes: Slice<u8>) -> Owned eff { mem, raw_mem } {
+            ret Owned { ptr: mem.alloc(bytes.len), len: bytes.len };
+        }
+        fn read(view bytes: Slice<u8>) eff { mem, raw_mem } {
+            let local = copy(bytes);
+        }
+        fn length(view bytes: Slice<u8>) -> i64 { ret bytes.len; }
+        fn count(view bytes: Slice<u8>) -> i64 { ret slice.len(bytes); }
+        fn field(view o: Owned) -> i64 { ret o.len; }
+        fn address(view bytes: Slice<u8>) -> i64 eff { raw_mem } { ret slice.ptr(bytes); }
+    "#;
+    assert!(frees(src, "read").is_empty());
+    for name in ["copy", "length", "count"] {
+        assert!(summary(src, name).returns_params.is_empty(), "{name}");
+    }
+    for name in ["field", "address"] {
+        assert_eq!(
+            summary(src, name).returns_params,
+            BTreeSet::from([0]),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn transferring_an_owned_value_preserves_the_live_source() {
     let src = format!(
         "{D}

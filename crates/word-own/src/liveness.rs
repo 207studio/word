@@ -36,7 +36,7 @@ pub(super) fn projected_bases(body: &[Stmt]) -> BTreeSet<Vec<String>> {
     paths
 }
 
-fn walk<'a>(
+pub(super) fn walk<'a>(
     body: &'a [Stmt],
     value: Option<&'a Expr>,
     mut visit: impl FnMut(&'a str),

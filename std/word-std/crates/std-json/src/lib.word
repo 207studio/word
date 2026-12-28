@@ -55,7 +55,15 @@ pub opaque struct JsonMember {
     decoded: bool
 }
 
+const LINEAR_KEYS: i64 = 8;
+
+pub opaque struct JsonField {
+    member: JsonMember,
+    node: Node
+}
+
 pub opaque struct JsonIndex {
+    fields: Vec<JsonField>,
     nodes: Vec<Node>,
     edges: Vec<JsonMember>,
     decoded: String
@@ -285,9 +293,18 @@ fn scan_string(view bytes: Slice<u8>, inout pos: i64, inout dst: String, decode:
     ret Result::Err(JSON_SYNTAX);
 }
 
+fn value_node(view tree: JsonIndex, index: i64) -> Option<Node> eff { mem } {
+    if index > 0 && index <= tree.fields.len() {
+        ret Option::Some(tree.fields.get(index - 1).node);
+    }
+    ret tree.nodes.try_get(index);
+}
+
 fn read_string(view tree: JsonIndex, view bytes: Slice<u8>, index: i64, inout dst: String) -> bool eff { mem } {
-    if index < 0 || index >= tree.nodes.len() { ret false; }
-    let node = tree.nodes.get(index);
+    let node = match value_node(tree, index) {
+        .Some(value) => value,
+        .None => { ret false; }
+    };
     let start = node.start;
     let end = node.end;
     if start < 0 || start >= end || end > slice.len(bytes) { ret false; }
@@ -308,8 +325,10 @@ pub fn string_value(view doc: Document, index: i64) -> Option<String> eff { mem 
 }
 
 fn scalar_bytes(view bytes: Slice<u8>, view tree: JsonIndex, index: i64, kind: i64) -> Slice<u8> eff { mem } {
-    if index < 0 || index >= tree.nodes.len() { ret slice.sub(bytes, 0, 0); }
-    let node = tree.nodes.get(index);
+    let node = match value_node(tree, index) {
+        .Some(value) => value,
+        .None => { ret slice.sub(bytes, 0, 0); }
+    };
     if node.kind != kind || node.start < 0 || node.start >= node.end || node.end > slice.len(bytes) {
         ret slice.sub(bytes, 0, 0);
     }
@@ -532,17 +551,26 @@ pub fn get(view doc: Document, parent: i64, view key: Slice<u8>) -> Option<i64> 
     ret object_get(doc.tree, doc.bytes.as_slice(), parent, key);
 }
 
-fn key_range(view source: Slice<u8>, edge: Edge) -> Slice<u8> {
+fn key_range(view source: Slice<u8>, view edge: Edge) -> Slice<u8> {
     if edge.key_start < 0 || edge.key_start > edge.key_end || edge.key_end > slice.len(source) { ret slice.sub(source, 0, 0); }
     ret slice.sub(source, edge.key_start, edge.key_end);
 }
 
-fn matches_key(view bytes: Slice<u8>, view decoded: String, member: JsonMember, view key: Slice<u8>) -> bool eff { mem } {
+fn matches_key(view bytes: Slice<u8>, view decoded: String, view member: JsonMember, view key: Slice<u8>) -> bool eff { mem } {
     if member.decoded { ret bytes_eq(key_range(decoded.as_slice(), member.edge), key); }
     ret bytes_eq(key_range(bytes, member.edge), key);
 }
 
+fn field_get(view fields: Vec<JsonField>, view bytes: Slice<u8>, view decoded: String, view key: Slice<u8>) -> Option<i64> eff { mem } {
+    let count = fields.len();
+    for i in 0..count {
+        if matches_key(bytes, decoded, fields.get(i).member, key) { ret Option::Some(i + 1); }
+    }
+    ret Option::None;
+}
+
 fn object_get(view doc: JsonIndex, view bytes: Slice<u8>, parent: i64, view key: Slice<u8>) -> Option<i64> eff { mem } {
+    if parent == 0 && doc.fields.len() > 0 { ret field_get(doc.fields, bytes, doc.decoded, key); }
     if parent < 0 || parent >= doc.nodes.len() { ret Option::None; }
     let node = doc.nodes.get(parent);
     if node.kind != OBJECT { ret Option::None; }
@@ -682,9 +710,11 @@ fn take_token(inout parser: JsonParser, limit: i64) -> bool {
     ret true;
 }
 
-const LINEAR_KEYS: i64 = 8;
-
-fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: JsonParser, frame: JsonFrame, view name: Slice<u8>) -> i64 eff { mem } {
+fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: JsonParser, frame: JsonFrame, view fields: Vec<JsonField>, view name: Slice<u8>) -> i64 eff { mem } {
+    if fields.len() > 0 {
+        if option_is_some(field_get(fields, bytes, decoded, name)) { ret JSON_DUPLICATE; }
+        ret 0;
+    }
     let first = frame.first_pending;
     let count = parser.pending.len();
     if first < 0 || first > count { ret JSON_SYNTAX; }
@@ -710,7 +740,7 @@ fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: Json
     ret insert_key(parser.keys, frame.key_root, name);
 }
 
-fn read_member(view bytes: Slice<u8>, inout pos: i64, inout parser: JsonParser, frame: JsonFrame, max_tokens: i64, edge: Edge, inout decoded: String) -> Result<JsonMember, i64>
+fn read_member(view bytes: Slice<u8>, inout pos: i64, inout parser: JsonParser, frame: JsonFrame, max_tokens: i64, edge: Edge, view fields: Vec<JsonField>, inout decoded: String) -> Result<JsonMember, i64>
     req pos >= 0 && pos <= slice.len(bytes)
     ens pos >= old(pos) && pos <= slice.len(bytes)
     eff { mem }
@@ -724,12 +754,12 @@ fn read_member(view bytes: Slice<u8>, inout pos: i64, inout parser: JsonParser, 
     if escaped {
         edge.key_start = first;
         edge.key_end = decoded.len();
-        inserted = insert_member(bytes, decoded, parser, frame, key_range(decoded.as_slice(), edge));
+        inserted = insert_member(bytes, decoded, parser, frame, fields, key_range(decoded.as_slice(), edge));
     } else {
         if start >= pos { ret Result::Err(JSON_SYNTAX); }
         edge.key_start = start + 1;
         edge.key_end = pos - 1;
-        inserted = insert_member(bytes, decoded, parser, frame, key_range(bytes, edge));
+        inserted = insert_member(bytes, decoded, parser, frame, fields, key_range(bytes, edge));
     }
     if inserted != 0 {
         pos = start;
@@ -763,7 +793,7 @@ fn step(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: J
         if b != 44 { ret Result::Err(JSON_SYNTAX); }
         pos = skip_space(bytes, pos + 1);
     }
-    let member = read_member(bytes, pos, parser, frame, limits.max_tokens, edge, doc.decoded)?;
+    let member = read_member(bytes, pos, parser, frame, limits.max_tokens, edge, doc.fields, doc.decoded)?;
     ret read_value(bytes, pos, limits, doc, parser, member);
 }
 
@@ -805,7 +835,7 @@ fn read_value(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout 
 }
 
 fn new_index() -> JsonIndex eff { mem } {
-    ret JsonIndex { nodes: vec_new::<Node>(), edges: vec_new::<JsonMember>(), decoded: string_new() };
+    ret JsonIndex { fields: vec_new::<JsonField>(), nodes: vec_new::<Node>(), edges: vec_new::<JsonMember>(), decoded: string_new() };
 }
 
 fn new_parser() -> JsonParser eff { mem } {
@@ -829,9 +859,68 @@ fn parse_record(view bytes: Slice<u8>, view limits: Limits, inout doc: JsonIndex
     ret result;
 }
 
+fn expand_fields(inout doc: JsonIndex, inout parser: JsonParser, start: i64) eff { mem } {
+    doc.nodes.push(Node { kind: OBJECT, start: start, end: start, first_edge: 0, child_count: 0 });
+    parser.stack.push(JsonFrame { parent: 0, first_pending: 0, key_root: 0 });
+    for i in 0..doc.fields.len() {
+        let field = doc.fields.get(i);
+        parser.pending.push(field.member);
+        doc.nodes.push(field.node);
+    }
+    doc.fields.clear();
+}
+
+fn scan_fields(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: JsonIndex, inout parser: JsonParser) -> Result<bool, i64>
+    req pos >= 0 && pos < slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+    eff { mem }
+{
+    let start = pos;
+    parser.tokens = 1;
+    let frame = JsonFrame { parent: 0, first_pending: 0, key_root: 0 };
+    pos = skip_space(bytes, pos + 1);
+    for count in 0..LINEAR_KEYS {
+        if pos >= slice.len(bytes) { ret Result::Err(JSON_SYNTAX); }
+        let b = slice.load_u8(bytes, pos);
+        if b == 125 {
+            pos = skip_space(bytes, pos + 1);
+            if pos < slice.len(bytes) { ret Result::Err(JSON_TRAILING); }
+            ret Result::Ok(true);
+        }
+        if count > 0 {
+            if b != 44 { ret Result::Err(JSON_SYNTAX); }
+            pos = skip_space(bytes, pos + 1);
+        }
+        let edge = Edge { key_start: 0, key_end: 0, value: count + 1 };
+        let member = read_member(bytes, pos, parser, frame, limits.max_tokens, edge, doc.fields, doc.decoded)?;
+        let lead = peek(bytes, pos);
+        if lead == 123 || lead == 91 {
+            expand_fields(doc, parser, start);
+            let index = read_value(bytes, pos, limits, doc, parser, member)?;
+            pos = skip_space(bytes, pos);
+            ret Result::Ok(false);
+        }
+        if pos >= slice.len(bytes) { ret Result::Err(JSON_SYNTAX); }
+        if take_token(parser, limits.max_tokens) == false { ret Result::Err(JSON_TOKENS); }
+        let first = pos;
+        let kind = scan_value(bytes, pos, doc.decoded)?;
+        let node = Node { kind: kind, start: first, end: pos, first_edge: 0, child_count: 0 };
+        doc.fields.push(JsonField { member: member, node: node });
+        pos = skip_space(bytes, pos);
+    }
+    expand_fields(doc, parser, start);
+    ret Result::Ok(false);
+}
+
 fn scan_record(view bytes: Slice<u8>, view limits: Limits, inout doc: JsonIndex, inout parser: JsonParser) -> Result<i64, JsonError> eff { mem } {
     let n = slice.len(bytes);
     let pos = skip_space(bytes, 0);
+    if peek(bytes, pos) == 123 && limits.max_depth > 0 && limits.max_tokens > 0 && n < BUFFER_BYTES / mem.size_of::<JsonKeyBranch>() {
+        match scan_fields(bytes, pos, limits, doc, parser) {
+            .Ok(complete) => { if complete { ret Result::Ok(0); } }
+            .Err(kind) => { ret Result::Err(JsonError { offset: pos, kind: kind }); }
+        }
+    }
     while pos < n
     {
         let before = pos;
@@ -865,6 +954,7 @@ pub fn json_cursor() -> JsonCursor eff { mem } {
 
 pub fn parse_into(inout cursor: JsonCursor, view bytes: Slice<u8>, view limits: Limits) -> Result<i64, JsonError> eff { mem } {
     cursor.length = -1;
+    cursor.tree.fields.clear();
     cursor.tree.nodes.clear();
     cursor.tree.edges.clear();
     cursor.tree.decoded.clear();
@@ -906,4 +996,30 @@ pub fn cursor_string_into(view cursor: JsonCursor, view bytes: Slice<u8>, index:
     dst.clear();
     if cursor.length != slice.len(bytes) { ret false; }
     ret read_string(cursor.tree, bytes, index, dst);
+}
+
+impl JsonCursor {
+    pub fn get_i64(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>) -> Option<i64> eff { mem } {
+        let index = cursor_get(self, line, root, key)?;
+        ret cursor_i64_value(self, line, index);
+    }
+
+    pub fn get_str_slice(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>) -> Option<Slice<u8>> eff { mem } {
+        let index = cursor_get(self, line, root, key)?;
+        let node = value_node(self.tree, index)?;
+        let start = node.start;
+        let end = node.end;
+        if node.kind != TEXT || start < 0 || end < 2 || end > slice.len(line) || start > end - 2 {
+            ret Option::None;
+        }
+        ret Option::Some(slice.sub(line, start + 1, end - 1));
+    }
+
+    pub fn get_str_into(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>, inout dst: String) -> bool eff { mem } {
+        dst.clear();
+        match cursor_get(self, line, root, key) {
+            .Some(index) => { ret read_string(self.tree, line, index, dst); }
+            .None => { ret false; }
+        }
+    }
 }

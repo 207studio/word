@@ -45,6 +45,7 @@ pub enum TokenKind {
     IntMinMag,
     WideMagnitude(u64),
     Str(String),
+    Format(String),
 
     // Punctuation & Operators
     LParen,
@@ -66,6 +67,10 @@ pub enum TokenKind {
     Iff,      // <=>
     Question, // ?
     Plus,
+    WrapAdd,
+    WrapSub,
+    WrapMul,
+    WrapAddEq,
     PlusEq,
     MinusEq,
     StarEq,
@@ -149,6 +154,10 @@ impl std::fmt::Display for TokenKind {
             Self::Iff => "<=>",
             Self::Question => "?",
             Self::Plus => "+",
+            Self::WrapAdd => "+%",
+            Self::WrapSub => "-%",
+            Self::WrapMul => "*%",
+            Self::WrapAddEq => "+%=",
             Self::PlusEq => "+=",
             Self::MinusEq => "-=",
             Self::StarEq => "*=",
@@ -178,6 +187,7 @@ impl std::fmt::Display for TokenKind {
             Self::IntMinMag => "9223372036854775808",
             Self::WideMagnitude(n) => return write!(f, "'{n}'"),
             Self::Float(bits) => return write!(f, "'{}'", f64::from_bits(*bits)),
+            Self::Format(_) => return f.write_str("format string"),
             Self::Str(_) => return f.write_str("string literal"),
             Self::Eof => return f.write_str("end of file"),
         };
@@ -344,7 +354,12 @@ fn lex(
             continue;
         }
 
-        if ch == '"' {
+        let formatted = ch == 'f' && bytes.get(i + 1) == Some(&b'"');
+        if formatted {
+            i += 1;
+            col += 1;
+        }
+        if ch == '"' || formatted {
             i += 1;
             col += 1;
             let mut s = String::new();
@@ -387,7 +402,12 @@ fn lex(
             }
             i += 1;
             col += 1;
-            emit(&mut tokens, TokenKind::Str(s), i);
+            let kind = if formatted {
+                TokenKind::Format(s)
+            } else {
+                TokenKind::Str(s)
+            };
+            emit(&mut tokens, kind, i);
             continue;
         }
 
@@ -578,7 +598,12 @@ fn lex(
             continue;
         }
 
-        // Three-character operators (`..=`, `<=>`)
+        if bytes[i..].starts_with(b"+%=") || bytes[i..].starts_with(b"+=%") {
+            i += 3;
+            emit(&mut tokens, TokenKind::WrapAddEq, i);
+            col += 3;
+            continue;
+        }
         if ch == '.' && i + 2 < bytes.len() && bytes[i + 1] == b'.' && bytes[i + 2] == b'=' {
             i += 3;
             emit(&mut tokens, TokenKind::DotDotEq, i);
@@ -598,6 +623,9 @@ fn lex(
             None
         };
         let two = match (ch, next) {
+            ('+', Some('%')) => Some(TokenKind::WrapAdd),
+            ('-', Some('%')) => Some(TokenKind::WrapSub),
+            ('*', Some('%')) => Some(TokenKind::WrapMul),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
             ('-', Some('=')) => Some(TokenKind::MinusEq),
             ('*', Some('=')) => Some(TokenKind::StarEq),

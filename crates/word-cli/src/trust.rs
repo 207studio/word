@@ -10,6 +10,67 @@ use crate::audit;
 use crate::json::json_str_array;
 use crate::pipeline::{self, ArtifactKind, CheckedUnit, Roots};
 
+fn trusted_model(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Call {callee,..} if callee == "trusted_model")
+}
+
+pub fn declaration_counts(program: &ast::Program) -> String {
+    let recursive = word_verify::recursive_functions(program);
+    let mut counts = BTreeMap::from([
+        ("functions", program.functions.len()),
+        ("no_direct_marker", 0),
+        ("raw_mem", 0),
+        ("trusted_model", 0),
+        ("ffi", 0),
+        ("diverge", 0),
+        ("stack_bound", 0),
+        ("rt.trap", 0),
+        ("trap_calls", 0),
+        ("wrapping", 0),
+        ("wrapping_calls", 0),
+        ("extern_fns", program.extern_fns.len()),
+        ("drops", program.drops.len()),
+        (
+            "trusted_fields",
+            program
+                .structs
+                .iter()
+                .flat_map(|s| &s.models)
+                .filter(|m| trusted_model(&m.expr))
+                .count(),
+        ),
+    ]);
+    for f in &program.functions {
+        let mut sites = IntrinsicSites::default();
+        sites.function(f);
+        let has = |effect: &str| f.effects.iter().any(|e| e == effect);
+        let markers = [
+            ("raw_mem", has("raw_mem")),
+            ("ffi", has("ffi")),
+            ("diverge", has("diverge")),
+            ("trusted_model", f.ensures.iter().any(trusted_model)),
+            (
+                "stack_bound",
+                recursive.contains(&word_cap::fn_canonical_key(f)),
+            ),
+            ("rt.trap", !sites.traps.is_empty()),
+        ];
+        for (name, set) in markers {
+            *counts.entry(name).or_default() += usize::from(set);
+        }
+        *counts.entry("no_direct_marker").or_default() +=
+            usize::from(!markers.iter().any(|(_, set)| *set));
+        *counts.entry("trap_calls").or_default() += sites.traps.len();
+        *counts.entry("wrapping").or_default() += usize::from(sites.wrapping != 0);
+        *counts.entry("wrapping_calls").or_default() += sites.wrapping;
+    }
+    let fields = counts
+        .into_iter()
+        .map(|(name, value)| format!(r#""{name}": {value}"#))
+        .collect::<Vec<_>>();
+    format!("{{{}}}", fields.join(", "))
+}
+
 pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
     match arg {
         "--solver=z3" => {
@@ -81,9 +142,7 @@ impl Trust {
                 .flat_map(|s| &s.models)
                 .map(|m| &m.expr)
                 .chain(program.functions.iter().flat_map(|f| &f.ensures))
-                .any(
-                    |e| matches!(&e.kind, ExprKind::Call {callee,..} if callee == "trusted_model"),
-                ),
+                .any(trusted_model),
             ffi: !program.extern_fns.is_empty(),
             stack_bound: has_recursive_calls(program),
             traps: TrapSites::scan(program, None),
@@ -309,15 +368,15 @@ impl TrapSites {
 
     fn scan(program: &ast::Program, roots: Option<&Roots>) -> Self {
         let mut sites = Self::default();
-        let mut spans = TrapSpans::default();
-        let mut record = |key: String, spans: &mut TrapSpans| {
-            if spans.0.is_empty() {
+        let mut spans = IntrinsicSites::default();
+        let mut record = |key: String, spans: &mut IntrinsicSites| {
+            if spans.traps.is_empty() {
                 return;
             }
             let mut path = Vec::new();
             if let Some(roots) = roots {
                 if !roots.reason.contains_key(&key) && !roots.emit.contains(&key) {
-                    spans.0.clear();
+                    spans.traps.clear();
                     return;
                 }
                 let mut current = &key;
@@ -334,7 +393,7 @@ impl TrapSites {
                 path.reverse();
             }
             path.push(key);
-            sites.0.extend(spans.0.drain(..).map(|span| TrapSite {
+            sites.0.extend(spans.traps.drain(..).map(|span| TrapSite {
                 path: path.clone(),
                 file_id: span.file_id,
                 line: span.line,
@@ -365,12 +424,7 @@ impl TrapSites {
             );
         }
         for f in &program.functions {
-            spans.params(&f.params);
-            spans.exprs(&f.ret_refinement);
-            spans.exprs(&f.requires);
-            spans.exprs(&f.ensures);
-            spans.exprs(&f.decreases);
-            spans.stmts(&f.body);
+            spans.function(f);
             record(canonical_key(&f.crate_name, &f.name), &mut spans);
         }
         for i in &program.ifaces {
@@ -425,9 +479,21 @@ impl TrapSites {
 }
 
 #[derive(Default)]
-struct TrapSpans(Vec<ast::Span>);
+struct IntrinsicSites {
+    traps: Vec<ast::Span>,
+    wrapping: usize,
+}
 
-impl TrapSpans {
+impl IntrinsicSites {
+    fn function(&mut self, f: &ast::FnDecl) {
+        self.params(&f.params);
+        self.exprs(&f.ret_refinement);
+        self.exprs(&f.requires);
+        self.exprs(&f.ensures);
+        self.exprs(&f.decreases);
+        self.stmts(&f.body);
+    }
+
     fn params(&mut self, params: &[ast::Param]) {
         self.exprs(params.iter().filter_map(|p| p.refinement.as_ref()));
     }
@@ -539,8 +605,10 @@ impl TrapSpans {
             | ExprKind::ArrayRepeatConst(e, _)
             | ExprKind::FieldAccess(e, _) => self.expr(e),
             ExprKind::Call { callee, args, .. } => {
-                if callee == "rt.trap" {
-                    self.0.push(expr.span);
+                match callee.as_str() {
+                    "rt.trap" => self.traps.push(expr.span),
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" => self.wrapping += 1,
+                    _ => {}
                 }
                 self.exprs(args);
             }
@@ -587,6 +655,34 @@ mod tests {
         assert_eq!(trust.verdict(), "PROVEN OK");
         assert_eq!(trust.proven(), "PROVEN");
         assert_eq!(trust.json_field(), "\"trust_assumptions\": []");
+    }
+
+    #[test]
+    fn declaration_markers_overlap_without_affecting_proof_status() {
+        let program = parse(
+            "opaque struct Region { n: i64 } model data: Seq<i64> = trusted_model(n)
+             fn checked(n: i64) -> i64 { ret n +% n *% 2; }
+             fn f() eff { diverge } { rt.trap(); f(); }
+             fn g() -> bool ens trusted_model(ret) { ret true; }",
+        );
+        let counts = declaration_counts(&program);
+        for expected in [
+            r#""functions": 3"#,
+            r#""no_direct_marker": 1"#,
+            r#""trusted_fields": 1"#,
+            r#""trusted_model": 1"#,
+            r#""stack_bound": 1"#,
+            r#""rt.trap": 1"#,
+            r#""diverge": 1"#,
+            r#""wrapping": 1"#,
+            r#""wrapping_calls": 2"#,
+        ] {
+            assert!(counts.contains(expected), "{counts}");
+        }
+        assert_eq!(
+            Trust::of_program(&program).assumptions(),
+            ["trusted_model", "diverge", "stack_bound", "rt.trap"]
+        );
     }
 
     #[test]

@@ -1,0 +1,49 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn write_totals(view totals: HashMap<String, i64>, view summary: String) -> i64 eff { mem, io } {
+    let keys: Vec<String> = vec_new();
+    for k in totals { keys.push(k.clone()); }
+    keys.sort();
+    for k in keys {
+        let v = totals.get_str(k.as_slice()) ?? 0;
+        let line = f"{k} {v}\n";
+        if io.write(line.as_slice()) != line.len() { ret 4; }
+    }
+    if io.write(summary.as_slice()) != summary.len() { ret 4; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem, io, diverge } {
+    let buffer: [u8; 65536] = [0; 65536];
+    let limits = default_limits();
+    let cur = json_cursor();
+    let totals: HashMap<String, i64> = map_new();
+    let decoded = string_new();
+    let ok_cnt = 0;
+    let err_cnt = 0;
+    let sum_ms = 0;
+    let max_ms = 0;
+    while true {
+        let n = io.read_line(slice.from_array(buffer, 0, 65536));
+        if n < 0 { ret 1; }
+        if n == 0 { break; }
+        let line = slice.from_array(buffer, 0, n);
+        let root = result_unwrap_or(parse_into(cur, line, limits), -1);
+        let ms = cur.get_i64(line, root, "ms") ?? -1;
+        let ok = cur.get_i64(line, root, "ok") ?? -1;
+        if ms < 0 || ok < 0 { ret 2; }
+        if let .Some(key) = cur.get_str_slice(line, root, "svc") {
+            totals.add_str(key, ms);
+        } else {
+            if !cur.get_str_into(line, root, "svc", decoded) { ret 3; }
+            totals.add_str(decoded.as_slice(), ms);
+        }
+        if ok == 1 { ok_cnt +%= 1; } else { err_cnt +%= 1; }
+        sum_ms +%= ms;
+        max_ms = max(max_ms, ms);
+    }
+    let rows = ok_cnt +% err_cnt;
+    ret write_totals(totals, f"total={rows} ok={ok_cnt} err={err_cnt} sum={sum_ms} max={max_ms}\n");
+}

@@ -42,6 +42,18 @@ fn rejects(src: &str, code: &str) {
     );
 }
 
+#[test]
+fn wrapping_calls_require_numeric_operands() {
+    for op in ["wrapping_add", "wrapping_sub", "wrapping_mul"] {
+        for args in ["true, 2", "1, false", "true, false", "1, 2.0", "[1, 2], 3"] {
+            rejects(
+                &format!("fn bad() -> i64 {{ ret {op}({args}); }}"),
+                "E_TYPE_MISMATCH",
+            );
+        }
+    }
+}
+
 const ACCEPTED: [&str; 26] = [
     "fn pp(a: i64, b: i64) -> i64 req a >= 0 && a <= 1000 && b >= 0 && b <= 1000 ens ret >= 0 { ret a * b }",
     "fn f(a: i64, b: i64) -> i64 req a >= 0 && b >= 0 ens ret >= 0 && ret <= a && ret <= b { ret a & b }",

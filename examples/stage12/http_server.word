@@ -1,0 +1,330 @@
+use std_core::*;
+use std_collections::*;
+use std_sync::*;
+use std_net::*;
+
+const HEADER_LIMIT: i64 = 8192;
+const BODY_LIMIT: i64 = 65536;
+const BUFFER_LIMIT: i64 = HEADER_LIMIT + BODY_LIMIT;
+const HEALTH: i64 = 1;
+const STATS: i64 = 2;
+const ECHO: i64 = 3;
+const MISSING: i64 = 4;
+
+struct Head {
+    route: i64,
+    length: i64
+}
+
+enum Field {
+    Invalid,
+    Host,
+    Length(i64),
+    Other
+}
+
+fn token(view name: Slice<u8>) -> bool {
+    if name.len == 0 { ret false; }
+    for i in 0..name.len {
+        let c = slice.load_u8(name, i);
+        if !is_ascii_alnum(c) && bytes_find(slice.from_str("!#$%&'*+-.^_`|~"), c) < 0 {
+            ret false;
+        }
+    }
+    ret true;
+}
+
+fn route(view line: Slice<u8>) -> i64 {
+    let space = bytes_find(line, 32);
+    if space <= 0 || line.len < 12 || space >= line.len - 10 { ret 0; }
+    if !token(slice.sub(line, 0, space)) { ret 0; }
+    if !bytes_eq(slice.sub(line, line.len - 9, line.len), slice.from_str(" HTTP/1.1")) { ret 0; }
+    if slice.load_u8(line, space + 1) != 47 { ret 0; }
+    for i in space + 1..line.len - 9 {
+        let c = slice.load_u8(line, i);
+        if c <= 32 || c >= 127 || c == 35 { ret 0; }
+    }
+    if bytes_eq(line, slice.from_str("GET /health HTTP/1.1")) { ret HEALTH; }
+    if bytes_eq(line, slice.from_str("GET /stats HTTP/1.1")) { ret STATS; }
+    if bytes_eq(line, slice.from_str("POST /echo HTTP/1.1")) { ret ECHO; }
+    ret MISSING;
+}
+
+fn named(view name: Slice<u8>, view lower: Slice<u8>) -> bool {
+    if name.len != lower.len { ret false; }
+    for i in 0..name.len {
+        if to_ascii_lower(slice.load_u8(name, i)) != slice.load_u8(lower, i) { ret false; }
+    }
+    ret true;
+}
+
+fn ows(c: u8) -> bool {
+    ret c == 32 || c == 9;
+}
+
+fn field(view line: Slice<u8>) -> Field {
+    let colon = bytes_find(line, 58);
+    if colon <= 0 { ret Field::Invalid; }
+    let name = slice.sub(line, 0, colon);
+    if !token(name) || named(name, slice.from_str("transfer-encoding")) { ret Field::Invalid; }
+    let first = colon + 1;
+    let end = line.len;
+    while first < end && ows(slice.load_u8(line, first)) {
+        first = first + 1;
+    }
+    while end > first && ows(slice.load_u8(line, end - 1))
+        inv end >= first && end <= line.len
+        dec end - first
+    {
+        end = end - 1;
+    }
+    for i in first..end {
+        let c = slice.load_u8(line, i);
+        if (c < 32 && c != 9) || c == 127 { ret Field::Invalid; }
+    }
+    if named(name, slice.from_str("host")) {
+        if first == end { ret Field::Invalid; }
+        for i in first..end {
+            let c = slice.load_u8(line, i);
+            if c <= 32 || c >= 127 || c == 44 || c == 47 || c == 64 { ret Field::Invalid; }
+        }
+        ret Field::Host;
+    }
+    if named(name, slice.from_str("content-length")) {
+        if first == end { ret Field::Invalid; }
+        if !is_ascii_digit(slice.load_u8(line, first)) { ret Field::Invalid; }
+        let n = option_unwrap_or(parse_i64(slice.sub(line, first, end)), -1);
+        if n < 0 || n > BODY_LIMIT { ret Field::Invalid; }
+        ret Field::Length(n);
+    }
+    ret Field::Other;
+}
+
+fn parse_head(view data: Slice<u8>) -> Option<Head> {
+    let target = 0;
+    let length = -1;
+    let host = false;
+    let start = 0;
+    for i in 0..data.len
+        inv start >= 0 && start <= i
+    {
+        if slice.load_u8(data, i) == 10 {
+            if i <= start || slice.load_u8(data, i - 1) != 13 { ret Option::None; }
+            let line = slice.sub(data, start, i - 1);
+            if start == 0 {
+                target = route(line);
+                if target == 0 { ret Option::None; }
+            } else if line.len == 0 {
+                if i + 1 != data.len || !host { ret Option::None; }
+                if length == -1 {
+                    if target == ECHO { ret Option::None; }
+                    length = 0;
+                }
+                ret Option::Some(Head { route: target, length: length });
+            } else {
+                match field(line) {
+                    Field::Invalid => { ret Option::None; }
+                    Field::Host => {
+                        if host { ret Option::None; }
+                        host = true;
+                    }
+                    Field::Length(n) => {
+                        if length != -1 { ret Option::None; }
+                        length = n;
+                    }
+                    Field::Other => {}
+                }
+            }
+            start = i + 1;
+        }
+    }
+    ret Option::None;
+}
+
+fn header_end(view data: Slice<u8>, start: i64{0..=data.len}) -> i64{-1..=data.len} {
+    for i in start..data.len {
+        if i >= HEADER_LIMIT { ret -1; }
+        let c = slice.load_u8(data, i);
+        if c == 10 {
+            if i == 0 || slice.load_u8(data, i - 1) != 13 { ret -1; }
+            if i >= 3 && slice.load_u8(data, i - 2) == 10 && slice.load_u8(data, i - 3) == 13 {
+                ret i + 1;
+            }
+        } else if i > 0 && slice.load_u8(data, i - 1) == 13 {
+            ret -1;
+        }
+    }
+    if data.len >= HEADER_LIMIT { ret -1; }
+    ret 0;
+}
+
+fn success(view stream: TcpStream, view body: Slice<u8>) -> bool eff { mem, net } {
+    let headers = string_from_str(slice.from_str("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "));
+    headers.push_i64(body.len);
+    headers.push_str(slice.from_str("\r\n\r\n"));
+    if !result_is_ok(stream_write_all(stream, headers.as_slice())) { ret false; }
+    ret result_is_ok(stream_write_all(stream, body));
+}
+
+fn dispatch(view stream: TcpStream, view count: AtomicI64, target: i64, view body: Slice<u8>) -> bool eff { mem, net, sync } {
+    if target == STATS {
+        let value = string_new();
+        value.push_i64(atomic_load(count));
+        ret success(stream, value.as_slice());
+    }
+    let previous = atomic_fetch_add(count, 1);
+    if target == HEALTH { ret success(stream, slice.from_str("OK")); }
+    if target == ECHO { ret success(stream, body); }
+    ret result_is_ok(stream_write_all(stream, slice.from_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")));
+}
+
+fn drain_rejected(inout stream: TcpStream) eff { net, mem } {
+    if !result_is_ok(set_read_timeout(stream, 10)) { ret; }
+    let data: [u8; 8192] = [0; 8192];
+    let buf = slice.from_array(data, 0, 8192);
+    for i in 0..16 {
+        match stream_read_into(stream, buf) {
+            Result::Err(e) => { ret; }
+            Result::Ok(n) => { if n == 0 { ret; } }
+        }
+    }
+}
+
+fn bad_request(inout stream: TcpStream) -> bool eff { net, mem } {
+    let sent = result_is_ok(stream_write_all(stream, slice.from_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")));
+    if sent { drain_rejected(stream); }
+    ret sent;
+}
+
+fn receive(inout stream: TcpStream, inout dest: Slice<u8>, started: i64) -> i64
+    eff { net, mem, clock }
+{
+    if wrapping_sub(clock.now_ns(), started) >= 2000000000 { ret 0; }
+    match stream_read_into(stream, dest) {
+        Result::Err(e) => { ret 0; }
+        Result::Ok(n) => { ret n; }
+    }
+}
+
+fn respond(own stream: TcpStream, view count: AtomicI64) -> bool eff { net, mem, sync, clock } {
+    if !result_is_ok(set_read_timeout(stream, 500)) { ret false; }
+    if !result_is_ok(set_write_timeout(stream, 500)) { ret false; }
+    let started = clock.now_ns();
+    let data: [u8; BUFFER_LIMIT] = [0; BUFFER_LIMIT];
+    let buf = slice.from_array(data, 0, BUFFER_LIMIT);
+    let used = 0;
+    while used < HEADER_LIMIT
+        inv used >= 0 && used <= BUFFER_LIMIT
+        dec BUFFER_LIMIT - used
+    {
+        let remaining = slice.sub(buf, used, BUFFER_LIMIT);
+        let n = receive(stream, remaining, started);
+        if n <= 0 || n > BUFFER_LIMIT - used { ret bad_request(stream); }
+        let start = used;
+        used = used + n;
+        let offset = header_end(slice.sub(buf, 0, used), start);
+        if offset < 0 { ret bad_request(stream); }
+        if offset > 0 {
+            match parse_head(slice.sub(buf, 0, offset)) {
+                Option::None => { ret bad_request(stream); }
+                Option::Some(head) => {
+                    if head.length < 0 || head.length > BUFFER_LIMIT - offset { ret bad_request(stream); }
+                    let total = offset + head.length;
+                    if used > total { ret bad_request(stream); }
+                    while used < total
+                        inv used >= offset && used <= total
+                        dec total - used
+                    {
+                        let dest = slice.sub(buf, used, total);
+                        let got = receive(stream, dest, started);
+                        if got <= 0 || got > total - used { ret bad_request(stream); }
+                        used = used + got;
+                    }
+                    ret dispatch(stream, count, head.route, slice.sub(buf, offset, total));
+                }
+            }
+        }
+    }
+    ret bad_request(stream);
+}
+
+struct Job {
+    stream: TcpStream,
+    count: AtomicI64
+}
+
+fn worker(own receiver: WorkerReceiver<Job>) -> i64 eff { mem, net, sync, clock, diverge } {
+    while true inv true {
+        match worker_recv(receiver) {
+            Option::Some(job) => {
+                let Job { stream, count } = job;
+                let sent = respond(stream, count);
+            }
+            Option::None => { ret 0; }
+        }
+    }
+    ret 0;
+}
+
+fn run(view listener: TcpListener, requests: i64) -> i64 eff { mem, net, sync, thread, clock, diverge } {
+    let count = atomic_new(0);
+    let pool: WorkerPool<Job> = worker_pool(512);
+    for i in 0..8 {
+        let receiver = worker_receiver(pool);
+        pool_add(pool, thread.spawn(worker, receiver));
+    }
+    if pool_size(pool) != 8 { ret 3; }
+    for i in 0..requests
+        inv pool.worker_count == 8
+    {
+        match listener_accept(listener) {
+            Result::Err(e) => { ret 4; }
+            Result::Ok(stream) => { pool_submit(pool, Job { stream: stream, count: atomic_clone(count) }); }
+        }
+    }
+    ret 0;
+}
+
+fn parses(view request: Slice<u8>, target: i64, length: i64) -> bool {
+    let end = header_end(request, 0);
+    if end <= 0 { ret false; }
+    match parse_head(slice.sub(request, 0, end)) {
+        Option::None => { ret false; }
+        Option::Some(h) => { ret h.route == target && h.length == length && request.len - end == length; }
+    }
+}
+
+fn self_test() -> i64 eff { mem, sync, io } {
+    if !parses(slice.from_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"), HEALTH, 0) { ret 10; }
+    if !parses(slice.from_str("GET /stats HTTP/1.1\r\nhOST: x\r\n\r\n"), STATS, 0) { ret 11; }
+    if !parses(slice.from_str("GET /statsx HTTP/1.1\r\nHost: x\r\n\r\n"), MISSING, 0) { ret 12; }
+    let echo = slice.from_str("POST /echo HTTP/1.1\r\nHost: x\r\ncOnTeNt-LeNgTh:  3 \r\n\r\na\r\n");
+    if !parses(echo, ECHO, 3) { ret 13; }
+    for i in 0..echo.len {
+        if i < echo.len - 3 {
+            if header_end(slice.sub(echo, 0, i), 0) != 0 { ret 14; }
+            if header_end(echo, i) != echo.len - 3 { ret 15; }
+        }
+    }
+    if option_is_some(parse_head(slice.from_str("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 0\r\n\r\n"))) { ret 16; }
+    if option_is_some(parse_head(slice.from_str("GET /health HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"))) { ret 17; }
+    let count = atomic_new(0);
+    let shared = atomic_clone(count);
+    let before = atomic_fetch_add(shared, 1);
+    if before != 0 || atomic_load(count) != 1 { ret 18; }
+    io.println(atomic_load(count));
+    ret 0;
+}
+
+fn main() -> i64 eff { os, mem, net, sync, thread, clock, io, diverge } {
+    let argc = os.argc();
+    if argc == 1 { ret self_test(); }
+    if argc != 3 { ret 1; }
+    let port = option_unwrap_or(parse_i64(os.argv(1)), 0);
+    let requests = option_unwrap_or(parse_i64(os.argv(2)), 0);
+    if port < 1024 || port > 65535 || requests <= 0 { ret 1; }
+    match listener_bind(port) {
+        Result::Err(e) => { ret 2; }
+        Result::Ok(listener) => { ret run(listener, requests); }
+    }
+}

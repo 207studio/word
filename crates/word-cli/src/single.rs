@@ -12,7 +12,7 @@ use crate::scheduler::Scheduler;
 use crate::trust::Trust;
 use crate::{load_source_with_imports, pipeline, LoadError};
 
-mod dependencies;
+pub(crate) mod dependencies;
 
 pub struct Request<'a> {
     pub proof: word_verify::ProofOptions,
@@ -234,7 +234,8 @@ pub(crate) fn check_std(
         .into());
     }
     let cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
-    let scheduler = Scheduler::new(req.jobs).with_proof(&req.proof);
+    let proof = dependencies::with_libraries(&ws, &closure, req.target, &cache, &req.proof);
+    let scheduler = Scheduler::new(req.jobs).with_proof(&proof);
     let results =
         dependencies::verify(&ws, &closure, req.target, &scheduler, &cache).map_err(|message| {
             Failure::Load(LoadError::Io {

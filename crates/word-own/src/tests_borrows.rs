@@ -398,6 +398,150 @@ fn a_slice_of_a_borrowed_parameter_may_be_returned() {
 }
 
 #[test]
+fn matched_slice_keeps_the_source_borrow_through_its_last_read() {
+    let check = |body: &str| {
+        run(&format!(
+            "{TEXT} enum Part {{ Some(Slice<u8>), None }}
+             fn part(view line: Slice<u8>) -> Part {{ ret Part::Some(line); }}
+             fn change(inout t: Text) {{}}
+             fn f() {{
+                 let t = mk();
+                 match part(t.data) {{
+                     Part::Some(s) => {{ {body} }}
+                     Part::None => {{ change(t); }}
+                 }}
+             }}"
+        ))
+    };
+    expect(&check("slice.len(s); change(t);"), &[], &["Text"]);
+    for body in [
+        "change(t); slice.len(s);",
+        "let prefix = slice.sub(s, 0, 1); change(t); slice.len(prefix);",
+    ] {
+        expect(&check(body), &[("E_ALIAS_CONFLICT", 8, "t")], &["Text"]);
+    }
+}
+
+#[test]
+fn slice_projections_preserve_the_selected_input() {
+    let decl = format!(
+        "{TEXT} enum Part {{ Some(Slice<u8>), None }}
+         fn select(view other: Text, view line: Slice<u8>, end: i64) -> Slice<u8> {{
+             if end == 0 {{ ret slice.sub(line, 0, 0); }}
+             let prefix = slice.sub(line, 0, end);
+             ret prefix;
+         }}"
+    );
+    for result in ["text", "slice.sub(text, 0, slice.len(text))"] {
+        expect(
+            &run(&format!(
+                "{decl} fn f(view line: Slice<u8>) -> Part {{
+                    let other = mk();
+                    let text = select(other, line, slice.len(line));
+                    other = mk();
+                    ret Part::Some({result});
+                }}"
+            )),
+            &[],
+            &["Text", "Text"],
+        );
+    }
+    expect(
+        &run(&format!(
+            "{decl} fn f(view line: Slice<u8>) -> Slice<u8> {{
+                let other = mk();
+                ret select(other, line, slice.len(line));
+            }}"
+        )),
+        &[],
+        &["Text"],
+    );
+}
+
+#[test]
+fn slice_projections_resolve_qualified_calls_and_all_return_paths() {
+    let mut program = parse(
+        "enum Part { Some(Slice<u8>), None }
+         fn project(view left: Slice<u8>, view right: Slice<u8>) -> Slice<u8> {
+             ret pick(right, left);
+         }
+         fn pick(view a: Slice<u8>, view b: Slice<u8>) -> Slice<u8> { ret b; }
+         fn f(view line: Slice<u8>) -> Part {
+             let a: [u8; 1] = [0];
+             ret Part::Some(project(line, slice.from_array(a, 0, 1)));
+         }",
+    );
+    let mut other = parse("fn pick(view a: Slice<u8>, view b: Slice<u8>) -> Slice<u8> { ret a; }")
+        .functions
+        .pop()
+        .unwrap();
+    other.crate_name = "other".into();
+    for f in &mut program.functions {
+        f.crate_name = "app".into();
+    }
+    program.functions.push(other);
+    let f = program.functions.iter().find(|f| f.name == "f").unwrap();
+    expect(&analyze(&TypeTable::new(&program), f, None), &[], &[]);
+}
+
+#[test]
+fn slice_projections_reject_unproven_sources() {
+    let decl = format!(
+        "{TEXT} enum Part {{ Some(Slice<u8>), None }}
+         fn select(view line: Slice<u8>) -> Slice<u8> {{ ret line; }}
+         fn bytes(view t: Text) -> Slice<u8> {{ ret t.data; }}
+         fn choose(view line: Slice<u8>, view t: Text, flag: bool) -> Slice<u8> {{
+             if flag {{ ret line; }}
+             ret select(bytes(t));
+         }}
+         fn either(view a: Slice<u8>, view b: Slice<u8>, flag: bool) -> Slice<u8> {{
+             if flag {{ ret a; }}
+             ret b;
+         }}
+         extern \"C\" fn opaque_slice(view line: Slice<u8>) -> Slice<u8>;"
+    );
+    for source in [
+        "select(t.data)",
+        "select(bytes(t))",
+        "select(slice.from_array(a, 0, 1))",
+        "choose(line, t, flag)",
+        "either(line, bytes(t), flag)",
+        "select(alias)",
+        "opaque_slice(line)",
+    ] {
+        let report = run(&format!(
+            "{decl} fn f(view line: Slice<u8>, flag: bool) -> Part {{
+                let t = mk();
+                let a: [u8; 1] = [0];
+                let alias = line;
+                if flag {{ alias = slice.from_array(a, 0, 1); }}
+                let text = {source};
+                ret Part::Some(slice.sub(text, 0, slice.len(text)));
+            }}"
+        ));
+        assert!(
+            report.diags.iter().any(|d| d.code == "E_STACK_ESCAPE"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn slice_projections_keep_the_original_loan_live() {
+    let decl = "fn select(view s: Slice<u8>) -> Slice<u8> { ret s; }
+                fn write(inout s: Slice<u8>) {}";
+    let report = run(&format!(
+        "{decl} fn f(inout line: Slice<u8>) {{
+            let text = select(line);
+            let part = slice.sub(text, 0, 1);
+            write(line);
+            slice.len(part);
+        }}"
+    ));
+    expect(&report, &[("E_ALIAS_CONFLICT", 6, "line")], &[]);
+}
+
+#[test]
 fn a_projection_return_borrows_without_moving() {
     expect(
         &run("fn f(view p: Pair) -> view Buf {\n ret p.left\n}"),

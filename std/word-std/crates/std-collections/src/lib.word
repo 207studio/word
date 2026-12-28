@@ -1069,6 +1069,32 @@ pub fn map_insert_str<V>(inout m: HashMap<String, V>, own k: String, own val: V)
     ret map_insert(m, k, val);
 }
 
+fn map_get_or_insert_str<V>(inout m: HashMap<String, V>, view key: Slice<u8>, own fallback: V) -> i64
+    ens m.len == old(m.len) || m.len == old(m.len) + 1
+    ens ret >= 0 && ret < m.len
+    ens m.len == old(m.len) || ret == m.len - 1
+    eff { mem }
+{
+    let h = hash_bytes(key);
+    let i = map_probe(m, key, h, false);
+    if i >= 0 { ret i; }
+    map_grow_and_append(m, h, string_from_str(key), fallback);
+    ret m.table.init - 1;
+}
+
+pub fn map_update_str<V, F: FnMut(inout V) -> () eff { mem }>(inout m: HashMap<String, V>, view key: Slice<u8>, own fallback: V, update: F)
+    eff { mem }
+{
+    let i = map_get_or_insert_str(m, key, fallback);
+    update(map_val_at_mut(m, i));
+}
+
+pub fn map_add_str(inout m: HashMap<String, i64>, view key: Slice<u8>, delta: i64)
+    eff { mem }
+{
+    map_update_str(m, key, 0, |inout v| { v = wrapping_add(v, delta); });
+}
+
 pub fn map_get_str<V>(view m: HashMap<String, V>, view k: Slice<u8>) -> Option<V>
     ens trusted_model(old(map_has(m.entries, k)) || ret == Option::None)
     ens trusted_model(!old(map_has(m.entries, k)) || same_value(ret, Option::Some(old(map_value(m, k)))))
@@ -2238,6 +2264,12 @@ impl<K, V> HashMap<K, V> {
     {
         ret map_len(self);
     }
+
+    pub fn key_at(view self, i: i64{0..self.len}) -> view K
+        eff { mem }
+    {
+        ret map_key_at(self, i);
+    }
 }
 
 impl<K: Hash + Eq, V> HashMap<K, V> {
@@ -2404,6 +2436,14 @@ impl<V> HashMap<u64, V> {
     }
 }
 
+impl HashMap<String, i64> {
+    pub fn add_str(inout self, view key: Slice<u8>, delta: i64)
+        eff { mem }
+    {
+        map_add_str(self, key, delta);
+    }
+}
+
 impl<V> HashMap<String, V> {
     pub fn insert_str(inout self, own k: String, own val: V) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) + 1
@@ -2423,6 +2463,12 @@ impl<V> HashMap<String, V> {
         eff { mem }
     {
         ret map_get_or_insert(self, k, fallback);
+    }
+
+    pub fn update_str<F: FnMut(inout V) -> () eff { mem }>(inout self, view key: Slice<u8>, own fallback: V, update: F)
+        eff { mem }
+    {
+        map_update_str(self, key, fallback, update);
     }
 
     pub fn get_str(view self, view k: Slice<u8>) -> Option<V>
@@ -2538,7 +2584,7 @@ fn verify_instances() eff { mem } {
     let d: i64 = map_len(by_int);
     if b >= 0 {
         if b < map_len(by_int) {
-            let key_copy: i64 = verify_read(map_key_at(by_int, b));
+            let key_copy: i64 = verify_read(by_int.key_at(b));
             let val_len: i64 = string_len(map_val_at(by_int, b));
         }
     }
@@ -2586,6 +2632,7 @@ fn verify_instances() eff { mem } {
     let q: Option<i64> = map_insert_str(counts, string_new(), 1);
     let r: Option<i64> = map_get_str(counts, slice.from_str("a"));
     let old_count: Option<i64> = counts.insert_str(string_from_str(slice.from_str("a")), 2);
+    counts.update_str("a", 0, |inout count| { count +%= 1; });
     let count_a: Option<i64> = counts.get_str(slice.from_str("a"));
     let has_a: bool = counts.contains_str(slice.from_str("a"));
     let removed_count: Option<i64> = counts.remove_str(slice.from_str("a"));

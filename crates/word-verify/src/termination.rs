@@ -9,10 +9,18 @@ mod structural;
 mod tests;
 
 pub fn has_recursive_calls(program: &Program) -> bool {
+    !recursive_functions(program).is_empty()
+}
+
+pub fn recursive_functions(program: &Program) -> BTreeSet<String> {
     let (items, _) = word_cap::items::build(program);
     let graph = CallGraph::build(&items);
-    let mut functions = items.functions();
-    functions.any(|(f, _)| !f.is_proof() && graph.is_recursive(&fn_canonical_key(f)))
+    items
+        .functions()
+        .filter(|(f, _)| !f.is_proof())
+        .map(|(f, _)| fn_canonical_key(f))
+        .filter(|key| graph.is_recursive(key))
+        .collect()
 }
 
 #[derive(Debug, Clone, Default)]

@@ -17,6 +17,39 @@ struct Entry {
 
 type Index = BTreeMap<[u8; 64], Entry>;
 
+#[derive(Debug, Default)]
+pub struct ProofBundle(Index);
+
+impl ProofBundle {
+    pub fn load(source: &ProofSource, key: &str, inputs: &[u8]) -> Option<Self> {
+        let record = source.read(key, inputs)?;
+        if record.counts != [0; 3] {
+            return None;
+        }
+        unpack(super::DOMAIN_PROOF, &record.payload).map(Self)
+    }
+
+    pub fn get(&self, key: &str, dependencies: &[u8]) -> Option<Record> {
+        Batch::lookup(&self.0, key, dependencies)
+    }
+
+    pub fn put(&mut self, key: &str, dependencies: &[u8], counts: [usize; 3], payload: &[u8]) {
+        insert(
+            &mut self.0,
+            super::DOMAIN_PROOF,
+            key,
+            dependencies,
+            counts,
+            payload,
+        );
+    }
+
+    pub fn seed(&mut self, root: &Path, key: &str, inputs: &[u8]) -> io::Result<()> {
+        let limit = LIMIT - header(super::DOMAIN_PROOF, key, inputs).len() - 64;
+        super::seed_proof(root, key, inputs, &pack(&mut self.0, limit)?)
+    }
+}
+
 #[derive(Debug)]
 pub struct Batch {
     root: PathBuf,
@@ -95,22 +128,14 @@ impl Batch {
     }
 
     pub fn put(&mut self, key: &str, dependencies: &[u8], counts: [usize; 3], payload: &[u8]) {
-        let Ok(key) = key.as_bytes().try_into() else {
-            return;
-        };
-        if !counts_valid(self.domain, counts) || payload.len() > LIMIT {
-            return;
-        }
-        self.entries.insert(
+        self.dirty |= insert(
+            &mut self.entries,
+            self.domain,
             key,
-            Entry {
-                dependencies: sha256_bytes(dependencies),
-                counts,
-                payload: payload.to_vec(),
-                used: true.into(),
-            },
+            dependencies,
+            counts,
+            payload,
         );
-        self.dirty = true;
     }
 
     pub fn commit(&mut self) -> io::Result<()> {
@@ -118,30 +143,61 @@ impl Batch {
             return Ok(());
         }
         let limit = LIMIT - header(self.domain, &self.key, VERSION).len() - 64;
-        let mut bytes = Vec::new();
-        for active in [true, false] {
-            for (key, entry) in &mut self.entries {
-                if *entry.used.get_mut() != active {
-                    continue;
-                }
-                if bytes.len() + ENTRY + entry.payload.len() > limit {
-                    if active {
-                        return Err(io::ErrorKind::FileTooLarge.into());
-                    }
-                    continue;
-                }
-                bytes.extend(key);
-                bytes.extend(entry.dependencies);
-                for n in entry.counts.into_iter().chain([entry.payload.len()]) {
-                    bytes.extend((n as u32).to_le_bytes());
-                }
-                bytes.extend_from_slice(&entry.payload);
-            }
-        }
+        let bytes = pack(&mut self.entries, limit)?;
         write(&self.root, self.domain, &self.key, VERSION, [0; 3], &bytes)?;
         self.dirty = false;
         Ok(())
     }
+}
+
+fn insert(
+    entries: &mut Index,
+    domain: &str,
+    key: &str,
+    dependencies: &[u8],
+    counts: [usize; 3],
+    payload: &[u8],
+) -> bool {
+    let Ok(key) = key.as_bytes().try_into() else {
+        return false;
+    };
+    if !counts_valid(domain, counts) || payload.len() > LIMIT {
+        return false;
+    }
+    entries.insert(
+        key,
+        Entry {
+            dependencies: sha256_bytes(dependencies),
+            counts,
+            payload: payload.to_vec(),
+            used: true.into(),
+        },
+    );
+    true
+}
+
+fn pack(entries: &mut Index, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for active in [true, false] {
+        for (key, entry) in &mut *entries {
+            if *entry.used.get_mut() != active {
+                continue;
+            }
+            if bytes.len() + ENTRY + entry.payload.len() > limit {
+                if active {
+                    return Err(io::ErrorKind::FileTooLarge.into());
+                }
+                continue;
+            }
+            bytes.extend(key);
+            bytes.extend(entry.dependencies);
+            for n in entry.counts.into_iter().chain([entry.payload.len()]) {
+                bytes.extend((n as u32).to_le_bytes());
+            }
+            bytes.extend_from_slice(&entry.payload);
+        }
+    }
+    Ok(bytes)
 }
 
 #[derive(Debug)]

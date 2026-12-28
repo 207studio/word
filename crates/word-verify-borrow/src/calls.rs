@@ -308,7 +308,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     Rc::make_mut(&mut self.st.escaped).extend(all.borrow.keys().copied());
                     let mut embedded = BTreeSet::new();
                     collect_from_array_roots(a, &self.st.aliases, &mut embedded);
-                    for r in embedded {
+                    for (r, _, _) in embedded {
                         if let Some(idx) = self.st.find(&r) {
                             self.st.var(idx).borrows(&all);
                             self.st.write_back(idx);
@@ -538,7 +538,8 @@ impl<'t, 'a> Flow<'t, 'a> {
                         ..Val::default()
                     };
                     self.st.write_back(i);
-                    self.st.propagate_aliases(&name, &only, Some(ANY_INDEX));
+                    let alias = format!("{rel}{ANY_INDEX}");
+                    self.st.propagate_aliases(&name, &only, Some(&alias));
                 }
                 Val::default()
             }

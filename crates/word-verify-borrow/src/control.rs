@@ -338,11 +338,16 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     pub(super) fn alias_roots(&mut self, name: &str, value: &Expr) {
+        self.alias_roots_at(name, "", value);
+    }
+
+    pub(super) fn alias_roots_at(&mut self, name: &str, prefix: &str, value: &Expr) {
         let mut roots = BTreeSet::new();
         collect_from_array_roots(value, &self.st.aliases, &mut roots);
-        for root in roots {
+        for (root, src_prefix, dst_prefix) in roots {
             if root != *name {
-                self.st.add_alias(&root, name);
+                let dst = format!("{prefix}{dst_prefix}");
+                self.st.add_alias(&root, &src_prefix, name, &dst);
             }
         }
     }
@@ -565,9 +570,15 @@ impl<'t, 'a> Flow<'t, 'a> {
                         (old.owns, old.replaces, false, old.source.clone());
                     v.writeback = old.writeback.clone();
                     let v = self.filtered(v);
+                    let alias = (!matches!(old.ty, Some(Type::Slice(_)))
+                        && !matches!(v.ty, Some(Type::Slice(_))))
+                    .then_some("");
                     *self.st.var(i) = v.clone();
                     self.st.write_back(i);
-                    self.st.propagate_aliases(name, &v, None);
+                    self.st.propagate_aliases(name, &v, alias);
+                    if matches!(old.ty, Some(Type::Slice(_))) {
+                        self.st.clear_alias_prefix(name, "");
+                    }
                 }
                 self.alias_roots(name, value);
                 false
@@ -604,8 +615,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if holds_pointer(ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, true);
                     }
+                    let alias = (!matches!(ty, Some(Type::Slice(_))) && holds_pointer(ty.as_ref()))
+                        .then_some(rel.as_str());
                     self.st.write_back(i);
-                    self.st.propagate_aliases(target, &v, None);
+                    self.st.propagate_aliases(target, &v, alias);
+                    if matches!(ty, Some(Type::Slice(_))) {
+                        self.st.clear_alias_prefix(target, &rel);
+                    }
+                    self.alias_roots_at(target, &rel, value);
                     self.renamed(target, None);
                 }
                 false
@@ -635,8 +652,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                     if holds_pointer(old.ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, old.sweep == 0);
                     }
+                    let alias = holds_pointer(old.ty.as_ref()).then_some(rel.as_str());
                     self.st.write_back(i);
-                    self.st.propagate_aliases(&name, &v, None);
+                    self.st.propagate_aliases(&name, &v, alias);
+                    self.alias_roots_at(&name, &rel, value);
                     self.renamed(&name, None);
                 }
                 false

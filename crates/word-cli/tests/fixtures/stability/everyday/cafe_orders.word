@@ -1,0 +1,55 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn ticket(view input: Slice<u8>) -> String eff { mem } {
+    let totals: HashMap<String, i64> = map_new();
+    let drinks: Vec<String> = vec_new();
+    let accepted = 0;
+    match parse(input, default_limits()) {
+        Result::Err(e) => { ret string_from_str("invalid"); }
+        Result::Ok(doc) => {
+            let rows = root(doc);
+            if option_is_some(at(doc, rows, 16)) { ret string_from_str("too many"); }
+            for i in 0..16
+                inv 0 <= accepted && accepted <= i
+            {
+                let row = option_unwrap_or(at(doc, rows, i), -1);
+                if row < 0 { break; }
+                let qty = option_unwrap_or(get(doc, row, "qty"), -1);
+                let cups = option_unwrap_or(i64_value(doc, qty), 0);
+                if cups < 1 || cups > 12 { continue; }
+                let drink = option_unwrap_or(get(doc, row, "drink"), -1);
+                if let .Some(name) = string_value(doc, drink) {
+                    if name.len() == 0 { continue; }
+                    let fresh = !map_contains_str(totals, name.as_slice());
+                    map_add_str(totals, name.as_slice(), cups);
+                    if fresh { drinks.push(name); }
+                    accepted += 1;
+                }
+            }
+        }
+    }
+    let out = string_new();
+    out.push_i64(accepted);
+    while let .Some(label) = drinks.pop()
+        dec drinks.len
+    {
+        out.push_str(" ");
+        out.push_str(label.as_slice());
+        out.push_str("=");
+        out.push_i64(option_unwrap_or(map_get_str(totals, label.as_slice()), 0));
+    }
+    ret out;
+}
+
+fn main() -> i64 eff { mem } {
+    let orders = "[{\"drink\":\"tea\",\"qty\":3},{\"qty\":2,\"drink\":\"latte\"},{\"drink\":\"t\\u0065a\",\"qty\":4},{\"drink\":\"cocoa\",\"qty\":1},{\"drink\":\"latte\",\"qty\":12}]";
+    if !ticket(orders).eq_bytes("5 cocoa=1 latte=14 tea=7") { ret 1; }
+    let mixed = "[{\"drink\":\"\",\"qty\":4},{\"drink\":\"tea\",\"qty\":13},{\"qty\":7},{\"drink\":\"tea\",\"qty\":-1},{\"drink\":\"ice\",\"qty\":2},{\"drink\":\"ice\",\"qty\":true}]";
+    if !ticket(mixed).eq_bytes("1 ice=2") { ret 2; }
+    if !ticket("[]").eq_bytes("0") { ret 3; }
+    if !ticket("[{\"qty\":2,\"qty\":3}]").eq_bytes("invalid") { ret 4; }
+    if !ticket("[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]").eq_bytes("too many") { ret 5; }
+    ret 0;
+}

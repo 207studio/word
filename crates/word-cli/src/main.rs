@@ -995,8 +995,9 @@ fn cmd_inspect(args: &[String]) {
                 .iter()
                 .map(|(f_str, prog)| {
                     format!(
-                        "{{\"file\": {}, \"projection\": {}}}",
+                        "{{\"file\": {}, \"declaration_counts\": {}, \"projection\": {}}}",
                         json_str(f_str),
+                        trust::declaration_counts(prog),
                         contract_projection_json(prog)
                     )
                 })
@@ -1045,8 +1046,9 @@ fn cmd_inspect(args: &[String]) {
                 print_human_program_contracts(&prog, "  ");
             } else {
                 println!(
-                    "{{\"ok\": true, \"mode\": \"contract_projection\", \"parse_us\": {}, \"projection\": {}}}",
+                    "{{\"ok\": true, \"mode\": \"contract_projection\", \"parse_us\": {}, \"declaration_counts\": {}, \"projection\": {}}}",
                     t_ins.elapsed().as_micros(),
+                    trust::declaration_counts(&prog),
                     contract_projection_json(&prog)
                 );
             }

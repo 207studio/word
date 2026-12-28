@@ -1,0 +1,70 @@
+use std_core::*;
+use std_collections::*;
+
+fn fallback(inout calls: i64) -> i64 {
+    calls +%= 1;
+    ret 7;
+}
+
+fn test_coalesce() -> i64 eff { mem } {
+    let calls = 0;
+    let present: Option<i64> = Option::Some(5);
+    let missing: Option<i64> = Option::None;
+    let first = missing ?? present ?? fallback(calls);
+    if first != 5 || calls != 0 { ret 1; }
+    let second = missing ?? fallback(calls);
+    if second != 7 || calls != 1 { ret 2; }
+    let saved: Option<String> = Option::Some(f"ready");
+    let label: String = saved ?? f"empty";
+    if !label.eq_bytes(slice.from_str("ready")) { ret 3; }
+    ret 0;
+}
+
+fn test_wrapping() -> i64 {
+    let n = 9223372036854775807;
+    n +%= 1;
+    if n != -9223372036854775808 { ret 1; }
+    if n -% 1 != 9223372036854775807 { ret 2; }
+    if n *% 2 != 0 { ret 3; }
+    if 20 -% 4 -% 2 *% 3 +% 1 != 11 { ret 4; }
+    ret 0;
+}
+
+fn test_interpolation() -> i64 eff { mem } {
+    let rows = 3;
+    let ok_cnt = 2;
+    let err_cnt = 1;
+    let sum_ms = 13;
+    let max_ms = 8;
+    let text = f"total={rows} ok={ok_cnt} err={err_cnt} sum={sum_ms} max={max_ms}\n";
+    let report = f"{{{text}}}";
+    if !report.eq_bytes(slice.from_str("{total=3 ok=2 err=1 sum=13 max=8\n}")) { ret 1; }
+    if text.len() == 0 { ret 2; }
+    ret 0;
+}
+
+fn test_iteration() -> i64 eff { mem } {
+    let words: Vec<String> = vec_new();
+    words.push(f"red");
+    words.push(f"blue");
+    let size = 0;
+    for word in words {
+        size +%= word.len();
+    }
+    if size != 7 || words.len() != 2 { ret 1; }
+    let colors: HashMap<String, i64> = map_new();
+    let old_value = colors.insert_str(f"green", 1);
+    for key in colors {
+        size +%= key.len();
+    }
+    if size != 12 || colors.len() != 1 { ret 2; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_coalesce() != 0 { ret 1; }
+    if test_wrapping() != 0 { ret 2; }
+    if test_interpolation() != 0 { ret 3; }
+    if test_iteration() != 0 { ret 4; }
+    ret 0;
+}

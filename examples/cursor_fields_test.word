@@ -1,0 +1,80 @@
+use std_core::*;
+use std_collections::*;
+use std_json::*;
+
+fn test_cursor_integers() -> i64 eff { mem } {
+    let cur = json_cursor();
+    let line = slice.from_str("{\"obj\":{\"n\":-9223372036854775808,\"big\":9223372036854775808,\"f\":1.5,\"s\":\"12\"}}");
+    let root = result_unwrap_or(parse_into(cur, line, default_limits()), -1);
+    let obj = option_unwrap_or(cursor_get(cur, line, root, "obj"), -1);
+    if option_unwrap_or(cur.get_i64(line, obj, "n"), 0) != -9223372036854775808 { ret 1; }
+    if option_is_some(cur.get_i64(line, obj, "big")) { ret 2; }
+    if option_is_some(cur.get_i64(line, obj, "f")) { ret 3; }
+    if option_is_some(cur.get_i64(line, obj, "s")) { ret 4; }
+    if option_is_some(cur.get_i64(line, root, "n")) { ret 5; }
+    ret 0;
+}
+
+fn test_cursor_strings() -> i64 eff { mem } {
+    let cur = json_cursor();
+    let line = string_from_str("{\"na\\u006de\":\"café\",\"esc\":\"a\\n\\uD83D\\uDE00z\",\"empty\":\"\",\"n\":7}");
+    let root = result_unwrap_or(parse_into(cur, line.as_slice(), default_limits()), -1);
+    match cur.get_str_slice(line.as_slice(), root, "name") {
+        .Some(s) => { if bytes_eq(s, "café") == false { ret 1; } }
+        .None => { ret 2; }
+    }
+    match cur.get_str_slice(line.as_slice(), root, "empty") {
+        .Some(s) => { if slice.len(s) != 0 { ret 3; } }
+        .None => { ret 4; }
+    }
+    if option_is_some(cur.get_str_slice(line.as_slice(), root, "esc")) { ret 5; }
+    if option_is_some(cur.get_str_slice(line.as_slice(), root, "missing")) { ret 6; }
+    if option_is_some(cur.get_str_slice(line.as_slice(), root, "n")) { ret 7; }
+    let dst = string_from_str("old");
+    if cur.get_str_into(line.as_slice(), root, "esc", dst) == false { ret 8; }
+    if dst.eq_bytes("a\n😀z") == false { ret 9; }
+    if cur.get_str_into(line.as_slice(), root, "name", dst) == false { ret 10; }
+    if dst.eq_bytes("café") == false { ret 11; }
+    if cur.get_str_into(line.as_slice(), root, "empty", dst) == false { ret 12; }
+    if dst.len() != 0 { ret 13; }
+    dst.push_str("old");
+    if cur.get_str_into(line.as_slice(), root, "n", dst) { ret 14; }
+    if dst.len() != 0 { ret 15; }
+    dst.push_str("old");
+    if cur.get_str_into(line.as_slice(), root, "missing", dst) { ret 16; }
+    if dst.len() != 0 { ret 17; }
+    ret 0;
+}
+
+fn unavailable(view cur: JsonCursor, view line: Slice<u8>, root: i64) -> bool eff { mem } {
+    let dst = string_from_str("old");
+    if option_is_some(cur.get_i64(line, root, "n")) { ret false; }
+    if option_is_some(cur.get_str_slice(line, root, "s")) { ret false; }
+    if cur.get_str_into(line, root, "s", dst) { ret false; }
+    ret dst.len() == 0;
+}
+
+fn test_cursor_invalid() -> i64 eff { mem } {
+    let cur = json_cursor();
+    let line = slice.from_str("{\"n\":7,\"s\":\"ok\"}");
+    if unavailable(cur, line, 0) == false { ret 1; }
+    let root = result_unwrap_or(parse_into(cur, line, default_limits()), -1);
+    if option_unwrap_or(cur.get_i64(line, root, "n"), 0) != 7 { ret 2; }
+    if unavailable(cur, line, -1) == false { ret 3; }
+    if unavailable(cur, line, 1) == false { ret 4; }
+    let trailing = slice.from_str("{\"n\":7,\"s\":\"ok\"}x");
+    if unavailable(cur, trailing, root) == false { ret 5; }
+    match parse_into(cur, trailing, default_limits()) {
+        .Ok(_) => { ret 6; }
+        .Err(e) => { if e.kind != JSON_TRAILING { ret 7; } }
+    }
+    if unavailable(cur, line, root) == false { ret 8; }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem } {
+    if test_cursor_integers() != 0 { ret 1; }
+    if test_cursor_strings() != 0 { ret 2; }
+    if test_cursor_invalid() != 0 { ret 3; }
+    ret 0;
+}

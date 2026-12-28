@@ -94,3 +94,51 @@ fn malformed_updates_and_unreachable_guards_are_rejected() {
         );
     }
 }
+
+#[test]
+fn format_captures_and_wrapping_updates_require_complete_syntax() {
+    for body in [
+        r#"let s = f"{}""#,
+        r#"let s = f"{x""#,
+        r#"let s = f"x}""#,
+        r#"let s = f"{x.y}""#,
+        r#"let s = f"{call()}""#,
+        r#"let s = f"{true}""#,
+        r#"let s = f"{__format_0}""#,
+        "x +%= ;",
+        "f() +%= 2",
+        "let n = x *% ;",
+        "let n = x ?? (1 + )",
+    ] {
+        assert!(
+            parser(&format!("fn f() {{ {body}; }}"))
+                .parse_program_raw()
+                .is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn nested_calls_and_fallbacks_observe_expression_depth_limits() {
+    for op in [" ?? ", " +% ", " -% ", " *% "] {
+        let source = vec!["x"; 10000].join(op);
+        let error = parser(&source).parse_complete_expr().unwrap_err();
+        assert!(error.contains("depth exceeds"), "{error}");
+    }
+}
+
+#[test]
+fn optional_payloads_use_the_subject_type_and_preserve_try_chains() {
+    let src = "enum Option<T> { Some(T), None } fn pick(x: Option<i64>) -> i64 { ret x ?? Option::None ?? 4; }";
+    parser(src).parse_program().unwrap();
+    let impostor = "enum Other<T> { Some(T), None } fn pick(x: Other<i64>) -> i64 { ret x ?? 4; }";
+    let error = parser(impostor).parse_program().unwrap_err();
+    assert!(error.contains("Option<T>"), "{error}");
+    for input in ["x??", "x? ?"] {
+        let expr = parser(input).parse_complete_expr().unwrap();
+        assert!(
+            matches!(expr.kind, ExprKind::Try(inner) if matches!(inner.kind, ExprKind::Try(_)))
+        );
+    }
+}

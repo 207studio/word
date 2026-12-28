@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod batch;
-pub use batch::Store;
+pub use batch::{ProofBundle, Store};
 
 const SCHEMA: &[u8] = b"WORD-CACHE\x03";
 const SUCCESS: u8 = 1;
@@ -81,12 +81,16 @@ pub fn root() -> io::Result<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct ProofSource(PathBuf);
 
+fn standard_cache(root: &Path) -> io::Result<PathBuf> {
+    if !valid_root(root) || fs::canonicalize(root)? != root {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(root.join(".wordcache"))
+}
+
 impl ProofSource {
     pub fn open(root: &Path) -> Option<Self> {
-        if !valid_root(root) || fs::canonicalize(root).ok()? != root {
-            return None;
-        }
-        let path = root.join(".wordcache");
+        let path = standard_cache(root).ok()?;
         directory(&path, false).ok()?;
         Some(Self(path))
     }
@@ -95,6 +99,11 @@ impl ProofSource {
         let path = record_path(&self.0, DOMAIN_PROOF, key, false).ok()?;
         read_path(path, DOMAIN_PROOF, key, dependencies)
     }
+}
+
+pub fn seed_proof(root: &Path, key: &str, dependencies: &[u8], payload: &[u8]) -> io::Result<()> {
+    let path = record_path(&standard_cache(root)?, DOMAIN_PROOF, key, true)?;
+    write_path(path, DOMAIN_PROOF, key, dependencies, [0; 3], payload)
 }
 
 #[cfg(unix)]
@@ -222,6 +231,17 @@ pub fn write(
     payload: &[u8],
 ) -> io::Result<()> {
     let path = location(root, domain, key, true)?;
+    write_path(path, domain, key, dependencies, counts, payload)
+}
+
+fn write_path(
+    path: PathBuf,
+    domain: &str,
+    key: &str,
+    dependencies: &[u8],
+    counts: [usize; 3],
+    payload: &[u8],
+) -> io::Result<()> {
     let mut bytes = header(domain, key, dependencies);
     if !counts_valid(domain, counts) || payload.len() > LIMIT - bytes.len() - 64 {
         return Err(io::ErrorKind::InvalidInput.into());

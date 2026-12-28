@@ -67,7 +67,7 @@ fn index_parts(seg: &str) -> Option<(&str, &str)> {
     seg.strip_prefix('[')?.strip_suffix(']')?.rsplit_once('|')
 }
 
-fn may_match(a: &str, b: &str) -> bool {
+pub(crate) fn may_match(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -354,26 +354,72 @@ pub(crate) fn embed(dst: &mut Paths, rel: &str, src: &Paths) {
     }
 }
 
+pub(crate) fn slice_paths(paths: &Paths, rel: &str) -> Paths {
+    if rel.is_empty() {
+        return paths.clone();
+    }
+    let want = segments(rel);
+    let mut out = Paths::new();
+    for (k, slot) in paths {
+        let have = segments(k);
+        let n = have.len().min(want.len());
+        if !have[..n]
+            .iter()
+            .zip(&want[..n])
+            .all(|(a, b)| may_match(a, b))
+        {
+            continue;
+        }
+        if have.len() >= want.len() {
+            let rest: String = have[n..].concat();
+            join_slot(out.entry(rest).or_default(), slot);
+        } else {
+            join_slot(out.entry(String::new()).or_default(), slot);
+        }
+    }
+    out
+}
+
+pub(crate) fn widen(dst: &mut Paths, extra: &Slot) {
+    if extra.is_empty() {
+        return;
+    }
+    for slot in dst.values_mut() {
+        join_slot(slot, extra);
+    }
+    join_slot(dst.entry(String::new()).or_default(), extra);
+}
+
 pub(crate) fn write(dst: &mut Paths, rel: &str, src: &Paths, strong: bool) {
     let at = segments(rel);
     if strong && is_exact(rel) {
         dst.retain(|k, _| !segments(k).starts_with(&at));
-        let aliased: Vec<String> = dst
-            .keys()
-            .filter(|k| {
-                let have = segments(k);
-                have.len() == at.len() && have.iter().zip(&at).all(|(a, b)| may_match(a, b))
-            })
-            .cloned()
-            .collect();
-        for k in aliased {
-            embed(dst, &k, src);
-        }
+    }
+    let aliased: BTreeSet<String> = dst
+        .keys()
+        .filter_map(|k| {
+            let have = segments(k);
+            (have.len() >= at.len()
+                && have[..at.len()]
+                    .iter()
+                    .zip(&at)
+                    .all(|(a, b)| may_match(a, b)))
+            .then(|| have[..at.len()].concat())
+        })
+        .collect();
+    for k in aliased {
+        embed(dst, &k, src);
+    }
+    if strong && is_exact(rel) {
         dst.insert(rel.to_string(), Slot::new());
     }
     embed(dst, rel, src);
     if dst.len() > KEY_LIMIT {
+        let merged = flatten(dst);
         dst.clear();
+        if !merged.is_empty() {
+            dst.insert(String::new(), merged);
+        }
     }
 }
 

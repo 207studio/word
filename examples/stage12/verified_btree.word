@@ -1,0 +1,312 @@
+use std_core::*;
+use std_alloc::*;
+
+const MIN_KEY: i64 = -9223372036854775808;
+const MAX_KEY: i64 = 9223372036854775807;
+const EMPTY: i64 = -1;
+
+struct Node {
+    n: i64,
+    first: i64,
+    second: i64,
+    left: i64,
+    middle: i64,
+    right: i64
+}
+model slots: Seq<i64> = seq_push(seq_push(seq_empty(), first), second)
+model links: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(), left), middle), right)
+inv 1 <= n && n <= 2
+inv n == 1 || first < second
+
+ghost fn gap(view node: Node, pos: i64, x: i64) -> bool {
+    ret (pos == 0 && x < node.first) ||
+    (pos == 1 && node.first < x && (node.n == 1 || x < node.second)) ||
+    (pos == 2 && node.n == 2 && node.second < x);
+}
+
+fn locate(view node: Node, x: i64) -> i64
+    ens ret == -1 || gap(node, ret, x)
+    ens -1 <= ret && ret <= node.n
+    ens ret != -1 || node.first == x || (node.n == 2 && node.second == x)
+    ens ret != -1 || (exists i in 0..node.n => seq_get(node.slots, i) == x)
+    ens forall i in 0..ret => seq_get(node.slots, i) < x
+    ens ret == -1 || (forall i in ret..node.n => x < seq_get(node.slots, i))
+{
+    if x < node.first { ret 0; }
+    if x == node.first { ret -1; }
+    if node.n == 1 || x < node.second { ret 1; }
+    if x == node.second { ret -1; }
+    ret 2;
+}
+
+fn single(x: i64, left: i64, right: i64) -> Node
+    ens ret.n == 1 && seq_get(ret.slots, 0) == x
+    ens ret.left == left && ret.middle == right
+{
+    ret Node { n: 1, first: x, second: 0, left: left, middle: right, right: EMPTY };
+}
+
+fn extend(view node: Node, pos: i64, x: i64, right: i64) -> Node
+    req node.n == 1
+    req (pos == 0 && x < node.first) || (pos == 1 && node.first < x)
+    ens ret.n == 2 && ret.first < ret.second
+    ens seq_get(ret.slots, pos) == x
+    ens seq_get(ret.slots, 1 - pos) == seq_get(node.slots, 0)
+    ens ret.left == node.left && seq_get(ret.links, pos + 1) == right
+    ens seq_get(ret.links, 2 - pos) == node.middle
+{
+    if pos == 0 {
+        ret Node { n: 2, first: x, second: node.first, left: node.left, middle: right, right: node.middle };
+    }
+    ret Node { n: 2, first: node.first, second: x, left: node.left, middle: node.middle, right: right };
+}
+
+fn branch(view node: Node, pos: i64) -> i64
+    req 0 <= pos && pos <= node.n
+    ens ret == seq_get(node.links, pos)
+{
+    if pos == 0 { ret node.left; }
+    if pos == 1 { ret node.middle; }
+    ret node.right;
+}
+
+struct Split {
+    left: Node,
+    pivot: i64,
+    right: Node
+}
+model contents: Seq<i64> = seq_push(seq_push(seq_push(seq_empty(), left.first), pivot), right.first)
+model links: Seq<i64> = seq_push(seq_push(seq_push(seq_push(seq_empty(), left.left), left.middle), right.left), right.middle)
+inv left.n == 1 && right.n == 1
+inv left.first < pivot && pivot < right.first
+
+fn split(view node: Node, pos: i64, x: i64, right: i64) -> Split
+    req node.n == 2 && 0 <= pos && pos <= 2
+    req forall i in 0..pos => seq_get(node.slots, i) < x
+    req forall i in pos..2 => x < seq_get(node.slots, i)
+    ens node.first <= ret.pivot && ret.pivot <= node.second
+    ens ret.left.first < ret.pivot && ret.pivot < ret.right.first
+    ens seq_get(ret.contents, pos) == x
+    ens forall i in 0..pos => seq_get(ret.contents, i) == seq_get(node.slots, i)
+    ens forall i in pos..2 => seq_get(ret.contents, i + 1) == seq_get(node.slots, i)
+    ens seq_get(ret.links, pos + 1) == right
+    ens forall i in 0..pos + 1 => seq_get(ret.links, i) == seq_get(node.links, i)
+    ens forall i in pos + 1..3 => seq_get(ret.links, i + 1) == seq_get(node.links, i)
+{
+    let a = node.first;
+    let b = node.second;
+    let l = node.left;
+    let m = node.middle;
+    let r = node.right;
+    if pos == 0 {
+        ret Split { left: single(x, l, right), pivot: a, right: single(b, m, r) };
+    }
+    if pos == 1 {
+        ret Split { left: single(a, l, m), pivot: x, right: single(b, right, r) };
+    }
+    ret Split { left: single(a, l, m), pivot: b, right: single(x, r, right) };
+}
+
+struct Tree {
+    nodes: RawBuf<Node>,
+    root: i64,
+    height: i64
+}
+model size: i64 = nodes.len
+inv 0 <= height && height <= 63
+
+const INVALID: i64 = -2;
+const DUPLICATE: i64 = -1;
+const INSERTED: i64 = 0;
+const PROMOTE: i64 = 1;
+
+struct Change {
+    status: i64,
+    pivot: i64,
+    right: i64
+}
+inv -2 <= status && status <= 1
+
+fn finish(status: i64) -> Change
+    req INVALID <= status && status <= INSERTED
+    ens ret.status == status
+{
+    ret Change { status: status, pivot: 0, right: EMPTY };
+}
+
+struct Interval {
+    lo: i64,
+    hi: i64
+}
+
+fn interval(view node: Node, pos: i64, x: i64, lo: i64, hi: i64) -> Interval
+    req lo <= x && x <= hi && gap(node, pos, x)
+    req lo <= node.first && node.first <= hi && (node.n == 1 || node.second <= hi)
+    ens lo <= ret.lo && ret.lo <= x && x <= ret.hi && ret.hi <= hi
+    ens pos != 0 || ret.hi < node.first
+    ens pos != 1 || (node.first < ret.lo && (node.n == 1 || ret.hi < node.second))
+    ens pos != 2 || node.second < ret.lo
+{
+    if pos == 0 { ret Interval { lo: lo, hi: node.first - 1 }; }
+    if pos == 2 { ret Interval { lo: node.second + 1, hi: hi }; }
+    if node.n == 1 { ret Interval { lo: node.first + 1, hi: hi }; }
+    ret Interval { lo: node.first + 1, hi: node.second - 1 };
+}
+
+fn insert_at(inout nodes: RawBuf<Node>, index: i64, height: i64, x: i64, lo: i64, hi: i64) -> Change
+    req height >= 0 && lo <= x && x <= hi
+    ens nodes.len >= old(nodes.len)
+    ens ret.status != PROMOTE || (lo <= ret.pivot && ret.pivot <= hi)
+    ens ret.status != PROMOTE || ret.right < nodes.len
+    ens ret.status != PROMOTE || height == 0 || ret.right >= old(nodes.len)
+    ens ret.status >= INSERTED || nodes.len == old(nodes.len)
+    ens ret.status >= INSERTED || nodes.items == old(nodes.items)
+    dec height
+    eff { mem }
+{
+    if height == 0 {
+        if index != EMPTY { ret finish(INVALID); }
+        ret Change { status: PROMOTE, pivot: x, right: EMPTY };
+    }
+    if index < 0 || index >= nodes.init { ret finish(INVALID); }
+    let node = rawbuf_get(nodes, index);
+    if node.first < lo || node.first > hi || (node.n == 2 && node.second > hi) {
+        ret finish(INVALID);
+    }
+    let pos = locate(node, x);
+    if pos == -1 { ret finish(DUPLICATE); }
+    let bounds = interval(node, pos, x, lo, hi);
+    let change = insert_at(nodes, branch(node, pos), height - 1, x, bounds.lo, bounds.hi);
+    if change.status != PROMOTE { ret change; }
+    let pivot = change.pivot;
+    assert(gap(node, pos, pivot));
+    if node.n == 1 {
+        let grown = extend(node, pos, pivot, change.right);
+        let previous = rawbuf_replace(nodes, index, grown);
+        ret finish(INSERTED);
+    }
+    let parts = split(node, pos, pivot, change.right);
+    let previous = rawbuf_replace(nodes, index, parts.left);
+    let next = nodes.init;
+    rawbuf_push(nodes, parts.right);
+    ret Change { status: PROMOTE, pivot: parts.pivot, right: next };
+}
+
+fn insert(inout tree: Tree, x: i64) -> i64
+    ens INVALID <= ret && ret <= INSERTED
+    ens old(tree.height) <= tree.height && tree.height <= old(tree.height) + 1
+    ens ret == INSERTED || (tree.height == old(tree.height) && tree.root == old(tree.root))
+    ens ret == INSERTED || tree.nodes.items == old(tree.nodes.items)
+    ens tree.size >= old(tree.size)
+    eff { mem }
+{
+    if tree.height == 63 { ret INVALID; }
+    let result = insert_at(tree.nodes, tree.root, tree.height, x, MIN_KEY, MAX_KEY);
+    if result.status != PROMOTE { ret result.status; }
+    let root = single(result.pivot, tree.root, result.right);
+    tree.root = tree.nodes.init;
+    rawbuf_push(tree.nodes, root);
+    tree.height = tree.height + 1;
+    ret INSERTED;
+}
+
+fn lookup(view tree: Tree, x: i64) -> i64
+    ens ret == EMPTY || (0 <= ret && ret < tree.size)
+    ens ret == EMPTY || seq_get(tree.nodes.items, ret).first == x || (seq_get(tree.nodes.items, ret).n == 2 && seq_get(tree.nodes.items, ret).second == x)
+    eff { mem }
+{
+    let index = tree.root;
+    let remaining = tree.height;
+    while remaining > 0
+        inv 0 <= remaining
+        dec remaining
+    {
+        if index < 0 || index >= tree.nodes.init { ret EMPTY; }
+        let node = rawbuf_get(tree.nodes, index);
+        let pos = locate(node, x);
+        if pos == -1 { ret index; }
+        index = branch(node, pos);
+        remaining = remaining - 1;
+    }
+    ret EMPTY;
+}
+
+fn append_key(inout output: RawBuf<i64>, key: i64) -> bool
+    req forall i in 1..output.len => seq_get(output.items, i - 1) < seq_get(output.items, i)
+    ens forall i in 1..output.len => seq_get(output.items, i - 1) < seq_get(output.items, i)
+    ens !ret || output.items == seq_push(old(output.items), key)
+    ens ret || output.items == old(output.items)
+    eff { mem }
+{
+    ghost let prefix: Seq<i64> = seq_view(output);
+    if output.init > 0 && rawbuf_get(output, output.init - 1) >= key { ret false; }
+    rawbuf_push(output, key);
+    assert(seq_len(prefix) + 1 == output.len);
+    assert(forall i in 0..seq_len(prefix) => seq_get(output.items, i) == seq_get(prefix, i));
+    ret true;
+}
+
+fn inorder(view nodes: RawBuf<Node>, index: i64, height: i64, inout output: RawBuf<i64>) -> bool
+    req height >= 0
+    req forall i in 1..output.len => seq_get(output.items, i - 1) < seq_get(output.items, i)
+    ens forall i in 1..output.len => seq_get(output.items, i - 1) < seq_get(output.items, i)
+    ens old(output.len) <= output.len
+    ens forall i in 0..old(output.len) => seq_get(output.items, i) == seq_get(old(output.items), i)
+    dec height
+    eff { mem }
+{
+    if height == 0 { ret index == EMPTY; }
+    if index < 0 || index >= nodes.init { ret false; }
+    let node = rawbuf_get(nodes, index);
+    if !inorder(nodes, node.left, height - 1, output) { ret false; }
+    if !append_key(output, node.first) { ret false; }
+    if !inorder(nodes, node.middle, height - 1, output) { ret false; }
+    if node.n == 1 { ret true; }
+    if !append_key(output, node.second) { ret false; }
+    ret inorder(nodes, node.right, height - 1, output);
+}
+
+fn read_key() -> Option<i64> eff { io } {
+    let line: [u8; 22] = [0; 22];
+    let buf = slice.from_array(line, 0, 22);
+    let n = io.read_line(buf);
+    if n < 2 || n > 21 || slice.load_u8(buf, n - 1) != 10 { ret Option::None; }
+    ret parse_i64(slice.sub(buf, 0, n - 1));
+}
+
+fn exercise(view input: RawBuf<i64>) -> i64 eff { mem, io } {
+    let arena: RawBuf<Node> = rawbuf_new();
+    let tree = Tree { nodes: arena, root: EMPTY, height: 0 };
+    for i in 0..input.init {
+        let key = rawbuf_get(input, i);
+        if lookup(tree, key) != EMPTY { ret 2; }
+        if insert(tree, key) != INSERTED { ret 3; }
+    }
+    for i in 0..input.init {
+        let key = rawbuf_get(input, i);
+        if lookup(tree, key) == EMPTY { ret 4; }
+        if insert(tree, key) != DUPLICATE { ret 5; }
+    }
+    let output: RawBuf<i64> = rawbuf_new();
+    if !inorder(tree.nodes, tree.root, tree.height, output) { ret 6; }
+    if output.init != input.init { ret 7; }
+    for i in 0..output.init {
+        let key = rawbuf_get(output, i);
+        if lookup(tree, key) == EMPTY { ret 8; }
+        io.println(key);
+    }
+    ret 0;
+}
+
+fn main() -> i64 eff { mem, io } {
+    let count = option_unwrap_or(read_key(), -1);
+    if count < 0 || count > 268435456 { ret 1; }
+    let input: RawBuf<i64> = rawbuf_new();
+    for i in 0..count {
+        match read_key() {
+            Option::Some(key) => { rawbuf_push(input, key); }
+            Option::None => { ret 1; }
+        }
+    }
+    ret exercise(input);
+}

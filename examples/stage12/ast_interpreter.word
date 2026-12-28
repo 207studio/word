@@ -1,0 +1,427 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+
+enum Expr {
+    Number(i64),
+    Variable(String, i64),
+    Negate(Box<Expr>, i64),
+    Binary(Op, Box<Expr>, Box<Expr>, i64),
+    Call(String, Vec<Expr>, i64)
+}
+
+fn pretty(view e: Expr, inout out: String)
+    dec e
+    eff { mem }
+{
+    match e {
+        .Number(n) => { out.push_i64(n); }
+        .Variable(name, _) => { out.push_str(name.as_slice()); }
+        .Negate(inner, _) => {
+            out.push_str("-");
+            pretty(box_at(inner), out);
+        }
+        .Binary(op, left, right, _) => {
+            out.push_str("(");
+            pretty(box_at(left), out);
+            match op {
+                .Add => { out.push_str(" + "); }
+                .Subtract => { out.push_str(" - "); }
+                .Multiply => { out.push_str(" * "); }
+                .Divide => { out.push_str(" / "); }
+            }
+            pretty(box_at(right), out);
+            out.push_str(")");
+        }
+        .Call(name, args, _) => {
+            out.push_str(name.as_slice());
+            out.push_str("(");
+            for i in 0..args.len() {
+                if i > 0 { out.push_str(", "); }
+                pretty(args[i], out);
+            }
+            out.push_str(")");
+        }
+    }
+}
+
+struct Fault {
+    offset: i64,
+    reason: String
+}
+
+fn fault(offset: i64, view reason: Slice<u8>) -> Fault eff { mem } {
+    ret Fault { offset: offset, reason: string_from_str(reason) };
+}
+
+enum Kind {
+    Number(i64),
+    Name,
+    Let,
+    Symbol(i64),
+    End
+}
+
+struct Token {
+    offset: i64,
+    stop: i64,
+    kind: Kind
+}
+
+fn token(start: i64, stop: i64, own kind: Kind) -> Token {
+    ret Token { offset: start, stop: stop, kind: kind };
+}
+
+fn scan(view src: Slice<u8>, start: i64) -> Result<Token, Fault> eff { mem } {
+    let n = slice.len(src);
+    if start < 0 || start > n { ret .Err(fault(start, "invalid cursor")); }
+    let i = start;
+    while i < n {
+        let b = slice.load_u8(src, i);
+        if !is_ascii_space(b) { break; }
+        i = i + 1;
+    }
+    if i >= n { ret .Ok(token(n, n, .End)); }
+    let first = slice.load_u8(src, i);
+    let stop = i + 1;
+    if is_ascii_digit(first) {
+        while stop < n {
+            if !is_ascii_digit(slice.load_u8(src, stop)) { break; }
+            stop = stop + 1;
+        }
+        match parse_i64(slice.sub(src, i, stop)) {
+            .Some(value) => { ret .Ok(token(i, stop, .Number(value))); }
+            .None => { ret .Err(fault(i, "integer overflow")); }
+        }
+    }
+    if is_ascii_alpha(first) || first == 95 {
+        while stop < n {
+            let c = slice.load_u8(src, stop);
+            if !is_ascii_alnum(c) && c != 95 { break; }
+            stop = stop + 1;
+        }
+        if bytes_eq(slice.sub(src, i, stop), "let") { ret .Ok(token(i, stop, .Let)); }
+        ret .Ok(token(i, stop, .Name));
+    }
+    let code = first as i64;
+    let valid = match code {
+        40..=45 => true,
+        47 => true,
+        59 => true,
+        61 => true,
+        _ => false
+    };
+    if !valid { ret .Err(fault(i, "invalid character")); }
+    ret .Ok(token(i, stop, .Symbol(code)));
+}
+
+fn advance(view src: Slice<u8>, inout look: Token) -> Result<Token, Fault> eff { mem } {
+    let next = scan(src, look.stop)?;
+    ret .Ok(replace(look, next));
+}
+
+fn identifier(view src: Slice<u8>, t: Token) -> Result<String, Fault> eff { mem } {
+    let start = t.offset;
+    let stop = t.stop;
+    if start < 0 || stop <= start || stop > slice.len(src) { ret .Err(fault(start, "invalid name")); }
+    ret .Ok(string_from_str(slice.sub(src, start, stop)));
+}
+
+fn symbol(view look: Token) -> i64 {
+    ret match look.kind { .Symbol(code) => code, _ => -1 };
+}
+
+enum Op {
+    Add,
+    Subtract,
+    Multiply,
+    Divide
+}
+
+fn infix(view look: Token) -> Option<Op> {
+    match look {
+        Token { kind: Kind::Symbol(c), .. } if c == 43 => { ret .Some(.Add); }
+        Token { kind: Kind::Symbol(c), .. } if c == 45 => { ret .Some(.Subtract); }
+        Token { kind: Kind::Symbol(c), .. } if c == 42 => { ret .Some(.Multiply); }
+        Token { kind: Kind::Symbol(c), .. } if c == 47 => { ret .Some(.Divide); }
+        _ => { ret .None; }
+    }
+}
+
+const MAX_DEPTH: i64 = 64;
+const MAX_ARGS: i64 = 1024;
+const MAX_BINDINGS: i64 = 512;
+
+struct Parsed {
+    tree: Expr,
+    height: i64
+}
+
+fn expression(view src: Slice<u8>, inout look: Token, level: i64{1..=3}, depth: i64) -> Result<Parsed, Fault>
+    req depth >= 0 && depth <= MAX_DEPTH
+    dec depth * 4 + 4 - level
+    eff { mem }
+{
+    if depth == 0 { ret .Err(fault(look.offset, "depth limit")); }
+    let lhs = primary(src, look, depth)?;
+    let remaining = MAX_DEPTH;
+    while let .Some(op) = infix(look)
+        inv remaining >= 0
+        dec remaining
+    {
+        let next: i64{2..=3} = match op { .Add => 2, .Subtract => 2, _ => 3 };
+        if next <= level { break; }
+        if remaining == 0 || lhs.height >= MAX_DEPTH { ret .Err(fault(look.offset, "depth limit")); }
+        remaining = remaining - 1;
+        let sign = advance(src, look)?;
+        let rhs = expression(src, look, next, depth)?;
+        let height = max(lhs.height, rhs.height);
+        if height < 0 || height >= MAX_DEPTH { ret .Err(fault(sign.offset, "depth limit")); }
+        let node = Expr::Binary(op, box_new(lhs.tree), box_new(rhs.tree), sign.offset);
+        lhs = Parsed { tree: node, height: height + 1 };
+    }
+    ret .Ok(lhs);
+}
+
+fn primary(view src: Slice<u8>, inout look: Token, depth: i64) -> Result<Parsed, Fault>
+    req depth > 0 && depth <= MAX_DEPTH
+    dec depth * 4
+    eff { mem }
+{
+    let t = advance(src, look)?;
+    let pos = t.offset;
+    match t.kind {
+        .Number(value) => { ret .Ok(Parsed { tree: Expr::Number(value), height: 1 }); }
+        .Symbol(c) if c == 45 => {
+            let inner = expression(src, look, 3, depth - 1)?;
+            let h = inner.height;
+            if h < 0 || h >= MAX_DEPTH { ret .Err(fault(pos, "depth limit")); }
+            ret .Ok(Parsed { tree: Expr::Negate(box_new(inner.tree), pos), height: h + 1 });
+        }
+        .Symbol(c) if c == 40 => {
+            let group = expression(src, look, 1, depth - 1)?;
+            if symbol(look) != 41 { ret .Err(fault(look.offset, "expected ')'")); }
+            advance(src, look)?;
+            ret .Ok(group);
+        }
+        .Name => {
+            let name = identifier(src, t)?;
+            if symbol(look) != 40 {
+                ret .Ok(Parsed { tree: Expr::Variable(name, pos), height: 1 });
+            }
+            advance(src, look)?;
+            let args: Vec<Expr> = vec_new();
+            let tallest: i64{0..64} = 0;
+            if symbol(look) != 41 {
+                for i in 0..MAX_ARGS {
+                    let arg = expression(src, look, 1, depth - 1)?;
+                    let h = arg.height;
+                    if h >= MAX_DEPTH { ret .Err(fault(pos, "depth limit")); }
+                    if h > tallest { tallest = h; }
+                    args.push(arg.tree);
+                    if symbol(look) != 44 { break; }
+                    if i == MAX_ARGS - 1 { ret .Err(fault(look.offset, "argument limit")); }
+                    advance(src, look)?;
+                }
+            }
+            if symbol(look) != 41 { ret .Err(fault(look.offset, "expected ')'")); }
+            advance(src, look)?;
+            ret .Ok(Parsed { tree: Expr::Call(name, args, pos), height: tallest + 1 });
+        }
+        _ => { ret .Err(fault(pos, "expected expression")); }
+    }
+}
+struct Builtin {
+    name: String,
+    combine: fn(i64, i64) -> Option<i64>
+}
+
+struct Environment {
+    values: HashMap<String, i64>,
+    builtins: Vec<Builtin>
+}
+
+fn lesser(a: i64, b: i64) -> Option<i64> {
+    ret .Some(min(a, b));
+}
+
+fn greater(a: i64, b: i64) -> Option<i64> {
+    ret .Some(max(a, b));
+}
+
+fn environment() -> Environment eff { mem } {
+    let table: Vec<Builtin> = vec_new();
+    table.push(Builtin { name: string_from_str("min"), combine: lesser });
+    table.push(Builtin { name: string_from_str("max"), combine: greater });
+    table.push(Builtin { name: string_from_str("sum"), combine: checked_add_i64 });
+    table.push(Builtin { name: string_from_str("prod"), combine: checked_mul_i64 });
+    ret Environment { values: map_new::<String, i64>(), builtins: table };
+}
+
+fn checked(own value: Option<i64>, pos: i64) -> Result<i64, Fault> eff { mem } {
+    match value {
+        .Some(n) => { ret .Ok(n); }
+        .None => { ret .Err(fault(pos, "integer overflow")); }
+    }
+}
+
+fn binary(op: Op, a: i64, b: i64, pos: i64) -> Result<i64, Fault> eff { mem } {
+    match op {
+        .Add => { ret checked(checked_add_i64(a, b), pos); }
+        .Subtract => { ret checked(checked_sub_i64(a, b), pos); }
+        .Multiply => { ret checked(checked_mul_i64(a, b), pos); }
+        .Divide => {
+            if b == 0 { ret .Err(fault(pos, "division by zero")); }
+            if b == -1 && a == -9223372036854775808 { ret .Err(fault(pos, "integer overflow")); }
+            ret .Ok(a / b);
+        }
+    }
+}
+
+fn lookup(view env: Environment, view name: String, pos: i64) -> Result<fn(i64, i64) -> Option<i64>, Fault> eff { mem } {
+    for entry in env.builtins {
+        if entry.name == name { ret .Ok(entry.combine); }
+    }
+    ret .Err(fault(pos, "unknown function"));
+}
+
+fn combine_checked(view combine: fn(i64, i64) -> Option<i64>, a: i64, b: i64, pos: i64) -> Result<i64, Fault> eff { mem } {
+    ret checked(combine(a, b), pos);
+}
+
+fn eval(view e: Expr, view env: Environment) -> Result<i64, Fault>
+    dec e
+    eff { mem }
+{
+    match e {
+        .Number(n) => { ret .Ok(n); }
+        .Variable(name, pos) => {
+            match env.values.get(name) {
+                .Some(value) => { ret .Ok(value); }
+                .None => { ret .Err(fault(pos, "unknown variable")); }
+            }
+        }
+        .Negate(inner, pos) => {
+            let value = eval(box_at(inner), env)?;
+            ret checked(checked_sub_i64(0, value), pos);
+        }
+        .Binary(op, left, right, pos) => {
+            let a = eval(box_at(left), env)?;
+            let b = eval(box_at(right), env)?;
+            ret binary(op, a, b, pos);
+        }
+        .Call(name, args, pos) => {
+            let combine = lookup(env, name, pos)?;
+            if args.len() == 0 { ret .Err(fault(pos, "expected argument")); }
+            let result = 0;
+            for i in 0..args.len() {
+                let item = eval(args[i], env)?;
+                if i == 0 {
+                    result = item;
+                } else {
+                    result = combine_checked(combine, result, item, pos)?;
+                }
+            }
+            ret .Ok(result);
+        }
+    }
+}
+
+struct Binding {
+    name: String,
+    value: Expr
+}
+
+struct Program {
+    bindings: Vec<Binding>,
+    result: Expr
+}
+
+fn binding(view src: Slice<u8>, inout look: Token) -> Result<Binding, Fault> eff { mem } {
+    advance(src, look)?;
+    let id = advance(src, look)?;
+    match id.kind {
+        .Name => {
+            let name = identifier(src, id)?;
+            if symbol(look) != 61 { ret .Err(fault(look.offset, "expected '='")); }
+            advance(src, look)?;
+            let rhs = expression(src, look, 1, MAX_DEPTH)?;
+            if symbol(look) != 59 { ret .Err(fault(look.offset, "expected ';'")); }
+            advance(src, look)?;
+            ret .Ok(Binding { name: name, value: rhs.tree });
+        }
+        _ => { ret .Err(fault(id.offset, "expected name")); }
+    }
+}
+
+fn parse(view src: Slice<u8>) -> Result<Program, Fault> eff { mem } {
+    let look = scan(src, 0)?;
+    let bindings: Vec<Binding> = vec_new();
+    for i in 0..=MAX_BINDINGS {
+        match look.kind {
+            .Let => {
+                if i == MAX_BINDINGS { ret .Err(fault(look.offset, "binding limit")); }
+                let assignment = binding(src, look)?;
+                bindings.push(assignment);
+            }
+            _ => { break; }
+        }
+    }
+    let root = expression(src, look, 1, MAX_DEPTH)?;
+    match look.kind {
+        .End => {}
+        _ => { ret .Err(fault(look.offset, "trailing token")); }
+    }
+    ret .Ok(Program { bindings: bindings, result: root.tree });
+}
+
+fn interpret(view src: Slice<u8>) -> Result<String, Fault> eff { mem } {
+    let program = parse(src)?;
+    let env = environment();
+    let out = string_new();
+    for entry in program.bindings {
+        let value = eval(entry.value, env)?;
+        out.push_str("let ");
+        out.push_str(entry.name.as_slice());
+        out.push_str(" = ");
+        pretty(entry.value, out);
+        out.push_str("; ");
+        env.values.insert(entry.name.clone(), value);
+    }
+    let result = eval(program.result, env)?;
+    pretty(program.result, out);
+    out.push_str(" => ");
+    out.push_i64(result);
+    ret .Ok(out);
+}
+
+fn run() -> Result<String, Fault> eff { mem, io } {
+    let input: [u8; 16385] = [0; 16385];
+    let used = 0;
+    while used < 16385
+        inv used >= 0
+        dec 16385 - used
+    {
+        let n = io.read(slice.from_array(input, used, 16385 - used));
+        if n < 0 || n > 16385 - used { ret .Err(fault(used, "input error")); }
+        if n == 0 { ret interpret(slice.from_array(input, 0, used)); }
+        used = used + n;
+    }
+    ret .Err(fault(16384, "input limit"));
+}
+
+fn main() -> i64 eff { mem, io } {
+    match run() {
+        .Ok(out) => {
+            io.println(out);
+            ret 0;
+        }
+        .Err(err) => {
+            io.print("error at byte ");
+            io.print(err.offset);
+            io.print(": ");
+            io.println(err.reason);
+            ret 1;
+        }
+    }
+}

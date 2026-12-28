@@ -1109,7 +1109,17 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             Type::Array(..) | Type::NamedArray(..) => {
-                if let Some(array) = self.literal_cells(info) {
+                let array = info
+                    .struct_field_ssas
+                    .get("$cells")
+                    .cloned()
+                    .or_else(|| {
+                        source
+                            .and_then(field_path)
+                            .and_then(|p| self.array_snapshot(st, &p))
+                    })
+                    .or_else(|| self.literal_cells(info));
+                if let Some(array) = array {
                     out.insert(crate::quantified::cells(field), array);
                 }
             }
@@ -1251,6 +1261,14 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                     _ => {
                         let fssa = st.fresh(&format!("{}.{}", ret_var, rel_key));
+                        if matches!(&fty, Type::Array(elem, _) if crate::array_ssa::flat_element(elem))
+                        {
+                            let items = crate::quantified::cells(&rel_key);
+                            let array = crate::quantified::cells(&fssa);
+                            ens_subst.insert(format!("ret.{items}"), LinExpr::var(&array));
+                            ens_subst.insert(format!("v.{items}"), LinExpr::var(&array));
+                            out_field_ssas.insert(items, array);
+                        }
                         self.assume_range_for_type(st, &fty, &fssa);
                         ens_subst.insert(format!("ret.{}", rel_key), LinExpr::var(&fssa));
                         ens_subst.insert(format!("v.{}", rel_key), LinExpr::var(&fssa));

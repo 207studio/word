@@ -26,6 +26,7 @@ impl Parser {
                     tok.span.line, tok.span.col
                 ))
             }
+            TokenKind::Format(text) => self.parse_format(&text, tok.span),
             TokenKind::LParen => self.parse_paren(tok.span),
             TokenKind::LBracket => self.parse_array_lit(tok.span),
             TokenKind::Dot => self.parse_contextual_variant(tok.span),

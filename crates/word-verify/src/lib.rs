@@ -80,7 +80,7 @@ pub use cap::{
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
 pub use options::{ProofOptions, SolverStats};
-pub use termination::has_recursive_calls;
+pub use termination::{has_recursive_calls, recursive_functions};
 pub use unit::UnitScheduler;
 
 use crate::names::{in_source_terms, in_source_witness};

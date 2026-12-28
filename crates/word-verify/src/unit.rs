@@ -17,9 +17,10 @@ impl UnitScheduler for Serial {
 enum Cache<'c> {
     File(Option<&'c ProofCache>),
     Crate(&'c CrateProofCache),
+    Capture(&'c mut BTreeMap<String, ProofBundle>),
 }
 
-use word_hash::record::{digest, Store};
+use word_hash::record::{digest, ProofBundle, Store};
 
 impl Cache<'_> {
     fn store(
@@ -32,6 +33,7 @@ impl Cache<'_> {
         let (root, owner, fallback) = match self {
             Self::File(c) => (c.as_ref()?.record_root(), "", None),
             Self::Crate(c) => (c.record_root()?, c.crate_name(), c.fallback()),
+            Self::Capture(_) => return None,
         };
         let owners: BTreeSet<_> = frozen
             .program
@@ -140,6 +142,7 @@ struct ProofMode {
     options: ProofOptions,
     environment: String,
     store: Option<Store>,
+    capture: bool,
 }
 
 impl Frozen<'_> {
@@ -254,7 +257,14 @@ impl Frozen<'_> {
             let store = source.store.as_ref().filter(|_| group.reusable)?;
             keys.iter()
                 .map(|key| {
-                    let entry = store.get(&key.digest, key.dependencies.as_bytes())?;
+                    let deps = key.dependencies.as_bytes();
+                    let entry = store.get(&key.digest, deps).or_else(|| {
+                        if !source.options.is_default() {
+                            return None;
+                        }
+                        let owner = &key.unit.declaration(self).crate_name;
+                        self.options.libraries.get(owner)?.get(&key.digest, deps)
+                    })?;
                     let plan = self.decode_plan(&source.options, key.unit, &entry.payload)?;
                     Some((entry.counts, plan))
                 })
@@ -272,7 +282,7 @@ impl Frozen<'_> {
                 let hits = lookup(mode, &keys);
                 (keys, hits)
             });
-        let reusable = mode.store.is_some() && group.reusable;
+        let reusable = (mode.store.is_some() || mode.capture) && group.reusable;
         keys.into_iter()
             .enumerate()
             .map(|(i, key)| {
@@ -342,6 +352,15 @@ impl Frozen<'_> {
 }
 
 impl Verifier<'_> {
+    pub fn verify_library(
+        &mut self,
+        bundles: &mut BTreeMap<String, ProofBundle>,
+        scheduler: &impl UnitScheduler,
+    ) -> VerifyReport {
+        self.verify_selected(Cache::Capture(bundles), true, false, scheduler)
+            .1
+    }
+
     pub fn verify_scheduled(
         &mut self,
         cache: Option<&mut ProofCache>,
@@ -404,7 +423,7 @@ impl Verifier<'_> {
 
     fn verify_selected(
         &mut self,
-        cache: Cache<'_>,
+        mut cache: Cache<'_>,
         use_cache: bool,
         modular: bool,
         scheduler: &impl UnitScheduler,
@@ -466,11 +485,14 @@ impl Verifier<'_> {
             Cache::File(_) if !modular => "",
             Cache::File(_) => root,
             Cache::Crate(c) => c.crate_name(),
+            Cache::Capture(_) => root,
         };
         let selection = match (&cache, modular) {
             (_, true) => UnitSelection::Modular(filter),
             (Cache::File(_), _) => UnitSelection::File(root),
             (Cache::Crate(_), _) => UnitSelection::Crate(filter),
+            (Cache::Capture(_), _) if root.is_empty() => UnitSelection::File(root),
+            (Cache::Capture(_), _) => UnitSelection::Crate(root),
         };
         let mut cx = UnitCx::new(&self.frozen);
         cx.diagnostics = self.preparation_diags.clone();
@@ -503,6 +525,7 @@ impl Verifier<'_> {
                 .then(|| cache.store(frozen, &options, modular, units.len()))
                 .flatten(),
             environment: frozen.environment(&options),
+            capture: reusable && matches!(cache, Cache::Capture(_)) && options.is_default(),
             options,
         };
         let strict =
@@ -522,6 +545,14 @@ impl Verifier<'_> {
         for (index, outcome) in outcomes.into_iter().enumerate() {
             assert_eq!(index, outcome.key.order);
             let f = outcome.key.unit.declaration(frozen);
+            if let (Cache::Capture(bundles), Some(plan)) = (&mut cache, &outcome.plan) {
+                bundles.entry(f.crate_name.clone()).or_default().put(
+                    &outcome.key.digest,
+                    outcome.key.dependencies.as_bytes(),
+                    outcome.counts,
+                    plan.as_bytes(),
+                );
+            }
             if let (Some(store), Some(plan)) = (&mut requested.store, &outcome.plan) {
                 store.put(
                     &outcome.key.digest,

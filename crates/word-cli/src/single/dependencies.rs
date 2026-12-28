@@ -1,23 +1,22 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 
 use word_hash::{cap_policy_hash, record, DomainHasher, DOMAIN_PROOF};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::ProofOptions;
+use word_verify::{ProofOptions, Verifier};
 
 use crate::pipeline::generic_templates;
 use crate::scheduler::Scheduler;
 use crate::ws::{verify_with_layers, CrateVerifyResult, ProofLayers};
+use crate::{audit, pipeline, ws};
 
-struct Dependencies<'a> {
-    dir: &'a Path,
-    fallback: Option<&'a record::ProofSource>,
+struct Dependencies {
     inputs: String,
 }
 
-impl<'a> Dependencies<'a> {
-    fn new(ws: &ResolvedWorkspace, names: &[String], cache: &'a ProofLayers) -> Option<Self> {
-        let dir = cache.dir.as_deref()?;
+impl Dependencies {
+    fn new(ws: &ResolvedWorkspace, names: &[String]) -> Option<Self> {
         if names.is_empty() {
             return None;
         }
@@ -26,7 +25,11 @@ impl<'a> Dependencies<'a> {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
             inputs.write_str(name);
+            let root = spec.root_dir.canonicalize().ok()?;
+            inputs.write_bytes(root.as_os_str().as_encoded_bytes());
             inputs.write_str(&unit.crate_abi_hash);
+            inputs.write_str(&cap_policy_hash(ws.graph.model_sources.get(name)));
+            inputs.write_bool(ws.graph.is_kit(name));
             inputs.write_u64(spec.kind as u64);
             inputs.write_str(&cap_policy_hash(spec.allowed_effects.as_ref()));
             inputs.write_str(&cap_policy_hash(Some(&spec.sealed_effects)));
@@ -34,28 +37,38 @@ impl<'a> Dependencies<'a> {
             for dep in &spec.deps {
                 inputs.write_str(dep);
             }
+            let target_entry = spec.target_entries.get(&ws.graph.target);
+            inputs.write_bool(target_entry.is_some());
+            if let Some(entry) = target_entry {
+                inputs.write_bytes(entry.as_os_str().as_encoded_bytes());
+            }
             inputs.write_u64(unit.source_files.len() as u64);
             for (id, path) in &unit.source_files {
+                let path = path.strip_prefix(&spec.root_dir).ok()?;
                 inputs.write_bytes(path.as_os_str().as_encoded_bytes());
                 inputs.write_str(ws.source_map.snapshot(*id)?.text());
             }
         }
         Some(Self {
-            dir,
-            fallback: cache.fallback(names),
             inputs: inputs.finish_hex(),
         })
     }
 
-    fn load(
-        &self,
-        key: &str,
+    fn library(ws: &ResolvedWorkspace, name: &str, target: &str) -> Option<(String, Self)> {
+        let closure = ws.graph.transitive_closure(name).ok()?;
+        let key = record::digest(
+            "WORD_STRICT_LIBRARY_3",
+            &[target.as_bytes(), name.as_bytes()],
+        );
+        Some((key, Self::new(ws, &closure)?))
+    }
+
+    fn decode(
+        record: record::Record,
         ws: &ResolvedWorkspace,
         names: &[String],
         proof: &ProofOptions,
     ) -> Option<Vec<CrateVerifyResult>> {
-        let record = record::read(self.dir, DOMAIN_PROOF, key, self.inputs.as_bytes())
-            .or_else(|| self.fallback?.read(key, self.inputs.as_bytes()))?;
         if record.counts != [0; 3] {
             return None;
         }
@@ -118,11 +131,11 @@ impl<'a> Dependencies<'a> {
         Some(results)
     }
 
-    fn save(&self, key: &str, results: &[CrateVerifyResult], used_z3: bool) {
+    fn encode(results: &[CrateVerifyResult], used_z3: bool) -> Option<Vec<u8>> {
         let mut payload = vec![if used_z3 { b'1' } else { b'0' }, 0];
         for result in results {
             if !result.diagnostics.is_empty() {
-                return;
+                return None;
             }
             for n in [
                 result.functions_verified,
@@ -137,7 +150,7 @@ impl<'a> Dependencies<'a> {
             for set in [&result.instantiated, &result.checked, &result.instances] {
                 for item in set {
                     if item.is_empty() || item.contains('\0') {
-                        return;
+                        return None;
                     }
                     payload.extend(item.as_bytes());
                     payload.push(0);
@@ -145,15 +158,123 @@ impl<'a> Dependencies<'a> {
                 payload.push(0);
             }
         }
-        let _ = record::write(
-            self.dir,
-            DOMAIN_PROOF,
-            key,
-            self.inputs.as_bytes(),
-            [0; 3],
-            &payload,
-        );
+        Some(payload)
     }
+}
+
+pub(crate) fn seeded(
+    ws: &ResolvedWorkspace,
+    name: &String,
+    target: &str,
+    source: &record::ProofSource,
+) -> Option<CrateVerifyResult> {
+    let (key, summary) = Dependencies::library(ws, name, target)?;
+    let record = source.read(&key, summary.inputs.as_bytes())?;
+    Dependencies::decode(
+        record,
+        ws,
+        std::slice::from_ref(name),
+        &ProofOptions::default(),
+    )?
+    .pop()
+}
+
+fn bundle_key(target: &str, name: &str) -> String {
+    record::digest(
+        "WORD_LIBRARY_UNITS_3",
+        &[target.as_bytes(), name.as_bytes()],
+    )
+}
+
+pub(super) fn with_libraries(
+    ws: &ResolvedWorkspace,
+    closure: &[String],
+    target: &str,
+    layers: &ProofLayers,
+    proof: &ProofOptions,
+) -> ProofOptions {
+    let Some((_, deps)) = closure.split_last() else {
+        return proof.clone();
+    };
+    let Some(source) = layers.fallback(deps) else {
+        return proof.clone();
+    };
+    let bundles = deps
+        .iter()
+        .filter_map(|name| {
+            let (_, summary) = Dependencies::library(ws, name, target)?;
+            let bundle = record::ProofBundle::load(
+                source,
+                &bundle_key(target, name),
+                summary.inputs.as_bytes(),
+            )?;
+            Some((name.clone(), bundle))
+        })
+        .collect();
+    proof.clone().with_libraries(bundles)
+}
+
+fn checked_units(
+    ws: &ResolvedWorkspace,
+    target: &str,
+    results: &[CrateVerifyResult],
+    scheduler: &Scheduler,
+) -> io::Result<BTreeMap<String, record::ProofBundle>> {
+    let declarations = audit::declarations(ws, results.iter().map(|r| &r.crate_name));
+    let mut policy = audit::workspace_policy(ws, ws::collect_all_budgets(ws));
+    let program = pipeline::elaborate_checked(&declarations, &policy).map_err(io::Error::other)?;
+    let mut bundles = BTreeMap::new();
+    for linked in [true, false] {
+        let mut context = BTreeMap::new();
+        if !linked {
+            policy.crate_name = "root".to_string();
+            context.extend(
+                results
+                    .iter()
+                    .map(|r| (r.crate_name.clone(), r.abi_hash.clone())),
+            );
+        }
+        let mut verifier = Verifier::new_for_target(&program, target)
+            .with_sourcemap(&ws.source_map)
+            .with_cap_policy(policy.clone())
+            .with_dep_abi_hashes(context);
+        let report = verifier.verify_library(&mut bundles, scheduler);
+        if let Some(d) = report.diagnostics.first() {
+            return Err(io::Error::other(format!(
+                "{} in {}: {}",
+                d.code, d.function, d.message
+            )));
+        }
+        pipeline::validate_hir(&program, verifier.hir(), verifier.hir_fallbacks())
+            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    }
+    Ok(bundles)
+}
+
+pub(crate) fn seed(
+    root: &Path,
+    ws: &ResolvedWorkspace,
+    target: &str,
+    results: &[CrateVerifyResult],
+    scheduler: &Scheduler,
+) -> io::Result<()> {
+    let mut bundles = checked_units(ws, target, results, scheduler)?;
+    for result in results {
+        let (key, summary) = Dependencies::library(ws, &result.crate_name, target)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let payload = Dependencies::encode(std::slice::from_ref(result), false)
+            .filter(|_| result.runtime_checks == 0)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        record::seed_proof(root, &key, summary.inputs.as_bytes(), &payload)?;
+        if let Some(bundle) = bundles.get_mut(&result.crate_name) {
+            bundle.seed(
+                root,
+                &bundle_key(target, &result.crate_name),
+                summary.inputs.as_bytes(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn verify(
@@ -168,7 +289,10 @@ pub(super) fn verify(
     let Some((root, deps)) = closure.split_last().filter(|(name, _)| *name == "root") else {
         return check(closure);
     };
-    let Some(summary) = Dependencies::new(ws, deps, cache) else {
+    let Some(dir) = cache.dir.as_deref() else {
+        return check(closure);
+    };
+    let Some(summary) = Dependencies::new(ws, deps) else {
         return check(closure);
     };
     let key = |proof: &ProofOptions| {
@@ -183,10 +307,16 @@ pub(super) fn verify(
         }
         Some(scope.finish_hex())
     };
+    let inputs = summary.inputs.as_bytes();
+    let load = |key: &str, proof: &ProofOptions| {
+        let record = record::read(dir, DOMAIN_PROOF, key, inputs)
+            .or_else(|| cache.fallback(deps)?.read(key, inputs))?;
+        Dependencies::decode(record, ws, deps, proof)
+    };
     let proof = &scheduler.proof;
     let strict = ProofOptions::default();
     let cached = (!proof.is_default())
-        .then(|| summary.load(&key(&strict)?, ws, deps, &strict))
+        .then(|| load(&key(&strict)?, &strict))
         .flatten();
     let mut results = if let Some(results) = cached {
         results
@@ -194,11 +324,13 @@ pub(super) fn verify(
         let Some(key) = key(proof) else {
             return check(closure);
         };
-        if let Some(results) = summary.load(&key, ws, deps, proof) {
+        if let Some(results) = load(&key, proof) {
             results
         } else {
             let results = check(deps)?;
-            summary.save(&key, &results, proof.used_z3());
+            if let Some(payload) = Dependencies::encode(&results, proof.used_z3()) {
+                let _ = record::write(dir, DOMAIN_PROOF, &key, inputs, [0; 3], &payload);
+            }
             results
         }
     };

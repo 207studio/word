@@ -1,0 +1,89 @@
+use std_core::*;
+use std_alloc::*;
+
+struct Episode {
+    minutes: i64,
+    preview: bool
+}
+
+struct Queue {
+    episode: Episode,
+    next: Option<Box<Queue>>
+}
+
+opaque struct Window {
+    left: i64
+}
+    inv 0 <= left && left <= 1440
+
+struct Playback {
+    duration: fn(i64) -> i64,
+    previews: bool
+}
+
+fn normal(minutes: i64) -> i64 {
+    ret minutes;
+}
+
+fn fast(minutes: i64) -> i64 {
+    if minutes <= 0 { ret 0; }
+    ret 1 + (minutes - 1) / 2;
+}
+
+ghost fn fits(left: i64, cost: i64) -> bool {
+    ret cost > 0 && cost <= left;
+}
+
+fn reserve(view window: Window, cost: i64) -> i64
+    ens 0 <= ret && ret <= window.left
+    ens !fits(window.left, cost) || ret == window.left - cost
+    ens fits(window.left, cost) || ret == window.left
+{
+    if cost <= 0 || cost > window.left { ret window.left; }
+    ret window.left - cost;
+}
+
+fn schedule(view episode: Episode, view window: Window, view mode: Playback) -> i64
+    ens 0 <= ret && ret <= window.left
+{
+    let Episode { minutes, preview } = episode;
+    if preview && !mode.previews { ret window.left; }
+    ret reserve(window, mode.duration(minutes));
+}
+
+fn remaining(view queue: Option<Box<Queue>>, window: Window, mode: Playback) -> i64
+    ens 0 <= ret && ret <= window.left
+    dec queue
+    eff { mem }
+{
+    match queue {
+        Option::None => { ret window.left; }
+        Option::Some(entry) => {
+            let view item = box_at(entry);
+            let left = schedule(item.episode, window, mode);
+            ret remaining(item.next, Window { left: left }, mode);
+        }
+    }
+}
+
+fn enqueue(minutes: i64, preview: bool, own tail: Option<Box<Queue>>) -> Option<Box<Queue>>
+    eff { mem }
+{
+    let episode = Episode { minutes: minutes, preview: preview };
+    ret Option::Some(box_new(Queue { episode: episode, next: tail }));
+}
+
+fn main() -> i64 eff { mem } {
+    let end = enqueue(9, false, .None);
+    let long = enqueue(54, false, end);
+    let sample = enqueue(5, true, long);
+    let queue = enqueue(17, false, sample);
+    let all = Playback { duration: normal, previews: true };
+    let quick = Playback { duration: fast, previews: false };
+    if remaining(queue, Window { left: 31 }, all) != 0 { ret 1; }
+    if remaining(queue, Window { left: 30 }, all) != 8 { ret 2; }
+    if remaining(queue, Window { left: 31 }, quick) != 17 { ret 3; }
+    if remaining(queue, Window { left: 42 }, quick) != 1 { ret 4; }
+    if remaining(queue, Window { left: 0 }, all) != 0 { ret 5; }
+    ret 0;
+}

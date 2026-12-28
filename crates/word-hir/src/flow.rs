@@ -1008,6 +1008,50 @@ impl<'a> Scan<'a> {
         true
     }
 
+    fn place_target(&self, target: &Expr) -> Option<(String, String, bool)> {
+        let mut steps = Vec::new();
+        let mut cur = target;
+        let root = loop {
+            match &cur.kind {
+                ExprKind::Var(v) => break v.as_str(),
+                ExprKind::FieldAccess(base, field) => {
+                    steps.push(Some(field.as_str()));
+                    cur = base;
+                }
+                ExprKind::Index(base, _) => {
+                    steps.push(None);
+                    cur = base;
+                }
+                _ => return None,
+            }
+        };
+        let mut ty = self.var(root)?.ty.clone();
+        let mut rel = String::new();
+        let mut indexed = false;
+        let mut through = false;
+        for step in steps.into_iter().rev() {
+            match step {
+                Some(field) => {
+                    if !indexed {
+                        rel = prefixed(&rel, field);
+                    }
+                    ty = ty.and_then(|t| self.types.field_ty(&t, field, self.crate_name));
+                }
+                None => {
+                    indexed = true;
+                    through |= !matches!(ty, Some(Type::Array(..) | Type::NamedArray(..)));
+                    ty = match ty {
+                        Some(Type::Array(e, _) | Type::NamedArray(e, _) | Type::Slice(e)) => {
+                            Some(*e)
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+        Some((root.to_string(), rel, through))
+    }
+
     fn write(&mut self, name: &str, rel: &str, value: &'a Expr) {
         let root_param = self.var(name).and_then(|v| v.param);
         if let Some(var) = self.var_mut(name) {
@@ -1210,20 +1254,22 @@ impl<'a> Scan<'a> {
             StmtKind::PlaceAssign { target, value } => {
                 let place = self.eval(target);
                 let val = self.consume(value);
-                let Some(name) = crate::summary::root_var(target) else {
+                let Some((name, rel, through)) = self.place_target(target) else {
                     return;
                 };
-                let Some(var) = self.var(name) else { return };
+                let Some(var) = self.var(&name) else { return };
                 let root = var.param;
                 let old = place.all();
-                if var.drops_on_write && self.overwrite_free(&old, place.ty.as_ref(), root, "") {
+                if var.drops_on_write && self.overwrite_free(&old, place.ty.as_ref(), root, &rel) {
                     self.facts
                         .unreplaced
-                        .extend(root.filter(|&pi| carries(&val.prov, pi, "")));
+                        .extend(root.filter(|&pi| carries(&val.prov, pi, &rel)));
                 }
                 let set = blur(&val.all());
-                self.store(name, &set);
-                self.mem_store(&old, None, &set);
+                self.store(&prefixed(&name, &rel), &set);
+                if through {
+                    self.mem_store(&old, None, &set);
+                }
             }
             StmtKind::IndexAssign {
                 array,
@@ -1553,6 +1599,15 @@ impl<'a> Scan<'a> {
             },
             ExprKind::FieldAccess(base, field) => {
                 let mut b = self.eval(base);
+                if field == "len"
+                    && matches!(
+                        b.ty,
+                        Some(Type::Slice(_) | Type::Array(..) | Type::NamedArray(..))
+                    )
+                {
+                    self.discard_temp(&b);
+                    return Val::scalar(Type::I64);
+                }
                 let ty =
                     b.ty.as_ref()
                         .and_then(|t| self.types.field_ty(t, field, self.crate_name));

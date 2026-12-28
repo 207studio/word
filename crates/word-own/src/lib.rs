@@ -12,6 +12,7 @@ mod fields;
 mod liveness;
 pub use fields::DropPart;
 mod loans;
+mod slices;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
 
 const DEPTH_LIMIT: usize = 24;
@@ -171,6 +172,7 @@ pub struct TypeTable<'a> {
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
     sigs: HashMap<String, Sig<'a>>,
+    slice_sources: slices::SliceSources,
     iface_tps: HashMap<String, Vec<String>>,
     consts: HashMap<String, Type>,
     memo: [Mutex<HashMap<String, HashMap<Type, Memo>>>; 4],
@@ -184,6 +186,7 @@ impl<'a> TypeTable<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             sigs: HashMap::new(),
+            slice_sources: slices::SliceSources::new(p),
             iface_tps: HashMap::new(),
             consts: HashMap::new(),
             memo: Default::default(),
@@ -452,6 +455,7 @@ struct Var {
     borrow: bool,
     derived: bool,
     outlives: bool,
+    incoming_slice: bool,
     live: bool,
     moved: bool,
     fields: fields::FieldState,
@@ -513,6 +517,7 @@ fn merge_scopes(into: &mut Scopes, other: &Scopes) {
             x.live |= y.live;
             x.moved |= y.moved;
             x.derived |= y.derived;
+            x.incoming_slice &= y.incoming_slice;
             x.lifetime
                 .retained
                 .extend(y.lifetime.retained.iter().cloned());
@@ -735,6 +740,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             loans: Vec::new(),
             binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
+            incoming_slice: is_param && view && matches!(ty, Some(Type::Slice(_))),
             ty,
             view,
             inout,
@@ -1397,10 +1403,15 @@ impl<'t, 'a> Pass<'t, 'a> {
             Some(s) => subst_ty_own(sig.ret_ty, s),
             None => sig.ret_ty.clone(),
         };
-        let derived =
-            (any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret)))
-                || self.slice_loan(e).is_some()
-                || self.view_struct(Some(&ret));
+        let derived = match &ret {
+            Type::Slice(_) => {
+                (any_from_drop || self.slice_loan(e).is_some()) && !self.incoming_slice(e)
+            }
+            _ => {
+                (any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret)))
+                    || self.view_struct(Some(&ret))
+            }
+        };
         Val {
             ty: Some(ret),
             from_drop: derived,
@@ -1882,11 +1893,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.check_unpack(b, payload.as_ref(), &scrutinee.span);
                 let mut loans = Vec::new();
-                if inout || match_view {
+                if inout || match_view || derived {
                     self.origins(scrutinee, inout, &mut loans);
                 }
                 self.declare(self.index.at(&arm_path), b, payload, own, false, derived);
-                self.attach_loans(loans);
+                self.attach_loans(loans, false);
                 let payload = self.scopes.last_mut().unwrap().last_mut().unwrap();
                 payload.match_access = match_access.clone();
                 payload.lifetime.implicit = inout;
@@ -2023,6 +2034,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                     changed |= held.len() != prior;
                     if back.derived && !before.derived {
                         before.derived = true;
+                        changed = true;
+                    }
+                    if before.incoming_slice && !back.incoming_slice {
+                        before.incoming_slice = false;
                         changed = true;
                     }
                 }
@@ -2186,7 +2201,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 };
                 let mut loans = Vec::new();
                 let slice_loan = self.slice_loan(value);
-                if borrowing || v.derived {
+                if borrowing || v.derived || slice_loan.is_some() {
                     let exclusive = own == Ownership::Inout
                         || !borrowing && slice_loan == Some(Ownership::Inout);
                     self.origins(value, exclusive, &mut loans);
@@ -2212,9 +2227,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 } else {
                     Vec::new()
                 };
+                let incoming_slice =
+                    matches!(ty, Some(Type::Slice(_))) && self.incoming_slice(value);
                 self.declare(self.index.at(path), name, ty, own, false, derived);
                 self.link_sources(parents);
-                self.attach_loans(loans);
+                self.attach_loans(loans, incoming_slice);
                 false
             }
             StmtKind::LetMatch {
@@ -2280,6 +2297,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.scopes[i][j].moved = false;
                 self.scopes[i][j].fields = fields::FieldState::default();
                 self.scopes[i][j].derived = v.derived;
+                self.scopes[i][j].incoming_slice = false;
                 false
             }
             StmtKind::FieldAssign {

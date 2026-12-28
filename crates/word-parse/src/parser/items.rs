@@ -8,9 +8,8 @@ impl Parser {
                 .structs
                 .iter()
                 .any(|s| s.defaults.iter().any(Option::is_some));
-        if self.tokens.iter().any(|t| t.kind == TokenKind::Question) {
-            word_surface::resolve_names_and_defaults(&mut program)?;
-        } else if word_surface::program_has_control_exprs(&program)
+        if self.tokens.iter().any(|t| t.kind == TokenKind::Question)
+            || word_surface::program_has_control_exprs(&program)
             || has_const_defaults
             || !self.tuples.is_empty()
         {

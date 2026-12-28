@@ -18,6 +18,7 @@ impl<'a> UnitCx<'_, 'a> {
             ..
         } = *cx;
         for (info, a) in arg_infos.iter().zip(args) {
+            self.require_numeric(f, info, a);
             if info.ty.as_ref().is_some_and(Type::is_float) {
                 self.type_mismatch(
                     f,

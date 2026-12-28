@@ -25,6 +25,38 @@ fn check_in(dir: &Scratch, args: &[&str], source: &str, expected: i32) -> (Vec<u
 }
 
 #[test]
+fn scalar_dispatch_preserves_structural_descent() {
+    let source = r#"
+use std_core::*;
+use std_alloc::*;
+struct Mode { play: fn(i64) -> i64 }
+struct Queue { value: i64, next: Option<Box<Queue>> }
+fn walk(view q: Option<Box<Queue>>, mode: Mode) -> i64 dec q eff { mem } {
+    match q {
+        .None => { ret 0; }
+        .Some(entry) => {
+            let view item = box_at(entry);
+            let n = mode.play(item.value);
+            ret wrapping_add(n, walk(item.next, mode));
+        }
+    }
+}
+fn double(n: i64) -> i64 { ret wrapping_mul(n, 2); }
+fn main() -> i64 eff { mem } {
+    let q: Option<Box<Queue>> = .Some(box_new(Queue { value: 5, next: .None }));
+    if walk(q, Mode { play: double }) != 10 { ret 1; }
+    ret 0;
+}
+"#;
+    let dir = Scratch::new();
+    let (_, err) = check_in(&dir, &["run", "--interp", "--leak-check"], source, 0);
+    assert!(err.lines().any(|s| s == "live_heap_blocks=0"), "{err}");
+    let same = source.replace("walk(item.next, mode)", "walk(q, mode)");
+    let (_, err) = check_in(&dir, &["verify"], &same, 1);
+    assert!(err.contains("E_RECURSION_DEC_FAIL"), "{err}");
+}
+
+#[test]
 fn owned_field_copies_and_transfers_return_live_strings() {
     let source = r#"
 use std_core::*;
@@ -551,4 +583,53 @@ fn main() -> i64 eff { mem, raw_mem } {
 "#;
     let (_, uaf_err) = check_in(&dir, &["verify"], non_freeing_drop_uaf, 1);
     assert!(uaf_err.contains("E_USE_AFTER_FREE"), "{uaf_err}");
+
+    let nested_slice_alias_header = r#"struct Entry { p: i64 }
+struct Row { entries: [Entry; 4], buf: i64 }
+struct Data { row: Row }
+fn main() -> i64 eff { mem, raw_mem } {
+    let original = mem.alloc(8);
+    let sibling = mem.alloc(8);
+    mem.store_i64(original, 0, 11);
+    mem.store_i64(sibling, 0, 22);
+    let data = Data {
+        row: Row {
+            entries: [Entry { p: 0 }, Entry { p: 0 }, Entry { p: 0 }, Entry { p: 0 }],
+            buf: sibling,
+        },
+    };
+    let window = slice.from_array(data.row.entries, 0, 4);
+    let i = 0;
+"#;
+    let array_write_slice_free_uaf = format!(
+        "{nested_slice_alias_header}    data.row.entries[i] = Entry {{ p: original }};\n    mem.free(window[0].p, 8);\n    let x = mem.load_i64(original, 0);\n    mem.free(sibling, 8);\n    ret x;\n}}\n"
+    );
+    let (_, e4) = check_in(&dir, &["verify"], &array_write_slice_free_uaf, 1);
+    assert!(e4.contains("E_USE_AFTER_FREE"), "{e4}");
+
+    let array_write_slice_free_sibling_ok = format!(
+        "{nested_slice_alias_header}    data.row.entries[i] = Entry {{ p: original }};\n    mem.free(window[0].p, 8);\n    let x = mem.load_i64(data.row.buf, 0);\n    mem.free(sibling, 8);\n    if x != 22 {{ ret 1; }}\n    ret 0;\n}}\n"
+    );
+    check_in(
+        &dir,
+        &["run", "--release"],
+        &array_write_slice_free_sibling_ok,
+        0,
+    );
+
+    let slice_write_array_free_uaf = format!(
+        "{nested_slice_alias_header}    window[i] = Entry {{ p: original }};\n    mem.free(data.row.entries[0].p, 8);\n    let x = mem.load_i64(original, 0);\n    mem.free(sibling, 8);\n    ret x;\n}}\n"
+    );
+    let (_, e4b) = check_in(&dir, &["verify"], &slice_write_array_free_uaf, 1);
+    assert!(e4b.contains("E_USE_AFTER_FREE"), "{e4b}");
+
+    let slice_write_array_free_sibling_ok = format!(
+        "{nested_slice_alias_header}    window[i] = Entry {{ p: original }};\n    mem.free(data.row.entries[0].p, 8);\n    let x = mem.load_i64(data.row.buf, 0);\n    mem.free(sibling, 8);\n    if x != 22 {{ ret 1; }}\n    ret 0;\n}}\n"
+    );
+    check_in(
+        &dir,
+        &["run", "--release"],
+        &slice_write_array_free_sibling_ok,
+        0,
+    );
 }

@@ -1,9 +1,11 @@
 use crate::confirm::Model;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use word_hash::record::ProofBundle;
 use word_smt::bounded::SmtQuery;
 
 mod model;
@@ -18,6 +20,7 @@ pub(crate) enum SolverVerdict {
 pub struct ProofOptions {
     pub runtime_checks: bool,
     z3: Option<Arc<Z3>>,
+    pub(crate) libraries: Arc<BTreeMap<String, ProofBundle>>,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +39,11 @@ pub struct SolverStats {
 }
 
 impl ProofOptions {
+    pub fn with_libraries(mut self, libraries: BTreeMap<String, ProofBundle>) -> Self {
+        self.libraries = Arc::new(libraries);
+        self
+    }
+
     pub fn enable_z3(&mut self) {
         self.z3.get_or_insert_with(Default::default);
     }

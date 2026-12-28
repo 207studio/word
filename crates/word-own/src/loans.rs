@@ -99,6 +99,14 @@ impl Pass<'_, '_> {
             .filter(|p| *p != Ownership::Copy)
     }
 
+    pub(super) fn incoming_slice(&self, e: &Expr) -> bool {
+        self.table
+            .slice_sources
+            .all_sources(&self.crate_name, e, &mut |name| {
+                self.var(name).is_some_and(|v| v.incoming_slice)
+            })
+    }
+
     pub(super) fn origins(&self, e: &Expr, exclusive: bool, out: &mut Vec<Loan>) {
         if let Some(path) = place_path(e) {
             if let Some(root) = self.binding_id(&path[0]) {
@@ -112,7 +120,13 @@ impl Pass<'_, '_> {
         }
         match &e.kind {
             ExprKind::Call { callee, args, .. } => {
-                if let Some(sig) = self.table.sig(&self.crate_name, callee) {
+                if let Some(inputs) = self.table.slice_sources.inputs(&self.crate_name, callee) {
+                    for &i in inputs {
+                        if let Some(arg) = args.get(i) {
+                            self.origins(arg, exclusive, out);
+                        }
+                    }
+                } else if let Some(sig) = self.table.sig(&self.crate_name, callee) {
                     for (p, a) in sig.params.iter().zip(args) {
                         if matches!(p.ownership, Ownership::View | Ownership::Inout)
                             || self.contains_slice(Some(&p.ty))
@@ -122,13 +136,7 @@ impl Pass<'_, '_> {
                     }
                 } else if matches!(
                     callee.as_str(),
-                    "slice.sub"
-                        | "slice.subslice"
-                        | "slice.from_array"
-                        | "slice.from_buf"
-                        | "mem.slice"
-                        | "slice.get"
-                        | PLACE
+                    "slice.from_array" | "slice.from_buf" | "mem.slice" | "slice.get" | PLACE
                 ) {
                     if let Some(a) = args.first() {
                         self.origins(a, exclusive, out)
@@ -149,7 +157,7 @@ impl Pass<'_, '_> {
         }
     }
 
-    pub(super) fn attach_loans(&mut self, loans: Vec<Loan>) {
+    pub(super) fn attach_loans(&mut self, loans: Vec<Loan>, incoming_slice: bool) {
         let outlives = !loans.is_empty()
             && loans.iter().all(|l| {
                 self.scopes
@@ -161,6 +169,7 @@ impl Pass<'_, '_> {
         let var = self.scopes.last_mut().unwrap().last_mut().unwrap();
         var.loans = loans;
         var.outlives = outlives;
+        var.incoming_slice = incoming_slice;
     }
 
     pub(super) fn slice_loan(&self, e: &Expr) -> Option<Ownership> {
@@ -171,7 +180,14 @@ impl Pass<'_, '_> {
         if !matches!(sig.ret_ty, Type::Slice(_)) {
             return None;
         }
-        if sig.params.iter().any(|p| p.ownership == Ownership::Inout) {
+        if self
+            .table
+            .slice_sources
+            .inputs(&self.crate_name, callee)
+            .is_some()
+        {
+            Some(Ownership::View)
+        } else if sig.params.iter().any(|p| p.ownership == Ownership::Inout) {
             Some(Ownership::Inout)
         } else if sig.params.iter().any(|p| p.ownership == Ownership::View) {
             Some(Ownership::View)

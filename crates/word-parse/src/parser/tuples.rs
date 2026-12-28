@@ -406,7 +406,7 @@ impl Parser {
         self.lower_guards(scrutinee, cases, value)
     }
 
-    fn charge_expansion(&mut self, span: Span, size: usize) -> Result<(), String> {
+    pub(super) fn charge_expansion(&mut self, span: Span, size: usize) -> Result<(), String> {
         self.expanded_pattern_tokens = self.expanded_pattern_tokens.saturating_add(size);
         if self.expanded_pattern_tokens > 1 << 16 {
             return Err(self.pattern_error(span, "expanded match patterns exceed size limit"));

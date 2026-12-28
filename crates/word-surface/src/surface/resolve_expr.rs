@@ -157,6 +157,34 @@ impl SurfaceResolver {
         self.resolve_expr(expr, None, fn_ret_ty, env, bounds, crate_name)
     }
 
+    fn infer_empty_option(
+        &self,
+        subject: &mut Expr,
+        fallback: &[MatchArm],
+        expected: Option<&Type>,
+        env: &super::LocalTypes,
+    ) {
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            type_args,
+            ..
+        } = &mut subject.kind
+        else {
+            return;
+        };
+        if variant == "None"
+            && super::strip_qualifier(enum_name) == "Option"
+            && type_args.is_empty()
+        {
+            type_args.extend(
+                expected
+                    .cloned()
+                    .or_else(|| self.infer_arms_ty(None, fallback, env)),
+            );
+        }
+    }
+
     pub(super) fn resolve_expr(
         &self,
         expr: &mut Expr,
@@ -550,8 +578,31 @@ impl SurfaceResolver {
                 )?;
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
+                let coalesce = arms
+                    .first()
+                    .and_then(|arm| arm.binding.as_deref())
+                    .is_some_and(|name| name.starts_with("__coalesce_"));
+                if coalesce {
+                    self.infer_empty_option(scrutinee, &arms[1..], expected, env);
+                }
                 self.resolve_expr(scrutinee, None, fn_ret_ty, env, bounds, crate_name)?;
                 let scr_ty = self.resolve_patterns(scrutinee, arms, env, true)?;
+                let expected = match &scr_ty {
+                    Some(Type::Generic { name, args })
+                        if coalesce
+                            && super::strip_qualifier(name) == "Option"
+                            && args.len() == 1 =>
+                    {
+                        args.first()
+                    }
+                    _ if coalesce => {
+                        return Err(format!(
+                            "line {}:{}: E_TYPE_MISMATCH: left operand of `??` must be Option<T>",
+                            span.line, span.col
+                        ))
+                    }
+                    _ => expected,
+                };
                 for arm in arms {
                     if let Some(pat) = &mut arm.pattern {
                         self.resolve_expr(
