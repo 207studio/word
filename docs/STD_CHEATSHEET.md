@@ -74,8 +74,8 @@ fn main() -> i64 {
 
 **Ghost predicate and test discovery**
 
-Use `ghost fn` in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
-A normal unit return or `i64` zero passes. For implication use `!a || b`. There is no `==>` operator.
+Use `ghost fn` or pure single-expression `fn` helpers in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
+A normal unit return or `i64` zero passes. Implication `a ==> b` works in contracts (desugared to `!a || b`).
 
 ```word
 ghost fn valid(x: i64) -> bool { ret x >= 0 && x < 100; }

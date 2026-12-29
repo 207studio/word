@@ -11,6 +11,7 @@ use word_manifest::manifest::TARGET_NAMES;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
 
+use crate::fix::spec_lock::check_spec_lock_sources;
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_str, json_str_array,
 };
@@ -90,6 +91,41 @@ fn publish_verified(out: &str, content: &str, target: &str) -> Result<Trust, sin
     Ok(checked.trust)
 }
 
+#[derive(Default)]
+struct ContractChanges {
+    all: Vec<String>,
+    strengthened: Vec<String>,
+    weakened: Vec<String>,
+}
+
+impl ContractChanges {
+    fn record(&mut self, agent: &str, key: &str, weakened: bool) {
+        let label = format!("{agent}:{key}");
+        self.all.push(label.clone());
+        if weakened {
+            self.weakened.push(label);
+        } else {
+            self.strengthened.push(label);
+        }
+    }
+
+    fn fields(&self, agent_fmt: bool) -> String {
+        if agent_fmt {
+            let all = json_str_array(self.all.iter().map(String::as_str));
+            format!(
+                r#""contract_breaks": {all}, "contract_changes": {all}, "contract_strengthenings": {}, "contract_weakenings": {}"#,
+                json_str_array(self.strengthened.iter().map(String::as_str)),
+                json_str_array(self.weakened.iter().map(String::as_str)),
+            )
+        } else {
+            format!(
+                "contract_changes={:?} | contract_strengthened={:?} | contract_weakened={:?}",
+                self.all, self.strengthened, self.weakened
+            )
+        }
+    }
+}
+
 pub fn run_parallel_op(
     base_p: &str,
     a_p: &str,
@@ -118,7 +154,7 @@ pub fn run_parallel_op(
     let mut a_changed = Vec::new();
     let mut b_changed = Vec::new();
     let mut conflicts = Vec::new();
-    let mut contract_changes = Vec::new();
+    let mut contracts = ContractChanges::default();
 
     for name in &all_fns {
         let b_ph = base_p_h.get(name);
@@ -130,14 +166,8 @@ pub fn run_parallel_op(
             conflicts.push(name.clone());
         } else if a_mod {
             a_changed.push(name.clone());
-            if a_c.get(name) != base_c.get(name) {
-                contract_changes.push(format!("agent_a:{}", name));
-            }
         } else if b_mod {
             b_changed.push(name.clone());
-            if b_c.get(name) != base_c.get(name) {
-                contract_changes.push(format!("agent_b:{}", name));
-            }
         }
     }
 
@@ -155,22 +185,58 @@ pub fn run_parallel_op(
     let (src_base, src_a, src_b) = (read(base_p), read(a_p), read(b_p));
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
     let decls_base = declarations(&src_base);
-    for (agent, src, changed) in [
-        ("agent_a", &src_a, &mut a_changed),
-        ("agent_b", &src_b, &mut b_changed),
+    for (agent, path, src, hashes, changed) in [
+        ("agent_a", a_p, &src_a, &a_c, &mut a_changed),
+        ("agent_b", b_p, &src_b, &b_c, &mut b_changed),
     ] {
+        let weakened: BTreeSet<_> = check_spec_lock_sources(&src_base, src, path)
+            .unwrap_or_else(|message| {
+                emit_error(
+                    agent_fmt,
+                    "E_PARSE",
+                    None,
+                    Some(path),
+                    None,
+                    None,
+                    None,
+                    &message,
+                    None,
+                );
+                process::exit(2);
+            })
+            .into_iter()
+            .filter(|d| d.code == "E_SPEC_WEAKENED")
+            .map(|d| d.function)
+            .collect();
+        for name in &all_fns {
+            if hashes.get(name) != base_c.get(name) {
+                contracts.record(agent, name, weakened.contains(name));
+            }
+        }
         let decls = declarations(src);
         let keys: BTreeSet<&String> = decls_base.keys().chain(decls.keys()).collect();
         for key in keys {
-            let is_item = key.starts_with("drop:") || key.starts_with("extern:");
-            if is_item && decls_base.get(key) != decls.get(key) && !changed.contains(key) {
-                changed.push(key.clone());
-                if key.starts_with("extern:") {
-                    contract_changes.push(format!("{}:{}", agent, key));
+            let Some((kind, name)) = key.split_once(':') else {
+                continue;
+            };
+            if decls_base.get(key) == decls.get(key) {
+                continue;
+            }
+            let rejected = weakened.contains(name);
+            match kind {
+                "drop" => {}
+                "extern" => contracts.record(agent, key, rejected),
+                "const" | "type" | "struct" | "enum" | "iface" if rejected => {
+                    contracts.record(agent, key, true)
                 }
+                _ => continue,
+            }
+            if !changed.contains(key) {
+                changed.push(key.clone());
             }
         }
     }
+    let contract_fields = contracts.fields(agent_fmt);
 
     for c in &src_merge.conflicts {
         if !conflicts.contains(c) {
@@ -187,13 +253,13 @@ pub fn run_parallel_op(
             );
             if agent_fmt {
                 println!(
-                    "{{\"ok\": false, \"status\": \"conflict\", \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": {}, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the same symbol before merging\"}}",
+                    "{{\"ok\": false, \"status\": \"conflict\", \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": {}, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, {contract_fields}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the same symbol before merging\"}}",
                     json_str(out_file),
                     json_str(&msg),
                     json_str_array(conflicts.iter().map(String::as_str)),
                 );
             } else {
-                eprintln!("[E_MERGE_CONFLICT] {}", msg);
+                eprintln!("[E_MERGE_CONFLICT] {msg} | {contract_fields}");
             }
             process::exit(1);
         }
@@ -210,12 +276,12 @@ pub fn run_parallel_op(
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
                     println!(
-                        "{{\"ok\": false, \"status\": \"merge_verify_failed\", \"diagnostics\": [{}]}}",
+                        "{{\"ok\": false, \"status\": \"merge_verify_failed\", {contract_fields}, \"diagnostics\": [{}]}}",
                         diags.join(", ")
                     );
                 } else {
                     eprintln!(
-                        "MERGE VERIFICATION FAILED ({} error(s)):",
+                        "MERGE VERIFICATION FAILED ({} error(s)) | {contract_fields}:",
                         diagnostics.len()
                     );
                     for d in &diagnostics {
@@ -228,7 +294,7 @@ pub fn run_parallel_op(
     }
 
     let elapsed_us = t0.elapsed().as_micros();
-    let mergeable = conflicts.is_empty() && contract_changes.is_empty();
+    let mergeable = conflicts.is_empty() && contracts.all.is_empty();
     let ok = conflicts.is_empty();
     let merged_written = merged_trust.is_some();
     let status = if merged_written {
@@ -243,7 +309,7 @@ pub fn run_parallel_op(
 
     if agent_fmt {
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, \"contract_breaks\": {}, \"elapsed_us\": {}{}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"elapsed_us\": {}{}}}",
             ok,
             json_str(status),
             mergeable,
@@ -251,7 +317,6 @@ pub fn run_parallel_op(
             json_str_array(a_changed.iter().map(String::as_str)),
             json_str_array(b_changed.iter().map(String::as_str)),
             json_str_array(conflicts.iter().map(String::as_str)),
-            json_str_array(contract_changes.iter().map(String::as_str)),
             elapsed_us,
             merged_trust.map(|t| format!(", {}", t.json_field())).unwrap_or_default()
         );
@@ -260,7 +325,7 @@ pub fn run_parallel_op(
             .and_then(|t| t.qualifier().map(|_| format!(" | {}", t.proven())))
             .unwrap_or_default();
         println!(
-            "PARALLEL {} ({}µs) | safe={} | merged_proven={} | agent_a={:?} | agent_b={:?} | conflicts={:?} | contract_changes={:?}{}",
+            "PARALLEL {} ({}µs) | safe={} | merged_proven={} | agent_a={:?} | agent_b={:?} | conflicts={:?} | {contract_fields}{}",
             if merge_out.is_some() { "MERGE" } else { "CHECK" },
             elapsed_us,
             mergeable,
@@ -268,7 +333,6 @@ pub fn run_parallel_op(
             a_changed,
             b_changed,
             conflicts,
-            contract_changes,
             assumed
         );
     }

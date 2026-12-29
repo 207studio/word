@@ -153,24 +153,68 @@ impl Walk {
     }
 }
 
+fn scan_source(src: &str) -> Result<Scan, String> {
+    if !src.contains("/*") {
+        return Scan::new(src);
+    }
+    let mut masked = src.as_bytes().to_vec();
+    let mut blocks = Vec::new();
+    let mut from = 0;
+    for (start, _) in src.match_indices("/*") {
+        if start < from {
+            continue;
+        }
+        let Ok(prefix) = Scan::new(&src[from..start + 2]) else {
+            continue;
+        };
+        if !prefix
+            .spans
+            .iter()
+            .rev()
+            .nth(1)
+            .is_some_and(|s| from + s.start == start + 1)
+        {
+            continue;
+        }
+        let end = src[start + 2..]
+            .find("*/")
+            .ok_or("unterminated block comment")?
+            + start
+            + 4;
+        for byte in &mut masked[start..end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+        blocks.push(start..end);
+        from = end;
+    }
+    let mut scan = Scan::new(std::str::from_utf8(&masked).unwrap())?;
+    scan.comments.extend(blocks);
+    Ok(scan)
+}
+
 pub fn format_source(src: &str) -> Result<String, String> {
-    let scan = Scan::new(src)?;
-    Parser::new(scan.tokens.clone()).parse_program_syntax()?;
-    let out = layout(src, &scan.pieces());
-    same_content(src, &scan, &out)?;
+    let scan = scan_source(src)?;
+    let out = layout(src, &scan)?;
+    if out != src {
+        let after = scan_source(&out).map_err(|e| format!("internal error [E_FMT_INTERNAL]: the formatted text no longer lexes ({e}); nothing was written"))?;
+        same_content(src, &scan, &out, &after)?;
+        if layout(&out, &after)? != out {
+            return Err(
+                "internal error [E_FMT_INTERNAL]: unstable layout; nothing was written".into(),
+            );
+        }
+    }
     Ok(out)
 }
 
-fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
+fn same_content(src: &str, before: &Scan, out: &str, after: &Scan) -> Result<(), String> {
     let refuse = |detail: String| {
         Err(format!(
             "internal error [E_FMT_INTERNAL]: {}; nothing was written",
             detail
         ))
-    };
-    let after = match Scan::new(out) {
-        Ok(after) => after,
-        Err(e) => return refuse(format!("the formatted text no longer lexes ({})", e)),
     };
     let (old, new) = (before.pieces(), after.pieces());
     let changed = old
@@ -199,109 +243,312 @@ fn same_content(src: &str, before: &Scan, out: &str) -> Result<(), String> {
     ))
 }
 
-fn range_openings(pieces: &[Piece]) -> BTreeSet<usize> {
-    let mut ranges = BTreeSet::new();
-    let mut brace = None;
-    let mut has_bound = false;
-    let mut separator = false;
-    for piece in pieces {
-        match piece {
-            Piece::Token(TokenKind::LBrace, span) => {
-                brace = Some(span.start);
-                has_bound = false;
-                separator = false;
-            }
-            Piece::Token(TokenKind::RBrace, _) => {
-                if let Some(start) = brace.take().filter(|_| separator && has_bound) {
-                    ranges.insert(start);
-                }
-            }
-            Piece::Token(TokenKind::DotDot | TokenKind::DotDotEq, _) if has_bound => {
-                separator = true;
-                has_bound = false;
-            }
-            Piece::Token(
-                TokenKind::Int(_)
-                | TokenKind::IntMinMag
-                | TokenKind::WideMagnitude(_)
-                | TokenKind::Ident(_),
-                _,
-            ) => has_bound = true,
-            Piece::Token(TokenKind::Minus | TokenKind::ColonColon | TokenKind::Dot, _)
-            | Piece::Comment(_) => {}
-            _ => brace = None,
-        }
-    }
-    ranges
+#[derive(Clone, Default)]
+struct Mark {
+    end: usize,
+    ends_node: bool,
+    lines: usize,
+    tight_left: bool,
+    tight_right: bool,
 }
 
-fn layout(src: &str, pieces: &[Piece]) -> String {
-    let ranges = range_openings(pieces);
-    let mut in_range = false;
+fn syntax(scan: &Scan) -> Result<Vec<Mark>, String> {
+    let mut parser = Parser::new(scan.tokens.clone());
+    parser.track_ranges(
+        scan.spans
+            .iter()
+            .map(|s| word_ast::ByteRange {
+                file_id: 0,
+                start: s.start,
+                end: s.end,
+            })
+            .collect(),
+    );
+    parser.parse_program_syntax()?;
+    let mut marks = vec![Mark::default(); scan.tokens.len()];
+    for (key, origin) in parser.origins().unwrap().iter() {
+        let word_ast::Origin::Source(range) = origin else {
+            continue;
+        };
+        let start = scan.spans.partition_point(|s| s.start < range.start);
+        let end = scan.spans.partition_point(|s| s.start < range.end);
+        if start >= end {
+            continue;
+        }
+        if key.lexical_child_path.is_empty() {
+            use TokenKind::*;
+            marks[start].lines = match &scan.tokens[start].kind {
+                Import | Use | Type | Resource => 1,
+                Ident(w) if w == "ghost" => 1,
+                _ => 2,
+            };
+        } else {
+            marks[start].end = marks[start].end.max(end);
+            marks[end - 1].ends_node = true;
+        }
+    }
+    Ok(marks)
+}
+
+fn members(scan: &Scan, marks: &mut [Mark], first: usize, close: usize, expand: bool) {
+    use TokenKind::*;
+    let mut depth = 0;
+    let mut methods = Vec::new();
+    let mut arms = Vec::new();
+    let mut arm = first;
+    for i in first..close {
+        match scan.tokens[i].kind {
+            LBrace | LBracket | LParen => depth += 1,
+            RBrace | RBracket | RParen => depth -= 1,
+            Fn if depth == 0 && scan.tokens[i + 1].kind != LParen => {
+                let mut start = i;
+                if matches!(&scan.tokens[i - 1].kind, Ident(s) if s == "ghost" || s == "lemma") {
+                    start -= 1;
+                }
+                if scan.tokens[start - 1].kind == Pub {
+                    start -= 1;
+                }
+                methods.push(start);
+            }
+            FatArrow if depth == 0 => arms.push(arm),
+            Comma if depth == 0 => arm = i + 1,
+            _ => {}
+        }
+    }
+    let expand = expand || methods.len() > 1;
+    let starts = if methods.is_empty() { arms } else { methods };
+    if expand && !starts.is_empty() {
+        for i in starts {
+            marks[i].lines = 1;
+        }
+        marks[close].lines = 1;
+    }
+}
+
+fn block(src: &str, scan: &Scan, marks: &mut [Mark], open: usize, close: usize) {
+    use TokenKind::*;
+    let tokens = &scan.tokens;
+    let spans = &scan.spans;
+    if close == open + 1 {
+        marks[close].tight_left = src[spans[open].end..spans[close].start].trim().is_empty();
+        return;
+    }
+    let prev = &tokens[open - 1].kind;
+    let first = open + 1;
+    let range = marks[open].end == close + 1;
+    let predicate = matches!(&tokens[first].kind, Ident(name) if name == "v")
+        && matches!(prev, I64 | Bool | Ident(_))
+        && matches!(tokens[open - 2].kind, Eq | Colon);
+    let path = matches!(prev, ColonColon);
+    let effect = matches!(prev, Eff);
+    if range || predicate || path || effect {
+        marks[open].tight_left = !effect;
+        let tight = !effect
+            || (spans[open].start > spans[open - 1].end
+                && spans[open].end == spans[first].start
+                && spans[close - 1].end == spans[close].start);
+        marks[open].tight_right = tight;
+        marks[close].tight_left = tight;
+        return;
+    }
+
+    let compressed =
+        spans[open].end == spans[first].start || spans[close - 1].end == spans[close].start;
+    let multiline = tokens[open].span.line != tokens[close].span.line;
+    let nested = marks[first..close].iter().any(|m| m.lines > 0);
+    let mut statements = Vec::new();
+    let mut next = first;
+    while next < close {
+        let end = marks[next].end;
+        if end <= next || end > close {
+            members(scan, marks, first, close, compressed || nested || multiline);
+            return;
+        }
+        statements.push(next);
+        next = end;
+        while next < close && matches!(tokens[next].kind, Semi) {
+            next += 1;
+        }
+    }
+    if statements.len() == 1 && !compressed && !nested && !multiline {
+        return;
+    }
+    let inline_header = src[spans[open].end..spans[first].start]
+        .trim_start()
+        .starts_with("//");
+    for i in statements {
+        if multiline
+            && i > first
+            && tokens[i - 1].kind == Semi
+            && src[spans[i - 2].clone()].starts_with('\'')
+        {
+            continue;
+        }
+        marks[i].lines = 1;
+    }
+    if !inline_header || compressed || nested {
+        marks[close].lines = 1;
+    }
+}
+
+fn spacing(src: &str, scan: &Scan, marks: &mut [Mark]) {
+    use TokenKind::*;
+    let mut braces = Vec::new();
+    let mut params = false;
+    let spans = &scan.spans;
+    for (i, token) in scan.tokens.iter().enumerate() {
+        let prev = i.checked_sub(1).map(|p| &scan.tokens[p].kind);
+        let next = scan.tokens.get(i + 1).map(|t| &t.kind);
+        let binary = i > 0 && marks[i - 1].ends_node && marks.get(i + 1).is_some_and(|m| m.end > 0);
+        let (left, right) = match &token.kind {
+            LBrace => {
+                braces.push(i);
+                continue;
+            }
+            RBrace => {
+                block(src, scan, marks, braces.pop().unwrap(), i);
+                continue;
+            }
+            Colon | Comma | Semi | RBracket => (true, false),
+            RParen => {
+                let padded_literal = matches!(prev, Some(Str(_)))
+                    && spans[i - 1].end < spans[i].start
+                    && (src[spans[i - 1].clone()].starts_with("\"\"\"")
+                        || src[spans[i - 1].clone()].contains('\n'));
+                (!padded_literal, false)
+            }
+            LParen | LBracket => {
+                let call = matches!(
+                    prev,
+                    Some(Ident(_) | New | RParen | RBracket | Fn | Question)
+                ) || matches!(prev, Some(Gt | Shr)) && marks[i - 1].tight_left;
+                (call, true)
+            }
+            At | ColonColon => (true, true),
+            Dot => (
+                marks[i].end == 0
+                    && matches!(
+                        prev,
+                        Some(Ident(_) | RParen | RBracket | RBrace | Question | Int(_) | Ret)
+                    ),
+                true,
+            ),
+            DotDot | DotDotEq => {
+                let end = marks[i + 1].end;
+                let spaced = token.kind == DotDotEq
+                    && end > i
+                    && scan.tokens[end].kind == LBrace
+                    && scan.tokens[end + 1].kind == RBrace
+                    && spans[i - 1].end < spans[i].start
+                    && spans[i].end < spans[i + 1].start;
+                (!spaced, !spaced)
+            }
+            Lt if !binary => (true, true),
+            Gt | Shr | Ge if !binary => (!matches!(prev, Some(Gt | Shr)), false),
+            Minus if !binary => (false, true),
+            Bang => (false, true),
+            Pipe if params => {
+                params = false;
+                (true, false)
+            }
+            Pipe if !binary
+                && matches!(
+                    prev,
+                    Some(Eq | LParen | LBracket | Comma | Ret | FatArrow | LBrace)
+                )
+                || matches!(prev, Some(Ident(name)) if name == "move") =>
+            {
+                params = true;
+                (false, true)
+            }
+            Question if matches!(next, Some(Question)) && spans[i].end == spans[i + 1].start => {
+                (false, true)
+            }
+            Question => (true, false),
+            _ => continue,
+        };
+        marks[i].tight_left = left;
+        marks[i].tight_right = right;
+    }
+}
+
+fn layout(src: &str, scan: &Scan) -> Result<String, String> {
+    use TokenKind::*;
+    let mut marks = syntax(scan)?;
+    spacing(src, scan, &mut marks);
     let mut out = String::with_capacity(src.len() + 16);
     let mut indent = 0usize;
     let mut match_clause = None;
+    let mut clause = false;
+    let mut pending_match = false;
     let mut end = 0;
-    let mut rest = pieces;
-    while let Some(first) = rest.first() {
-        let breaks = src[end..first.span().start].matches('\n').count();
-        if breaks > 1 && !out.is_empty() {
-            out.push('\n');
-        }
-        let len = 1 + rest
-            .windows(2)
-            .take_while(|pair| !src[pair[0].span().end..pair[1].span().start].contains('\n'))
-            .count();
-        let (line, following) = rest.split_at(len);
-        let is_close = |piece: &&Piece| matches!(piece, Piece::Token(TokenKind::RBrace, _));
-        let clause = matches!(
-            first,
-            Piece::Token(
-                TokenKind::Req | TokenKind::Ens | TokenKind::Dec | TokenKind::Eff,
-                _
-            )
-        ) || (indent > 0 && matches!(first, Piece::Token(TokenKind::Inv, _)));
-        let level = indent.saturating_sub(line.iter().take_while(is_close).count())
-            + usize::from(clause || match_clause.is_some());
-        out.push_str(&"    ".repeat(level));
-        end = first.span().start;
-        let mut pending_match = false;
-        for piece in line {
-            let span = piece.span();
-            if matches!(piece, Piece::Token(TokenKind::LBrace, _)) {
-                in_range = ranges.contains(&span.start);
+    let mut index = 0;
+    let mut tight = false;
+    let mut leading_comment = false;
+    for piece in scan.pieces() {
+        let span = piece.span();
+        let mut lines = src[end..span.start].matches('\n').count().min(2);
+        let mut join = false;
+        let mut next_tight = false;
+        if let Piece::Token(kind, _) = piece {
+            let mark = &marks[index];
+            index += 1;
+            if !leading_comment && index > 1 {
+                lines = lines.max(mark.lines);
             }
-            let spaced = matches!(piece, Piece::Comment(_)) && span.start != first.span().start;
-            if spaced || (!in_range && span.start > end) {
+            if matches!(kind, RBrace)
+                && matches!(scan.tokens[index - 2].kind, LBrace)
+                && scan.spans[index - 2].end == end
+            {
+                lines = 0;
+            }
+            leading_comment = false;
+            join = tight || mark.tight_left;
+            next_tight = mark.tight_right;
+            if matches!(kind, RBrace) {
+                indent = indent.saturating_sub(1);
+            }
+            if lines > 0 {
+                clause = matches!(kind, Req | Ens | Dec | Eff) || indent > 0 && matches!(kind, Inv);
+            }
+            if matches!(kind, Match) && clause {
+                pending_match = true;
+            }
+        } else {
+            if lines > 0 && !leading_comment && index > 0 && marks[index].lines == 2 {
+                lines = 2;
+            }
+            leading_comment |= lines > 0 || index == 0;
+            clause = false;
+        }
+        if !out.is_empty() {
+            if lines > 0 {
+                let level = indent + usize::from(clause || match_clause.is_some());
+                out.push_str(&"\n".repeat(lines));
+                out.push_str(&"    ".repeat(level));
+            } else if !join {
                 out.push(' ');
             }
-            out.push_str(&src[span.clone()]);
-            end = span.end;
-            if matches!(piece, Piece::Token(TokenKind::RBrace, _)) {
-                in_range = false;
-            }
-            match piece {
-                Piece::Token(TokenKind::Match, _) if clause => pending_match = true,
-                Piece::Token(TokenKind::LBrace, _) => {
-                    if pending_match {
-                        match_clause.get_or_insert(indent);
-                        pending_match = false;
-                    }
-                    indent += 1;
-                }
-                Piece::Token(TokenKind::RBrace, _) => {
-                    indent = indent.saturating_sub(1);
-                    if match_clause == Some(indent) {
-                        match_clause = None;
-                    }
-                }
-                _ => {}
-            }
         }
-        out.push('\n');
-        rest = following;
+        out.push_str(&src[span.clone()]);
+        end = span.end;
+        tight = next_tight;
+        match piece {
+            Piece::Token(LBrace, _) => {
+                if pending_match {
+                    match_clause.get_or_insert(indent);
+                    pending_match = false;
+                }
+                indent += 1;
+            }
+            Piece::Token(RBrace, _) if match_clause == Some(indent) => match_clause = None,
+            _ => {}
+        }
     }
-    out
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

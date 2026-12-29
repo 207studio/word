@@ -775,7 +775,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if self
                     .view
                     .sig_named(&st.crate_name, callee)
-                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::I64) =>
+                    .is_some_and(|sig| {
+                        crate::invariant::has_definition(&sig) && sig.ret_ty == Type::I64
+                    }) =>
             {
                 for arg in args {
                     self.proof_arithmetic(arg, st, subst)?;

@@ -841,8 +841,7 @@ fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
         "E_IFACE_LISKOV_ENS",
     );
 
-    assert_rejects(
-        r#"
+    let oracle = r#"
         fn opaque_oracle(x: i64) -> i64 { ret x; }
         pub iface Oracle {
             fn check(view self, x: i64) -> i64
@@ -855,7 +854,10 @@ fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
                 ret 1;
             }
         }
-        "#,
+        "#;
+    assert_rejects(oracle, "E_IFACE_LISKOV_ENS");
+    assert_rejects(
+        &oracle.replace("-> i64 { ret x; }", "-> i64 req x >= 0 { ret x; }"),
         "E_CONTRACT_UNDECIDABLE",
     );
 

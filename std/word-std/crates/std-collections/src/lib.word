@@ -685,13 +685,11 @@ pub fn map_clear<K: Hash + Eq, V>(inout m: HashMap<K, V>)
 }
 
 pub fn map_key_at<K, V>(view m: HashMap<K, V>, i: i64{0..m.len}) -> view K
-    eff { mem }
 {
     ret tablebuf_key(m.table, i);
 }
 
 pub fn map_val_at<K, V>(view m: HashMap<K, V>, i: i64{0..m.len}) -> view V
-    eff { mem }
 {
     ret tablebuf_val(m.table, i);
 }
@@ -2377,13 +2375,11 @@ impl<K, V> HashMap<K, V> {
     }
 
     pub fn key_at(view self, i: i64{0..self.len}) -> view K
-        eff { mem }
     {
         ret map_key_at(self, i);
     }
 
     pub fn val_at(view self, i: i64{0..self.len}) -> view V
-        eff { mem }
     {
         ret map_val_at(self, i);
     }

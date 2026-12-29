@@ -4,6 +4,127 @@ use crate::StructDecls;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use word_ast::ast::*;
 
+pub(crate) type PayloadBounds = BTreeMap<i64, (i128, i128)>;
+
+fn fixed_range(refinement: Option<&Expr>) -> Option<(i128, i128)> {
+    let range = refinement?.range_spec()?;
+    let lo = range.lower.pattern_integer()?;
+    let hi = range
+        .upper
+        .pattern_integer()?
+        .checked_sub(i128::from(!range.upper_closed))?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn payload_interval(e: &Expr) -> Option<(i128, i128)> {
+    if let Some(n) = e.pattern_integer() {
+        return Some((n, n));
+    }
+    match &e.kind {
+        ExprKind::Cast(_, ty) => ty.int_bounds(),
+        ExprKind::BinOp(BinOp::Mod, _, divisor) => {
+            let modulus = divisor.pattern_integer()?.checked_abs()?;
+            (modulus > 0).then_some((1 - modulus, modulus - 1))
+        }
+        ExprKind::BinOp(op, a, b) => {
+            let (lo, hi) = payload_interval(a)?;
+            let (min, max) = payload_interval(b)?;
+            match op {
+                BinOp::Add => Some((lo.checked_add(min)?, hi.checked_add(max)?)),
+                BinOp::Sub => Some((lo.checked_sub(max)?, hi.checked_sub(min)?)),
+                BinOp::Mul => word_verify_logic::integer::product_range((lo, hi), (min, max)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn payload_bounds(
+    f: &FnDecl,
+    hir: &word_hir::HirProgram,
+    enums: &HashMap<String, HashMap<String, EnumVariantDecl>>,
+) -> Option<PayloadBounds> {
+    if !f.effects.is_empty() || f.is_extern_c || f.body.is_empty() {
+        return None;
+    }
+    let name = match &f.ret_ty {
+        Type::Enum(name) | Type::Generic { name, .. } => name,
+        _ => return None,
+    };
+    let variants = enums.get(name)?;
+    let mut bounds = PayloadBounds::new();
+    let mut unknown = BTreeSet::new();
+    let typed = hir.fn_by_name(&f.crate_name, &f.name)?;
+    let nodes = word_hir::HirNodeIndex::for_fn(f, typed).ok()?;
+    if nodes
+        .expressions()
+        .any(|(e, _)| matches!(e.kind, ExprKind::Try(_)))
+    {
+        return None;
+    }
+    let mut ranges = HashMap::new();
+    for (param, formal) in f.params.iter().zip(&typed.params) {
+        if let Some(range) = fixed_range(param.refinement.as_ref()) {
+            ranges.insert(formal.local, range);
+        }
+    }
+    for (stmt, node) in nodes.statements() {
+        use word_hir::{HirExprKind as E, HirStmtKind as S, HirVarRef};
+        if let (StmtKind::Let { refinement, .. }, S::Let { local, .. }) = (&stmt.kind, &node.kind) {
+            if let Some(range) = fixed_range(refinement.as_ref()) {
+                ranges.insert(*local, range);
+            }
+        }
+        let (StmtKind::Return(value), S::Return(expr)) = (&stmt.kind, &node.kind) else {
+            continue;
+        };
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } = &value.kind
+        else {
+            return None;
+        };
+        if enum_name != name {
+            return None;
+        }
+        let decl = variants.get(variant)?;
+        let tag = decl.discriminant;
+        let Some((lo, hi)) = decl.payload.as_ref().and_then(Type::int_bounds) else {
+            continue;
+        };
+        let interval = payload.as_deref().and_then(payload_interval).or_else(|| {
+            let E::EnumVariant {
+                payload: Some(inner),
+                ..
+            } = &expr.kind
+            else {
+                return None;
+            };
+            let E::Var {
+                res: HirVarRef::Local(id),
+                ..
+            } = inner.kind
+            else {
+                return None;
+            };
+            ranges.get(&id).copied()
+        });
+        if let Some((min, max)) = interval.filter(|&(min, max)| lo <= min && max <= hi) {
+            let range = bounds.entry(tag).or_insert((min, max));
+            range.0 = range.0.min(min);
+            range.1 = range.1.max(max);
+        } else {
+            unknown.insert(tag);
+        }
+    }
+    bounds.retain(|tag, _| !unknown.contains(tag));
+    (!bounds.is_empty()).then_some(bounds)
+}
+
 const MAX_LOOP_FIELD_DEPTH: usize = 16;
 
 fn push_loop_field(

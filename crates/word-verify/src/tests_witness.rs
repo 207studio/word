@@ -17,7 +17,7 @@ fn verify(src: &str) -> Vec<Diagnostic> {
         .diagnostics
 }
 
-fn assert_unconfirmed(src: &str, code: &str) {
+fn assert_unconfirmed(src: &str, code: &str, nonlinear: bool) {
     let diags = verify(src);
     assert!(
         diags.iter().any(|d| d.code == code),
@@ -26,6 +26,7 @@ fn assert_unconfirmed(src: &str, code: &str) {
     for d in &diags {
         assert_eq!(d.cause, DiagCause::UnconfirmedCounterexample, "{d:?}");
         assert_eq!(d.counterexample, None, "{d:?}");
+        assert_eq!(d.hint().contains("--solver=z3"), nonlinear, "{d:?}");
     }
 }
 
@@ -37,6 +38,7 @@ fn assert_real(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) {
         .unwrap_or_else(|| panic!("expected {code}: {diags:?}"));
     assert_eq!(d.cause, DiagCause::RealCounterexample, "{d:?}");
     assert_eq!(d.classification(), "counterexample");
+    assert!(!d.hint().contains("--solver=z3"));
     let witness = d.counterexample.as_ref().expect("counterexample");
     assert!(falsifies(witness), "witness does not falsify: {witness:?}");
 }
@@ -63,6 +65,22 @@ fn square_is_never_reported_with_an_impossible_model() {
     assert_eq!(diags[0].code, "E_POSTCOND_FAIL");
     assert_eq!(diags[0].cause, DiagCause::UnconfirmedCounterexample);
     assert_eq!(diags[0].counterexample, None);
+    assert!(
+        diags[0]
+            .hint()
+            .ends_with("; retry with `--solver=z3` for nonlinear arithmetic"),
+        "{diags:?}"
+    );
+    let mut options = crate::ProofOptions::default();
+    options.enable_z3();
+    let program = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
+    let with_solver = Verifier::new(&program)
+        .with_options(&options)
+        .verify_uncached();
+    assert!(with_solver
+        .diagnostics
+        .iter()
+        .all(|d| !d.hint().contains("--solver=z3")));
     let json = diags[0].to_json();
     assert!(
         json.contains("\"cause\": \"unconfirmed_counterexample\""),
@@ -91,6 +109,7 @@ fn sign_restricted_product_is_unconfirmed() {
         }
     "#,
         "E_POSTCOND_FAIL",
+        true,
     );
 }
 
@@ -106,6 +125,7 @@ fn modulo_range_is_unconfirmed() {
         }
     "#,
         "E_POSTCOND_FAIL",
+        true,
     );
 }
 
@@ -135,6 +155,7 @@ fn bit_operation_bounds_are_unconfirmed() {
         }
     "#,
         "E_POSTCOND_FAIL",
+        false,
     );
 }
 
@@ -318,6 +339,7 @@ fn assert_contract(src: &str, code: &str, falsifies: impl Fn(&Witness) -> bool) 
     assert_eq!(d.code, code, "{d:?}");
     assert_eq!(d.cause, DiagCause::ContractCounterexample, "{d:?}");
     assert_eq!(d.classification(), "counterexample");
+    assert!(!d.hint().contains("--solver=z3"));
     assert_eq!(d.cause.as_str(), "contract_counterexample");
     assert!(
         falsifies(d.counterexample.as_ref().expect("counterexample")),
@@ -490,6 +512,7 @@ fn opaque_computation_after_a_call_stays_unconfirmed() {
         "fn pick() -> i64 ens ret >= 0 { ret 1; }
          fn bad(x: i64) -> i64 ens ret > 0 { ret min(x, pick()); }",
         "E_POSTCOND_FAIL",
+        false,
     );
 }
 
@@ -830,12 +853,13 @@ fn diagnostic_suggestions_follow_scope() {
 }
 
 #[test]
-fn contract_predicate_suggests_ghost_helper() {
-    let errors = verify("fn valid(x:i64) -> bool { ret x >= 0; } fn f(x:i64) req valid(x) {}");
+fn multi_statement_predicate_suggests_ghost_helper() {
+    let errors =
+        verify("fn valid(x:i64) -> bool { let ok = x >= 0; ret ok; } fn f(x:i64) req valid(x) {}");
     assert!(
         errors
             .iter()
-            .any(|d| d.hint().contains("mark helper as `ghost fn`")),
+            .any(|d| d.code == "E_PROOF_PURITY" && d.hint().contains("mark helper as `ghost fn`")),
         "{errors:?}"
     );
 }
@@ -855,4 +879,33 @@ fn suggestions_exclude_expired_bindings_and_other_types() {
             "{errors:?}"
         );
     }
+}
+
+#[test]
+fn inline_contract_helpers() {
+    let src = r#"
+        fn even(x: i64) -> bool { ret x % 2 == 0; }
+        fn inside(x: i64, n: i64) -> bool { ret 0 <= x && x < n; }
+        fn pick(x: i64, n: i64) -> i64
+            req inside(x, n) && even(x)
+            ens inside(ret, n) && even(ret)
+        {
+            assert(x % 2 == 0);
+            assert(inside(x, n));
+            ret x;
+        }
+    "#;
+    let errors = verify(src);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let errors = verify(
+        "fn within(x:i64, n:i64) -> bool { ret x >= 0 && x <= n; }
+        fn walk(n:i64) req n >= 0 {
+            let i = 0;
+            while i < n inv within(i,n) dec n - i { i += 1; }
+            assert(i == n);
+        }",
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+    let bad = verify(&src.replace("ret x;", "ret n;"));
+    assert!(bad.iter().any(|d| d.code == "E_POSTCOND_FAIL"), "{bad:#?}");
 }

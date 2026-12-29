@@ -26,6 +26,36 @@ fn collect_formula_vars<'a>(f: &'a Formula, out: &mut std::collections::BTreeSet
     }
 }
 
+fn nonlinear_goal(st: &VerifyState, goal: &Formula) -> bool {
+    let terms = st.terms.borrow();
+    let mut roots = BTreeSet::new();
+    collect_formula_vars(goal, &mut roots);
+    let mut pending: Vec<_> = roots.into_iter().map(str::to_owned).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some((op, lhs, rhs, _)) = terms.binary_of(&name) {
+            if rhs.as_const().is_none()
+                && (matches!(op, BinOp::Div | BinOp::Mod)
+                    || op == BinOp::Mul && lhs.as_const().is_none())
+            {
+                return true;
+            }
+            pending.extend(lhs.coeffs.into_keys());
+            pending.extend(rhs.coeffs.into_keys());
+        } else if let Some(alias) = terms.alias_of(&name) {
+            pending.extend(alias.coeffs.into_keys());
+        } else if let Some(pair) = st.bool_defs.get(&name) {
+            let mut names = BTreeSet::new();
+            collect_formula_vars(&pair.0, &mut names);
+            pending.extend(names.into_iter().map(str::to_owned));
+        }
+    }
+    false
+}
+
 fn exact_range_witness(st: &VerifyState, goal: &Formula) -> bool {
     if st.active_loop_invs.is_empty() {
         return false;
@@ -324,6 +354,19 @@ impl<'a> UnitCx<'_, 'a> {
         self.check_with_fallback(f, st, goal, obligation, Some(site), None)
     }
 
+    fn suggest_nonlinear_solver(&mut self, st: &VerifyState, goal: &Formula) {
+        if self.options.z3_enabled() {
+            return;
+        }
+        let diagnostic = self.diagnostics.last_mut().unwrap();
+        if diagnostic.classification() == "solver_incomplete" && nonlinear_goal(st, goal) {
+            let hint = diagnostic
+                .fix_hint
+                .get_or_insert_with(|| diagnostic.repair_hint.clone());
+            hint.push_str("; retry with `--solver=z3` for nonlinear arithmetic");
+        }
+    }
+
     pub(crate) fn check_with_fallback(
         &mut self,
         f: &FnDecl,
@@ -447,6 +490,7 @@ impl<'a> UnitCx<'_, 'a> {
                     missing,
                     hint,
                 });
+                self.suggest_nonlinear_solver(st, goal);
                 if matches!(
                     code,
                     "E_BOUNDS_UNPROVEN" | "E_INT_OVERFLOW" | "E_POSTCOND_FAIL"
@@ -486,6 +530,7 @@ impl<'a> UnitCx<'_, 'a> {
                     hint: "simplify constraint or split into smaller verified helper functions"
                         .to_string(),
                 });
+                self.suggest_nonlinear_solver(st, goal);
                 false
             }
         }
@@ -760,7 +805,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if self
                     .view
                     .sig_named(&st.crate_name, callee)
-                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::Bool) =>
+                    .is_some_and(|sig| {
+                        crate::invariant::has_definition(&sig) && sig.ret_ty == Type::Bool
+                    }) =>
             {
                 true
             }
@@ -821,7 +868,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if self
                     .view
                     .sig_named(&st.crate_name, callee)
-                    .is_some_and(|sig| sig.is_ghost && sig.ret_ty == Type::Bool) =>
+                    .is_some_and(|sig| {
+                        crate::invariant::has_definition(&sig) && sig.ret_ty == Type::Bool
+                    }) =>
             {
                 self.spec_call_bool(e, st, subst)
             }

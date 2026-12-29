@@ -143,6 +143,7 @@ pub(crate) struct Frozen<'a> {
     pal_violations: Vec<EffectBudgetViolation>,
     drop_info: DropInfo,
     fn_effects: BTreeMap<String, cap::FnEffects>,
+    read_only_projections: BTreeMap<String, String>,
     /// Conservative fixed-point summary: true if a `Slice`-returning function may return `.rodata`
     /// or a read-only `view` slice (prevents mutability laundering across function calls).
     fn_returns_ro_slice: BTreeMap<String, bool>,
@@ -152,6 +153,7 @@ pub(crate) struct Frozen<'a> {
     /// Conservative fixed-point summary: true if an `Enum`-returning function may embed a
     /// read-only `view`/`.rodata` slice payload (prevents mutability laundering via payload enums).
     fn_returns_ro_enum: BTreeMap<String, bool>,
+    payload_bounds: BTreeMap<String, summary::PayloadBounds>,
     /// Conservative fixed-point summary: for each function and mutable struct param index,
     /// relative field paths that may be assigned a read-only `view`/`.rodata` slice.
     fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>,
@@ -279,6 +281,7 @@ impl<'a> Verifier<'a> {
         let analysis = items.analyze_effects(&CrateCapPolicy::default());
         let mut fn_returns_ro_slice: BTreeMap<String, bool> = BTreeMap::new();
         let mut fn_returns_ro_struct_fields: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut payload_bounds = BTreeMap::new();
         let mut fn_returns_ro_enum: BTreeMap<String, bool> = BTreeMap::new();
         let mut fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>> =
             BTreeMap::new();
@@ -290,6 +293,9 @@ impl<'a> Verifier<'a> {
         for f in &program.functions {
             let key = fn_canonical_key(f);
             if let Some(s) = view.program.summaries.by_key.get(&key) {
+                if let Some(bounds) = summary::payload_bounds(f, &view.program, &enums) {
+                    payload_bounds.insert(key.clone(), bounds);
+                }
                 let whole_ro = matches!(s.ret_ro, word_hir::RoReturn::Whole);
                 fn_returns_ro_slice.insert(key.clone(), whole_ro);
                 fn_returns_ro_enum.insert(key.clone(), whole_ro);
@@ -354,10 +360,12 @@ impl<'a> Verifier<'a> {
                 item_diags,
                 drop_info: DropInfo::new(program),
                 fn_effects: analysis.transitive,
+                read_only_projections: BTreeMap::new(),
                 pal_violations: analysis.pal.violations,
                 fn_returns_ro_slice,
                 fn_returns_ro_struct_fields,
                 fn_returns_ro_enum,
+                payload_bounds,
                 fn_writes_ro_to_param_fields,
                 view,
                 fn_frees_params,
@@ -395,7 +403,7 @@ impl<'a> Verifier<'a> {
     pub fn with_cap_policy(mut self, policy: CrateCapPolicy) -> Self {
         self.prepared = false;
         self.frozen.cap_policy = policy;
-        let analysis = self.frozen.items.analyze_effects(&self.frozen.cap_policy);
+        let analysis = self.frozen.projection_effects();
         self.frozen.fn_effects = analysis.transitive;
         self.frozen.pal_violations = analysis.pal.violations;
         self
@@ -641,6 +649,13 @@ impl<'a> UnitCx<'_, 'a> {
                 .keys()
                 .filter(|s| !self.cap_policy.hides(&f.crate_name, &s.origin, &s.effect))
                 .filter(|s| !self.items.generics.inherited(&caller_key, s))
+                .filter(|s| {
+                    s.effect != "mem"
+                        || self
+                            .read_only_projections
+                            .get(&caller_key)
+                            .is_none_or(|getter| getter != callee_key)
+                })
                 .map(|s| s.effect.clone())
                 .collect(),
         )

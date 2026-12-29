@@ -857,6 +857,7 @@ pub(super) fn validate_calls(
         return;
     }
     let mut impure = HashSet::new();
+    let mut unsupported = HashSet::new();
     let mut callers: HashMap<DefId, Vec<DefId>> = HashMap::new();
     for (&id, sig) in &env.sigs {
         if sig.decl.is_none_or(|f| f.is_extern_c)
@@ -869,11 +870,16 @@ pub(super) fn validate_calls(
         }
     }
     for f in fns {
-        if summaries
-            .get_for_callee(&f.crate_name, &f.name)
-            .is_some_and(|s| !s.transitive_effects.is_empty() || !s.mutates_params.is_empty())
+        let summary = summaries.get_for_callee(&f.crate_name, &f.name);
+        if summary.is_some_and(|s| !s.transitive_effects.is_empty() || !s.mutates_params.is_empty())
         {
             impure.insert(f.def_id);
+        }
+        if !f.is_proof()
+            && (summary.is_some_and(|s| s.in_recursive_scc)
+                || !matches!(f.body.as_slice(), [stmt] if matches!(stmt.kind, S::Return(_))))
+        {
+            unsupported.insert(f.def_id);
         }
         visit::walk(f.body.iter().map(Node::Stmt), |node| {
             let unsafe_for_proof = match node {
@@ -896,11 +902,13 @@ pub(super) fn validate_calls(
             }
         });
     }
-    let mut pending: Vec<_> = impure.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        for &caller in callers.get(&id).into_iter().flatten() {
-            if impure.insert(caller) {
-                pending.push(caller);
+    for rejected in [&mut impure, &mut unsupported] {
+        let mut pending: Vec<_> = rejected.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            for &caller in callers.get(&id).into_iter().flatten() {
+                if rejected.insert(caller) {
+                    pending.push(caller);
+                }
             }
         }
     }
@@ -909,25 +917,34 @@ pub(super) fn validate_calls(
         .filter(|f| f.is_proof())
         .map(|f| (f.def_id, f.def_id, f.span));
     for (owner, id, span) in calls.iter().copied().chain(proofs) {
-        if impure.contains(&id) {
-            let decl = env.defs.get(owner);
-            let mut message = format!("proof depends on impure function {}", env.defs.get(id).name);
-            if env
-                .sigs
-                .get(&id)
-                .and_then(|s| s.decl)
-                .is_some_and(|f| !f.is_proof())
-            {
+        let name = &env.defs.get(id).name;
+        let runtime = env
+            .sigs
+            .get(&id)
+            .and_then(|s| s.decl)
+            .is_some_and(|f| !f.is_proof());
+        let message = if impure.contains(&id) {
+            let mut message = format!("proof depends on impure function {name}");
+            if runtime {
                 message.push_str("; remove effects and mutations, then mark helper as `ghost fn`");
             }
-            errors.push(HirError {
-                code: "E_PROOF_PURITY",
-                owner_crate: decl.crate_name.clone(),
-                function: decl.name.clone(),
-                span,
-                message,
-            });
-        }
+            message
+        } else if runtime && unsupported.contains(&id) {
+            format!(
+                "proof requires {name} and its runtime helpers to be non-recursive with a single \
+                 `ret` expression; simplify the body or mark helper as `ghost fn`"
+            )
+        } else {
+            continue;
+        };
+        let decl = env.defs.get(owner);
+        errors.push(HirError {
+            code: "E_PROOF_PURITY",
+            owner_crate: decl.crate_name.clone(),
+            function: decl.name.clone(),
+            span,
+            message,
+        });
     }
 }
 
@@ -969,22 +986,49 @@ mod privacy_tests {
     }
 
     #[test]
-    fn impure_contract_call_suggests_ghost_helper() {
+    fn proof_sites_accept_single_return_helpers_and_ghost_bodies() {
         let program = Parser::new(
-            tokenize("fn helper() -> bool eff { clock } { ret true; } fn f() req helper() {}")
-                .unwrap(),
+            tokenize(
+                "fn positive(x: i64) -> bool { ret x > 0; }
+                 fn helper(x: i64) -> bool { ret positive(x); }
+                 ghost fn spec(x: i64) -> bool { let ok = helper(x); ret ok; }
+                 fn f(x: i64) -> i64 req helper(x) ens helper(ret) {
+                     while false inv helper(x) {}
+                     assert(helper(x) && spec(x));
+                     ret x;
+                 }",
+            )
+            .unwrap(),
         )
         .parse_program()
         .unwrap();
         let hir = build_hir(&program);
-        assert!(
-            hir.errors
-                .iter()
-                .any(|e| e.code == "E_PROOF_PURITY"
+        assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+        hir.validate_complete().unwrap();
+    }
+
+    #[test]
+    fn unsupported_contract_call_suggests_ghost_helper() {
+        for helper in [
+            "fn helper() -> bool eff { clock } { ret true; }",
+            "fn helper() -> bool { let ok = true; ret ok; }",
+            "fn helper() -> bool { ret helper(); }",
+            "fn helper() -> bool { ret other(); } fn other() -> bool { ret helper(); }",
+            "fn helper() -> bool { ret other(); } fn other() -> bool { ret other(); }",
+        ] {
+            let source = format!("{helper} fn f() req helper() {{}}");
+            let program = Parser::new(tokenize(&source).unwrap())
+                .parse_program()
+                .unwrap();
+            let hir = build_hir(&program);
+            assert!(
+                hir.errors.iter().any(|e| e.code == "E_PROOF_PURITY"
+                    && e.function == "f"
                     && e.message.contains("mark helper as `ghost fn`")),
-            "{:?}",
-            hir.errors
-        );
+                "{source}\n{:?}",
+                hir.errors
+            );
+        }
     }
 
     #[test]

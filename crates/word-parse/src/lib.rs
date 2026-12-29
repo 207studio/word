@@ -30,12 +30,34 @@ mod tests {
             ("mod net;", &["use"]),
             ("async fn f() {}", &["synchronous"]),
             ("fn f(x: dyn Read) {}", &["static generics", "iface"]),
-            ("fn f(a: bool, b: bool) req a ==> b {}", &["!a || b"]),
         ] {
             let error = parse(src).unwrap_err();
             assert!(hints.iter().all(|hint| error.contains(hint)), "{error}");
         }
         parse("fn f(dyn:i64) -> i64 { let trait = dyn; ret trait; }").unwrap();
+    }
+
+    #[test]
+    fn implication_binds_below_or_and_associates_right() {
+        let tokens = tokenize("a || b ==> c\n  ==> d || e").unwrap();
+        let expr = Parser::new_with_file(tokens, 7)
+            .parse_complete_expr()
+            .unwrap();
+        assert_eq!(expr.to_source(), "((!(a || b)) || ((!c) || (d || e)))");
+        let ExprKind::BinOp(BinOp::Or, negated, right) = &expr.kind else {
+            panic!()
+        };
+        assert_eq!(expr.span, Span::with_file(7, 1, 8));
+        parse("fn f(x:i64, y:i64) req x > 0 && y > 0 ==> x + y > 0 {}").unwrap();
+        parse(
+            "fn f(a:bool,b:bool) -> bool { ret match a { true if a ==> b => true, _ => false }; }",
+        )
+        .unwrap();
+        assert_eq!(negated.span, expr.span);
+        assert_eq!(right.span, Span::with_file(7, 2, 3));
+        assert!(Parser::new(tokenize("a == > b").unwrap())
+            .parse_complete_expr()
+            .is_err());
     }
 
     #[test]

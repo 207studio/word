@@ -262,7 +262,39 @@ impl Frozen<'_> {
         if let Some(summary) = summary {
             h.write_bytes(&summary.canonical_bytes());
         }
+        if let Some(bounds) = self.payload_bounds.get(key) {
+            h.write_tag("PayloadBounds");
+            h.write_u64(bounds.len() as u64);
+            for (&tag, &(lo, hi)) in bounds {
+                h.write_i64(tag);
+                h.write_bytes(&lo.to_le_bytes());
+                h.write_bytes(&hi.to_le_bytes());
+            }
+        }
         let (owner, name) = key.split_once("::").unwrap_or(("", key));
+        let mut pending = vec![(owner.to_owned(), name.to_owned())];
+        let mut seen = BTreeSet::new();
+        while let Some((owner, name)) = pending.pop() {
+            let Some(f) = self.view.contracts().function(&owner, &name) else {
+                continue;
+            };
+            if f.is_ghost
+                || !crate::invariant::has_definition(f)
+                || !(f.ret_ty.is_integer() || f.ret_ty == word_ast::Type::Bool)
+                || !seen.insert(fn_canonical_key(f))
+            {
+                continue;
+            }
+            let body = ProofBody::new(f, f.mono_origin.as_deref(), &self.view.program.defs);
+            let inputs = self.program_index.proof_inputs(body, &BTreeSet::new());
+            h.write_tag("InlineDefinition");
+            h.write_str(&inputs.body);
+            h.write_str(&inputs.dependencies);
+            for callee in inputs.calls {
+                let (owner, name) = callee.split_once("::").unwrap_or(("", &callee));
+                pending.push((owner.to_owned(), name.to_owned()));
+            }
+        }
         if let Some(getter) = self
             .view
             .program

@@ -15,6 +15,7 @@ use word_smt::{Formula, LinExpr};
 type InvariantValue<'a> = dyn Fn(&VerifyState, &str) -> Option<LinExpr> + 'a;
 
 mod spec;
+pub(crate) use spec::has_definition;
 
 #[cfg(test)]
 mod tests;

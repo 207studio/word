@@ -130,10 +130,25 @@ impl Parser {
         }
     }
 
+    fn long_implies_ahead(&self) -> bool {
+        let first = self.peek();
+        first.kind == TokenKind::EqEq
+            && self.peek_next().is_some_and(|next| {
+                next.kind == TokenKind::Gt
+                    && next.span.file_id == first.span.file_id
+                    && next.span.line == first.span.line
+                    && first.span.col.checked_add(2) == Some(next.span.col)
+            })
+    }
+
     pub(super) fn parse_implies_tail(&mut self, mut left: Expr) -> Result<Expr, String> {
-        if self.allow_implies {
-            if self.peek().kind == TokenKind::FatArrow {
+        let long = self.long_implies_ahead();
+        if self.allow_implies || long {
+            if long || self.peek().kind == TokenKind::FatArrow {
                 let span = self.advance().span;
+                if long {
+                    self.advance();
+                }
                 self.enter_depth(span)?;
                 let mut height = std::mem::take(&mut self.expr_height);
                 let right = self.parse_expr_inner(ExprMode::Normal);
@@ -204,7 +219,7 @@ impl Parser {
             TokenKind::Pipe => Some((BinOp::BitOr, 3)),
             TokenKind::Caret => Some((BinOp::BitXor, 4)),
             TokenKind::Amp => Some((BinOp::BitAnd, 5)),
-            TokenKind::EqEq => Some((BinOp::Eq, 6)),
+            TokenKind::EqEq if !self.long_implies_ahead() => Some((BinOp::Eq, 6)),
             TokenKind::Ne => Some((BinOp::Ne, 6)),
             TokenKind::Lt => Some((BinOp::Lt, 6)),
             TokenKind::Le => Some((BinOp::Le, 6)),
@@ -290,17 +305,6 @@ impl Parser {
                 return Ok(right);
             };
             let span = self.advance().span;
-            if op == Infix::Binary(BinOp::Eq)
-                && self.peek().kind == TokenKind::Gt
-                && self.peek().span.line == span.line
-                && self.peek().span.col == span.col + 2
-            {
-                self.record_failure(span);
-                return Err(format!(
-                    "line {}:{}: write logical implication `a ==> b` as `!a || b`",
-                    span.line, span.col
-                ));
-            }
             let height = std::mem::take(&mut self.expr_height);
             if op == Infix::Coalesce {
                 self.advance();

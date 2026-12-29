@@ -78,9 +78,9 @@ exit 1 and no source change. A `planned` preview also exits 1. Check the status 
 - `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
 - Put `inv` after the loop condition. Prove it initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
-- Write implication as `!a || b`. WORD has no `==>` operator. Use parentheses around compound premises.
-- Define pure helpers like `ghost fn valid(x: i64) -> bool { ret x >= 0; }` for contracts such as
-  `req valid(x)`. Keep ghost calls out of runtime expressions.
+- Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
+- Define pure helpers with `ghost fn valid(x: i64) -> bool { ret x >= 0; }` or pure single-expression
+  `fn` helpers for contracts (`req valid(x)`). Keep `ghost fn` calls out of runtime expressions.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
   including floating-point NaNs. `assert(...);` introduces a proof obligation.

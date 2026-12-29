@@ -1,13 +1,50 @@
+struct SqliteDb { ptr: i64 }
+
 extern "C" {
     fn sqlite3_libversion_number() -> i32 ens ret >= 3000000;
-    fn sqlite3_sleep(ms: i32) -> i32 req ms >= 0 && ms <= 10 ens ret >= 0;
+    fn sqlite3_open(view path: [u8; 64], inout db: SqliteDb) -> i32
+        req path[63] == 0 && db.ptr == 0
+        ens ret != 0 || db.ptr != 0;
+    fn sqlite3_exec(db: i64, view sql: [u8; 64], callback: i64, arg: i64, errmsg: i64) -> i32
+        req sql[63] == 0 && db != 0 && callback == 0 && arg == 0 && errmsg == 0;
+    fn sqlite3_changes(db: i64) -> i32 req db != 0;
+    fn sqlite3_close(db: i64) -> i32 req db != 0;
+}
+
+fn c_string(view text: Slice<u8>) -> [u8; 64]
+    req text.len < 64
+    ens ret[63] == 0
+{
+    let buf: [u8; 64] = [0; 64];
+    for i in 0..text.len {
+        buf[i] = text[i];
+    }
+    buf[63] = 0;
+    ret buf;
 }
 
 fn main() -> i64 eff { ffi } {
     let version = sqlite3_libversion_number();
     assert(version >= 3000000);
-    let slept = sqlite3_sleep(1);
-    assert(slept >= 0);
-    if version < 3000000 || slept < 0 { ret 1; }
+    if version < 3000000 { ret 1; }
+
+    let db = SqliteDb { ptr: 0 };
+    let path = c_string(":memory:");
+    let opened = sqlite3_open(path, db);
+    if opened != 0 {
+        if db.ptr != 0 { sqlite3_close(db.ptr); }
+        ret 2;
+    }
+    if db.ptr == 0 { ret 3; }
+    assert(opened == 0 && db.ptr != 0);
+
+    let sql = c_string("CREATE TABLE t(x INT); INSERT INTO t VALUES (42), (99);");
+    let executed = sqlite3_exec(db.ptr, sql, 0, 0, 0);
+    let changes = sqlite3_changes(db.ptr);
+    let closed = sqlite3_close(db.ptr);
+    if executed != 0 { ret 4; }
+    if changes != 2 { ret 5; }
+    if closed != 0 { ret 6; }
+    assert(changes == 2);
     ret 0;
 }

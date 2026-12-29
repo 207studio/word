@@ -662,3 +662,102 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 }
+
+fn address_term(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Var(_) => true,
+        ExprKind::BinOp(BinOp::Add | BinOp::Mul | BinOp::Div, a, b) => {
+            address_term(a) && address_term(b)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            args.is_empty()
+                && word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::MemSizeOf
+        }
+        _ => false,
+    }
+}
+
+fn indexed_view(f: &FnDecl) -> Option<(&str, &str)> {
+    let [receiver, index] = f.params.as_slice() else {
+        return None;
+    };
+    (f.ret_ownership == Ownership::View
+        && receiver.ownership == Ownership::View
+        && index.ownership == Ownership::Copy
+        && index.ty == Type::I64)
+        .then_some((&receiver.name, &index.name))
+}
+
+impl crate::Frozen<'_> {
+    fn read_only_projection(&self, f: &FnDecl) -> Option<String> {
+        let sources = self.cap_policy.model_sources.get(&f.crate_name)?;
+        let (receiver, index) = indexed_view(f)?;
+        let [Stmt {
+            kind:
+                StmtKind::Return(Expr {
+                    kind: ExprKind::Call { callee, args, .. },
+                    ..
+                }),
+            ..
+        }] = f.body.as_slice()
+        else {
+            return None;
+        };
+        let [base, at] = args.as_slice() else {
+            return None;
+        };
+        if !f.effects.is_empty()
+            || !matches!(&base.kind, ExprKind::FieldAccess(root, _) if matches!(&root.kind, ExprKind::Var(v) if v == receiver))
+            || !matches!(&at.kind, ExprKind::Var(v) if v == index)
+        {
+            return None;
+        }
+        let getter = self.view.sig_named(&f.crate_name, callee)?;
+        let (storage, _) = indexed_view(&getter)?;
+        if !sources.contains(&getter.crate_name)
+            || !self
+                .cap_policy
+                .hides(&f.crate_name, &getter.crate_name, "raw_mem")
+            || getter
+                .effects
+                .iter()
+                .any(|e| !matches!(e.as_str(), "raw_mem" | "mem"))
+        {
+            return None;
+        }
+        let (last, offsets) = getter.body.split_last()?;
+        if !offsets.iter().all(|s| matches!(&s.kind, StmtKind::Let { value, ownership: Ownership::Copy, ty: Type::Infer | Type::I64, .. } if address_term(value))) {
+            return None;
+        }
+        let StmtKind::Return(Expr {
+            kind: ExprKind::Call { callee, args, .. },
+            ..
+        }) = &last.kind
+        else {
+            return None;
+        };
+        let [pointer, offset] = args.as_slice() else {
+            return None;
+        };
+        (callee == PLACE && matches!(&pointer.kind, ExprKind::FieldAccess(base, _) if matches!(&base.kind, ExprKind::Var(v) if v == storage))
+            && address_term(offset)).then(|| crate::fn_canonical_key(&getter))
+    }
+
+    pub(crate) fn projection_effects(&mut self) -> crate::cap::EffectAnalysis {
+        self.read_only_projections.clear();
+        let mut program = std::borrow::Cow::Borrowed(self.program);
+        for (i, f) in self.program.functions.iter().enumerate() {
+            if let Some(getter) = self.read_only_projection(f) {
+                self.read_only_projections
+                    .insert(crate::fn_canonical_key(f), getter);
+                program.to_mut().functions[i].body.clear();
+            }
+        }
+        match program {
+            std::borrow::Cow::Borrowed(_) => self.items.analyze_effects(&self.cap_policy),
+            std::borrow::Cow::Owned(p) => {
+                crate::items::build(&p).0.analyze_effects(&self.cap_policy)
+            }
+        }
+    }
+}

@@ -2902,19 +2902,27 @@ fn cmd_ws_audit(args: &[String]) {
 
     require_crates(&ws, ws_dir, &target, agent_fmt);
     let budgets = collect_all_budgets(&ws);
+    let trust = || {
+        Trust::of_workspace(
+            &ws,
+            &ws.graph.topo_order,
+            std_used.as_deref().map(Path::new),
+        )
+    };
     let report = match audit::report(&ws, &budgets) {
         Ok(report) => report,
         Err(e) => {
             let (code, _) = pipeline::mono_code_and_hint(&e);
             if agent_fmt {
                 println!(
-                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{}]}}",
+                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{}], {}}}",
                     crate::json::Issue {
                         code,
                         message: &e,
                         ..Default::default()
                     }
-                    .json()
+                    .json(),
+                    trust().json_field(),
                 );
             } else {
                 eprintln!("[{code}] {e}");
@@ -3014,7 +3022,7 @@ fn cmd_ws_audit(args: &[String]) {
         let all_viols: Vec<String> = report.violations.iter().map(violation).collect();
 
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}]}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], {}}}",
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
@@ -3024,6 +3032,7 @@ fn cmd_ws_audit(args: &[String]) {
             elapsed_us,
             crates_json.join(", "),
             all_viols.join(", "),
+            trust().json_field(),
         );
     } else {
         println!(

@@ -362,6 +362,20 @@ impl<'a> UnitCx<'_, 'a> {
         let callee_ret_ty = self.resolve_type(&sig.ret_ty, &sig.name, &sig.crate_name, &sig.span);
         let ret_var = st.fresh(&format!("ret_{}", callee));
         self.assume_range_for_type(st, &callee_ret_ty, &ret_var);
+        if let Some(bounds) = self.payload_bounds.get(call.callee_key) {
+            let tag = LinExpr::var(&ret_var);
+            if let Some(payload) = crate::enum_eq::payload_var(&tag) {
+                for (&variant, &(lo, hi)) in bounds {
+                    st.path_conds.push(Formula::Or(vec![
+                        Formula::ne(tag.clone(), LinExpr::constant(variant.into())),
+                        Formula::And(vec![
+                            Formula::ge(payload.clone(), LinExpr::constant(lo)),
+                            Formula::le(payload.clone(), LinExpr::constant(hi)),
+                        ]),
+                    ]));
+                }
+            }
+        }
         if let Some(key) = self.observation_key(call, st) {
             if let Some(previous) = st.observations.get(&key) {
                 st.equate(&ret_var, LinExpr::var(previous));

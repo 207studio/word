@@ -183,6 +183,20 @@ fn recursive_reader_rechecks_owned_projection_evidence() {
 fn proof_dependencies_recheck_readers_and_reuse_independent_units() {
     for (source, before, after) in [
         (
+            "fn lower(n:i64) -> bool { ret n >= 0; }
+             fn valid(n:i64) -> bool { ret lower(n); }
+             fn reader() { assert(valid(0)); }",
+            "n >= 0",
+            "n > 0",
+        ),
+        (
+            "enum Response { Code(i64), Empty }
+             fn get_code() -> Response { ret Response::Code(1); }
+             fn reader() { match get_code() { Response::Code(n) => { assert(n == 1); }, _ => {} } }",
+            "Code(1)",
+            "Code(2)",
+        ),
+        (
             "ghost fn lower(n:i64) -> bool { ret n >= 0; }
              ghost fn valid(n:i64) -> bool { ret lower(n); }
              fn reader() { assert(valid(0)); }",

@@ -301,3 +301,45 @@ fn payload_constructor_preserves_the_value() {
     rejects(&src.replace("n == x", "n != x"), "E_POSTCOND_FAIL");
     rejects(&src.replace("flag ==", "flag !="), "E_POSTCOND_FAIL");
 }
+
+#[test]
+fn inferred_payload_bounds_are_variant_specific() {
+    let src = r#"
+        enum Status { Ok(i64), Err(i64) }
+        fn check(x: i64) -> Status {
+            if x == 0 { ret Status::Err(1); }
+            if x < 0 { ret Status::Err(2); }
+            ret Status::Ok(x);
+        }
+        fn main() -> i64 ens ret >= -2 && ret <= 0 {
+            ret match check(-5) {
+                .Ok(v) => 0,
+                .Err(code) => 0 - code,
+            };
+        }
+    "#;
+    proves(src);
+    proves(&src.replace(
+        "ret match check(-5)",
+        "let result = check(-5); ret match result",
+    ));
+    proves(&src.replace("Err(2)", "Err(1 + x % 2)"));
+    proves(
+        "enum Reply { Error(i64) }
+        fn answer(n: i64{1..3}) -> Reply { ret Reply::Error(n); }
+        fn read() { match answer(1) { .Error(code) => { assert(code >= 1 && code <= 2); } } }",
+    );
+    rejects(
+        &src.replace(
+            "ret Status::Ok(x);",
+            "let other = Status::Err(x); ret other;",
+        ),
+        "E_INT_OVERFLOW",
+    );
+    rejects(&src.replace("Err(2)", "Err(x)"), "E_INT_OVERFLOW");
+    rejects(&src.replace("Err(2)", "Err(3)"), "E_POSTCOND_FAIL");
+    rejects(
+        &src.replace("Ok(v) => 0", "Ok(v) => 0 - v"),
+        "E_INT_OVERFLOW",
+    );
+}

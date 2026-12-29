@@ -21,6 +21,27 @@ struct Bindings<'a> {
     values: HashMap<&'a str, Expr>,
 }
 
+pub(crate) fn has_definition(f: &FnDecl) -> bool {
+    f.is_ghost
+        || (!f.is_lemma
+            && !f.is_extern_c
+            && f.effects.is_empty()
+            && f.ensures.is_empty()
+            && f.requires.is_empty()
+            && f.ret_ownership == Ownership::Copy
+            && !f
+                .params
+                .iter()
+                .any(|p| matches!(p.ownership, Ownership::Inout | Ownership::Own))
+            && matches!(
+                f.body.as_slice(),
+                [Stmt {
+                    kind: StmtKind::Return(_),
+                    ..
+                }]
+            ))
+}
+
 fn mathematical_signature(f: &FnDecl) -> bool {
     f.is_ghost
         && f.ensures.is_empty()
@@ -48,7 +69,7 @@ struct Expansion<'s, 'v, 'p> {
     inputs: Option<(&'s VerifyState, &'s HashMap<String, LinExpr>)>,
     active: Vec<(String, String)>,
     remaining: usize,
-    ghost: bool,
+    in_definition: bool,
     purpose: Purpose<'s>,
 }
 
@@ -59,7 +80,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             inputs: None,
             active: Vec::new(),
             remaining: EXPANSION_BUDGET,
-            ghost: false,
+            in_definition: false,
             purpose: Purpose::Definition,
         }
     }
@@ -84,6 +105,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             return None;
         }
         let sig = self.cx.view.sig_named(owner, callee)?;
+        let inline = has_definition(&sig);
         if matches!(self.purpose, Purpose::Totality(_)) && !mathematical_signature(&sig) {
             return None;
         }
@@ -99,10 +121,9 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                     || match p.ownership {
                         Ownership::View => false,
                         Ownership::Inout => true,
-                        Ownership::Own if sig.is_ghost => true,
+                        Ownership::Own if inline => true,
                         Ownership::Copy
-                            if sig.is_ghost
-                                && matches!(p.ty, Type::Struct(_) | Type::Generic { .. }) =>
+                            if inline && matches!(p.ty, Type::Struct(_) | Type::Generic { .. }) =>
                         {
                             self.cx.drop_info.is_move_only(&p.ty)
                         }
@@ -116,8 +137,8 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         if self.active.contains(&key) {
             return None;
         }
-        let outer = self.ghost;
-        self.ghost |= sig.is_ghost;
+        let outer = self.in_definition;
+        self.in_definition |= inline;
         let mut values = HashMap::new();
         for (p, arg) in sig.params.iter().zip(args) {
             let actual = self.expr(arg, owner, caller, depth + 1)?;
@@ -125,7 +146,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         }
         self.active.push(key);
         let mut bindings = Bindings { sig: &sig, values };
-        let body = if sig.is_ghost {
+        let body = if inline {
             let (tail, lets) = sig.body.split_last()?;
             for stmt in lets {
                 let (name, ty, value) = match &stmt.kind {
@@ -161,7 +182,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         };
         let result = self.expr(body, &sig.crate_name, Some(&bindings), depth + 1);
         self.active.pop();
-        self.ghost = outer;
+        self.in_definition = outer;
         result
     }
 
@@ -174,7 +195,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
     ) -> Option<Expr> {
         self.remaining = self.remaining.checked_sub(1)?;
         if scope.is_none()
-            && self.ghost
+            && self.in_definition
             && (matches!(e.kind, ExprKind::Index(..)) || crate::content::access(e).is_some())
             && !matches!(self.purpose, Purpose::Invariant)
         {
@@ -190,9 +211,9 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 ExprKind::UnOp(*op, Box::new(self.expr(x, owner, scope, depth)?))
             }
             ExprKind::BinOp(op, l, r)
-                if scope.is_none() && !self.ghost
+                if scope.is_none() && !self.in_definition
                     || matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
-                    || scope.is_none_or(|b| b.sig.is_ghost)
+                    || scope.is_none_or(|b| has_definition(b.sig))
                         && matches!(
                             op,
                             BinOp::Div
@@ -209,7 +230,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             {
                 let left = self.expr(l, owner, scope, depth)?;
                 let right = self.expr(r, owner, scope, depth)?;
-                if self.ghost && matches!(op, BinOp::Div | BinOp::Mod) {
+                if self.in_definition && matches!(op, BinOp::Div | BinOp::Mod) {
                     match right.pattern_integer() {
                         Some(0) => return None,
                         Some(_) => {}
@@ -292,7 +313,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 return self.call(owner, callee, args, scope, depth);
             }
             ExprKind::Var(_) => e.kind.clone(),
-            _ if scope.is_none() && !self.ghost => e.kind.clone(),
+            _ if scope.is_none() && !self.in_definition => e.kind.clone(),
             _ => return None,
         };
         Some(Expr { kind, span: e.span })
@@ -362,7 +383,7 @@ impl UnitCx<'_, '_> {
             return None;
         };
         let sig = self.view.sig_named(&st.crate_name, callee)?;
-        if !sig.is_ghost || sig.ret_ty != Type::Bool {
+        if !has_definition(&sig) || sig.ret_ty != Type::Bool {
             return None;
         }
         let body = self.definition_of(st, subst, callee, args, 0)?;
@@ -397,7 +418,7 @@ impl UnitCx<'_, '_> {
             return None;
         }
         let sig = self.view.sig_named(&st.crate_name, callee)?;
-        if !sig.is_ghost
+        if !has_definition(&sig)
             || sig
                 .params
                 .iter()

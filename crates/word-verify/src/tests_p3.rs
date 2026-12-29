@@ -461,23 +461,36 @@ fn target_table() {
 }
 
 fn workspace(crates: &[(&str, &str)]) -> Program {
-    let mut all = Program::default();
-    for (name, src) in crates {
-        let mut p = parse(src);
-        for f in &mut p.functions {
-            f.crate_name = name.to_string();
+    let mut program = Program::default();
+    for (i, &(owner, source)) in crates.iter().enumerate() {
+        let mut part = Parser::with_known_types_and_file(
+            tokenize(source).unwrap(),
+            HashMap::new(),
+            program.structs.iter().map(|s| s.name.clone()).collect(),
+            program.enums.iter().map(|e| e.name.clone()).collect(),
+            i as u32,
+        )
+        .parse_program_raw()
+        .unwrap();
+        macro_rules! extend {
+            ($($field:ident),*) => {
+                $(for item in &mut part.$field {
+                    item.crate_name = owner.to_string();
+                }
+                program.$field.append(&mut part.$field);)*
+            };
         }
-        for s in &mut p.structs {
-            s.crate_name = name.to_string();
-        }
-        for d in &mut p.drops {
-            d.crate_name = name.to_string();
-        }
-        all.functions.append(&mut p.functions);
-        all.structs.append(&mut p.structs);
-        all.drops.append(&mut p.drops);
+        extend!(
+            functions,
+            structs,
+            enums,
+            ifaces,
+            iface_impls,
+            drops,
+            consts
+        );
     }
-    all
+    program
 }
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -606,4 +619,72 @@ fn h2_match_allocations_stay_owned_and_aliased_arms_do_not() {
 fn h2_capacity_survives_branches_that_agree() {
     ok("fn f(c: bool) eff { mem } { let p = mem.alloc(8); if c { mem.free(p, 8); p = mem.alloc(16) } else { mem.free(p, 8); p = mem.alloc(16) } mem.free(p, 16) }");
     rejects("fn f(c: bool) eff { mem } { let p = mem.alloc(8); if c { mem.free(p, 8); p = mem.alloc(16) } mem.free(p, 16) }", "E_EFFECT_DENIED");
+}
+
+#[test]
+fn read_only_pairs_are_bounded_by_length() {
+    let program = workspace(&[
+        (
+            "std-core",
+            include_str!("../../../std/word-std/crates/std-core/src/lib.word"),
+        ),
+        (
+            "storage",
+            include_str!("../../../std/word-std/crates/std-alloc/src/lib.word"),
+        ),
+        (
+            "collections",
+            include_str!("../../../std/word-std/crates/std-collections/src/lib.word"),
+        ),
+        (
+            "client",
+            include_str!("../../../std/word-std/crates/std-collections/tests/read_only.word"),
+        ),
+    ]);
+    let p = word_mono::elaborate_program(&program).unwrap();
+    let mut policy =
+        CrateCapPolicy::from_budgets(BTreeMap::from([("client".into(), BTreeSet::new())]));
+    policy.sealed.insert("storage".into(), set(&["raw_mem"]));
+    policy
+        .model_sources
+        .insert("collections".into(), set(&["storage"]));
+    let report = Verifier::new(&p).with_cap_policy(policy).verify_uncached();
+    let problems: Vec<_> = report
+        .diagnostics
+        .iter()
+        .map(|d| (&d.owner_crate, &d.function, d.line, d.code, &d.message))
+        .collect();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn indexed_projection_cannot_hide_allocations_or_writes() {
+    let raw = "pub opaque struct Cells { ptr: i64 }
+        pub fn project(view s: Cells, i: i64) -> view i64 eff { mem, raw_mem } {
+            ret mem.place::<i64>(s.ptr, i);
+        }";
+    let app = "opaque struct Rows { data: Cells }
+        fn read(view rows: Rows, i: i64) -> view i64 { ret project(rows.data, i); }";
+    for code in [
+        "mem.store_u8(s.ptr, i, 0);",
+        "let p = mem.alloc(8); mem.free(p, 8);",
+        "",
+    ] {
+        let source = raw.replace("ret mem", &format!("{code} ret mem"));
+        let program = workspace(&[("lib", &source), ("app", app)]);
+        let mut policy = CrateCapPolicy::default();
+        policy.sealed.insert("lib".into(), set(&["raw_mem"]));
+        policy.model_sources.insert("app".into(), set(&["lib"]));
+        let errors = Verifier::new(&program)
+            .with_cap_policy(policy)
+            .verify_uncached()
+            .diagnostics;
+        assert_eq!(
+            errors
+                .iter()
+                .any(|d| d.function == "read" && d.code == "E_EFFECT_DENIED"),
+            !code.is_empty(),
+            "{errors:?}"
+        );
+    }
 }

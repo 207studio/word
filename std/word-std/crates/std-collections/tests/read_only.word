@@ -1,0 +1,15 @@
+fn tally(view m: HashMap<i64, i64>) -> i64
+    ens 0 <= ret && ret <= m.len
+{
+    let count = 0;
+    for (k, v) in m
+        inv 0 <= count && count <= m.len
+    {
+        count += 1;
+    }
+    ret count;
+}
+
+fn count_entries(view m: HashMap<i64, i64>) -> i64 {
+    ret tally(m);
+}
