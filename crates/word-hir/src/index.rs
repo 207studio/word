@@ -925,8 +925,11 @@ impl crate::HirProgram {
                 return Err(mismatch(&d.crate_name, &d.name, d.span));
             }
             let fail = |span| mismatch(&d.crate_name, &d.name, span);
-            let mut walk = Mirror::new(&[]);
+            let mut walk = Mirror::new(&h.locals);
             for (a, p) in d.params.iter().zip(&h.params) {
+                if !has_local(&h.locals, p.local, &p.name) {
+                    return Err(fail(a.span));
+                }
                 walk.refinement(
                     a.refinement.as_ref(),
                     p.refinement.as_ref(),
@@ -935,9 +938,13 @@ impl crate::HirProgram {
                 )
                 .ok_or_else(|| fail(a.span))?;
             }
+            walk.exprs(d.requires.iter(), h.requires.iter())
+                .ok_or_else(|| fail(d.span))?;
+            walk.exprs(d.ensures.iter(), h.ensures.iter())
+                .ok_or_else(|| fail(d.span))?;
             walk.run()
                 .map_err(fail)?
-                .validate_references(self, program, h.def, &[])?;
+                .validate_references(self, program, h.def, &h.locals)?;
         }
         Ok(())
     }

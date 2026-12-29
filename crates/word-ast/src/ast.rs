@@ -887,6 +887,8 @@ pub struct ExternFnDecl {
     pub params: Vec<Param>,
     pub ret_ty: Type,
     pub effects: Vec<String>,
+    pub requires: Vec<Expr>,
+    pub ensures: Vec<Expr>,
     pub span: Span,
 }
 
@@ -980,10 +982,11 @@ impl Program {
                 .drops
                 .iter()
                 .any(|d| !d.type_params.is_empty() || stmts_have_generics(&d.body))
-            || self
-                .extern_fns
-                .iter()
-                .any(|f| params_have_generics(&f.params, false) || f.ret_ty.contains_generic())
+            || self.extern_fns.iter().any(|f| {
+                params_have_generics(&f.params, false)
+                    || f.ret_ty.contains_generic()
+                    || f.requires.iter().chain(&f.ensures).any(Expr::has_generics)
+            })
     }
 }
 

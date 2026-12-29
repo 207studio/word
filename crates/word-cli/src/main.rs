@@ -40,8 +40,9 @@ use crate::json::{
     ownership_prefix, wants_agent_format,
 };
 use crate::link::{
-    can_link_apple, check_system_linker, link_executable, link_object, take_linker_flag,
-    take_std_flag, take_target_flag, Linker, TempDir, LINK_HINT, OBJ_WORKFLOW_HINT,
+    can_link_apple, check_system_linker, link_debug_executable_with_flags,
+    link_executable_with_flags, link_object_with_flags, take_link_flags, take_linker_flag,
+    take_std_flag, take_target_flag, LinkFlags, Linker, TempDir, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
 use crate::pipeline::ArtifactKind;
 use crate::ws::is_valid_target;
@@ -1123,6 +1124,32 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut leak_check = false;
     let mut steps: Option<u64> = None;
     let (args, std_dir) = take_std_flag(args);
+    let (args, link_flags) = if matches!(cmd, "build" | "run") {
+        take_link_flags(&args)
+    } else {
+        (args, LinkFlags::default())
+    };
+    let (args, spec_lock) = if cmd == "verify" {
+        match fix::spec_lock::take_spec_lock_flag(&args) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                emit_error(
+                    agent_fmt_early,
+                    "E_CLI_USAGE",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &msg,
+                    Some("pass `--spec-lock=<baseline.word>`"),
+                );
+                process::exit(2);
+            }
+        }
+    } else {
+        (args, None)
+    };
     let (args, linker) = if cmd == "build" {
         take_linker_flag(&args)
     } else {
@@ -1355,7 +1382,6 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    let link_native = cmd == "run" && link::can_link_apple(&target);
     if cmd == "run" && !interp && link::host_target() != Some(target.as_str()) {
         emit_error(
             format_agent,
@@ -1451,6 +1477,65 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     };
 
     if cmd == "verify" {
+        if let Some(baseline_path) = spec_lock.as_deref() {
+            if !baseline_path.is_file() {
+                emit_error(
+                    format_agent,
+                    "E_IO",
+                    None,
+                    Some(&baseline_path.display().to_string()),
+                    None,
+                    None,
+                    None,
+                    &format!(
+                        "cannot read baseline '{}': file not found",
+                        baseline_path.display()
+                    ),
+                    Some("verify the --spec-lock baseline file path exists and is readable"),
+                );
+                process::exit(4);
+            }
+            if let Ok(candidate_src) = fs::read_to_string(&file) {
+                if let Ok(tokens) = lexer::tokenize(&candidate_src) {
+                    if let Ok(candidate_prog) = parser::Parser::new(tokens).parse_program_syntax() {
+                        match fix::spec_lock::check_spec_lock(baseline_path, &candidate_prog, &file)
+                        {
+                            Ok(diags) if !diags.is_empty() => {
+                                if format_agent {
+                                    let items: Vec<String> =
+                                        diags.iter().map(diag_to_json).collect();
+                                    println!(
+                                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], \"trust_assumptions\": []}}",
+                                        items.join(", ")
+                                    );
+                                } else {
+                                    eprintln!("WORD SPEC-LOCK FAILED ({} error(s)):", diags.len());
+                                    for d in &diags {
+                                        emit_human_diag(d);
+                                    }
+                                }
+                                process::exit(1);
+                            }
+                            Ok(_) => {}
+                            Err(msg) => {
+                                emit_error(
+                                    format_agent,
+                                    "E_PARSE",
+                                    None,
+                                    Some(&baseline_path.display().to_string()),
+                                    None,
+                                    None,
+                                    None,
+                                    &msg,
+                                    Some("fix syntax errors in the --spec-lock baseline file"),
+                                );
+                                process::exit(2);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let single::Verification {
             report,
             unverified,
@@ -1522,8 +1607,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let trust = trust.with_proof(&request.proof, unit.runtime_checks.len());
     let solver_field = trust::solver_stats_field(&request.proof);
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
-    let link_build =
-        cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;
+    let has_link_flags = !link_flags.libs.is_empty() || !link_flags.search.is_empty();
+    let has_program_externs = !unit.program().extern_fns.is_empty();
+    let link_linux = target == "linux-x64"
+        && link::host_target() == Some("linux-x64")
+        && (linker == Some(Linker::System) || has_link_flags || has_program_externs);
+    let link_native = cmd == "run" && (can_link_apple(&target) || link_linux);
+    let link_build = cmd == "build"
+        && (can_link_apple(&target) || (link_linux && linker != Some(Linker::None) && !emit_obj))
+        && unit.kind == ArtifactKind::Executable;
     if cmd == "run" && (interp || format_agent) {
         trust.print_proof(&request.proof, format_agent);
     }
@@ -1595,7 +1687,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             if debug {
                 let info = word_ir::debug::DebugInfo::for_module(program, &source_map, &module);
                 word_codegen::compile_ir_with_debug(&module, &target, &info)
-            } else if elf_object {
+            } else if elf_object || ((link_build || link_native) && target == "linux-x64") {
                 word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&module)
                     .map(Artifact::Bytes)
             } else {
@@ -1634,6 +1726,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         };
         let file_name = match target.as_str() {
             "macos-arm64" => "prog.o",
+            "linux-x64" if link_native => "prog.o",
             "windows-x64" => "prog.exe",
             _ => "prog.elf",
         };
@@ -1647,7 +1740,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         };
         if link_native {
             let exe = dir.path.join("prog");
-            if let Err(e) = link_object(&bin, &exe) {
+            if let Err(e) = link_object_with_flags(&bin, &exe, &link_flags) {
                 drop(dir);
                 emit_error(
                     format_agent,
@@ -1688,8 +1781,10 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         let compiled_bytes = if link_build {
             let exe = Path::new(&out_path);
             let linked = match &artifact {
-                Artifact::Bytes(bytes) => link_executable(bytes, exe),
-                Artifact::MachODebug(object) => link::link_debug_executable(object, exe),
+                Artifact::Bytes(bytes) => link_executable_with_flags(bytes, exe, &link_flags),
+                Artifact::MachODebug(object) => {
+                    link_debug_executable_with_flags(object, exe, &link_flags)
+                }
             };
             if size_report {
                 object_bytes = Some(artifact.into_bytes());

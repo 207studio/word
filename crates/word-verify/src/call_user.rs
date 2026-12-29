@@ -159,6 +159,7 @@ impl<'a> UnitCx<'_, 'a> {
                     Some(format!("eff {{ {} }}", req_eff)),
                     format!("declare `eff {{ {} }}` on `{}` or inject a pure handler", req_eff, f.name),
                 );
+                self.suggest_effect(f, req_eff);
             }
             self.check_crate_cap_budget(f, req_eff, Some(callee), &expr.span);
         }

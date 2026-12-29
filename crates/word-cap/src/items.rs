@@ -888,6 +888,8 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
                 f.effects.push("ffi".to_string());
             }
             f.is_pub = e.is_pub;
+            f.requires.clone_from(&e.requires);
+            f.ensures.clone_from(&e.ensures);
             Arc::new(f)
         })
         .collect();

@@ -23,6 +23,7 @@ fn problem(text: &str, pos: usize, replacement: &str) -> replay::Problem {
     .unwrap();
     replay::Problem {
         code: "E_PARSE".into(),
+        function: "f".into(),
         file: "fix.word".into(),
         line: 1,
         col: 24,
@@ -237,7 +238,7 @@ fn missing_caller_invalidates_the_replay() {
     let req = options(&args).unwrap().req;
     let snapshot = Snapshot::read(&req).unwrap();
     fs::rename(src.join("callers"), src.join(".hidden")).unwrap();
-    let replay = replay::verify(&req, &snapshot, REPAIRED);
+    let replay = replay::verify(&req, &snapshot, REPAIRED, None, None);
     fs::rename(src.join(".hidden"), src.join("callers")).unwrap();
     assert!(replay.is_err());
     assert_eq!(fs::read_to_string(entry).unwrap(), ORIGINAL);
@@ -298,4 +299,119 @@ fn policy_change_invalidates_plan() {
     fs::write(&manifest, format!("{package}allowed_effects = []\n")).unwrap();
     assert!(snapshot.publish(&opts.req, REPAIRED).is_err());
     assert_eq!(fs::read_to_string(entry).unwrap(), ORIGINAL);
+}
+
+#[test]
+fn spec_lock_flag_is_unique_and_keeps_other_arguments() {
+    let args = |words: &str| {
+        words
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let expected = args("--check f.word --format agent");
+    for words in [
+        "--check --spec-lock before.word f.word --format agent",
+        "--check f.word --format agent --spec-lock=before.word",
+    ] {
+        let (rest, lock) = spec_lock::take_spec_lock_flag(&args(words)).unwrap();
+        assert_eq!(rest, expected);
+        assert_eq!(lock.as_deref(), Some(Path::new("before.word")));
+    }
+    assert_eq!(
+        spec_lock::take_spec_lock_flag(&expected),
+        Ok((expected, None))
+    );
+    for words in [
+        "--spec-lock",
+        "--spec-lock=",
+        "--spec-lock --check",
+        "--spec-lock=a --spec-lock b",
+    ] {
+        assert!(spec_lock::take_spec_lock_flag(&args(words)).is_err());
+    }
+}
+
+#[test]
+fn spec_lock_matches_nested_loops_in_order_and_compares_each_clause() {
+    let baseline = "fn f(x:i64) -> i64 req x>=0 req x<10 ens ret>=0 ens ret<10 {
+        if true { while x<0 inv x>=0 inv x<10 dec x { while x<0 inv x==0 dec x {} } }
+        while x<0 inv x<1 {} ret x }";
+    let compare = |candidate: &str| {
+        spec_lock::check_spec_lock_sources(baseline, candidate, "test.word").unwrap()
+    };
+    let ok = baseline
+        .replace("req x>=0 ", "")
+        .replace("inv x>=0 inv x<10", "inv x < 10 inv x >= 0 inv true");
+    assert!(compare(&ok).is_empty());
+    for changed in [
+        baseline.replace("inv x==0", "inv true"),
+        baseline.replace("inv x>=0", ""),
+        baseline.replace("inv x==0 dec x", "inv x==0"),
+        baseline
+            .replace("inv x<1 {}", "inv x==0 {}")
+            .replace("inv x==0 dec", "inv x<1 dec"),
+        baseline.replace("ens ret>=0", "ens true"),
+        baseline.replace("req x<10", "req x<9"),
+    ] {
+        let ds = compare(&changed);
+        assert!(!ds.is_empty(), "{changed}");
+        assert!(ds
+            .iter()
+            .all(|d| d.code == "E_SPEC_WEAKENED" && d.file == "test.word" && d.function == "f"));
+    }
+}
+
+#[test]
+fn spec_lock_distinguishes_literals_from_trust_sites() {
+    let base = "fn f() { rt.trap() } fn g() {}";
+    let check = |src: &str| spec_lock::check_spec_lock_sources(base, src, "c.word").unwrap();
+    assert!(check(r#"fn g() { let s = "rt.trap()"; } fn f() { rt.trap() }"#).is_empty());
+    let moved = check("fn f() {} fn g() { rt.trap() }");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].function, "g");
+    assert_eq!(check("fn f() { rt.trap(); rt.trap() } fn g() {}").len(), 1);
+}
+
+#[test]
+fn effect_edits_are_restricted_by_code_and_capability() {
+    let text = "fn f() { io.println(1) }";
+    for effect in [
+        "raw_mem",
+        "ffi",
+        "diverge",
+        "rt.trap",
+        "trusted_model",
+        "clock",
+        "io, ffi",
+        "io } req false eff { io",
+    ] {
+        let mut p = problem(text, 7, &format!("eff {{ {effect} }} "));
+        p.code = "E_EFFECT_DENIED".into();
+        assert_eq!(propose(text, &[p]), None);
+    }
+    assert_eq!(propose(text, &[problem(text, 7, "eff { io } ")]), None);
+}
+
+#[test]
+fn replay_accepts_only_the_diagnosed_effect_on_its_owner() {
+    let dir = TempDir::create().unwrap();
+    let path = dir.path.join("fix.word");
+    let src = "fn f() { io.println(1) } fn g() {}";
+    fs::write(&path, src).unwrap();
+    let args = [path.display().to_string()];
+    let req = options(&args).unwrap().req;
+    let snapshot = Snapshot::read(&req).unwrap();
+    let review = |text: &str| replay::verify(&req, &snapshot, text, None, Some(src)).unwrap();
+    let old = review(src);
+    let repaired = src.replace("f() {", "f() eff { io } {");
+    assert!(review(&repaired).reduces(&old));
+    for change in [
+        repaired.replace("{ io }", "{ io, mem }"),
+        repaired.replace("g() {}", "g() eff { io } {}"),
+    ] {
+        let unauthorized = review(&change);
+        assert_eq!(unauthorized.exit, 0);
+        assert!(!unauthorized.reduces(&old));
+    }
 }

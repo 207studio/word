@@ -650,7 +650,7 @@ impl CodegenX64 {
                 name: f.export_name.as_deref().unwrap_or(&f.name),
                 offset: start as u64,
                 size: (end - start) as u64,
-                global: f.is_pub || f.is_extern_c,
+                global: f.is_pub || f.is_extern_c || Some(f.id) == module.entry,
             })
             .collect();
         let mut relocs = Vec::with_capacity(cg.str_fixups.len() + cg.extern_fixups.len());

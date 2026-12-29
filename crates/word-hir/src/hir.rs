@@ -429,6 +429,9 @@ pub struct HirExternFn {
     pub crate_name: String,
     pub params: Vec<HirParam>,
     pub ret_ty: HirTy,
+    pub requires: Vec<HirExpr>,
+    pub ensures: Vec<HirExpr>,
+    pub locals: Vec<HirLocal>,
 }
 
 #[derive(Debug, Clone)]

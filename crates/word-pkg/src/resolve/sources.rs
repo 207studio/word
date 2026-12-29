@@ -363,6 +363,7 @@ pub fn single_file_graph(
         sealed_effects: BTreeSet::new(),
         target_entries: BTreeMap::new(),
         pal: None,
+        link: None,
     };
     WorkspaceGraph::assemble(Assembly {
         root_dir: dir,

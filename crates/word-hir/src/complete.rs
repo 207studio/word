@@ -186,8 +186,14 @@ impl Scan {
             };
             self.params(item, &f.params);
             self.ty(item, &f.ret_ty, none, "return");
-            let refinements = f.params.iter().filter_map(|p| p.refinement.as_ref());
-            self.tree(item, refinements.map(Node::Expr));
+            self.locals(item, &f.locals);
+            let specs = f
+                .params
+                .iter()
+                .filter_map(|p| p.refinement.as_ref())
+                .chain(&f.requires)
+                .chain(&f.ensures);
+            self.tree(item, specs.map(Node::Expr));
         }
         for i in &hir.ifaces {
             for m in &i.methods {

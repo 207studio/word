@@ -1289,6 +1289,8 @@ fn pal_audit_keeps_actual_system_and_foreign_calls_separate_from_semantic_effect
         name: "host".into(),
         params: vec![],
         ret_ty: Type::I64,
+        requires: Vec::new(),
+        ensures: Vec::new(),
         effects: vec![],
         span: at(),
     });

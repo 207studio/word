@@ -10,6 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use word_ast::ast;
 use word_codegen::macho64::MachODebugObject;
 use word_hash::ProofCache;
+use word_manifest::manifest::{valid_link_lib, valid_link_search};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
 use word_verify::Diagnostic;
@@ -22,7 +23,7 @@ use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
 pub const OBJ_WORKFLOW_HINT: &str =
     "use `--emit=obj` (or `--linker=none`) and link the object with your own toolchain";
 pub const LINK_HINT: &str =
-    "install the Xcode command line tools and declare only extern symbols that libSystem provides";
+    "check that cc is installed and supply required libraries with --link-lib and --link-search";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Linker {
@@ -53,7 +54,10 @@ pub fn can_link_apple(target: &str) -> bool {
 }
 
 pub fn check_system_linker(target: &str, has_externs: bool) -> Result<(), String> {
-    if can_link_apple(target) || (is_elf_exec_target(target) && !has_externs) {
+    if can_link_apple(target)
+        || (target == "linux-x64" && host_target() == Some(target))
+        || (is_elf_exec_target(target) && !has_externs)
+    {
         Ok(())
     } else if is_elf_exec_target(target) {
         Err(format!(
@@ -125,8 +129,61 @@ impl Drop for TempDir {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LinkFlags {
+    pub libs: Vec<String>,
+    pub search: Vec<PathBuf>,
+}
+
+impl LinkFlags {
+    pub fn for_binary(&self, ws: &ResolvedWorkspace, bin: &str) -> Self {
+        let mut flags = self.clone();
+        for name in ws
+            .graph
+            .transitive_closure(bin)
+            .expect("validated closure")
+            .iter()
+            .rev()
+        {
+            if let Some(link) = &ws.graph.crates[name].link {
+                flags.libs.extend_from_slice(&link.libs);
+                flags.search.extend_from_slice(&link.search);
+            }
+        }
+        flags.dedup();
+        flags
+    }
+
+    fn dedup(&mut self) {
+        let mut libs = std::collections::HashSet::new();
+        self.libs.retain(|lib| libs.insert(lib.clone()));
+        let mut search = std::collections::HashSet::new();
+        self.search.retain(|path| search.insert(path.clone()));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.libs.is_empty() && self.search.is_empty()
+    }
+
+    fn apply(&self, cc: &mut Command) {
+        for path in &self.search {
+            cc.arg("-L").arg(path);
+        }
+        for lib in &self.libs {
+            cc.arg("-l").arg(lib);
+        }
+    }
+}
+
 pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
-    run_linker(Command::new("cc").arg(object).arg("-o").arg(exe))
+    link_object_with_flags(object, exe, &LinkFlags::default())
+}
+
+pub fn link_object_with_flags(object: &Path, exe: &Path, flags: &LinkFlags) -> Result<(), String> {
+    let mut cc = Command::new("cc");
+    cc.arg(object).arg("-o").arg(exe);
+    flags.apply(&mut cc);
+    run_linker(&mut cc)
 }
 
 fn run_linker(cc: &mut Command) -> Result<(), String> {
@@ -169,8 +226,15 @@ fn main_address(exe: &Path) -> Result<u64, String> {
         .ok_or_else(|| "nm did not report the linked _main address".into())
 }
 
-pub fn link_debug_executable(object: &MachODebugObject, exe: &Path) -> Result<Vec<u8>, String> {
-    let parent = exe.parent().unwrap_or(Path::new("."));
+pub fn link_debug_executable_with_flags(
+    object: &MachODebugObject,
+    exe: &Path,
+    flags: &LinkFlags,
+) -> Result<Vec<u8>, String> {
+    let parent = exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let dir = TempDir::create_in(parent)?;
     let obj = dir.write_executable("prog.o", &object.bytes)?;
     let prog = dir.path.join("prog");
@@ -179,6 +243,7 @@ pub fn link_debug_executable(object: &MachODebugObject, exe: &Path) -> Result<Ve
         .arg("-o")
         .arg(&prog)
         .args(["-Wl,-S", "-Wl,-segprot,__DWARF,r--,r--"]);
+    flags.apply(&mut cc);
     let write_section = |name: &str, bytes: &[u8]| {
         let path = dir.path.join(name);
         fs::write(&path, bytes).map_err(|e| format!("failed to stage {name}: {e}"))?;
@@ -208,7 +273,11 @@ pub fn link_debug_executable(object: &MachODebugObject, exe: &Path) -> Result<Ve
     Ok(bytes)
 }
 
-pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {
+pub fn link_executable_with_flags(
+    object: &[u8],
+    exe: &Path,
+    flags: &LinkFlags,
+) -> Result<Vec<u8>, String> {
     let dir = TempDir::create()?;
     let obj = dir.write_executable("prog.o", object)?;
     let parent = exe.parent().filter(|p| !p.as_os_str().is_empty());
@@ -216,7 +285,7 @@ pub fn link_executable(object: &[u8], exe: &Path) -> Result<Vec<u8>, String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create output directory: {}", e))?;
     }
-    link_object(&obj, exe)?;
+    link_object_with_flags(&obj, exe, flags)?;
     fs::read(exe).map_err(|e| format!("failed to read '{}': {}", exe.display(), e))
 }
 
@@ -345,8 +414,13 @@ fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
 }
 
 fn take_flag(args: &[String], name: &str, agent_fmt: bool) -> (Vec<String>, Option<String>) {
+    let (rest, mut values) = take_values(args, name, agent_fmt);
+    (rest, values.pop())
+}
+
+fn take_values(args: &[String], name: &str, agent_fmt: bool) -> (Vec<String>, Vec<String>) {
     let mut rest = Vec::with_capacity(args.len());
-    let mut value = None;
+    let mut values = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
@@ -356,18 +430,44 @@ fn take_flag(args: &[String], name: &str, agent_fmt: bool) -> (Vec<String>, Opti
         }
         match arg.strip_prefix(name) {
             Some("") => match iter.next() {
-                Some(v) => value = Some(v.clone()),
+                Some(v) => values.push(v.clone()),
                 None => usage_exit(
                     agent_fmt,
                     &format!("missing value for `{}`", name),
                     "run `wordc --help` for usage",
                 ),
             },
-            Some(tail) if tail.starts_with('=') => value = Some(tail[1..].to_string()),
+            Some(tail) if tail.starts_with('=') => values.push(tail[1..].to_string()),
             _ => rest.push(arg.clone()),
         }
     }
-    (rest, value)
+    (rest, values)
+}
+
+pub fn take_link_flags(args: &[String]) -> (Vec<String>, LinkFlags) {
+    let agent_fmt = crate::json::wants_agent_format(args, false);
+    let (rest, libs) = take_values(args, "--link-lib", agent_fmt);
+    if libs.iter().any(|s| !valid_link_lib(s)) {
+        usage_exit(
+            agent_fmt,
+            "invalid --link-lib value",
+            "pass a library name such as sqlite3",
+        );
+    }
+    let (rest, search) = take_values(&rest, "--link-search", agent_fmt);
+    if search.iter().any(|s| !valid_link_search(s)) {
+        usage_exit(
+            agent_fmt,
+            "invalid --link-search value",
+            "pass a non-empty directory path",
+        );
+    }
+    let mut flags = LinkFlags {
+        libs,
+        search: search.into_iter().map(PathBuf::from).collect(),
+    };
+    flags.dedup();
+    (rest, flags)
 }
 
 pub fn take_std_flag(args: &[String]) -> (Vec<String>, Option<PathBuf>) {
@@ -411,6 +511,17 @@ pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extern_linking_requires_a_supported_native_host() {
+        for target in ["linux-x64", "macos-arm64"] {
+            assert_eq!(
+                check_system_linker(target, true).is_ok(),
+                host_target() == Some(target)
+            );
+        }
+        assert!(check_system_linker("linux-arm64", true).is_err());
+    }
 
     #[test]
     fn changed_dependency_body_is_rechecked_after_successful_crate_proofs() {

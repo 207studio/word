@@ -13,6 +13,7 @@ use word_codegen::{
     pe64,
     wasm::CodegenWasm,
     x64::CodegenX64,
+    Artifact,
 };
 use word_hash::{contract_hash, record::ProofSource, sha256_hex, CrateProofCache};
 use word_manifest::manifest::{CrateKind, TARGET_NAMES};
@@ -26,8 +27,9 @@ use crate::json::{
     json_str, json_str_array, ownership_prefix, wants_agent_format,
 };
 use crate::link::{
-    check_system_linker, link_executable, linked_target_program, take_linker_flag, take_std_flag,
-    take_target_flag, LinkError, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
+    check_system_linker, link_debug_executable_with_flags, link_executable_with_flags,
+    linked_target_program, take_link_flags, take_linker_flag, take_std_flag, take_target_flag,
+    LinkError, LinkFlags, Linker, LINK_HINT, OBJ_WORKFLOW_HINT,
 };
 use crate::load::{self, LoadedWorkspace};
 use crate::merge;
@@ -57,12 +59,20 @@ pub fn lower_unit(
     unit: &CheckedUnit,
     opt: word_ir_lower::OptLevel,
 ) -> Result<(word_ir::IrModule, word_ir_lower::CacheStats), String> {
+    lower_with_lines(unit, opt, false)
+}
+
+fn lower_with_lines(
+    unit: &CheckedUnit,
+    opt: word_ir_lower::OptLevel,
+    track_lines: bool,
+) -> Result<(word_ir::IrModule, word_ir_lower::CacheStats), String> {
     unit.emit(
         word_ir_lower::LowerOptions {
             keep_pub_exports: unit.kind.keep_public(),
         },
         opt,
-        false,
+        track_lines,
     )
 }
 
@@ -285,7 +295,7 @@ pub fn ws_usage() {
         "    Seeding ignores WORD_CACHE_DIR and rejects --runtime-checks, --solver and --no-cache."
     );
     eprintln!("    Builds with --std=<std_root> read matching proofs for the same compiler and target. Only the user cache receives new entries.");
-    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws build          [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--debug] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
@@ -1252,10 +1262,10 @@ struct Assembled {
     plan: Option<word_ir::live::RuntimePlan>,
     roots: pipeline::Roots,
     kind: ArtifactKind,
-    bytes: Vec<u8>,
+    artifact: Artifact,
     header: Option<String>,
     link_stats: crate::link::LinkStats,
-    link_exe: bool,
+    link_flags: Option<LinkFlags>,
     ir: word_ir_lower::CacheStats,
     elapsed: u128,
 }
@@ -1364,7 +1374,7 @@ fn cmd_ws_build(args: &[String]) {
     let mut dir: Option<String> = None;
     let mut crate_filter: Option<String> = None;
     let mut release = false;
-    let mut target_raw = String::from("linux-x64");
+    let mut debug = false;
     let mut size_report = false;
     let mut out_opt: Option<String> = None;
     let mut jobs = default_jobs();
@@ -1372,7 +1382,13 @@ fn cmd_ws_build(args: &[String]) {
     let mut use_cache = true;
 
     let (args, std_dir) = take_std_flag(args);
+    let (args, cli_flags) = take_link_flags(&args);
     let (args, linker) = take_linker_flag(&args);
+    let mut target_raw = if linker == Some(Linker::System) {
+        crate::link::default_target().to_owned()
+    } else {
+        "linux-x64".to_owned()
+    };
     let args = args.as_slice();
 
     let mut i = 0;
@@ -1418,6 +1434,8 @@ fn cmd_ws_build(args: &[String]) {
             }
         } else if arg == "--release" {
             release = true;
+        } else if arg == "--debug" {
+            debug = true;
         } else if arg == "--size-report" {
             size_report = true;
         } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
@@ -1511,7 +1529,7 @@ fn cmd_ws_build(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws build`", arg),
-                Some("supported flags: --crate=<name>, --release, --target=<t1,t2>, -o <out>, --jobs=N, --format=agent|human, --no-cache"),
+                Some("supported flags: --crate=<name>, --release, --target=<t1,t2>, -o <out>, --linker=system|none, --link-lib, --link-search, --debug, --jobs=N, --format=agent|human, --no-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -1790,13 +1808,23 @@ fn cmd_ws_build(args: &[String]) {
             let (bin_crate, target) = &plan[i];
             let ws = &loads[target].ws;
             let t_cg = Instant::now();
-            let link_exe = linker == Some(Linker::System)
-                && is_apple_object_target(target)
-                && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+            let system =
+                linker == Some(Linker::System) && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+            if !system && !cli_flags.is_empty() {
+                return Err(AssemblyError::Linker(
+                    "native library flags require a binary with --linker=system".into(),
+                ));
+            }
+            if debug && !(system && crate::link::can_link_apple(target)) {
+                return Err(AssemblyError::Linker(
+                    "ws build --debug requires a native macos-arm64 binary with --linker=system"
+                        .into(),
+                ));
+            }
             let kind = if ws.graph.crates[bin_crate].pal.is_some() {
                 ArtifactKind::Pal
             } else {
-                ArtifactKind::build(target, is_apple_object_target(target) && !link_exe)
+                ArtifactKind::build(target, is_apple_object_target(target) && !system)
             };
             let (mut linked, link_stats) =
                 linked_target_program(ws, bin_crate, target, kind, worker, use_cache)
@@ -1808,15 +1836,15 @@ fn cmd_ws_build(args: &[String]) {
             } else {
                 word_ir_lower::OptLevel::Fast
             };
-            let module = lower_unit(&linked, opt);
+            let (module, ir) =
+                lower_with_lines(&linked, opt, debug).map_err(AssemblyError::Codegen)?;
+            let flags = system.then(|| cli_flags.for_binary(ws, bin_crate));
+            let native =
+                !module.externs.is_empty() || flags.as_ref().is_some_and(|f| !f.is_empty());
             if linker == Some(Linker::System) {
-                check_system_linker(
-                    target,
-                    module.as_ref().is_ok_and(|(m, _)| !m.externs.is_empty()),
-                )
-                .map_err(AssemblyError::Linker)?;
+                check_system_linker(target, native).map_err(AssemblyError::Linker)?;
             }
-            let (module, ir) = module.map_err(AssemblyError::Codegen)?;
+            let link_flags = flags.filter(|_| is_apple_object_target(target) || native);
             if size_report {
                 let closure = ws
                     .graph
@@ -1831,8 +1859,20 @@ fn cmd_ws_build(args: &[String]) {
                 }
                 linked.roots.record_module(&module);
             }
-            let (bytes, plan) =
-                word_ir::live::capture(size_report, || compile_module_bytes(&linked, &module));
+            let (artifact, plan) = word_ir::live::capture(size_report, || {
+                if debug {
+                    let info = word_ir::debug::DebugInfo::for_module(
+                        linked.program(),
+                        &ws.source_map,
+                        &module,
+                    );
+                    word_codegen::compile_ir_with_debug(&module, target, &info)
+                } else if target == "linux-x64" && link_flags.is_some() {
+                    CodegenX64::compile_ir_to_elf_object_bytes(&module).map(Artifact::Bytes)
+                } else {
+                    compile_module_bytes(&linked, &module).map(Artifact::Bytes)
+                }
+            });
             let header =
                 is_apple_object_target(target).then(|| c_header_source(&linked, bin_crate));
             Ok(Assembled {
@@ -1842,10 +1882,10 @@ fn cmd_ws_build(args: &[String]) {
                 plan,
                 kind: linked.kind,
                 roots: linked.roots,
-                bytes: bytes.map_err(AssemblyError::Codegen)?,
+                artifact: artifact.map_err(AssemblyError::Codegen)?,
                 header,
                 link_stats,
-                link_exe,
+                link_flags,
                 ir,
                 elapsed: t_cg.elapsed().as_micros(),
             })
@@ -1866,10 +1906,10 @@ fn cmd_ws_build(args: &[String]) {
             plan,
             roots,
             kind,
-            bytes,
+            artifact,
             header,
             link_stats,
-            link_exe,
+            link_flags,
             ir,
             elapsed,
         } = artifact;
@@ -1903,17 +1943,26 @@ fn cmd_ws_build(args: &[String]) {
         }
         let mut header_base = out_path.clone();
         let mut object_bytes = None;
-        let written = if link_exe {
-            if out_opt.as_deref().map(Path::new) != Some(out_path.as_path()) {
+        let written = if let Some(flags) = link_flags {
+            if is_apple_object_target(target)
+                && out_opt.as_deref().map(Path::new) != Some(out_path.as_path())
+            {
                 out_path.set_extension("");
             }
             header_base = PathBuf::from(format!("{}.o", out_path.display()));
-            let result = link_executable(&bytes, &out_path).map_err(|e| ("E_LINK", e, LINK_HINT));
+            let result = match &artifact {
+                Artifact::Bytes(bytes) => link_executable_with_flags(bytes, &out_path, &flags),
+                Artifact::MachODebug(object) => {
+                    link_debug_executable_with_flags(object, &out_path, &flags)
+                }
+            }
+            .map_err(|e| ("E_LINK", e, LINK_HINT));
             if size_report {
-                object_bytes = Some(bytes);
+                object_bytes = Some(artifact.into_bytes());
             }
             result
         } else {
+            let bytes = artifact.into_bytes();
             fs::write(&out_path, &bytes).map(|()| bytes).map_err(|e| {
                 (
                     "E_IO",
@@ -2215,14 +2264,15 @@ fn format_compact_extern(own_ident: &str, x: &ast::ExternFnDecl) -> String {
         })
         .collect();
     let vis = if x.is_pub { "pub " } else { "" };
-    format!(
+    let sig = format!(
         "{}extern \"C\" fn {}({}) -> {} eff {{{}}}",
         vis,
         x.name,
         params.join(", "),
         format_demangled_type(own_ident, &x.ret_ty),
         x.effects.join(", ")
-    )
+    );
+    compact_clauses(sig, &x.requires, &x.ensures)
 }
 
 fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
@@ -2261,10 +2311,14 @@ fn format_compact_fn(own_ident: &str, f: &ast::FnDecl) -> String {
     if !f.effects.is_empty() {
         sig.push_str(&format!(" eff {{{}}}", f.effects.join(", ")));
     }
-    for req in &f.requires {
+    compact_clauses(sig, &f.requires, &f.ensures)
+}
+
+fn compact_clauses(mut sig: String, requires: &[ast::Expr], ensures: &[ast::Expr]) -> String {
+    for req in requires {
         sig.push_str(&format!(" req {}", req.to_source()));
     }
-    for ens in &f.ensures {
+    for ens in ensures {
         sig.push_str(&format!(" ens {}", ens.to_source()));
     }
     sig

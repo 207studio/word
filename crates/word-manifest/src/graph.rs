@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 pub use crate::manifest::check_target_name;
 use crate::manifest::{
     canonical_in_workspace, expand_workspace_members, manifest_is_file, CrateKind, DepSpec,
-    ManifestFile, PackageManifest, PalManifest,
+    LinkManifest, ManifestFile, PackageManifest, PalManifest,
 };
 use crate::{is_valid_crate_name, normalize_crate_ident, PkgError, PkgErrorCode};
 
@@ -27,6 +27,7 @@ pub struct CrateSpec {
     pub sealed_effects: BTreeSet<String>,
     pub target_entries: BTreeMap<String, PathBuf>,
     pub pal: Option<PalManifest>,
+    pub link: Option<LinkManifest>,
 }
 
 impl CrateSpec {
@@ -852,6 +853,7 @@ fn insert_crate_spec(
             sealed_effects: pkg.sealed_effects,
             target_entries: pkg.target_entries,
             pal: pkg.pal,
+            link: pkg.link,
         },
     );
     Ok(())
@@ -1049,6 +1051,7 @@ mod tests {
             sealed_effects: BTreeSet::new(),
             target_entries: BTreeMap::new(),
             pal: None,
+            link: None,
         };
         (name, spec)
     }

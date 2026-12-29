@@ -1,0 +1,13 @@
+extern "C" {
+    fn sqlite3_libversion_number() -> i32 ens ret >= 3000000;
+    fn sqlite3_sleep(ms: i32) -> i32 req ms >= 0 && ms <= 10 ens ret >= 0;
+}
+
+fn main() -> i64 eff { ffi } {
+    let version = sqlite3_libversion_number();
+    assert(version >= 3000000);
+    let slept = sqlite3_sleep(1);
+    assert(slept >= 0);
+    if version < 3000000 || slept < 0 { ret 1; }
+    ret 0;
+}

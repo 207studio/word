@@ -32,36 +32,138 @@ fn body_has_early_exit(stmts: &[Stmt]) -> bool {
     })
 }
 
-fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
-    if !test_prefix.is_empty() || body_has_early_exit(body) {
-        return None;
+fn counted_bounds(cond: &Expr) -> Option<(&Expr, &Expr)> {
+    match &cond.kind {
+        ExprKind::BinOp(BinOp::Lt, lhs, rhs) => Some((lhs, rhs)),
+        ExprKind::UnOp(UnOp::Not, inner) => match &inner.kind {
+            ExprKind::BinOp(BinOp::Ge, lhs, rhs) => Some((lhs, rhs)),
+            _ => None,
+        },
+        _ => None,
     }
-    let ExprKind::BinOp(BinOp::Lt, lhs, rhs) = &cond.kind else {
+}
+
+fn counted_step<'a>(cond: &'a Expr, body: &[Stmt]) -> Option<(&'a str, &'a str)> {
+    let (lhs, rhs) = counted_bounds(cond)?;
+    let (ExprKind::Var(counter), ExprKind::Var(bound)) = (&lhs.kind, &rhs.kind) else {
         return None;
     };
-    let (ExprKind::Var(counter), ExprKind::Var(hi)) = (&lhs.kind, &rhs.kind) else {
-        return None;
-    };
-    if !hi.starts_with("__for_hi_") {
-        return None;
-    }
-    let Some(Stmt {
-        kind: StmtKind::Assign { name, value },
-        ..
-    }) = body.last()
-    else {
+    let StmtKind::Assign { name, value } = &body.last()?.kind else {
         return None;
     };
     let ExprKind::BinOp(BinOp::Add, v, step) = &value.kind else {
         return None;
     };
-    (name == counter
-        && matches!(&v.kind, ExprKind::Var(cur) if cur == counter)
-        && matches!(step.kind, ExprKind::Int(1)))
-    .then(|| counter.clone())
+    if name != counter
+        || !matches!(&v.kind, ExprKind::Var(cur) if cur == counter)
+        || !matches!(step.kind, ExprKind::Int(1))
+    {
+        return None;
+    }
+    Some((counter, bound))
+}
+
+fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
+    if !test_prefix.is_empty() || body_has_early_exit(body) {
+        return None;
+    }
+    let (counter, hi) = counted_step(cond, body)?;
+    hi.starts_with("__for_hi_").then(|| counter.to_owned())
+}
+
+fn counted_invariant<'a>(prefix: &[Stmt], stmt: &'a Stmt) -> Option<(&'a str, &'a str, Expr)> {
+    let StmtKind::While {
+        test_prefix,
+        cond,
+        body,
+        invariants,
+        ..
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    let (counter, bound) = counted_step(cond, body)?;
+    if !test_prefix.is_empty()
+        || counter == bound
+        || counter.starts_with("__")
+        || bound.starts_with("__")
+    {
+        return None;
+    }
+    let initial = prefix.iter().rev().find_map(|s| match &s.kind {
+        StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } if name == counter => {
+            Some(value)
+        }
+        _ => None,
+    })?;
+    if !matches!(initial.kind, ExprKind::Int(0)) {
+        return None;
+    }
+    let (lhs, rhs) = counted_bounds(cond)?;
+    let span = cond.span;
+    let binary = |op, a, b| Expr {
+        kind: ExprKind::BinOp(op, Box::new(a), Box::new(b)),
+        span,
+    };
+    let lo = binary(
+        BinOp::Le,
+        Expr {
+            kind: ExprKind::Int(0),
+            span,
+        },
+        lhs.clone(),
+    );
+    let hi = binary(BinOp::Le, lhs.clone(), rhs.clone());
+    let inv = binary(BinOp::And, lo, hi);
+    let source = inv.to_source();
+    (!invariants.iter().any(|e| e.to_source() == source)).then_some((counter, bound, inv))
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn replay_invariant(
+        &self,
+        f: &FnDecl,
+        span: &Span,
+    ) -> Option<word_ast::EditCandidate> {
+        let map = self.sourcemap.as_ref()?;
+        if self.discovery.in_trial()
+            || self.unmodeled_assumption
+            || crate::loop_replay::enabled()
+            || f.is_proof()
+            || f.mono_origin.is_some()
+            || self.options.runtime_checks
+            || self.diagnostics.len() != 1
+        {
+            return None;
+        }
+        let (i, stmt, (counter, bound, inv)) =
+            f.body.iter().enumerate().rev().find_map(|(i, stmt)| {
+                if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
+                    return None;
+                }
+                counted_invariant(&f.body[..i], stmt).map(|inv| (i, stmt, inv))
+            })?;
+        let edit = crate::edits::Written::invariant(map, stmt, counter, bound)?;
+        let unit = self
+            .program
+            .functions
+            .iter()
+            .position(|decl| std::ptr::eq(decl, f))?;
+        let mut program = self.program.clone();
+        let StmtKind::While { invariants, .. } = &mut program.functions[unit].body[i].kind else {
+            return None;
+        };
+        invariants.push(inv);
+        let mut verifier = crate::Verifier::new_for_target(&program, &self.target)
+            .with_options(&self.options)
+            .with_cap_policy(self.cap_policy.clone());
+        verifier.prepare();
+        let mut trial = UnitCx::new(&verifier.frozen);
+        trial.written_first = true;
+        trial.verify_fn(crate::unit::UnitId::Function(unit));
+        (trial.diagnostics.is_empty() && !trial.unmodeled_assumption).then_some(edit)
+    }
+
     pub(crate) fn for_range(
         &mut self,
         f: &FnDecl,
@@ -321,13 +423,12 @@ impl<'a> UnitCx<'_, 'a> {
             test_prefix,
             cond,
             body,
-            invariants,
             ..
         } = &stmt.kind
         else {
             return None;
         };
-        if !test_prefix.is_empty() || !invariants.is_empty() {
+        if !test_prefix.is_empty() {
             return None;
         }
         let [Stmt {
@@ -337,12 +438,34 @@ impl<'a> UnitCx<'_, 'a> {
         else {
             return None;
         };
-        let ExprKind::BinOp(BinOp::Sub, counter, step) = &value.kind else {
-            return None;
+        let (step_op, counter, step) = match &value.kind {
+            ExprKind::BinOp(op @ (BinOp::Sub | BinOp::Add), counter, step) => {
+                let ExprKind::Int(step) = step.kind else {
+                    return None;
+                };
+                if step <= 0 {
+                    return None;
+                }
+                (*op, counter, step)
+            }
+            _ => return None,
         };
-        let ExprKind::Int(step) = step.kind else {
-            return None;
+        let safe_ident = |ident: &str| {
+            !ident.starts_with("__")
+                && !matches!(
+                    ident,
+                    "diverge" | "raw_mem" | "ffi" | "trap" | "inout" | "budget"
+                )
+                && ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         };
+        if !matches!(&counter.kind, ExprKind::Var(v) if v == name)
+            || !st.var_types.get(name)?.is_integer()
+            || !safe_ident(name)
+        {
+            return None;
+        }
         let comparison = match &cond.kind {
             ExprKind::UnOp(UnOp::Not, inner) => &inner.kind,
             other => other,
@@ -350,20 +473,32 @@ impl<'a> UnitCx<'_, 'a> {
         let ExprKind::BinOp(_, left, right) = comparison else {
             return None;
         };
-        if !matches!(&left.kind, ExprKind::Var(v) if v == name)
-            || !matches!(right.kind, ExprKind::Int(_))
-            || !matches!(&counter.kind, ExprKind::Var(v) if v == name)
-            || !st.var_types.get(name)?.is_integer()
-            || name.starts_with("__")
-            || matches!(
-                name.as_str(),
-                "diverge" | "raw_mem" | "ffi" | "trap" | "inout" | "budget"
-            )
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        if !matches!(&left.kind, ExprKind::Var(v) if v == name) {
             return None;
         }
-        let source = crate::edits::Written::at(self.sourcemap.as_ref()?, stmt.span)?;
+        let (rank_expr, increasing): (Expr, Option<&str>) = match step_op {
+            BinOp::Sub => {
+                if !matches!(right.kind, ExprKind::Int(_)) {
+                    return None;
+                }
+                (counter.as_ref().clone(), None)
+            }
+            BinOp::Add => {
+                let ExprKind::Var(bound) = &right.kind else {
+                    return None;
+                };
+                if bound == name || !st.var_types.get(bound)?.is_integer() || !safe_ident(bound) {
+                    return None;
+                }
+                let rank = Expr {
+                    kind: ExprKind::BinOp(BinOp::Sub, right.clone(), counter.clone()),
+                    span: cond.span,
+                };
+                (rank, Some(bound.as_str()))
+            }
+            _ => return None,
+        };
+        let map = self.sourcemap.as_ref()?;
         let mut trial = self.isolated();
         let mut entered = st.isolated();
         let (guard, _) = trial.bool_meaning_of(cond, &entered, &HashMap::new())?;
@@ -372,12 +507,12 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         }
         let mut plan = Plan::default();
-        plan.ranks.push(counter.as_ref().clone());
+        plan.ranks.push(rank_expr);
         trial.check_loop(context, &mut st.isolated(), Rc::new(plan));
         if !trial.diagnostics.is_empty() || trial.unmodeled_assumption {
             return None;
         }
-        source.measure(name, cond, step)
+        crate::edits::Written::measure(map, stmt, cond, name, step, increasing)
     }
 
     fn missing_loop_rank(&mut self, context: &Loop<'_>, st: &VerifyState) {

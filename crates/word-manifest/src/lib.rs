@@ -6,7 +6,7 @@ use std::ops::{Deref, DerefMut};
 
 pub use graph::{find_std_root, CrateSpec, KitRoots, WorkspaceGraph};
 pub use manifest::{
-    CrateKind, DepSpec, ManifestFile, PackageManifest, PalManifest, WorkspaceManifest,
+    CrateKind, DepSpec, LinkManifest, ManifestFile, PackageManifest, PalManifest, WorkspaceManifest,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

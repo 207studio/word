@@ -1,0 +1,8 @@
+[package]
+name = "ffi-sqlite3"
+kind = "bin"
+entry = "src/main.word"
+allowed_effects = ["ffi"]
+
+[link]
+libs = ["sqlite3"]

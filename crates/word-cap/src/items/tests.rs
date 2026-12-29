@@ -61,6 +61,8 @@ fn import(name: &str, ownership: Ownership, ty: &str) -> ExternFnDecl {
             span: Span::new(1, 1),
         }],
         ret_ty: Type::I64,
+        requires: Vec::new(),
+        ensures: Vec::new(),
         effects: Vec::new(),
         span: Span::new(1, 1),
     }

@@ -160,6 +160,21 @@ fn source_model(
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn suggest_effect(&mut self, f: &FnDecl, effect: &str) {
+        if self.discovery.in_trial() {
+            return;
+        }
+        if let Some(edit) = self
+            .sourcemap
+            .as_ref()
+            .and_then(|map| crate::edits::Written::effect(map, f, effect))
+        {
+            if let Some(diagnostic) = self.diagnostics.last_mut() {
+                diagnostic.edits.push(edit);
+            }
+        }
+    }
+
     pub(crate) fn require_effect(&mut self, f: &FnDecl, eff: &str, callee: &str, span: &Span) {
         let declared = f
             .effects
@@ -177,6 +192,7 @@ impl<'a> UnitCx<'_, 'a> {
                 Some(format!("eff {{ {} }}", eff)),
                 format!("add `eff {{ {} }}` to `{}` signature or keep function pure", eff, f.name),
             );
+            self.suggest_effect(f, eff);
             // Also check crate capability budget if undeclared effect would exceed crate policy
             self.check_crate_cap_budget(f, eff, Some(callee), span);
         }
@@ -388,6 +404,14 @@ impl<'a> UnitCx<'_, 'a> {
                     missing,
                     hint,
                 });
+                if matches!(
+                    code,
+                    "E_BOUNDS_UNPROVEN" | "E_INT_OVERFLOW" | "E_POSTCOND_FAIL"
+                ) {
+                    if let Some(edit) = self.replay_invariant(f, span) {
+                        self.diagnostics.last_mut().unwrap().edits.push(edit);
+                    }
+                }
                 false
             }
             Err(ProveErr::Unknown(_)) if site.is_some_and(|at| self.defer_check(at, span)) => false,

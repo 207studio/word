@@ -576,6 +576,8 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         name,
         params,
         ret_ty,
+        requires,
+        ensures,
         effects: _,
         span: _,
     } in extern_fns
@@ -583,6 +585,8 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         out.insert(name.clone());
         collect_ident_names_params(params, out);
         collect_ident_names_type(ret_ty, out);
+        collect_ident_names_exprs(requires, out);
+        collect_ident_names_exprs(ensures, out);
     }
     names
 }

@@ -2670,7 +2670,12 @@ mod v3_tests {
         assert_err("extern \"Rust\" fn a();", "ABI");
         assert_err("extern \"C\" fn a<T>();", "generic");
         assert_err("extern \"C\" { fn a() {} }", "expected ';'");
-        assert_err("extern \"C\" fn a() req true;", "expected '{'");
+        let contracts = parse(r#"extern "C" fn a() req true; extern "C" { fn b(x: i64) -> i64 ens ret > 0 eff { io } req x > 0; }"#).unwrap();
+        assert_eq!(contracts.extern_fns[0].requires.len(), 1);
+        let b = &contracts.extern_fns[1];
+        assert_eq!(b.requires[0].to_source(), "(x > 0)");
+        assert_eq!(b.ensures[0].to_source(), "(ret > 0)");
+        assert_eq!(b.effects, ["io", "ffi"]);
         assert_err(
             "type P = i64 { v > 0 } extern \"C\" fn a() -> P;",
             "return refinement",

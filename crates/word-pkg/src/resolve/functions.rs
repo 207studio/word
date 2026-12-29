@@ -67,25 +67,13 @@ pub(super) fn resolve_functions(
             }
         }
 
-        for req in &mut f.requires {
-            ctx.in_proof().resolve_expr(req, &bound_locals)?;
-            if check_pub_vis {
-                scope
-                    .pub_item(&orig_name, "fn")
-                    .check_expr(req, &bound_locals, req.span)?;
-            }
-        }
-
-        let mut ens_locals = bound_locals.clone();
-        ens_locals.insert("ret".to_string());
-        for ens in &mut f.ensures {
-            ctx.in_proof().resolve_expr(ens, &ens_locals)?;
-            if check_pub_vis {
-                scope
-                    .pub_item(&orig_name, "fn")
-                    .check_expr(ens, &ens_locals, ens.span)?;
-            }
-        }
+        resolve_contracts(
+            &ctx,
+            &bound_locals,
+            &mut f.requires,
+            &mut f.ensures,
+            check_pub_vis.then(|| scope.pub_item(&orig_name, "fn")),
+        )?;
 
         if let Some(ref mut dec) = f.decreases {
             ctx.in_proof().resolve_expr(dec, &bound_locals)?;
@@ -113,6 +101,26 @@ pub(super) fn resolve_functions(
         resolved_fns.push(f);
     }
     Ok(resolved_fns)
+}
+
+fn resolve_contracts(
+    ctx: &ResolveCtx<'_>,
+    locals: &BTreeSet<String>,
+    requires: &mut [word_ast::Expr],
+    ensures: &mut [word_ast::Expr],
+    public: Option<super::pub_vis::PubItem<'_>>,
+) -> Result<(), PkgError> {
+    let mut post = locals.clone();
+    post.insert("ret".into());
+    for (clauses, bound) in [(requires, locals), (ensures, &post)] {
+        for expr in clauses {
+            ctx.in_proof().resolve_expr(expr, bound)?;
+            if let Some(item) = &public {
+                item.check_expr(expr, bound, expr.span)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn resolve_externs(
@@ -148,6 +156,13 @@ pub(super) fn resolve_externs(
                 .check_type(&d.ret_ty, d.span)?;
             exports.pub_fns.insert(d.name.clone(), d.name.clone());
         }
+        resolve_contracts(
+            &ctx,
+            &bound_locals,
+            &mut d.requires,
+            &mut d.ensures,
+            d.is_pub.then(|| scope.pub_item(&d.name, "extern fn")),
+        )?;
         resolved_externs.push(d);
     }
     Ok(resolved_externs)

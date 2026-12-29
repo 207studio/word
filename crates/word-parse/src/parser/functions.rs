@@ -10,6 +10,13 @@ struct FnHead {
     ret_refinement: Option<Expr>,
 }
 
+struct FnClauses {
+    effects: Vec<String>,
+    requires: Vec<Expr>,
+    ensures: Vec<Expr>,
+    decreases: Option<Expr>,
+}
+
 impl Parser {
     pub(super) fn parse_postcondition(&mut self) -> Result<Expr, String> {
         let braced = self.advance().kind == TokenKind::LBrace;
@@ -164,15 +171,12 @@ impl Parser {
     }
 
     fn parse_fn_tail(&mut self, head: FnHead) -> Result<FnDecl, String> {
-        let FnHead {
-            is_pub,
-            span,
-            name,
-            type_params,
-            params,
-            ret_ty,
-            ret_refinement,
-        } = head;
+        let clauses = self.parse_fn_clauses(&head)?;
+        self.parse_fn_body(head, clauses)
+    }
+
+    fn parse_fn_clauses(&mut self, head: &FnHead) -> Result<FnClauses, String> {
+        let FnHead { name, params, .. } = head;
         let outer_move = self.move_bound;
         self.move_bound |= params.iter().any(|p| p.name == "move");
         let mut effects = Vec::new();
@@ -204,6 +208,33 @@ impl Parser {
             }
         }
 
+        self.move_bound = outer_move;
+        Ok(FnClauses {
+            effects,
+            requires,
+            ensures,
+            decreases,
+        })
+    }
+
+    fn parse_fn_body(&mut self, head: FnHead, clauses: FnClauses) -> Result<FnDecl, String> {
+        let FnHead {
+            is_pub,
+            span,
+            name,
+            type_params,
+            params,
+            ret_ty,
+            ret_refinement,
+        } = head;
+        let FnClauses {
+            effects,
+            requires,
+            ensures,
+            decreases,
+        } = clauses;
+        let outer_move = self.move_bound;
+        self.move_bound |= params.iter().any(|p| p.name == "move");
         let saved = std::mem::replace(
             &mut self.integer_return,
             ret_ty.is_integer().then(|| ret_ty.clone()),
@@ -510,11 +541,16 @@ impl Parser {
                 span.line, span.col, name
             ));
         }
-        let mut effects = Vec::new();
-        let after_effects = self.pos;
-        while self.peek().kind == TokenKind::Eff {
-            self.parse_effect_clause(&mut effects)?;
-        }
+        let head = FnHead {
+            is_pub,
+            span,
+            name,
+            type_params: Vec::new(),
+            params,
+            ret_ty,
+            ret_refinement,
+        };
+        let clauses = self.parse_fn_clauses(&head)?;
         if self.peek().kind != TokenKind::Semi {
             if !allow_body {
                 let t = self.peek();
@@ -523,21 +559,32 @@ impl Parser {
                     t.span.line, t.span.col, t.kind
                 ));
             }
-            self.pos = after_effects;
-            let mut f = self.parse_fn_tail(FnHead {
-                is_pub,
-                span,
-                name,
-                type_params: Vec::new(),
-                params,
-                ret_ty,
-                ret_refinement,
-            })?;
+            let mut f = self.parse_fn_body(head, clauses)?;
             f.is_extern_c = true;
             functions.push(f);
             return Ok(());
         }
         self.advance();
+        let FnHead {
+            name,
+            params,
+            ret_ty,
+            ret_refinement,
+            ..
+        } = head;
+        let FnClauses {
+            mut effects,
+            requires,
+            ensures,
+            decreases,
+        } = clauses;
+        if let Some(dec) = decreases {
+            self.record_failure(dec.span);
+            return Err(format!(
+                "line {}:{}: extern declaration '{}' cannot have a dec clause",
+                dec.span.line, dec.span.col, name
+            ));
+        }
         if ret_refinement.is_some() {
             self.record_failure(span);
             return Err(format!(
@@ -555,6 +602,8 @@ impl Parser {
             params,
             ret_ty,
             effects,
+            requires,
+            ensures,
             span,
         });
         Ok(())

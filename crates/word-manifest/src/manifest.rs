@@ -82,6 +82,13 @@ pub struct PackageManifest {
     pub sealed_effects: BTreeSet<String>,
     pub target_entries: BTreeMap<String, PathBuf>,
     pub pal: Option<PalManifest>,
+    pub link: Option<LinkManifest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkManifest {
+    pub libs: Vec<String>,
+    pub search: Vec<PathBuf>,
 }
 
 /// Parsed contents of a `Word.toml` file (may contain `[workspace]`, `[package]`/`[crate]`, or both).
@@ -215,6 +222,7 @@ fn validate_manifest_keys(doc: &TomlDoc, file: Option<&str>) -> Result<(), PkgEr
     for (section, table) in sections.chain([("package", &doc.root)]) {
         let allowed = match section {
             "workspace" => WORKSPACE_KEYS,
+            "link" => &["libs", "search"],
             "pal" => &["abi", "app", "fonts", "assets", "services"],
             "package" | "crate" => PACKAGE_KEYS,
             "dependencies" => continue,
@@ -224,7 +232,7 @@ fn validate_manifest_keys(doc: &TomlDoc, file: Option<&str>) -> Result<(), PkgEr
                     file,
                     None,
                     &format!("unknown manifest section `[{section}]`"),
-                    "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`, `[target.*]`, `[pal]`",
+                    "supported sections are `[workspace]`, `[package]`, `[crate]`, `[dependencies]`, `[target.*]`, `[pal]`, `[link]`",
                 ));
             }
         };
@@ -367,10 +375,20 @@ pub fn parse_manifest(
     let package = if let Some(pkg_tbl) = pkg_tbl_opt {
         let mut pkg = build_package_manifest(pkg_tbl, dep_tbl, crate_dir, file_str.as_deref())?;
         pkg.target_entries = target_entries;
+        if let Some(table) = doc.sections.get("link") {
+            pkg.link = Some(parse_link(table, crate_dir, file_str.as_deref())?);
+        }
         if let Some(table) = doc.sections.get("pal") {
             pkg.pal = Some(parse_pal(table, &pkg, file_str.as_deref())?);
         }
         Some(pkg)
+    } else if doc.sections.contains_key("link") {
+        return Err(make_parse_err(
+            file_str.as_deref(),
+            None,
+            "`[link]` requires a package",
+            "put `[link]` in a package manifest",
+        ));
     } else if doc.sections.contains_key("pal") {
         return Err(make_parse_err(
             file_str.as_deref(),
@@ -431,6 +449,50 @@ impl PalManifest {
             .filter(|(_, service)| **service != "image" || !self.assets.is_empty())
             .fold(0, |bits, (index, _)| bits | (1 << index))
     }
+}
+
+pub fn valid_link_search(value: &str) -> bool {
+    !value.trim().is_empty() && !value.starts_with(['-', '@']) && !value.contains('\0')
+}
+
+pub fn valid_link_lib(value: &str) -> bool {
+    valid_link_search(value) && !value.contains(char::is_whitespace)
+}
+
+fn parse_link(
+    table: &BTreeMap<String, (TomlValue, usize)>,
+    crate_dir: Option<&Path>,
+    file: Option<&str>,
+) -> Result<LinkManifest, PkgError> {
+    let list = |key: &str, valid: fn(&str) -> bool, hint: &str| {
+        let Some((value, line)) = table.get(key) else {
+            return Ok(Vec::new());
+        };
+        let items = expect_string_list(value, key, file, *line)?;
+        if items.iter().any(|s| !valid(s)) {
+            return Err(make_parse_err(
+                file,
+                Some(*line),
+                &format!("invalid value in [link].{key}"),
+                hint,
+            ));
+        }
+        Ok(items)
+    };
+    let libs = list(
+        "libs",
+        valid_link_lib,
+        "use non-empty library names without whitespace, NUL or a leading '-' or '@'",
+    )?;
+    let search = list(
+        "search",
+        valid_link_search,
+        "use non-empty directories without NUL or a leading '-' or '@'",
+    )?
+    .into_iter()
+    .map(|path| crate_dir.unwrap_or(Path::new("")).join(path))
+    .collect();
+    Ok(LinkManifest { libs, search })
 }
 
 fn parse_pal(
@@ -1004,6 +1066,7 @@ fn build_package_manifest(
         sealed_effects,
         target_entries: BTreeMap::new(),
         pal: None,
+        link: None,
     })
 }
 

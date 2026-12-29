@@ -227,9 +227,17 @@ fn extern_signature_and_effects_change_caller_hash() {
         unit(&src("(x: i32)")),
         unit(&src("(x: i64) -> i32")),
         unit(&src("(x: i64) eff { io }")),
+        unit(&src("(x: i64) req x > 0")),
+        unit(&src("(x: i64) req x >= 0")),
+        unit(&src("(x: i64) -> i32 ens ret > 0")),
+        unit(&src("(x: i64) -> i32 ens ret >= 0")),
         unit("fn main() eff { ffi } { let a = 1; c(a); }"),
     ]);
     assert_eq!(unit(&src("(x: i64)")), unit(&src("(renamed: i64)")));
+    assert_eq!(
+        unit(&src("(x: i64) -> i64 req x > 0 ens ret == x")),
+        unit(&src("(n: i64) -> i64 ens ret == n req n > 0"))
+    );
 }
 
 #[test]

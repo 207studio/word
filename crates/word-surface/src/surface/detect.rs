@@ -151,7 +151,7 @@ pub(super) fn scan(program: &Program, plans: Option<&[Expansions]>) -> Result<Si
         sites.specs(&[], alias.refinement.iter())?;
     }
     for f in &program.extern_fns {
-        sites.specs(&f.params, std::iter::empty())?;
+        sites.specs(&f.params, f.requires.iter().chain(&f.ensures))?;
     }
     for m in program.ifaces.iter().flat_map(|i| &i.methods) {
         sites.specs(

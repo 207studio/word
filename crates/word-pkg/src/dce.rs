@@ -837,6 +837,7 @@ impl<'a> DceState<'a> {
     fn visit_fn_item(&mut self, prog: &Program, name: String) {
         let fn_index = self.fn_index;
         for f in prog.extern_fns.iter().filter(|f| f.name == name) {
+            self.current_crate = f.crate_name.clone();
             let mut locals = BTreeSet::new();
             for p in &f.params {
                 self.visit_type(&p.ty);
@@ -846,6 +847,13 @@ impl<'a> DceState<'a> {
                 }
             }
             self.visit_type(&f.ret_ty);
+            for req in &f.requires {
+                self.visit_expr(req, &locals);
+            }
+            locals.insert("ret".into());
+            for ens in &f.ensures {
+                self.visit_expr(ens, &locals);
+            }
         }
         if let Some(indices) = fn_index.get(&name) {
             for &idx in indices {

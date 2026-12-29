@@ -224,6 +224,14 @@ fn test_extern_conflicts_and_reserved_names_rejected() {
     let main = "fn main() -> i64 { ret 0 }\n";
     let cases = [
         (
+            "pub extern \"C\" fn f(x: i32) -> i32 req x > 0;\n",
+            "extern \"C\" fn f(x: i32) -> i32 req x >= 0;\n",
+        ),
+        (
+            "pub extern \"C\" fn f(x: i32) -> i32 ens ret == x;\n",
+            "extern \"C\" fn f(x: i32) -> i32 ens ret > x;\n",
+        ),
+        (
             "pub extern \"C\" fn f(x: i32) -> i32;\n",
             "extern \"C\" fn f(x: i64) -> i64;\n",
         ),

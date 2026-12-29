@@ -12,13 +12,7 @@ pub(crate) struct Written<'a> {
 }
 
 impl<'a> Written<'a> {
-    pub(crate) fn at(map: &'a SourceMap, span: Span) -> Option<Self> {
-        let (_, file) = map.get(span.file_id)?;
-        if file.contains("://") {
-            return None;
-        }
-        let snapshot = map.snapshot(span.file_id)?;
-        let origins = map.origins(span.file_id)?;
+    fn offset(snapshot: &SourceSnapshot, span: Span) -> Option<usize> {
         let line = *snapshot.line_starts().get(span.line.checked_sub(1)?)?;
         let (column, _) = snapshot
             .text()
@@ -26,9 +20,17 @@ impl<'a> Written<'a> {
             .char_indices()
             .nth(span.col.checked_sub(1)?)?;
         let start = line + column;
-        if snapshot.span(start)? != span {
+        (snapshot.span(start)? == span).then_some(start)
+    }
+
+    pub(crate) fn at(map: &'a SourceMap, span: Span) -> Option<Self> {
+        let (_, file) = map.get(span.file_id)?;
+        if file.contains("://") {
             return None;
         }
+        let snapshot = map.snapshot(span.file_id)?;
+        let origins = map.origins(span.file_id)?;
+        let start = Self::offset(snapshot, span)?;
         let (key, range) = origins.iter().find_map(|(key, origin)| match origin {
             Origin::Source(range) if range.start == start => Some((key, *range)),
             _ => None,
@@ -58,6 +60,115 @@ impl<'a> Written<'a> {
         )
     }
 
+    fn insert(&self, start: usize, replacement: String) -> Option<EditCandidate> {
+        self.candidate(
+            ByteRange {
+                start,
+                end: start,
+                ..self.range
+            },
+            replacement,
+            Applicability::Certain,
+        )
+    }
+
+    fn header(&self, span: Span) -> Option<(usize, &str)> {
+        let start = Self::offset(self.snapshot, span)?;
+        let prefix = self.snapshot.text().get(start..self.range.start)?;
+        let brace = prefix
+            .rmatch_indices('{')
+            .find(|(at, _)| {
+                !prefix[..*at]
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.contains("//"))
+            })?
+            .0;
+        Some((start, &prefix[..brace]))
+    }
+
+    pub(crate) fn effect(
+        map: &'a SourceMap,
+        f: &word_ast::FnDecl,
+        effect: &str,
+    ) -> Option<EditCandidate> {
+        if f.is_proof()
+            || f.mono_origin.is_some()
+            || !matches!(
+                effect,
+                "io" | "mem" | "fs" | "net" | "os" | "sync" | "thread"
+            )
+        {
+            return None;
+        }
+        let source = Self::at(map, f.body.first()?.span)?;
+        let (start, header) = source.header(f.span)?;
+        let signature = header.strip_prefix("fn")?.trim_start();
+        if !signature
+            .strip_prefix(&f.name)?
+            .trim_start()
+            .starts_with(['(', '<'])
+        {
+            return None;
+        }
+        for (at, _) in header.rmatch_indices("eff") {
+            let before = &header[..at];
+            if before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                || before.rsplit('\n').next()?.contains("//")
+            {
+                continue;
+            }
+            let Some(rest) = header[at + 3..].trim_start().strip_prefix('{') else {
+                continue;
+            };
+            let list = rest.split_once('}')?.0.trim_end();
+            let offset = start + header.len() - rest.len();
+            if list.is_empty() && f.effects.is_empty() {
+                return source.insert(offset, effect.into());
+            }
+            let items = list.strip_suffix(',').unwrap_or(list).trim_end();
+            if items
+                .split(',')
+                .map(str::trim)
+                .eq(f.effects.iter().map(String::as_str))
+            {
+                return source.insert(offset + items.len(), format!(", {effect}"));
+            }
+        }
+        if !f.effects.is_empty() {
+            return None;
+        }
+        let gap = if header.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        source.insert(start + header.len(), format!("{gap}eff {{ {effect} }} "))
+    }
+
+    pub(crate) fn invariant(
+        map: &'a SourceMap,
+        stmt: &word_ast::Stmt,
+        counter: &str,
+        bound: &str,
+    ) -> Option<EditCandidate> {
+        let word_ast::StmtKind::While { body, cond, .. } = &stmt.kind else {
+            return None;
+        };
+        let source = Self::at(map, body.first()?.span)?;
+        let (start, header) = source.header(stmt.span)?;
+        Self::at(map, stmt.span)?.guard_end(cond)?;
+        let gap = if header.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        source.insert(
+            start + header.len(),
+            format!("{gap}inv 0 <= {counter} && {counter} <= {bound} "),
+        )
+    }
+
     pub(crate) fn literal(&self, value: i128, proposed: i64) -> Option<EditCandidate> {
         if self.snapshot.slice(self.range)? != value.to_string() {
             return None;
@@ -65,12 +176,7 @@ impl<'a> Written<'a> {
         self.candidate(self.range, proposed.to_string(), Applicability::Suggested)
     }
 
-    pub(crate) fn measure(
-        &self,
-        name: &str,
-        cond: &word_ast::Expr,
-        step: i64,
-    ) -> Option<EditCandidate> {
+    fn guard_end(&self, cond: &word_ast::Expr) -> Option<usize> {
         let mut child = self.key.clone();
         child.lexical_child_path.push(0);
         let Origin::Source(guard) = self.origins.get(&child)? else {
@@ -81,34 +187,64 @@ impl<'a> Written<'a> {
             return None;
         }
         let rendered = cond.to_source();
-        let plain = rendered.strip_prefix('(')?.strip_suffix(')')?;
+        let plain = rendered
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(&rendered);
         let actual = self.snapshot.slice(*guard)?;
         if !same_non_whitespace(actual, plain) && !same_non_whitespace(actual, &rendered) {
             return None;
         }
-        let rest = text.get(guard.end..self.range.end)?;
-        let body = rest.trim_start();
-        if rest.len() == body.len() {
+        Some(guard.end)
+    }
+
+    pub(crate) fn measure(
+        map: &'a SourceMap,
+        stmt: &word_ast::Stmt,
+        cond: &word_ast::Expr,
+        name: &str,
+        step: i64,
+        increasing: Option<&str>,
+    ) -> Option<EditCandidate> {
+        let word_ast::StmtKind::While { body, .. } = &stmt.kind else {
             return None;
-        }
-        let update = body
+        };
+        let loop_source = Self::at(map, stmt.span)?;
+        loop_source.guard_end(cond)?;
+        let body_source = Self::at(map, body.first()?.span)?;
+        let (start, header) = body_source.header(stmt.span)?;
+        let brace = start + header.len();
+        let update = loop_source
+            .snapshot
+            .text()
+            .get(brace..loop_source.range.end)?
             .strip_prefix('{')?
             .strip_suffix('}')?
             .trim()
             .trim_end_matches(';');
-        if !same_non_whitespace(update, &format!("{name} = {name} - {step}")) {
+        let matched = match increasing {
+            Some(_) => {
+                same_non_whitespace(update, &format!("{name} = {name} + {step}"))
+                    || same_non_whitespace(update, &format!("{name} += {step}"))
+            }
+            None => {
+                same_non_whitespace(update, &format!("{name} = {name} - {step}"))
+                    || same_non_whitespace(update, &format!("{name} -= {step}"))
+            }
+        };
+        if !matched {
             return None;
         }
-        let start = self.range.end - body.len();
-        self.candidate(
-            ByteRange {
-                start,
-                end: start,
-                ..self.range
-            },
-            format!("dec {name} "),
-            Applicability::Certain,
-        )
+        let gap = if header.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let expr = match increasing {
+            Some(bound) => format!("{bound} - {name}"),
+            None => name.to_string(),
+        };
+        body_source.insert(brace, format!("{gap}dec {expr} "))
     }
 }
 
@@ -285,5 +421,73 @@ mod tests {
             assert!(wire.contains(field), "{wire}");
         }
         assert!(!wire.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn safe_effect_edits_require_origins_and_replay() {
+        for (src, addition) in [
+            ("fn f() { io.println(1) }", "eff { io } "),
+            (
+                "pub fn f() eff { io } { let p = mem.alloc(8); mem.free(p, 8) }",
+                ", mem",
+            ),
+            (
+                "fn print() eff { io } { io.println(1) } fn f() { print() }",
+                "eff { io } ",
+            ),
+        ] {
+            let diags = diagnose(src, "test.word", true);
+            assert!(!diags.is_empty());
+            for d in diags {
+                assert_eq!(d.code, "E_EFFECT_DENIED");
+                apply(src, &d);
+                assert_eq!(d.edits[0].applicability, Applicability::Certain);
+                assert_eq!(d.edits[0].replacement, addition);
+            }
+            assert!(diagnose(src, "test.word", false)
+                .iter()
+                .all(|d| d.edits.is_empty()));
+        }
+    }
+
+    #[test]
+    fn never_suggest_trust_effects() {
+        for effect in ["raw_mem", "ffi", "diverge"] {
+            let src = format!("fn g() eff {{ {effect} }} {{}} fn f() {{ g() }}");
+            let ds = diagnose(&src, "test.word", true);
+            assert!(ds.iter().any(|d| d.code == "E_EFFECT_DENIED"), "{ds:?}");
+            assert!(ds.iter().all(|d| d.edits.is_empty()));
+        }
+    }
+
+    #[test]
+    fn counted_loop_replays_only_provable_invariants() {
+        let body: String = (0..8)
+            .map(|k| format!("let d{k} = 0; while d{k} < i dec i - d{k} {{ d{k} += 1; }} "))
+            .collect();
+        let src = format!("fn count(n: i64) -> i64 req n >= 0 req n <= 100 ens ret == n {{ let i = 0; while i < n dec n - i {{ {body} i = i + 1; }} ret i; }}");
+        for (code, example) in [
+            ("E_POSTCOND_FAIL", src.clone()),
+            (
+                "E_INT_OVERFLOW",
+                src.replace("ens ret == n", "")
+                    .replace("i = i + 1", "let x = 0 - i; i = i + 1"),
+            ),
+            (
+                "E_BOUNDS_UNPROVEN",
+                src.replace("ens ret == n", "")
+                    .replace("let i = 0", "let a = [0; 100]; let i = 0")
+                    .replace("i = i + 1", "let x = a[i]; i = i + 1"),
+            ),
+        ] {
+            let expected = example.replace("dec n - i {", "dec n - i inv 0 <= i && i <= n {");
+            let d = single(&example);
+            assert_eq!(d.code, code);
+            assert_eq!(d.edits[0].applicability, Applicability::Certain);
+            assert_eq!(apply(&example, &d), expected);
+        }
+        let bad = src.replace("ret == n", "ret > n");
+        let ds = diagnose(&bad, "test.word", true);
+        assert!(!ds.is_empty() && ds.iter().all(|d| d.edits.is_empty()));
     }
 }

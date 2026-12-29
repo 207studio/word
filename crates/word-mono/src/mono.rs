@@ -750,6 +750,29 @@ impl<'a> Mono<'a> {
         Ok(out)
     }
 
+    fn contracts(
+        &mut self,
+        ret_ty: &Type,
+        requires: &mut [word_ast::Expr],
+        ensures: &mut [word_ast::Expr],
+        refinement: Option<&mut word_ast::Expr>,
+    ) -> Result<(), String> {
+        self.ret_ty = ret_ty.clone();
+        for r in requires {
+            *r = self.contract(r)?;
+        }
+        self.scopes.push(HashMap::new());
+        self.declare("ret", Some(ret_ty.clone()));
+        if let Some(r) = refinement {
+            self.refinement(r, Slot::concrete(ret_ty))?;
+        }
+        for e in ensures {
+            *e = self.contract(e)?;
+        }
+        self.scopes.pop();
+        Ok(())
+    }
+
     fn function(&mut self, f: &FnDecl) -> Result<FnDecl, String> {
         if self.closures.context.owner.is_empty() {
             self.closures.context.owner = word_hir::canonical_key(&f.crate_name, &f.name);
@@ -764,19 +787,12 @@ impl<'a> Mono<'a> {
         out.params = self.params(&f.params)?;
         self.span = f.span;
         out.ret_ty = self.concrete_here(&f.ret_ty)?;
-        self.ret_ty = out.ret_ty.clone();
-        for r in &mut out.requires {
-            *r = self.contract(r)?;
-        }
-        self.scopes.push(HashMap::new());
-        self.declare("ret", Some(out.ret_ty.clone()));
-        if let Some(r) = &mut out.ret_refinement {
-            self.refinement(r, Slot::concrete(&out.ret_ty))?;
-        }
-        for e in &mut out.ensures {
-            *e = self.contract(e)?;
-        }
-        self.scopes.pop();
+        self.contracts(
+            &out.ret_ty,
+            &mut out.requires,
+            &mut out.ensures,
+            out.ret_refinement.as_mut(),
+        )?;
         if let Some(d) = &f.decreases {
             out.decreases = Some(self.proof_expr(d, None)?.expr);
         }
@@ -1606,10 +1622,14 @@ impl<'a> Mono<'a> {
                     if self.rewrite_bodies {
                         f.params = self.params(&f.params)?;
                         f.ret_ty = self.concrete_here(&f.ret_ty)?;
+                        self.contracts(&f.ret_ty, &mut f.requires, &mut f.ensures, None)?;
                     }
                     self.commit(|refs| {
                         refs.params(&f.params);
                         refs.ty(&f.ret_ty);
+                        for expr in f.requires.iter().chain(&f.ensures) {
+                            refs.expr(expr);
+                        }
                     })?;
                     externs.insert(*i, f);
                 }

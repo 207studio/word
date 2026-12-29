@@ -248,8 +248,16 @@ impl<'p> Env<'p> {
                 },
             );
             let params = b.params(&f.params);
-            let ret_ty = b.ty(&f.ret_ty, f.span);
+            b.ret_ty = b.ty(&f.ret_ty, f.span);
+            let contracts = b.contracts(Contracts {
+                requires: &f.requires,
+                ensures: &f.ensures,
+                decreases: None,
+                ret_refinement: None,
+            });
             errors.append(&mut b.errors);
+            let ret_ty = b.ret_ty;
+            let locals = b.locals.finish();
             let sig = Sig {
                 source_params: &f.params,
                 effects: &f.effects,
@@ -265,6 +273,9 @@ impl<'p> Env<'p> {
                 crate_name: f.crate_name.clone(),
                 params,
                 ret_ty,
+                requires: contracts.requires,
+                ensures: contracts.ensures,
+                locals,
             });
         }
         externs

@@ -52,7 +52,7 @@ impl History {
                     }
                     continue;
                 }
-                self.remaining = self.remaining.checked_sub(1)?;
+
                 let start = snapshot.span(edit.start_byte)?;
                 let end = snapshot.span(edit.end_byte)?;
                 if edit.applicability != Applicability::Certain
@@ -70,16 +70,19 @@ impl History {
         if selected.is_empty() {
             return None;
         }
-        selected.sort_by_key(|(_, e)| e.start_byte);
-        if selected
-            .windows(2)
-            .any(|pair| pair[0].1.end_byte >= pair[1].1.start_byte)
-        {
-            return None;
-        }
+        selected.sort_by_key(|(_, e)| (e.start_byte, &e.replacement));
+        selected.dedup_by(|(a, x), (b, y)| {
+            *x == *y
+                && (a.code == "E_EFFECT_DENIED" && b.code == a.code
+                    || invariant_code(&a.code) && invariant_code(&b.code))
+        });
+        self.remaining = self.remaining.checked_sub(selected.len())?;
         let mut out = text.to_string();
-        for (problem, edit) in selected.into_iter().rev() {
-            out = insert(&out, problem, edit)?;
+        for group in selected
+            .chunk_by(|(_, a), (_, b)| a.start_byte == b.start_byte)
+            .rev()
+        {
+            out = insert(&out, group)?;
         }
         self.visit(&out).then_some(out)
     }
@@ -104,14 +107,66 @@ fn proof_position(tokens: &[word_parse::lexer::Token], at: usize) -> bool {
         })
 }
 
-fn insert(text: &str, problem: &Problem, edit: &EditCandidate) -> Option<String> {
+pub(super) fn safe_effect(name: &str) -> bool {
+    matches!(name, "io" | "mem" | "fs" | "net" | "os" | "sync" | "thread")
+}
+
+pub(super) fn effect(edit: &EditCandidate) -> Option<&str> {
+    let text = edit.replacement.trim_start();
+    let name = text
+        .strip_prefix("eff { ")
+        .and_then(|s| s.strip_suffix(" } "))
+        .or_else(|| text.strip_prefix(", "))
+        .unwrap_or(text);
+    safe_effect(name).then_some(name)
+}
+
+fn invariant_code(code: &str) -> bool {
+    matches!(
+        code,
+        "E_BOUNDS_UNPROVEN" | "E_INT_OVERFLOW" | "E_POSTCOND_FAIL"
+    )
+}
+
+fn is_blocked_measure_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "diverge"
+            | "raw_mem"
+            | "ffi"
+            | "trap"
+            | "inout"
+            | "budget"
+            | "ghost"
+            | "lemma"
+            | "assert"
+            | "forall"
+            | "exists"
+    )
+}
+
+fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
+    let (problem, edit) = group[0];
     let at = edit.start_byte;
     let before = Scan::new(text).ok()?;
     let pos = before.spans.partition_point(|range| range.start < at);
     if pos == 0 || before.spans[pos - 1].end > at {
         return None;
     }
-    let addition = tokenize(&edit.replacement).ok()?;
+    let replacement = if group.len() == 1 {
+        edit.replacement.clone()
+    } else {
+        let mut effects = Vec::new();
+        for (p, e) in group {
+            if p.code != "E_EFFECT_DENIED" || p.function != problem.function {
+                return None;
+            }
+            effects.push(effect(e)?);
+        }
+        edit.replacement
+            .replacen(effects[0], &effects.join(", "), 1)
+    };
+    let addition = tokenize(&replacement).ok()?;
     let added: Vec<_> = addition.iter().map(|t| &t.kind).collect();
     use TokenKind::*;
     match (problem.code.as_str(), added.as_slice()) {
@@ -119,30 +174,47 @@ fn insert(text: &str, problem: &Problem, edit: &EditCandidate) -> Option<String>
             if matches!(edit.replacement.as_str(), ")" | "}" | "]")
                 && before.spans[pos - 1].end == at
                 && !proof_position(&before.tokens, pos) => {}
-        ("E_LOOP_NON_TOTAL", [Dec, Ident(name), Eof])
-            if edit.replacement == format!("dec {name} ")
+        ("E_EFFECT_DENIED", [Eff, LBrace, .., RBrace, Eof])
+            if effect(edit).is_some() && before.tokens[pos].kind == LBrace => {}
+        ("E_EFFECT_DENIED", [Comma | Ident(_), .., Eof])
+            if effect(edit).is_some()
+                && matches!(before.tokens[pos].kind, RBrace | Comma)
+                && before.tokens[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|t| !matches!(t.kind, Fn | RBrace | Semi))
+                    .any(|t| t.kind == Eff) => {}
+        (code, [Inv, Int(0), Le, Ident(i), AndAnd, Ident(j), Le, Ident(n), Eof])
+            if invariant_code(code)
+                && i == j
+                && i != n
+                && edit.replacement.trim_start() == format!("inv 0 <= {i} && {i} <= {n} ")
                 && text.get(at..)?.starts_with('{')
-                && !matches!(
-                    name.as_str(),
-                    "diverge"
-                        | "raw_mem"
-                        | "ffi"
-                        | "trap"
-                        | "inout"
-                        | "budget"
-                        | "ghost"
-                        | "lemma"
-                        | "assert"
-                        | "forall"
-                        | "exists"
-                )
+                && before.tokens[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|t| !matches!(t.kind, LBrace | RBrace | Semi | Fn))
+                    .any(|t| t.kind == While) => {}
+        ("E_LOOP_NON_TOTAL", [Dec, Ident(name), Eof])
+            if edit.replacement.trim_start() == format!("dec {name} ")
+                && text.get(at..)?.starts_with('{')
+                && !is_blocked_measure_ident(name)
+                && before.tokens[..pos].iter().any(|t| {
+                    t.kind == While && (t.span.line, t.span.col) == (problem.line, problem.col)
+                }) => {}
+        ("E_LOOP_NON_TOTAL", [Dec, Ident(bound), Minus, Ident(counter), Eof])
+            if bound != counter
+                && edit.replacement.trim_start() == format!("dec {bound} - {counter} ")
+                && text.get(at..)?.starts_with('{')
+                && !is_blocked_measure_ident(bound)
+                && !is_blocked_measure_ident(counter)
                 && before.tokens[..pos].iter().any(|t| {
                     t.kind == While && (t.span.line, t.span.col) == (problem.line, problem.col)
                 }) => {}
         _ => return None,
     }
     let mut result = text.to_owned();
-    result.insert_str(at, &edit.replacement);
+    result.insert_str(at, &replacement);
     let after = Scan::new(&result).ok()?;
     let original = before.tokens.iter().map(|t| &t.kind);
     let expected = original

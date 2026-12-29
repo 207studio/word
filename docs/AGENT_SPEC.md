@@ -1,0 +1,220 @@
+# WORD 3.1 agent reference
+
+## 1. CLI edit–verify–fix loop
+
+```text
+wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
+wordc fix <file> --format=agent
+wordc run <file>
+wordc run --interp <file>
+wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
+wordc ws verify <dir> --format=agent
+wordc ws build <dir> --crate=<name>
+wordc ws audit <dir> --format=agent
+```
+
+1. Save the original specification separately. Edit one function and its callers.
+2. Verify. Require exit 0 and top-level `"ok": true`. Review warnings and trust (§5–6).
+3. Preview repairs with `wordc fix <file> --check --format=agent`. Omit `--check` to write.
+4. Reverify with the same baseline, target and imports. Run representative inputs, then build.
+5. For a `Word.toml` workspace, verify members, build the selected crate and audit capability budgets.
+
+Use `--std=std/word-std` from the repository root for std imports. Keep it on run, fix and build.
+Check `wordc --help` for `--spec-lock` and native library flags on older compilers.
+
+## 2. Core syntax and types
+
+- Declare `fn id(x: i64) -> i64 { ret x; }`. Omit the result for unit. Use braces for bodies.
+- `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`.
+- Scalars include signed `i64`, unsigned `u64`, `bool` (`true`, `false`) and `f64` (`1.5`).
+- `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
+- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
+- `match` tries arms in order. `.Value(x) if x > 0 => x` binds a payload and tests a guard.
+  Cover guard failure too. Use `_` for fallback. A bare in-scope local matches by value equality.
+  Choose a fresh name for a binding. End a returned match expression with `};`.
+- Write `|x| expr` where a callable bound supplies the type, or `|x: i64| x` for a local.
+- `for i in 0..n` excludes n. `for (k, v) in map` borrows key/value pairs from a HashMap.
+- Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
+- With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type.
+  For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
+- With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String.
+  Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
+
+## 3. Ownership and borrowing
+
+- `own t: Ticket` takes ownership. Passing a non-Copy value consumes it. Scalars copy.
+- `view xs: [i64; 4]` shares read access. `inout n: i64` grants exclusive read/write access.
+  Pass the place directly as in `drain(left)`. Local borrows use `let view a = xs;` or `let inout b = xs;`.
+- Keep the owner alive. Never return a view into a local or mutate an owner while a shared view is live.
+- With std collections and `mem`, use `let ys = vec_new::<String>();` and `ys.push(f"ok");`.
+  Read Copy elements by index. Borrow move-only elements with `let label = ys.at(0);`.
+  Finish using the borrow before `ys.set(0, f"new");`. Prove each index in bounds.
+- Define `drop T(self)` for automatic cleanup. Include cleanup effects in the enclosing function.
+
+## 4. Contracts and termination
+
+- Place clauses after the result and before the body. Each `req` must hold at every call.
+  Each `ens` must hold on every return. In it, `ret` denotes the result and `old(n)` the entry value.
+- `i64{0..n}` requires 0 ≤ value < n. Use `0..=n` to include n. Parameter bounds use entry values.
+- `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
+- Put `inv` after the loop condition. Prove it initially and after each iteration.
+  Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
+- `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
+  `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
+  including floating-point NaNs. `assert(...);` introduces a proof obligation.
+
+## 5. Effects and honest trust boundaries
+
+Omit `eff` for pure functions. Declare only the checked effects you need, including callees and drops.
+`eff { mem, io, fs, net, os, sync, thread }` covers allocation, console, files, networking,
+OS services, synchronization and threads. These permissions alone add no trust assumptions.
+
+Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
+Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
+Read the top-level agent JSON even after success.
+
+- `user_trust_assumptions` lists markers attributed to application code.
+- `std_trust_assumptions` lists markers attributed to the standard library. Both lists can overlap.
+- `trust_assumptions` combines assumptions. A safe collection call can rely on std raw memory.
+- `ffi_calls` records foreign call sites with caller, callee, symbol, file, line and column (`col`).
+  Unused declarations produce no call site. Check each symbol against the linked implementation.
+
+## 6. Reading `--format=agent` diagnostics
+
+Locate `diagnostics[]` by `file`, `line`, `col` and `fn`. Read `code`, `message`, then `classification`.
+
+- `"counterexample"` indicates a real violation. Replay the witness in `counterexample` (e.g. `{"a":0,"b":0}`
+  for unchecked division). If the witness is null, inspect `violated` and the failing path.
+- `"solver_incomplete"` means proof is missing. Compare `known` with `missing`, add an inductive
+  `inv`, state a justified `req` if the interface permits it, or split out a contracted helper.
+- `"semantic"` covers syntax, type, ownership and effect errors. Fix the earliest cause first.
+- `"budget_exceeded"` means verification exhausted its budget. Reduce the proof scope.
+- Inspect `warnings[]` even on success. For `W_SOLVER_UNAVAILABLE`, set `WORD_Z3` to the Z3
+  executable and retry with `--solver=z3`. Default verification uses the built-in solver.
+- Read `fix_hint` and `edits[].applicability`. Only `certain` qualifies for automatic repair. Review
+  `suggested` manually. Match `source_sha256` and apply a whole group at UTF-8 offsets `[start_byte, end_byte)`.
+
+## 7. Contracted C FFI and native linking
+
+The following template requires a compiler with extern contracts and a matching C implementation.
+
+```word-example
+extern "C" fn next(n: i64) -> i64
+    req 0 <= n && n < 100
+    ens ret == n + 1
+    eff { ffi };
+fn main() -> i64 eff { ffi } {
+    ret next(41) - 42;
+}
+```
+
+Prove `req` at each call. WORD assumes `ens` for the foreign result. Audit that promise and the ABI
+against the C implementation using `ffi_calls`. The interpreter cannot validate the linked C body.
+On a supported native host, use `wordc build app.word --linker=system --link-lib=steps --link-search=lib`.
+For workspace builds put library names and package-relative search directories in the package's `Word.toml`.
+
+```toml
+[link]
+libs = ["steps"]
+search = ["lib"]
+```
+
+## 8. Working verified examples
+
+Each block is a separate file. Each main returns 0 on success.
+
+**Bounded prefix sum**
+
+```word
+fn sum(view xs: [i64; 4], n: i64{0..=4}) -> i64
+    req forall j in 0..n => 0 <= xs[j] && xs[j] <= 10
+    ens 0 <= ret && ret <= 40
+{
+    let total = 0;
+    for i in 0..n inv 0 <= total && total <= i * 10 {
+        total += xs[i];
+    }
+    ret total;
+}
+fn main() -> i64 {
+    let xs = [2, 3, 5, 7];
+    if sum(xs, 3) != 10 { ret 1; }
+    ret 0;
+}
+```
+
+**Countdown with entry-state postcondition**
+
+```word
+fn drain(inout n: i64) -> i64
+    req n >= 0
+    ens n == 0 && ret == old(n)
+{
+    let start = n;
+    while n > 0 inv n >= 0 dec n {
+        n -= 1;
+    }
+    ret start;
+}
+fn main() -> i64 {
+    let left = 4;
+    let done = drain(left);
+    if done != 4 || left != 0 { ret 1; }
+    ret 0;
+}
+```
+
+**Guarded payload and local equality pattern**
+
+```word
+enum Reading { Value(i64), Missing }
+fn positive(r: Reading) -> i64 {
+    ret match r {
+        .Value(x) if x > 0 => x,
+        _ => 0
+    };
+}
+fn main() -> i64 {
+    let expected = 7;
+    let n = positive(Reading::Value(7));
+    if positive(Reading::Value(-1)) != 0 { ret 2; }
+    ret match n { expected => 0, _ => 1 };
+}
+```
+
+**Pure closure and console output**
+
+```word
+fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 {
+    ret f(x);
+}
+fn main() -> i64 eff { io } {
+    let n = apply(|x| x +% 1, 41);
+    io.println(n);
+    if n != 42 { ret 1; }
+    ret 0;
+}
+```
+
+**Automatic cleanup after ownership transfer**
+
+```word
+struct Ticket { id: i64 }
+drop Ticket(self) eff { io } { io.println(self.id); }
+fn close(own t: Ticket) eff { io } {}
+fn main() -> i64 eff { io } {
+    let t = Ticket { id: 9 };
+    close(t);
+    ret 0;
+}
+```
+
+## 9. Top six pitfalls
+
+1. Return values with `ret`. An expression statement alone does not return a function result.
+2. For Vec, call `ys.len()` at runtime and use `ys.len` in contracts.
+3. Construct with `vec_new::<T>()`. Avoid Rust's `Vec::new()`.
+4. Prove ordinary integer arithmetic cannot overflow. Choose `+%` only for intentional wrapping.
+5. For `u64` division `a / b`, establish `req b > 0` or guard the operation.
+6. Under `--spec-lock`, preserve baseline guarantees. Never remove `ens` or add caller obligations
+   to hide a failure. Restore the contract and repair the implementation or proof.

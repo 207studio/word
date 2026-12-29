@@ -7,7 +7,7 @@ use word_hash::ProgramIndex;
 use word_pkg::{PkgError, PkgErrorCode, ResolvedWorkspace};
 use word_verify::Diagnostic;
 
-use super::snapshot::Snapshot;
+use super::{plan, snapshot::Snapshot, spec_lock};
 use crate::json::{contract_projection_json, diag_to_json, Issue};
 use crate::trust::Trust;
 use crate::{load, load_source_with_imports, single, ws, LoadError};
@@ -15,6 +15,7 @@ use crate::{load, load_source_with_imports, single, ws, LoadError};
 #[derive(PartialEq, Eq)]
 pub struct Problem {
     pub code: String,
+    pub function: String,
     pub file: String,
     pub line: usize,
     pub col: usize,
@@ -28,12 +29,21 @@ impl Problem {
         Self {
             json: diag_to_json(&d),
             code: d.code.into(),
+            function: d.function,
             file: d.file,
             line: d.line,
             col: d.col,
             message: d.message,
             edits: d.edits,
         }
+    }
+
+    fn authorizes(&self, function: &str, effect: &str) -> bool {
+        self.code == "E_EFFECT_DENIED"
+            && self.function == function
+            && self.edits.iter().any(|edit| {
+                edit.applicability == Applicability::Certain && plan::effect(edit) == Some(effect)
+            })
     }
 
     fn key(&self) -> (&str, &str, usize, usize, &str) {
@@ -46,11 +56,13 @@ fn normalize(body: &mut [Stmt]) {
         match &mut stmt.kind {
             StmtKind::While {
                 decreases,
+                invariants,
                 body,
                 test_prefix,
                 ..
             } => {
                 *decreases = None;
+                invariants.clear();
                 normalize(test_prefix);
                 normalize(body);
             }
@@ -84,40 +96,55 @@ struct Semantics {
 }
 
 impl Semantics {
-    fn of(program: &Program, paths: Vec<PathBuf>) -> Self {
+    fn of(
+        program: &Program,
+        paths: Vec<PathBuf>,
+        entry: &Path,
+    ) -> (Self, Vec<(String, Vec<String>)>) {
+        let mut declarations = Vec::new();
         let mut normalized = program.clone();
         for f in normalized.functions.iter_mut().filter(|f| !f.is_proof()) {
             normalize(&mut f.body);
+            if paths
+                .get(f.span.file_id as usize)
+                .is_some_and(|p| p == entry)
+            {
+                declarations.push((f.name.clone(), f.effects.clone()));
+                f.effects.retain(|e| !plan::safe_effect(e));
+            }
         }
         for d in &mut normalized.drops {
             normalize(&mut d.body);
         }
         let hir = word_hir::build_hir(&normalized);
         let index = ProgramIndex::with_hir(&normalized, &hir);
-        Self {
-            paths,
-            api: contract_projection_json(&normalized),
-            bodies: normalized
-                .functions
-                .iter()
-                .map(|f| (f.span.file_id, f.name.clone(), index.proof_unit_hash(f)))
-                .collect(),
-            locals: hir
-                .fns
-                .iter()
-                .map(|f| &f.locals)
-                .chain(hir.drops.iter().map(|d| &d.locals))
-                .map(|locals| locals.iter().map(|local| local.ty.clone()).collect())
-                .collect(),
-            drop_targets: hir.drops.iter().map(|d| d.target).collect(),
-            effects: hir
-                .summaries
-                .by_key
-                .values()
-                .map(|s| s.canonical_bytes())
-                .collect(),
-            trust: Trust::of_program(program),
-        }
+        (
+            Self {
+                paths,
+                api: contract_projection_json(&normalized),
+                bodies: normalized
+                    .functions
+                    .iter()
+                    .map(|f| (f.span.file_id, f.name.clone(), index.proof_unit_hash(f)))
+                    .collect(),
+                locals: hir
+                    .fns
+                    .iter()
+                    .map(|f| &f.locals)
+                    .chain(hir.drops.iter().map(|d| &d.locals))
+                    .map(|locals| locals.iter().map(|local| local.ty.clone()).collect())
+                    .collect(),
+                drop_targets: hir.drops.iter().map(|d| d.target).collect(),
+                effects: hir
+                    .summaries
+                    .by_key
+                    .values()
+                    .map(|s| s.canonical_bytes())
+                    .collect(),
+                trust: Trust::of_program(program),
+            },
+            declarations,
+        )
     }
 }
 
@@ -128,6 +155,7 @@ pub struct Review {
     pub exit: i32,
     unverified: Vec<String>,
     semantics: Option<Semantics>,
+    declarations: Vec<(String, Vec<String>)>,
 }
 
 impl Review {
@@ -147,6 +175,7 @@ impl Review {
         };
         let problem = Problem {
             code: issue.code.into(),
+            function: String::new(),
             file: issue.file.unwrap_or_default().into(),
             line: issue.line.unwrap_or_default(),
             col: issue.col.unwrap_or_default(),
@@ -200,6 +229,32 @@ impl Review {
         }
     }
 
+    pub fn weakened(&self) -> bool {
+        self.problems.iter().any(|p| p.code == "E_SPEC_WEAKENED")
+    }
+
+    pub fn parsed(&self) -> bool {
+        self.semantics.is_some()
+    }
+
+    fn preserves_declarations(&self, old: &Self) -> bool {
+        if self.declarations.len() != old.declarations.len() {
+            return false;
+        }
+        for ((name, effects), (owner, previous)) in self.declarations.iter().zip(&old.declarations)
+        {
+            if name != owner || !effects.starts_with(previous) {
+                return false;
+            }
+            for added in &effects[previous.len()..] {
+                if !old.problems.iter().any(|p| p.authorizes(name, added)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn reduces(&self, old: &Self) -> bool {
         let previous: BTreeSet<_> = old.problems.iter().map(Problem::key).collect();
         let next: BTreeSet<_> = self.problems.iter().map(Problem::key).collect();
@@ -217,7 +272,8 @@ impl Review {
                 .unverified
                 .iter()
                 .all(|name| old.unverified.contains(name))
-            && (old.semantics.is_none() || self.semantics == old.semantics)
+            && (old.semantics.is_none()
+                || (self.semantics == old.semantics && self.preserves_declarations(old)))
     }
 }
 
@@ -267,11 +323,49 @@ fn workspace(
         )
     };
     review.unverified = unverified;
-    review.semantics = Some(Semantics::of(&ws.crates[owner].verify_program, paths));
+    let (shape, declarations) =
+        Semantics::of(&ws.crates[owner].verify_program, paths, &snapshot.entry);
+    review.semantics = Some(shape);
+    review.declarations = declarations;
     Ok(review)
 }
 
-pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Result<Review> {
+pub fn verify(
+    req: &single::Request,
+    snapshot: &Snapshot,
+    text: &str,
+    lock: Option<&Path>,
+    previous: Option<&str>,
+) -> io::Result<Review> {
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    if let Some(path) = lock {
+        match spec_lock::parse(text) {
+            Ok(program) => {
+                let issues =
+                    spec_lock::check_spec_lock(path, &program, req.file).map_err(invalid)?;
+                if !issues.is_empty() {
+                    return Ok(Review::rejected(issues));
+                }
+            }
+            Err(e) => {
+                let review = verify_source(req, snapshot, text)?;
+                if review.parsed() {
+                    return Err(invalid(e));
+                }
+                return Ok(review);
+            }
+        }
+    }
+    if let Some(before) = previous {
+        let issues = spec_lock::check_spec_lock_sources(before, text, req.file).map_err(invalid)?;
+        if !issues.is_empty() {
+            return Ok(Review::rejected(issues));
+        }
+    }
+    verify_source(req, snapshot, text)
+}
+
+fn verify_source(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Result<Review> {
     if let Some(root) = &snapshot.root {
         return match load::workspace_graph(root, req.target, snapshot.std_root.as_deref()).and_then(
             |graph| ResolvedWorkspace::from_graph_with_source(graph, Path::new(req.file), text),
@@ -281,12 +375,16 @@ pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Res
         };
     }
     let start = Instant::now();
-    let (shape, mut review) =
+    let ((shape, declarations), mut review) =
         match load::single_input(req.file, req.target, req.std_dir, Some(text)) {
             Err(e) => return Ok(Review::package(e)),
             Ok(Some(loaded)) => {
                 let paths = snapshot.sources_for(&loaded.ws.source_map, text)?;
-                let shape = Semantics::of(&loaded.ws.crates["root"].verify_program, paths);
+                let shape = Semantics::of(
+                    &loaded.ws.crates["root"].verify_program,
+                    paths,
+                    &snapshot.entry,
+                );
                 (
                     shape,
                     Review::single(single::check_std(req, loaded, start.elapsed().as_micros())),
@@ -298,7 +396,7 @@ pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Res
                     Err(e) => return Ok(Review::load(e)),
                 };
                 let paths = snapshot.sources_for(&map, text)?;
-                let shape = Semantics::of(&program, paths);
+                let shape = Semantics::of(&program, paths, &snapshot.entry);
                 (
                     shape,
                     Review::single(single::check_plain(req, program, map, start)),
@@ -306,5 +404,6 @@ pub fn verify(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Res
             }
         };
     review.semantics = Some(shape);
+    review.declarations = declarations;
     Ok(review)
 }

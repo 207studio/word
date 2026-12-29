@@ -133,19 +133,30 @@ pub(crate) fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &
 pub(crate) fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
     collect_type_bound_refs(&f.type_bounds, refs);
     let env = collect_signature(&f.params, &f.ret_ty, f.ret_refinement.as_ref(), refs);
-    for req in &f.requires {
+    collect_clauses(env, &f.requires, &f.ensures, f.decreases.as_ref(), refs);
+}
+
+fn collect_clauses(
+    env: HashMap<String, String>,
+    requires: &[Expr],
+    ensures: &[Expr],
+    decreases: Option<&Expr>,
+    refs: &mut SymbolRefs,
+) {
+    for req in requires {
         collect_expr_refs(req, &env, refs);
     }
-    if let Some(dec) = &f.decreases {
+    if let Some(dec) = decreases {
         collect_expr_refs(dec, &env, refs);
     }
     let mut ens_env = env;
     ens_env.insert("ret".to_string(), "$ret".to_string());
-    for ens in &f.ensures {
+    for ens in ensures {
         collect_expr_refs(ens, &ens_env, refs);
     }
 }
 
 pub(crate) fn collect_extern_sig_refs(f: &ExternFnDecl, refs: &mut SymbolRefs) {
-    collect_signature(&f.params, &f.ret_ty, None, refs);
+    let env = collect_signature(&f.params, &f.ret_ty, None, refs);
+    collect_clauses(env, &f.requires, &f.ensures, None, refs);
 }

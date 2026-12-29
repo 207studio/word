@@ -430,15 +430,25 @@ fn drop_json(d: &ast::DropDecl) -> String {
     )
 }
 
+fn clauses_json(clauses: &[ast::Expr]) -> String {
+    clauses
+        .iter()
+        .map(|e| json_str(&e.to_source()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn extern_json(x: &ast::ExternFnDecl) -> String {
     let params: Vec<String> = x.params.iter().map(param_json).collect();
     format!(
-        "{{\"name\": {}, \"pub\": {}, \"abi\": \"C\", \"params\": [{}], \"ret\": {}, \"eff\": {}}}",
+        "{{\"name\": {}, \"pub\": {}, \"abi\": \"C\", \"params\": [{}], \"ret\": {}, \"eff\": {}, \"req\": [{}], \"ens\": [{}]}}",
         json_str(&x.name),
         x.is_pub,
         params.join(", "),
         json_str(&x.ret_ty.display()),
         json_str_array(x.effects.iter().map(String::as_str)),
+        clauses_json(&x.requires),
+        clauses_json(&x.ensures),
     )
 }
 
@@ -519,12 +529,6 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
             .map(|c| json_str(crate::contract_name(f, c)))
             .collect();
         let params: Vec<String> = f.params.iter().map(param_json).collect();
-        let reqs: Vec<String> = f
-            .requires
-            .iter()
-            .map(|r| json_str(&r.to_source()))
-            .collect();
-        let enss: Vec<String> = f.ensures.iter().map(|e| json_str(&e.to_source())).collect();
         let ret_ref = f
             .ret_refinement
             .as_ref()
@@ -540,8 +544,8 @@ pub fn contract_projection_json(program: &ast::Program) -> String {
             json_str(&f.ret_ty.display()),
             ret_ref,
             effs.join(", "),
-            reqs.join(", "),
-            enss.join(", "),
+            clauses_json(&f.requires),
+            clauses_json(&f.ensures),
             callees_j.join(", "),
             json_str_array(f.type_params.iter().map(String::as_str)),
             f.is_extern_c

@@ -222,6 +222,13 @@ pub(super) fn check_resolved_pub_contract_calls(
             }
         }
     }
+    for f in &prog.extern_fns {
+        if f.crate_name == crate_name && f.is_pub {
+            for expr in f.requires.iter().chain(&f.ensures) {
+                check_expr(expr, "extern fn", &f.name)?;
+            }
+        }
+    }
     for f in &prog.functions {
         if f.crate_name == crate_name && f.is_pub {
             for p in &f.params {

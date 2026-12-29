@@ -1,6 +1,8 @@
 mod plan;
 mod replay;
 mod snapshot;
+#[path = "spec_lock.rs"]
+pub mod spec_lock;
 
 use crate::{
     json::{wants_agent_format, Issue},
@@ -12,7 +14,7 @@ use snapshot::Snapshot;
 use std::io;
 use std::path::Path;
 
-pub const USAGE: &str = "<file.word> [--check] [--format=agent|human] [--target=<t>] [--std=DIR]";
+pub const USAGE: &str = "<file.word> [--check] [--spec-lock=<baseline.word>] [--format=agent|human] [--target=<t>] [--std=DIR]";
 
 struct Options<'a> {
     req: single::Request<'a>,
@@ -74,7 +76,22 @@ fn report_error(agent: bool, exit: i32, issue: Issue) -> i32 {
 
 pub fn command(args: &[String]) -> i32 {
     let agent = wants_agent_format(args, false);
-    let Some(opts) = options(args) else {
+    let (args, lock) = match spec_lock::take_spec_lock_flag(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return report_error(
+                agent,
+                2,
+                Issue {
+                    code: "E_CLI_USAGE",
+                    message: &message,
+                    fix_hint: Some(USAGE),
+                    ..Issue::default()
+                },
+            )
+        }
+    };
+    let Some(opts) = options(&args) else {
         return report_error(
             agent,
             2,
@@ -86,7 +103,7 @@ pub fn command(args: &[String]) -> i32 {
             },
         );
     };
-    match run(&opts, agent) {
+    match run(&opts, agent, lock.as_deref()) {
         Ok(exit) => exit,
         Err(error) => {
             let invalid = matches!(
@@ -141,11 +158,14 @@ fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
     exit
 }
 
-fn run(opts: &Options, agent: bool) -> io::Result<i32> {
+fn run(opts: &Options, agent: bool, lock: Option<&Path>) -> io::Result<i32> {
     let req = &opts.req;
     let snapshot = Snapshot::read(req)?;
     let mut text = snapshot.text.clone();
-    let mut original = replay::verify(req, &snapshot, &text)?;
+    let mut original = replay::verify(req, &snapshot, &text, lock, None)?;
+    if original.weakened() {
+        return Ok(report(agent, "rejected", 1, &original));
+    }
     if original.exit == 0 {
         return Ok(report(agent, "clean", 0, &original));
     }
@@ -161,15 +181,27 @@ fn run(opts: &Options, agent: bool) -> io::Result<i32> {
         else {
             break;
         };
-        let review = replay::verify(req, &snapshot, &candidate)?;
-        if review.exit >= 3 {
+        let verify = || {
+            replay::verify(
+                req,
+                &snapshot,
+                &candidate,
+                lock,
+                current.parsed().then_some(&text),
+            )
+        };
+        let review = verify()?;
+        if review.exit >= 3 || review.weakened() {
             return Ok(report(agent, "rejected", review.exit, &review));
         }
         if !review.reduces(current) {
             break;
         }
         if review.exit == 0 {
-            let replay = replay::verify(req, &snapshot, &candidate)?;
+            let replay = verify()?;
+            if replay.weakened() {
+                return Ok(report(agent, "rejected", 1, &replay));
+            }
             if replay != review {
                 break;
             }

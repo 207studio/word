@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use word_ast::ast::{Bound, DropDecl, ExternFnDecl, FnDecl, Param, Subject};
+use word_ast::ast::{Bound, DropDecl, Expr, ExternFnDecl, FnDecl, Param, Subject};
 
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
 use crate::expr::{hash_expr, walk_refinement};
@@ -92,17 +92,7 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
 
     hash_effects(&mut h, &f.effects);
 
-    h.write_u64(f.requires.len() as u64);
-    for req in &f.requires {
-        hash_expr(&mut h, req, &env);
-    }
-
-    let mut ens_env = env.clone();
-    ens_env.insert("ret".to_string(), "$ret".to_string());
-    h.write_u64(f.ensures.len() as u64);
-    for ens in &f.ensures {
-        hash_expr(&mut h, ens, &ens_env);
-    }
+    hash_clauses(&mut h, &env, &f.requires, &f.ensures);
 
     if let Some(dec) = &f.decreases {
         h.write_bool(true);
@@ -141,15 +131,37 @@ pub(crate) fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<Str
     env
 }
 
+fn hash_clauses(
+    h: &mut DomainHasher,
+    env: &HashMap<String, String>,
+    requires: &[Expr],
+    ensures: &[Expr],
+) {
+    h.write_u64(requires.len() as u64);
+    for req in requires {
+        hash_expr(h, req, env);
+    }
+
+    let mut ens_env = env.clone();
+    ens_env.insert("ret".to_string(), "$ret".to_string());
+    h.write_u64(ensures.len() as u64);
+    for ens in ensures {
+        hash_expr(h, ens, &ens_env);
+    }
+}
+
 pub fn extern_contract_hash(f: &ExternFnDecl) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag("EXTERN_CONTRACT");
     h.write_str(&f.crate_name);
     h.write_bool(f.is_pub);
     h.write_str(&f.name);
-    hash_params(&mut h, &f.params);
+    let env = hash_params(&mut h, &f.params);
     hash_type(&mut h, &f.ret_ty);
     hash_effects(&mut h, &f.effects);
+    if !f.requires.is_empty() || !f.ensures.is_empty() {
+        hash_clauses(&mut h, &env, &f.requires, &f.ensures);
+    }
     h.finish_hex()
 }
 
