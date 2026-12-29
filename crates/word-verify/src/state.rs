@@ -107,6 +107,12 @@ pub(crate) struct KeySource {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PayloadRecord {
+    pub(crate) ty: Type,
+    pub(crate) fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
     pub(crate) floats: Shared<BTreeMap<String, FloatValue>>,
@@ -136,6 +142,7 @@ pub(crate) struct VerifyState {
     pub(crate) observations: Shared<BTreeMap<(word_hir::DefId, String), String>>,
     pub(crate) sequences: Shared<BTreeMap<String, (String, LinExpr)>>,
     pub(crate) key_sources: Shared<BTreeMap<Type, BTreeMap<String, KeySource>>>,
+    pub(crate) payload_records: Shared<BTreeMap<String, PayloadRecord>>,
     pub(crate) array_escapes: Option<Rc<BTreeSet<String>>>,
     pub(crate) element_joins: usize,
     /// Buffer variables that have been freed (or possibly freed along a branch/loop).
@@ -215,6 +222,7 @@ impl VerifyState {
             observations: Shared::default(),
             sequences: Shared::default(),
             key_sources: Shared::default(),
+            payload_records: Shared::default(),
             array_escapes: None,
             element_joins: 0,
             freed_bufs: Shared::default(),

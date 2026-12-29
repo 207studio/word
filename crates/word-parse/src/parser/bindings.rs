@@ -54,20 +54,25 @@ impl Parser {
     fn scan_declarations(&mut self, unit: usize, found: &mut Declarations) {
         let mut declared = HashSet::new();
         let mut variants = None;
+        let mut payload_depth = 0usize;
         for (at, w) in self.tokens.windows(2).enumerate() {
-            if w[0].kind == TokenKind::RBrace {
-                variants = None;
+            if variants.is_some() {
+                match w[0].kind {
+                    TokenKind::LBrace => payload_depth = 0,
+                    TokenKind::LParen => payload_depth += 1,
+                    TokenKind::RParen => payload_depth = payload_depth.saturating_sub(1),
+                    TokenKind::RBrace => variants = None,
+                    _ => {}
+                }
             }
             let TokenKind::Ident(name) = &w[1].kind else {
                 continue;
             };
             if w[0].kind == TokenKind::Enum {
                 variants = Some(self.variant_names.entry(name.clone()).or_default());
-            } else if matches!(w[0].kind, TokenKind::LBrace | TokenKind::Comma)
-                && self
-                    .tokens
-                    .get(at + 2)
-                    .is_some_and(|t| t.kind == TokenKind::LParen)
+                payload_depth = 1;
+            } else if payload_depth == 0
+                && matches!(w[0].kind, TokenKind::LBrace | TokenKind::Comma)
             {
                 if let Some(names) = &mut variants {
                     names.insert(name.clone());

@@ -552,6 +552,62 @@ fn syntaxes(arg: Type) -> [Expr; 3] {
 }
 
 #[test]
+fn pair_iteration_requires_borrowed_accessors() {
+    for (marker, accessor) in [("__for_key", "key_at"), ("__for_val", "val_at")] {
+        let owner = bx(Type::I64);
+        let mut receiver = param("self", owner.clone());
+        receiver.ownership = Ownership::View;
+        let mut getter = method(
+            "lib",
+            "Bx<i64>",
+            accessor,
+            &[],
+            vec![receiver, param("i", Type::I64)],
+            Type::Struct("String".into()),
+        );
+        let site = expr(ExprKind::MethodCall {
+            receiver: boxed(var("b")),
+            method: marker.into(),
+            args: vec![int(0)],
+            type_args: vec![],
+        });
+        assert!(
+            resolve_call(vec![getter.clone()], owner.clone(), site.clone())
+                .unwrap_err()
+                .contains("expected a view")
+        );
+        getter.ret_ownership = Ownership::View;
+        let expected = getter.name.clone();
+        assert_eq!(resolve_call(vec![getter], owner, site).unwrap().0, expected);
+    }
+}
+
+#[test]
+fn format_capture_uses_resolved_method_result() {
+    let owner = bx(Type::I64);
+    let get = getter("lib", "Bx<i64>", &[], owner.clone());
+    let push = method(
+        "lib",
+        "Bx<i64>",
+        "push_i64",
+        &[],
+        vec![param("self", owner.clone()), param("x", Type::I64)],
+        Type::Unit,
+    );
+    let expected = push.name.clone();
+    let site = expr(ExprKind::MethodCall {
+        receiver: boxed(var("b")),
+        method: "__format_push".into(),
+        args: vec![method_call(var("b"), "mk")],
+        type_args: vec![],
+    });
+    assert_eq!(
+        resolve_call(vec![get, push], owner, site).unwrap().0,
+        expected
+    );
+}
+
+#[test]
 fn overlapping_impls_are_ambiguous_in_every_call_syntax() {
     let wrapped = generic("Wrap", vec![type_param()]);
     let overlaps = [

@@ -250,7 +250,7 @@ impl SurfaceResolver {
             self.resolve_function(&mut f)?;
             program.functions.push(f);
         }
-        program.functions.extend(self.setters.take());
+        self.emit_setters(program);
         self.stored.take().emit(program)
     }
 

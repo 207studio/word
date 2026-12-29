@@ -262,33 +262,7 @@ impl Parser {
             };
             body = conditional(value, span, cond, case.arm.body, body);
         }
-        let original = std::mem::replace(
-            scrutinee,
-            Expr {
-                span,
-                kind: ExprKind::Bool(true),
-            },
-        );
-        body.insert(
-            0,
-            Stmt {
-                span,
-                kind: StmtKind::Let {
-                    name,
-                    ownership: Ownership::Copy,
-                    ty: Type::Infer,
-                    refinement: None,
-                    value: original,
-                },
-            },
-        );
-        Ok(vec![MatchArm {
-            origin: Default::default(),
-            pattern: None,
-            binding: None,
-            inout: false,
-            body,
-        }])
+        Ok(bind_subject(scrutinee, name, Ownership::Copy, body))
     }
 
     fn guard_chain(&mut self, cases: Vec<(usize, Case)>, value: bool) -> Result<MatchArm, String> {
@@ -401,6 +375,33 @@ impl Parser {
             body: projections,
         })
     }
+}
+
+pub(super) fn bind_subject(
+    scrutinee: &mut Expr,
+    name: String,
+    mode: Ownership,
+    mut body: Vec<Stmt>,
+) -> Vec<MatchArm> {
+    let span = scrutinee.span;
+    let original = std::mem::replace(
+        scrutinee,
+        Expr {
+            span,
+            kind: ExprKind::Bool(true),
+        },
+    );
+    body.insert(
+        0,
+        super::patterns::binding(name, mode, Type::Infer, original, span),
+    );
+    vec![MatchArm {
+        origin: Default::default(),
+        pattern: None,
+        binding: None,
+        inout: false,
+        body,
+    }]
 }
 
 fn conditional(

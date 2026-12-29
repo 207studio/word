@@ -191,6 +191,7 @@ pub fn rawbuf_at<T>(view b: RawBuf<T>, i: i64) -> view T
 
 pub fn rawbuf_at_mut<T>(inout b: RawBuf<T>, i: i64) -> inout T
     req i >= 0 && i < b.init
+    ens b.init == old(b.init) && b.cap == old(b.cap)
     eff { mem, raw_mem }
 {
     ret mem.place::<T>(b.ptr, i * mem.size_of::<T>());

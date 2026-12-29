@@ -49,10 +49,19 @@ impl UnitCx<'_, '_> {
             {
                 return None;
             }
-            let mut candidates = f.params.iter().enumerate().filter(|(_, p)| {
-                p.ownership == Ownership::View
-                    && matches!(p.ty, HirTy::Enum(..) | HirTy::Struct(..))
-            });
+            let mut candidates =
+                f.params
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| match (&p.ty, p.ownership) {
+                        (HirTy::Enum(..) | HirTy::Struct(..), Ownership::View) => true,
+                        (HirTy::Enum(id, _), Ownership::Own | Ownership::Copy) => {
+                            self.view.program.enum_by_def(*id).is_some_and(|decl| {
+                                decl.variants.iter().any(|v| v.payload.is_some())
+                            })
+                        }
+                        _ => false,
+                    });
             let (index, _) = candidates.next()?;
             return candidates.next().is_none().then_some(index);
         }
@@ -519,10 +528,14 @@ impl UnitCx<'_, '_> {
                 f.params.iter().enumerate().all(|(i, p)| match p.ownership {
                     Ownership::View => summary.is_some_and(|s| !s.mutates_params.contains(&i)
                         && !s.frees_params.contains(&i) && !s.replaces_params.contains(&i)),
-                    Ownership::Copy => p.ty.is_scalar() || matches!(&p.ty,
-                        HirTy::Enum(id, _) if self.view.program.enum_by_def(*id)
+                    Ownership::Copy => match &p.ty {
+                        HirTy::Enum(id, _) => self.view.program.enum_by_def(*id)
                             .is_some_and(|decl| decl.drop.is_none()
-                                && decl.variants.iter().all(|v| v.payload.is_none()))),
+                                && decl.variants.iter().all(|v| v.payload.is_none()))
+                            || crate::hir_view::child(Some(call), i)
+                                .is_some_and(|actual| self.owned_result(actual)),
+                        ty => ty.is_scalar(),
+                    },
                     Ownership::Own if p.ty.is_scalar() => true,
                     Ownership::Own | Ownership::Inout => crate::hir_view::child(Some(call), i)
                         .is_some_and(|actual| {

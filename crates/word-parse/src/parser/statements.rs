@@ -102,9 +102,31 @@ impl Parser {
         }
     }
 
+    fn variant_pattern_ahead(&self) -> bool {
+        let TokenKind::Ident(name) = &self.peek().kind else {
+            return false;
+        };
+        match self.kind_at(self.pos + 1) {
+            Some(TokenKind::LParen) if starts_with_ascii_upper(name) => return true,
+            Some(TokenKind::LParen | TokenKind::If | TokenKind::FatArrow | TokenKind::Pipe) => {}
+            _ => return false,
+        }
+        name != "_"
+            && !self.module_const_names.contains(name)
+            && !self.local_const_exprs.contains_key(name)
+            && self
+                .variant_names
+                .values()
+                .any(|variants| variants.contains(name))
+    }
+
     pub(super) fn parse_match_pattern(&mut self) -> Result<Option<Expr>, String> {
-        if self.peek().kind == TokenKind::Dot {
-            let start_span = self.advance().span;
+        let dotted = self.peek().kind == TokenKind::Dot;
+        if dotted || self.variant_pattern_ahead() {
+            let start_span = self.peek().span;
+            if dotted {
+                self.advance();
+            }
             let (variant, _) = self.expect_ident()?;
             return Ok(Some(Expr {
                 kind: ExprKind::EnumVariant {
@@ -485,11 +507,33 @@ impl Parser {
 
     fn parse_for(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
+        let pair = self.peek().kind == TokenKind::LParen;
+        if pair {
+            self.advance();
+        }
         let (var_name, var_span) = self.expect_ident()?;
         reject_reserved_ident(&var_name, var_span)?;
+        let second = if pair {
+            self.expect(TokenKind::Comma)?;
+            let (name, at) = self.expect_ident()?;
+            reject_reserved_ident(&name, at)?;
+            if name != "_" && name == var_name {
+                return Err(self.pattern_error(at, &format!("duplicate binding '{name}'")));
+            }
+            self.expect(TokenKind::RParen)?;
+            Some((name, at))
+        } else {
+            None
+        };
         self.expect(TokenKind::In)?;
         let start = self.parse_expr_no_struct()?;
         let range = if matches!(self.peek().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+            if pair {
+                return Err(self.pattern_error(
+                    self.peek().span,
+                    "cannot destructure a range into a key-value pair",
+                ));
+            }
             let inclusive = self.advance().kind == TokenKind::DotDotEq;
             Some((self.parse_expr_no_struct()?, inclusive))
         } else {
@@ -503,7 +547,9 @@ impl Parser {
 
         let id = self.desugar_counter;
         self.desugar_counter += 1;
-        let body = self.with_move_binding(var_name == "move", Self::parse_block)?;
+        let binds_move =
+            var_name == "move" || second.as_ref().is_some_and(|(name, _)| name == "move");
+        let body = self.with_move_binding(binds_move, Self::parse_block)?;
         let f = ForLoop {
             var: var_name,
             var_span,
@@ -516,7 +562,7 @@ impl Parser {
         let tracking = self.tracking.as_deref_mut();
         Ok(match range {
             Some((end, inclusive)) => crate::for_loop::lower(f, start, end, inclusive, tracking),
-            None => crate::for_loop::lower_items(f, start, tracking),
+            None => crate::for_loop::lower_items(f, start, second, tracking),
         })
     }
 
@@ -652,6 +698,8 @@ impl Parser {
         use super::operators::Infix;
         let op = match self.peek().kind {
             TokenKind::WrapAddEq => Some(Infix::Wrapping("wrapping_add")),
+            TokenKind::WrapSubEq => Some(Infix::Wrapping("wrapping_sub")),
+            TokenKind::WrapMulEq => Some(Infix::Wrapping("wrapping_mul")),
             TokenKind::PlusEq => Some(Infix::Binary(BinOp::Add)),
             TokenKind::MinusEq => Some(Infix::Binary(BinOp::Sub)),
             TokenKind::StarEq => Some(Infix::Binary(BinOp::Mul)),

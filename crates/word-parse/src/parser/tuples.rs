@@ -340,9 +340,21 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         let mut cases = Vec::new();
         let mut seen = PatternSet::default();
+        let mut subject = None;
+        let mode = if inout {
+            Ownership::Inout
+        } else {
+            Ownership::Copy
+        };
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
             let start = self.peek().span;
-            let alternatives = self.match_alternatives()?;
+            let before_pattern = self.pos;
+            let mut alternatives = self.match_alternatives()?;
+            let binding = if self.pos == before_pattern + 1 {
+                self.take_match_binding(&mut alternatives[0])
+            } else {
+                None
+            };
             let guarded = self.peek().kind == TokenKind::If;
             for pat in &alternatives {
                 let at = pat.expr.as_ref().map_or(start, |e| e.span);
@@ -354,7 +366,7 @@ impl Parser {
             }
             let before = self.pos + self.expanded_pattern_tokens;
             let binds_move = alternatives[0].binds_move();
-            let guard = if guarded {
+            let mut guard = if guarded {
                 self.advance();
                 let saved = std::mem::replace(&mut self.allow_implies, false);
                 let expr = self.with_move_binding(binds_move, Self::parse_expr_allow_struct);
@@ -364,7 +376,21 @@ impl Parser {
                 None
             };
             self.expect(TokenKind::FatArrow)?;
-            let body = self.with_move_binding(binds_move, &mut parse_body)?;
+            let mut body = self.with_move_binding(binds_move, &mut parse_body)?;
+            if let Some(name) = binding {
+                let local = subject.get_or_insert_with(|| self.fresh_local("subject"));
+                crate::for_loop::rename_payload(&mut [], guard.as_mut(), &name, local, start);
+                body.insert(
+                    0,
+                    patterns::binding(
+                        name,
+                        mode,
+                        Type::Infer,
+                        patterns::var(local.clone(), start),
+                        start,
+                    ),
+                );
+            }
             let size = self.pos + self.expanded_pattern_tokens - before;
             self.charge_expansion(start, size.saturating_mul(alternatives.len() - 1))?;
             let mut arms = Vec::new();
@@ -380,6 +406,56 @@ impl Parser {
             }
         }
         self.expect(TokenKind::RBrace)?;
+        let Some(name) = subject else {
+            return self.lower_cases(scrutinee, cases, value);
+        };
+        let span = scrutinee.span;
+        let mut local = patterns::var(name.clone(), span);
+        let mut arms = self.lower_cases(&mut local, cases, value)?;
+        let body = if arms.len() == 1 && arms[0].pattern.is_none() {
+            arms.pop().unwrap().body
+        } else {
+            let kind = if value {
+                StmtKind::Expr(Expr {
+                    span,
+                    kind: ExprKind::MatchExpr {
+                        scrutinee: Box::new(local),
+                        arms,
+                    },
+                })
+            } else {
+                StmtKind::Match {
+                    scrutinee: local,
+                    arms,
+                }
+            };
+            vec![Stmt { span, kind }]
+        };
+        Ok(guards::bind_subject(scrutinee, name, mode, body))
+    }
+
+    fn take_match_binding(&self, pattern: &mut Pattern) -> Option<String> {
+        let ExprKind::Var(name) = &pattern.expr.as_ref()?.kind else {
+            return None;
+        };
+        if !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || self.module_const_names.contains(name)
+            || self.local_const_exprs.contains_key(name)
+        {
+            return None;
+        }
+        let name = name.clone();
+        pattern.names.insert(name.clone());
+        pattern.expr = None;
+        Some(name)
+    }
+
+    fn lower_cases(
+        &mut self,
+        scrutinee: &mut Expr,
+        mut cases: Vec<Case>,
+        value: bool,
+    ) -> Result<Vec<MatchArm>, String> {
         if cases.iter().any(|c| c.arm.needs_pattern_compilation()) {
             return Ok(cases
                 .into_iter()

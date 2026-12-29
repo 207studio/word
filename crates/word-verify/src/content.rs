@@ -267,7 +267,14 @@ impl UnitCx<'_, '_> {
             .collect();
         fields.sort();
         for key in fields {
+            let preserve_len = self
+                .resolve_ssa_key_type(st, &key)
+                .is_some_and(|ty| ty.is_integer());
+            let old = preserve_len.then(|| st.current_ssa(&key));
             let next = st.fresh(&key);
+            if let Some(old) = old {
+                st.equate(&next, LinExpr::var(&old));
+            }
             st.bind_ssa(key, next);
         }
     }

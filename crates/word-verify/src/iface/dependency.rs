@@ -137,6 +137,15 @@ impl UnitCx<'_, '_> {
         for p in &f.params {
             self.key_inputs(&f.crate_name, &p.name, &p.ty, &mut projections)?;
         }
+        if f.params.iter().any(|p| self.is_payload_enum_ty(&p.ty)) {
+            let hir = &self.view.program;
+            for local in &hir.fn_by_name(&f.crate_name, &f.name)?.locals {
+                if matches!(local.ty, word_hir::HirTy::Struct(..)) {
+                    let ty = local.ty.to_ast_in(&hir.defs, &f.crate_name);
+                    self.key_inputs(&f.crate_name, &local.name, &ty, &mut projections)?;
+                }
+            }
+        }
         let mut pending = Vec::new();
         word_verify_contracts::contract_stmt_exprs(&f.body, &mut pending);
         while let Some(e) = pending.pop() {

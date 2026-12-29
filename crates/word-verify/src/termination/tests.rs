@@ -449,6 +449,53 @@ fn visit(view t: Option<std_alloc__Box<Node>>) -> i64 dec t eff { mem } {
 }";
 
 #[test]
+fn owned_pair_descent_checks_both_recursive_operands() {
+    let alloc = format!(
+        "{BOX}{WRAP}{}",
+        r#"
+        pub fn take_child<T>(own b: std_alloc__Box<T>) -> T eff { mem, raw_mem } {
+            let p = b.ptr;
+            let value = mem.take::<T>(p, 0);
+            mem.free(p, mem.size_of::<T>());
+            b.ptr = 0;
+            ret value;
+        }
+    "#
+    );
+    let src = "enum Tree { Leaf(i64), Node(std_alloc__Box<Tree>, std_alloc__Box<Tree>) }
+        fn sum(t: Tree) -> i64 eff { mem } {
+            match t {
+                Tree::Leaf(v) => { ret v; }
+                Tree::Node(l, r) => { ret wrapping_add(sum(take_child(l)), sum(take_child(r))); }
+            }
+        }";
+    let check = |app: &str| verify(&alloc, "arena", true, app);
+    let pair = "wrapping_add(sum(take_child(l)), sum(take_child(r)))";
+    let wrapped = src.replace(pair, "sum(take_child(l)) +% sum(take_child(r))");
+    for valid in [
+        src.to_owned(),
+        wrapped.clone(),
+        wrapped.replace("sum(t:", "sum(own t:"),
+        wrapped
+            .replace("+%", "+")
+            .replace("ret v;", "ret 0;")
+            .replace("-> i64", "-> i64 ens ret == 0"),
+    ] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{valid}\n{errors:#?}");
+    }
+    for bad in [
+        src.replace("ret v;", "ret sum(t);"),
+        src.replace(pair, "sum(Tree::Node(l, r))"),
+        src.replace("take_child(r)", "Tree::Leaf(0)"),
+        src.replace("take_child(l)", "Tree::Leaf(0)"),
+        src.replace("ret v;", "ret sum(take_child(wrap(Tree::Leaf(v))));"),
+    ] {
+        expect_error(&check(&bad), "E_RECURSION_NON_TOTAL", "sum");
+    }
+}
+
+#[test]
 fn descends_through_owned_fields_and_enum_payloads() {
     let alloc = format!("{BOX}{BORROW}");
     let tree = "enum Tree { Leaf, Branch(std_alloc__Box<Tree>) }
@@ -768,6 +815,47 @@ fn walk(view tree: Node) dec tree eff { mem } {
 
 fn indexed_storage() -> String {
     format!("{RAW_BUF}{INDEXED}").replace("inv init", "model used: i64 = init\ninv init")
+}
+
+#[test]
+fn two_mut_preserves_storage_extent_but_invalidates_contents() {
+    let alloc = indexed_storage()
+        .replace(
+            "model used",
+            "model items: Seq<T> = trusted_model(init)\nmodel used",
+        )
+        .replace("view storage", "inout storage")
+        .replace("-> view T", "-> inout T");
+    let app = "struct Item { f:i64 }
+        struct Items { buf: std_alloc__RawBuf<Item> }
+        model len:i64 = buf.used
+        fn vec_at_mut(inout xs:Items, i:i64) -> inout Item
+            req i >= 0 && i < xs.len
+            ens xs.len == old(xs.len)
+            eff { mem }
+        { ret slot(xs.buf, i); }
+        fn two_mut(inout xs:Items) req xs.len == 2 ens xs.len == old(xs.len) eff { mem } {
+            let inout a = vec_at_mut(xs, 0);
+            a.f = 99;
+            let inout b = vec_at_mut(xs, 1);
+            b.f = 42;
+        }";
+    let errors = verify(&alloc, "arena", true, app);
+    assert!(errors.is_empty(), "{errors:#?}");
+    let stale = app
+        .replace(
+            "req xs.len == 2",
+            "req xs.len == 2 req seq_get(xs.buf.items, 0).f == 1",
+        )
+        .replace(
+            "b.f = 42;",
+            "b.f = 42; assert(seq_get(xs.buf.items, 0).f == 1);",
+        );
+    expect_error(
+        &verify(&alloc, "arena", true, &stale),
+        "E_ASSERT_FAIL",
+        "two_mut",
+    );
 }
 
 #[test]

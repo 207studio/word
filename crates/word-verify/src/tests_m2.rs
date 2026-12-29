@@ -77,6 +77,119 @@ fn key_laws_payload_enum() {
 }
 
 #[test]
+fn payload_keys_require_every_field_and_matching_tags() {
+    for (decl, ty, left, right, hash, equal, partial, swapped) in [
+        (
+            "",
+            "i64, i64",
+            "x, y",
+            "a, b",
+            "x ^ y",
+            "x == a && y == b",
+            "x == a",
+            "x == b && y == a",
+        ),
+        (
+            "struct Pt { x:i64, y:i64 }",
+            "Pt",
+            "p",
+            "q",
+            "p.x ^ p.y",
+            "p.x == q.x && p.y == q.y",
+            "p.x == q.x",
+            "p.x == q.y && p.y == q.x",
+        ),
+    ] {
+        let src = format!(
+            "{KEY_INTERFACES}
+            {decl}
+            enum Key {{ Empty, At({ty}) }}
+            impl Hash for Key {{
+                fn hash(view self) -> i64 {{
+                    match self {{
+                        .Empty => {{ ret 0; }}
+                        .At({left}) => {{ ret {hash}; }}
+                    }}
+                }}
+            }}
+            impl Eq for Key {{
+                fn eq(view self, view rhs: Key) -> bool {{
+                    match self {{
+                        .Empty => {{ ret rhs == Key::Empty; }}
+                        .At({left}) => {{ match rhs {{
+                            .At({right}) => {{ ret {equal}; }}
+                            _ => {{ ret false; }}
+                        }} }}
+                    }}
+                }}
+            }}"
+        );
+        assert_ok(&src);
+        for bad in [partial, swapped, "true"] {
+            assert_rejects(&src.replace(equal, bad), "E_POSTCOND_FAIL");
+        }
+        assert_rejects(&src.replace("ret false", "ret true"), "E_POSTCOND_FAIL");
+        assert_rejects(&src.replace("rhs == Key::Empty", "true"), "E_POSTCOND_FAIL");
+    }
+}
+
+#[test]
+fn payload_keys_compare_sequence_contents() {
+    let src = format!(
+        "{KEY_INTERFACES}{}",
+        r#"
+        opaque struct Bag { data:Slice<i64>, capacity:i64 }
+        model items:Seq<i64> = seq_view(data)
+        impl Eq for Bag {
+            fn eq(view self, view rhs: Bag) -> bool eff { mem } {
+                let n = self.data.len;
+                if n != rhs.data.len { ret false; }
+                let i:i64 = 0;
+                while i < n
+                    inv forall j in 0..i => seq_get(self.items,j) == seq_get(rhs.items,j)
+                {
+                    if self.data[i] != rhs.data[i] { ret false; }
+                    i = i + 1;
+                }
+                ret true;
+            }
+        }
+        enum Tag { None, Name(Bag) }
+        impl Hash for Tag {
+            fn hash(view self) -> i64 eff { mem } {
+                match self {
+                    .None => { ret 0; }
+                    .Name(s) => { ret s.data.len; }
+                }
+            }
+        }
+        impl Eq for Tag {
+            fn eq(view self, view rhs: Tag) -> bool eff { mem } {
+                match self {
+                    .None => { ret rhs == Tag::None; }
+                    .Name(s) => { match rhs {
+                        .Name(t) => { ret s.eq(t); }
+                        _ => { ret false; }
+                    } }
+                }
+            }
+        }
+    "#
+    );
+    for source in [src.clone(), src.replace("model items", "model key items")] {
+        assert_ok(&source);
+        assert_rejects(
+            &source.replace("s.eq(t)", "s.data.len == t.data.len"),
+            "E_POSTCOND_FAIL",
+        );
+        assert_rejects(
+            &source.replace("ret s.data.len", "ret s.capacity"),
+            "E_IFACE_LISKOV_ENS",
+        );
+    }
+}
+
+#[test]
 fn key_laws_scalar_projection() {
     let src = format!(
         "{KEY_INTERFACES}{}",

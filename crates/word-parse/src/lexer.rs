@@ -1,4 +1,5 @@
 use crate::ParseIssue;
+use std::borrow::Cow;
 use word_ast::{ByteRange, Span};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub enum TokenKind {
     WrapSub,
     WrapMul,
     WrapAddEq,
+    WrapSubEq,
+    WrapMulEq,
     PlusEq,
     MinusEq,
     StarEq,
@@ -158,6 +161,8 @@ impl std::fmt::Display for TokenKind {
             Self::WrapSub => "-%",
             Self::WrapMul => "*%",
             Self::WrapAddEq => "+%=",
+            Self::WrapSubEq => "-%=",
+            Self::WrapMulEq => "*%=",
             Self::PlusEq => "+=",
             Self::MinusEq => "-=",
             Self::StarEq => "*=",
@@ -220,8 +225,69 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     tokenize_with_file(src, 0)
 }
 
+pub(crate) fn unescape(c: char) -> char {
+    match c {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        other => other,
+    }
+}
+
+fn decoded(text: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = text.char_indices();
+    std::iter::from_fn(move || {
+        let (at, mut c) = chars.next()?;
+        if c == '\\' {
+            c = unescape(chars.next()?.1);
+        }
+        Some((at, c))
+    })
+}
+
+pub(crate) fn format_capture(text: &str) -> Option<(Cow<'_, str>, &str)> {
+    if let Some(end) = capture_end(text.char_indices()) {
+        return Some((Cow::Borrowed(&text[..end]), &text[end + 1..]));
+    }
+    let end = capture_end(decoded(text))?;
+    let capture = decoded(&text[..end]).map(|(_, c)| c).collect();
+    Some((Cow::Owned(capture), &text[end + 1..]))
+}
+
+fn capture_end(chars: impl Iterator<Item = (usize, char)>) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut chars = chars.peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' if depth == 0 => return Some(at),
+            '}' => depth -= 1,
+            '\\' => return None,
+            '"' | '\'' => loop {
+                match chars.next()?.1 {
+                    '\\' => {
+                        chars.next()?;
+                    }
+                    quote if quote == c => break,
+                    _ => {}
+                }
+            },
+            '/' if matches!(chars.peek(), Some((_, '/'))) => {
+                chars.find(|(_, c)| *c == '\n')?;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn tokenize_with_file(src: &str, file_id: u32) -> Result<Vec<Token>, String> {
-    lex(src, file_id, |_| {}).map_err(|issue| issue.message)
+    tokenize_at(src, Span::with_file(file_id, 1, 1))
+}
+
+pub(crate) fn tokenize_at(src: &str, start: Span) -> Result<Vec<Token>, String> {
+    lex(src, start, |_| {}).map_err(|issue| issue.message)
 }
 
 pub fn tokenize_with_ranges(
@@ -236,19 +302,18 @@ pub fn tokenize_with_issues(
     file_id: u32,
 ) -> Result<(Vec<Token>, Vec<ByteRange>), ParseIssue> {
     let mut ranges = Vec::new();
-    let tokens = lex(src, file_id, |range| ranges.push(range))?;
+    let tokens = lex(src, Span::with_file(file_id, 1, 1), |range| {
+        ranges.push(range)
+    })?;
     Ok((tokens, ranges))
 }
 
-fn lex(
-    src: &str,
-    file_id: u32,
-    mut range: impl FnMut(ByteRange),
-) -> Result<Vec<Token>, ParseIssue> {
+fn lex(src: &str, start: Span, mut range: impl FnMut(ByteRange)) -> Result<Vec<Token>, ParseIssue> {
     let bytes = src.as_bytes();
     let mut i = if src.starts_with('\u{feff}') { 3 } else { 0 };
-    let mut line = 1;
-    let mut col = 1 + usize::from(i != 0);
+    let file_id = start.file_id;
+    let mut line = start.line;
+    let mut col = start.col + usize::from(i != 0);
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
@@ -363,38 +428,50 @@ fn lex(
             i += 1;
             col += 1;
             let mut s = String::new();
+            let mut scan_captures = formatted;
             while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if scan_captures && bytes[i] == b'{' {
+                    let len = if bytes.get(i + 1) == Some(&b'{') {
+                        Some(2)
+                    } else {
+                        format_capture(&src[i + 1..]).map(|(_, tail)| src.len() - tail.len() - i)
+                    };
+                    if let Some(len) = len {
+                        let part = &src[i..i + len];
+                        s.push_str(part);
+                        for c in part.chars() {
+                            if c == '\n' {
+                                line += 1;
+                                col = 1;
+                            } else {
+                                col += 1;
+                            }
+                        }
+                        i += len;
+                        continue;
+                    }
+                    scan_captures = false;
+                }
+                let escaped = bytes[i] == b'\\' && i + 1 < bytes.len();
+                if escaped {
                     i += 1;
                     col += 1;
-                    let c = src[i..].chars().next().unwrap();
-                    let esc = match c {
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        '0' => '\0',
-                        '\\' => '\\',
-                        '"' => '"',
-                        other => other,
-                    };
-                    s.push(esc);
-                    if c == '\n' {
-                        line += 1;
-                        col = 1;
-                    } else {
-                        col += 1;
-                    }
-                    i += c.len_utf8();
+                }
+                let c = src[i..].chars().next().unwrap();
+                if escaped && formatted {
+                    s.push('\\');
+                }
+                s.push(if escaped && !formatted {
+                    unescape(c)
                 } else {
-                    let c = src[i..].chars().next().unwrap();
-                    s.push(c);
-                    i += c.len_utf8();
-                    if c == '\n' {
-                        line += 1;
-                        col = 1;
-                    } else {
-                        col += 1;
-                    }
+                    c
+                });
+                i += c.len_utf8();
+                if c == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
                 }
             }
             if i >= bytes.len() {
@@ -598,9 +675,15 @@ fn lex(
             continue;
         }
 
-        if bytes[i..].starts_with(b"+%=") || bytes[i..].starts_with(b"+=%") {
+        let wrapping_update = match bytes.get(i..i + 3) {
+            Some(b"+%=" | b"+=%") => Some(TokenKind::WrapAddEq),
+            Some(b"-%=") => Some(TokenKind::WrapSubEq),
+            Some(b"*%=") => Some(TokenKind::WrapMulEq),
+            _ => None,
+        };
+        if let Some(kind) = wrapping_update {
             i += 3;
-            emit(&mut tokens, TokenKind::WrapAddEq, i);
+            emit(&mut tokens, kind, i);
             col += 3;
             continue;
         }

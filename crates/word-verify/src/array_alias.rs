@@ -641,7 +641,26 @@ impl<'a> UnitCx<'_, 'a> {
                     .iter()
                     .any(|arg| arg.name == *name && arg.ownership == Ownership::Inout)
         };
-        let may_write_cells = call.sig.effects.iter().any(|e| e == "mem")
+        let readonly = matches!(call.cx.target, Callee::Direct(_))
+            && self.has_visible_body(call.sig)
+            && call
+                .sig
+                .params
+                .iter()
+                .all(|p| p.ownership == Ownership::View)
+            && self
+                .view
+                .program
+                .summaries
+                .by_key
+                .get(call.callee_key)
+                .is_some_and(|s| {
+                    s.transitive_effects.iter().all(|e| e == "mem")
+                        && s.mutates_params.is_empty()
+                        && s.frees_params.is_empty()
+                        && s.memory.indirect_writes.is_empty()
+                });
+        let may_write_cells = !readonly && call.sig.effects.iter().any(|e| e == "mem")
             || call
                 .sig
                 .params

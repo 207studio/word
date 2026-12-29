@@ -186,6 +186,7 @@ pub fn vec_at<T>(view xs: Vec<T>, i: i64{0..xs.len}) -> view T
 }
 
 pub fn vec_at_mut<T>(inout xs: Vec<T>, i: i64{0..xs.len}) -> inout T
+    ens xs.len == old(xs.len) && xs.cap == old(xs.cap)
     eff { mem }
 {
     ret rawbuf_at_mut(xs.buf, i);
@@ -364,6 +365,7 @@ pub fn string_concat(view a: String, view b: String) -> String
 
 pub fn string_push_i64(inout s: String, x: i64)
     ens s.len >= old(s.len) + 1 && s.len <= old(s.len) + 20
+    ens x < 0 || s.len <= old(s.len) + 19
     eff { mem }
 {
     let start: i64 = s.bytes.buf.init;
@@ -378,6 +380,7 @@ pub fn string_push_i64(inout s: String, x: i64)
     let step: i64 = 0;
     while step < 19
         inv step >= 0 && step <= 19 && count >= 0 && count <= step && (step == 0 || count >= 1) && rest <= 0 && s.len >= start && s.len <= start + 1
+        inv x < 0 || s.len == start
     {
         if count == 0 || rest != 0 {
             let m: i64 = rest % 10;
@@ -392,6 +395,38 @@ pub fn string_push_i64(inout s: String, x: i64)
     {
         left = left - 1;
         vec_push(s.bytes, digits[left]);
+    }
+}
+
+pub fn string_push_u64(inout s: String, x: u64)
+    ens s.len >= old(s.len) + 1 && s.len <= old(s.len) + 20
+    eff { mem }
+{
+    if x < 10 {
+        string_push_byte(s, (48 + x) as u8);
+        ret;
+    }
+    string_push_i64(s, (x / 10) as i64);
+    string_push_byte(s, (48 + x % 10) as u8);
+}
+
+pub fn string_push_bool(inout s: String, x: bool)
+    eff { mem }
+{
+    if x {
+        string_push_str(s, "true");
+    } else {
+        string_push_str(s, "false");
+    }
+}
+
+pub fn string_push_f64(inout s: String, x: f64)
+    eff { mem }
+{
+    for i in 0..32 {
+        let byte = fmt.float_byte(x, i);
+        if byte < 0 { break; }
+        string_push_byte(s, byte as u8);
     }
 }
 
@@ -2170,6 +2205,7 @@ impl<T> Vec<T> {
     }
 
     pub fn at_mut(inout self, i: i64{0..self.len}) -> inout T
+        ens self.len == old(self.len) && self.cap == old(self.cap)
         eff { mem }
     {
         ret vec_at_mut(self, i);
@@ -2271,6 +2307,25 @@ impl String {
         string_push_i64(self, x);
     }
 
+    pub fn push_u64(inout self, x: u64)
+        ens self.len >= old(self.len) + 1 && self.len <= old(self.len) + 20
+        eff { mem }
+    {
+        string_push_u64(self, x);
+    }
+
+    pub fn push_bool(inout self, x: bool)
+        eff { mem }
+    {
+        string_push_bool(self, x);
+    }
+
+    pub fn push_f64(inout self, x: f64)
+        eff { mem }
+    {
+        string_push_f64(self, x);
+    }
+
     pub fn clear(inout self)
         ens self.len == 0
         eff { mem }
@@ -2313,6 +2368,12 @@ impl<K, V> HashMap<K, V> {
         eff { mem }
     {
         ret map_key_at(self, i);
+    }
+
+    pub fn val_at(view self, i: i64{0..self.len}) -> view V
+        eff { mem }
+    {
+        ret map_val_at(self, i);
     }
 }
 
@@ -2630,6 +2691,7 @@ fn verify_instances() eff { mem } {
         if b < map_len(by_int) {
             let key_copy: i64 = verify_read(by_int.key_at(b));
             let val_len: i64 = string_len(map_val_at(by_int, b));
+            let val_method_len: i64 = string_len(by_int.val_at(b));
         }
     }
     let e: Option<String> = map_remove_i64(by_int, 1);

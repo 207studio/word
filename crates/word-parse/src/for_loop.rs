@@ -828,6 +828,7 @@ fn one_shot(
 pub(crate) fn lower_items(
     mut f: ForLoop,
     source: Expr,
+    second: Option<(String, Span)>,
     tracking: Option<&mut crate::origins::Tracking>,
 ) -> Vec<Stmt> {
     let span = f.span;
@@ -872,17 +873,28 @@ pub(crate) fn lower_items(
         },
         span,
     );
-    let value = expr(
-        ExprKind::MethodCall {
-            receiver: Box::new(var(&items, span)),
-            method: "__for_item".into(),
-            args: vec![var(&cursor, span)],
-            type_args: Vec::new(),
-        },
-        f.var_span,
-    );
-    f.body
-        .insert(0, bind(&f.var, Type::Infer, value, f.var_span));
+    let item = |name: &str, at, method: &str| {
+        let value = expr(
+            ExprKind::MethodCall {
+                receiver: Box::new(var(&items, span)),
+                method: method.into(),
+                args: vec![var(&cursor, span)],
+                type_args: Vec::new(),
+            },
+            at,
+        );
+        bind(name, Type::Infer, value, at)
+    };
+    if let Some((name, at)) = second {
+        if name != "_" {
+            f.body.insert(0, item(&name, at, "__for_val"));
+        }
+        if f.var != "_" {
+            f.body.insert(0, item(&f.var, f.var_span, "__for_key"));
+        }
+    } else {
+        f.body.insert(0, item(&f.var, f.var_span, "__for_item"));
+    }
     f.var = cursor;
     f.enclosing += 1;
     scope.extend(lower(f, int(0, span), length, false, tracking));

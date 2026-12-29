@@ -264,12 +264,22 @@ impl SurfaceResolver {
     fn iteration_method(
         &self,
         owner: Option<&Type>,
+        methods: &[&'static str],
         crate_name: &str,
         span: Span,
     ) -> Result<Option<&'static str>, String> {
         let Some(owner) = owner else { return Ok(None) };
-        for method in ["at", "key_at"] {
+        for &method in methods {
             if let Some(callee) = self.lookup_impl_method(Some(owner), method, crate_name, span)? {
+                if let Some(Type::Generic { args, .. }) =
+                    self.collection_type(owner, CollectionKind::Map)
+                {
+                    let subst = self.callee_param_subst(&callee, Some(owner), &[]);
+                    let result = substitute_type(&self.fn_sigs[&callee].ret_ty, &subst);
+                    if args.get(usize::from(method == "val_at")) != Some(&result) {
+                        return Ok(None);
+                    }
+                }
                 return Ok(self
                     .valid_element_view(owner, &callee, Ownership::View)
                     .then_some(method));
@@ -324,10 +334,11 @@ impl SurfaceResolver {
             }
             return self.invoke_stored(target, &ty, args, type_args, site);
         }
+        let format_push = method == "__format_push" && args.len() == 1;
         let method = match method {
             "__for_items" if args.is_empty() => {
                 if self
-                    .iteration_method(recv_ty.as_ref(), crate_name, span)?
+                    .iteration_method(recv_ty.as_ref(), &["at", "key_at"], crate_name, span)?
                     .is_some()
                     && self
                         .lookup_impl_method(recv_ty.as_ref(), "len", crate_name, span)?
@@ -342,8 +353,8 @@ impl SurfaceResolver {
                 }
                 "as_slice"
             }
-            "__for_item" if args.len() == 1 => {
-                if matches!(recv_ty, Some(Type::Slice(_))) {
+            "__for_item" | "__for_key" | "__for_val" if args.len() == 1 => {
+                if method == "__for_item" && matches!(recv_ty, Some(Type::Slice(_))) {
                     let base = std::mem::replace(
                         receiver,
                         Box::new(Expr {
@@ -353,31 +364,48 @@ impl SurfaceResolver {
                     );
                     return Ok(ExprKind::Index(base, Box::new(args.remove(0))));
                 }
-                self.iteration_method(recv_ty.as_ref(), crate_name, span)?
+                let methods: &[_] = match method {
+                    "__for_key" => &["key_at"],
+                    "__for_val" => &["val_at"],
+                    _ => &["at", "key_at"],
+                };
+                self.iteration_method(recv_ty.as_ref(), methods, crate_name, span)?
                     .ok_or_else(|| {
                         format!(
-                            "line {}:{}: expected a view from at or key_at",
-                            span.line, span.col
+                            "line {}:{}: expected a view from {}",
+                            span.line,
+                            span.col,
+                            methods.join(" or ")
                         )
                     })?
             }
-            "__format_push" if args.len() == 1 => {
+            _ if format_push => {
                 let arg = &mut args[0];
+                self.resolve_expr(arg, None, fn_ret_ty, env, bounds, crate_name)?;
                 match self.infer_expr_ty(arg, env) {
                     Some(Type::I64) => "push_i64",
+                    Some(Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32) => {
+                        arg.kind = ExprKind::Cast(Box::new(super::take_expr(arg)), Type::I64);
+                        "push_i64"
+                    }
+                    Some(Type::U64) => "push_u64",
+                    Some(Type::Bool) => "push_bool",
+                    Some(Type::F64) => "push_f64",
+                    Some(Type::Slice(elem)) if *elem == Type::U8 => "push_str",
                     Some(ty @ Type::Struct(_)) if Some(&ty) == recv_ty.as_ref() => {
-                        arg.kind = ExprKind::MethodCall {
-                            receiver: Box::new(super::take_expr(arg)),
-                            method: "as_slice".into(),
-                            args: Vec::new(),
+                        let callee = self.lookup_impl_method(Some(&ty), "as_slice", crate_name, arg.span)?
+                            .ok_or_else(|| super::stored::error(arg.span, "E_TYPE_MISMATCH: format capture requires String.as_slice"))?;
+                        arg.kind = ExprKind::Call {
+                            callee,
+                            args: vec![super::take_expr(arg)],
                             type_args: Vec::new(),
                         };
                         "push_str"
                     }
-                    _ => {
+                    ty => {
                         return Err(super::stored::error(
                             arg.span,
-                            "E_TYPE_MISMATCH: format capture requires i64 or String",
+                            &format!("E_TYPE_MISMATCH: cannot format {}: expected a fixed-width integer, bool, f64, Slice<u8> or String", ty.unwrap_or(Type::Infer).display()),
                         ))
                     }
                 }
@@ -538,8 +566,10 @@ impl SurfaceResolver {
             self.lower_function_items(s, &mut call_args, site)?;
             self.infer_call_params(s, &call_args, expected, site.env, &mut subst);
         }
-        for (i, a) in call_args.iter_mut().enumerate().skip(1) {
-            self.resolve_argument(a, sig, i, &subst, site)?;
+        if !format_push {
+            for (i, a) in call_args.iter_mut().enumerate().skip(1) {
+                self.resolve_argument(a, sig, i, &subst, site)?;
+            }
         }
         let mut call_targs = Vec::new();
         if !type_args.is_empty() {

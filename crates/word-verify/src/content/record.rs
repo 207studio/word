@@ -1,7 +1,7 @@
 use super::{access, previous, storage_extent, Column, Subst};
 use crate::enum_eq::payload_var;
 use crate::quantified::cells;
-use crate::state::{single_var, ExprInfo, KeySource, VerifyState};
+use crate::state::{single_var, ExprInfo, KeySource, PayloadRecord, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
 use std::collections::BTreeMap;
@@ -98,6 +98,12 @@ impl UnitCx<'_, '_> {
         if matches!(ty, Type::TypeParam(_)) {
             let key = |e| self.map_key(e, st, subst, Some(&ty));
             return Some(Formula::eq(key(a)?, key(b)?));
+        }
+        if self.is_payload_enum_ty(&ty)
+            && self.payload_enum_ctor(a).is_none()
+            && self.payload_enum_ctor(b).is_none()
+        {
+            return self.enum_key(&ty, a, b, st, subst);
         }
         if !self.record_type(&ty) {
             return self.same_value(a, b, st, subst);
@@ -444,6 +450,23 @@ impl UnitCx<'_, '_> {
         ty: &Type,
         payload: &LinExpr,
     ) {
+        if let Some(id) = single_var(payload) {
+            let prefix = format!("{root}.");
+            let fields = st
+                .ssa_map
+                .iter()
+                .filter_map(|(path, version)| {
+                    Some((path.strip_prefix(&prefix)?.to_owned(), version.clone()))
+                })
+                .collect();
+            st.payload_records.insert(
+                id.to_owned(),
+                PayloadRecord {
+                    ty: ty.clone(),
+                    fields,
+                },
+            );
+        }
         let Some(record) = self.record(ty, st, |path| {
             st.ssa_map.get(&format!("{root}.{path}")).map(LinExpr::var)
         }) else {
@@ -454,6 +477,40 @@ impl UnitCx<'_, '_> {
         self.observe_record(st, &record);
         if let Some((_, id)) = &record.key {
             self.restore_key_sequence(st, ty, id);
+        }
+    }
+
+    pub(crate) fn payload_record_identity(
+        &self,
+        st: &VerifyState,
+        ty: &Type,
+        x: &LinExpr,
+        y: &LinExpr,
+        key: bool,
+    ) -> Option<Formula> {
+        let left = st.payload_records.get(single_var(x)?)?;
+        let right = st.payload_records.get(single_var(y)?)?;
+        if &left.ty != ty || &right.ty != ty {
+            return None;
+        }
+        let mut view = st.clone();
+        let mut fields = Subst::new();
+        let mut operand = |root: &str, record: &PayloadRecord| {
+            view.var_types.insert(root.into(), ty.clone());
+            for (path, id) in &record.fields {
+                fields.insert(format!("{root}.{path}"), LinExpr::var(id));
+            }
+            Expr {
+                kind: ExprKind::Var(root.into()),
+                span: word_ast::Span::new(0, 0),
+            }
+        };
+        let a = operand("$left", left);
+        let b = operand("$right", right);
+        if key {
+            self.same_key(&a, &b, &view, &fields)
+        } else {
+            self.record_identity(&a, &b, &view, &fields)?
         }
     }
 

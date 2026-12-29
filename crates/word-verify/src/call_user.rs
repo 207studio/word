@@ -260,8 +260,12 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if is_projection {
             if sig.ret_ownership == Ownership::Inout && !forward {
-                for (path, ..) in &mutated_struct_args {
-                    self.forget_projected_contents(st, path, &sig.ret_ty);
+                if let Some(slot) = &slot {
+                    slot.invalidate(st);
+                } else {
+                    for (path, ..) in &mutated_struct_args {
+                        self.forget_projected_contents(st, path, &sig.ret_ty);
+                    }
                 }
             }
             if sig.ret_ownership != Ownership::Inout || !self.inline_projection(sig) {

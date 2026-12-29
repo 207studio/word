@@ -21,7 +21,7 @@ pub(super) fn binding(
     }
 }
 
-fn var(name: String, span: Span) -> Expr {
+pub(super) fn var(name: String, span: Span) -> Expr {
     Expr {
         kind: ExprKind::Var(name),
         span,

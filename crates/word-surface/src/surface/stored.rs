@@ -91,7 +91,7 @@ fn with_selector(mut f: FnDecl, ty: Type) -> FnDecl {
         Param {
             name: "$target".into(),
             ty,
-            ownership: Ownership::Copy,
+            ownership: Ownership::View,
             refinement: None,
             span: f.span,
         },

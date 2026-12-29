@@ -427,20 +427,36 @@ impl<'a> UnitCx<'_, 'a> {
         ))
     }
 
+    pub(crate) fn enum_key(
+        &self,
+        ty: &Type,
+        l: &Expr,
+        r: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Formula> {
+        self.storage_identity(
+            st,
+            ty,
+            self.enum_parts(l, st, subst)?,
+            self.enum_parts(r, st, subst)?,
+            true,
+            &mut 128,
+        )
+    }
+
     fn storage_identity(
         &self,
-        krate: &str,
+        st: &VerifyState,
         ty: &Type,
         (a, x): (LinExpr, LinExpr),
         (b, y): (LinExpr, LinExpr),
+        key: bool,
         budget: &mut usize,
     ) -> Option<Formula> {
         *budget = budget.checked_sub(1)?;
         let (name, args) = enum_name_of(ty)?;
-        let mut active = vec![Formula::And(vec![
-            Formula::eq(a.clone(), b.clone()),
-            Formula::eq(x.clone(), y.clone()),
-        ])];
+        let mut active = Vec::new();
         for variant in self.enums.get(name)?.values() {
             let chosen = || {
                 let tag = LinExpr::constant(variant.discriminant.into());
@@ -453,19 +469,27 @@ impl<'a> UnitCx<'_, 'a> {
                 active.push(chosen());
                 continue;
             };
-            let inner = self.subst_enum_payload(krate, name, args, raw);
-            if inner == Type::Unit {
-                active.push(chosen());
+            let inner = self.subst_enum_payload(&st.crate_name, name, args, raw);
+            let tokens = || Formula::eq(x.clone(), y.clone());
+            let equal = if inner == Type::Unit {
+                Formula::True
             } else if self.is_payload_enum_ty(&inner) {
-                let equal = self.storage_identity(
-                    krate,
+                let nested = self.storage_identity(
+                    st,
                     &inner,
                     self.token_parts(&x)?,
                     self.token_parts(&y)?,
+                    key,
                     budget,
                 )?;
-                active.push(Formula::And(vec![chosen(), equal]));
-            }
+                Formula::Or(vec![tokens(), nested])
+            } else if self.record_type(&inner) {
+                self.payload_record_identity(st, &inner, &x, &y, key)
+                    .unwrap_or_else(tokens)
+            } else {
+                tokens()
+            };
+            active.push(Formula::And(vec![chosen(), equal]));
         }
         Some(Formula::Or(active))
     }
@@ -495,10 +519,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
             let identity = || {
                 let same = self.storage_identity(
-                    &st.crate_name,
+                    st,
                     &ty,
                     self.enum_parts(l, st, subst)?,
                     self.enum_parts(r, st, subst)?,
+                    false,
                     &mut 128,
                 )?;
                 Some((same.clone(), Formula::negation(same)))
@@ -571,10 +596,11 @@ impl<'a> UnitCx<'_, 'a> {
                             args: args.into(),
                         });
                     let same = self.storage_identity(
-                        &st.crate_name,
+                        st,
                         &ty,
                         (a.0, x.clone()),
                         (b.0, y.clone()),
+                        false,
                         &mut 128,
                     )?;
                     return Some((same.clone(), Formula::negation(same)));

@@ -143,6 +143,9 @@ impl SurfaceResolver {
                             .is_some_and(|owner| self.valid_element_view(owner, name, mode))
                     })
                 {
+                    if mode == Ownership::View {
+                        env.read_index(base)?;
+                    }
                     self.resolve_receiver(base, mode, site)?;
                     self.resolve_expr(index, Some(&Type::I64), fn_ret_ty, env, bounds, crate_name)?;
                     expr.kind = ExprKind::Call {
@@ -452,9 +455,10 @@ impl SurfaceResolver {
                     };
                 }
             }
-            ExprKind::UnOp(_, inner)
-            | ExprKind::Cast(inner, _)
-            | ExprKind::FieldAccess(inner, _) => {
+            ExprKind::FieldAccess(inner, _) => {
+                self.resolve_receiver(inner, Ownership::View, &site)?;
+            }
+            ExprKind::UnOp(_, inner) | ExprKind::Cast(inner, _) => {
                 self.resolve_expr(inner, None, fn_ret_ty, env, bounds, crate_name)?;
             }
             ExprKind::ArrayLit(elems) => {
