@@ -554,12 +554,62 @@ pub fn collection_constructor_hint(callee: &str) -> Option<&'static str> {
     )
 }
 
+fn receiver_constructor<'a>(
+    body: &'a [Stmt],
+    location: (usize, usize),
+    method: &str,
+) -> Option<&'a str> {
+    let (index, receiver) = body.iter().enumerate().find_map(|(index, stmt)| {
+        let expr = match &stmt.kind {
+            StmtKind::Expr(e) | StmtKind::Return(e) | StmtKind::Let { value: e, .. } => e,
+            _ => return None,
+        };
+        let ExprKind::MethodCall {
+            receiver,
+            method: name,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        (name == method && (expr.span.line, expr.span.col) == location)
+            .then_some((index, receiver.as_ref()))
+    })?;
+    let value = match &receiver.kind {
+        ExprKind::Var(var) => body[..index]
+            .iter()
+            .rev()
+            .find_map(|stmt| match &stmt.kind {
+                StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value }
+                    if name == var =>
+                {
+                    Some(value)
+                }
+                _ => None,
+            })?,
+        _ => receiver,
+    };
+    match &value.kind {
+        ExprKind::Call { callee, .. } => Some(callee),
+        _ => None,
+    }
+}
+
 pub fn method_hint(program: &word_ast::Program, owner: &str, message: &str) -> Option<String> {
     let (_, reason) = message.split_once(": ")?;
     let (method, receiver) = reason
         .strip_prefix("no method `")?
         .strip_suffix('`')?
         .split_once("` found for receiver of type `")?;
+    if receiver == "<unknown>" {
+        let location = super::errors::extract_line_col(message)?;
+        let callee = program
+            .functions
+            .iter()
+            .filter(|f| f.crate_name == owner || f.crate_name.is_empty())
+            .find_map(|f| receiver_constructor(&f.body, location, method))?;
+        return collection_constructor_hint(callee).map(String::from);
+    }
     let base = receiver.split_once('<').map_or(receiver, |(name, _)| name);
     let visible = program.functions.iter().filter_map(|f| {
         let target = f.method_of.as_deref()?;

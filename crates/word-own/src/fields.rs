@@ -255,7 +255,16 @@ impl Pass<'_, '_> {
                 Use::Base
             },
         );
-        let ty = self.field_type(b.ty.as_ref(), &fields);
+        let ty = if matches!(b.ty, Some(Type::Slice(_))) && fields == ["len"] {
+            Some(Type::I64)
+        } else {
+            self.field_type(b.ty.as_ref(), &fields)
+        };
+        let loans = if self.contains_slice(ty.as_ref()) {
+            loans::project(b.loans, &fields)
+        } else {
+            Loans::new()
+        };
         let moving = mode == Use::Move && self.move_only(ty.as_ref());
         if moving && !temporary {
             self.move_field(e, ty.as_ref());
@@ -282,6 +291,7 @@ impl Pass<'_, '_> {
         let from_drop = b.derived || b.from_drop && !moving;
         let derived = from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
         Val {
+            loans,
             ty,
             from_drop,
             derived,

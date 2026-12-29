@@ -5,14 +5,59 @@ pub(super) struct Lifetime {
     pub active: bool,
     pub implicit: bool,
     pub retained: BTreeSet<(String, Vec<String>, bool)>,
-    parents: Vec<usize>,
+    pub parents: Vec<usize>,
 }
 
 #[derive(Default)]
 pub(super) struct Uses {
-    last: HashMap<String, usize>,
+    events: HashMap<String, Vec<(usize, bool)>>,
     at: usize,
     depth: usize,
+    exits: bool,
+}
+
+fn block_always_returns(body: &[Stmt]) -> bool {
+    for stmt in body {
+        match &stmt.kind {
+            StmtKind::Return(_) => return true,
+            StmtKind::If {
+                then_body,
+                else_body,
+                ..
+            } if !else_body.is_empty()
+                && block_always_returns(then_body)
+                && block_always_returns(else_body) =>
+            {
+                return true;
+            }
+            StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. }
+                if !arms.is_empty() && arms.iter().all(|a| block_always_returns(&a.body)) =>
+            {
+                return true;
+            }
+            StmtKind::Break | StmtKind::Continue => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn used_later(uses: &[Uses], depth: usize, name: &str) -> bool {
+    for u in uses.iter().rev() {
+        if u.depth <= depth {
+            break;
+        }
+        if u.events.get(name).is_some_and(|events| {
+            let next = events.partition_point(|(at, _)| *at < u.at);
+            events.get(next).is_some_and(|(_, read)| *read)
+        }) {
+            return true;
+        }
+        if u.exits {
+            break;
+        }
+    }
+    false
 }
 
 fn names<'a>(body: &'a [Stmt], value: Option<&'a Expr>, visit: impl FnMut(&'a str)) {
@@ -204,9 +249,7 @@ impl Pass<'_, '_> {
                 life.active = life.implicit
                     || v.binding.is_some()
                     || live.contains(&id)
-                    || self.uses.iter().any(|u| {
-                        u.depth > depth && u.last.get(&v.name).is_some_and(|last| *last >= u.at)
-                    });
+                    || used_later(&self.uses, depth, &v.name);
                 if life.active {
                     live.extend(v.loans.iter().map(|loan| loan.root));
                     live.extend(&life.parents);
@@ -224,23 +267,42 @@ impl Pass<'_, '_> {
     ) -> bool {
         let mut uses = Uses {
             depth: self.scopes.len(),
+            exits: tail.is_none() && block_always_returns(&body[..count]),
             ..Uses::default()
         };
         for (i, stmt) in body.iter().enumerate() {
-            names(std::slice::from_ref(stmt), None, |name| {
-                uses.last.insert(name.to_owned(), i);
-            });
+            let mut read = |name: &str| {
+                uses.events
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((i, true));
+            };
+            if let StmtKind::Assign { name, value } = &stmt.kind {
+                names(&[], Some(value), &mut read);
+                uses.events
+                    .entry(name.clone())
+                    .or_default()
+                    .push((i, false));
+            } else {
+                names(std::slice::from_ref(stmt), None, read);
+            }
         }
         if let Some(expr) = tail {
             names(&[], Some(expr), |name| {
-                uses.last.insert(name.to_owned(), count);
+                uses.events
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push((count, true));
             });
         }
         self.uses.push(uses);
         let diverges = body[..count].iter().enumerate().any(|(i, stmt)| {
             self.uses.last_mut().unwrap().at = i;
             self.refresh_loans();
-            if matches!(stmt.kind, StmtKind::If { .. }) {
+            if matches!(
+                stmt.kind,
+                StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::LetMatch { .. }
+            ) {
                 self.uses.last_mut().unwrap().at += 1;
             }
             self.stmt(stmt, &parent.child(i))

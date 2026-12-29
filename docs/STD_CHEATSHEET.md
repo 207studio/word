@@ -1,6 +1,8 @@
 # WORD standard library and syntax
 
 Pass `--std=std/word-std` from the repository root on verify, fix, run and test for std imports.
+
+`wordc ws build` and `wordc ws run` default to the host target and automatically link `[link]` libraries on macOS ARM64 and Linux x64.
 See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
 
 ## Imports and signatures
@@ -46,6 +48,7 @@ Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("
 
 For `Vec::sort_by`, call `xs.sort_by(compare);`. Use `xs.len()` in code and `xs.len` in contracts.
 For `String::as_slice()`, keep the owner alive while using the slice.
+Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
 
 ### `use std_fs::*;` and `use std_os::*;`
 

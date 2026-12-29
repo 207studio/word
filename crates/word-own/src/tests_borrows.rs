@@ -1,6 +1,70 @@
 use super::tests_analyze::{diags, expect, parse, run, run_as};
 use super::*;
 
+fn slice_program(body: &str) -> OwnReport {
+    run(&format!(
+        "struct Packet {{ s: Slice<i64> }}
+         enum Maybe {{ Some(Slice<i64>), Empty }}
+         fn m(inout a: [i64; 2], view s: Slice<i64>) -> i64 {{ a[0] = 9; ret s[0]; }}
+         fn mutate(inout a: [i64; 2]) {{ a[0] = 9; }}
+         fn read(view a: [i64; 2], view s: Slice<i64>) -> i64 {{ ret a[0] + s[0]; }}
+         fn f(flag: bool) -> i64 {{
+             let x: [i64; 2] = [1, 1];
+             let y: [i64; 2] = [2, 2];
+             {body}
+         }}"
+    ))
+}
+
+#[test]
+fn live_slice_excludes_owner_mutation() {
+    for body in [
+        "let s = slice.from_array(x, 0, 2); let r = m(x, s); ret r;",
+        "ret m(x, if flag { slice.from_array(x, 0, 2) } else { slice.from_array(y, 0, 2) });",
+        "let p = 1; let s = slice.from_buf(p, 0, 2); p = 9; ret slice.len(s);",
+        "let p = 1; let s = mem.slice::<i64>(p, 0, 2); p = 9; ret s[0];",
+        "let a = [slice.from_array(x, 0, 2)]; let s = slice.from_array(a, 0, 1); let b = slice.get(s, 0); mutate(x); ret b[0];",
+        "let s = slice.from_array(x, 0, 2); let b = s; s = slice.from_array(y, 0, 2); mutate(x); ret b[0];",
+        "let w = Packet { s: slice.from_array(y, 0, 2) }; w.s = slice.from_array(x, 0, 2); ret m(x, w.s);",
+        "let s = slice.from_array(y, 0, 2); if flag { s = slice.from_array(x, 0, 2); } mutate(x); ret s[0];",
+        "let s = slice.from_array(x, 0, 2); x[0] = 9; ret s[0];",
+        "let s = slice.from_array(x, 0, 2); mutate(x); ret s[0];",
+        "let s = slice.from_array(x, 0, 2); let b = s; x[0] = 9; ret b[0];",
+        "let s = slice.from_array(x, 0, 2); let b = slice.sub(s, 0, 1); x[0] = 9; ret b[0];",
+        "let s = slice.from_array(y, 0, 2); s = slice.from_array(x, 0, 2); x[0] = 9; ret s[0];",
+        "let w = Packet { s: slice.from_array(x, 0, 2) }; ret m(x, w.s);",
+        "let e = Maybe::Some(slice.from_array(x, 0, 2)); x[0] = 9; ret match e { Maybe::Some(s) => s[0], Maybe::Empty => 0 };",
+        "let t = (slice.from_array(x, 0, 2), 1); x[0] = 9; ret t.0[0];",
+        "let e = Maybe::Some(slice.from_array(x, 0, 2)); let s = match e { Maybe::Some(b) => b, Maybe::Empty => slice.from_array(y, 0, 2) }; mutate(x); ret s[0];",
+        "let s = if flag { slice.from_array(y, 0, 2) } else { slice.from_array(x, 0, 2) }; x[0] = 9; ret s[0];",
+        "let s = match flag { true => slice.from_array(x, 0, 2), false => slice.from_array(y, 0, 2) }; x[0] = 9; ret s[0];",
+    ] {
+        let report = slice_program(body);
+        assert_eq!(report.diags.iter().map(|d| d.code).collect::<Vec<_>>(), ["E_ALIAS_CONFLICT"], "{body} {:?}", diags(&report));
+    }
+}
+
+#[test]
+fn slice_loans_end_at_last_use_and_allow_shared_reads() {
+    for body in [
+        "let s = slice.from_array(x, 0, 2); let v = s[0]; x[0] = 9; ret v + x[0];",
+        "x[0] = 9; let s = slice.from_array(x, 0, 2); ret s[0];",
+        "let s = slice.from_array(x, 0, 2); ret x[0] + s[0];",
+        "let s = slice.from_array(x, 0, 2); ret read(x, s);",
+        "let s = slice.from_array(x, 0, 2); let n = s.len; mutate(x); ret n;",
+        "let e = Maybe::Some(slice.from_array(x, 0, 2)); match e { Maybe::Some(s) => { let v = s[0]; mutate(x); ret v; } Maybe::Empty => { ret 0; } }",
+        "let w = Packet { s: slice.from_array(x, 0, 2) }; w.s = slice.from_array(y, 0, 2); mutate(x); ret w.s[0];",
+        "let t = (slice.from_array(x, 0, 2), slice.from_array(y, 0, 2)); let s = t.1; mutate(x); ret s[0];",
+        "let s = slice.from_array(x, 0, 2); let b = s; s = slice.from_array(y, 0, 2); mutate(y); ret b[0];",
+        "let s = slice.from_array(x, 0, 2); let v = slice.get(s, 0); mutate(x); ret v;",
+        "let s = slice.from_array(x, 0, 2); s = slice.from_array(y, 0, 2); mutate(x); ret s[0];",
+        "let s = slice.from_array(x, 0, 2); mutate(x); s = slice.from_array(y, 0, 2); ret s[0];",
+    ] {
+        let report = slice_program(body);
+        assert!(report.diags.is_empty(), "{body} {:?}", diags(&report));
+    }
+}
+
 const MUTATORS: &str = "fn two(inout a: Buf, inout b: Buf) {} fn mix(inout a: Buf, view b: Buf) {} \
 fn both(view a: Buf, view b: Buf) {} fn lend(view a: Buf, own b: Buf) {} fn give(own a: Buf, view b: Buf) {} \
 fn whole(inout a: Pair, inout b: Buf) {} fn bump(inout p: Pair, n: i64) {} fn nums(inout a: i64, inout b: i64) {} \
@@ -727,4 +791,32 @@ fn match_inout_lends_the_payload_without_cleanup_or_move() {
         let report = run(&format!("fn f(inout m: Msg) {{ match inout m {{ Msg::Data(b) => {{ {body} }} Msg::Empty => {{}} }} }}"));
         assert!(!report.diags.is_empty(), "{body}");
     }
+}
+
+#[test]
+fn early_return_branch_ends_outer_slice_loan_unless_used_before_return() {
+    let ok = run("fn f(flag: bool) -> i64 {
+            let x: [i64; 2] = [1, 2];
+            let s = slice.from_array(x, 0, 2);
+            if flag {
+                x[0] = 9;
+                ret x[0];
+            }
+            ret s[0];
+        }");
+    expect(&ok, &[], &[]);
+    let bad = run("fn f(flag: bool) -> i64 {
+            let x: [i64; 2] = [1, 2];
+            let s = slice.from_array(x, 0, 2);
+            if flag {
+                x[0] = 9;
+                ret s[0];
+            }
+            ret s[1];
+        }");
+    assert!(
+        bad.diags.iter().any(|d| d.code == "E_ALIAS_CONFLICT"),
+        "{:?}",
+        bad.diags.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
 }

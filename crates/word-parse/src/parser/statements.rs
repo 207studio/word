@@ -218,6 +218,23 @@ impl Parser {
     fn parse_value_arm(&mut self, first_ty: &mut Option<Type>) -> Result<Vec<Stmt>, String> {
         let mut block = if self.peek().kind == TokenKind::LBrace {
             self.parse_block()?
+        } else if matches!(
+            self.peek().kind,
+            TokenKind::Let
+                | TokenKind::While
+                | TokenKind::For
+                | TokenKind::Break
+                | TokenKind::Continue
+                | TokenKind::Transition
+                | TokenKind::Consume
+        ) || (self.peek().kind == TokenKind::Ret && !self.in_postcondition)
+        {
+            let keyword = self.advance();
+            self.record_failure(keyword.span);
+            let error = expected_expression(keyword.span, keyword.kind);
+            return Err(format!(
+                "{error}. wrap match-arm statements in braces, e.g. `=> {{ ret ...; }}`"
+            ));
         } else {
             let e = self.parse_expr_allow_struct()?;
             vec![Stmt {

@@ -258,6 +258,13 @@ impl Review {
         self.semantics.is_some()
     }
 
+    pub fn has_certain_edits(&self) -> bool {
+        self.problems
+            .iter()
+            .flat_map(|p| &p.edits)
+            .any(|edit| edit.applicability == Applicability::Certain)
+    }
+
     fn preserves_declarations(&self, old: &Self) -> bool {
         if self.declarations.len() != old.declarations.len() {
             return false;
@@ -282,6 +289,7 @@ impl Review {
         let previous: BTreeSet<_> = old.problems.iter().map(Problem::key).collect();
         let next: BTreeSet<_> = self.problems.iter().map(Problem::key).collect();
         self.exit <= 1
+            && self.problems.len() < old.problems.len()
             && next.len() < previous.len()
             && next.is_subset(&previous)
             && old.problems.iter().all(|problem| {

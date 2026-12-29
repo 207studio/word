@@ -1373,6 +1373,23 @@ fn resolve_artifact_output_path(
     }
 }
 
+fn needs_native_link(ws: &ResolvedWorkspace, bin: &str, target: &str) -> bool {
+    ws.graph.crates[bin].kind == CrateKind::Bin
+        && check_system_linker(target, true).is_ok()
+        && ws
+            .graph
+            .transitive_closure(bin)
+            .expect("validated closure")
+            .iter()
+            .any(|name| {
+                ws.graph.crates[name]
+                    .link
+                    .as_ref()
+                    .is_some_and(|link| !link.libs.is_empty() || !link.search.is_empty())
+                    || !ws.crates[name].resolved_program.extern_fns.is_empty()
+            })
+}
+
 fn cmd_ws_build(args: &[String]) {
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
@@ -1389,11 +1406,7 @@ fn cmd_ws_build(args: &[String]) {
     let (args, std_dir) = take_std_flag(args);
     let (args, cli_flags) = take_link_flags(&args);
     let (args, linker) = take_linker_flag(&args);
-    let mut target_raw = if linker == Some(Linker::System) {
-        crate::link::default_target().to_owned()
-    } else {
-        "linux-x64".to_owned()
-    };
+    let mut target_raw = None;
     let args = args.as_slice();
 
     let mut i = 0;
@@ -1465,7 +1478,7 @@ fn cmd_ws_build(args: &[String]) {
             i += 1;
             crate_filter = Some(args[i].clone());
         } else if let Some(t) = arg.strip_prefix("--target=") {
-            target_raw = t.to_string();
+            target_raw = Some(t.to_string());
         } else if arg == "--target" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -1485,7 +1498,7 @@ fn cmd_ws_build(args: &[String]) {
                 process::exit(2);
             }
             i += 1;
-            target_raw = args[i].clone();
+            target_raw = Some(args[i].clone());
         } else if let Some(o) = arg.strip_prefix("-o=") {
             out_opt = Some(o.to_string());
         } else if arg == "-o" {
@@ -1559,6 +1572,8 @@ fn cmd_ws_build(args: &[String]) {
     // Parse comma-separated targets preserving order without duplicates.
     let mut targets: Vec<String> = Vec::new();
     let mut seen_targets: BTreeSet<String> = BTreeSet::new();
+    let default_target = target_raw.is_none();
+    let target_raw = target_raw.unwrap_or_else(|| crate::link::default_target().to_owned());
     for raw in target_raw.split(',') {
         let t = raw.trim();
         if t.is_empty() {
@@ -1810,6 +1825,10 @@ fn cmd_ws_build(args: &[String]) {
             let (bin_crate, target) = &plan[i];
             let ws = &loads[target].ws;
             let t_cg = Instant::now();
+            let linker = linker.or_else(|| {
+                (default_target && needs_native_link(ws, bin_crate, target))
+                    .then_some(Linker::System)
+            });
             let system =
                 linker == Some(Linker::System) && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
             if !system && !cli_flags.is_empty() {

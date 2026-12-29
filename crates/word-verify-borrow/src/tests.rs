@@ -306,3 +306,121 @@ fn wildcard_write_updates_existing_exact_index_and_keeps_sibling_separate() {
     assert!(collapsed.contains_key(&p), "{collapsed:?}");
     assert!(collapsed.contains_key(&q), "{collapsed:?}");
 }
+
+#[test]
+fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
+    use ExprKind::{Int, Var};
+    let span = Span::new(1, 1);
+    let expr = |kind| Expr { kind, span };
+    let stmt = |kind| Stmt { kind, span };
+    let var = |name: &str| Var(name.into());
+    let slice = |name: &str| call(1, "slice.from_array", vec![var(name), Int(0), Int(1)]);
+    let bind = |name: &str, value| {
+        stmt(StmtKind::Let {
+            name: name.into(),
+            ownership: Ownership::Copy,
+            ty: Type::Infer,
+            refinement: None,
+            value,
+        })
+    };
+    let branch = |name: &str| {
+        vec![stmt(StmtKind::Expr(call(
+            2,
+            "slice.sub",
+            vec![var(name), Int(0), Int(1)],
+        )))]
+    };
+    let check = |use_match, name: &str| {
+        let read = ExprKind::Index(Box::new(expr(var(name))), Box::new(expr(Int(0))));
+        let mut f = function("f", None, call(6, "mem.load_i64", vec![read, Int(0)]));
+        let cond = expr(ExprKind::BinOp(
+            BinOp::Ne,
+            Box::new(expr(var("p"))),
+            Box::new(expr(Int(0))),
+        ));
+        let choice = if use_match {
+            stmt(StmtKind::LetMatch {
+                name: "out".into(),
+                ownership: Ownership::Copy,
+                ty: Type::Infer,
+                refinement: None,
+                scrutinee: cond,
+                arms: [(true, "s"), (false, "t")]
+                    .into_iter()
+                    .map(|(flag, n)| MatchArm {
+                        origin: ArmOrigin::Written,
+                        inout: false,
+                        pattern: Some(expr(ExprKind::Bool(flag))),
+                        binding: None,
+                        body: branch(n),
+                    })
+                    .collect(),
+            })
+        } else {
+            bind(
+                "out",
+                expr(ExprKind::IfExpr {
+                    cond: Box::new(cond),
+                    then_body: branch("s"),
+                    else_body: branch("t"),
+                }),
+            )
+        };
+        let array = || expr(ExprKind::ArrayLit(vec![expr(Int(0))]));
+        f.body.splice(
+            ..0,
+            [
+                bind("x", array()),
+                bind("y", array()),
+                bind("z", array()),
+                bind("s", slice("x")),
+                bind("t", slice("y")),
+                choice,
+                stmt(StmtKind::Assign {
+                    name: "s".into(),
+                    value: slice("z"),
+                }),
+                stmt(StmtKind::Expr(call(
+                    4,
+                    "slice.set",
+                    vec![var("out"), Int(0), var("p")],
+                ))),
+                stmt(StmtKind::Expr(call(5, "mem.free", vec![var("p"), Int(8)]))),
+            ],
+        );
+        let empty = BTreeMap::new();
+        let program = Program::default();
+        analyze(
+            Context {
+                table: &TypeTable::new(&program),
+                callee_keys: &BTreeMap::new(),
+                derefs: &BTreeMap::new(),
+                frees: &empty,
+                returns: &empty,
+                placements: &prov::Placements::new(),
+                drops: &BTreeMap::new(),
+                element_sweeps: &BTreeSet::new(),
+                explicit: &empty,
+                track: true,
+                track_fresh_cells: true,
+            },
+            &f,
+            false,
+        )
+        .0
+        .diags
+    };
+    for use_match in [false, true] {
+        for name in ["x", "y"] {
+            let errors = check(use_match, name);
+            assert!(
+                errors
+                    .iter()
+                    .any(|(at, msg)| at.line == 6 && msg.contains("use-after-free")),
+                "{use_match} {name} {errors:?}"
+            );
+        }
+        assert!(check(use_match, "z").is_empty());
+    }
+}

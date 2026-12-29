@@ -12,6 +12,7 @@ mod fields;
 mod liveness;
 pub use fields::DropPart;
 mod loans;
+use loans::Loans;
 mod slices;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
 
@@ -446,7 +447,7 @@ struct PayloadAccess {
 struct Var {
     match_access: Option<Rc<PayloadAccess>>,
     lifetime: liveness::Lifetime,
-    loans: Vec<Loan>,
+    loans: Loans,
     binding: Option<NodeKey>,
     name: String,
     ty: Option<Type>,
@@ -469,7 +470,9 @@ enum Use {
     Discard,
 }
 
+#[derive(Default)]
 struct Val {
+    loans: Loans,
     ty: Option<Type>,
     from_drop: bool,
     derived: bool,
@@ -479,8 +482,7 @@ impl Val {
     fn of(ty: Option<Type>) -> Self {
         Val {
             ty,
-            from_drop: false,
-            derived: false,
+            ..Self::default()
         }
     }
 }
@@ -517,6 +519,7 @@ fn merge_scopes(into: &mut Scopes, other: &Scopes) {
             x.live |= y.live;
             x.moved |= y.moved;
             x.derived |= y.derived;
+            x.merge_loans(y);
             x.incoming_slice &= y.incoming_slice;
             x.lifetime
                 .retained
@@ -737,7 +740,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let v = Var {
             match_access: None,
             lifetime: liveness::Lifetime::default(),
-            loans: Vec::new(),
+            loans: Loans::new(),
             binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
             incoming_slice: is_param && view && matches!(ty, Some(Type::Slice(_))),
@@ -884,7 +887,16 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.check_fields(&path, &e.span, false);
             }
         }
-        let val = self.value_inner(e, mode);
+        let mut val = self.value_inner(e, mode);
+        if let ExprKind::Call { callee, .. } = &e.kind {
+            if let Some(kind) = self.slice_loan(e) {
+                if (val.loans.is_empty() || callee == "slice.from_array")
+                    && self.contains_slice(val.ty.as_ref())
+                {
+                    self.origins(e, kind == Ownership::Inout, &mut val.loans);
+                }
+            }
+        }
         if self.is_borrow_call(e) {
             return Val {
                 from_drop: true,
@@ -935,6 +947,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                     return Val::of(self.table.consts.get(n).cloned());
                 };
                 let ty = v.ty.clone();
+                let loans = if v.borrow && !self.contains_slice(ty.as_ref()) {
+                    Loans::new()
+                } else {
+                    v.loans.clone()
+                };
                 let var_derived = v.derived || self.view_struct(ty.as_ref());
                 if mode == Use::Move
                     && v.borrow
@@ -965,6 +982,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let borrowed_read = droppable && !moving;
                 Val {
                     ty,
+                    loans,
                     from_drop: var_derived || borrowed_read,
                     derived: var_derived,
                 }
@@ -998,6 +1016,11 @@ impl<'t, 'a> Pass<'t, 'a> {
                 let derived =
                     av.from_drop && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)));
                 Val {
+                    loans: if self.contains_slice(ty.as_ref()) {
+                        loans::project(av.loans, &["[]".into()])
+                    } else {
+                        Loans::new()
+                    },
                     ty,
                     from_drop: av.from_drop,
                     derived,
@@ -1051,12 +1074,20 @@ impl<'t, 'a> Pass<'t, 'a> {
                     && name.rsplit("::").next().and_then(tuple_arity) == Some(fields.len());
                 let mut args = type_args.clone();
                 let mut from_drop = false;
+                let mut loans = Loans::new();
                 let decl = self.table.struct_decl(&self.crate_name, name);
                 for (field, fe) in fields {
                     let view = decl.is_some_and(|d| d.view_fields.contains(field));
                     let v = self.value(fe, if view { Use::Read } else { Use::Move });
                     if !view {
                         self.no_escape(&v, &fe.span);
+                    }
+                    if view || self.contains_slice(v.ty.as_ref()) || !v.loans.is_empty() {
+                        let mut held = v.loans;
+                        if view {
+                            self.origins(fe, false, &mut held);
+                        }
+                        loans::embed(&mut loans, std::slice::from_ref(field), held);
                     }
                     from_drop |= v.from_drop;
                     if infer_tuple {
@@ -1082,6 +1113,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 Val {
                     ty: Some(ty),
                     from_drop,
+                    loans,
                     derived: decl.is_some_and(|d| !d.view_fields.is_empty()),
                 }
             }
@@ -1091,24 +1123,28 @@ impl<'t, 'a> Pass<'t, 'a> {
                 type_args,
                 ..
             } => {
-                if let Some(p) = payload {
-                    let v = self.value(p, Use::Move);
-                    self.no_escape(&v, &p.span);
-                }
-                Val::of(Some(if type_args.is_empty() {
+                let mut out = Val::of(Some(if type_args.is_empty() {
                     Type::Enum(enum_name.clone())
                 } else {
                     Type::Generic {
                         name: enum_name.clone(),
                         args: type_args.clone(),
                     }
-                }))
+                }));
+                if let Some(p) = payload {
+                    let v = self.value(p, Use::Move);
+                    self.no_escape(&v, &p.span);
+                    out.loans = v.loans;
+                }
+                out
             }
             ExprKind::ArrayLit(es) => {
+                let mut loans = Loans::new();
                 let mut elem = None;
                 for x in es {
                     let v = self.value(x, Use::Move);
                     self.no_escape(&v, &x.span);
+                    loans::embed(&mut loans, &["[]".into()], v.loans);
                     elem = elem.or(v.ty);
                 }
                 let ty = elem.map(|t| Type::Array(Box::new(t), es.len()));
@@ -1121,7 +1157,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(t) = &ty {
                     self.check_supported(t, &e.span);
                 }
-                Val::of(ty)
+                Val {
+                    loans,
+                    ..Val::of(ty)
+                }
             }
             ExprKind::ArrayRepeat(x, n) => {
                 let v = self.value(x, Use::Move);
@@ -1144,7 +1183,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(t) = &ty {
                     self.check_supported(t, &e.span);
                 }
-                Val::of(ty)
+                let mut out = Val::of(ty);
+                loans::embed(&mut out.loans, &["[]".into()], v.loans);
+                out
             }
             ExprKind::ArrayRepeatConst(x, _) => {
                 let v = self.value(x, Use::Move);
@@ -1166,18 +1207,31 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(t) = &ty {
                     self.check_supported(t, &e.span);
                 }
-                Val::of(ty)
+                let mut out = Val::of(ty);
+                loans::embed(&mut out.loans, &["[]".into()], v.loans);
+                out
             }
             ExprKind::Call {
                 callee,
                 args,
                 type_args,
             } => self.call(e, callee, type_args, args),
-            ExprKind::Closure(_)
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Try(_)
-            | ExprKind::IfExpr { .. }
-            | ExprKind::MatchExpr { .. } => Val::of(None),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.value(cond, Use::Read);
+                let mut result = Val::default();
+                self.yielding_if(then_body, else_body, &HirPath::default(), &mut result);
+                result
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.match_common(scrutinee, arms, true, &HirPath::default())
+                    .1
+            }
+            ExprKind::Try(x) => self.value(x, mode),
+            ExprKind::Closure(_) | ExprKind::MethodCall { .. } => Val::of(None),
         }
     }
 
@@ -1228,6 +1282,8 @@ impl<'t, 'a> Pass<'t, 'a> {
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
         let mut any_derived = false;
+        let mut loans = Loans::new();
+        let sources = table.slice_sources.inputs(&self.crate_name, callee);
         let mut lent = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let Some(p) = sig.params.get(i) else {
@@ -1377,12 +1433,27 @@ impl<'t, 'a> Pass<'t, 'a> {
             if mutates || !scalar {
                 if let Some(path) = place_path(arg) {
                     places.push((path, mutates, arg.span));
+                } else if !v.loans.is_empty() {
+                    for loan in &v.loans {
+                        if let Some(owner) = self.scopes.iter().flatten().nth(loan.root) {
+                            let mut path = vec![owner.name.clone()];
+                            path.extend_from_slice(&loan.fields);
+                            places.push((path, false, arg.span));
+                        }
+                    }
                 } else {
                     let mut names = Vec::new();
                     roots(arg, &mut names);
                     for n in names {
                         places.push((vec![n.to_string()], false, arg.span));
                     }
+                }
+            }
+            if sources.is_some_and(|inputs| inputs.contains(&i)) {
+                if v.loans.is_empty() {
+                    self.origins(arg, false, &mut loans);
+                } else {
+                    loans.extend(v.loans);
                 }
             }
         }
@@ -1430,6 +1501,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         };
         Val {
             ty: Some(ret),
+            loans,
             from_drop: derived,
             derived,
         }
@@ -1605,8 +1677,20 @@ impl<'t, 'a> Pass<'t, 'a> {
             && (constructs
                 || (callee == "slice.get"
                     && ty.as_ref().is_some_and(|t| self.contains_slice(Some(t)))));
+        let mut loans = Loans::new();
+        if let Some(first) = vals.into_iter().next() {
+            match callee {
+                "slice.sub" | "slice.subslice" => loans = first.loans,
+                "slice.get" if self.contains_slice(ty.as_ref()) => {
+                    loans = loans::project(first.loans, &["[]".into()]);
+                }
+                "slice.from_array" => loans = first.loans,
+                _ => {}
+            }
+        }
         Val {
             ty,
+            loans,
             from_drop,
             derived,
         }
@@ -1694,13 +1778,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         false
     }
 
-    fn yielding_body(
-        &mut self,
-        body: &[Stmt],
-        parent: &HirPath,
-        ty: &mut Option<Type>,
-        derived: &mut bool,
-    ) -> bool {
+    fn yielding_body(&mut self, body: &[Stmt], parent: &HirPath, result: &mut Val) -> bool {
         let Some((last, prefix)) = body.split_last() else {
             return false;
         };
@@ -1713,11 +1791,14 @@ impl<'t, 'a> Pass<'t, 'a> {
             StmtKind::Expr(e) if !diverges(e) => {
                 self.check_inout_position(e, false);
                 self.transfer = Some(Vec::new());
-                let v = self.value(e, Use::Move);
-                self.stored(e, &v, &e.span);
-                *derived |= v.derived;
-                if ty.is_none() {
-                    *ty = v.ty;
+                let mut v = self.value(e, Use::Move);
+                self.no_escape(&v, &e.span);
+                self.check_loan_scope(&mut v.loans, self.scopes.len() - 1, e.span);
+                result.derived |= v.derived;
+                result.from_drop |= v.from_drop;
+                result.loans.extend(v.loans);
+                if result.ty.is_none() {
+                    result.ty = v.ty;
                 }
                 false
             }
@@ -1728,31 +1809,41 @@ impl<'t, 'a> Pass<'t, 'a> {
             } if !else_body.is_empty() => {
                 self.check_inout_position(cond, false);
                 self.value(cond, Use::Read);
-                let before = self.scopes.clone();
-                let mut survivors = Vec::new();
-                for (i, branch) in [then_body, else_body].into_iter().enumerate() {
-                    let branch_path = path.child(i);
-                    self.scopes = before.clone();
-                    self.scopes.push(Vec::new());
-                    let diverged = self.yielding_body(branch, &branch_path, ty, derived);
-                    if let Some(tail) = branch.last().filter(|_| !diverged) {
-                        self.exit(
-                            self.index.at(&branch_path.child(branch.len() - 1)),
-                            ExitKind::Scope,
-                            before.len(),
-                            tail.span,
-                        );
-                    }
-                    self.scopes.pop();
-                    if !diverged {
-                        survivors.push(self.scopes.clone());
-                    }
-                }
-                self.scopes = before;
-                self.join(survivors)
+                self.yielding_if(then_body, else_body, &path, result)
             }
             _ => self.stmt(last, &path),
         }
+    }
+
+    fn yielding_if(
+        &mut self,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        path: &HirPath,
+        result: &mut Val,
+    ) -> bool {
+        let before = self.scopes.clone();
+        let mut survivors = Vec::new();
+        for (i, branch) in [then_body, else_body].into_iter().enumerate() {
+            let branch_path = path.child(i);
+            self.scopes = before.clone();
+            self.scopes.push(Vec::new());
+            let diverged = self.yielding_body(branch, &branch_path, result);
+            if let Some(tail) = branch.last().filter(|_| !diverged) {
+                self.exit(
+                    self.index.at(&branch_path.child(branch.len() - 1)),
+                    ExitKind::Scope,
+                    before.len(),
+                    tail.span,
+                );
+            }
+            self.scopes.pop();
+            if !diverged {
+                survivors.push(self.scopes.clone());
+            }
+        }
+        self.scopes = before;
+        self.join(survivors)
     }
 
     fn match_common(
@@ -1761,7 +1852,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         arms: &[MatchArm],
         bind_value: bool,
         parent: &HirPath,
-    ) -> (bool, Option<Type>, bool) {
+    ) -> (bool, Val) {
         self.check_inout_position(scrutinee, false);
         let inout = arms.iter().any(|a| a.inout);
         if inout {
@@ -1884,8 +1975,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         let first_diag = self.report.diags.len();
         let before = self.scopes.clone();
         let mut survivors = Vec::new();
-        let mut value_ty = None;
-        let mut value_derived = false;
+        let mut result = Val::default();
         for (i, arm) in arms.iter().enumerate() {
             let arm_path = parent.child(i);
             self.scopes = before.clone();
@@ -1918,8 +2008,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .as_ref()
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.check_unpack(b, payload.as_ref(), &scrutinee.span);
-                let mut loans = Vec::new();
-                if inout || match_view || derived {
+                let mut loans = if self.contains_slice(payload.as_ref()) {
+                    peek.loans.clone()
+                } else {
+                    Loans::new()
+                };
+                if inout || match_view || derived && loans.is_empty() {
                     self.origins(scrutinee, inout, &mut loans);
                 }
                 self.declare(self.index.at(&arm_path), b, payload, own, false, derived);
@@ -1952,7 +2046,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
             }
             let diverged = if bind_value {
-                self.yielding_body(&arm.body, &arm_path, &mut value_ty, &mut value_derived)
+                self.yielding_body(&arm.body, &arm_path, &mut result)
             } else {
                 self.stmts(&arm.body, &arm_path)
             };
@@ -2009,7 +2103,7 @@ impl<'t, 'a> Pass<'t, 'a> {
         }
         self.scopes = before;
         let diverged = self.join(survivors);
-        (diverged, value_ty, value_derived)
+        (diverged, result)
     }
 
     fn while_stmt(
@@ -2049,6 +2143,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             for after in ctx.continues {
                 self.check_loop_moves(&header, &after, &stmt.span);
                 for (before, back) in header.iter_mut().flatten().zip(after.iter().flatten()) {
+                    changed |= before.merge_loans(back);
                     changed |= before.fields.merge(&back.fields, before.live, back.live);
                     if (before.binding.is_some() || before.inout) && !before.live && back.live {
                         before.live = true;
@@ -2186,7 +2281,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     }
                     _ => None,
                 };
-                let v = if let Some((i, j)) = take {
+                let mut v = if let Some((i, j)) = take {
                     let v = self.value(value, Use::Read);
                     self.check_write(value);
                     let source = &mut self.scopes[i][j];
@@ -2225,12 +2320,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 } else {
                     Some(ty)
                 };
-                let mut loans = Vec::new();
-                let slice_loan = self.slice_loan(value);
-                if borrowing || v.derived || slice_loan.is_some() {
-                    let exclusive = own == Ownership::Inout
-                        || !borrowing && slice_loan == Some(Ownership::Inout);
-                    self.origins(value, exclusive, &mut loans);
+                if borrowing || v.derived {
+                    if borrowing || v.loans.is_empty() {
+                        self.origins(value, own == Ownership::Inout, &mut v.loans);
+                    }
                     if *ownership == Ownership::Own
                         || (!borrowing
                             && !matches!(ty, Some(Type::Slice(_)))
@@ -2244,9 +2337,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 self.check_unpack(name, ty.as_ref(), &s.span);
                 let derived = v.derived || borrowing && matches!(ty, Some(Type::Slice(_)));
-                let parents = if ty
-                    .as_ref()
-                    .is_some_and(|ty| self.table.contains_slice_or_tp(&self.crate_name, ty, 0))
+                let parents = if v.loans.is_empty()
+                    && ty
+                        .as_ref()
+                        .is_some_and(|ty| self.table.contains_slice_or_tp(&self.crate_name, ty, 0))
                     || matches!(value.kind, ExprKind::Closure(_))
                 {
                     self.dependencies(value)
@@ -2257,7 +2351,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     matches!(ty, Some(Type::Slice(_))) && self.incoming_slice(value);
                 self.declare(self.index.at(path), name, ty, own, false, derived);
                 self.link_sources(parents);
-                self.attach_loans(loans, incoming_slice);
+                self.attach_loans(v.loans, incoming_slice);
                 false
             }
             StmtKind::LetMatch {
@@ -2268,10 +2362,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 arms,
                 ..
             } => {
-                let (diverged, vty, derived) = self.match_common(scrutinee, arms, true, path);
+                let (diverged, result) = self.match_common(scrutinee, arms, true, path);
                 if !diverged {
                     let ty = if *ty == Type::Infer {
-                        vty
+                        result.ty
                     } else {
                         Some(self.binding_type(ty))
                     };
@@ -2279,19 +2373,33 @@ impl<'t, 'a> Pass<'t, 'a> {
                         self.check_supported(t, &s.span);
                     }
                     self.check_unpack(name, ty.as_ref(), &s.span);
-                    self.declare(self.index.at(path), name, ty, *ownership, false, derived);
+                    self.declare(
+                        self.index.at(path),
+                        name,
+                        ty,
+                        *ownership,
+                        false,
+                        result.derived,
+                    );
+                    self.attach_loans(result.loans, false);
                 }
                 diverged
             }
             StmtKind::Assign { name, value } => {
                 self.check_inout_position(value, false);
-                let v = self.value(value, Use::Move);
-                self.stored(value, &v, &s.span);
+                let mut v = self.value(value, Use::Move);
+                self.no_escape(&v, &s.span);
                 let Some((i, j)) = self.find(name) else {
                     return false;
                 };
-                self.check_mutation(std::slice::from_ref(name), s.span);
                 let target = self.scopes[i][j].clone();
+                let target_depth = if i == 0 && !target.inout && self.scopes.len() > 1 {
+                    2
+                } else {
+                    i + 1
+                };
+                self.check_loan_scope(&mut v.loans, target_depth, s.span);
+                self.check_mutation(std::slice::from_ref(name), s.span);
                 if self.self_name.as_deref() == Some(name.as_str()) {
                     self.diag(
                         "E_UNSUPPORTED_DROP",
@@ -2323,7 +2431,10 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.scopes[i][j].moved = false;
                 self.scopes[i][j].fields = fields::FieldState::default();
                 self.scopes[i][j].derived = v.derived;
-                self.scopes[i][j].incoming_slice = false;
+                self.scopes[i][j].incoming_slice = self.incoming_slice(value);
+                self.scopes[i][j].outlives = self.outlives(&v.loans);
+                self.scopes[i][j].loans = v.loans;
+                self.scopes[i][j].lifetime.parents.clear();
                 false
             }
             StmtKind::FieldAssign {
@@ -2332,8 +2443,8 @@ impl<'t, 'a> Pass<'t, 'a> {
                 value,
             } => {
                 self.check_inout_position(value, false);
-                let v = self.value(value, Use::Move);
-                self.stored(value, &v, &s.span);
+                let mut v = self.value(value, Use::Move);
+                self.no_escape(&v, &s.span);
                 self.check_moved(target, &s.span);
                 let Some(root) = self.var(target).cloned() else {
                     return false;
@@ -2374,7 +2485,16 @@ impl<'t, 'a> Pass<'t, 'a> {
                 }
                 self.record_remaining(ty.as_ref(), &root.fields, fields, &s.span);
                 if let Some((i, j)) = self.find(target) {
-                    self.scopes[i][j].fields.restore(fields);
+                    let target_depth = if i == 0 && !root.inout && self.scopes.len() > 1 {
+                        2
+                    } else {
+                        i + 1
+                    };
+                    self.check_loan_scope(&mut v.loans, target_depth, s.span);
+                    let root = &mut self.scopes[i][j];
+                    root.fields.restore(fields);
+                    root.loans.retain(|l| !l.holder.starts_with(fields));
+                    loans::embed(&mut root.loans, fields, v.loans);
                 }
                 false
             }

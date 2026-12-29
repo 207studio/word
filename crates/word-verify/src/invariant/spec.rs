@@ -105,6 +105,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                         Ownership::View => false,
                         Ownership::Inout => true,
                         Ownership::Own if inline => true,
+                        Ownership::Copy if sig.is_ghost && matches!(p.ty, Type::Array(..)) => false,
                         Ownership::Copy
                             if inline && matches!(p.ty, Type::Struct(_) | Type::Generic { .. }) =>
                         {
@@ -267,11 +268,47 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                     type_args: type_args.clone(),
                 }
             }
-            ExprKind::Index(base, index) if matches!(self.purpose, Purpose::Invariant) => {
+            ExprKind::Index(base, index)
+                if matches!(self.purpose, Purpose::Invariant)
+                    || matches!(self.purpose, Purpose::Definition)
+                        && scope.is_some_and(|s| s.sig.is_ghost) =>
+            {
                 ExprKind::Index(
                     Box::new(self.expr(base, owner, scope, depth)?),
                     Box::new(self.expr(index, owner, scope, depth)?),
                 )
+            }
+            ExprKind::Quantifier {
+                forall,
+                binder,
+                lower,
+                upper,
+                inclusive,
+                body,
+            } if matches!(self.purpose, Purpose::Definition)
+                && scope.is_some_and(|s| s.sig.is_ghost) =>
+            {
+                let outer = scope?;
+                let fresh = format!("$ghost_bound_{}", self.remaining);
+                let mut nested = Bindings {
+                    sig: outer.sig,
+                    values: outer.values.clone(),
+                };
+                nested.values.insert(
+                    binder,
+                    Expr {
+                        kind: ExprKind::Var(fresh.clone()),
+                        span: e.span,
+                    },
+                );
+                ExprKind::Quantifier {
+                    forall: *forall,
+                    binder: fresh,
+                    lower: Box::new(self.expr(lower, owner, scope, depth)?),
+                    upper: Box::new(self.expr(upper, owner, scope, depth)?),
+                    inclusive: *inclusive,
+                    body: Box::new(self.expr(body, owner, Some(&nested), depth)?),
+                }
             }
             ExprKind::Quantifier {
                 forall,

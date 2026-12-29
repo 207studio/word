@@ -17,6 +17,7 @@ pub mod prov;
 #[derive(Clone, Default, PartialEq)]
 struct Val {
     prov: Paths,
+    roots: BTreeSet<AliasEdge>,
     borrow: Slot,
     owner: bool,
     ty: Option<Type>,
@@ -52,6 +53,41 @@ impl Val {
         join_slot(&mut self.borrow, &other.borrow);
     }
 
+    fn embed_roots(&mut self, prefix: &str, other: &Self) {
+        self.roots
+            .extend(other.roots.iter().cloned().map(|mut edge| {
+                edge.src_prefix.insert_str(0, prefix);
+                edge
+            }));
+    }
+
+    fn project_roots(&self, prefix: &str) -> BTreeSet<AliasEdge> {
+        self.roots
+            .iter()
+            .filter_map(|edge| {
+                let have = segments(&edge.src_prefix);
+                let at = segments(prefix);
+                if have.len() < at.len()
+                    || !have.iter().zip(&at).all(|(x, y)| prov::may_match(x, y))
+                {
+                    return None;
+                }
+                Some(AliasEdge {
+                    src_prefix: have[at.len()..].concat(),
+                    ..edge.clone()
+                })
+            })
+            .collect()
+    }
+
+    fn write_roots(&mut self, prefix: &str, value: &Self) {
+        if is_exact(prefix) {
+            self.roots
+                .retain(|edge| !segments(&edge.src_prefix).starts_with(&segments(prefix)));
+        }
+        self.embed_roots(prefix, value);
+    }
+
     fn dangling(&self, released: &Origins) -> bool {
         self.borrow
             .iter()
@@ -74,7 +110,6 @@ struct State {
     released: Rc<Origins>,
     escaped: Rc<Origins>,
     cells: Rc<BTreeMap<Origin, Paths>>,
-    aliases: Rc<BTreeMap<String, BTreeSet<AliasEdge>>>,
 }
 
 impl State {
@@ -97,6 +132,7 @@ impl State {
                 }
             }
             a.borrows(b);
+            a.roots.extend(b.roots.iter().cloned());
             a.owner &= b.owner;
             a.sweep |= b.sweep;
             a.counted &= b.counted;
@@ -136,12 +172,6 @@ impl State {
         if self.escaped != other.escaped {
             Rc::make_mut(&mut self.escaped).extend(other.escaped.iter().copied());
         }
-        if self.aliases != other.aliases {
-            let all = Rc::make_mut(&mut self.aliases);
-            for (k, vs) in other.aliases.iter() {
-                all.entry(k.clone()).or_default().extend(vs.iter().cloned());
-            }
-        }
         self
     }
 
@@ -159,6 +189,7 @@ impl State {
             let dst = self.var(root);
             write(&mut dst.prov, &rel, &value.prov, is_exact(&rel));
             dst.borrows(&value);
+            dst.write_roots(&rel, &value);
             i = root;
         }
     }
@@ -167,65 +198,41 @@ impl State {
         self.vars.push((name.into(), Rc::new(v)));
     }
 
-    fn add_alias(&mut self, a: &str, a_prefix: &str, b: &str, b_prefix: &str) {
-        let all = Rc::make_mut(&mut self.aliases);
-        all.entry(a.to_string()).or_default().insert(AliasEdge {
-            peer: b.to_string(),
-            src_prefix: a_prefix.to_string(),
-            dst_prefix: b_prefix.to_string(),
-        });
-        all.entry(b.to_string()).or_default().insert(AliasEdge {
-            peer: a.to_string(),
-            src_prefix: b_prefix.to_string(),
-            dst_prefix: a_prefix.to_string(),
-        });
-    }
-
-    fn clear_alias_prefix(&mut self, name: &str, prefix: &str) {
-        let all = Rc::make_mut(&mut self.aliases);
-        let prefix_segs = segments(prefix);
-        let removed: Vec<AliasEdge> = all
-            .get_mut(name)
-            .map(|edges| {
-                let mut gone = Vec::new();
-                edges.retain(|e| {
-                    let drop_edge = segments(&e.src_prefix).starts_with(&prefix_segs);
-                    if drop_edge {
-                        gone.push(e.clone());
-                    }
-                    !drop_edge
-                });
-                gone
-            })
-            .unwrap_or_default();
-        for edge in &removed {
-            if let Some(rev) = all.get_mut(&edge.peer) {
-                rev.remove(&AliasEdge {
-                    peer: name.to_string(),
-                    src_prefix: edge.dst_prefix.clone(),
-                    dst_prefix: edge.src_prefix.clone(),
-                });
-            }
-        }
-        let mut anchors: BTreeMap<&str, &AliasEdge> = BTreeMap::new();
-        for edge in &removed {
-            if let Some(first) = anchors.get(edge.src_prefix.as_str()) {
-                if first.peer != edge.peer {
-                    self.add_alias(&first.peer, &first.dst_prefix, &edge.peer, &edge.dst_prefix);
+    fn collect_from_array_roots(&self) -> BTreeMap<String, BTreeSet<AliasEdge>> {
+        let mut aliases = BTreeMap::<String, BTreeSet<AliasEdge>>::new();
+        for (name, v) in &self.vars {
+            for edge in &v.roots {
+                if name.is_empty() || **name == edge.peer {
+                    continue;
                 }
-            } else {
-                anchors.insert(edge.src_prefix.as_str(), edge);
+                aliases
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(edge.clone());
+                aliases
+                    .entry(edge.peer.clone())
+                    .or_default()
+                    .insert(AliasEdge {
+                        peer: name.to_string(),
+                        src_prefix: edge.dst_prefix.clone(),
+                        dst_prefix: edge.src_prefix.clone(),
+                    });
             }
         }
+        aliases
     }
 
     fn propagate_aliases(&mut self, name: &str, val: &Val, rel: Option<&str>) {
+        let aliases = self.collect_from_array_roots();
+        if !aliases.contains_key(name) {
+            return;
+        }
         let initial = rel.map(|r| (r.to_string(), val.prov.clone()));
         let mut queue = vec![(name.to_string(), initial)];
         let mut seen = BTreeSet::from([(name.to_string(), rel.map(str::to_owned))]);
         let mut visits: BTreeMap<String, usize> = BTreeMap::from([(name.to_string(), 1)]);
         while let Some((cur, cur_write)) = queue.pop() {
-            if let Some(peers) = self.aliases.get(&cur).cloned() {
+            if let Some(peers) = aliases.get(&cur) {
                 for edge in peers {
                     let next_write = match &cur_write {
                         None => Some(None),
@@ -289,7 +296,7 @@ impl State {
                                 *root
                             });
                         }
-                        queue.push((edge.peer, next_write));
+                        queue.push((edge.peer.clone(), next_write));
                     }
                 }
             }
@@ -417,90 +424,6 @@ fn expr_alias_path(e: &Expr) -> Option<(String, String)> {
             Some((root, path))
         }
         _ => None,
-    }
-}
-
-fn collect_from_array_roots(
-    e: &Expr,
-    aliases: &BTreeMap<String, BTreeSet<AliasEdge>>,
-    out: &mut BTreeSet<(String, String, String)>,
-) {
-    let mut stack: Vec<(&Expr, String)> = vec![(e, String::new())];
-    while let Some((cur, dst_prefix)) = stack.pop() {
-        match &cur.kind {
-            ExprKind::Var(v) => {
-                if aliases.contains_key(v) {
-                    out.insert((v.clone(), String::new(), dst_prefix));
-                }
-            }
-            ExprKind::FieldAccess(b, _) | ExprKind::Index(b, _) => {
-                if let Some((root, src_path)) = expr_alias_path(cur) {
-                    if aliases.contains_key(&root) {
-                        out.insert((root, src_path, dst_prefix));
-                        continue;
-                    }
-                }
-                stack.push((b, dst_prefix));
-            }
-            ExprKind::Call { callee, args, .. } => {
-                if callee == "slice.from_array" {
-                    if let Some((root, src_path)) = args.first().and_then(expr_alias_path) {
-                        out.insert((root, src_path, dst_prefix));
-                    }
-                } else if matches!(
-                    callee.as_str(),
-                    "slice.sub" | "slice.subslice" | "slice.get"
-                ) {
-                    if let Some(a0) = args.first() {
-                        stack.push((a0, dst_prefix));
-                    }
-                }
-            }
-            ExprKind::StructLit { fields, .. } => {
-                for (f, v) in fields {
-                    stack.push((v, format!("{dst_prefix}.{f}")));
-                }
-            }
-            ExprKind::ArrayLit(xs) => {
-                for x in xs {
-                    stack.push((x, format!("{dst_prefix}{ANY_INDEX}")));
-                }
-            }
-            ExprKind::ArrayRepeat(x, _) | ExprKind::ArrayRepeatConst(x, _) => {
-                stack.push((x, format!("{dst_prefix}{ANY_INDEX}")));
-            }
-            ExprKind::Try(x) => stack.push((x, dst_prefix)),
-            ExprKind::EnumVariant {
-                payload: Some(p), ..
-            } => stack.push((p, dst_prefix)),
-            ExprKind::IfExpr {
-                then_body,
-                else_body,
-                ..
-            } => {
-                for body in [then_body, else_body] {
-                    if let Some(Stmt {
-                        kind: StmtKind::Expr(ve),
-                        ..
-                    }) = body.last()
-                    {
-                        stack.push((ve, dst_prefix.clone()));
-                    }
-                }
-            }
-            ExprKind::MatchExpr { arms, .. } => {
-                for a in arms {
-                    if let Some(Stmt {
-                        kind: StmtKind::Expr(ve),
-                        ..
-                    }) = a.body.last()
-                    {
-                        stack.push((ve, dst_prefix.clone()));
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -775,6 +698,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let v = &self.st.vars[i].1;
                     Val {
                         prov: v.prov.clone(),
+                        roots: v.roots.clone(),
                         borrow: v.borrow.clone(),
                         ty: v.ty.clone(),
                         sweep: v.sweep,
@@ -800,6 +724,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     write(&mut rest.prov, &path, &Paths::new(), true);
                     self.drop_value(rest, e.span, "the rest of a temporary");
                 }
+                v.roots = v.project_roots(&path);
                 v.ty = ty;
                 v.prov = prov;
                 v.temp = temp;
@@ -816,6 +741,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     _ => None,
                 };
                 let (key, sweep) = self.index(index);
+                v.roots = v.project_roots(&key);
                 v.prov = self.project(&v.prov, &key, v.sweep | sweep);
                 Self::swept(&mut v.prov, sweep);
                 v.sweep |= sweep;
@@ -971,13 +897,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if !flatten(&v.prov).is_empty() {
                     embed(&mut prov, ANY_INDEX, &v.prov);
                 }
-                Val {
-                    prov,
-                    borrow: v.borrow,
-                    ty,
-                    temp: true,
-                    ..Val::default()
-                }
+                let mut out = Val::of(ty);
+                out.embed_roots(ANY_INDEX, &v);
+                out.temp = true;
+                out.prov = prov;
+                out.borrow = v.borrow;
+                out
             }
             ExprKind::ArrayLit(es) => {
                 let mut elem = None;
@@ -993,6 +918,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 for (i, (_, v)) in self.st.vars.split_off(base).into_iter().enumerate() {
                     out.borrows(&v);
+                    out.embed_roots(ANY_INDEX, &v);
                     if !flatten(&v.prov).is_empty() {
                         embed(&mut out.prov, &format!("[|{i}]"), &v.prov);
                     }
@@ -1012,6 +938,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 for ((field, _), (_, v)) in fields.iter().zip(self.st.vars.split_off(base)) {
                     out.borrows(&v);
+                    out.embed_roots(&format!(".{field}"), &v);
                     if holds_pointer(self.field_ty(out.ty.as_ref(), field).as_ref()) {
                         embed(&mut out.prov, &format!(".{field}"), &v.prov);
                     }
@@ -1031,6 +958,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if let Some(p) = payload {
                     let v = self.consume(p);
                     out.borrows(&v);
+                    out.embed_roots(&format!("?{variant}"), &v);
                     embed(&mut out.prov, &format!("?{variant}"), &v.prov);
                 }
                 out
@@ -1040,11 +968,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                 args,
                 type_args,
             } => self.call(e, callee, args, type_args),
-            ExprKind::Closure(_)
-            | ExprKind::MethodCall { .. }
-            | ExprKind::Try(_)
-            | ExprKind::IfExpr { .. }
-            | ExprKind::MatchExpr { .. } => Val::default(),
+            ExprKind::MatchExpr { scrutinee, arms } => self.arms(scrutinee, arms, true).1,
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => self.if_value(cond, then_body, else_body),
+            ExprKind::Try(x) => self.consume(x),
+            ExprKind::Closure(_) | ExprKind::MethodCall { .. } => Val::default(),
         }
     }
 

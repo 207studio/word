@@ -501,9 +501,9 @@ impl<'a> UnitCx<'_, 'a> {
             span: *span,
             message: in_source_terms(message),
             violated_contract: violated_contract.map(in_source_terms),
-            counterexample: counterexample
-                .map(in_source_witness)
-                .filter(|w| !w.is_empty()),
+            counterexample: counterexample.map(in_source_witness).filter(|w| {
+                !w.is_empty() || cause == DiagCause::RealCounterexample && code == "E_INT_OVERFLOW"
+            }),
             known: known.into_iter().map(in_source_terms).collect(),
             missing: missing.map(in_source_terms),
             repair_hint: hint.clone(),

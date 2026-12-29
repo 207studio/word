@@ -112,7 +112,7 @@ fn imported_std_proofs_survive_a_failed_user_proof() {
     assert!(failed.contains("E_POSTCOND_FAIL"), "{failed}");
     fs::write(dir.0.join("main.word"), source.replace("ret 1;", "ret 0;")).unwrap();
     let repaired = agent(&dir, &args, 0);
-    assert_eq!(field(&repaired, "cache_hits"), "3", "{repaired}");
+    assert_eq!(field(&repaired, "cache_hits"), "2", "{repaired}");
 }
 
 #[test]

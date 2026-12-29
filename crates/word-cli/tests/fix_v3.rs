@@ -302,7 +302,7 @@ fn repair_needs_no_cache_or_temporary_workspace() {
 
 #[cfg(any(unix, windows))]
 #[test]
-fn proof_batch_is_bounded_and_all_or_nothing() {
+fn proof_batch_is_bounded_and_preserves_unrelated_diagnostics() {
     let batch = |count| {
         (0..count)
             .map(|i| PROOF.replace("f()", &format!("f{i}()")))
@@ -311,7 +311,18 @@ fn proof_batch_is_bounded_and_all_or_nothing() {
     let eight = batch(8);
     Case::new(&eight).apply(&eight.replace(" { i =", " dec i { i ="));
     Case::new(batch(9)).unchanged(&["fix", "fix.word"], 1);
-    Case::new(format!("{eight}{}", RANGE.replace("f()", "g()"))).unchanged(&["fix", "fix.word"], 1);
+    let range = RANGE.replace("f()", "g()");
+    let mixed = Case::new(format!("{eight}{range}"));
+    mixed.unchanged(&["fix", "fix.word", "--check"], 1);
+    let report = mixed.agent(&["fix", "fix.word"], 1);
+    assert!(
+        report.contains("partial") && report.contains("E_RANGE_WRITE"),
+        "{report}"
+    );
+    assert!(!report.contains("E_LOOP_NON_TOTAL"), "{report}");
+    let fixed = eight.replace(" { i =", " dec i { i =");
+    assert_eq!(mixed.source(), format!("{fixed}{range}").as_bytes());
+    mixed.unchanged(&["fix", "fix.word"], 1);
 }
 
 #[cfg(any(unix, windows))]

@@ -911,6 +911,107 @@ fn inline_contract_helpers() {
 }
 
 #[test]
+fn wave34_integer_gap() {
+    let src = r#"extern "C" fn choose(n:i64) -> i64 req 0 <= n && n <= 10 ens ret + ret == n eff { ffi };"#;
+    assert_real(src, "E_EXTERN_ENS_UNSAT", |w| {
+        (0..=10).contains(&w["n"]) && w["n"] % 2 == 1 && w.len() == 1
+    });
+    assert_real(
+        &src.replace("ret + ret == n", "3 * ret >= n && 2 * ret <= n"),
+        "E_EXTERN_ENS_UNSAT",
+        |w| w["n"] == 1,
+    );
+}
+
+#[test]
+fn wave34_even_input() {
+    let errors = verify(
+        r#"extern "C" fn choose(n:i64) -> i64 req 0 <= n && n <= 10 && n % 2 == 0 ens ret + ret == n eff { ffi };"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn wave34_functional_ens() {
+    for rhs in ["n / 2", "n % 2", "n * n"] {
+        let src = format!(
+            r#"extern "C" fn choose(n:i64) -> i64 req 0 <= n && n <= 10 ens ret == {rhs} eff {{ ffi }};"#
+        );
+        let errors = verify(&src);
+        assert!(errors.is_empty(), "{rhs}: {errors:?}");
+    }
+}
+
+#[test]
+fn wave34_partial_ens() {
+    for rhs in ["n / d", "n * n"] {
+        let src =
+            format!(r#"extern "C" fn choose(n:i64,d:i64) -> i64 ens ret == {rhs} eff {{ ffi }};"#);
+        let errors = verify(&src);
+        assert!(
+            errors.iter().any(|d| d.code == "E_EXTERN_ENS_UNSAT"),
+            "{rhs}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn wave34_extern_range() {
+    assert_real(
+        r#"extern "C" fn inc(n:i64) -> i64 ens ret == n + 1 eff { ffi };"#,
+        "E_EXTERN_ENS_UNSAT",
+        |w| w["n"] == i128::from(i64::MAX),
+    );
+    let errors = verify(
+        r#"extern "C" fn inc(n:i64) -> i64 req n < 9223372036854775807 ens ret == n + 1 eff { ffi };"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn wave34_empty_loop() {
+    assert_real(
+        "fn count(n:i64) -> i64 req 0 <= n && n <= 100 ens ret == n + 1 {
+        let i = 0; let acc = 0; while i < n { i += 1; acc += 2; } ret acc;
+    }",
+        "E_POSTCOND_FAIL",
+        |w| w["n"] == 0,
+    );
+    assert_real(
+        "fn count(n:i64) -> i64 req 0 <= n && n <= 100 ens ret == n + 2 {
+        let i = 0; let acc = 0; while i < n { i += 1; acc += 2; } acc += 1; ret acc;
+    }",
+        "E_POSTCOND_FAIL",
+        |w| w["n"] == 0 && w["acc"] == 1,
+    );
+}
+
+#[test]
+fn wave34_field_precondition() {
+    assert_real(
+        r#"struct Db { ptr:i64 }
+        extern "C" fn run(db:i64) req db != 0 eff { ffi };
+        fn f(x:i64) eff { ffi } { let ignored = min(x,0); let db = Db { ptr: 0 }; run(db.ptr); }"#,
+        "E_PRECOND_FAIL",
+        |w| w["db"] == 0,
+    );
+}
+
+#[test]
+fn wave34_product_overflow() {
+    assert_real(
+        "fn f() -> i64 { ret 3037000500 * 3037000500; }",
+        "E_INT_OVERFLOW",
+        |_| true,
+    );
+    assert_real(
+        "fn f(x:i64) -> i64 req 0 <= x && x <= 3037000500 { ret x * x; }",
+        "E_INT_OVERFLOW",
+        |w| w["x"] == 3037000500,
+    );
+}
+
+#[test]
 fn precision_extern_inputs() {
     for contract in [
         "req 0 <= x && x <= 5 ens ret >= x && ret <= 3",

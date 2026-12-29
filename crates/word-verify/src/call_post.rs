@@ -516,8 +516,17 @@ impl<'a> UnitCx<'_, 'a> {
             self.bool_meaning_of(body, view, subst)
                 .map(|meaning| self.fresh_bool(st, Some(meaning)))
         } else {
-            self.expr_to_lin(body, view, subst)
-                .filter(|v| self.in_type_range(st, v, &sig.ret_ty))
+            let projection = field_path(body)
+                .filter(|key| key.contains('.'))
+                .filter(|key| {
+                    self.resolve_ssa_key_type(view, key)
+                        .is_some_and(|ty| ty.can_widen_to(&sig.ret_ty))
+                })
+                .and_then(|key| subst.get(&key).cloned());
+            projection.or_else(|| {
+                self.expr_to_lin(body, view, subst)
+                    .filter(|v| self.in_type_range(st, v, &sig.ret_ty))
+            })
         };
         if let Some(value) = value {
             st.bind_value(&ret.ret_var, &value);
@@ -816,9 +825,14 @@ impl<'a> UnitCx<'_, 'a> {
         let ret_is_freed = ret_may_borrow
             && (any_freed_arg || ret_buf_origins.iter().any(|b| st.freed_bufs.contains(b)));
 
+        let projection = crate::summary::returned_expression(sig)
+            .filter(|body| {
+                matches!(body.kind, ExprKind::FieldAccess(..)) && callee_ret_ty.is_integer()
+            })
+            .and_then(|_| st.terms.borrow().alias_of(&ret_var));
         ExprInfo {
             float_value: st.floats.get(&ret_var).cloned(),
-            lin: Some(LinExpr::var(ret_var)),
+            lin: Some(projection.unwrap_or_else(|| LinExpr::var(ret_var))),
             ty: Some(callee_ret_ty),
             slice_len: ret_slice_len,
             is_view: ret_is_view,

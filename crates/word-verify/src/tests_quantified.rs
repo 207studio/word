@@ -17,6 +17,57 @@ fn rejects(src: &str) {
 }
 
 #[test]
+fn wave34_getters() {
+    proves(
+        "struct Pair { a:i64 }
+        impl Pair { fn get(view self) -> i64 { ret self.a; } }
+        fn first(p:Pair) -> i64 { ret p.a; }
+        fn method(p:Pair) -> i64 req p.a >= 1 ens ret == p.a - 1 { ret p.get() - 1; }
+        fn free(q:Pair) -> i64 req q.a >= 1 ens ret == q.a - 1 { ret first(q) - 1; }
+        fn local(x:i64) -> i64 req x >= 1 ens ret == x - 1 {
+            let p = Pair { a:x }; ret p.get() - 1;
+        }",
+    );
+}
+
+#[test]
+fn wave34_ghost_sorted() {
+    for ty in ["Slice<i64>", "[i64; 4]"] {
+        let src = format!(
+            "ghost fn sorted(view xs:{ty}) -> bool {{
+            ret forall i in 0..xs.len => i + 1 < xs.len ==> xs[i] <= xs[i + 1];
+        }}
+        fn check(view ys:{ty}) req sorted(ys) req ys.len >= 2 {{ assert(ys[0] <= ys[1]); }}"
+        );
+        proves(&src);
+        rejects(&src.replace("ys[0] <= ys[1]", "ys[0] < ys[1]"));
+    }
+}
+
+#[test]
+fn wave34_quantified_hint() {
+    let src = "fn check(view xs:Slice<i64>, n:i64) req 0 <= n && n <= 10 && n <= xs.len
+        ens forall j in 0..n => xs[j] == j * j {}";
+    let errors = diagnostics(src);
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == "E_PROOF_UNKNOWN" && d.hint().contains("--solver=z3")),
+        "{errors:?}"
+    );
+    let mut options = crate::ProofOptions::default();
+    options.enable_z3();
+    let program = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
+    let report = Verifier::new(&program)
+        .with_options(&options)
+        .verify_uncached();
+    assert!(report
+        .diagnostics
+        .iter()
+        .all(|d| !d.hint().contains("--solver=z3")));
+}
+
+#[test]
 fn inferred_sequence_calls_preserve_the_snapshot() {
     let src = "fn f(xs: [i64; 2]) {
         ghost let snap = seq_view(xs);

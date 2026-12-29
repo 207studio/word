@@ -38,6 +38,19 @@ fn propose(text: &str, problems: &[replay::Problem]) -> Option<String> {
 }
 
 #[test]
+fn accepts_invariants_at_for_loop_body_only() {
+    let text = "fn f() { for i in 0..10 { io.println(i); } }";
+    for (brace, accepted) in [("{ for", false), ("{ io", true)] {
+        let mut p = problem(text, text.find(brace).unwrap(), "inv i <= 10 ");
+        p.code = "E_BOUNDS_UNPROVEN".into();
+        assert_eq!(
+            propose(text, &[p]),
+            accepted.then(|| text.replace("{ io", "inv i <= 10 { io"))
+        );
+    }
+}
+
+#[test]
 fn stale_hash() {
     let candidate = problem(ORIGINAL, 22, ")");
     assert_eq!(

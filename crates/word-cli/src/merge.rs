@@ -27,16 +27,15 @@ use crate::LoadError;
 mod publication;
 use publication::StagedMerge;
 
-fn map_program_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-    let mut ch_b = BTreeMap::new();
+fn declaration_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut contracts = BTreeMap::new();
+    let mut declarations = BTreeMap::new();
+    let no_callee_contracts = BTreeMap::new();
     for f in &p.functions {
-        ch_b.insert(f.name.clone(), contract_hash(f));
+        contracts.insert(f.name.clone(), contract_hash(f));
+        declarations.insert(f.name.clone(), proof_unit_hash(f, &no_callee_contracts));
     }
-    let mut ph = BTreeMap::new();
-    for f in &p.functions {
-        ph.insert(f.name.clone(), proof_unit_hash(f, p));
-    }
-    (ch_b, ph)
+    (contracts, declarations)
 }
 
 pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
@@ -143,12 +142,16 @@ pub fn run_parallel_op(
     let prog_a = load(a_p);
     let prog_b = load(b_p);
 
-    let (base_c, base_p_h) = map_program_hashes(&base);
-    let (a_c, a_p_h) = map_program_hashes(&prog_a);
-    let (b_c, b_p_h) = map_program_hashes(&prog_b);
+    let (base_c, base_decls) = declaration_hashes(&base);
+    let (a_c, a_decls) = declaration_hashes(&prog_a);
+    let (b_c, b_decls) = declaration_hashes(&prog_b);
 
     let mut all_fns = BTreeSet::new();
-    for k in base_p_h.keys().chain(a_p_h.keys()).chain(b_p_h.keys()) {
+    for k in base_decls
+        .keys()
+        .chain(a_decls.keys())
+        .chain(b_decls.keys())
+    {
         all_fns.insert(k.clone());
     }
 
@@ -158,12 +161,12 @@ pub fn run_parallel_op(
     let mut contracts = ContractChanges::default();
 
     for name in &all_fns {
-        let b_ph = base_p_h.get(name);
-        let a_ph = a_p_h.get(name);
-        let bb_ph = b_p_h.get(name);
-        let a_mod = a_ph != b_ph;
-        let b_mod = bb_ph != b_ph;
-        if a_mod && b_mod && a_ph != bb_ph {
+        let original = base_decls.get(name);
+        let a = a_decls.get(name);
+        let b = b_decls.get(name);
+        let a_mod = a != original;
+        let b_mod = b != original;
+        if a_mod && b_mod && a != b {
             conflicts.push(name.clone());
         } else if a_mod {
             a_changed.push(name.clone());

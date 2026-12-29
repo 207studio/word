@@ -224,6 +224,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         };
         let tv = LinExpr::var(&tmp);
+        let input_facts = st.path_conds.len();
         if self.instantiate_product(st, ty, &a, &b, &tmp) {
             self.assume_range_for_type(st, ty, &tmp);
             return tv;
@@ -250,20 +251,34 @@ impl<'a> UnitCx<'_, 'a> {
             } else {
                 ty.display()
             };
-            self.emit_fn_diag(
-                f,
-                "E_INT_OVERFLOW",
-                &expr.span,
-                format!(
+            let mut before = st.clone();
+            before.path_conds.truncate(input_facts);
+            let counterexample = self.product_overflow_witness(f, &before, ty, &a, &b);
+            self.emit_diag_structured(crate::Report {
+                code: "E_INT_OVERFLOW",
+                cause: if counterexample.is_some() {
+                    crate::DiagCause::RealCounterexample
+                } else {
+                    crate::DiagCause::UnconfirmedCounterexample
+                },
+                owner: crate::Owner {
+                    function: &f.name,
+                    crate_hint: &f.crate_name,
+                },
+                span: &expr.span,
+                message: format!(
                     "potential integer overflow in nonlinear multiplication `{}`",
                     expr.to_source()
                 ),
-                Some(format!("operands bounded so product fits in {}", fits)),
-                format!(
+                violated_contract: Some(format!("operands bounded so product fits in {}", fits)),
+                counterexample,
+                known: Vec::new(),
+                missing: None,
+                hint: format!(
                     "add `req` / `inv` bounds on both operands so their product fits in {}",
                     fits
                 ),
-            );
+            });
         }
         self.assume_range_for_type(st, ty, &tmp);
         tv

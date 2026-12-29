@@ -247,13 +247,24 @@ pub(crate) fn check_std(
     let cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
     let proof = dependencies::with_libraries(&ws, &closure, req.target, &cache, &req.proof);
     let scheduler = Scheduler::new(req.jobs).with_proof(&proof);
-    let results =
+    let artifact = match req.artifact {
+        pipeline::ArtifactKind::CheckOnly => pipeline::ArtifactKind::build(req.target, false),
+        kind => kind,
+    };
+    let linked =
+        linked_target_program(&ws, "root", req.target, artifact, &scheduler, req.use_cache);
+    let root_error = matches!(&linked, Err(LinkError::Rejected(diagnostics))
+        if diagnostics.iter().any(|d| d.owner_crate == "root" && d.cause == word_verify::DiagCause::Semantic));
+    let results = if root_error {
+        Vec::new()
+    } else {
         dependencies::verify(&ws, &closure, req.target, &scheduler, &cache).map_err(|message| {
             Failure::Load(LoadError::Io {
                 file: req.file.into(),
                 message,
             })
-        })?;
+        })?
+    };
     let unverified: Vec<String> = results
         .iter()
         .find(|r| r.crate_name == "root")
@@ -283,16 +294,10 @@ pub(crate) fn check_std(
         ));
     }
     crate::ws::release_verification(&mut ws);
-    let artifact = match req.artifact {
-        pipeline::ArtifactKind::CheckOnly => pipeline::ArtifactKind::build(req.target, false),
-        kind => kind,
-    };
-    let (mut unit, stats) =
-        linked_target_program(&ws, "root", req.target, artifact, &scheduler, req.use_cache)
-            .map_err(|error| match error {
-                LinkError::Pkg(e) => e.into(),
-                LinkError::Rejected(diagnostics) => rejected(diagnostics),
-            })?;
+    let (mut unit, stats) = linked.map_err(|error| match error {
+        LinkError::Pkg(e) => e.into(),
+        LinkError::Rejected(diagnostics) => rejected(diagnostics),
+    })?;
     for r in &results {
         unit.roots
             .record_crate(&ws.crates[&r.crate_name].resolved_program, r);

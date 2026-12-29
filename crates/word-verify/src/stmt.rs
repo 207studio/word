@@ -6,7 +6,7 @@ use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::*;
-use word_smt::{Formula, LinExpr};
+use word_smt::{Formula, LinExpr, ProveErr};
 
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
@@ -231,6 +231,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        self.entry_facts = st.path_conds.clone();
         let returned = self.open_dispatch(f)
             || self.is_total_ghost(f, &st)
             || self.verify_block(f, &body, &mut st, &fn_ret_ty, &Default::default());
@@ -381,7 +382,13 @@ impl<'a> UnitCx<'_, 'a> {
             if f.ensures.is_empty() {
                 continue;
             }
-            let inputs = st.clone();
+            let inputs = st.isolated();
+            let input_vars = inputs
+                .ssa_map
+                .values()
+                .cloned()
+                .chain(inputs.path_conds.iter().flat_map(Formula::vars))
+                .collect::<BTreeSet<_>>();
             let saved_entry = std::mem::take(&mut self.entry_ssa);
             self.entry_ssa = st
                 .ssa_map
@@ -429,6 +436,7 @@ impl<'a> UnitCx<'_, 'a> {
             {
                 ens_subst.insert("ret".to_string(), LinExpr::var("ret"));
             }
+            let mut defined = true;
             for ens in &f.ensures {
                 let mut old_paths = Vec::new();
                 let rewritten = crate::old::rewrite_old(ens, &mut old_paths);
@@ -437,11 +445,24 @@ impl<'a> UnitCx<'_, 'a> {
                         crate::old::bind_old(&mut ens_subst, path, LinExpr::var(pre));
                     }
                 }
-                if let Some(form) = self.contract_formula(&rewritten, &mut st, &ens_subst) {
-                    st.path_conds.push(form);
-                }
+                let products = st.mul_terms.len();
+                let Some(form) = self.contract_formula(&rewritten, &mut st, &ens_subst) else {
+                    defined = false;
+                    break;
+                };
+                defined &= st.mul_terms[products..].iter().all(|(_, _, product)| {
+                    st.terms
+                        .borrow()
+                        .binary_of(product)
+                        .is_some_and(|(_, _, _, ty)| {
+                            self.in_type_range(&st, &LinExpr::var(product), &ty)
+                        })
+                });
+                st.path_conds.push(form);
+                defined &= self.proof_arithmetic(&rewritten, &st, &ens_subst).is_some();
             }
-            if self.inconsistent_entry(f, &st) || !self.extern_bounds_hold(f, &inputs, &st) {
+            let result = self.extern_bounds_hold(f, &inputs, &st, &input_vars);
+            if result.is_err() || !defined || self.inconsistent_entry(f, &st) {
                 self.emit_fn_diag(
                     f,
                     "E_EXTERN_ENS_UNSAT",
@@ -453,40 +474,56 @@ impl<'a> UnitCx<'_, 'a> {
                     Some("every input satisfying `req` must admit a result satisfying `ens`".to_string()),
                     "fix contradictory `ens` clauses on the `extern \"C\"` declaration".to_string(),
                 );
+                if let Err(ProveErr::Counterexample(model)) = result {
+                    let diag = self.diagnostics.last_mut().unwrap();
+                    diag.cause = crate::DiagCause::RealCounterexample;
+                    diag.counterexample = Some(
+                        inputs
+                            .ssa_map
+                            .iter()
+                            .filter_map(|(key, name)| Some((key.clone(), *model.get(name)?)))
+                            .collect(),
+                    );
+                }
             }
             self.entry_ssa = saved_entry;
         }
     }
 
-    fn extern_bounds_hold(&self, f: &FnDecl, inputs: &VerifyState, post: &VerifyState) -> bool {
-        let outputs: BTreeSet<_> = post
-            .ssa_map
-            .iter()
-            .filter(|(path, name)| inputs.ssa_map.get(*path) != Some(*name))
-            .map(|(_, name)| name.clone())
-            .collect();
+    fn extern_bounds_hold(
+        &self,
+        f: &FnDecl,
+        inputs: &VerifyState,
+        post: &VerifyState,
+        input_vars: &BTreeSet<String>,
+    ) -> Result<(), ProveErr> {
         let mut pending: Vec<_> = post
             .path_conds
             .iter()
             .skip(inputs.path_conds.len())
+            .collect();
+        let mut outputs: BTreeSet<_> = pending
+            .iter()
+            .flat_map(|f| f.vars())
+            .filter(|name| !input_vars.contains(name))
             .collect();
         let mut inequalities = Vec::new();
         while let Some(clause) = pending.pop() {
             match clause {
                 Formula::And(parts) => pending.extend(parts),
                 _ if clause.vars().is_disjoint(&outputs) => {
-                    if self.prove(&inputs.path_conds, clause).is_err() {
-                        return false;
-                    }
+                    self.prove(&inputs.path_conds, clause)?;
                 }
                 Formula::Or(parts) => {
-                    let mut guarded = inputs.clone();
-                    for part in parts.iter().filter(|p| p.vars().is_disjoint(&outputs)) {
-                        guarded.path_conds.push(Formula::negation(part.clone()));
-                    }
-                    if guarded.path_conds.len() > inputs.path_conds.len()
-                        && !self.inconsistent_entry(f, &guarded)
-                    {
+                    let guards: Vec<_> = parts
+                        .iter()
+                        .filter(|p| p.vars().is_disjoint(&outputs))
+                        .cloned()
+                        .collect();
+                    if !guards.is_empty() {
+                        let guard = Formula::Or(guards);
+                        let mut guarded = inputs.clone();
+                        guarded.path_conds.push(Formula::negation(guard.clone()));
                         guarded.path_conds.extend(
                             post.path_conds
                                 .iter()
@@ -494,7 +531,7 @@ impl<'a> UnitCx<'_, 'a> {
                                 .cloned(),
                         );
                         if self.inconsistent_entry(f, &guarded) {
-                            return false;
+                            self.prove(&inputs.path_conds, &guard)?;
                         }
                     }
                 }
@@ -502,11 +539,21 @@ impl<'a> UnitCx<'_, 'a> {
                 _ => {}
             }
         }
-        for name in outputs {
+        let overflow = || ProveErr::Unknown("extern integer projection overflow".into());
+        while let Some(name) = outputs
+            .iter()
+            .min_by_key(|name| {
+                inequalities
+                    .iter()
+                    .any(|e| e.coeffs.get(*name).is_some_and(|c| c.unsigned_abs() > 1))
+            })
+            .cloned()
+        {
+            outputs.remove(&name);
             let mut lower = Vec::new();
             let mut upper = Vec::new();
-            inequalities.retain(|expr| {
-                let Some(&scale) = expr.coeffs.get(&name) else {
+            inequalities.retain_mut(|expr| {
+                let Some(scale) = expr.coeffs.remove(&name) else {
                     return true;
                 };
                 if scale < 0 {
@@ -518,15 +565,25 @@ impl<'a> UnitCx<'_, 'a> {
             });
             for (lo, a) in lower {
                 for (hi, b) in &upper {
-                    let Some(projected) = lo
+                    if a < -1 || *b > 1 {
+                        let q = self.theory.borrow_mut().scalar();
+                        let mut below = lo.clone();
+                        below.coeffs.insert(q.clone(), a);
+                        let mut above = hi.clone();
+                        above.coeffs.insert(q, *b);
+                        above.constant = above.constant.checked_add(*b).ok_or_else(overflow)?;
+                        let mut gap = inputs.path_conds.clone();
+                        gap.push(Formula::gt(below, LinExpr::constant(0)));
+                        gap.push(Formula::gt(above, LinExpr::constant(0)));
+                        self.prove(&gap, &Formula::False)?;
+                    }
+                    let projected = lo
                         .checked_scale(*b)
                         .and_then(|lhs| lhs.checked_sub(&hi.checked_scale(a)?))
-                    else {
-                        return false;
-                    };
-                    if projected.coeffs.is_empty() {
-                        if projected.constant > 0 {
-                            return false;
+                        .ok_or_else(overflow)?;
+                    if projected.coeffs.keys().all(|v| input_vars.contains(v)) {
+                        if !projected.coeffs.is_empty() || projected.constant > 0 {
+                            self.prove(&inputs.path_conds, &Formula::Le(projected))?;
                         }
                     } else if !inequalities.contains(&projected) {
                         inequalities.push(projected);
@@ -534,9 +591,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        inequalities
-            .into_iter()
-            .all(|e| self.prove(&inputs.path_conds, &Formula::Le(e)).is_ok())
+        Ok(())
     }
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {

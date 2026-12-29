@@ -26,34 +26,39 @@ fn collect_formula_vars<'a>(f: &'a Formula, out: &mut std::collections::BTreeSet
     }
 }
 
-fn nonlinear_goal(st: &VerifyState, goal: &Formula) -> bool {
-    let terms = st.terms.borrow();
-    let mut roots = BTreeSet::new();
-    collect_formula_vars(goal, &mut roots);
-    let mut pending: Vec<_> = roots.into_iter().map(str::to_owned).collect();
-    let mut seen = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        if let Some((op, lhs, rhs, _)) = terms.binary_of(&name) {
-            if rhs.as_const().is_none()
-                && (matches!(op, BinOp::Div | BinOp::Mod)
-                    || op == BinOp::Mul && lhs.as_const().is_none())
-            {
+impl UnitCx<'_, '_> {
+    pub(crate) fn nonlinear_goal(&self, st: &VerifyState, goal: &Formula) -> bool {
+        let terms = st.terms.borrow();
+        let mut roots = BTreeSet::new();
+        collect_formula_vars(goal, &mut roots);
+        let mut pending: Vec<_> = roots.into_iter().map(str::to_owned).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if self.nonlinear_quantifiers.borrow().contains(&name) {
                 return true;
             }
-            pending.extend(lhs.coeffs.into_keys());
-            pending.extend(rhs.coeffs.into_keys());
-        } else if let Some(alias) = terms.alias_of(&name) {
-            pending.extend(alias.coeffs.into_keys());
-        } else if let Some(pair) = st.bool_defs.get(&name) {
-            let mut names = BTreeSet::new();
-            collect_formula_vars(&pair.0, &mut names);
-            pending.extend(names.into_iter().map(str::to_owned));
+            if let Some((op, lhs, rhs, _)) = terms.binary_of(&name) {
+                if rhs.as_const().is_none()
+                    && (matches!(op, BinOp::Div | BinOp::Mod)
+                        || op == BinOp::Mul && lhs.as_const().is_none())
+                {
+                    return true;
+                }
+                pending.extend(lhs.coeffs.into_keys());
+                pending.extend(rhs.coeffs.into_keys());
+            } else if let Some(alias) = terms.alias_of(&name) {
+                pending.extend(alias.coeffs.into_keys());
+            } else if let Some(pair) = st.bool_defs.get(&name) {
+                let mut names = BTreeSet::new();
+                collect_formula_vars(&pair.0, &mut names);
+                pending.extend(names.into_iter().map(str::to_owned));
+            }
         }
+        false
     }
-    false
 }
 
 fn exact_range_witness(st: &VerifyState, goal: &Formula) -> bool {
@@ -330,18 +335,53 @@ impl<'a> UnitCx<'_, 'a> {
         first
     }
 
+    pub(crate) fn product_overflow_witness(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+    ) -> Option<Model> {
+        let (min, max) = ty.int_bounds()?;
+        let endpoints =
+            |v| crate::interval::extract_lin_bounds(&st.path_conds, v).unwrap_or((min, max));
+        let (al, ah) = endpoints(a);
+        let (bl, bh) = endpoints(b);
+        for (x, y) in [(ah, bh), (al, bl), (ah, bl), (al, bh)] {
+            if !(min..=max).contains(&x)
+                || !(min..=max).contains(&y)
+                || x.checked_mul(y).is_some_and(|p| (min..=max).contains(&p))
+            {
+                continue;
+            }
+            let goal = Formula::Or(vec![
+                Formula::ne(a.clone(), LinExpr::constant(x)),
+                Formula::ne(b.clone(), LinExpr::constant(y)),
+            ]);
+            if let Err(ProveErr::Counterexample(model)) = self.prove(&st.path_conds, &goal) {
+                if let (crate::DiagCause::RealCounterexample, Some(witness)) =
+                    self.classify_model(f, st, &goal, &model)
+                {
+                    return Some(source_model(f, st, witness, None, false, |_| false));
+                }
+            }
+        }
+        None
+    }
+
     fn classify_model(
         &self,
         f: &FnDecl,
         st: &VerifyState,
         goal: &Formula,
-        model: Model,
+        model: &Model,
     ) -> (crate::DiagCause, Option<Model>) {
         let terms = st.terms.borrow();
         let candidate = Candidate {
             terms: &terms,
             params: &f.params,
-            model: &model,
+            model,
             facts: &st.path_conds,
             ranges: &st.ranges,
             guards: &st.witness_guards,
@@ -386,6 +426,27 @@ impl<'a> UnitCx<'_, 'a> {
         };
         match witness {
             WitnessClass::Loop(model) => {
+                if st.active_loop_invs.is_empty() && !st.loop_entries.is_empty() {
+                    let mut initial = terms.clone();
+                    let mut facts = st.path_conds.clone();
+                    for (header, entry) in st.loop_entries.iter() {
+                        initial.define(header, crate::confirm::Term::Linear(LinExpr::var(entry)));
+                        facts.push(Formula::eq(LinExpr::var(header), LinExpr::var(entry)));
+                    }
+                    if let Err(ProveErr::Counterexample(input)) = self.prove(&facts, goal) {
+                        if let WitnessClass::Real(confirmed) = self.replay_fixed_width(
+                            st,
+                            Candidate {
+                                terms: &initial,
+                                facts: &facts,
+                                model: &input,
+                                ..candidate
+                            },
+                        ) {
+                            return (crate::DiagCause::RealCounterexample, Some(confirmed));
+                        }
+                    }
+                }
                 if exact_range_witness(st, goal) {
                     (crate::DiagCause::RealCounterexample, Some(model))
                 } else {
@@ -417,7 +478,7 @@ impl<'a> UnitCx<'_, 'a> {
         match self.prove(&st.path_conds, &goal) {
             Ok(()) => true,
             Err(ProveErr::Counterexample(model)) if self.options.z3_enabled() => {
-                self.classify_model(f, st, &goal, model).1.is_none()
+                self.classify_model(f, st, &goal, &model).1.is_none()
                     && self
                         .fallback(&st.path_conds, &goal, UNCONFIRMED_REASON.into())
                         .is_ok()
@@ -448,11 +509,11 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     fn suggest_nonlinear_solver(&mut self, st: &VerifyState, goal: &Formula) {
-        if self.options.z3_enabled() {
+        if self.options.z3_enabled() || !self.nonlinear_goal(st, goal) {
             return;
         }
         let diagnostic = self.diagnostics.last_mut().unwrap();
-        if diagnostic.classification() == "solver_incomplete" && nonlinear_goal(st, goal) {
+        if diagnostic.classification() == "solver_incomplete" {
             let hint = diagnostic
                 .fix_hint
                 .get_or_insert_with(|| diagnostic.repair_hint.clone());
@@ -478,7 +539,7 @@ impl<'a> UnitCx<'_, 'a> {
         } = obligation;
         let replay = |candidate: &Model| {
             matches!(
-                self.classify_model(f, st, goal, candidate.clone()),
+                self.classify_model(f, st, goal, candidate),
                 (
                     crate::DiagCause::RealCounterexample | crate::DiagCause::ContractCounterexample,
                     Some(_)
@@ -517,15 +578,23 @@ impl<'a> UnitCx<'_, 'a> {
                 true
             }
             Err(ProveErr::Counterexample(raw_model)) => {
-                let (mut cause, mut model) = self.classify_model(f, st, goal, raw_model);
+                let (mut cause, mut model) = self.classify_model(f, st, goal, &raw_model);
                 if code == "E_PRECOND_FAIL"
                     && model.is_none()
-                    && matches!(binding, Some(WitnessBinding::Arguments(call)) if call.cx.arg_lins.iter().flatten().any(|arg| arg.as_const().is_some()))
-                    && goal.vars().is_empty()
-                    && goal.eval(&Model::new()) == Some(false)
+                    && matches!(binding, Some(WitnessBinding::Arguments(_)))
+                    && !self.unmodeled_assumption
+                    && st.active_loop_invs.is_empty()
+                    && st.witness_guards.is_empty()
+                    && st.loop_entries.is_empty()
                 {
-                    cause = crate::DiagCause::RealCounterexample;
-                    model = Some(Model::new());
+                    let mut entry = st.clone();
+                    entry.path_conds = self.entry_facts.clone();
+                    if let (crate::DiagCause::RealCounterexample, Some(real)) =
+                        self.classify_model(f, &entry, goal, &raw_model)
+                    {
+                        cause = crate::DiagCause::RealCounterexample;
+                        model = Some(real);
+                    }
                 }
                 if model.is_none() && self.options.z3_enabled() {
                     match solve(UNCONFIRMED_REASON.into()) {
@@ -534,7 +603,7 @@ impl<'a> UnitCx<'_, 'a> {
                             return true;
                         }
                         Err(ProveErr::Counterexample(witness)) => {
-                            (cause, model) = self.classify_model(f, st, goal, witness);
+                            (cause, model) = self.classify_model(f, st, goal, &witness);
                         }
                         Err(ProveErr::Unknown(_)) => {}
                     }

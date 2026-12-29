@@ -1,4 +1,4 @@
-use super::{collect_from_array_roots, content, holds_pointer, root_var, single_slot, Flow, Val};
+use super::{content, expr_alias_path, holds_pointer, root_var, single_slot, AliasEdge, Flow, Val};
 use crate::counts::Counter;
 use crate::prov::{
     embed, flatten, is_exact, is_zero, join_slot, portable, reindexed, single, write, Mask, Origin,
@@ -309,21 +309,20 @@ impl<'t, 'a> Flow<'t, 'a> {
             let (vals, ret) = self.user_call(e, callee, args, sig.params);
             let mut all = Val::default();
             vals.iter().for_each(|v| all.borrows(v));
-            for (p, a) in sig.params.iter().zip(args) {
+            for ((p, a), val) in sig.params.iter().zip(args).zip(&vals) {
                 if p.ownership == Ownership::View {
                     continue;
                 }
                 let carries_sos = self.contains_slice_of_slice(&p.ty);
                 if carries_sos {
                     Rc::make_mut(&mut self.st.escaped).extend(all.borrow.keys().copied());
-                    let mut embedded = BTreeSet::new();
-                    collect_from_array_roots(a, &self.st.aliases, &mut embedded);
-                    for (r, _, _) in embedded {
-                        if let Some(idx) = self.st.find(&r) {
+                    for edge in &val.roots {
+                        let r = &edge.peer;
+                        if let Some(idx) = self.st.find(r) {
                             self.st.var(idx).borrows(&all);
                             self.st.write_back(idx);
                         }
-                        self.st.propagate_aliases(&r, &all, None);
+                        self.st.propagate_aliases(r, &all, None);
                     }
                 }
                 let Some(i) = root_var(a).and_then(|n| self.st.find(n)) else {
@@ -520,7 +519,16 @@ impl<'t, 'a> Flow<'t, 'a> {
                     Some(Type::Array(t, _)) | Some(Type::NamedArray(t, _)) => Some(Type::Slice(t)),
                     other => other,
                 };
+                let mut roots = first.roots.clone();
+                if let Some((peer, dst_prefix)) = args.first().and_then(expr_alias_path) {
+                    roots.insert(AliasEdge {
+                        peer,
+                        dst_prefix,
+                        src_prefix: String::new(),
+                    });
+                }
                 self.filtered(Val {
+                    roots,
                     prov: first.prov.clone(),
                     borrow: first.borrow.clone(),
                     ty: elem,
@@ -536,6 +544,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.filtered(Val {
                     prov,
                     borrow: first.borrow.clone(),
+                    roots: first.roots.clone(),
                     ty: first.ty.clone(),
                     ..Val::default()
                 })
@@ -553,6 +562,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.filtered(Val {
                     prov,
                     borrow: first.borrow.clone(),
+                    roots: first.project_roots(&key),
                     ty,
                     sweep,
                     ..Val::default()

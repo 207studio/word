@@ -475,11 +475,17 @@ impl UnitCx<'_, '_> {
         scoped.insert(format!("$binder:{binder}"), LinExpr::constant(1));
         inner.path_conds.push(range.contains(LinExpr::var(&fresh)));
         let formula = self.scoped_formula(body, &mut inner, &scoped)?;
-        Some(
-            self.theory
+        let nonlinear = self.nonlinear_goal(&inner, &formula);
+        let result = self
+            .theory
+            .borrow_mut()
+            .quantify(*forall, fresh, range, formula);
+        if nonlinear {
+            self.nonlinear_quantifiers
                 .borrow_mut()
-                .quantify(*forall, fresh, range, formula),
-        )
+                .extend(result.vars());
+        }
+        Some(result)
     }
 
     pub(crate) fn proof_arithmetic(

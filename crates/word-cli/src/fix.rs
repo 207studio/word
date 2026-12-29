@@ -288,8 +288,9 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     }
     let mut history = History::new(&text);
     let mut current = &original;
+    let mut verified = None;
     let mut next;
-    'round: for _ in 0..3 {
+    'round: for round in 0..3 {
         if progress.send(current.summary()).is_err() {
             break;
         }
@@ -311,31 +312,37 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if !review.reduces(current) {
                 continue;
             }
-            if review.exit != 0 {
-                text = candidate;
-                next = review;
-                current = &next;
-                continue 'round;
+            if review.exit == 0 || round == 0 && current.has_certain_edits() {
+                let replay = verify()?;
+                if replay.weakened() {
+                    return Ok(Plan::unchanged("rejected", replay));
+                }
+                if replay != review {
+                    return Ok(Plan::unchanged("unresolved", original));
+                }
+                verified = Some((candidate.clone(), replay));
+                if review.exit == 0 {
+                    break 'round;
+                }
             }
-            let replay = verify()?;
-            if replay.weakened() {
-                return Ok(Plan::unchanged("rejected", replay));
-            }
-            if replay != review {
-                break 'round;
-            }
-            snapshot.validate(req)?;
-            if opts.flags.check || !cfg!(any(unix, windows)) {
-                original.trust = replay.trust;
-                return Ok(Plan::unchanged("planned", original));
-            }
-            return Ok(Plan {
-                status: "fixed",
-                review: replay,
-                change: Some((snapshot, candidate)),
-            });
+            text = candidate;
+            next = review;
+            current = &next;
+            continue 'round;
         }
         break;
+    }
+    if let Some((candidate, review)) = verified {
+        snapshot.validate(req)?;
+        if opts.flags.check || !cfg!(any(unix, windows)) {
+            original.trust = review.trust;
+            return Ok(Plan::unchanged("planned", original));
+        }
+        return Ok(Plan {
+            status: if review.exit == 0 { "fixed" } else { "partial" },
+            review,
+            change: Some((snapshot, candidate)),
+        });
     }
     Ok(Plan::unchanged("unresolved", original))
 }

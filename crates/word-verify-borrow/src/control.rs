@@ -1,6 +1,6 @@
 use super::{
-    assigned_names, collect_from_array_roots, conjuncts, diverges, holds_pointer, zero_test,
-    BorrowReport, Exit, Flow, Loop, State, Val, CELL_LIMIT,
+    assigned_names, conjuncts, diverges, holds_pointer, zero_test, BorrowReport, Exit, Flow, Loop,
+    State, Val, CELL_LIMIT,
 };
 use crate::prov::{
     is_exact, is_zero, join_freed, portable, segments, single, write, Freed, Mask, Origin, Origins,
@@ -163,6 +163,97 @@ impl<'t, 'a> Flow<'t, 'a> {
         ended.then(|| self.st.clone())
     }
 
+    pub(super) fn if_value(&mut self, cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Val {
+        self.eval(cond);
+        let pre = self.st.clone();
+        let mut ends = Vec::new();
+        let mut result = None;
+        let mut freed = Rc::new(Freed::new());
+        for (truth, body) in [(true, then_body), (false, else_body)] {
+            self.st = pre.clone();
+            let (feasible, pushed) = self.refine(cond, truth);
+            if feasible {
+                ends.extend(self.yielding(
+                    body,
+                    true,
+                    pre.vars.len(),
+                    cond.span,
+                    &mut result,
+                    &mut freed,
+                ));
+            }
+            self.guards.truncate(self.guards.len() - pushed);
+        }
+        self.st = self.join(ends).unwrap_or(pre);
+        result.unwrap_or_default()
+    }
+
+    fn yielding(
+        &mut self,
+        body: &[Stmt],
+        value: bool,
+        outer: usize,
+        span: Span,
+        result: &mut Option<Val>,
+        freed: &mut Rc<Freed>,
+    ) -> Option<State> {
+        let tail = match body.last() {
+            Some(Stmt {
+                kind: StmtKind::Expr(t),
+                ..
+            }) if value && !diverges(t) => Some(t),
+            _ => None,
+        };
+        let end = body.last().map_or(span, |s| s.span);
+        let body = if tail.is_some() {
+            &body[..body.len() - 1]
+        } else {
+            body
+        };
+        let diverged = body.iter().any(|s| self.stmt(s));
+        if !diverged {
+            let got = tail.map(|t| self.consume(t));
+            let held = self.st.vars.len();
+            self.st.push(
+                "",
+                Val {
+                    owns: false,
+                    ..got.clone().unwrap_or_default()
+                },
+            );
+            self.drop_from(outer, end);
+            if let Some(v) = got {
+                let v = Val {
+                    prov: self.st.vars[held].1.prov.clone(),
+                    borrow: self.st.vars[held].1.borrow.clone(),
+                    ..v
+                };
+                *result = Some(match result.take() {
+                    Some(r) => Val {
+                        prov: self.ids.join(&r.prov, freed, &v.prov, &self.st.freed),
+                        borrow: {
+                            let mut loans = r.borrow;
+                            crate::prov::join_slot(&mut loans, &v.borrow);
+                            loans
+                        },
+                        roots: r.roots.union(&v.roots).cloned().collect(),
+                        owner: r.owner && v.owner,
+                        ty: r.ty.or(v.ty),
+                        sweep: r.sweep | v.sweep,
+                        counted: r.counted && v.counted,
+                        temp: r.temp || v.temp,
+                        ..Val::default()
+                    },
+                    None => v,
+                });
+                join_freed(Rc::make_mut(freed), &self.st.freed);
+            }
+            self.st.vars.truncate(outer);
+            return Some(self.st.clone());
+        }
+        None
+    }
+
     pub(super) fn arms(&mut self, scrutinee: &Expr, arms: &[MatchArm], value: bool) -> (bool, Val) {
         let mut scr = self.eval(scrutinee);
         let decl = match &scr.ty {
@@ -243,6 +334,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let prov = self.project(&scr.prov, &field, scr.sweep);
                 let v = Val {
                     prov,
+                    roots: scr.project_roots(&field),
                     borrow: scr.borrow.clone(),
                     owns: take && self.needs_drop(payload.as_ref()),
                     ty: payload,
@@ -261,59 +353,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.st.push(arm.binding.as_deref().unwrap_or_default(), v);
             }
             variants.extend(variant);
-            let tail = match arm.body.last() {
-                Some(Stmt {
-                    kind: StmtKind::Expr(t),
-                    ..
-                }) if value && !diverges(t) => Some(t),
-                _ => None,
-            };
-            let body = if tail.is_some() {
-                &arm.body[..arm.body.len() - 1]
-            } else {
-                &arm.body[..]
-            };
-            let diverged = body.iter().any(|s| self.stmt(s));
-            if !diverged {
-                let end = arm.body.last().map_or(scrutinee.span, |s| s.span);
-                let got = tail.map(|t| self.consume(t));
-                let held = self.st.vars.len();
-                self.st.push(
-                    "",
-                    Val {
-                        owns: false,
-                        ..got.clone().unwrap_or_default()
-                    },
-                );
-                self.drop_from(outer, end);
-                if let Some(v) = got {
-                    let v = Val {
-                        prov: self.st.vars[held].1.prov.clone(),
-                        borrow: self.st.vars[held].1.borrow.clone(),
-                        ..v
-                    };
-                    result = Some(match result.take() {
-                        Some(r) => Val {
-                            prov: self.ids.join(&r.prov, &freed, &v.prov, &self.st.freed),
-                            borrow: {
-                                let mut loans = r.borrow;
-                                crate::prov::join_slot(&mut loans, &v.borrow);
-                                loans
-                            },
-                            owner: r.owner && v.owner,
-                            ty: r.ty.or(v.ty),
-                            sweep: r.sweep | v.sweep,
-                            counted: r.counted && v.counted,
-                            temp: r.temp || v.temp,
-                            ..Val::default()
-                        },
-                        None => v,
-                    });
-                    join_freed(Rc::make_mut(&mut freed), &self.st.freed);
-                }
-                self.st.vars.truncate(outer);
-                ends.push(self.st.clone());
-            }
+            ends.extend(self.yielding(
+                &arm.body,
+                value,
+                outer,
+                scrutinee.span,
+                &mut result,
+                &mut freed,
+            ));
         }
         if !wildcard && !decl.is_some_and(|d| d.variants.iter().all(|v| variants.contains(&v.name)))
         {
@@ -339,21 +386,6 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn join(&mut self, states: Vec<State>) -> Option<State> {
         let ids = &mut self.ids;
         states.into_iter().reduce(|a, b| a.merge(b, ids))
-    }
-
-    pub(super) fn alias_roots(&mut self, name: &str, value: &Expr) {
-        self.alias_roots_at(name, "", value);
-    }
-
-    pub(super) fn alias_roots_at(&mut self, name: &str, prefix: &str, value: &Expr) {
-        let mut roots = BTreeSet::new();
-        collect_from_array_roots(value, &self.st.aliases, &mut roots);
-        for (root, src_prefix, dst_prefix) in roots {
-            if root != *name {
-                let dst = format!("{prefix}{dst_prefix}");
-                self.st.add_alias(&root, &src_prefix, name, &dst);
-            }
-        }
     }
 
     pub(super) fn retire(&mut self, bit: Mask) {
@@ -520,7 +552,6 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.try_alloc" | "mem.realloc"));
                 self.bind(name, ownership, ty, v);
-                self.alias_roots(name, value);
                 false
             }
             StmtKind::LetMatch {
@@ -579,12 +610,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                     .then_some("");
                     *self.st.var(i) = v.clone();
                     self.st.write_back(i);
-                    self.st.propagate_aliases(name, &v, alias);
-                    if matches!(old.ty, Some(Type::Slice(_))) {
-                        self.st.clear_alias_prefix(name, "");
+                    if let Some(rel) = alias {
+                        self.st.propagate_aliases(name, &v, Some(rel));
                     }
                 }
-                self.alias_roots(name, value);
                 false
             }
             StmtKind::FieldAssign {
@@ -616,17 +645,16 @@ impl<'t, 'a> Flow<'t, 'a> {
                         .unwrap_or_default();
                     let var = self.st.var(i);
                     var.borrows(&v);
+                    var.write_roots(&rel, &v);
                     if holds_pointer(ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, true);
                     }
                     let alias = (!matches!(ty, Some(Type::Slice(_))) && holds_pointer(ty.as_ref()))
                         .then_some(rel.as_str());
                     self.st.write_back(i);
-                    self.st.propagate_aliases(target, &v, alias);
-                    if matches!(ty, Some(Type::Slice(_))) {
-                        self.st.clear_alias_prefix(target, &rel);
+                    if let Some(path) = alias {
+                        self.st.propagate_aliases(target, &v, Some(path));
                     }
-                    self.alias_roots_at(target, &rel, value);
                     self.renamed(target, None);
                 }
                 false
@@ -653,13 +681,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                     Rc::make_mut(&mut self.st.escaped).extend(v.borrow.keys().copied());
                     let var = self.st.var(i);
                     var.borrows(&v);
+                    var.write_roots(&rel, &v);
                     if holds_pointer(old.ty.as_ref()) {
                         write(&mut var.prov, &rel, &v.prov, old.sweep == 0);
                     }
                     let alias = holds_pointer(old.ty.as_ref()).then_some(rel.as_str());
                     self.st.write_back(i);
                     self.st.propagate_aliases(&name, &v, alias);
-                    self.alias_roots_at(&name, &rel, value);
                     self.renamed(&name, None);
                 }
                 false
@@ -710,6 +738,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                     let var = self.st.var(i);
                     var.borrows(&v);
+                    var.embed_roots(&format!("{ANY_INDEX}{projection}"), &v);
                     if holds_pointer(elem.as_ref()) {
                         write(&mut var.prov, &key, &v.prov, true);
                     }

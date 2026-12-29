@@ -70,6 +70,17 @@ impl Dependencies {
         Some((key, Self::new(ws, &closure)?))
     }
 
+    fn seeded(
+        &self,
+        ws: &ResolvedWorkspace,
+        name: &str,
+        key: &str,
+        source: &record::ProofSource,
+    ) -> Option<CrateVerifyResult> {
+        let record = source.read(key, self.inputs.as_bytes())?;
+        Self::decode(record, ws, name, &ProofOptions::default())
+    }
+
     fn decode(
         record: record::Record,
         ws: &ResolvedWorkspace,
@@ -183,8 +194,7 @@ pub(crate) fn seeded(
     source: &record::ProofSource,
 ) -> Option<CrateVerifyResult> {
     let (key, summary) = Dependencies::library(ws, name, target)?;
-    let record = source.read(&key, summary.inputs.as_bytes())?;
-    Dependencies::decode(record, ws, name, &ProofOptions::default())
+    summary.seeded(ws, name, &key, source)
 }
 
 fn bundle_key(target: &str, name: &str) -> String {
@@ -297,9 +307,19 @@ pub(super) fn verify(
     let Some((root, deps)) = closure.split_last().filter(|(name, _)| *name == "root") else {
         return check(closure);
     };
-    let Some(dir) = cache.dir.as_deref() else {
-        return check(closure);
+    let root_results = check(std::slice::from_ref(root))?;
+    if root_results.iter().any(|r| !r.diagnostics.is_empty()) || deps.is_empty() {
+        return Ok(root_results);
+    }
+    let check_all = |root_results: Vec<CrateVerifyResult>| {
+        let mut results = check(deps)?;
+        results.extend(root_results);
+        Ok(results)
     };
+    let Some(dir) = cache.dir.as_deref() else {
+        return check_all(root_results);
+    };
+    let fallback = cache.fallback(deps);
     let proof = &scheduler.proof;
     let strict = ProofOptions::default();
     let mut cached = BTreeMap::new();
@@ -307,7 +327,7 @@ pub(super) fn verify(
     let mut pending = BTreeMap::new();
     for name in deps {
         let Some((library, summary)) = Dependencies::library(ws, name, target) else {
-            return check(closure);
+            return check_all(root_results);
         };
         let key = |options: &ProofOptions| {
             Some(record::digest(
@@ -329,7 +349,8 @@ pub(super) fn verify(
             load(proof)
         } else {
             load(&strict).or_else(|| load(proof))
-        };
+        }
+        .or_else(|| summary.seeded(ws, name, &library, fallback?));
         if let Some(result) = hit {
             cached.insert(name.clone(), result);
         } else {
@@ -339,7 +360,12 @@ pub(super) fn verify(
             missing.push(name.clone());
         }
     }
-    for result in check(&missing)? {
+    let verified = if missing.is_empty() {
+        Vec::new()
+    } else {
+        check(&missing)?
+    };
+    for result in verified {
         if let Some((key, summary)) = pending.get(&result.crate_name) {
             if let Some(payload) = Dependencies::encode(&result, proof.used_z3()) {
                 let _ = record::write(
@@ -362,6 +388,6 @@ pub(super) fn verify(
                 .ok_or_else(|| format!("missing verification result for '{name}'"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    results.extend(check(std::slice::from_ref(root))?);
+    results.extend(root_results);
     Ok(results)
 }

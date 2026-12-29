@@ -19,7 +19,7 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_4");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_5");
     hash.write_str(&graph.target);
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
@@ -45,7 +45,23 @@ fn add_source(
 ) -> Option<()> {
     hash.write_str(&spec.name);
     dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
-    hash.write_str(text);
+    if spec.name != "root" {
+        hash.write_str(text);
+        return Some(());
+    }
+    let (_, ranges) = word_parse::lexer::tokenize_with_ranges(text, 0).ok()?;
+    hash.write_u64(ranges.len() as u64);
+    let mut previous = "";
+    let mut end = 0;
+    for range in ranges {
+        let token = text.get(range.start..range.end)?;
+        if matches!((previous, token), ("==", ">") | ("?", "?")) {
+            hash.write_bool(end == range.start);
+        }
+        hash.write_str(token);
+        previous = token;
+        end = range.end;
+    }
     Some(())
 }
 
@@ -95,7 +111,14 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
         b"verify",
     )?;
     let [proven_obligations, eliminated_bounds_checks, eliminated_div_checks] = record.counts;
-    let (count, flags) = record.payload.split_first_chunk::<4>()?;
+    let (count, payload) = record.payload.split_first_chunk::<4>()?;
+    let (source, flags) = payload.split_first_chunk::<32>()?;
+    let trust = Trust::decode_strict(flags)?;
+    if trust.has_source_locations()
+        && source != &word_hash::sha256_bytes(text.trim_end().as_bytes())
+    {
+        return None;
+    }
     let total_functions = u32::from_le_bytes(*count) as usize;
     Some(Verification {
         report: Stats {
@@ -110,11 +133,11 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
         std_used: Some(root.to_str()?.to_owned()),
         parse_us,
         verify_us: start.elapsed().as_micros() - parse_us,
-        trust: Trust::decode_strict(flags)?,
+        trust,
     })
 }
 
-fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<String> {
+fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, [u8; 32])> {
     let mut hash = graph_inputs(&ws.graph)?;
     for name in &ws.graph.topo_order {
         for (id, path) in &ws.crates[name].source_files {
@@ -126,11 +149,18 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<String> {
             )?;
         }
     }
-    Some(hash.finish_hex())
+    let [(id, _)] = ws.crates.get("root")?.source_files.as_slice() else {
+        return None;
+    };
+    let text = ws.source_map.snapshot(*id)?.text();
+    Some((
+        hash.finish_hex(),
+        word_hash::sha256_bytes(text.trim_end().as_bytes()),
+    ))
 }
 
 impl Verification {
-    fn save(&self, key: &str) -> Option<()> {
+    fn save(&self, key: &str, source: [u8; 32]) -> Option<()> {
         let report = &self.report;
         if !self.unverified.is_empty() || report.hir_fallbacks != 0 {
             return None;
@@ -139,6 +169,7 @@ impl Verification {
             .ok()?
             .to_le_bytes()
             .to_vec();
+        payload.extend(source);
         payload.extend(self.trust.encode_strict()?);
         let counts = [
             report.proven_obligations,
@@ -185,8 +216,8 @@ pub fn verify(req: &Request) -> Result<Verification, Failure> {
             .trust
             .with_proof(&req.proof, checked.unit.runtime_checks.len()),
     };
-    if let Some(key) = key {
-        result.save(&key);
+    if let Some((key, source)) = key {
+        result.save(&key, source);
     }
     Ok(result)
 }

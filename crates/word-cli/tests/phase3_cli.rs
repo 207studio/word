@@ -1330,7 +1330,7 @@ fn workspace_verify_build_and_merge_report_trust_assumptions() {
         let field = format!("\"trust_assumptions\": [{list}]}}");
         let out = format!("{dir}_merged");
         let verify = ["ws", "verify", dir, "--target=linux-x64", "--no-cache"];
-        let build = ["ws", "build", dir, "--no-cache"];
+        let build = ["ws", "build", dir, "--target=linux-x64", "--no-cache"];
         let merge = ["ws", "parallel-merge", dir, dir, dir, "-o", &out];
         for (args, status, banner) in [
             (&verify[..], "proven", verified),

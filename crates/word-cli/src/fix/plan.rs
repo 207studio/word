@@ -31,13 +31,7 @@ impl History {
         review: &Review,
         matches: impl Fn(&str) -> bool,
     ) -> Vec<String> {
-        if !review.parsed()
-            || review
-                .problems
-                .iter()
-                .flat_map(|p| &p.edits)
-                .any(|edit| edit.applicability == Applicability::Certain)
-        {
+        if !review.parsed() || review.has_certain_edits() {
             return self
                 .apply(text, &review.problems, matches)
                 .into_iter()
@@ -241,7 +235,7 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
                     .iter()
                     .rev()
                     .take_while(|t| !matches!(t.kind, LBrace | RBrace | Semi | Fn))
-                    .any(|t| t.kind == While) => {}
+                    .any(|t| matches!(t.kind, While | For)) => {}
         ("E_RECURSION_NON_TOTAL", [Dec, Ident(name), Eof])
             if edit.replacement.trim_start() == format!("dec {name} ")
                 && text.get(at..)?.starts_with('{')

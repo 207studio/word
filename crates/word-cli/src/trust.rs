@@ -184,6 +184,10 @@ fn read_number(data: &mut &[u8]) -> Option<u32> {
 }
 
 impl Trust {
+    pub fn has_source_locations(&self) -> bool {
+        !self.ffi_calls.is_empty() || !self.traps.0.is_empty()
+    }
+
     pub fn encode_strict(&self) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         for group in [&self.user_assumptions, &self.std_assumptions] {

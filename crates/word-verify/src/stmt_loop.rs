@@ -115,11 +115,62 @@ fn starts_at_zero(prefix: &[Stmt], var: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn counted_loop<'a>(prefix: &'a [Stmt], stmt: &'a Stmt) -> Option<(&'a Stmt, Option<&'a str>)> {
+    if matches!(stmt.kind, StmtKind::While { .. }) {
+        return Some((stmt, None));
+    }
+    let StmtKind::If {
+        then_body,
+        else_body,
+        ..
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    let [binding, inner] = then_body.as_slice() else {
+        return None;
+    };
+    let [.., lo, hi] = prefix else { return None };
+    let StmtKind::Let {
+        name: lower,
+        value: start,
+        ..
+    } = &lo.kind
+    else {
+        return None;
+    };
+    let StmtKind::Let {
+        name: upper,
+        value: end,
+        ..
+    } = &hi.kind
+    else {
+        return None;
+    };
+    let StmtKind::Let { name, value, .. } = &binding.kind else {
+        return None;
+    };
+    let StmtKind::While { cond, body, .. } = &inner.kind else {
+        return None;
+    };
+    let ExprKind::Var(bound) = &end.kind else {
+        return None;
+    };
+    (else_body.is_empty()
+        && lower.starts_with("__for_lo_")
+        && upper.starts_with("__for_hi_")
+        && start.pattern_integer() == Some(0)
+        && matches!(&value.kind, ExprKind::Var(v) if v == lower)
+        && counted_step(cond, body)? == (name.as_str(), upper.as_str()))
+        .then_some((inner, Some(bound)))
+}
+
 fn counted_invariants(
     f: &FnDecl,
     st: &VerifyState,
     prefix: &[Stmt],
     stmt: &Stmt,
+    range_bound: Option<&str>,
 ) -> Option<Vec<(Expr, String)>> {
     let StmtKind::While {
         test_prefix,
@@ -132,6 +183,7 @@ fn counted_invariants(
         return None;
     };
     let (counter, bound) = counted_step(cond, body)?;
+    let bound = range_bound.unwrap_or(bound);
     if !test_prefix.is_empty()
         || counter == bound
         || counter.starts_with("__")
@@ -139,7 +191,7 @@ fn counted_invariants(
     {
         return None;
     }
-    if !starts_at_zero(prefix, counter) {
+    if range_bound.is_none() && !starts_at_zero(prefix, counter) {
         return None;
     }
     let (lhs, rhs) = counted_bounds(cond)?;
@@ -158,7 +210,9 @@ fn counted_invariants(
     );
     let hi = binary(BinOp::Le, lhs.clone(), rhs.clone());
     let inv = binary(BinOp::And, lo, hi);
-    let base = (!invariants.iter().any(|e| e.to_source() == inv.to_source())).then_some(inv);
+    let base = (range_bound.is_none()
+        && !invariants.iter().any(|e| e.to_source() == inv.to_source()))
+    .then_some(inv);
     let mut candidates = Vec::new();
     if let Some(inv) = &base {
         candidates.push((
@@ -307,16 +361,23 @@ impl<'a> UnitCx<'_, 'a> {
         {
             return None;
         }
-        let (i, stmt, candidates) = f.body.iter().enumerate().rev().find_map(|(i, stmt)| {
-            if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
-                return None;
-            }
-            counted_invariants(f, st, &f.body[..i], stmt).map(|inv| (i, stmt, inv))
-        })?;
+        let (i, stmt, bound, candidates) =
+            f.body.iter().enumerate().rev().find_map(|(i, stmt)| {
+                if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
+                    return None;
+                }
+                let prefix = &f.body[..i];
+                let (inner, bound) = counted_loop(prefix, stmt)?;
+                counted_invariants(f, st, prefix, inner, bound).map(|inv| (i, inner, bound, inv))
+            })?;
         candidates.into_iter().find_map(|(inv, text)| {
-            let edit = crate::edits::Written::invariant(map, stmt, &text)?;
+            let edit = crate::edits::Written::invariant(map, stmt, bound, &text)?;
             self.replay_edit(f, |decl| {
-                if let StmtKind::While { invariants, .. } = &mut decl.body[i].kind {
+                let target = match &mut decl.body[i].kind {
+                    StmtKind::If { then_body, .. } => &mut then_body[1].kind,
+                    kind => kind,
+                };
+                if let StmtKind::While { invariants, .. } = target {
                     invariants.push(inv);
                 }
             })
@@ -853,6 +914,17 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some((entered, exited)) = meaning {
             body_st.assume_guard(entered);
             false_exit.assume_guard(exited);
+            if test_prefix.is_empty() && !guard_writes {
+                for (key, header) in false_exit.ssa_map.iter() {
+                    if let Some(entry) = st.ssa_map.get(key).filter(|v| *v != header) {
+                        if false_exit.terms.borrow().is_loop_slot(header) {
+                            false_exit
+                                .loop_entries
+                                .insert(header.clone(), entry.clone());
+                        }
+                    }
+                }
+            }
         }
         self.loop_audit_guard(f, &audit, &body_st);
         body_st.active_loop_invs.last_mut().unwrap().guard_checked = true;

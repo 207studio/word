@@ -191,14 +191,24 @@ impl<'a> Written<'a> {
     pub(crate) fn invariant(
         map: &'a SourceMap,
         stmt: &word_ast::Stmt,
+        range_bound: Option<&str>,
         condition: &str,
     ) -> Option<EditCandidate> {
         let word_ast::StmtKind::While { body, cond, .. } = &stmt.kind else {
             return None;
         };
         let source = Self::at(map, body.first()?.span)?;
-        Self::at(map, stmt.span)?.guard_end(cond)?;
         let (start, header) = source.header(stmt.span)?;
+        if let Some(bound) = range_bound {
+            let word_ast::ExprKind::BinOp(word_ast::BinOp::Lt, index, _) = &cond.kind else {
+                return None;
+            };
+            if !same_non_whitespace(header, &format!("for {} in 0..{bound}", index.to_source())) {
+                return None;
+            }
+        } else {
+            Self::at(map, stmt.span)?.guard_end(cond)?;
+        }
         source.before_body(start, header, &format!("inv {condition}"))
     }
 
@@ -569,6 +579,27 @@ mod tests {
         let after = diagnose(&fixed, "test.word", true);
         assert_eq!(after.len(), 1, "{after:?}");
         assert_eq!(after[0].code, "E_INT_OVERFLOW");
+    }
+
+    #[test]
+    fn wave34_for_prefix_sum() {
+        let src = "fn total(view xs:Slice<i64>,n:i64) -> i64 req 0 <= n && n <= 100 && n <= xs.len
+            req forall j in 0..n => 0 <= xs[j] && xs[j] <= 7
+            ens 0 <= ret && ret <= n * 7 {
+                let acc = 0;
+                for i in 0..n { acc += xs[i]; }
+                ret acc;
+            }";
+        let errors = diagnose(src, "test.word", true);
+        let d = errors
+            .iter()
+            .find(|d| !d.edits.is_empty())
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        assert_eq!(d.edits[0].applicability, Applicability::Certain);
+        assert_eq!(
+            apply(src, d),
+            src.replace("0..n {", "0..n inv ((0 <= acc) && (acc <= (i * 7))) {")
+        );
     }
 
     #[test]
