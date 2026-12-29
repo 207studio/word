@@ -986,6 +986,18 @@ mod privacy_tests {
     }
 
     #[test]
+    fn quantified_implication_accepts_adjacent_slice_indices() {
+        let source = "fn sorted(view xs: Slice<i64>, n: i64)
+            req forall j in 0..n => (j + 1 < n ==> xs[j] <= xs[j + 1]) {}";
+        let program = Parser::new(tokenize(source).unwrap())
+            .parse_program()
+            .unwrap();
+        let hir = build_hir(&program);
+        assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+        hir.validate_complete().unwrap();
+    }
+
+    #[test]
     fn proof_sites_accept_single_return_helpers_and_ghost_bodies() {
         let program = Parser::new(
             tokenize(

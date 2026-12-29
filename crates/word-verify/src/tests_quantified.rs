@@ -788,3 +788,27 @@ fn constant_array_literal_range_survives_self_and_in_range_stores() {
         rejects(&template("", 5));
     }
 }
+
+#[test]
+fn precision_guarded_index() {
+    let src = "fn sorted(view xs:Slice<i64>, n:i64) req n == xs.len
+        req forall j in 0..n => (j + 1 < n ==> xs[j] <= xs[j+1]) {}";
+    proves(src);
+    proves(&src.replace("j + 1 < n ==>", "!(j + 1 < n) ||"));
+    rejects(&src.replace("j + 1 < n", "j < n"));
+}
+
+#[test]
+fn precision_slice_argument() {
+    let src = "fn check(view xs:Slice<i64>) req forall i in 0..xs.len => xs[i] >= 0 {}
+        fn test(view a:[i64;4]) req forall i in 0..4 => a[i] >= 0 {
+            check(slice.from_array(a,0,4));
+        }";
+    proves(src);
+    proves(&src.replace("slice.from_array(a,0,4)", "a.as_slice()"));
+    rejects(&src.replace("a[i] >= 0", "a[i] >= -1"));
+    proves(
+        "fn check(view xs:Slice<i64>) req forall i in 0..xs.len => xs[i] >= 0 {}
+        fn test() { let a:[i64;4] = [1,2,3,4]; check(slice.from_array(a,0,4)); }",
+    );
+}

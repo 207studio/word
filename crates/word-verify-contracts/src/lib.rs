@@ -76,6 +76,49 @@ pub fn requirements(clauses: &[Expr]) -> impl Iterator<Item = &Expr> {
         .chain(guarded)
 }
 
+pub fn quantified_upper_bound(clauses: &[Expr], base: &Expr, bound: &str) -> Option<i64> {
+    let path = field_path(base)?;
+    requirements(clauses)
+        .filter_map(|clause| {
+            let ExprKind::Quantifier {
+                forall: true,
+                binder,
+                lower,
+                upper,
+                inclusive: false,
+                body,
+            } = &clause.kind
+            else {
+                return None;
+            };
+            if lower.pattern_integer() != Some(0)
+                || !matches!(&upper.kind, ExprKind::Var(v) if v == bound)
+            {
+                return None;
+            }
+            requirements(std::slice::from_ref(body.as_ref()))
+                .filter_map(|term| {
+                    let (read, limit) = match &term.kind {
+                        ExprKind::BinOp(BinOp::Le, a, b) | ExprKind::BinOp(BinOp::Ge, b, a) => {
+                            (a, b)
+                        }
+                        _ => return None,
+                    };
+                    let ExprKind::Index(xs, i) = &read.kind else {
+                        return None;
+                    };
+                    if field_path(xs)? != path
+                        || !matches!(&i.kind, ExprKind::Var(v) if v == binder)
+                    {
+                        return None;
+                    }
+                    i64::try_from(limit.pattern_integer()?).ok()
+                })
+                .min()
+        })
+        .min()
+}
+
 pub fn free_predicates(expr: &Expr) -> Vec<&Expr> {
     if !expr.has_range() {
         return vec![expr];

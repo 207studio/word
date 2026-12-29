@@ -241,6 +241,16 @@ impl Parser {
         let span = self.peek().span;
         let parse: fn(&mut Self, Span) -> Result<Vec<Stmt>, String> = match self.peek().kind {
             TokenKind::Ident(ref name)
+                if name == "return"
+                    && (self.starts_expression(self.pos + 1)
+                        || matches!(
+                            self.kind_at(self.pos + 1),
+                            Some(TokenKind::Semi | TokenKind::Pipe | TokenKind::OrOr)
+                        )) =>
+            {
+                return Err(self.syntax_error("use `ret` instead of `return` in WORD"));
+            }
+            TokenKind::Ident(ref name)
                 if name == "ghost"
                     && matches!(
                         self.peek_next().map(|t| &t.kind),
@@ -335,6 +345,16 @@ impl Parser {
 
     fn parse_let(&mut self, span: Span) -> Result<Vec<Stmt>, String> {
         self.advance();
+        if self.peek_contextual("mut")
+            && matches!(
+                self.kind_at(self.pos + 1),
+                Some(TokenKind::Ident(_) | TokenKind::LParen)
+            )
+        {
+            return Err(self.syntax_error(
+                "WORD bindings are reassignable by default; write `let name = ...;` without `mut`",
+            ));
+        }
         let ownership = self.parameter_mode(true);
         if self.peek().kind == TokenKind::LParen || self.record_ahead() {
             return self.unpack_let(span, ownership);

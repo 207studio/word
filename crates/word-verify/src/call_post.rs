@@ -408,8 +408,13 @@ impl<'a> UnitCx<'_, 'a> {
         let mut ret_struct_field_ssas = BTreeMap::new();
         let mut result_fields = HashMap::new();
         match &callee_ret_ty {
-            Type::Array(elem, _) if crate::array_ssa::flat_element(elem) => {
-                let array = crate::quantified::cells(&ret_var);
+            Type::Array(elem, _) | Type::Slice(elem) if crate::array_ssa::flat_element(elem) => {
+                let array = if matches!(callee_ret_ty, Type::Slice(_)) {
+                    self.returned_slice_cells(sig, call.cx.args, st, 0)
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| crate::quantified::cells(&ret_var));
                 for name in ["ret", "v"] {
                     result_fields.insert(crate::quantified::cells(name), LinExpr::var(&array));
                 }
@@ -484,6 +489,41 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn infer_return(
+        &mut self,
+        call: &UserCall<'_>,
+        st: &mut VerifyState,
+        view: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        ret: &CallResult,
+    ) {
+        let sig = call.sig;
+        let Some(body) = crate::summary::returned_expression(sig) else {
+            return;
+        };
+        if sig.is_ghost
+            || sig.params.is_empty()
+            || sig.has_generics()
+            || sig.ret_refinement.is_some()
+            || sig.crate_name != call.cx.f.crate_name
+            || self.call_graph.is_recursive(call.callee_key)
+            || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
+            || self.proof_arithmetic(body, view, subst).is_none()
+        {
+            return;
+        }
+        let value = if sig.ret_ty == Type::Bool {
+            self.bool_meaning_of(body, view, subst)
+                .map(|meaning| self.fresh_bool(st, Some(meaning)))
+        } else {
+            self.expr_to_lin(body, view, subst)
+                .filter(|v| self.in_type_range(st, v, &sig.ret_ty))
+        };
+        if let Some(value) = value {
+            st.bind_value(&ret.ret_var, &value);
+        }
+    }
+
     pub(crate) fn assume_call_postconditions(
         &mut self,
         call: &UserCall<'_>,
@@ -524,6 +564,7 @@ impl<'a> UnitCx<'_, 'a> {
         callee_st_view.crate_name = sig.crate_name.clone();
         callee_st_view.ssa_map = Default::default();
         callee_st_view.var_types = sig_param_tys.into();
+        self.infer_return(call, st, &callee_st_view, &pre_call, ret);
         let readable = !is_projection
             || (sig.ret_ownership == Ownership::View
                 && sig.params.iter().all(|p| p.ownership != Ownership::Inout));

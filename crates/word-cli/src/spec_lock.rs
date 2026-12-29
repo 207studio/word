@@ -33,11 +33,20 @@ pub fn check_spec_lock(
     candidate_program: &ast::Program,
     candidate_file: &str,
 ) -> Result<Vec<Diagnostic>, String> {
+    check_baseline(baseline_path, candidate_program, candidate_file, false)
+}
+
+pub fn check_baseline(
+    baseline_path: &Path,
+    candidate_program: &ast::Program,
+    candidate_file: &str,
+    allow_safe_effects: bool,
+) -> Result<Vec<Diagnostic>, String> {
     Ok(compare(
         &read_baseline(baseline_path)?,
         candidate_program,
         candidate_file,
-        false,
+        allow_safe_effects,
     ))
 }
 
@@ -54,7 +63,7 @@ pub(super) fn check_repair(
     file: &str,
 ) -> Result<Vec<Diagnostic>, String> {
     if let Some(path) = lock {
-        let issues = compare(&read_baseline(path)?, candidate, file, true);
+        let issues = check_baseline(path, candidate, file, true)?;
         if !issues.is_empty() {
             return Ok(issues);
         }
@@ -216,7 +225,7 @@ impl Guard<'_> {
         remaining
     }
 
-    fn structure(&mut self, program: &ast::Program, a: &ast::StructDecl, b: &ast::StructDecl) {
+    fn structure(&mut self, program: &Baseline, a: &ast::StructDecl, b: &ast::StructDecl) {
         if a.is_opaque != b.is_opaque
             || a.is_pub != b.is_pub
             || a.type_params != b.type_params
@@ -264,7 +273,7 @@ impl Guard<'_> {
         }
     }
 
-    fn function(&mut self, old_prog: &ast::Program, old: &ast::FnDecl, new: &ast::FnDecl) {
+    fn function(&mut self, old_prog: &Baseline, old: &ast::FnDecl, new: &ast::FnDecl) {
         let name = &new.name;
         if !same_params(&old.params, &new.params)
             || old.type_params != new.type_params
@@ -276,11 +285,14 @@ impl Guard<'_> {
             || old.is_ghost != new.is_ghost
             || old.is_extern_c != new.is_extern_c
             || old.is_pub != new.is_pub
+            || old.method_of != new.method_of
+            || old.method_name != new.method_name
         {
             self.reject(name, new.span, "changed function signature".into());
             return;
         }
-        if old.is_proof() || old.is_extern_c {
+        let locked = old.is_proof() || old_prog.helpers.contains_key(name.as_str());
+        if locked || old.is_extern_c {
             if clause_set(&old.requires) != clause_set(&new.requires)
                 || clause_set(&old.ensures) != clause_set(&new.ensures)
                 || source(&old.decreases) != source(&new.decreases)
@@ -288,8 +300,8 @@ impl Guard<'_> {
             {
                 self.reject(name, new.span, "changed locked function contract".into());
             }
-            if old.is_proof() && body_source(old) != body_source(new) {
-                self.reject(name, new.span, "changed proof body".into());
+            if locked && body_source(old) != body_source(new) {
+                self.reject(name, new.span, "changed locked function body".into());
             }
             return;
         }
@@ -302,7 +314,7 @@ impl Guard<'_> {
             let text = goal.to_source();
             if let Some(i) = actual_ens.iter().position(|e| e == &text) {
                 actual_ens.swap_remove(i);
-            } else if !proves_implication(old_prog, old, &old.requires, &new.ensures, goal, true) {
+            } else if !proves_implication(old_prog, old, Some(&new.ensures), goal) {
                 self.reject(name, new.span, format!("removed `ens {text}`"));
             }
         }
@@ -314,7 +326,7 @@ impl Guard<'_> {
             let text = goal.to_source();
             if let Some(i) = base_req.iter().position(|e| e == &text) {
                 base_req.swap_remove(i);
-            } else if !proves_implication(old_prog, old, &old.requires, &[], goal, false) {
+            } else if !proves_implication(old_prog, old, None, goal) {
                 self.reject(name, new.span, format!("added `req {text}`"));
             }
         }
@@ -460,16 +472,15 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
 }
 
 fn proves_implication(
-    old_prog: &ast::Program,
+    old_prog: &Baseline,
     old_fn: &ast::FnDecl,
-    base_reqs: &[Expr],
-    extra_assumptions: &[Expr],
+    new_ensures: Option<&[Expr]>,
     goal: &Expr,
-    include_ret: bool,
 ) -> bool {
+    let include_ret = new_ensures.is_some();
     if !old_fn.type_params.is_empty()
-        || old_fn.ret_ownership != ast::Ownership::Copy
-        || (include_ret && old_fn.ret_ty == ast::Type::Unit)
+        || (include_ret
+            && (old_fn.ret_ownership != ast::Ownership::Copy || old_fn.ret_ty == ast::Type::Unit))
     {
         return false;
     }
@@ -518,21 +529,14 @@ fn proves_implication(
     } else {
         (ast::Type::Unit, Vec::new())
     };
-    let mut requires = Vec::with_capacity(base_reqs.len() + extra_assumptions.len());
-    for req in base_reqs {
-        if let Some(r) = rewrite_ret(req, None) {
-            requires.push(r);
-        }
-    }
-    for extra in extra_assumptions {
-        if let Some(r) = rewrite_ret(extra, include_ret.then_some(ret_var)) {
-            requires.push(r);
-        }
+    let mut requires = old_fn.requires.clone();
+    if let Some(ensures) = new_ensures {
+        requires.extend(ensures.iter().filter_map(|e| rewrite_ret(e, Some(ret_var))));
     }
     verify_implication(old_prog, params, ret_ty, body, requires, goal)
 }
 
-fn implies_invariant(program: &ast::Program, item: &ast::StructDecl, goal: &Expr) -> bool {
+fn implies_invariant(program: &Baseline, item: &ast::StructDecl, goal: &Expr) -> bool {
     if item.invariants.is_empty()
         || !item.type_params.is_empty()
         || rewrite_ret(goal, None).is_none()
@@ -565,7 +569,7 @@ fn implies_invariant(program: &ast::Program, item: &ast::StructDecl, goal: &Expr
 }
 
 fn verify_implication(
-    old_prog: &ast::Program,
+    baseline: &Baseline,
     params: Vec<ast::Param>,
     ret_ty: ast::Type,
     body: Vec<Stmt>,
@@ -595,25 +599,128 @@ fn verify_implication(
         method_name: None,
         span: goal.span,
     };
+    let old_prog = baseline.program;
+    let mut dependencies = Sites::default();
+    dependencies.signature(&check_fn);
+    let mut functions = dependencies
+        .reachable(&baseline.helpers)
+        .into_values()
+        .cloned()
+        .collect::<Vec<_>>();
+    functions.push(check_fn);
     let synth = ast::Program {
         consts: old_prog.consts.clone(),
         resources: old_prog.resources.clone(),
         structs: old_prog.structs.clone(),
         enums: old_prog.enums.clone(),
-        functions: vec![check_fn],
+        functions,
         ..ast::Program::default()
     };
     let report = word_verify::Verifier::new(&synth).verify_uncached();
     report.diagnostics.is_empty()
 }
 
+struct Baseline<'a> {
+    program: &'a ast::Program,
+    helpers: BTreeMap<&'a str, &'a ast::FnDecl>,
+}
+
+impl<'a> Baseline<'a> {
+    fn new(program: &'a ast::Program, sites: &BTreeMap<String, Sites<'a>>) -> Self {
+        let mut roots = Sites::default();
+        let mut functions = BTreeMap::new();
+        for f in &program.functions {
+            functions.insert(f.name.as_str(), f);
+            roots.signature(f);
+            if f.is_proof() {
+                roots.body(&f.body);
+            }
+        }
+        for f in &program.extern_fns {
+            roots.params(&f.params);
+            roots.exprs(f.requires.iter().chain(&f.ensures));
+        }
+        for m in program.ifaces.iter().flat_map(|i| &i.methods) {
+            roots.params(&m.params);
+            roots.exprs(
+                m.requires
+                    .iter()
+                    .chain(&m.ensures)
+                    .chain(&m.ret_refinement)
+                    .chain(&m.decreases),
+            );
+        }
+        for item in &program.structs {
+            roots.exprs(item.field_ranges.iter().flatten().chain(&item.invariants));
+            roots.exprs(item.models.iter().map(|m| &m.expr));
+        }
+        roots.exprs(
+            program
+                .type_aliases
+                .iter()
+                .filter_map(|t| t.refinement.as_ref()),
+        );
+        for s in sites.values() {
+            roots.exprs(s.local_contracts.iter().copied());
+        }
+        Self {
+            program,
+            helpers: roots.reachable(&functions),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Sites<'a> {
     markers: BTreeMap<String, Vec<Span>>,
     loops: Vec<(Span, &'a [Expr], bool)>,
+    local_contracts: Vec<&'a Expr>,
+    calls: Vec<&'a str>,
+    methods: Vec<&'a str>,
 }
 
 impl<'a> Sites<'a> {
+    fn params(&mut self, params: &'a [ast::Param]) {
+        self.exprs(params.iter().filter_map(|p| p.refinement.as_ref()));
+    }
+
+    fn signature(&mut self, f: &'a ast::FnDecl) {
+        self.params(&f.params);
+        self.exprs(
+            f.requires
+                .iter()
+                .chain(&f.ensures)
+                .chain(&f.ret_refinement)
+                .chain(&f.decreases),
+        );
+    }
+
+    fn reachable(
+        mut self,
+        functions: &BTreeMap<&'a str, &'a ast::FnDecl>,
+    ) -> BTreeMap<&'a str, &'a ast::FnDecl> {
+        let mut found = BTreeMap::new();
+        while !self.calls.is_empty() || !self.methods.is_empty() {
+            for method in self.methods.drain(..) {
+                self.calls.extend(
+                    functions
+                        .values()
+                        .filter(|f| f.method_name.as_deref() == Some(method))
+                        .map(|f| f.name.as_str()),
+                );
+            }
+            while let Some(name) = self.calls.pop() {
+                if let Some(&f) = functions.get(name) {
+                    if found.insert(name, f).is_none() {
+                        self.signature(f);
+                        self.body(&f.body);
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn marker(&mut self, marker: &str, span: Span) {
         if matches!(
             marker,
@@ -631,6 +738,11 @@ impl<'a> Sites<'a> {
 
     fn body(&mut self, body: &'a [Stmt]) {
         for stmt in body {
+            if let StmtKind::Let { refinement, .. } | StmtKind::LetMatch { refinement, .. } =
+                &stmt.kind
+            {
+                self.local_contracts.extend(refinement);
+            }
             match &stmt.kind {
                 StmtKind::While {
                     invariants,
@@ -639,6 +751,8 @@ impl<'a> Sites<'a> {
                 } => {
                     self.loops
                         .push((stmt.span, invariants, decreases.is_some()));
+                    self.local_contracts
+                        .extend(invariants.iter().chain(decreases));
                     self.exprs(invariants.iter().chain(decreases));
                 }
                 StmtKind::GhostLet { value, .. } => self.expr(value),
@@ -664,13 +778,20 @@ impl<'a> Sites<'a> {
         use ExprKind::*;
         match &e.kind {
             Call { callee, args, .. } => {
+                self.calls.push(callee);
                 self.marker(callee, e.span);
                 for effect in word_cap::intrinsic_required_effects(callee) {
                     self.marker(effect, e.span);
                 }
                 self.exprs(args);
             }
-            MethodCall { receiver, args, .. } => {
+            MethodCall {
+                receiver,
+                method,
+                args,
+                ..
+            } => {
+                self.methods.push(method);
                 self.expr(receiver);
                 self.exprs(args);
             }
@@ -767,6 +888,8 @@ fn compare(
     file: &str,
     allow_safe_effects: bool,
 ) -> Vec<Diagnostic> {
+    let old_sites = sites(old);
+    let baseline = Baseline::new(old, &old_sites);
     let mut guard = Guard {
         file,
         allow_safe_effects,
@@ -802,7 +925,7 @@ fn compare(
         &old.structs,
         &new.structs,
         |s| (&s.name, s.span),
-        |g, a, b| g.structure(old, a, b),
+        |g, a, b| g.structure(&baseline, a, b),
     );
     guard.declarations(
         "enum",
@@ -859,7 +982,7 @@ fn compare(
         &old.functions,
         &new.functions,
         |f| (&f.name, f.span),
-        |g, a, b| g.function(old, a, b),
+        |g, a, b| g.function(&baseline, a, b),
     );
     for f in added.values() {
         if f.is_extern_c {
@@ -868,9 +991,8 @@ fn compare(
             guard.effects(f, &[]);
         }
     }
-    let old = sites(old);
     for (name, next) in sites(new) {
-        let previous = old.get(&name);
+        let previous = old_sites.get(&name);
         for (marker, spans) in next.markers {
             let count = previous
                 .and_then(|s| s.markers.get(&marker))

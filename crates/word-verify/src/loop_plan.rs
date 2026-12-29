@@ -73,6 +73,8 @@ impl Discovery {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
+    pub(crate) entry: crate::shared::Shared<HashMap<String, String>>,
+    pub(crate) return_step: Option<(String, i128)>,
     pub(crate) header: crate::shared::Shared<HashMap<String, String>>,
     pub(crate) ranges: Vec<String>,
     pub(crate) measure: Option<(Expr, LinExpr)>,

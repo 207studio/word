@@ -40,6 +40,37 @@ impl<'a> UnitCx<'_, 'a> {
         {
             return ExprInfo::with_lin(LinExpr::constant(value), ty);
         }
+        if let (Some(op), Some(a), Some(b)) = (
+            crate::numeric::wrapping_op(callee),
+            &arg_lins[0],
+            &arg_lins[1],
+        ) {
+            let exact = match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => constant(0)
+                    .and_then(|k| b.checked_scale(k))
+                    .or_else(|| constant(1).and_then(|k| a.checked_scale(k)))
+                    .or_else(|| {
+                        if !Self::bounded_product(st, &ty, a, b) {
+                            return None;
+                        }
+                        self.contract_product(st, &ty, a, b);
+                        crate::nonlinear::find_product(st, a, b).map(LinExpr::var)
+                    }),
+                _ => None,
+            };
+            if let Some(value) = exact.filter(|v| self.in_type_range(st, v, &ty)) {
+                return ExprInfo::with_lin(value, ty);
+            }
+            let operands = vec![a.clone(), b.clone()];
+            if let Some(value) = self.find_op(st, op, &ty, &operands) {
+                return ExprInfo::with_lin(value, ty);
+            }
+            let value = LinExpr::var(self.fresh_op(st, "wrap", &ty, None));
+            self.record_op(st, op, &ty, operands, &value);
+            return ExprInfo::with_lin(value, ty);
+        }
         let r = st.fresh(match callee {
             "min" => "min",
             "max" => "max",

@@ -7,11 +7,16 @@ See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
 
 Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects
 in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes.
+Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
+
+The pure built-in `slice.from_array(arr, off, len)` returns a `Slice<T>` over an `[T; N]` array.
+Use nonnegative offsets and lengths with `off + len <= N`. The third argument counts elements.
 
 ### `use std_core::*;`
 
 - `Option<T>` has `Option::Some(x)` and `Option::None`. `Result<T, E>` has `Result::Ok(x)` and `Result::Err(e)`.
 - `fn checked_add_i64(a: i64, b: i64) -> Option<i64>` and `fn min_i64(a: i64, b: i64) -> i64` are pure.
+- `fn parse_i64(view s: Slice<u8>) -> Option<i64>` is pure. For a `String`, call `parse_i64(s.as_slice())` with `eff { mem }`.
 - Use `let x = r?;` to propagate an error or missing value from a compatible function.
 - A comparator returns `Ordering::Less`, `Ordering::Equal` or `Ordering::Greater`. Returning `i64` fails.
 
@@ -28,11 +33,16 @@ Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("
 | Vec | `fn len(view self) -> i64` | pure |
 | Vec | `fn push(inout self, own x: T)` | mem |
 | Vec | `fn get(view self, i: i64{0..self.len}) -> T` | mem |
+| Vec | `fn at(view self, i: i64{0..self.len}) -> view T` | mem |
+| Vec | `fn fold<A, F: Fn(own A, view T) -> A eff { mem }>(view self, own seed: A, f: F) -> A` | mem |
 | Vec | `fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)` | mem |
 | HashMap | `fn insert(inout self, own k: K, own val: V) -> Option<V>` | mem |
 | HashMap | `fn get(view self, view k: K) -> Option<V>` | mem |
+| `HashMap<String, i64>` | `fn add_str(inout self, view key: Slice<u8>, delta: i64)` | mem |
 | String | `fn push_str(inout self, view data: Slice<u8>)` | mem |
 | String | `fn as_slice(view self) -> Slice<u8>` | mem |
+| String | `fn split(view self, view delimiter: Slice<u8>) -> Result<Vec<String>, i64>` | mem |
+| String | `fn trim(view self) -> Result<String, i64>` | mem |
 
 For `Vec::sort_by`, call `xs.sort_by(compare);`. Use `xs.len()` in code and `xs.len` in contracts.
 For `String::as_slice()`, keep the owner alive while using the slice.
@@ -53,6 +63,17 @@ Write text with `write_all("out.txt", s.as_slice())`. The slice conversion needs
 ## Standalone examples without std
 
 Save each block separately. Use `wordc verify demo.word` and `wordc run --interp demo.word`.
+
+**Borrow two elements starting at index 1**
+
+```word
+fn main() -> i64 {
+    let xs: [i64; 3] = [7, 11, 13];
+    let tail = slice.from_array(xs, 1, 2);
+    if tail[0] != 11 || tail[1] != 13 { ret 1; }
+    ret 0;
+}
+```
 
 **Interface, implementation and generic bound**
 

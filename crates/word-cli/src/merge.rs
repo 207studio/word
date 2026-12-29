@@ -131,6 +131,7 @@ pub fn run_parallel_op(
     a_p: &str,
     b_p: &str,
     merge_out: Option<&str>,
+    allow_contract_weakening: bool,
     agent_fmt: bool,
 ) {
     let t0 = Instant::now();
@@ -209,8 +210,9 @@ pub fn run_parallel_op(
             .map(|d| d.function)
             .collect();
         for name in &all_fns {
-            if hashes.get(name) != base_c.get(name) {
-                contracts.record(agent, name, weakened.contains(name));
+            let rejected = weakened.contains(name);
+            if rejected || hashes.get(name) != base_c.get(name) {
+                contracts.record(agent, name, rejected);
             }
         }
         let decls = declarations(src);
@@ -246,6 +248,16 @@ pub fn run_parallel_op(
 
     let mut merged_trust: Option<Trust> = None;
     if let Some(out_file) = merge_out {
+        if !allow_contract_weakening && !contracts.weakened.is_empty() {
+            if agent_fmt {
+                println!(
+                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, {contract_fields}}}"#
+                );
+            } else {
+                eprintln!("[E_SPEC_WEAKENED] merge would weaken contracts. Use --allow-contract-weakening to permit this change | {contract_fields}");
+            }
+            process::exit(1);
+        }
         if !conflicts.is_empty() {
             let msg = format!(
                 "concurrent edits conflict on declarations: {}",

@@ -105,6 +105,30 @@ impl crate::UnitCx<'_, '_> {
         Some(name)
     }
 
+    pub(crate) fn suggest_method(
+        &self,
+        f: &word_ast::FnDecl,
+        ty: Option<&word_ast::Type>,
+        name: &str,
+    ) -> String {
+        let methods = self.program.functions.iter().filter_map(|decl| {
+            let ty = ty?;
+            let owner = decl.method_of.as_deref()?;
+            let short = decl.method_name.as_deref()?;
+            if decl.is_proof() || (decl.crate_name != f.crate_name && !decl.is_pub) {
+                return None;
+            }
+            let matches = owner == ty.display()
+                || matches!(ty, word_ast::Type::Generic {name, ..} if name == owner);
+            matches.then_some(short)
+        });
+        suggest(
+            "check the receiver type and method spelling".into(),
+            name,
+            methods,
+        )
+    }
+
     pub(crate) fn suggest_function(&self, f: &word_ast::FnDecl, name: &str) -> String {
         let functions = self
             .program

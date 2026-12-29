@@ -3,7 +3,7 @@ use crate::cap::fn_canonical_key;
 use crate::smt_bridge::Obligation;
 use crate::state::{ExprInfo, ResourceStatus, VerifyState};
 use crate::UnitCx;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
@@ -381,6 +381,7 @@ impl<'a> UnitCx<'_, 'a> {
             if f.ensures.is_empty() {
                 continue;
             }
+            let inputs = st.clone();
             let saved_entry = std::mem::take(&mut self.entry_ssa);
             self.entry_ssa = st
                 .ssa_map
@@ -440,21 +441,102 @@ impl<'a> UnitCx<'_, 'a> {
                     st.path_conds.push(form);
                 }
             }
-            if self.inconsistent_entry(f, &st) {
+            if self.inconsistent_entry(f, &st) || !self.extern_bounds_hold(f, &inputs, &st) {
                 self.emit_fn_diag(
                     f,
                     "E_EXTERN_ENS_UNSAT",
                     &f.span,
                     format!(
-                        "unsatisfiable postcondition in extern \"C\" fn '{}': `req` and `ens` are contradictory",
+                        "unsatisfiable postcondition in extern \"C\" fn '{}': some permitted inputs have no valid result",
                         f.name
                     ),
-                    Some("extern `req && ens` must be satisfiable".to_string()),
+                    Some("every input satisfying `req` must admit a result satisfying `ens`".to_string()),
                     "fix contradictory `ens` clauses on the `extern \"C\"` declaration".to_string(),
                 );
             }
             self.entry_ssa = saved_entry;
         }
+    }
+
+    fn extern_bounds_hold(&self, f: &FnDecl, inputs: &VerifyState, post: &VerifyState) -> bool {
+        let outputs: BTreeSet<_> = post
+            .ssa_map
+            .iter()
+            .filter(|(path, name)| inputs.ssa_map.get(*path) != Some(*name))
+            .map(|(_, name)| name.clone())
+            .collect();
+        let mut pending: Vec<_> = post
+            .path_conds
+            .iter()
+            .skip(inputs.path_conds.len())
+            .collect();
+        let mut inequalities = Vec::new();
+        while let Some(clause) = pending.pop() {
+            match clause {
+                Formula::And(parts) => pending.extend(parts),
+                _ if clause.vars().is_disjoint(&outputs) => {
+                    if self.prove(&inputs.path_conds, clause).is_err() {
+                        return false;
+                    }
+                }
+                Formula::Or(parts) => {
+                    let mut guarded = inputs.clone();
+                    for part in parts.iter().filter(|p| p.vars().is_disjoint(&outputs)) {
+                        guarded.path_conds.push(Formula::negation(part.clone()));
+                    }
+                    if guarded.path_conds.len() > inputs.path_conds.len()
+                        && !self.inconsistent_entry(f, &guarded)
+                    {
+                        guarded.path_conds.extend(
+                            post.path_conds
+                                .iter()
+                                .skip(inputs.path_conds.len())
+                                .cloned(),
+                        );
+                        if self.inconsistent_entry(f, &guarded) {
+                            return false;
+                        }
+                    }
+                }
+                Formula::Le(expr) => inequalities.push(expr.clone()),
+                _ => {}
+            }
+        }
+        for name in outputs {
+            let mut lower = Vec::new();
+            let mut upper = Vec::new();
+            inequalities.retain(|expr| {
+                let Some(&scale) = expr.coeffs.get(&name) else {
+                    return true;
+                };
+                if scale < 0 {
+                    lower.push((expr.clone(), scale));
+                } else {
+                    upper.push((expr.clone(), scale));
+                }
+                false
+            });
+            for (lo, a) in lower {
+                for (hi, b) in &upper {
+                    let Some(projected) = lo
+                        .checked_scale(*b)
+                        .and_then(|lhs| lhs.checked_sub(&hi.checked_scale(a)?))
+                    else {
+                        return false;
+                    };
+                    if projected.coeffs.is_empty() {
+                        if projected.constant > 0 {
+                            return false;
+                        }
+                    } else if !inequalities.contains(&projected) {
+                        inequalities.push(projected);
+                    }
+                }
+            }
+        }
+        inequalities
+            .into_iter()
+            .all(|e| self.prove(&inputs.path_conds, &Formula::Le(e)).is_ok())
     }
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {

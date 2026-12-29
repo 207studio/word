@@ -5,14 +5,17 @@ use word_pkg::PkgError;
 use word_verify::Diagnostic;
 
 pub fn diagnostic_code<'a>(code: &'a str, message: &str) -> &'a str {
-    if matches!(code, "E_PARSE" | "E_PARSE_ERROR")
-        && message
-            .split_once(": ")
-            .is_some_and(|(_, text)| text.starts_with("E_DUPLICATE_DEC: "))
-    {
-        "E_DUPLICATE_DEC"
-    } else {
-        code
+    if !matches!(code, "E_PARSE" | "E_PARSE_ERROR") {
+        return code;
+    }
+    let detail = message
+        .strip_prefix("line ")
+        .and_then(|s| s.split_once(": "))
+        .map_or(message, |(_, text)| text);
+    match detail.split_once(": ") {
+        Some(("E_DUPLICATE_DEC", _)) => "E_DUPLICATE_DEC",
+        Some(("E_NON_EXHAUSTIVE_MATCH", _)) => "E_NON_EXHAUSTIVE_MATCH",
+        _ => code,
     }
 }
 
@@ -160,6 +163,20 @@ fn mapped_edits(file: Option<&str>, edits: &[EditCandidate]) -> String {
     edits_json(&mapped)
 }
 
+fn diagnostic_hint(d: &Diagnostic) -> &str {
+    if d.code == "E_UNKNOWN_FN" {
+        if let Some(hint) = d
+            .message
+            .strip_prefix("undefined function '")
+            .and_then(|name| name.strip_suffix('\''))
+            .and_then(word_pkg::resolve::collection_constructor_hint)
+        {
+            return hint;
+        }
+    }
+    d.hint()
+}
+
 pub fn diag_to_json(d: &Diagnostic) -> String {
     let ce = match &d.counterexample {
         Some(map) => {
@@ -193,7 +210,7 @@ pub fn diag_to_json(d: &Diagnostic) -> String {
         ce,
         json_str_array(d.known.iter().map(String::as_str)),
         json_opt_str(d.missing.as_deref()),
-        nonempty(d.hint()),
+        nonempty(diagnostic_hint(d)),
         mapped_edits(Some(&d.file), &d.edits),
     )
 }
@@ -386,7 +403,7 @@ pub fn emit_human_diag(d: &Diagnostic) {
             eprintln!("    witness  : {{ {} }}", parts.join(", "));
         }
     }
-    let hint = d.hint();
+    let hint = diagnostic_hint(d);
     if !hint.is_empty() {
         eprintln!("    fix hint : {}", hint);
     }

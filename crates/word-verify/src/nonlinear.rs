@@ -269,7 +269,13 @@ impl<'a> UnitCx<'_, 'a> {
         tv
     }
 
-    fn contract_product(&self, st: &mut VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
+    pub(crate) fn contract_product(
+        &self,
+        st: &mut VerifyState,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+    ) -> bool {
         if let Some(tmp) = find_product(st, a, b).cloned() {
             let mut changed = false;
             for (x, y, other) in st.mul_terms.clone().into_inner() {
@@ -296,7 +302,7 @@ impl<'a> UnitCx<'_, 'a> {
         true
     }
 
-    fn bounded_product(st: &VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
+    pub(crate) fn bounded_product(st: &VerifyState, ty: &Type, a: &LinExpr, b: &LinExpr) -> bool {
         let (lo, hi) = bounds_of(ty);
         let within = |(min, max): &(i128, i128)| *min >= lo && *max <= hi;
         extract_lin_bounds(&st.path_conds, a)

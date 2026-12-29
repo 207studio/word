@@ -186,7 +186,7 @@ impl<'a> UnitCx<'_, 'a> {
         ty: &Type,
         operands: &[LinExpr],
     ) -> Option<LinExpr> {
-        let typed = matches!(op, BinOp::Shl | BinOp::Shr | BinOp::Div | BinOp::Mod);
+        let typed = !matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
         st.op_terms
             .iter()
             .find(|t| t.op == op && (!typed || t.ty == *ty) && t.operands == operands)
@@ -325,7 +325,7 @@ impl<'a> UnitCx<'_, 'a> {
                         rhs,
                         ty: ty.clone(),
                     });
-                self.fresh_op(st, "bit", ty, term)
+                self.fresh_op(st, "bit", ty, term.filter(|_| op != BinOp::Shl))
             }
         };
         let tv = LinExpr::var(&name);

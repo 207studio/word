@@ -6,6 +6,25 @@ use word_ast::ast::*;
 
 pub(crate) type PayloadBounds = BTreeMap<i64, (i128, i128)>;
 
+pub(crate) fn returned_expression(f: &FnDecl) -> Option<&Expr> {
+    let [Stmt {
+        kind: StmtKind::Return(expr),
+        ..
+    }] = f.body.as_slice()
+    else {
+        return None;
+    };
+    (!f.is_lemma
+        && !f.is_extern_c
+        && f.effects.is_empty()
+        && f.ensures.is_empty()
+        && f.ret_ownership == Ownership::Copy
+        && f.params
+            .iter()
+            .all(|p| matches!(p.ownership, Ownership::Copy | Ownership::View)))
+    .then_some(expr)
+}
+
 fn fixed_range(refinement: Option<&Expr>) -> Option<(i128, i128)> {
     let range = refinement?.range_spec()?;
     let lo = range.lower.pattern_integer()?;

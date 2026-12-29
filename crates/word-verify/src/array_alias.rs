@@ -379,6 +379,22 @@ impl<'a> UnitCx<'_, 'a> {
         while let Some(item) = stack.pop() {
             match item {
                 Item::Stmt(s) => scan.stmt(s, &mut stack),
+                Item::Expr(
+                    Expr {
+                        kind: ExprKind::Call { callee, args, .. },
+                        ..
+                    },
+                    mode,
+                ) if callee == "slice.from_array"
+                    && (mode == Mode::Read
+                        || args.first().and_then(place_root_var).is_some_and(|name| {
+                            f.params
+                                .iter()
+                                .any(|p| p.name == name && p.ownership == Ownership::View)
+                        })) =>
+                {
+                    stack.extend(args.iter().map(|arg| Item::Expr(arg, Mode::Read)));
+                }
                 Item::Expr(e, _) if matches!(e.kind, ExprKind::Call { .. }) => {
                     self.scan_call(f, table, e, &mut scan, &mut stack)
                 }
@@ -566,6 +582,11 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             self.bind_argument_cells(st, param, arg, subst);
+            if matches!(param.ty, Type::Slice(_)) {
+                if let Some(id) = info.struct_field_ssas.get("$cells") {
+                    subst.insert(cells(&param.name), LinExpr::var(id));
+                }
+            }
             if matches!(&param.ty,Type::Slice(t) if **t==Type::U8) {
                 if let Some(id) = self.byte_cells(arg) {
                     subst.insert(cells(&param.name), LinExpr::var(id));

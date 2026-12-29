@@ -381,7 +381,15 @@ impl Parser {
         res
     }
 
+    pub(super) fn check_borrow_syntax(&mut self) -> Result<(), String> {
+        if self.peek().kind == TokenKind::Amp {
+            return Err(self.syntax_error("use `inout T` (mutable borrow) or `view T` (read-only borrow) instead of `&mut`/`&`"));
+        }
+        Ok(())
+    }
+
     fn parse_type_with_refinement_inner(&mut self) -> Result<(Type, Option<Expr>), String> {
+        self.check_borrow_syntax()?;
         let (ty, alias_ref) = match self.peek().kind.clone() {
             TokenKind::Fn => {
                 self.advance();

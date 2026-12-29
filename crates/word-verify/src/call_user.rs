@@ -317,6 +317,10 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
+        let before_post = (!sig.ensures.is_empty()
+            && (sig.is_extern_c
+                || matches!(call.cx.target, crate::hir_view::Callee::Direct(id) if self.view.program.extern_by_def(*id).is_some()))
+            && !self.inconsistent_entry(f, st)).then(|| st.clone());
         self.assume_call_postconditions(
             call,
             st,
@@ -328,6 +332,14 @@ impl<'a> UnitCx<'_, 'a> {
                 is_projection,
             },
         );
+        if let Some(previous) = before_post.filter(|_| self.inconsistent_entry(f, st)) {
+            *st = previous;
+            self.emit_fn_diag(
+                f, "E_EXTERN_ENS_UNSAT", &expr.span,
+                format!("extern postcondition is contradictory at this call site for `{callee}`"),
+                None, "check the arguments and relax contradictory `ens` clauses on the extern declaration".into(),
+            );
+        }
         for (source, update) in writebacks {
             self.commit_slot(st, source, update);
         }

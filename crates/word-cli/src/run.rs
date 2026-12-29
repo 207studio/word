@@ -6,7 +6,8 @@ use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
 
 use crate::json::{diag_to_json, emit_error, emit_human_diag, emit_pkg_error, wants_agent_format};
 use crate::link::{
-    host_target, link_object, linked_target_program, take_std_flag, LinkError, TempDir, LINK_HINT,
+    host_target, link_object_with_flags, linked_target_program, take_link_flags, take_std_flag,
+    LinkError, TempDir, LINK_HINT,
 };
 use crate::load;
 use crate::pipeline::CheckedUnit;
@@ -106,6 +107,7 @@ pub fn cmd_ws_run(args: &[String]) {
     let program_args = rest.get(1..).unwrap_or_default();
     let agent_fmt = wants_agent_format(own, false);
     let (own, std_dir) = take_std_flag(own);
+    let (own, cli_link_flags) = take_link_flags(&own);
 
     let mut dir: Option<&str> = None;
     let mut crate_filter: Option<&str> = None;
@@ -260,9 +262,18 @@ pub fn cmd_ws_run(args: &[String]) {
             crate::link::reject_link(&diagnostics, agent_fmt, &proof)
         }
     };
-    let bytes = match lower_unit(&unit, word_ir_lower::OptLevel::Release)
-        .and_then(|(module, _)| compile_module_bytes(&unit, &module))
-    {
+    let link_flags = cli_link_flags.for_binary(&ws, &bin);
+    let (module, _) = match lower_unit(&unit, word_ir_lower::OptLevel::Release) {
+        Ok(m) => m,
+        Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),
+    };
+    let link_native = target == "macos-arm64"
+        || (target == "linux-x64" && (!module.externs.is_empty() || !link_flags.is_empty()));
+    let bytes = match if link_native && target == "linux-x64" {
+        word_codegen::x64::CodegenX64::compile_ir_to_elf_object_bytes(&module)
+    } else {
+        compile_module_bytes(&unit, &module)
+    } {
         Ok(b) => b,
         Err(e) => fail(agent_fmt, "E_CODEGEN", &e, None, 4),
     };
@@ -270,9 +281,9 @@ pub fn cmd_ws_run(args: &[String]) {
         Ok(d) => d,
         Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
     };
-    let apple = target == "macos-arm64";
     let file_name = match target {
         "macos-arm64" => "prog.o",
+        "linux-x64" if link_native => "prog.o",
         "windows-x64" => "prog.exe",
         _ => "prog",
     };
@@ -281,9 +292,9 @@ pub fn cmd_ws_run(args: &[String]) {
         Ok(p) => p,
         Err(e) => fail(agent_fmt, "E_IO", &e, None, 4),
     };
-    if apple {
+    if link_native {
         let linked = temp.path.join("prog");
-        if let Err(e) = link_object(&exe, &linked) {
+        if let Err(e) = link_object_with_flags(&exe, &linked, &link_flags) {
             drop(temp);
             fail(agent_fmt, "E_LINK", &e, Some(LINK_HINT), 4);
         }

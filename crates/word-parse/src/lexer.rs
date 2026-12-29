@@ -353,6 +353,12 @@ fn lex(src: &str, start: Span, mut range: impl FnMut(ByteRange)) -> Result<Vec<T
             edits: Vec::new(),
         };
         let invalid = |end, detail: &str| error(span, token_start, end, detail);
+        if ch == '/' && bytes.get(i + 1) == Some(&b'*') {
+            return Err(invalid(
+                i + 2,
+                "WORD uses `//` line comments; `/* ... */` block comments are not supported",
+            ));
+        }
         let unexpected = |start: usize, line, col, detail: &str| {
             let end = start + src[start..].chars().next().map_or(0, char::len_utf8);
             error(Span::with_file(file_id, line, col), start, end, detail)

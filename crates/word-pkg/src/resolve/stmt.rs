@@ -239,7 +239,14 @@ impl<'a> ResolveCtx<'a> {
                     "use `crate_name::fn_name(...)`",
                 ));
             }
-            let target_crate = self.resolve_target_crate(crate_part, span)?;
+            let target_crate =
+                self.resolve_target_crate(crate_part, span)
+                    .map_err(|mut error| {
+                        if let Some(hint) = collection_constructor_hint(callee) {
+                            error.fix_hint = Some(hint.into());
+                        }
+                        error
+                    })?;
             if target_crate == self.spec.name {
                 if self.local.fns.contains_key(fn_name) {
                     *callee = self.local.symbol_name(self.spec, fn_name);
@@ -540,9 +547,36 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-fn suggest_symbol<'a>(base: &str, name: &str, choices: impl Iterator<Item = &'a str>) -> String {
+pub fn collection_constructor_hint(callee: &str) -> Option<&'static str> {
+    let name = callee.strip_prefix("std_collections__").unwrap_or(callee);
+    matches!(name, "Vec::new" | "HashMap::new" | "String::new").then_some(
+        "use `vec_new::<T>()`, `map_new::<K, V>()`, or `string_new()` to construct standard collections",
+    )
+}
+
+pub fn method_hint(program: &word_ast::Program, owner: &str, message: &str) -> Option<String> {
+    let (_, reason) = message.split_once(": ")?;
+    let (method, receiver) = reason
+        .strip_prefix("no method `")?
+        .strip_suffix('`')?
+        .split_once("` found for receiver of type `")?;
+    let base = receiver.split_once('<').map_or(receiver, |(name, _)| name);
+    let visible = program.functions.iter().filter_map(|f| {
+        let target = f.method_of.as_deref()?;
+        if (target == base || target == receiver)
+            && (f.is_pub || f.crate_name == owner || f.crate_name.is_empty())
+        {
+            f.method_name.as_deref()
+        } else {
+            None
+        }
+    });
+    closest_symbol(method, visible).map(|best| format!("did you mean `{best}`?"))
+}
+
+fn closest_symbol<'a>(name: &str, choices: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let query = name.to_ascii_lowercase();
-    let best = choices
+    choices
         .filter(|&s| s != name && !s.contains("__"))
         .filter_map(|s| {
             let candidate = s.to_ascii_lowercase();
@@ -552,9 +586,13 @@ fn suggest_symbol<'a>(base: &str, name: &str, choices: impl Iterator<Item = &'a 
                     && (query.contains(&candidate) || candidate.contains(&query))))
             .then_some((cost, query.len().abs_diff(candidate.len()), s))
         })
-        .min();
-    match best {
-        Some((_, _, best)) => format!("{base}; did you mean `{best}`?"),
+        .min()
+        .map(|(_, _, best)| best)
+}
+
+fn suggest_symbol<'a>(base: &str, name: &str, choices: impl Iterator<Item = &'a str>) -> String {
+    match closest_symbol(name, choices) {
+        Some(best) => format!("{base}; did you mean `{best}`?"),
         None => base.to_string(),
     }
 }

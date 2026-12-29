@@ -124,7 +124,7 @@ pub(crate) struct Obligation<'a> {
 }
 
 const UNCONFIRMED_REASON: &str =
-    "the solver's candidate model could not be confirmed as a violation under exact evaluation; theory over-approximation";
+    "the proposed inputs could not be confirmed as a violation when replayed";
 
 const UNCONFIRMED_HINT: &str =
     "unproven, not refuted: the condition may be valid, so check it before changing code; \
@@ -269,6 +269,67 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn replay_fixed_width(&self, st: &VerifyState, candidate: Candidate<'_>) -> WitnessClass {
+        let ops: Vec<_> = st
+            .op_terms
+            .iter()
+            .filter(|t| matches!(t.op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl))
+            .collect();
+        let theory = self.theory.borrow();
+        if ops.is_empty() {
+            return replay_with_theory(candidate, &theory);
+        }
+        let attempt = |mut model: Model| {
+            let mut terms = candidate.terms.clone();
+            let mut guards = candidate.guards.to_vec();
+            for term in &ops {
+                let ([a, b], Some(name)) = (term.operands.as_slice(), single_var(&term.value))
+                else {
+                    return None;
+                };
+                let x = a.checked_eval(&model)?;
+                let y = b.checked_eval(&model)?;
+                let result = crate::numeric::fixed_width(term.op, x, y, &term.ty)?;
+                guards.push(Formula::eq(a.clone(), LinExpr::constant(x)));
+                guards.push(Formula::eq(b.clone(), LinExpr::constant(y)));
+                terms.define(
+                    name,
+                    crate::confirm::Term::Linear(LinExpr::constant(result)),
+                );
+                model.insert(name.into(), result);
+            }
+            Some(replay_with_theory(
+                Candidate {
+                    terms: &terms,
+                    guards: &guards,
+                    model: &model,
+                    ..candidate
+                },
+                &theory,
+            ))
+        };
+        let first = attempt(candidate.model.clone()).unwrap_or(WitnessClass::Unconfirmed);
+        if first != WitnessClass::Unconfirmed {
+            return first;
+        }
+        for p in candidate.params.iter().filter(|p| {
+            ops.iter()
+                .any(|t| t.operands.iter().any(|v| v.coeffs.contains_key(&p.name)))
+        }) {
+            let Some((lo, hi)) = p.ty.int_bounds() else {
+                continue;
+            };
+            for value in [hi, lo, 0, 1] {
+                let mut model = candidate.model.clone();
+                model.insert(p.name.clone(), value);
+                if let Some(real @ WitnessClass::Real(_)) = attempt(model) {
+                    return real;
+                }
+            }
+        }
+        first
+    }
+
     fn classify_model(
         &self,
         f: &FnDecl,
@@ -286,10 +347,42 @@ impl<'a> UnitCx<'_, 'a> {
             guards: &st.witness_guards,
             goal,
         };
+        if !self.unmodeled_assumption
+            && !st.active_loop_invs.is_empty()
+            && goal.vars().is_empty()
+            && goal.eval(&Model::new()) == Some(false)
+        {
+            let mut initial = terms.clone();
+            let mut guards = candidate.guards.to_vec();
+            for frame in st.active_loop_invs.iter() {
+                for (key, header) in frame.header.iter() {
+                    if let Some(entry) = frame.entry.get(key).filter(|entry| *entry != header) {
+                        let mut value = LinExpr::var(entry);
+                        if let Some((_, at)) =
+                            frame.return_step.as_ref().filter(|(name, _)| name == key)
+                        {
+                            guards.push(Formula::le(value, LinExpr::constant(*at)));
+                            value = LinExpr::constant(*at);
+                        }
+                        initial.define(header, crate::confirm::Term::Linear(value));
+                    }
+                }
+            }
+            if let WitnessClass::Real(model) = self.replay_fixed_width(
+                st,
+                Candidate {
+                    terms: &initial,
+                    guards: &guards,
+                    ..candidate
+                },
+            ) {
+                return (crate::DiagCause::RealCounterexample, Some(model));
+            }
+        }
         let witness = if self.unmodeled_assumption {
             WitnessClass::Unconfirmed
         } else {
-            replay_with_theory(candidate, &self.theory.borrow())
+            self.replay_fixed_width(st, candidate)
         };
         match witness {
             WitnessClass::Loop(model) => {
@@ -425,6 +518,15 @@ impl<'a> UnitCx<'_, 'a> {
             }
             Err(ProveErr::Counterexample(raw_model)) => {
                 let (mut cause, mut model) = self.classify_model(f, st, goal, raw_model);
+                if code == "E_PRECOND_FAIL"
+                    && model.is_none()
+                    && matches!(binding, Some(WitnessBinding::Arguments(call)) if call.cx.arg_lins.iter().flatten().any(|arg| arg.as_const().is_some()))
+                    && goal.vars().is_empty()
+                    && goal.eval(&Model::new()) == Some(false)
+                {
+                    cause = crate::DiagCause::RealCounterexample;
+                    model = Some(Model::new());
+                }
                 if model.is_none() && self.options.z3_enabled() {
                     match solve(UNCONFIRMED_REASON.into()) {
                         Ok(()) => {
@@ -503,6 +605,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
             Err(ProveErr::Unknown(_)) if site.is_some_and(|at| self.defer_check(at, span)) => false,
             Err(ProveErr::Unknown(reason)) => {
+                let reason = if reason.contains("dead-branch limit") {
+                    "this branch has too many facts to track. Split the function or add an explicit invariant".to_owned()
+                } else {
+                    reason
+                };
                 let cause = if reason.contains("budget") {
                     crate::DiagCause::SolverBudgetExceeded
                 } else {
@@ -522,7 +629,7 @@ impl<'a> UnitCx<'_, 'a> {
                         crate_hint: &f.crate_name,
                     },
                     span,
-                    message: format!("{} (solver returned Unknown: {})", msg, reason),
+                    message: format!("{msg} ({reason})"),
                     violated_contract: violated,
                     counterexample: None,
                     known,

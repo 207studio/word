@@ -702,10 +702,10 @@ pub fn monomorphize(
     policy: &CrateCapPolicy,
     proof: &word_verify::ProofOptions,
 ) -> Result<Expansion, Vec<Diagnostic>> {
-    let (program, issues, _) = word_mono::diagnose_program(program, |resolved, issues| {
+    let (expanded, issues, _) = word_mono::diagnose_program(program, |resolved, issues| {
         word_verify::collect_closure_plan(resolved, policy, proof, issues)
     });
-    if let Some(program) = program.filter(|_| issues.is_empty()) {
+    if let Some(program) = expanded.filter(|_| issues.is_empty()) {
         return Ok(Expansion { program });
     }
     let diagnose = |message: String| {
@@ -720,6 +720,8 @@ pub fn monomorphize(
         let (line, col) = extract_line_col(message);
         let (line, col) = (line.unwrap_or(0), col.unwrap_or(0));
         let (code, hint) = mono_code_and_hint(message);
+        let hint = word_pkg::resolve::method_hint(program, owner, message)
+            .unwrap_or_else(|| hint.to_string());
         Diagnostic {
             code,
             cause: word_verify::DiagCause::Semantic,
@@ -736,8 +738,8 @@ pub fn monomorphize(
             edits: Vec::new(),
             known: Vec::new(),
             missing: None,
-            repair_hint: hint.to_string(),
-            fix_hint: Some(hint.to_string()),
+            repair_hint: hint.clone(),
+            fix_hint: Some(hint),
         }
     };
     let mut seen = BTreeSet::new();

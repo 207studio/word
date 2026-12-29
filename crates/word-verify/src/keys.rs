@@ -278,9 +278,11 @@ impl Frozen<'_> {
             let Some(f) = self.view.contracts().function(&owner, &name) else {
                 continue;
             };
+            let slice = matches!(f.ret_ty, word_ast::Type::Slice(_)) && f.body.len() == 1;
             if f.is_ghost
-                || !crate::invariant::has_definition(f)
-                || !(f.ret_ty.is_integer() || f.ret_ty == word_ast::Type::Bool)
+                || !slice
+                    && (crate::summary::returned_expression(f).is_none()
+                        || !(f.ret_ty.is_integer() || f.ret_ty == word_ast::Type::Bool))
                 || !seen.insert(fn_canonical_key(f))
             {
                 continue;

@@ -74,7 +74,7 @@ fn usage() {
     );
     eprintln!("Usage:");
     eprintln!("  Proof options for verify, build, run and ir: --solver=z3 (fallback on Unknown), --runtime-checks (trap on unproved arithmetic or bounds)");
-    eprintln!("  wordc verify         <file.word> [--spec-lock=<baseline.word>] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc verify         <file.word> [--spec-lock=<baseline.word> [--allow-safe-effects]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
@@ -90,7 +90,7 @@ fn usage() {
     eprintln!(
         "  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]"
     );
-    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--format=agent|human]");
+    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--allow-contract-weakening] [--format=agent|human]");
     eprintln!("  Targets: {}", ws::target_list());
     eprintln!();
     ws::ws_usage();
@@ -602,6 +602,7 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
     let mut positional: Vec<String> = Vec::new();
     let mut agent_fmt = false;
     let mut out_file: Option<String> = None;
+    let mut allow_contract_weakening = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -644,6 +645,11 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if cmd == "parallel-merge"
+            && arg == "--allow-contract-weakening"
+            && !allow_contract_weakening
+        {
+            allow_contract_weakening = true;
         } else if cmd == "parallel-merge" && arg == "-o" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -709,6 +715,7 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
         &positional[1],
         &positional[2],
         out_file.as_deref(),
+        allow_contract_weakening,
         agent_fmt,
     );
 }
@@ -1155,6 +1162,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         (args, LinkFlags::default())
     };
+    let mut allow_safe_effects = false;
     let (args, spec_lock) = if cmd == "verify" {
         match fix::spec_lock::take_spec_lock_flag(&args) {
             Ok(parsed) => parsed,
@@ -1229,6 +1237,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         } else if arg == "--jobs" {
             i += 1;
             jobs = ws::parse_jobs(args.get(i).map_or("", String::as_str), agent_fmt_early);
+        } else if cmd == "verify" && arg == "--allow-safe-effects" {
+            if spec_lock.is_none() || allow_safe_effects {
+                link::usage_exit(
+                    agent_fmt_early,
+                    "expected --allow-safe-effects once with --spec-lock",
+                    "pass --spec-lock=<baseline.word> --allow-safe-effects",
+                );
+            }
+            allow_safe_effects = true;
         } else if arg == "--no-cache" || trust::proof_flag(arg, &mut proof) {
             use_cache &= arg != "--no-cache";
         } else if cmd == "run" && arg == "--interp" {
@@ -1528,8 +1545,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             if let Ok(candidate_src) = fs::read_to_string(&file) {
                 if let Ok(tokens) = lexer::tokenize(&candidate_src) {
                     if let Ok(candidate_prog) = parser::Parser::new(tokens).parse_program_syntax() {
-                        match fix::spec_lock::check_spec_lock(baseline_path, &candidate_prog, &file)
-                        {
+                        match fix::spec_lock::check_baseline(
+                            baseline_path,
+                            &candidate_prog,
+                            &file,
+                            allow_safe_effects,
+                        ) {
                             Ok(mut diags) if !diags.is_empty() => {
                                 qualify_locked_hints(&mut diags);
                                 if format_agent {

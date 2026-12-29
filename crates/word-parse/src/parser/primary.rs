@@ -215,6 +215,13 @@ impl Parser {
     fn parse_path(&mut self, name: String, span: Span) -> Result<Expr, String> {
         reject_reserved_ident(&name, span)?;
         let (mut segments, type_args, generic_at) = self.parse_path_head(name)?;
+        if self.peek().kind == TokenKind::Bang
+            && self.kind_at(self.pos + 1) == Some(&TokenKind::LParen)
+        {
+            return Err(self.syntax_error(
+                "WORD does not use Rust macros; use `io.println(...)` with `eff { io }`",
+            ));
+        }
         if !type_args.is_empty() {
             return self.finish_generic_path(segments, type_args, generic_at, span);
         }

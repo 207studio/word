@@ -22,24 +22,7 @@ struct Bindings<'a> {
 }
 
 pub(crate) fn has_definition(f: &FnDecl) -> bool {
-    f.is_ghost
-        || (!f.is_lemma
-            && !f.is_extern_c
-            && f.effects.is_empty()
-            && f.ensures.is_empty()
-            && f.requires.is_empty()
-            && f.ret_ownership == Ownership::Copy
-            && !f
-                .params
-                .iter()
-                .any(|p| matches!(p.ownership, Ownership::Inout | Ownership::Own))
-            && matches!(
-                f.body.as_slice(),
-                [Stmt {
-                    kind: StmtKind::Return(_),
-                    ..
-                }]
-            ))
+    f.is_ghost || (f.requires.is_empty() && crate::summary::returned_expression(f).is_some())
 }
 
 fn mathematical_signature(f: &FnDecl) -> bool {

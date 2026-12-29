@@ -255,14 +255,18 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 self.verify_call(f, expr, st, callee, args, type_args)
             }
-            ExprKind::MethodCall { method, .. } => {
+            ExprKind::MethodCall {
+                method, receiver, ..
+            } => {
+                let ty = self.place_type(st, receiver);
+                let hint = self.suggest_method(f, ty.as_ref(), method);
                 self.emit_fn_diag(
                     f,
                     "E_UNKNOWN_FN",
                     &expr.span,
-                    format!("unresolved method call `.{}()` (run surface resolution before verification)", method),
+                    format!("no method `{method}` found for `{}`", receiver.to_source()),
                     None,
-                    "run `word_surface::resolve_surface` or `word_mono::monomorphize_program` before verification".to_string(),
+                    hint,
                 );
                 ExprInfo::none()
             }

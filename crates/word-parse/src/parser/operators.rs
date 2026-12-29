@@ -184,8 +184,12 @@ impl Parser {
             t.kind == TokenKind::Question
                 && t.span.line == first.line
                 && first.col.checked_add(1) == Some(t.span.col)
-        }) && matches!(
-            self.kind_at(self.pos + 2),
+        }) && self.starts_expression(self.pos + 2)
+    }
+
+    pub(super) fn starts_expression(&self, pos: usize) -> bool {
+        matches!(
+            self.kind_at(pos),
             Some(
                 TokenKind::Ident(_)
                     | TokenKind::Int(_)

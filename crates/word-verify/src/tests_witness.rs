@@ -909,3 +909,172 @@ fn inline_contract_helpers() {
     let bad = verify(&src.replace("ret x;", "ret n;"));
     assert!(bad.iter().any(|d| d.code == "E_POSTCOND_FAIL"), "{bad:#?}");
 }
+
+#[test]
+fn precision_extern_inputs() {
+    for contract in [
+        "req 0 <= x && x <= 5 ens ret >= x && ret <= 3",
+        "req 0 <= x && x <= 5 ens ret == x && ret <= 3",
+        "req x >= 0 ens ret == 0 && x == 0",
+        "ens x == 5 ==> ret > ret",
+        "ens x == 5 ==> (ret >= x && ret < 5)",
+        "ens ret == x && ret == 1",
+    ] {
+        let src = format!(r#"extern "C" fn native(x:i64) -> i64 {contract} eff {{ ffi }};"#);
+        let errors = verify(&src);
+        assert!(
+            errors.iter().any(|d| d.code == "E_EXTERN_ENS_UNSAT"),
+            "{src}: {errors:?}"
+        );
+    }
+    let errors = verify(r#"extern "C" fn native(x:i64) -> i32 ens ret >= x eff { ffi };"#);
+    assert!(
+        errors.iter().any(|d| d.code == "E_EXTERN_ENS_UNSAT"),
+        "{errors:?}"
+    );
+    let errors = verify(
+        r#"extern "C" fn edit(inout x:i64) req x >= 0 ens x >= old(x) && x <= 3 eff { ffi };"#,
+    );
+    assert!(
+        errors.iter().any(|d| d.code == "E_EXTERN_ENS_UNSAT"),
+        "{errors:?}"
+    );
+    let errors = verify(
+        r#"extern "C" fn native(inout x:i64) -> i64 ens x == old(x) && ret >= x eff { ffi };
+        extern "C" fn version() -> i32 ens ret >= 3000000 eff { ffi };
+        extern "C" fn status(x:i64) -> i64 ens ret != 0 || x != 0 eff { ffi };"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn precision_extern_call() {
+    let errors = verify(
+        r#"extern "C" fn native(x:i64) -> i64 ens ret == 0 || ret == x ens ret != 0 eff { ffi };
+        fn bad() -> i64 eff { ffi } { let v = native(0); assert(false); ret v; }"#,
+    );
+    assert!(
+        errors.iter().any(|d| d.code == "E_ASSERT_FAIL"),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == "E_EXTERN_ENS_UNSAT" && d.message.contains("call site")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn precision_helper() {
+    let errors = verify(
+        "fn is_digit(c:u8) -> bool { ret c >= 48 && c <= 57; }
+        fn valid(x:i64) -> bool { ret x > 0; }
+        fn add(a:i64,b:i64) -> i64 req 0 <= a && a <= 10 && 0 <= b && b <= 10 { ret a+b; }
+        fn add1(x:i64) -> i64 req x < 100 { ret x + 1; }
+        fn check(c:u8,x:i64) {
+            if x < 100 { let next = add1(x); assert(next == x + 1); }
+            if is_digit(c) { assert(c >= 48 && c <= 57); }
+            if valid(x) { assert(x > 0); }
+            assert(add(1,2) == 3);
+            let d = add(1,2) - 3;
+            assert(d == 0);
+        }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn precision_wrapping() {
+    let errors =
+        verify("fn bounded(a:i64) -> i64 req 0 <= a && a <= 99 ens ret == a+1 { ret a +% 1; }");
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_real(
+        "fn bad(a:i64) -> i64 ens ret > a { ret a +% 1; }",
+        "E_POSTCOND_FAIL",
+        |w| w["a"] == i128::from(i64::MAX),
+    );
+}
+
+#[test]
+fn precision_shift() {
+    assert_real(
+        "fn bad(x:i64) -> i64 req x > 0 ens ret > 0 { ret x << 1; }",
+        "E_POSTCOND_FAIL",
+        |w| (w["x"] as i64) << 1 <= 0,
+    );
+}
+
+#[test]
+fn precision_early_return() {
+    assert_real(
+        "fn bad(n:i64) -> i64 req n >= 0 ens ret < 10 {
+        let i = 0;
+        while i < n inv 0 <= i && i <= n dec n-i { if i == 3 { ret 99; } i += 1; }
+        ret 0;
+    }",
+        "E_POSTCOND_FAIL",
+        |w| w["n"] > 3,
+    );
+    assert_real(
+        "fn bad(n:i64) -> i64 req n >= 0 ens ret < 10 {
+        let i = 0;
+        while i < n inv 0 <= i && i <= n dec n-i { if i == 0 { ret 99; } i += 1; }
+        ret 0;
+    }",
+        "E_POSTCOND_FAIL",
+        |w| w["n"] > 0,
+    );
+}
+
+#[test]
+fn precision_method_and_assignment_hints() {
+    let src = "struct Bag { n:i64 } impl Bag { fn append(inout self, x:i64) { self.n = x; } }
+        fn test(inout b:Bag) { b.appned(1); }";
+    let program = Parser::new(tokenize(src).unwrap())
+        .parse_program_syntax()
+        .unwrap();
+    let errors = Verifier::new(&program).verify_uncached().diagnostics;
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.hint().contains("did you mean `append`")),
+        "{errors:?}"
+    );
+    let errors = verify(r#"struct Bag { n:i64 } fn test() { let b: Bag = "abc"; }"#);
+    assert!(
+        !errors.is_empty() && errors.iter().all(|d| !d.hint().contains("`as`")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn precision_constant_precondition() {
+    assert_real(
+        r#"extern "C" fn native(db:i64) -> i64 req db != 0 eff { ffi };
+        fn bad(x:i64) -> i64 eff { ffi } { let ignored = min(x,0); ret native(0); }"#,
+        "E_PRECOND_FAIL",
+        |w| w.get("db") == Some(&0),
+    );
+}
+
+#[test]
+fn precision_wrapping_products_and_differences() {
+    let errors = verify(
+        "fn bounded(a:i64,b:i64) req 0 <= a && a <= 99 && 1 <= b && b <= 4 {
+        let x = a -% b; assert(x == a - b);
+        let y = a *% b; assert(y == a * b);
+    }",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_real(
+        "fn bad(a:i64) -> i64 ens ret < a { ret a -% 1; }",
+        "E_POSTCOND_FAIL",
+        |w| w["a"] == i128::from(i64::MIN),
+    );
+    assert_real(
+        "fn bad(a:i64) -> i64 req a > 0 ens ret >= a { ret a *% 2; }",
+        "E_POSTCOND_FAIL",
+        |w| (w["a"] as i64).wrapping_mul(2) < w["a"] as i64,
+    );
+}

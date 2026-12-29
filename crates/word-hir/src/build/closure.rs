@@ -202,6 +202,17 @@ impl Builder<'_, '_> {
         self.error("E_CLOSURE_INFER", span, message.into());
     }
 
+    fn closure_mismatch(&mut self, span: Span, context: &str, expected: &HirTy, actual: &HirTy) {
+        self.infer_error(
+            span,
+            format!(
+                "{context}: expected `{}`, found `{}`",
+                expected.diagnostic_name(&self.env.defs),
+                actual.diagnostic_name(&self.env.defs),
+            ),
+        );
+    }
+
     fn local_callable(&self, name: &str) -> Option<(&CallableBound, Option<&ClosurePlan>)> {
         let local = self.locals.lookup(name)?;
         if let Some(plan) = self.planning.as_ref()?.local(local.id) {
@@ -283,9 +294,11 @@ impl Builder<'_, '_> {
             .map(|t| self.ty(t, span));
         if let (Some(x), Some(y)) = (&explicit, &inferred) {
             if x != y {
-                self.infer_error(
+                self.closure_mismatch(
                     span,
                     "closure annotation conflicts with the expected signature",
+                    y,
+                    x,
                 );
             }
         }
@@ -472,11 +485,16 @@ impl Builder<'_, '_> {
         if typeck::is_unknown(&ty) {
             self.infer_error(c.origin, "annotate closure result");
         } else if exits.is_empty() && ty != HirTy::Unit {
-            self.infer_error(c.origin, "closure body has no result");
+            self.closure_mismatch(c.origin, "closure body has no result", &ty, &HirTy::Unit);
         }
         for e in exits {
             if typeck::is_unknown(&e.ty) || !typeck::flows_into(e, &ty) {
-                self.infer_error(e.span, "cannot infer a consistent closure result");
+                self.closure_mismatch(
+                    e.span,
+                    "cannot infer a consistent closure result",
+                    &ty,
+                    &e.ty,
+                );
             }
         }
         (ty, body)

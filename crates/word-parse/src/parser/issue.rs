@@ -21,6 +21,12 @@ impl ParseIssue {
 }
 
 impl Parser {
+    pub(super) fn syntax_error(&mut self, message: &str) -> String {
+        let span = self.peek().span;
+        self.record_failure(span);
+        format!("line {}:{}: {message}", span.line, span.col)
+    }
+
     pub(super) fn record_issue(&mut self, issue: ParseIssue) -> String {
         self.record_failure(issue.span);
         issue.message

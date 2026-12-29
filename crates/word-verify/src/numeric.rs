@@ -55,17 +55,37 @@ fn fold_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
     Some(i128::from(value))
 }
 
+pub(crate) fn wrapping_op(callee: &str) -> Option<BinOp> {
+    match callee {
+        "wrapping_add" => Some(BinOp::Add),
+        "wrapping_sub" => Some(BinOp::Sub),
+        "wrapping_mul" => Some(BinOp::Mul),
+        _ => None,
+    }
+}
+
+pub(crate) fn fixed_width(op: BinOp, a: i128, b: i128, ty: &Type) -> Option<i128> {
+    let (lo, hi) = ty.int_bounds()?;
+    if !(lo..=hi).contains(&a) || (op != BinOp::Shl && !(lo..=hi).contains(&b)) {
+        return None;
+    }
+    let value = match op {
+        BinOp::Add => a.wrapping_add(b),
+        BinOp::Sub => a.wrapping_sub(b),
+        BinOp::Mul => a.wrapping_mul(b),
+        BinOp::Shl if (0..i128::from(ty.bit_width()?)).contains(&b) => a.wrapping_shl(b as u32),
+        _ => return None,
+    };
+    Some(value.wrapping_sub(lo).rem_euclid(hi - lo + 1) + lo)
+}
+
 pub(crate) fn fold_builtin(callee: &str, a: i128, b: i128, ty: &Type) -> Option<i128> {
-    let (lo, hi) = bounds_of(ty);
-    let wrapped = |v: Option<i128>| Some((v? - lo).rem_euclid(hi - lo + 1) + lo);
+    let (_, hi) = bounds_of(ty);
     match callee {
         "min" => Some(a.min(b)),
         "max" => Some(a.max(b)),
         "sat_sub" => Some((a - b).max(0)).filter(|v| *v <= hi),
-        "wrapping_add" => wrapped(a.checked_add(b)),
-        "wrapping_sub" => wrapped(a.checked_sub(b)),
-        "wrapping_mul" => wrapped(a.checked_mul(b)),
-        _ => None,
+        _ => fixed_width(wrapping_op(callee)?, a, b, ty),
     }
 }
 
@@ -134,7 +154,7 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             message,
             None,
-            "convert explicitly with `as` so both sides have the same type".to_string(),
+            "use a value of the expected type".to_string(),
         );
     }
 

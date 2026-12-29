@@ -467,6 +467,24 @@ fn rejected_single_file_merge_preserves_destination() {
             ],
         )
         .assert(1)
+        .has("contract_weakened");
+        assert_eq!(fs::read_to_string(t.path("out.word")).unwrap(), original);
+        assert!(!Path::new(&t.path("new.word")).exists());
+
+        wordc(
+            &t.0,
+            &[
+                "parallel-merge",
+                "base.word",
+                "a.word",
+                "b.word",
+                "-o",
+                dest,
+                "--allow-contract-weakening",
+                "--format=agent",
+            ],
+        )
+        .assert(1)
         .has("merge_verify_failed")
         .has(dest);
         assert_eq!(fs::read_to_string(t.path("out.word")).unwrap(), original);

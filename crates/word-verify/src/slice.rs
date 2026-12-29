@@ -368,7 +368,7 @@ impl<'a> UnitCx<'_, 'a> {
             st.assume_slice_len_range(&l);
             LinExpr::var(l)
         });
-        ExprInfo {
+        let mut view = ExprInfo {
             lin: None,
             ty: Some(Type::Slice(Box::new(elem_ty))),
             slice_len: Some(res_len),
@@ -377,7 +377,16 @@ impl<'a> UnitCx<'_, 'a> {
             is_freed_slice: arg_infos[0].is_freed_slice,
             is_stack_slice: true,
             ..ExprInfo::none()
+        };
+        if arg_lins[1].as_ref().and_then(LinExpr::as_const) == Some(0) {
+            let id = crate::summary::field_path(&args[0])
+                .and_then(|name| st.ssa_map.get(&crate::quantified::cells(&name)).cloned())
+                .or_else(|| self.literal_cells(&arg_infos[0]));
+            if let Some(id) = id {
+                view.struct_field_ssas.insert("$cells".into(), id);
+            }
         }
+        view
     }
 
     fn slice_sub(

@@ -173,13 +173,13 @@ fn test_version_and_unknown_flag_fail_closed_exit_2() {
             .output()
             .expect("run version");
         assert_eq!(ver.status.code(), Some(0));
-        assert_eq!(ver.stdout, b"wordc 3.2.0 (WORD v3.2.0)\n");
+        assert_eq!(ver.stdout, b"wordc 3.3.0 (WORD v3.3.0)\n");
         assert!(ver.stderr.is_empty());
     }
     let help = Command::new(wordc_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stderr).unwrap();
-    assert!(help.contains("WORD v3.2.0 Workspace Commands"));
+    assert!(help.contains("WORD v3.3.0 Workspace Commands"));
     assert!(help.contains("--spec-lock=<baseline.word>"));
     assert!(help.contains("--link-lib=<name>"));
     assert!(help.contains("--link-search=<dir>"));
@@ -1710,6 +1710,7 @@ pub fn f2(y: i64) -> i64
     let res = Command::new(wordc_bin())
         .args([
             "parallel-merge",
+            "--allow-contract-weakening",
             base.to_str().unwrap(),
             a.to_str().unwrap(),
             b.to_str().unwrap(),
@@ -2525,6 +2526,7 @@ fn test_parallel_merge_keeps_drops_externs_and_generics() {
         &dir,
         &[
             "parallel-merge",
+            "--allow-contract-weakening",
             "base.word",
             "a.word",
             "b.word",

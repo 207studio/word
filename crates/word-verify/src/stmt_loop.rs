@@ -71,6 +71,37 @@ fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> 
     hi.starts_with("__for_hi_").then(|| counter.to_owned())
 }
 
+fn counted_return(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<(String, i128)> {
+    let (counter, bound) = counted_step(cond, body)?;
+    if !test_prefix.is_empty() || counter == bound || body.len() != 2 {
+        return None;
+    }
+    let StmtKind::If {
+        cond,
+        then_body,
+        else_body,
+    } = &body[0].kind
+    else {
+        return None;
+    };
+    let ExprKind::BinOp(BinOp::Eq, at, stop) = &cond.kind else {
+        return None;
+    };
+    if !matches!(&at.kind, ExprKind::Var(v) if v == counter)
+        || !else_body.is_empty()
+        || !matches!(
+            then_body.as_slice(),
+            [Stmt {
+                kind: StmtKind::Return(_),
+                ..
+            }]
+        )
+    {
+        return None;
+    }
+    Some((counter.into(), stop.pattern_integer()?))
+}
+
 fn starts_at_zero(prefix: &[Stmt], var: &str) -> bool {
     prefix
         .iter()
@@ -85,6 +116,7 @@ fn starts_at_zero(prefix: &[Stmt], var: &str) -> bool {
 }
 
 fn counted_invariants(
+    f: &FnDecl,
     st: &VerifyState,
     prefix: &[Stmt],
     stmt: &Stmt,
@@ -171,6 +203,25 @@ fn counted_invariants(
         add(low.clone());
         let upper = match &step.kind {
             ExprKind::Int(k) => Some(*k),
+            ExprKind::Index(base, at) if matches!(&at.kind, ExprKind::Var(v) if v == counter) => {
+                let upper = |clauses: &[Expr]| {
+                    word_verify_contracts::quantified_upper_bound(clauses, base, bound)
+                };
+                upper(&f.requires)
+                    .or_else(|| upper(invariants))
+                    .or_else(|| {
+                        prefix.iter().find_map(|stmt| {
+                            let StmtKind::Expr(Expr {
+                                kind: ExprKind::Call { callee, args, .. },
+                                ..
+                            }) = &stmt.kind
+                            else {
+                                return None;
+                            };
+                            (callee == "assert").then(|| upper(args)).flatten()
+                        })
+                    })
+            }
             ExprKind::Var(v) => {
                 let key = if v == counter { bound } else { v.as_str() };
                 crate::interval::extract_lin_bounds(
@@ -260,7 +311,7 @@ impl<'a> UnitCx<'_, 'a> {
             if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
                 return None;
             }
-            counted_invariants(st, &f.body[..i], stmt).map(|inv| (i, stmt, inv))
+            counted_invariants(f, st, &f.body[..i], stmt).map(|inv| (i, stmt, inv))
         })?;
         candidates.into_iter().find_map(|(inv, text)| {
             let edit = crate::edits::Written::invariant(map, stmt, &text)?;
@@ -726,6 +777,8 @@ impl<'a> UnitCx<'_, 'a> {
         body_st.break_states = Vec::new();
         let exact_counter = exact_for_range_counter(test_prefix, cond, body);
         body_st.active_loop_invs.push(Frame {
+            entry: st.ssa_map.clone(),
+            return_step: counted_return(test_prefix, cond, body),
             header: Default::default(),
             ranges: pinned.clone(),
             measure: None,

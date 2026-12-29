@@ -44,6 +44,7 @@ pub fn cmd_fmt(args: &[String]) {
     files.dedup();
 
     let mut unformatted = 0usize;
+    let mut pending = Vec::new();
     for file in &files {
         let src = match source::read(file) {
             Ok(s) => s,
@@ -66,14 +67,19 @@ pub fn cmd_fmt(args: &[String]) {
                 eprintln!("would reformat {}", file.display());
                 unformatted += 1;
             } else {
-                if let Err(e) = replace(file, &src, &formatted) {
-                    eprintln!("wordc fmt: failed to write {}: {}", file.display(), e);
-                    failed += 1;
-                }
+                pending.push((file, src, formatted));
             }
         }
     }
 
+    if failed == 0 {
+        for (file, src, formatted) in pending {
+            if let Err(e) = replace(file, &src, &formatted) {
+                eprintln!("wordc fmt: failed to write {}: {}", file.display(), e);
+                failed += 1;
+            }
+        }
+    }
     if failed > 0 {
         process::exit(2);
     }
@@ -153,52 +159,11 @@ impl Walk {
     }
 }
 
-fn scan_source(src: &str) -> Result<Scan, String> {
-    if !src.contains("/*") {
-        return Scan::new(src);
-    }
-    let mut masked = src.as_bytes().to_vec();
-    let mut blocks = Vec::new();
-    let mut from = 0;
-    for (start, _) in src.match_indices("/*") {
-        if start < from {
-            continue;
-        }
-        let Ok(prefix) = Scan::new(&src[from..start + 2]) else {
-            continue;
-        };
-        if !prefix
-            .spans
-            .iter()
-            .rev()
-            .nth(1)
-            .is_some_and(|s| from + s.start == start + 1)
-        {
-            continue;
-        }
-        let end = src[start + 2..]
-            .find("*/")
-            .ok_or("unterminated block comment")?
-            + start
-            + 4;
-        for byte in &mut masked[start..end] {
-            if *byte != b'\n' {
-                *byte = b' ';
-            }
-        }
-        blocks.push(start..end);
-        from = end;
-    }
-    let mut scan = Scan::new(std::str::from_utf8(&masked).unwrap())?;
-    scan.comments.extend(blocks);
-    Ok(scan)
-}
-
 pub fn format_source(src: &str) -> Result<String, String> {
-    let scan = scan_source(src)?;
+    let scan = Scan::new(src)?;
     let out = layout(src, &scan)?;
     if out != src {
-        let after = scan_source(&out).map_err(|e| format!("internal error [E_FMT_INTERNAL]: the formatted text no longer lexes ({e}); nothing was written"))?;
+        let after = Scan::new(&out).map_err(|e| format!("internal error [E_FMT_INTERNAL]: the formatted text no longer lexes ({e}); nothing was written"))?;
         same_content(src, &scan, &out, &after)?;
         if layout(&out, &after)? != out {
             return Err(
@@ -252,8 +217,8 @@ struct Mark {
     tight_right: bool,
 }
 
-fn syntax(scan: &Scan) -> Result<Vec<Mark>, String> {
-    let mut parser = Parser::new(scan.tokens.clone());
+fn syntax(src: &str, scan: &Scan) -> Result<Vec<Mark>, String> {
+    let mut parser = Parser::new(word_parse::lexer::tokenize(src)?);
     parser.track_ranges(
         scan.spans
             .iter()
@@ -493,7 +458,7 @@ fn spacing(src: &str, scan: &Scan, marks: &mut [Mark]) {
 
 fn layout(src: &str, scan: &Scan) -> Result<String, String> {
     use TokenKind::*;
-    let mut marks = syntax(scan)?;
+    let mut marks = syntax(src, scan)?;
     spacing(src, scan, &mut marks);
     let mut out = String::with_capacity(src.len() + 16);
     let mut indent = 0usize;

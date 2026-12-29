@@ -90,7 +90,13 @@ pub(super) fn resolve(
             sources,
             "use a literal with {}, {{ or }} and one i64, f32, f64 or Slice<u8> per placeholder",
         ),
-        None => super::errors::surface_error(message, owner, sources),
+        None => {
+            let mut error = super::errors::surface_error(message, owner, sources);
+            if error.fix_hint.is_none() {
+                error.fix_hint = super::method_hint(program, owner, &error.message);
+            }
+            error
+        }
     })
 }
 

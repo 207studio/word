@@ -52,15 +52,14 @@ fn compressed_blocks_expand_at_statement_boundaries() {
 #[test]
 fn statement_boundaries_and_literal_comment_markers_survive_formatting() {
     check_format(
-        r#"fn f(n:i64){let s="/*literal*/" let a=[0;4] for i in 0 ..= n{a[i]+=1;}/* first
-   second */ret;}"#,
+        r#"fn f(n:i64){let s="/*literal*/" let a=[0;4] for i in 0 ..= n{a[i]+=1;} // trailing
+ret;}"#,
         r#"fn f(n: i64) {
     let s = "/*literal*/"
     let a = [0; 4]
     for i in 0..=n {
         a[i] += 1;
-    } /* first
-   second */
+    } // trailing
     ret;
 }
 "#,
@@ -80,12 +79,12 @@ fn formatter_preserves_comments_ranges_and_operator_roles() {
     check_format(
         r#"// bounds
 fn f(n:i64,x:i64{0..n},v:Vec<i64>)->i64 eff { mem }{let z=-x+%v[0]; // keep
-if !(z<n&&n>=0){ret /* λ */ A::B(z).n;}ret z;}fn g(){}"#,
+if !(z<n&&n>=0){ret A::B(z).n;}ret z;}fn g(){}"#,
         r#"// bounds
 fn f(n: i64, x: i64{0..n}, v: Vec<i64>) -> i64 eff { mem } {
     let z = -x +% v[0]; // keep
     if !(z < n && n >= 0) {
-        ret /* λ */ A::B(z).n;
+        ret A::B(z).n;
     }
     ret z;
 }
@@ -110,7 +109,7 @@ fn both_parallel_commands_classify_each_contract_by_agent() {
     for command in ["parallel-check", "parallel-merge"] {
         let mut args = vec![command, "base.word", "a.word", "b.word"];
         if command == "parallel-merge" {
-            args.extend(["-o", "out.word"]);
+            args.extend(["-o", "out.word", "--allow-contract-weakening"]);
         }
         let human = run(&dir, &args, 0);
         assert!(
@@ -147,7 +146,7 @@ fn conflicting_edits_keep_both_contract_reports() {
     for command in ["parallel-check", "parallel-merge"] {
         let mut args = vec![command, "base.word", "a.word", "b.word", "--format=agent"];
         if command == "parallel-merge" {
-            args.extend(["-o", "out.word"]);
+            args.extend(["-o", "out.word", "--allow-contract-weakening"]);
         }
         check_json(
             &run(&dir, &args, 1),

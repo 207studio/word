@@ -5,7 +5,7 @@ use crate::quantified::cells;
 use crate::state::{single_var, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
-use word_ast::{Expr, ExprKind, Ownership, Type};
+use word_ast::{BinOp, Expr, ExprKind, FnDecl, Ownership, StmtKind, Type};
 use word_smt::{bounded::Range, Formula, LinExpr};
 
 #[derive(Clone, Debug)]
@@ -39,6 +39,93 @@ pub(super) struct Location {
 }
 
 impl UnitCx<'_, '_> {
+    pub(crate) fn returned_slice_cells(
+        &self,
+        sig: &FnDecl,
+        args: &[Expr],
+        st: &VerifyState,
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= 8
+            || sig.body.len() != 1
+            || sig.params.len() != args.len()
+            || sig.params.first()?.ownership != Ownership::View
+            || sig
+                .params
+                .iter()
+                .skip(1)
+                .any(|p| p.ownership != Ownership::Copy || !p.ty.is_integer())
+        {
+            return None;
+        }
+        let StmtKind::Return(body) = &sig.body[0].kind else {
+            return None;
+        };
+        let actual = |e: &Expr| {
+            if let ExprKind::Int(_) = e.kind {
+                return Some(e.clone());
+            }
+            let path = field_path(e)?;
+            let mut fields = path.split('.');
+            let root = fields.next()?;
+            let at = sig.params.iter().position(|p| p.name == root)?;
+            let mut value = args[at].clone();
+            for field in fields {
+                value = Expr {
+                    kind: ExprKind::FieldAccess(Box::new(value), field.into()),
+                    span: e.span,
+                };
+            }
+            Some(value)
+        };
+        let ExprKind::Call {
+            callee,
+            args: inner,
+            ..
+        } = &body.kind
+        else {
+            let source = actual(body)?;
+            return st.ssa_map.get(&cells(&field_path(&source)?)).cloned();
+        };
+        if callee == "mem.slice" {
+            if !self
+                .cap_policy
+                .sealed
+                .get(&sig.crate_name)
+                .is_some_and(|effects| effects.contains("raw_mem"))
+            {
+                return None;
+            }
+            let [ptr, offset, length] = inner.as_slice() else {
+                return None;
+            };
+            let ExprKind::FieldAccess(base, _) = &ptr.kind else {
+                return None;
+            };
+            let offset = match &offset.kind {
+                ExprKind::BinOp(BinOp::Mul, index, _) => index,
+                _ => offset,
+            };
+            if actual(offset)?.pattern_integer() != Some(0) {
+                return None;
+            }
+            let source = actual(base)?;
+            let (ty, expanded) = self.declared_model(st, &source)?;
+            if ty.collection_kind() != Some(word_ast::CollectionKind::Vector)
+                || !matches!((&sig.ret_ty, &ty), (Type::Slice(elem), Type::Generic {args, ..}) if args.first() == Some(elem.as_ref()))
+                || field_path(storage_extent(&expanded)?)? != field_path(&actual(length)?)?
+            {
+                return None;
+            }
+            return self
+                .sequence_model(&source, st, &Subst::new())
+                .map(|(id, _)| id);
+        }
+        let forwarded = inner.iter().map(actual).collect::<Option<Vec<_>>>()?;
+        let next = self.resolve_call_sig(sig, body)?;
+        self.returned_slice_cells(&next, &forwarded, st, depth + 1)
+    }
+
     pub(crate) fn bind_ghost_collection(
         &mut self,
         st: &mut VerifyState,

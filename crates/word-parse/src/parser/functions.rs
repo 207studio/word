@@ -69,6 +69,7 @@ impl Parser {
         while self.peek().kind != TokenKind::RParen {
             self.start_node();
             let p_span = self.peek().span;
+            self.check_borrow_syntax()?;
             let ownership = self.parameter_mode(false);
             let (pname, p_id_span) = self.expect_ident()?;
             reject_reserved_ident(&pname, p_id_span)?;
@@ -175,6 +176,15 @@ impl Parser {
         self.parse_fn_body(head, clauses)
     }
 
+    fn check_contract_keyword(&mut self) -> Result<(), String> {
+        if self.peek_contextual("requires") || self.peek_contextual("ensures") {
+            return Err(self.syntax_error(
+                "use `req` and `ens` instead of `requires`/`ensures` in WORD contracts",
+            ));
+        }
+        Ok(())
+    }
+
     fn parse_fn_clauses(&mut self, head: &FnHead) -> Result<FnClauses, String> {
         let FnHead { name, params, .. } = head;
         let outer_move = self.move_bound;
@@ -208,6 +218,7 @@ impl Parser {
             }
         }
 
+        self.check_contract_keyword()?;
         self.move_bound = outer_move;
         Ok(FnClauses {
             effects,
@@ -312,6 +323,7 @@ impl Parser {
                     _ => break,
                 }
             }
+            self.check_contract_keyword()?;
             self.eat_optional_semi();
             methods.push(IfaceMethodDecl {
                 name: mname,

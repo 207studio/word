@@ -159,6 +159,16 @@ impl HirTy {
         })
     }
 
+    pub(crate) fn diagnostic_name(&self, defs: &DefTable) -> String {
+        self.to_ast_with_names(&|id| {
+            let name = &defs.get(id).name;
+            name.rsplit_once("__")
+                .map_or(name.as_str(), |(_, short)| short)
+                .to_owned()
+        })
+        .display()
+    }
+
     fn to_ast_with_names(&self, name_of: &impl Fn(DefId) -> String) -> Type {
         let named = |id: &DefId, args: &[HirTy], nominal: fn(String) -> Type| {
             let name = name_of(*id);

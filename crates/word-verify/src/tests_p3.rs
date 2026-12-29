@@ -622,6 +622,49 @@ fn h2_capacity_survives_branches_that_agree() {
 }
 
 #[test]
+fn precision_opaque_helper_boundary() {
+    let p = workspace(&[
+        (
+            "storage",
+            "pub opaque struct Token { raw:i64 } pub fn read(view t:Token) -> i64 { ret t.raw; }",
+        ),
+        (
+            "client",
+            "fn f(view t:Token) { let x = read(t); let y = read(t); assert(x == y); }",
+        ),
+    ]);
+    let errors = Verifier::new(&p).verify_uncached().diagnostics;
+    assert!(
+        errors.iter().any(|d| d.code == "E_ASSERT_FAIL"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn precision_sequence_to_slice() {
+    let p = workspace(&[
+        ("storage", "pub opaque struct Buffer { addr:i64, n:i64 }
+            model size:i64 = n model data:Seq<i64> = trusted_model(n)
+            inv n >= 0 && n <= 100
+            pub fn expose(view b:Buffer, start:i64, count:i64) -> Slice<i64>
+            req start == 0 && count == b.size ens ret.len == count eff { mem, raw_mem }
+            { ret mem.slice::<i64>(b.addr,start,count); }
+            pub fn borrow_all(view b:Buffer) -> Slice<i64> ens ret.len == b.size eff { mem, raw_mem }
+            { ret expose(b,0,b.n); }"),
+        ("client", "fn check(view xs:Slice<i64>) req forall i in 0..xs.len => xs[i] >= 0 {}
+            fn f(view b:Buffer) req forall i in 0..b.size => seq_get(b.data,i) >= 0 eff { mem }
+            { check(borrow_all(b)); }")
+    ]);
+    let mut policy = CrateCapPolicy::default();
+    policy.sealed.insert("storage".into(), set(&["raw_mem"]));
+    let errors = Verifier::new(&p)
+        .with_cap_policy(policy)
+        .verify_uncached()
+        .diagnostics;
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn read_only_pairs_are_bounded_by_length() {
     let program = workspace(&[
         (

@@ -572,6 +572,27 @@ mod tests {
     }
 
     #[test]
+    fn precision_prefix_sum_edit() {
+        let src = "fn total(view xs:Slice<i64>,n:i64) -> i64 req 0 <= n && n <= 100 && n <= xs.len
+            req forall j in 0..n => 0 <= xs[j] && xs[j] <= 7
+            ens 0 <= ret && ret <= n * 7 {
+                let i = 0; let acc = 0;
+                while i < n inv 0 <= i && i <= n dec n - i { acc += xs[i]; i += 1; }
+                ret acc;
+            }";
+        let errors = diagnose(src, "test.word", true);
+        let d = errors
+            .iter()
+            .find(|d| !d.edits.is_empty())
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        let repaired = apply(src, d);
+        assert!(
+            repaired.contains("0 <= acc") && repaired.contains("i * 7"),
+            "{repaired}"
+        );
+    }
+
+    #[test]
     fn accumulator_bound_edit() {
         let body: String = (0..8)
             .map(|k| format!("let d{k} = 0; while d{k} < i dec i - d{k} {{ d{k} += 1; }} "))

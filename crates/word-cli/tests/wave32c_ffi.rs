@@ -149,3 +149,20 @@ fn main() -> i64 eff { ffi } {
         "sqlite3",
     );
 }
+
+#[test]
+fn ws_run_honors_manifest_link_libs() {
+    let dir = Scratch::new();
+    fs::create_dir_all(dir.0.join("src")).unwrap();
+    fs::write(
+        dir.0.join("Word.toml"),
+        include_str!("../../../examples/ffi_sqlite3/Word.toml"),
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("src/main.word"),
+        include_str!("../../../examples/ffi_sqlite3/src/main.word"),
+    )
+    .unwrap();
+    run(&mut dir.wordc(&["ws", "run", ".", "--no-cache", "--jobs=1"]));
+}

@@ -155,7 +155,7 @@ fn effect_ceilings_are_per_function() {
 }
 
 #[test]
-fn safe_effect_opt_in_is_scoped_to_locked_fix() {
+fn safe_effect_opt_in_requires_a_lock() {
     let dir = Scratch::new();
     let path = dir.0.join("candidate.word");
     let run = |args: &[&str], exit, expected: &str| {
@@ -178,9 +178,10 @@ fn safe_effect_opt_in_is_scoped_to_locked_fix() {
     fs::write(dir.0.join("baseline.word"), original).unwrap();
     run(&["fix", flag], 2, "E_CLI_USAGE");
     run(&["fix", lock, flag, flag], 2, "E_CLI_USAGE");
-    run(&["verify", lock, flag], 2, "E_CLI_USAGE");
+    run(&["verify", flag], 2, "E_CLI_USAGE");
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     run(&["fix"], 0, "fixed");
+    run(&["verify", lock, flag], 0, r#""ok": true"#);
     run(&["fix", lock, flag, "--check"], 0, "clean");
     run(&["fix", lock, "--check"], 1, "E_SPEC_WEAKENED");
     for effect in ["raw_mem", "ffi", "diverge", "clock", "io, ffi"] {
