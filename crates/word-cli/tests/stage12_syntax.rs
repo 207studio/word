@@ -117,10 +117,11 @@ fn strict_checks_apply_to_both_branches_and_operands() {
 #[test]
 fn unsupported_format_capture_is_rejected() {
     let source = r#"use std_collections::*;
-fn bad(x: bool) -> String eff { mem } { ret f"{x}"; }"#;
+struct Boxed { n: i64 }
+fn bad(x: Boxed) -> String eff { mem } { ret f"{x}"; }"#;
     let errors = check(source, "verify", 2).1;
     assert!(
-        errors.contains("format capture requires i64 or String"),
+        errors.contains("cannot format") && errors.contains("Boxed"),
         "{errors}"
     );
 }
