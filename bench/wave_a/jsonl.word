@@ -45,8 +45,13 @@ fn main() -> i64 eff { mem, io, diverge } {
     rows.sort_by(|a, b| cmp_i64(b.n, a.n));
     for i in 0..min(5, rows.len()) {
         let view r = rows.at(i);
-        io.print(r.n); io.print(" "); io.print(r.ms); io.print(" "); io.println(r.path);
+        io.print(r.n);
+        io.print(" ");
+        io.print(r.ms);
+        io.print(" ");
+        io.println(r.path);
     }
-    io.print("bad "); io.println(bad);
+    io.print("bad ");
+    io.println(bad);
     ret 0;
 }

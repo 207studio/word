@@ -231,6 +231,7 @@ fn primary(view src: Slice<u8>, inout look: Token, depth: i64) -> Result<Parsed,
         _ => { ret .Err(fault(pos, "expected expression")); }
     }
 }
+
 struct Builtin {
     name: String,
     combine: fn(i64, i64) -> Option<i64>

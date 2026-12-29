@@ -403,15 +403,42 @@ fn lex_one_tok(st: i64, src: i64, slen: i64, i: i64) -> i64
     // Two-character operators
     if i + 1 < slen {
         let nx = mem.load_u8(src, i + 1)
-        if ch == '-' && nx == '>' { push_tok(st, 38, 0) ret i + 2 }
-        if ch == '=' && nx == '=' { push_tok(st, 18, 0) ret i + 2 }
-        if ch == '!' && nx == '=' { push_tok(st, 19, 0) ret i + 2 }
-        if ch == '<' && nx == '=' { push_tok(st, 21, 0) ret i + 2 }
-        if ch == '>' && nx == '=' { push_tok(st, 23, 0) ret i + 2 }
-        if ch == '&' && nx == '&' { push_tok(st, 24, 0) ret i + 2 }
-        if ch == '|' && nx == '|' { push_tok(st, 25, 0) ret i + 2 }
-        if ch == '<' && nx == '<' { push_tok(st, 29, 0) ret i + 2 }
-        if ch == '>' && nx == '>' { push_tok(st, 30, 0) ret i + 2 }
+        if ch == '-' && nx == '>' {
+            push_tok(st, 38, 0)
+            ret i + 2
+        }
+        if ch == '=' && nx == '=' {
+            push_tok(st, 18, 0)
+            ret i + 2
+        }
+        if ch == '!' && nx == '=' {
+            push_tok(st, 19, 0)
+            ret i + 2
+        }
+        if ch == '<' && nx == '=' {
+            push_tok(st, 21, 0)
+            ret i + 2
+        }
+        if ch == '>' && nx == '=' {
+            push_tok(st, 23, 0)
+            ret i + 2
+        }
+        if ch == '&' && nx == '&' {
+            push_tok(st, 24, 0)
+            ret i + 2
+        }
+        if ch == '|' && nx == '|' {
+            push_tok(st, 25, 0)
+            ret i + 2
+        }
+        if ch == '<' && nx == '<' {
+            push_tok(st, 29, 0)
+            ret i + 2
+        }
+        if ch == '>' && nx == '>' {
+            push_tok(st, 30, 0)
+            ret i + 2
+        }
     }
     // Single-character punctuation & operators
     if ch == '+' { push_tok(st, 12, 0) }
@@ -723,8 +750,14 @@ fn emit_pop_arg_reg(st: i64, idx: i64) -> i64
     else if idx == 1 { emit_u8(st, 0x5e) }
     else if idx == 2 { emit_u8(st, 0x5a) }
     else if idx == 3 { emit_u8(st, 0x59) }
-    else if idx == 4 { emit_u8(st, 0x41) emit_u8(st, 0x58) }
-    else { emit_u8(st, 0x41) emit_u8(st, 0x59) }
+    else if idx == 4 {
+        emit_u8(st, 0x41)
+        emit_u8(st, 0x58)
+    }
+    else {
+        emit_u8(st, 0x41)
+        emit_u8(st, 0x59)
+    }
     ret 0
 }
 

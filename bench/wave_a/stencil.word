@@ -32,12 +32,16 @@ fn check(view x: Vec<f64>, view y: Vec<f64>) -> bool
 }
 
 fn main() -> i64 eff { mem, io, clock } {
-    let x = make(1); let y = make(2); let state = bench_input(7);
+    let x = make(1);
+    let y = make(2);
+    let state = bench_input(7);
     let start = clock.now_ns();
     for pass in 0..20 inv x.len == 1000000 && y.len == 1000000 {
         for i in 1..999999 inv y.len == 1000000 { y[i] = 0.25 * x[i - 1] + 0.5 * x[i] + 0.25 * x[i + 1]; }
     }
     let elapsed = wrapping_sub(clock.now_ns(), start);
     if !check(x, y) { ret 1; }
-    io.println(state); io.println(elapsed); ret 0;
+    io.println(state);
+    io.println(elapsed);
+    ret 0;
 }

@@ -206,11 +206,26 @@ fn escape(view bytes: Slice<u8>, inout pos: i64) -> i64{-1..=1114111}
         pos = pos + 1;
         ret b;
     }
-    if b == 98 { pos = pos + 1; ret 8; }
-    if b == 102 { pos = pos + 1; ret 12; }
-    if b == 110 { pos = pos + 1; ret 10; }
-    if b == 114 { pos = pos + 1; ret 13; }
-    if b == 116 { pos = pos + 1; ret 9; }
+    if b == 98 {
+        pos = pos + 1;
+        ret 8;
+    }
+    if b == 102 {
+        pos = pos + 1;
+        ret 12;
+    }
+    if b == 110 {
+        pos = pos + 1;
+        ret 10;
+    }
+    if b == 114 {
+        pos = pos + 1;
+        ret 13;
+    }
+    if b == 116 {
+        pos = pos + 1;
+        ret 9;
+    }
     if b != 117 { ret -1; }
     pos = pos + 1;
     let high = code_unit(bytes, pos);
@@ -429,7 +444,10 @@ fn rounded_decimal(view chunks: [u32; DECIMAL_CHUNKS], sticky: bool, unit: f64) 
     let mantissa = (chunks[INTEGER_CHUNKS - 2] as i64) * CHUNK_BASE + (chunks[INTEGER_CHUNKS - 1] as i64);
     let guard = chunks[INTEGER_CHUNKS] as i64;
     for i in INTEGER_CHUNKS + 1..DECIMAL_CHUNKS {
-        if chunks[i] != 0 { sticky = true; break; }
+        if chunks[i] != 0 {
+            sticky = true;
+            break;
+        }
     }
     for i in 0..(63 - 53) {
         if mantissa < SIGNIFICAND_LIMIT { break; }
@@ -681,8 +699,14 @@ fn scan_value(view bytes: Slice<u8>, inout pos: i64, inout decoded: String) -> R
     eff { mem }
 {
     let b = peek(bytes, pos);
-    if b == 123 { pos = pos + 1; ret Result::Ok(OBJECT); }
-    if b == 91 { pos = pos + 1; ret Result::Ok(ARRAY); }
+    if b == 123 {
+        pos = pos + 1;
+        ret Result::Ok(OBJECT);
+    }
+    if b == 91 {
+        pos = pos + 1;
+        ret Result::Ok(ARRAY);
+    }
     if b == 34 {
         let escaped = scan_string(bytes, pos, decoded, false)?;
         if escaped { ret Result::Ok(ESCAPED_TEXT); }

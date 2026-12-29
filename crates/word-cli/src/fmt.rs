@@ -277,8 +277,13 @@ fn syntax(scan: &Scan) -> Result<Vec<Mark>, String> {
         }
         if key.lexical_child_path.is_empty() {
             use TokenKind::*;
-            marks[start].lines = match &scan.tokens[start].kind {
-                Import | Use | Type | Resource => 1,
+            let head = if scan.tokens[start].kind == Pub && start + 1 < scan.tokens.len() {
+                &scan.tokens[start + 1].kind
+            } else {
+                &scan.tokens[start].kind
+            };
+            marks[start].lines = match head {
+                Import | Use | Type | Resource | Const => 1,
                 Ident(w) if w == "ghost" => 1,
                 _ => 2,
             };
@@ -418,10 +423,20 @@ fn spacing(src: &str, scan: &Scan, marks: &mut [Mark]) {
                 (!padded_literal, false)
             }
             LParen | LBracket => {
-                let call = matches!(
-                    prev,
-                    Some(Ident(_) | New | RParen | RBracket | Fn | Question)
-                ) || matches!(prev, Some(Gt | Shr)) && marks[i - 1].tight_left;
+                let resource_states = token.kind == LBracket
+                    && matches!(prev, Some(Ident(_)))
+                    && i >= 2
+                    && scan.tokens[i - 2].kind == Resource;
+                let ret_index = token.kind == LBracket
+                    && matches!(prev, Some(Ret))
+                    && spans[i - 1].end == spans[i].start;
+                let call = !resource_states
+                    && (ret_index
+                        || matches!(
+                            prev,
+                            Some(Ident(_) | New | RParen | RBracket | Fn | Question)
+                        )
+                        || matches!(prev, Some(Gt | Shr)) && marks[i - 1].tight_left);
                 (call, true)
             }
             At | ColonColon => (true, true),
@@ -434,17 +449,21 @@ fn spacing(src: &str, scan: &Scan, marks: &mut [Mark]) {
                 true,
             ),
             DotDot | DotDotEq => {
-                let end = marks[i + 1].end;
-                let spaced = token.kind == DotDotEq
-                    && end > i
-                    && scan.tokens[end].kind == LBrace
-                    && scan.tokens[end + 1].kind == RBrace
-                    && spans[i - 1].end < spans[i].start
-                    && spans[i].end < spans[i + 1].start;
-                (!spaced, !spaced)
+                if token.kind == DotDot && matches!(next, Some(RBrace)) {
+                    (false, false)
+                } else {
+                    let end = marks[i + 1].end;
+                    let spaced = token.kind == DotDotEq
+                        && end > i
+                        && scan.tokens[end].kind == LBrace
+                        && scan.tokens[end + 1].kind == RBrace
+                        && spans[i - 1].end < spans[i].start
+                        && spans[i].end < spans[i + 1].start;
+                    (!spaced, !spaced)
+                }
             }
             Lt if !binary => (true, true),
-            Gt | Shr | Ge if !binary => (!matches!(prev, Some(Gt | Shr)), false),
+            Gt | Shr | Ge if !binary => (true, false),
             Minus if !binary => (false, true),
             Bang => (false, true),
             Pipe if params => {
@@ -499,6 +518,7 @@ fn layout(src: &str, scan: &Scan) -> Result<String, String> {
             if matches!(kind, RBrace)
                 && matches!(scan.tokens[index - 2].kind, LBrace)
                 && scan.spans[index - 2].end == end
+                && scan.tokens[index - 2].span.line == scan.tokens[index - 1].span.line
             {
                 lines = 0;
             }
