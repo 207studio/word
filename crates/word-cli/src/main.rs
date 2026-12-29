@@ -1611,7 +1611,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let has_program_externs = !unit.program().extern_fns.is_empty();
     let link_linux = target == "linux-x64"
         && link::host_target() == Some("linux-x64")
-        && (linker == Some(Linker::System) || has_link_flags || has_program_externs);
+        && !debug
+        && (has_link_flags
+            || (has_program_externs && (cmd == "run" || linker == Some(Linker::System))));
     let link_native = cmd == "run" && (can_link_apple(&target) || link_linux);
     let link_build = cmd == "build"
         && (can_link_apple(&target) || (link_linux && linker != Some(Linker::None) && !emit_obj))

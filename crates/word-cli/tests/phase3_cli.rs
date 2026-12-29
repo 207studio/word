@@ -888,7 +888,7 @@ fn linker_requests_that_cannot_be_honoured_fail_closed() {
     );
     wordc(
         &t.0,
-        &["build", "x.word", "--target=linux-x64", "--linker=system"],
+        &["build", "x.word", "--target=linux-arm64", "--linker=system"],
     )
     .assert(2)
     .has("E_LINKER")
