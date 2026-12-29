@@ -920,6 +920,38 @@ impl<'a> UnitCx<'_, 'a> {
             } else {
                 format!("{}::MIN", ty.display())
             };
+            let (msg, violated, hint) = if ty.is_unsigned_int() {
+                (
+                    format!("division/modulo by zero possible for `{}`", r.to_source()),
+                    format!("{} != 0", r.to_source()),
+                    format!(
+                        "add precondition `req {} > 0` or guard `{} != 0`",
+                        r.to_source(),
+                        r.to_source()
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "division/modulo trap possible (divisor == 0 or {} / -1) for `{}`",
+                        min_name,
+                        r.to_source()
+                    ),
+                    format!(
+                        "{} != 0 && !({} == {} && {} == -1)",
+                        r.to_source(),
+                        l.to_source(),
+                        min_name,
+                        r.to_source()
+                    ),
+                    format!(
+                        "add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`",
+                        r.to_source(),
+                        r.to_source(),
+                        min_name
+                    ),
+                )
+            };
             if self.check_executable(
                 crate::hir_view::CheckAt::Arithmetic,
                 f,
@@ -927,25 +959,10 @@ impl<'a> UnitCx<'_, 'a> {
                 &safe_trap,
                 Obligation {
                     code: "E_DIV_BY_ZERO",
-                    msg: &format!(
-                        "division/modulo trap possible (divisor == 0 or {} / -1) for `{}`",
-                        min_name,
-                        r.to_source()
-                    ),
-                    violated: Some(format!(
-                        "{} != 0 && !({} == {} && {} == -1)",
-                        r.to_source(),
-                        l.to_source(),
-                        min_name,
-                        r.to_source()
-                    )),
+                    msg: &msg,
+                    violated: Some(violated),
                     span: &expr.span,
-                    hint: &format!(
-                        "add precondition `req {} > 0` or guard `{} != 0` and avoid `{} / -1`",
-                        r.to_source(),
-                        r.to_source(),
-                        min_name
-                    ),
+                    hint: &hint,
                 },
             ) {
                 st.eliminated_div_checks += 1;

@@ -845,6 +845,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                     }
                 }
             }
+            let trackable_params: Vec<bool> = params
+                .iter()
+                .map(|p| {
+                    holds_pointer(Some(&p.ty))
+                        && !self.drop_releases(Some(&p.ty))
+                        && !self.contains_slice(&p.ty)
+                })
+                .collect();
             for (o, held) in exit.st.cells.iter() {
                 if let Some((i, path)) = self
                     .ids
@@ -876,13 +884,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                             } else {
                                 portable(k)
                             };
-                            let mut out = self.outside(slot, &mut BTreeMap::new(), false);
+                            let mut out = self.outside(slot, &mut BTreeMap::new(), true);
                             out.retain(|o, _| match o {
-                                Outside::Entry(idx, _) => params.get(*idx).is_some_and(|p| {
-                                    holds_pointer(Some(&p.ty))
-                                        && !self.needs_drop(Some(&p.ty))
-                                        && !self.contains_slice(&p.ty)
-                                }),
+                                Outside::Entry(idx, path) => {
+                                    segments(path).contains(&"*")
+                                        || trackable_params.get(*idx).copied().unwrap_or(false)
+                                }
                                 _ => false,
                             });
                             if out.is_empty() {

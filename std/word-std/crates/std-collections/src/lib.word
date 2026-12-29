@@ -166,6 +166,9 @@ pub fn vec_replace<T>(inout xs: Vec<T>, i: i64{0..xs.len}, own x: T) -> T
 
 pub fn vec_insert<T>(inout xs: Vec<T>, i: i64{0..=xs.len}, own x: T)
     ens xs.len == old(xs.len) + 1 && xs.cap >= old(xs.cap)
+    ens same_value(seq_get(xs.items, i), old(x))
+    ens forall j in 0..i => same_value(seq_get(xs.items, j), seq_get(old(xs.items), j))
+    ens forall j in i + 1..xs.len => same_value(seq_get(xs.items, j), seq_get(old(xs.items), j - 1))
     eff { mem }
 {
     rawbuf_insert(xs.buf, i, x);
@@ -173,6 +176,9 @@ pub fn vec_insert<T>(inout xs: Vec<T>, i: i64{0..=xs.len}, own x: T)
 
 pub fn vec_remove<T>(inout xs: Vec<T>, i: i64{0..xs.len}) -> T
     ens xs.len == old(xs.len) - 1 && xs.cap == old(xs.cap)
+    ens same_value(ret, seq_get(old(xs.items), i))
+    ens forall j in 0..i => same_value(seq_get(xs.items, j), seq_get(old(xs.items), j))
+    ens forall j in i..xs.len => same_value(seq_get(xs.items, j), seq_get(old(xs.items), j + 1))
     eff { mem }
 {
     ret rawbuf_remove(xs.buf, i);
@@ -2185,6 +2191,9 @@ impl<T> Vec<T> {
 
     pub fn insert(inout self, i: i64{0..=self.len}, own x: T)
         ens self.len == old(self.len) + 1 && self.cap >= old(self.cap)
+        ens same_value(seq_get(self.items, i), old(x))
+        ens forall j in 0..i => same_value(seq_get(self.items, j), seq_get(old(self.items), j))
+        ens forall j in i + 1..self.len => same_value(seq_get(self.items, j), seq_get(old(self.items), j - 1))
         eff { mem }
     {
         vec_insert(self, i, x);
@@ -2192,6 +2201,9 @@ impl<T> Vec<T> {
 
     pub fn remove(inout self, i: i64{0..self.len}) -> T
         ens self.len == old(self.len) - 1 && self.cap == old(self.cap)
+        ens same_value(ret, seq_get(old(self.items), i))
+        ens forall j in 0..i => same_value(seq_get(self.items, j), seq_get(old(self.items), j))
+        ens forall j in i..self.len => same_value(seq_get(self.items, j), seq_get(old(self.items), j + 1))
         eff { mem }
     {
         ret vec_remove(self, i);

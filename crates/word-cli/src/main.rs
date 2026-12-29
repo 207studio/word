@@ -336,16 +336,18 @@ fn report_rejection(
     verify_us: u128,
     std_used: Option<&str>,
     proof: &word_verify::ProofOptions,
+    trust: &trust::Trust,
 ) {
     if format_agent {
         let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+            "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}], {}}}",
             trust::solver_field(proof),
             ws::std_root_field(std_used),
             parse_us,
             verify_us,
             diags.join(", "),
+            trust.json_field(),
         );
     } else {
         if let Some(p) = std_used {
@@ -567,6 +569,7 @@ fn cmd_ir(args: &[String]) {
         }),
         false,
         &proof,
+        &file,
     );
     let unit = checked.unit;
     checked
@@ -1062,17 +1065,29 @@ fn check_single<T>(
     result: Result<T, single::Failure>,
     format_agent: bool,
     proof: &word_verify::ProofOptions,
+    file: &str,
 ) -> T {
     match result {
         Ok(c) => c,
-        Err(single::Failure::Load(e)) => merge::handle_load_error(e, format_agent),
+        Err(single::Failure::Load(mut e)) => {
+            if let LoadError::Pkg(err) = &mut e {
+                err.file.get_or_insert_with(|| file.to_owned());
+            }
+            merge::handle_load_error(e, format_agent)
+        }
         Err(single::Failure::Rejected {
-            diagnostics,
+            mut diagnostics,
+            trust,
             parse_us,
             verify_us,
             std_used,
             ..
         }) => {
+            for diagnostic in &mut diagnostics {
+                if diagnostic.file.is_empty() {
+                    diagnostic.file = file.to_owned();
+                }
+            }
             let has_cap = diagnostics
                 .iter()
                 .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
@@ -1083,6 +1098,7 @@ fn check_single<T>(
                 verify_us,
                 std_used.as_deref(),
                 proof,
+                &trust,
             );
             process::exit(if has_cap { 3 } else { 1 });
         }
@@ -1442,8 +1458,13 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             parse_us,
             verify_us,
             trust,
-        } = check_single(single::verify(&request), format_agent, &request.proof);
-        let solver_field = trust::solver_field(&request.proof);
+        } = check_single(
+            single::verify(&request),
+            format_agent,
+            &request.proof,
+            request.file,
+        );
+        let solver_field = trust::solver_stats_field(&request.proof);
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
@@ -1460,7 +1481,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 parse_us,
                 verify_us,
                 total_us,
-                pipeline::warnings_json(&unverified),
+                trust::warnings_json(&unverified),
                 trust.json_field()
             );
         } else {
@@ -1486,6 +1507,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         single::check_input(&request, None),
         format_agent,
         &request.proof,
+        request.file,
     );
     let single::Checked {
         mut unit,
@@ -1498,7 +1520,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         trust,
     } = checked;
     let trust = trust.with_proof(&request.proof, unit.runtime_checks.len());
-    let solver_field = trust::solver_field(&request.proof);
+    let solver_field = trust::solver_stats_field(&request.proof);
     let has_main = unit.program().functions.iter().any(|f| f.name == "main");
     let link_build =
         cmd == "build" && can_link_apple(&target) && unit.kind == ArtifactKind::Executable;
@@ -1804,7 +1826,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 verify_us,
                 codegen_us,
                 total_us,
-                pipeline::warnings_json(&unverified),
+                trust::warnings_json(&unverified),
                 trust.json_field()
             );
         } else {

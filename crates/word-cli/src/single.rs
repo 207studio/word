@@ -52,6 +52,7 @@ pub struct Checked {
 pub enum Failure {
     Load(LoadError),
     Rejected {
+        trust: Box<Trust>,
         diagnostics: Vec<Diagnostic>,
         unverified: Vec<String>,
         parse_us: u128,
@@ -124,7 +125,14 @@ pub fn check_plain(
     let parse_us = t_parse.elapsed().as_micros();
 
     let t_ver = Instant::now();
-    let rejected = |diagnostics: Vec<Diagnostic>, unverified| Failure::Rejected {
+    let trust = Trust::of_program(&program).with_calls(&program, &source_map);
+    let rejected = |diagnostics: Vec<Diagnostic>, unverified: Vec<String>| Failure::Rejected {
+        trust: Box::new(
+            trust
+                .clone()
+                .with_unverified(&unverified)
+                .with_proof(&req.proof, 0),
+        ),
         diagnostics,
         unverified,
         parse_us,
@@ -186,7 +194,7 @@ pub fn check_plain(
         .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
     unit.roots.record_declarations(&declared);
     unit.roots.check.extend(modular_verified);
-    let trust = Trust::of_program(&declared)
+    let trust = trust
         .union(Trust::of_program(unit.program()))
         .for_unit(&unit)
         .with_unverified(&unverified);
@@ -257,7 +265,12 @@ pub(crate) fn check_std(
                 .collect()
         })
         .unwrap_or_default();
+    let trust = Trust::of_workspace(&ws, &closure, std_used.as_deref().map(Path::new))
+        .with_unverified(&unverified)
+        .with_check_origins(&results)
+        .with_crate_checks(results.iter().map(|r| r.runtime_checks).sum());
     let rejected = |diagnostics| Failure::Rejected {
+        trust: Box::new(trust.clone().with_proof(&proof, 0)),
         diagnostics,
         unverified: unverified.clone(),
         parse_us,
@@ -298,10 +311,7 @@ pub(crate) fn check_std(
         report.eliminated_bounds_checks += r.eliminated_bounds_checks;
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
-    let trust = Trust::of_crates(&ws, &closure)
-        .for_unit(&unit)
-        .with_unverified(&unverified)
-        .with_crate_checks(results.iter().map(|r| r.runtime_checks).sum());
+    let trust = trust.for_unit(&unit);
     Ok(Checked {
         trust,
         unit,

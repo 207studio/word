@@ -161,6 +161,15 @@ pub struct WorkspaceVerifySummary {
 }
 
 impl WorkspaceVerifySummary {
+    fn trust(&self, ws: &ResolvedWorkspace, std_used: Option<&str>) -> Trust {
+        Trust::of_workspace(
+            ws,
+            self.results.iter().map(|r| &r.crate_name),
+            std_used.map(Path::new),
+        )
+        .with_check_origins(&self.results)
+    }
+
     pub fn is_ok(&self) -> bool {
         self.results.iter().all(|r| r.diagnostics.is_empty())
     }
@@ -1147,15 +1156,16 @@ fn cmd_ws_verify(args: &[String]) {
     let total_us = t0.elapsed().as_micros();
     let ok = summary.is_ok();
     let unverified = summary.unverified_generics();
-    let trust = ok.then(|| {
-        Trust::of_crates(&ws, summary.results.iter().map(|r| &r.crate_name))
-            .for_workspace(&ws, &selected, crate_filter.as_deref(), &target)
-            .with_unverified(&unverified)
-            .with_proof(
-                &proof,
-                summary.results.iter().map(|r| r.runtime_checks).sum(),
-            )
-    });
+    let mut trust = summary
+        .trust(&ws, std_used.as_deref())
+        .with_unverified(&unverified)
+        .with_proof(
+            &proof,
+            summary.results.iter().map(|r| r.runtime_checks).sum(),
+        );
+    if ok {
+        trust = trust.for_workspace(&ws, &selected, crate_filter.as_deref(), &target);
+    }
 
     if agent_fmt {
         let crates_json: Vec<String> = summary
@@ -1170,11 +1180,11 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}{}}}",
-            crate::trust::solver_field(&proof),
+            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}, {}}}",
+            crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             ok,
-            json_str(trust.as_ref().map_or("rejected", Trust::status)),
+            json_str(if ok { trust.status() } else { "rejected" }),
             json_str(&target),
             jobs,
             summary.results.len(),
@@ -1187,10 +1197,10 @@ fn cmd_ws_verify(args: &[String]) {
             total_us,
             crates_json.join(", "),
             all_diags.join(", "),
-            pipeline::warnings_json(&unverified),
-            trust.map(|t| format!(", {}", t.json_field())).unwrap_or_default(),
+            crate::trust::warnings_json(&unverified),
+            trust.json_field(),
         );
-    } else if let Some(trust) = trust {
+    } else if ok {
         print_std_root(std_used.as_deref());
         pipeline::print_unverified_warning(&unverified);
         println!(
@@ -1718,13 +1728,17 @@ fn cmd_ws_build(args: &[String]) {
                     .map(diag_to_json)
                     .collect();
                 println!(
-                    "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}]}}",
+                    "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
                     crate::trust::solver_field(&proof),
                     json_str(target),
                     parse_us,
                     summary.total_verify_us,
                     crates_json.join(", "),
                     all_diags.join(", "),
+                    summary.trust(ws, loads[target].std_used.as_deref())
+                        .with_unverified(&summary.unverified_generics())
+                        .with_proof(&proof, summary.results.iter().map(|r| r.runtime_checks).sum())
+                        .json_field(),
                 );
             } else {
                 eprintln!("WS BUILD ABORTED — VERIFICATION FAILED [{}]:", target);
@@ -1752,11 +1766,9 @@ fn cmd_ws_build(args: &[String]) {
     let trust = target_summaries
         .iter()
         .map(|(target, summary)| {
-            Trust::of_crates(
-                &loads[target].ws,
-                summary.results.iter().map(|r| &r.crate_name),
-            )
-            .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
+            summary
+                .trust(&loads[target].ws, loads[target].std_used.as_deref())
+                .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum())
         })
         .fold(Trust::default(), |a, b| a.union(b))
         .with_unverified(&unverified);
@@ -2069,13 +2081,13 @@ fn cmd_ws_build(args: &[String]) {
             .collect();
         println!(
             "{{{}{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}, {}}}",
-            crate::trust::solver_field(&proof),
+            crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             release,
             parse_us,
             total_us,
             items.join(", "),
-            pipeline::warnings_json(&unverified),
+            crate::trust::warnings_json(&unverified),
             trust.json_field(),
         );
     } else {

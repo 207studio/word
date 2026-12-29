@@ -587,6 +587,60 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.cx.track && ty.is_some_and(|t| self.cx.table.info.needs_drop(t))
     }
 
+    fn drop_releases(&mut self, ty: Option<&Type>) -> bool {
+        self.cx.track && ty.is_some_and(|t| self.drop_releases_rec(t, 0))
+    }
+
+    fn drop_releases_rec(&mut self, ty: &Type, depth: usize) -> bool {
+        if depth > 8 || !self.cx.table.info.needs_drop(ty) {
+            return false;
+        }
+        match ty {
+            Type::Struct(n) | Type::Enum(n) => {
+                let key = self.cx.table.type_key(&self.crate_name, n);
+                if let Some(unit_key) = self.cx.drops.get(&key).cloned() {
+                    self.asked.insert(unit_key.clone());
+                    if self
+                        .cx
+                        .placements
+                        .get(&unit_key)
+                        .is_none_or(|p| !p.kills.is_empty())
+                    {
+                        return true;
+                    }
+                }
+                match ty {
+                    Type::Struct(_) => {
+                        self.cx
+                            .table
+                            .struct_decl(&self.crate_name, n)
+                            .is_some_and(|sd| {
+                                sd.fields
+                                    .iter()
+                                    .any(|(_, t)| self.drop_releases_rec(t, depth + 1))
+                            })
+                    }
+                    Type::Enum(_) => {
+                        self.cx
+                            .table
+                            .enum_decl(&self.crate_name, n)
+                            .is_some_and(|ed| {
+                                ed.variants
+                                    .iter()
+                                    .filter_map(|v| v.payload.as_ref())
+                                    .any(|t| self.drop_releases_rec(t, depth + 1))
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            Type::Array(elem, _) | Type::NamedArray(elem, _) => {
+                self.drop_releases_rec(elem, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     fn diag(&mut self, span: Span, message: String) {
         if self.seen.insert((span, message.clone())) {
             self.report.diags.push((span, message));
@@ -1631,7 +1685,7 @@ fn analyze_with(
     }
     flow.report.exhausted = work.exhausted();
     let allow_deref = if flow.cx.track_fresh_cells {
-        f.ret_ownership != Ownership::Inout && !flow.needs_drop(Some(&f.ret_ty))
+        f.ret_ownership != Ownership::Inout && !flow.drop_releases(Some(&f.ret_ty))
     } else {
         f.ret_ty.is_numeric()
     };

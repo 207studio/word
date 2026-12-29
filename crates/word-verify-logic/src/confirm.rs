@@ -47,6 +47,10 @@ enum Slot {
         elem: Type,
         len: LinExpr,
     },
+    ContractCells {
+        elem: Type,
+        len: LinExpr,
+    },
     Load {
         read: LinExpr,
         len: LinExpr,
@@ -134,6 +138,30 @@ impl Terms {
                 len,
             };
         }
+    }
+
+    pub fn record_contract_cells(&mut self, name: &str, elem: &Type, len: LinExpr) {
+        self.slots
+            .entry(name.to_string())
+            .and_modify(|slot| {
+                if matches!(slot, Slot::Opaque) {
+                    *slot = Slot::ContractCells {
+                        elem: elem.clone(),
+                        len: len.clone(),
+                    };
+                }
+            })
+            .or_insert_with(|| Slot::ContractCells {
+                elem: elem.clone(),
+                len,
+            });
+    }
+
+    pub fn is_loop_slot(&self, name: &str) -> bool {
+        matches!(
+            self.slots.get(name),
+            Some(Slot::Known(Term::Loop) | Slot::LoopCells { .. })
+        )
     }
 
     pub fn forget(&mut self, name: &str) {
@@ -303,7 +331,9 @@ impl<'a> Exact<'a> {
                 }
                 checked_element(elem, self.lin(read, depth + 1)?)
             }
-            Some(Slot::Opaque | Slot::Unusable | Slot::LoopCells { .. }) => None,
+            Some(
+                Slot::Opaque | Slot::Unusable | Slot::LoopCells { .. } | Slot::ContractCells { .. },
+            ) => None,
             None => self
                 .names_a_parameter(name)
                 .then(|| self.input(name))
@@ -397,6 +427,16 @@ impl<'a> Exact<'a> {
                     }
                     let value = checked_element(elem, self.cell_input(array, k)?)?;
                     self.read_loop = true;
+                    return Some(value);
+                }
+                if let Some(Slot::ContractCells { elem, len }) =
+                    self.candidate.terms.slots.get(array)
+                {
+                    if self.replay == Replay::Inputs || k < 0 || k >= self.lin(len, depth + 1)? {
+                        return None;
+                    }
+                    let value = checked_element(elem, self.cell_input(array, k)?)?;
+                    self.read_contract = true;
                     return Some(value);
                 }
                 self.entry_cell(array, k, None, quantified.then_some(0))

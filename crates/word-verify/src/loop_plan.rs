@@ -77,6 +77,7 @@ pub(crate) struct Frame {
     pub(crate) ranges: Vec<String>,
     pub(crate) measure: Option<(Expr, LinExpr)>,
     pub(crate) guard_checked: bool,
+    pub(crate) exact_counter: Option<String>,
     pub(crate) audit: Rc<Option<crate::loop_replay::Audit>>,
     pub(crate) written: Vec<Expr>,
     pub(crate) roots: HashSet<String>,

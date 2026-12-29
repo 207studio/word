@@ -211,7 +211,7 @@ impl UnitCx<'_, '_> {
                     })?;
                 Some((source, LinExpr::constant(n as i128)))
             }
-            Type::Generic { name, .. } if name == "Seq" => {
+            Type::Generic { name, args } if name == "Seq" => {
                 let model = if path == root {
                     e.clone()
                 } else {
@@ -221,7 +221,13 @@ impl UnitCx<'_, '_> {
                     }
                 };
                 let id = self.location(&model, st, subst)?.id;
-                Some(st.sequence_at(&id))
+                let (array, len) = st.sequence_at(&id);
+                if let Some(elem) = args.first().filter(|t| flat_element(t)) {
+                    st.terms
+                        .borrow_mut()
+                        .record_contract_cells(&array, elem, len.clone());
+                }
+                Some((array, len))
             }
             _ => None,
         }

@@ -19,7 +19,7 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_3");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_4");
     hash.write_str(&graph.target);
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {

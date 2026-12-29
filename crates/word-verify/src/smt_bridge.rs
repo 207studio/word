@@ -13,6 +13,44 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
 pub(crate) use word_verify_logic::prove::{bool_equality, comparison, formula_size};
 
+fn collect_formula_vars<'a>(f: &'a Formula, out: &mut std::collections::BTreeSet<&'a str>) {
+    match f {
+        Formula::True | Formula::False | Formula::Unknown(_) => {}
+        Formula::Le(lin) => out.extend(lin.coeffs.keys().map(String::as_str)),
+        Formula::Not(inner) => collect_formula_vars(inner, out),
+        Formula::And(parts) | Formula::Or(parts) => {
+            for p in parts {
+                collect_formula_vars(p, out);
+            }
+        }
+    }
+}
+
+fn exact_range_witness(st: &VerifyState, goal: &Formula) -> bool {
+    if st.active_loop_invs.is_empty() {
+        return false;
+    }
+    let mut exact_ssas = std::collections::BTreeSet::new();
+    for frame in st.active_loop_invs.iter() {
+        let Some(counter) = frame.exact_counter.as_deref() else {
+            return false;
+        };
+        if let Some(ssa) = frame.header.get(counter) {
+            exact_ssas.insert(ssa.as_str());
+        } else {
+            return false;
+        }
+    }
+    let mut vars = std::collections::BTreeSet::new();
+    collect_formula_vars(goal, &mut vars);
+    if vars.is_empty() || !vars.iter().any(|v| exact_ssas.contains(*v)) {
+        return false;
+    }
+    let terms = st.terms.borrow();
+    vars.iter()
+        .all(|v| exact_ssas.contains(*v) || !terms.is_loop_slot(v))
+}
+
 fn summarize_known_bounds(f: &FnDecl, st: &VerifyState) -> Vec<String> {
     let mut out = Vec::new();
     let binding = |name: &str| {
@@ -167,11 +205,21 @@ impl<'a> UnitCx<'_, 'a> {
             replay_with_theory(candidate, &self.theory.borrow())
         };
         match witness {
-            WitnessClass::Loop(model) => (crate::DiagCause::InsufficientInvariant, Some(model)),
+            WitnessClass::Loop(model) => {
+                if exact_range_witness(st, goal) {
+                    (crate::DiagCause::RealCounterexample, Some(model))
+                } else {
+                    (crate::DiagCause::InsufficientInvariant, Some(model))
+                }
+            }
             WitnessClass::Real(model) | WitnessClass::Contract(model)
                 if !st.active_loop_invs.is_empty() =>
             {
-                (crate::DiagCause::InsufficientInvariant, Some(model))
+                if exact_range_witness(st, goal) {
+                    (crate::DiagCause::RealCounterexample, Some(model))
+                } else {
+                    (crate::DiagCause::InsufficientInvariant, Some(model))
+                }
             }
             WitnessClass::Unconfirmed if !st.active_loop_invs.is_empty() => {
                 (crate::DiagCause::InsufficientInvariant, None)

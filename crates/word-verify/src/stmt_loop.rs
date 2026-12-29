@@ -17,6 +17,50 @@ struct Loop<'a> {
     guard_writes: bool,
 }
 
+fn body_has_early_exit(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match &s.kind {
+        StmtKind::Break | StmtKind::Return(_) => true,
+        StmtKind::If {
+            then_body,
+            else_body,
+            ..
+        } => body_has_early_exit(then_body) || body_has_early_exit(else_body),
+        StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+            arms.iter().any(|a| body_has_early_exit(&a.body))
+        }
+        _ => false,
+    })
+}
+
+fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
+    if !test_prefix.is_empty() || body_has_early_exit(body) {
+        return None;
+    }
+    let ExprKind::BinOp(BinOp::Lt, lhs, rhs) = &cond.kind else {
+        return None;
+    };
+    let (ExprKind::Var(counter), ExprKind::Var(hi)) = (&lhs.kind, &rhs.kind) else {
+        return None;
+    };
+    if !hi.starts_with("__for_hi_") {
+        return None;
+    }
+    let Some(Stmt {
+        kind: StmtKind::Assign { name, value },
+        ..
+    }) = body.last()
+    else {
+        return None;
+    };
+    let ExprKind::BinOp(BinOp::Add, v, step) = &value.kind else {
+        return None;
+    };
+    (name == counter
+        && matches!(&v.kind, ExprKind::Var(cur) if cur == counter)
+        && matches!(step.kind, ExprKind::Int(1)))
+    .then(|| counter.clone())
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn for_range(
         &mut self,
@@ -435,11 +479,13 @@ impl<'a> UnitCx<'_, 'a> {
         let mut body_st = st.clone();
         body_st.simplify_loop_entry();
         body_st.break_states = Vec::new();
+        let exact_counter = exact_for_range_counter(test_prefix, cond, body);
         body_st.active_loop_invs.push(Frame {
             header: Default::default(),
             ranges: pinned.clone(),
             measure: None,
             guard_checked: false,
+            exact_counter,
             audit: Rc::new(None),
             written: invariants.to_vec(),
             roots: pre_loop_roots.clone(),

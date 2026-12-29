@@ -99,7 +99,7 @@ where
     format!("[{}]", parts.join(", "))
 }
 
-fn relative_file(file: &str) -> &str {
+pub(crate) fn relative_file(file: &str) -> &str {
     let path = std::path::Path::new(file);
     if path.starts_with("/dev") || path.starts_with("/proc") {
         return file;
@@ -303,9 +303,10 @@ impl<'a> Issue<'a> {
 
     pub fn emit(&self, agent: bool) {
         if agent {
+            let fields = self.fields();
             println!(
-                r#"{{"ok": false, "status": "rejected", {}}}"#,
-                self.fields()
+                r#"{{"ok": false, "status": "rejected", {fields}, "diagnostics": [{{{fields}}}], "warnings": {}}}"#,
+                crate::trust::warnings_json(&[])
             );
             return;
         }

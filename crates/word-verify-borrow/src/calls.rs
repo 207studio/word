@@ -383,10 +383,36 @@ impl<'t, 'a> Flow<'t, 'a> {
             {
                 let table = self.cx.table;
                 if let Some(sig) = table.sig(&self.crate_name, target) {
-                    self.user_call(e, target, passed, sig.params);
-                    return Val::default();
+                    let (arg_vals, _) = self.user_call(e, target, passed, sig.params);
+                    let mut origins = Slot::new();
+                    for v in &arg_vals {
+                        join_slot(&mut origins, &flatten(&v.prov));
+                    }
+                    let mut out = Val::default();
+                    if !origins.is_empty() {
+                        embed(&mut out.prov, ".thread", &single_slot(origins));
+                    }
+                    return out;
                 }
             }
+        }
+        if callee == "thread.join" {
+            let base = self.st.vars.len();
+            for a in args {
+                let v = self.consume(a);
+                self.st.push("", v);
+            }
+            if let Some((_, handle)) = self.st.vars.get(base).cloned() {
+                let held = flatten(&handle.prov);
+                if !held.is_empty() {
+                    self.live(&held, e.span, || {
+                        "use-after-free: spawned thread may access storage freed before `thread.join`"
+                            .to_string()
+                    });
+                }
+            }
+            self.st.vars.truncate(base);
+            return Val::of(Some(Type::I64));
         }
         if matches!(callee, "mem.free" | "mem.realloc" | "slice.from_buf")
             || callee.starts_with("mem.load_")
@@ -578,19 +604,37 @@ impl<'t, 'a> Flow<'t, 'a> {
                 self.copy_cells(&first, &val(2));
                 Val::default()
             }
-            "atomic.fetch_add" | "atomic.cas" => Val {
-                counted: true,
-                counter: if callee == "atomic.fetch_add" {
+            "atomic.fetch_add" | "atomic.cas" => {
+                let mut out = self.load(&first, args.first(), args.get(1), e.span);
+                out.counted = true;
+                out.counter = if callee == "atomic.fetch_add" {
                     self.counter_change(&first, val(1).counter, val(2).counter, e.span)
                 } else {
                     self.counter_write(&first, val(1).counter);
+                    if let Some(new_val) = vals.get(3) {
+                        self.store(&first, args.get(1), new_val);
+                    }
                     Counter::Unknown
-                },
-                ty: Some(Type::I64),
-                ..Val::default()
-            },
+                };
+                out.ty = Some(Type::I64);
+                out
+            }
             "os.env" => Val::of(Some(Type::Slice(Box::new(Type::U8)))),
-            _ => Val::default(),
+            _ => {
+                if self.cx.track_fresh_cells && self.st.find(callee).is_some() {
+                    let mut origins = Slot::new();
+                    for arg in &vals {
+                        join_slot(&mut origins, &flatten(&arg.prov));
+                    }
+                    if !origins.is_empty() {
+                        return Val {
+                            prov: single_slot(origins),
+                            ..Val::default()
+                        };
+                    }
+                }
+                Val::default()
+            }
         }
     }
 

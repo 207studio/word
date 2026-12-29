@@ -15,7 +15,9 @@ This document is an honest, evidence-backed release audit of **WORD 3.0** (`word
 
 ## 2. Full Trust-Assumption Transparency Ledger
 
-WORD reports `PROVEN OK` only when zero trust assumptions were required; otherwise every assumption is printed in both CLI banners and `--format=agent` JSON (`trust_assumptions`).
+The release measurements below report the combined `trust_assumptions` for each verification. `PROVEN OK` means the ledger is empty. A clean capability audit means the declared budgets and seals were respected. A program using a safe collection API can still depend on `raw_mem` inside `std-alloc`.
+
+The Wave 3.1-C agent JSON adds `user_trust_assumptions` for the input and non-stdlib crates and `std_trust_assumptions` for crates under the selected standard library root. An assumption can appear in both. Check the combined ledger for all proof dependencies and the two lists to locate their origins. An empty user list leaves any standard library assumptions in force.
 
 | Unit / Workspace | Crates | Verified Fns | Cold `--no-cache` Verify | Eliminated Bounds Checks | Capability Audit | Trust Assumptions Reported |
 |---|---:|---:|---:|---:|---|---|
@@ -97,14 +99,14 @@ Lexer, recursive-descent parser, `Box<Expr>`/`Vec<Expr>` AST with `dec e` struct
 
 ## 6. Stage 12-Seal Hardening Addendum (3-Model Cold Eval + AI-Agent-First)
 
-All findings from the independent 3-model cold evaluation (`GPT-6.3 Astra`, `Claude Opus 5.6`, `Claude Mythos 5.2`) on `c59abf1` were resolved and verified on top of Stage 12:
+Stage 12-Seal addressed the following findings from the independent 3-model cold evaluation (`GPT-6.3 Astra`, `Claude Opus 5.6`, `Claude Mythos 5.2`) on `c59abf1`.
 
-- **Guarantee Statement**: WORD 3.0 delivers **0 violations of proved specifications & memory/arithmetic safety under disclosed trust assumptions** (`trust_assumptions` ledger printed in both CLI banners and `--format=agent` JSON).
+- **Safe-code guarantee**. For verified safe WORD code, the guarantee is zero violations of proved specifications and memory and arithmetic safety under the disclosed trust assumptions. Code using `raw_mem` must uphold pointer validity, allocation bounds and lifetimes. This obligation applies equally to user code and sealed standard library implementations.
 - **[P0] Linear-per-arm synthesized recursive enum `drop` verification**: Eliminated cross-arm budget explosion on recursive `Box<Expr>` AST enums and attributed diagnostics to the enum's declaration span (never `std-core/lib.word:0:0`). Measured uncached release verification: 10 variants × 2 `Box<Expr>` **424 ms** median, 20 variants × 1 `Box<Expr>` **449 ms** median (previously >16.7M work units `E_VERIFICATION_BUDGET`).
 - **[P1] Sub-10 ms warm verify & caller `use` cache isolation**:
   - 100%-hit single-file verification trimmed from **348.6 ms → 8.02 ms** (**43.5× faster**).
   - Adding `use std_core::*;` or `use std_alloc::*;` produces **868/868** stdlib cache hits (**0** fresh stdlib proof queries); `WORD_CACHE_DIR` normalizes `..` segments; `--seed-std-cache` writes 22 clean `.v3` records and clears any legacy `.ok` markers.
-- **[P1] `raw_mem` container handle provenance (`Placement.fresh_cells`)**: Pure generic interprocedural heap-cell tracking across fresh allocations (`0` stdlib matchers) rejects **11/11** post-release container handle extractions (`Box`, `Vec<i64>`, `Vec<Struct>`, `HashMap`, `AtomicI64`, `Option`, `Slice`, `String`, double-free, and derived-pointer cases) while `std/word-std` verifies in **31.0 s** (`11 crates, 2,388 fns, WS PROVEN`).
+- **[P1] `raw_mem` container handle provenance**. The `stage12_seal_verify` regression suite checks that `Placement.fresh_cells` tracking rejects reads through freed handles recovered from `Box`, `Vec<i64>`, `Vec<Holder>` and `AtomicI64`. These cases demonstrate specific detections. Arbitrary pointer provenance and lifetime management remain inside the `raw_mem` trust boundary.
 - **[P1] Accurate non-releasing `drop` facts**: `carry.rs` `drop_may_free` consults actual `FnSummary` release facts instead of `mem`/`raw_mem` effect presence alone, eliminating false rejections on non-releasing custom destructors while keeping releasing and pre-release destructors rejected.
 - **[P1] `Eq`/`Hash`, recursive tree `dec`/`inout`, and branch-push scaling**: Payload enums, structs with `Vec` fields, loop hashes, and scalar `model key` projections supported while keeping invalid `Eq`/`Hash` rejected; early-`ret` `dec` and `inout` tree insertion fixed; 24-branch loop `if/else if/else` + `push` + post-loop `out[0]` verifies cleanly.
 - **[P2] AI-Agent-First diagnostics & ergonomics**:
@@ -114,7 +116,7 @@ All findings from the independent 3-model cold evaluation (`GPT-6.3 Astra`, `Cla
 
 ## 7. Known Limitations & WORD 3.1 AI-Agent-First Roadmap
 
-1. **Verified-Boundary Contracted `extern "C"` FFI**: Contracted `extern "C"` bindings checked at every WORD call site and tracked per-call-site in `--format=agent` `trust_assumptions` (`ffi_calls` ledger), enabling AI agents to call battle-tested C/Rust libraries (TLS, SQLite, HTTP/2, GPU, OS APIs) without leaving WORD's verified boundary.
+1. **Contracted `extern "C"` FFI**. The Wave 3.1-C `ffi_calls` array lists direct calls to external declarations with caller, callee, file and line. Contract checking at those sites is planned. Foreign implementations remain trusted.
 2. **Anti-Spec-Weakening Guardrails (`--spec-lock`)**: Optional contract-diff verification preventing autonomous coding agents from silently weakening `req`/`ens`/`inv` to force failing proofs green.
 3. **5,000+ LOC Autonomous Agent Stress Benchmark**: Public benchmark measuring first-shot pass rate, false-rejection rate, and edit-verify latency for autonomous AI agents authoring multi-thousand-LOC programs without compiler edits.
 4. **Native Codegen, UI & Debug Info**: Loop-invariant code motion, register allocation improvements, and SIMD byte scanning in `std-json` to close the 2× runtime gap vs LLVM `-O2` (without adopting LLVM); pre-seeded `.v3` stdlib cache bundles alongside compiler releases; full macOS Metal / Web Canvas2D PAL ABI v1 widget polish, DWARF v4 struct/enum local-variable debug info, and expanded self-hosting.

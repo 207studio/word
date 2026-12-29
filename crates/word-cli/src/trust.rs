@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_hir::canonical_key;
 use word_manifest::manifest::CrateKind;
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects, has_recursive_calls, ProofOptions, SolverStats};
+use word_verify::{audit_program_effects, recursive_functions, ProofOptions, SolverStats};
 
 use crate::audit;
-use crate::json::json_str_array;
+use crate::json::{json_str, json_str_array, relative_file};
 use crate::pipeline::{self, ArtifactKind, CheckedUnit, Roots};
 
 fn trusted_model(expr: &Expr) -> bool {
@@ -71,13 +72,33 @@ pub fn declaration_counts(program: &ast::Program) -> String {
     format!("{{{}}}", fields.join(", "))
 }
 
+static SOLVER_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
+const SOLVER_CODE: &str = "W_SOLVER_UNAVAILABLE";
+const SOLVER_MESSAGE: &str = "--solver=z3 requested but the version of z3 could not be determined";
+const SOLVER_HINT: &str = "set WORD_Z3=/path/to/z3 or install z3 on PATH";
+
+pub fn warnings_json(unverified: &[String]) -> String {
+    let mut warnings = pipeline::warnings_json(unverified);
+    if SOLVER_UNAVAILABLE.is_completed() {
+        warnings.pop();
+        if !unverified.is_empty() {
+            warnings.push_str(", ");
+        }
+        warnings.push_str(&format!(
+            r#"{{"code": "{SOLVER_CODE}", "message": "{SOLVER_MESSAGE}", "hint": "{SOLVER_HINT}"}}]"#
+        ));
+    }
+    warnings
+}
+
 pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
     match arg {
         "--solver=z3" => {
-            let first = options.solver_stats().is_none();
             options.enable_z3();
-            if first && options.solver_identity().is_none() {
-                eprintln!("warning[W_SOLVER_UNAVAILABLE]: --solver=z3 requested but the version of z3 could not be determined. Check that z3 is installed and on PATH.");
+            if options.solver_identity().is_none() {
+                SOLVER_UNAVAILABLE.call_once(|| {
+                    eprintln!("warning[{SOLVER_CODE}]: {SOLVER_MESSAGE}. {SOLVER_HINT}")
+                });
             }
         }
         "--runtime-checks" => options.runtime_checks = true,
@@ -87,6 +108,14 @@ pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
 }
 
 pub fn solver_field(options: &ProofOptions) -> String {
+    format!(
+        r#"{}"warnings": {}, "#,
+        solver_stats_field(options),
+        warnings_json(&[])
+    )
+}
+
+pub fn solver_stats_field(options: &ProofOptions) -> String {
     if let Some(SolverStats {
         unsat,
         sat,
@@ -103,77 +132,172 @@ pub fn solver_field(options: &ProofOptions) -> String {
     }
 }
 
+const STRICT: [&str; 6] = [
+    "raw_mem",
+    "trusted_model",
+    "ffi",
+    "diverge",
+    "stack_bound",
+    "rt.trap",
+];
+const NON_STRICT: [&str; 3] = ["runtime_check", "z3", "unverified_generic"];
+
+fn ordered_names() -> impl Iterator<Item = &'static str> {
+    STRICT.into_iter().chain(NON_STRICT)
+}
+
+type Assumptions = BTreeSet<&'static str>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FfiCallSite {
+    caller: String,
+    callee: String,
+    symbol: String,
+    file: String,
+    line: usize,
+    col: usize,
+}
+
+impl FfiCallSite {
+    fn json(&self) -> String {
+        format!(
+            r#"{{"caller": {}, "callee": {}, "symbol": {}, "file": {}, "line": {}, "col": {}}}"#,
+            json_str(&self.caller),
+            json_str(&self.callee),
+            json_str(&self.symbol),
+            json_str(&self.file),
+            self.line,
+            self.col
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
-    raw_mem: bool,
-    trusted_model: bool,
-    ffi: bool,
-    diverge: bool,
-    stack_bound: bool,
+    user_assumptions: Assumptions,
+    std_assumptions: Assumptions,
+    std_crates: BTreeSet<String>,
+    ffi_calls: Vec<FfiCallSite>,
     traps: TrapSites,
     runtime_checks: usize,
     crate_runtime_checks: usize,
-    z3: bool,
-    unverified_generic: bool,
+}
+
+fn write_name(bytes: &mut Vec<u8>, name: &str) -> Option<()> {
+    if name.is_empty() || name.contains('\0') {
+        return None;
+    }
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(0);
+    Some(())
+}
+
+fn read_name<'a>(data: &mut &'a [u8]) -> Option<&'a str> {
+    let end = data.iter().position(|&b| b == 0)?;
+    let name = std::str::from_utf8(&data[..end]).ok()?;
+    *data = &data[end + 1..];
+    Some(name)
+}
+
+fn read_number(data: &mut &[u8]) -> Option<u32> {
+    let (n, rest) = data.split_first_chunk::<4>()?;
+    *data = rest;
+    Some(u32::from_le_bytes(*n))
 }
 
 impl Trust {
     pub fn encode_strict(&self) -> Option<Vec<u8>> {
-        if self.has_guards() || self.z3 || self.unverified_generic {
-            return None;
+        let mut bytes = Vec::new();
+        for group in [&self.user_assumptions, &self.std_assumptions] {
+            if !group.iter().all(|name| STRICT.contains(name)) {
+                return None;
+            }
+            bytes.extend(STRICT.map(|name| u8::from(group.contains(name))));
         }
-        let mut bytes = [
-            self.raw_mem,
-            self.trusted_model,
-            self.ffi,
-            self.diverge,
-            self.stack_bound,
-        ]
-        .map(u8::from)
-        .to_vec();
+        for name in &self.std_crates {
+            write_name(&mut bytes, name)?;
+        }
+        bytes.push(0);
+        for call in &self.ffi_calls {
+            write_name(&mut bytes, &call.caller)?;
+            write_name(&mut bytes, &call.callee)?;
+            write_name(&mut bytes, &call.symbol)?;
+            write_name(&mut bytes, &call.file)?;
+            bytes.extend_from_slice(&u32::try_from(call.line).ok()?.to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(call.col).ok()?.to_le_bytes());
+        }
+        bytes.push(0);
         for site in &self.traps.0 {
             bytes.extend_from_slice(&site.file_id.to_le_bytes());
             bytes.extend_from_slice(&u32::try_from(site.line).ok()?.to_le_bytes());
             bytes.extend_from_slice(&u32::try_from(site.col).ok()?.to_le_bytes());
             for name in &site.path {
-                if name.is_empty() || name.contains('\0') {
-                    return None;
-                }
-                bytes.extend_from_slice(name.as_bytes());
-                bytes.push(0);
+                write_name(&mut bytes, name)?;
             }
             bytes.push(0);
         }
         Some(bytes)
     }
 
-    pub fn decode_strict(bytes: &[u8]) -> Option<Self> {
-        let (flags, mut data) = bytes.split_first_chunk::<5>()?;
-        if flags.iter().any(|&flag| flag > 1) {
-            return None;
-        }
-        let [raw_mem, trusted_model, ffi, diverge, stack_bound] = flags.map(|flag| flag != 0);
-        let mut traps = TrapSites::default();
-        while !data.is_empty() {
-            let mut next = || {
-                let (n, rest) = data.split_first_chunk::<4>()?;
+    pub fn decode_strict(mut data: &[u8]) -> Option<Self> {
+        let mut trust = Self::default();
+        for group in [&mut trust.user_assumptions, &mut trust.std_assumptions] {
+            for name in STRICT {
+                let (flag, rest) = data.split_first()?;
                 data = rest;
-                Some(u32::from_le_bytes(*n))
-            };
-            let file_id = next()?;
-            let line = next()? as usize;
-            let col = next()? as usize;
+                match flag {
+                    0 => {}
+                    1 => {
+                        group.insert(name);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        loop {
+            let name = read_name(&mut data)?;
+            if name.is_empty() {
+                break;
+            }
+            if !trust.std_crates.insert(name.to_owned()) {
+                return None;
+            }
+        }
+        loop {
+            let caller = read_name(&mut data)?;
+            if caller.is_empty() {
+                break;
+            }
+            let callee = read_name(&mut data)?;
+            let symbol = read_name(&mut data)?;
+            let file = read_name(&mut data)?;
+            let line = read_number(&mut data)? as usize;
+            let col = read_number(&mut data)? as usize;
+            if callee.is_empty() || symbol.is_empty() || file.is_empty() || line == 0 || col == 0 {
+                return None;
+            }
+            trust.ffi_calls.push(FfiCallSite {
+                caller: caller.to_owned(),
+                callee: callee.to_owned(),
+                symbol: symbol.to_owned(),
+                file: file.to_owned(),
+                line,
+                col,
+            });
+        }
+        while !data.is_empty() {
+            let file_id = read_number(&mut data)?;
+            let line = read_number(&mut data)? as usize;
+            let col = read_number(&mut data)? as usize;
             let mut path = Vec::new();
             loop {
-                let end = data.iter().position(|&b| b == 0)?;
-                let name = std::str::from_utf8(&data[..end]).ok()?;
-                data = &data[end + 1..];
+                let name = read_name(&mut data)?;
                 if name.is_empty() {
                     break;
                 }
                 path.push(name.to_owned());
             }
-            if !traps.0.insert(TrapSite {
+            if !trust.traps.0.insert(TrapSite {
                 path,
                 file_id,
                 line,
@@ -182,63 +306,139 @@ impl Trust {
                 return None;
             }
         }
-        Some(Self {
-            raw_mem,
-            trusted_model,
-            ffi,
-            diverge,
-            stack_bound,
-            traps,
-            ..Self::default()
-        })
+        Some(trust)
+    }
+
+    fn group(&mut self, owner: &str) -> &mut Assumptions {
+        let name = owner.split_once("::").map_or(owner, |(name, _)| name);
+        if self.std_crates.contains(name) {
+            &mut self.std_assumptions
+        } else {
+            &mut self.user_assumptions
+        }
     }
 
     pub fn of_program(program: &ast::Program) -> Self {
+        Self::default().scan(program)
+    }
+
+    fn scan(mut self, program: &ast::Program) -> Self {
         let report = audit_program_effects(program, &BTreeMap::new());
-        let audited = report
-            .fn_direct_effects
-            .values()
-            .chain(report.fn_transitive_effects.values())
-            .flatten();
-        let declared = (program.functions.iter().flat_map(|f| &f.effects))
-            .chain(program.drops.iter().flat_map(|d| &d.effects))
-            .chain(program.extern_fns.iter().flat_map(|e| &e.effects))
-            .chain(
-                program
-                    .ifaces
-                    .iter()
-                    .flat_map(|i| &i.methods)
-                    .flat_map(|m| &m.effects),
-            );
-        let mut trust = Trust {
-            trusted_model: program
-                .structs
-                .iter()
-                .flat_map(|s| &s.models)
-                .map(|m| &m.expr)
-                .chain(program.functions.iter().flat_map(|f| &f.ensures))
-                .any(trusted_model),
-            ffi: !program.extern_fns.is_empty(),
-            stack_bound: has_recursive_calls(program),
-            traps: TrapSites::scan(program, None),
-            ..Trust::default()
-        };
-        for effect in audited.chain(declared) {
-            match effect.as_str() {
-                "raw_mem" => trust.raw_mem = true,
-                "ffi" => trust.ffi = true,
-                "diverge" => trust.diverge = true,
-                _ => {}
+        for (key, direct) in &report.fn_direct_effects {
+            self.declared(key, direct);
+        }
+        for f in &program.functions {
+            self.declared(&f.crate_name, &f.effects);
+            if f.ensures.iter().any(trusted_model) {
+                self.group(&f.crate_name).insert("trusted_model");
             }
         }
-        trust
+        for d in &program.drops {
+            self.declared(&d.crate_name, &d.effects);
+        }
+        for e in &program.extern_fns {
+            self.group(&e.crate_name).insert("ffi");
+            self.declared(&e.crate_name, &e.effects);
+        }
+        for iface in &program.ifaces {
+            for method in &iface.methods {
+                self.declared(&iface.crate_name, &method.effects);
+            }
+        }
+        for s in &program.structs {
+            if s.models.iter().any(|m| trusted_model(&m.expr)) {
+                self.group(&s.crate_name).insert("trusted_model");
+            }
+        }
+        for key in recursive_functions(program) {
+            self.group(&key).insert("stack_bound");
+        }
+        self.with_traps(Some(TrapSites::scan(program, None)))
+    }
+
+    fn declared<'a>(&mut self, owner: &str, effects: impl IntoIterator<Item = &'a String>) {
+        for effect in effects {
+            if let Some(name) = ["raw_mem", "ffi", "diverge"]
+                .into_iter()
+                .find(|name| *name == effect)
+            {
+                self.group(owner).insert(name);
+            }
+        }
+    }
+
+    pub fn with_calls(mut self, program: &ast::Program, sources: &word_ast::SourceMap) -> Self {
+        if program.extern_fns.is_empty() {
+            return self;
+        }
+        let mut sites = IntrinsicSites {
+            externs: program.extern_fns.iter().map(|e| e.name.as_str()).collect(),
+            ..IntrinsicSites::default()
+        };
+        for f in &program.functions {
+            sites.function(f);
+            for (callee, span) in sites.calls.drain(..) {
+                let Some((_, file)) = sources.get(span.file_id) else {
+                    continue;
+                };
+                let caller = match f.crate_name.as_str() {
+                    "" => f.name.clone(),
+                    "root" => crate::ws::demangle_local("root", &f.name).to_owned(),
+                    owner => {
+                        let ident = word_pkg::normalize_crate_ident(owner);
+                        canonical_key(owner, crate::ws::demangle_local(&ident, &f.name))
+                    }
+                };
+                let symbol = callee
+                    .rsplit_once("__")
+                    .map_or(callee.as_str(), |(_, bare)| bare)
+                    .to_owned();
+                self.ffi_calls.push(FfiCallSite {
+                    caller,
+                    callee,
+                    symbol,
+                    file: relative_file(file).to_owned(),
+                    line: span.line,
+                    col: span.col,
+                });
+            }
+        }
+        self
     }
 
     pub fn of_crates<'a>(
         ws: &ResolvedWorkspace,
         crates: impl IntoIterator<Item = &'a String>,
     ) -> Self {
-        Self::of_program(&audit::declarations(ws, crates))
+        let root = crate::load::std_root(&ws.graph.root_dir, None)
+            .ok()
+            .flatten();
+        Self::of_workspace(ws, crates, root.as_deref())
+    }
+
+    pub fn of_workspace<'a>(
+        ws: &ResolvedWorkspace,
+        crates: impl IntoIterator<Item = &'a String>,
+        std_root: Option<&Path>,
+    ) -> Self {
+        let mut trust = Self::default();
+        let program = audit::declarations(
+            ws,
+            crates.into_iter().inspect(|name| {
+                if let Some(root) = std_root {
+                    let spec = &ws.graph.crates[*name];
+                    if spec.manifest_path.ends_with("Word.toml")
+                        && spec
+                            .root_dir
+                            .canonicalize()
+                            .is_ok_and(|dir| dir.starts_with(root))
+                    {
+                        trust.std_crates.insert((*name).clone());
+                    }
+                }
+            }),
+        );
+        trust.scan(&program).with_calls(&program, &ws.source_map)
     }
 
     pub fn for_unit(self, unit: &CheckedUnit) -> Self {
@@ -279,6 +479,14 @@ impl Trust {
 
     pub fn with_traps(mut self, traps: Option<TrapSites>) -> Self {
         if let Some(traps) = traps {
+            self.user_assumptions.remove("rt.trap");
+            self.std_assumptions.remove("rt.trap");
+            for site in &traps.0 {
+                if let Some(key) = site.path.last() {
+                    self.group(key.split_whitespace().last().unwrap_or(key))
+                        .insert("rt.trap");
+                }
+            }
             self.traps = traps;
         }
         self
@@ -286,33 +494,39 @@ impl Trust {
 
     pub fn union(&self, mut other: Self) -> Self {
         other.traps.0.extend(self.traps.0.iter().cloned());
-        Trust {
-            raw_mem: self.raw_mem || other.raw_mem,
-            trusted_model: self.trusted_model || other.trusted_model,
-            ffi: self.ffi || other.ffi,
-            diverge: self.diverge || other.diverge,
-            stack_bound: self.stack_bound || other.stack_bound,
-            traps: other.traps,
-            runtime_checks: self.runtime_checks + other.runtime_checks,
-            crate_runtime_checks: self.crate_runtime_checks + other.crate_runtime_checks,
-            z3: self.z3 || other.z3,
-            unverified_generic: self.unverified_generic || other.unverified_generic,
-        }
+        other.user_assumptions.extend(&self.user_assumptions);
+        other.std_assumptions.extend(&self.std_assumptions);
+        other.std_crates.extend(self.std_crates.iter().cloned());
+        other.ffi_calls.extend(self.ffi_calls.iter().cloned());
+        other.runtime_checks += self.runtime_checks;
+        other.crate_runtime_checks += self.crate_runtime_checks;
+        other
     }
 
-    pub fn with_proof(self, proof: &ProofOptions, runtime_checks: usize) -> Self {
-        Self {
-            runtime_checks,
-            z3: proof.used_z3(),
-            ..self
+    pub fn with_check_origins(mut self, results: &[crate::ws::CrateVerifyResult]) -> Self {
+        for result in results.iter().filter(|result| result.runtime_checks > 0) {
+            self.group(&result.crate_name).insert("runtime_check");
         }
+        self
     }
 
-    pub fn with_crate_checks(self, crate_runtime_checks: usize) -> Self {
-        Self {
-            crate_runtime_checks,
-            ..self
+    pub fn with_proof(mut self, proof: &ProofOptions, runtime_checks: usize) -> Self {
+        self.runtime_checks = runtime_checks;
+        if runtime_checks > 0 && !self.std_assumptions.contains("runtime_check") {
+            self.user_assumptions.insert("runtime_check");
         }
+        if proof.used_z3() {
+            self.user_assumptions.insert("z3");
+        }
+        self
+    }
+
+    pub fn with_crate_checks(mut self, crate_runtime_checks: usize) -> Self {
+        self.crate_runtime_checks = crate_runtime_checks;
+        if crate_runtime_checks > 0 && !self.std_assumptions.contains("runtime_check") {
+            self.user_assumptions.insert("runtime_check");
+        }
+        self
     }
 
     pub fn has_guards(&self) -> bool {
@@ -327,28 +541,20 @@ impl Trust {
         }
     }
 
-    pub fn with_unverified(self, unverified: &[String]) -> Self {
-        Trust {
-            unverified_generic: self.unverified_generic || !unverified.is_empty(),
-            ..self
+    pub fn with_unverified(mut self, unverified: &[String]) -> Self {
+        for item in unverified {
+            self.group(item.split_whitespace().last().unwrap_or(item))
+                .insert("unverified_generic");
         }
+        self
     }
 
     pub fn assumptions(&self) -> Vec<&'static str> {
-        [
-            (self.raw_mem, "raw_mem"),
-            (self.trusted_model, "trusted_model"),
-            (self.ffi, "ffi"),
-            (self.diverge, "diverge"),
-            (self.stack_bound, "stack_bound"),
-            (!self.traps.0.is_empty(), "rt.trap"),
-            (self.has_guards(), "runtime_check"),
-            (self.z3, "z3"),
-            (self.unverified_generic, "unverified_generic"),
-        ]
-        .into_iter()
-        .filter_map(|(present, name)| present.then_some(name))
-        .collect()
+        ordered_names()
+            .filter(|name| {
+                self.user_assumptions.contains(name) || self.std_assumptions.contains(name)
+            })
+            .collect()
     }
 
     pub fn qualifier(&self) -> Option<String> {
@@ -386,9 +592,20 @@ impl Trust {
             let sites = self.traps.0.iter().map(TrapSite::json).collect::<Vec<_>>();
             fields.push_str(&format!(r#""trap_sites": [{}], "#, sites.join(", ")));
         }
+        let names = |group: &Assumptions| {
+            json_str_array(ordered_names().filter(|name| group.contains(name)))
+        };
+        let calls = self
+            .ffi_calls
+            .iter()
+            .map(FfiCallSite::json)
+            .collect::<Vec<_>>();
         format!(
-            "{fields}\"trust_assumptions\": {}",
-            json_str_array(self.assumptions().into_iter())
+            r#"{fields}"user_trust_assumptions": {}, "std_trust_assumptions": {}, "ffi_calls": [{}], "trust_assumptions": {}"#,
+            names(&self.user_assumptions),
+            names(&self.std_assumptions),
+            calls.join(", "),
+            json_str_array(self.assumptions())
         )
     }
 
@@ -554,12 +771,14 @@ impl TrapSites {
 }
 
 #[derive(Default)]
-struct IntrinsicSites {
+struct IntrinsicSites<'a> {
+    externs: BTreeSet<&'a str>,
+    calls: Vec<(String, ast::Span)>,
     traps: Vec<ast::Span>,
     wrapping: usize,
 }
 
-impl IntrinsicSites {
+impl IntrinsicSites<'_> {
     fn function(&mut self, f: &ast::FnDecl) {
         self.params(&f.params);
         self.exprs(&f.ret_refinement);
@@ -680,6 +899,9 @@ impl IntrinsicSites {
             | ExprKind::ArrayRepeatConst(e, _)
             | ExprKind::FieldAccess(e, _) => self.expr(e),
             ExprKind::Call { callee, args, .. } => {
+                if self.externs.contains(callee.as_str()) {
+                    self.calls.push((callee.clone(), expr.span));
+                }
                 match callee.as_str() {
                     "rt.trap" => self.traps.push(expr.span),
                     "wrapping_add" | "wrapping_sub" | "wrapping_mul" => self.wrapping += 1,
@@ -729,7 +951,10 @@ mod tests {
         assert!(trust.assumptions().is_empty());
         assert_eq!(trust.verdict(), "PROVEN OK");
         assert_eq!(trust.proven(), "PROVEN");
-        assert_eq!(trust.json_field(), "\"trust_assumptions\": []");
+        assert_eq!(
+            trust.json_field(),
+            r#""user_trust_assumptions": [], "std_trust_assumptions": [], "ffi_calls": [], "trust_assumptions": []"#
+        );
     }
 
     #[test]
@@ -772,7 +997,7 @@ mod tests {
         assert_eq!(clause.assumptions(), ["trusted_model"]);
         assert_eq!(
             owner.union(clause).json_field(),
-            "\"trust_assumptions\": [\"trusted_model\"]"
+            r#""user_trust_assumptions": ["trusted_model"], "std_trust_assumptions": [], "ffi_calls": [], "trust_assumptions": ["trusted_model"]"#
         );
         assert!(names("struct S { n:i64, ghost xs: Seq<i64> = seq_empty() }").is_empty());
     }

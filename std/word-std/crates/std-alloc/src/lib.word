@@ -228,29 +228,52 @@ pub fn rawbuf_swap<T>(inout b: RawBuf<T>, i: i64, j: i64)
 pub fn rawbuf_insert<T>(inout b: RawBuf<T>, i: i64, own v: T)
     req i >= 0 && i <= b.init
     ens b.init == old(b.init) + 1 && b.cap >= old(b.cap)
+    ens same_value(seq_get(b.items, i), old(v))
+    ens forall j in 0..i => same_value(seq_get(b.items, j), seq_get(old(b.items), j))
+    ens forall j in i + 1..b.len => same_value(seq_get(b.items, j), seq_get(old(b.items), j - 1))
     eff { mem, raw_mem }
 {
-    rawbuf_reserve(b, b.init + 1);
-    let tail = b.init - i;
-    if tail > 0 {
-        mem.move_bytes(b.ptr, (i + 1) * mem.size_of::<T>(), b.ptr, i * mem.size_of::<T>(), tail * mem.size_of::<T>());
+    rawbuf_push(b, v);
+    ghost let pushed: Seq<T> = seq_view(b);
+    let n = b.init;
+    let capacity = b.cap;
+    let k = n - 1;
+    while k > i
+        inv i <= k && k < n && b.len == n && b.capacity == capacity
+        inv same_value(seq_get(b.items, k), seq_get(pushed, n - 1))
+        inv forall j in 0..k => same_value(seq_get(b.items, j), seq_get(pushed, j))
+        inv forall j in k + 1..n => same_value(seq_get(b.items, j), seq_get(pushed, j - 1))
+        dec k - i
+    {
+        rawbuf_swap(b, k - 1, k);
+        k = k - 1;
     }
-    mem.put::<T>(b.ptr, i * mem.size_of::<T>(), v);
-    b.init = b.init + 1;
 }
 
 pub fn rawbuf_remove<T>(inout b: RawBuf<T>, i: i64) -> T
     req i >= 0 && i < b.init
     ens b.init == old(b.init) - 1 && b.cap == old(b.cap)
+    ens same_value(ret, seq_get(old(b.items), i))
+    ens forall j in 0..i => same_value(seq_get(b.items, j), seq_get(old(b.items), j))
+    ens forall j in i..b.len => same_value(seq_get(b.items, j), seq_get(old(b.items), j + 1))
     eff { mem, raw_mem }
 {
-    let removed = mem.take::<T>(b.ptr, i * mem.size_of::<T>());
-    let tail = b.init - i - 1;
-    if tail > 0 {
-        mem.move_bytes(b.ptr, i * mem.size_of::<T>(), b.ptr, (i + 1) * mem.size_of::<T>(), tail * mem.size_of::<T>());
+    ghost let before: Seq<T> = seq_view(b);
+    let n = b.init;
+    let capacity = b.cap;
+    let k = i;
+    while k < n - 1
+        inv i <= k && k < n && b.len == n && b.capacity == capacity
+        inv same_value(seq_get(b.items, k), seq_get(before, i))
+        inv forall j in 0..i => same_value(seq_get(b.items, j), seq_get(before, j))
+        inv forall j in i..k => same_value(seq_get(b.items, j), seq_get(before, j + 1))
+        inv forall j in k + 1..n => same_value(seq_get(b.items, j), seq_get(before, j))
+        dec n - 1 - k
+    {
+        rawbuf_swap(b, k, k + 1);
+        k = k + 1;
     }
-    b.init = b.init - 1;
-    ret removed;
+    ret rawbuf_pop(b);
 }
 
 pub fn rawbuf_slice<T>(view b: RawBuf<T>, from: i64, len: i64) -> Slice<T>
