@@ -863,7 +863,14 @@ fn main() -> i64 { let x = Item { n: 7 } ret x.tag() }
             .replace("x.tag()", "x.other()")
             .replace("main() -> i64 {", "main() -> i64 eff { ffi } {"),
     );
-    wordc(&t.0, &link).assert(2).has("E_LINKER");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        wordc(&t.0, &link)
+            .assert(4)
+            .has("E_LINK")
+            .has("unused_call");
+    } else {
+        wordc(&t.0, &link).assert(2).has("E_LINKER");
+    }
 }
 
 #[test]
