@@ -140,8 +140,8 @@ fn size_of_is_the_slice_stride() {
             io.println(mem.size_of::<P>());
             io.println(mem.size_of::<E>());
             let p = mem.alloc(64);
-            let s = mem.slice::<P>(p, 0, 2);
             mem.put::<P>(p, mem.size_of::<P>(), P { a: 9, b: 0 });
+            let s = mem.slice::<P>(p, 0, 2);
             io.println(s[1].a);
             mem.free(p, 64);
             ret 0;
