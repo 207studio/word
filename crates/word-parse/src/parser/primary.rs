@@ -72,7 +72,7 @@ impl Parser {
         self.allow_implies = saved;
         let upper = Box::new(upper?);
         self.expect(TokenKind::FatArrow)?;
-        let body = Box::new(self.with_move_binding(binder == "move", Self::parse_expr)?);
+        let body = Box::new(self.with_local_bindings([binder.clone()], Self::parse_expr)?);
         Ok(Expr {
             kind: ExprKind::Quantifier {
                 forall,

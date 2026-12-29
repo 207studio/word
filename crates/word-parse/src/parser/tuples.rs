@@ -100,10 +100,6 @@ impl Pattern {
         }
     }
 
-    fn binds_move(&self) -> bool {
-        self.names.contains("move")
-    }
-
     fn arm(self, body: Vec<Stmt>, inout: bool) -> MatchArm {
         MatchArm {
             origin: Default::default(),
@@ -230,7 +226,8 @@ impl Parser {
 
     fn let_body(&mut self, patterns: &[Pattern], span: Span) -> Result<Vec<Stmt>, String> {
         let before = self.pos + self.expanded_pattern_tokens;
-        let body = self.with_move_binding(patterns[0].binds_move(), Self::parse_block)?;
+        let names = patterns[0].names.iter().cloned().collect::<Vec<_>>();
+        let body = self.with_local_bindings(names, Self::parse_block)?;
         self.charge_expansion(
             span,
             (self.pos + self.expanded_pattern_tokens - before).saturating_mul(patterns.len() - 1),
@@ -365,18 +362,19 @@ impl Parser {
                 }
             }
             let before = self.pos + self.expanded_pattern_tokens;
-            let binds_move = alternatives[0].binds_move();
+            let arm_names = alternatives[0].names.iter().cloned().collect::<Vec<_>>();
             let mut guard = if guarded {
                 self.advance();
                 let saved = std::mem::replace(&mut self.allow_implies, false);
-                let expr = self.with_move_binding(binds_move, Self::parse_expr_allow_struct);
+                let expr =
+                    self.with_local_bindings(arm_names.clone(), Self::parse_expr_allow_struct);
                 self.allow_implies = saved;
                 Some(expr?)
             } else {
                 None
             };
             self.expect(TokenKind::FatArrow)?;
-            let mut body = self.with_move_binding(binds_move, &mut parse_body)?;
+            let mut body = self.with_local_bindings(arm_names, &mut parse_body)?;
             if let Some(name) = binding {
                 let local = subject.get_or_insert_with(|| self.fresh_local("subject"));
                 crate::for_loop::rename_payload(&mut [], guard.as_mut(), &name, local, start);
@@ -441,6 +439,7 @@ impl Parser {
         if !name.starts_with(|c: char| c.is_ascii_lowercase())
             || self.module_const_names.contains(name)
             || self.local_const_exprs.contains_key(name)
+            || self.has_local(name)
         {
             return None;
         }

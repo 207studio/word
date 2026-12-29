@@ -208,7 +208,8 @@ impl Parser {
             &mut self.integer_return,
             ret_ty.is_integer().then(|| ret_ty.clone()),
         );
-        let body = self.parse_block();
+        let param_names = params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let body = self.with_local_bindings(param_names, Self::parse_block);
         self.integer_return = saved;
         self.move_bound = outer_move;
         let body = body?;
@@ -442,7 +443,7 @@ impl Parser {
         while self.peek().kind == TokenKind::Eff {
             self.parse_effect_clause(&mut effects)?;
         }
-        let body = self.with_move_binding(self_name == "move", Self::parse_block)?;
+        let body = self.with_local_bindings([self_name.clone()], Self::parse_block)?;
         self.type_params.clear();
         Ok(DropDecl {
             crate_name: String::new(),

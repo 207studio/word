@@ -173,10 +173,11 @@ fn structured_errors() {
     for (source, code, line, col) in [
         (
             r#"use std_collections::*;
-fn bad(x: bool) -> String eff { mem } { ret f"{x}"; }"#,
+struct Boxed { n: i64 }
+fn bad(x: Boxed) -> String eff { mem } { ret f"{x}"; }"#,
             "E_TYPE_MISMATCH",
-            2,
-            45,
+            3,
+            49,
         ),
         (
             r#"use std_collections::*;

@@ -222,19 +222,19 @@ impl Parser {
             .filter(|ty| ty.is_integer())
             .cloned();
         let outer_return = std::mem::replace(&mut self.integer_return, integer_return);
-        let outer_move = self.move_bound;
-        self.move_bound |= params.iter().any(|p| p.name == "move");
-        let body = if self.peek().kind == TokenKind::LBrace {
-            self.parse_block().map(|mut body| {
-                promote_tail_value_stmt(&mut body);
-                ClosureBody::Block(body)
-            })
-        } else {
-            self.parse_expr().map(ClosureBody::Expr)
-        };
+        let param_names = params.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let body = self.with_local_bindings(param_names, |parser| {
+            if parser.peek().kind == TokenKind::LBrace {
+                parser.parse_block().map(|mut body| {
+                    promote_tail_value_stmt(&mut body);
+                    ClosureBody::Block(body)
+                })
+            } else {
+                parser.parse_expr().map(ClosureBody::Expr)
+            }
+        });
         self.in_postcondition = saved;
         self.integer_return = outer_return;
-        self.move_bound = outer_move;
         Ok(Expr {
             kind: ExprKind::Closure(Box::new(ClosureExpr {
                 lexical_path: Vec::new(),

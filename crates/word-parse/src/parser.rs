@@ -161,6 +161,7 @@ pub struct Parser {
     in_predicate: bool,
     integer_return: Option<Type>,
     move_bound: bool,
+    local_scopes: Vec<HashSet<String>>,
     self_ty: Option<Type>,
     depth: usize,
     stmt_depth: usize,
@@ -283,6 +284,7 @@ impl Parser {
             in_predicate: false,
             integer_return: None,
             move_bound: false,
+            local_scopes: Vec::new(),
             self_ty: None,
             depth: 0,
             stmt_depth: 0,
@@ -290,6 +292,34 @@ impl Parser {
             not_type_lists: HashSet::new(),
             opaque_names: false,
         }
+    }
+
+    fn bind_local(&mut self, name: &str) {
+        if let Some(scope) = self.local_scopes.last_mut() {
+            scope.insert(name.to_owned());
+        }
+    }
+
+    fn has_local(&self, name: &str) -> bool {
+        self.local_scopes.iter().any(|scope| scope.contains(name))
+    }
+
+    fn with_local_bindings<T, I>(
+        &mut self,
+        names: I,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let scope: HashSet<String> = names.into_iter().collect();
+        let outer_move = self.move_bound;
+        self.move_bound |= scope.contains("move");
+        self.local_scopes.push(scope);
+        let res = f(self);
+        self.local_scopes.pop();
+        self.move_bound = outer_move;
+        res
     }
 
     fn internal_name(&mut self, role: &str) -> String {

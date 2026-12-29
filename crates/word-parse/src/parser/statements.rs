@@ -1,30 +1,31 @@
 use super::*;
 
 impl Parser {
-    pub(super) fn with_move_binding<T>(
-        &mut self,
-        bound: bool,
-        parse: impl FnOnce(&mut Self) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let previous = self.move_bound;
-        self.move_bound |= bound;
-        let result = parse(self);
-        self.move_bound = previous;
-        result
-    }
-
     pub(super) fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
         let lbrace = self.expect(TokenKind::LBrace)?;
         let body_start = self.pos;
         self.enter_stmt_depth(lbrace.span)?;
         let outer_move = self.move_bound;
+        self.local_scopes.push(HashSet::new());
         let res = (|| {
             let mut stmts = Vec::new();
             while self.peek().kind != TokenKind::RBrace && self.peek().kind != TokenKind::Eof {
                 let parsed = self.parse_stmts()?;
-                self.move_bound |= parsed.iter().any(|s| {
-                    matches!(&s.kind, StmtKind::GhostLet { name, update: false, .. } | StmtKind::Let { name, .. } | StmtKind::LetMatch { name, .. } if name == "move")
-                });
+                for s in &parsed {
+                    if let StmtKind::GhostLet {
+                        name,
+                        update: false,
+                        ..
+                    }
+                    | StmtKind::Let { name, .. }
+                    | StmtKind::LetMatch { name, .. } = &s.kind
+                    {
+                        if name == "move" {
+                            self.move_bound = true;
+                        }
+                        self.bind_local(name);
+                    }
+                }
                 stmts.extend(parsed);
                 while self.peek().kind == TokenKind::Semi {
                     self.advance();
@@ -37,6 +38,7 @@ impl Parser {
             self.expect_close(TokenKind::RBrace, flat_eof)?;
             Ok(stmts)
         })();
+        self.local_scopes.pop();
         self.move_bound = outer_move;
         self.leave_stmt_depth();
         res
@@ -547,9 +549,10 @@ impl Parser {
 
         let id = self.desugar_counter;
         self.desugar_counter += 1;
-        let binds_move =
-            var_name == "move" || second.as_ref().is_some_and(|(name, _)| name == "move");
-        let body = self.with_move_binding(binds_move, Self::parse_block)?;
+        let loop_locals = std::iter::once(var_name.clone())
+            .chain(second.as_ref().map(|(name, _)| name.clone()))
+            .filter(|name| name != "_");
+        let body = self.with_local_bindings(loop_locals, Self::parse_block)?;
         let f = ForLoop {
             var: var_name,
             var_span,
