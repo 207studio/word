@@ -211,9 +211,39 @@ impl Pass<'_, '_> {
             return;
         }
         let end = self.scopes[..depth].iter().map(Vec::len).sum::<usize>();
-        let count = loans.len();
-        loans.retain(|loan| loan.root < end);
-        if loans.len() != count {
+        let mut resolved = Loans::new();
+        let mut escaped = false;
+        let mut work: Vec<Origin> = std::mem::take(loans).into_iter().collect();
+        let mut seen = BTreeSet::new();
+        while let Some(loan) = work.pop() {
+            if loan.root < end {
+                resolved.insert(loan);
+                continue;
+            }
+            let Some(v) = self.scopes.iter().flatten().nth(loan.root) else {
+                escaped = true;
+                continue;
+            };
+            if !v.loans.is_empty()
+                && (v.inout || v.view || matches!(v.ty, Some(Type::Slice(_))))
+                && seen.insert((loan.root, loan.holder.clone(), loan.exclusive))
+            {
+                for parent in &v.loans {
+                    let mut fields = parent.fields.clone();
+                    fields.extend(loan.fields.iter().cloned());
+                    work.push(Origin {
+                        holder: loan.holder.clone(),
+                        root: parent.root,
+                        fields,
+                        exclusive: loan.exclusive || parent.exclusive,
+                    });
+                }
+            } else {
+                escaped = true;
+            }
+        }
+        *loans = resolved;
+        if escaped {
             self.diag(
                 "E_STACK_ESCAPE",
                 &span,

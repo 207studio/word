@@ -2432,9 +2432,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.scopes[i][j].fields = fields::FieldState::default();
                 self.scopes[i][j].derived = v.derived;
                 self.scopes[i][j].incoming_slice = self.incoming_slice(value);
-                self.scopes[i][j].outlives = self.outlives(&v.loans);
-                self.scopes[i][j].loans = v.loans;
-                self.scopes[i][j].lifetime.parents.clear();
+                if !target.inout {
+                    self.scopes[i][j].outlives = self.outlives(&v.loans);
+                    self.scopes[i][j].loans = v.loans;
+                    self.scopes[i][j].lifetime.parents.clear();
+                } else if !v.loans.is_empty() {
+                    self.scopes[i][j].loans.extend(v.loans);
+                }
                 false
             }
             StmtKind::FieldAssign {

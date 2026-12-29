@@ -607,13 +607,35 @@ fn main() -> i64 eff { mem, raw_mem } {
     let (_, e4) = check_in(&dir, &["verify"], &array_write_slice_free_uaf, 1);
     assert!(e4.contains("E_USE_AFTER_FREE"), "{e4}");
 
-    let array_write_slice_free_sibling_ok = format!(
-        "{nested_slice_alias_header}    data.row.entries[i] = Entry {{ p: original }};\n    mem.free(window[0].p, 8);\n    let x = mem.load_i64(data.row.buf, 0);\n    mem.free(sibling, 8);\n    if x != 22 {{ ret 1; }}\n    ret 0;\n}}\n"
-    );
+    let array_write_slice_free_sibling_ok = r#"struct Entry { p: i64 }
+struct Row { entries: [Entry; 4], buf: i64 }
+struct Data { row: Row }
+fn main() -> i64 eff { mem, raw_mem } {
+    let original = mem.alloc(8);
+    let sibling = mem.alloc(8);
+    mem.store_i64(original, 0, 11);
+    mem.store_i64(sibling, 0, 22);
+    let data = Data {
+        row: Row {
+            entries: [Entry { p: 0 }, Entry { p: 0 }, Entry { p: 0 }, Entry { p: 0 }],
+            buf: sibling,
+        },
+    };
+    let i = 0;
+    data.row.entries[i] = Entry { p: original };
+    let window = slice.from_array(data.row.entries, 0, 4);
+    let victim = window[0].p;
+    mem.free(victim, 8);
+    let x = mem.load_i64(data.row.buf, 0);
+    mem.free(sibling, 8);
+    if x != 22 { ret 1; }
+    ret 0;
+}
+"#;
     check_in(
         &dir,
         &["run", "--release"],
-        &array_write_slice_free_sibling_ok,
+        array_write_slice_free_sibling_ok,
         0,
     );
 

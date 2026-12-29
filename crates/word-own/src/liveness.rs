@@ -42,14 +42,14 @@ fn block_always_returns(body: &[Stmt]) -> bool {
     false
 }
 
-fn used_later(uses: &[Uses], depth: usize, name: &str) -> bool {
+fn used_later(uses: &[Uses], depth: usize, name: &str, is_inout: bool) -> bool {
     for u in uses.iter().rev() {
         if u.depth <= depth {
             break;
         }
         if u.events.get(name).is_some_and(|events| {
             let next = events.partition_point(|(at, _)| *at < u.at);
-            events.get(next).is_some_and(|(_, read)| *read)
+            events.get(next).is_some_and(|(_, read)| is_inout || *read)
         }) {
             return true;
         }
@@ -249,7 +249,7 @@ impl Pass<'_, '_> {
                 life.active = life.implicit
                     || v.binding.is_some()
                     || live.contains(&id)
-                    || used_later(&self.uses, depth, &v.name);
+                    || used_later(&self.uses, depth, &v.name, v.inout);
                 if life.active {
                     live.extend(v.loans.iter().map(|loan| loan.root));
                     live.extend(&life.parents);

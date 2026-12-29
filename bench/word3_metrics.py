@@ -1362,7 +1362,7 @@ STAGE_TESTS = {
         "concurrent_writer_blocks_replacement_until_unlock",
         "refuses_links_traversal_and_invalid_bytes",
         "repair_needs_no_cache_or_temporary_workspace",
-        "proof_batch_is_bounded_and_all_or_nothing",
+        "proof_batch_is_bounded_and_preserves_unrelated_diagnostics",
         "package_rechecks_callers_and_preserves_budget",
         "ambiguous_call_and_target_mismatch_are_not_applied",
         "replay_preserves_existing_generic_warning",
