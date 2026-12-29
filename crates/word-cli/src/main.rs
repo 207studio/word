@@ -74,10 +74,10 @@ fn usage() {
     );
     eprintln!("Usage:");
     eprintln!("  Proof options for verify, build, run and ir: --solver=z3 (fallback on Unknown), --runtime-checks (trap on unproved arithmetic or bounds)");
-    eprintln!("  wordc verify         <file.word> [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc verify         <file.word> [--spec-lock=<baseline.word>] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
-    eprintln!("  wordc run            <file.word> [--release] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!(
         "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
     );

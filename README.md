@@ -1,10 +1,10 @@
-# WORD: Witness-Oriented Refined Deterministic Language (v3.0.0-alpha)
+# WORD: Witness-Oriented Refined Deterministic Language (v3.1.0)
 
-WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. A built-in solver checks contracts and safety obligations at compile time. Anything left unproven is an explicit trusted boundary. The compiler is a Rust workspace of 26 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
+WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. A built-in solver checks contracts and safety obligations at compile time. Anything left unproven is an explicit trusted boundary. The compiler is a Rust workspace of 27 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
 
-See [RELEASE_WORD_3_0.md](RELEASE_WORD_3_0.md) for the full WORD 3.0 release proof, trust-assumption transparency ledger, four stress-tested applications (`examples/stage12/`), and paired WORD 3.0 vs Blood 0.0.22 measurements.
+See [docs/AGENT_SPEC.md](docs/AGENT_SPEC.md) for the token-minimal external-agent specification (`<= 250` lines), and [RELEASE_WORD_3_0.md](RELEASE_WORD_3_0.md) for the WORD 3.0 baseline proof ledger and paired WORD vs Blood 0.0.22 measurements.
 
-`wordc --version` and `wordc -V` print `wordc 3.0.0-alpha (WORD v3.0.0-alpha)`.
+`wordc --version` and `wordc -V` print `wordc 3.1.0 (WORD v3.1.0)`.
 
 ## Verification Scope
 
