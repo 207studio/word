@@ -391,7 +391,12 @@ impl<'a> UnitCx<'_, 'a> {
                                         sname, fld, full_path
                                     ),
                                     None,
-                                    format!("check declared fields of struct `{}`", sname),
+                                    self.suggest_field(
+                                        f,
+                                        sname,
+                                        fld,
+                                        format!("check declared fields of struct `{}`", sname),
+                                    ),
                                 );
                                 ok = false;
                                 break;
@@ -406,7 +411,14 @@ impl<'a> UnitCx<'_, 'a> {
                                     sname, full_path
                                 ),
                                 None,
-                                format!("declare `struct {}` before mutating its fields", sname),
+                                self.suggest_struct(
+                                    f,
+                                    sname,
+                                    format!(
+                                        "declare `struct {}` before mutating its fields",
+                                        sname
+                                    ),
+                                ),
                             );
                             ok = false;
                             break;
@@ -428,7 +440,12 @@ impl<'a> UnitCx<'_, 'a> {
                                         name, fld, full_path
                                     ),
                                     None,
-                                    format!("check declared fields of struct `{}`", name),
+                                    self.suggest_field(
+                                        f,
+                                        name,
+                                        fld,
+                                        format!("check declared fields of struct `{}`", name),
+                                    ),
                                 );
                                 ok = false;
                                 break;
@@ -824,7 +841,17 @@ impl<'a> UnitCx<'_, 'a> {
                         target_ty.display()
                     ),
                     None,
-                    "assign to a declared struct field".into(),
+                    owner.map_or_else(
+                        || "assign to a declared struct field".into(),
+                        |name| {
+                            self.suggest_field(
+                                f,
+                                name,
+                                field,
+                                "assign to a declared struct field".into(),
+                            )
+                        },
+                    ),
                 );
                 target_ty = Type::Infer;
                 break;

@@ -77,20 +77,6 @@ const SOLVER_CODE: &str = "W_SOLVER_UNAVAILABLE";
 const SOLVER_MESSAGE: &str = "--solver=z3 requested but the version of z3 could not be determined";
 const SOLVER_HINT: &str = "set WORD_Z3=/path/to/z3 or install z3 on PATH";
 
-pub fn warnings_json(unverified: &[String]) -> String {
-    let mut warnings = pipeline::warnings_json(unverified);
-    if SOLVER_UNAVAILABLE.is_completed() {
-        warnings.pop();
-        if !unverified.is_empty() {
-            warnings.push_str(", ");
-        }
-        warnings.push_str(&format!(
-            r#"{{"code": "{SOLVER_CODE}", "message": "{SOLVER_MESSAGE}", "hint": "{SOLVER_HINT}"}}]"#
-        ));
-    }
-    warnings
-}
-
 pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
     match arg {
         "--solver=z3" => {
@@ -105,14 +91,6 @@ pub fn proof_flag(arg: &str, options: &mut ProofOptions) -> bool {
         _ => return false,
     }
     true
-}
-
-pub fn solver_field(options: &ProofOptions) -> String {
-    format!(
-        r#"{}"warnings": {}, "#,
-        solver_stats_field(options),
-        warnings_json(&[])
-    )
 }
 
 pub fn solver_stats_field(options: &ProofOptions) -> String {
@@ -609,6 +587,26 @@ impl Trust {
         )
     }
 
+    pub fn report_fields(&self, unverified: &[String]) -> String {
+        let mut warnings = Vec::new();
+        if let Some(warning) = pipeline::unverified_warning_json(unverified) {
+            warnings.push(warning);
+        }
+        if SOLVER_UNAVAILABLE.is_completed() {
+            warnings.push(format!(
+                r#"{{"code": "{SOLVER_CODE}", "message": "{SOLVER_MESSAGE}", "hint": "{SOLVER_HINT}"}}"#
+            ));
+        }
+        if self.assumptions().contains(&"stack_bound") {
+            warnings.push(r#"{"code": "W_STACK_BOUND", "message": "unbounded recursion relies on runtime stack_bound; consider bounded recursion or iteration"}"#.to_owned());
+        }
+        format!(
+            r#""warnings": [{}], {}"#,
+            warnings.join(", "),
+            self.json_field()
+        )
+    }
+
     pub fn print_proof(&self, options: &ProofOptions, agent: bool) {
         if options.is_default() {
             return;
@@ -616,9 +614,9 @@ impl Trust {
         if agent {
             eprintln!(
                 r#"{{{}"status": "{}", {}}}"#,
-                solver_field(options),
+                solver_stats_field(options),
                 self.status(),
-                self.json_field(),
+                self.report_fields(&[]),
             );
         } else {
             eprintln!("[wordc] {}", self.proven());

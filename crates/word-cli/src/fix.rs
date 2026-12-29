@@ -1,3 +1,4 @@
+mod candidates;
 mod plan;
 mod replay;
 mod snapshot;
@@ -12,19 +13,48 @@ use plan::History;
 use replay::Review;
 use snapshot::Snapshot;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "<file.word> [--check] [--spec-lock=<baseline.word> [--allow-safe-effects]] [--format=agent|human] [--target=<t>] [--std=DIR]";
+const DEFAULT_BUDGET_MS: u64 = 12_000;
+pub const USAGE: &str = "<file.word> [--check] [--budget-ms=N] [--no-cache] [--spec-lock=<baseline.word> [--allow-safe-effects]] [--format=agent|human] [--target=<t>] [--std=DIR]";
 
 struct Options<'a> {
     req: single::Request<'a>,
+    flags: Flags,
+}
+
+#[derive(Clone, Copy)]
+struct Flags {
     check: bool,
+    budget: Duration,
     allow_safe_effects: bool,
+    use_cache: bool,
+}
+
+impl Flags {
+    fn bind<'a>(self, file: &'a str, target: &'a str, std_dir: Option<&'a Path>) -> Options<'a> {
+        Options {
+            req: single::Request {
+                proof: Default::default(),
+                file,
+                target,
+                std_dir,
+                use_cache: self.use_cache,
+                jobs: crate::ws::default_jobs(),
+                artifact: crate::pipeline::ArtifactKind::CheckOnly,
+            },
+            flags: self,
+        }
+    }
 }
 
 fn options(args: &[String]) -> Option<Options<'_>> {
     let mut file = None;
     let mut check = false;
+    let mut budget_ms = None;
+    let mut use_cache = true;
     let mut allow_safe_effects = false;
     let mut target = None;
     let mut std_dir = None;
@@ -32,6 +62,10 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     while let Some(arg) = args.next() {
         match arg {
             "--check" => check = true,
+            "--no-cache" => use_cache = false,
+            s if s.starts_with("--budget-ms=") && budget_ms.is_none() => {
+                budget_ms = Some(s.strip_prefix("--budget-ms=")?.parse().ok()?);
+            }
             "--allow-safe-effects" if !allow_safe_effects => allow_safe_effects = true,
             "--format=human" | "--format=agent" | "--json" => (),
             "--format" if matches!(args.next()?, "human" | "agent") => (),
@@ -51,26 +85,21 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     {
         return None;
     }
-    Some(Options {
-        req: single::Request {
-            proof: Default::default(),
-            file: file?,
-            target,
-            std_dir: std_dir.map(Path::new),
-            use_cache: false,
-            jobs: crate::ws::default_jobs(),
-            artifact: crate::pipeline::ArtifactKind::CheckOnly,
-        },
+    let flags = Flags {
+        use_cache,
         check,
+        budget: Duration::from_millis(budget_ms.unwrap_or(DEFAULT_BUDGET_MS)),
         allow_safe_effects,
-    })
+    };
+    Some(flags.bind(file?, target, std_dir.map(Path::new)))
 }
 
 fn report_error(agent: bool, exit: i32, issue: Issue) -> i32 {
     if agent {
         println!(
-            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}], "trust_assumptions": []}}"#,
-            issue.json()
+            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}], {}}}"#,
+            issue.json(),
+            crate::trust::Trust::default().json_field()
         );
     } else {
         issue.emit(false);
@@ -95,7 +124,8 @@ pub fn command(args: &[String]) -> i32 {
             )
         }
     };
-    let Some(opts) = options(&args).filter(|o| !o.allow_safe_effects || lock.is_some()) else {
+    let Some(opts) = options(&args).filter(|o| !o.flags.allow_safe_effects || lock.is_some())
+    else {
         return report_error(
             agent,
             2,
@@ -107,7 +137,7 @@ pub fn command(args: &[String]) -> i32 {
             },
         );
     };
-    match run(&opts, agent, lock.as_deref()) {
+    match run(&opts, agent, lock) {
         Ok(exit) => exit,
         Err(error) => {
             let invalid = matches!(
@@ -171,7 +201,7 @@ fn review_text(
 ) -> io::Result<Review> {
     let req = &opts.req;
     let allow_safe_effects = match lock {
-        Some(_) => opts.allow_safe_effects,
+        Some(_) => opts.flags.allow_safe_effects,
         None => previous.is_some(),
     };
     if !allow_safe_effects {
@@ -185,84 +215,129 @@ fn review_text(
     if issues.is_empty() {
         return replay::verify(req, snapshot, text, None, None);
     }
-    let mut review = Review::default();
-    review.exit = 1;
-    review.problems = issues
-        .into_iter()
-        .map(|d| replay::Problem {
-            json: crate::json::diag_to_json(&d),
-            code: d.code.into(),
-            function: d.function,
-            file: d.file,
-            line: d.line,
-            col: d.col,
-            message: d.message,
-            edits: d.edits,
-        })
-        .collect();
-    Ok(review)
+    Ok(Review::rejected(issues))
 }
 
-fn run(opts: &Options, agent: bool, lock: Option<&Path>) -> io::Result<i32> {
+struct Plan {
+    status: &'static str,
+    review: Review,
+    change: Option<(Snapshot, String)>,
+}
+
+impl Plan {
+    fn unchanged(status: &'static str, review: Review) -> Self {
+        Self {
+            status,
+            review,
+            change: None,
+        }
+    }
+}
+
+fn run(opts: &Options, agent: bool, lock: Option<PathBuf>) -> io::Result<i32> {
+    let start = Instant::now();
+    let flags = opts.flags;
+    let file = opts.req.file.to_owned();
+    let target = opts.req.target.to_owned();
+    let std_dir = opts.req.std_dir.map(Path::to_owned);
+    let (tx, rx) = mpsc::channel();
+    let worker = crate::stack::compiler_thread().spawn(move || {
+        let opts = flags.bind(&file, &target, std_dir.as_deref());
+        plan(&opts, lock.as_deref(), &tx)
+    })?;
+    let timeout = |mut best: Review| {
+        best.problems.push(replay::Problem::issue(Issue {
+            code: "E_FIX_BUDGET",
+            file: Some(opts.req.file),
+            message: "repair time budget exhausted",
+            fix_hint: Some("increase --budget-ms or simplify the proof"),
+            ..Issue::default()
+        }));
+        Ok(report(agent, "unresolved", 1, &best))
+    };
+    let mut best = Review::default();
+    loop {
+        match rx.recv_timeout(flags.budget.saturating_sub(start.elapsed())) {
+            Ok(review) => best = review,
+            Err(mpsc::RecvTimeoutError::Timeout) => return timeout(best),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let plan = worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+    if start.elapsed() >= flags.budget {
+        return timeout(best);
+    }
+    if let Some((snapshot, candidate)) = plan.change {
+        snapshot.publish(&opts.req, &candidate)?;
+    }
+    Ok(report(agent, plan.status, plan.review.exit, &plan.review))
+}
+
+fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) -> io::Result<Plan> {
     let req = &opts.req;
     let snapshot = Snapshot::read(req)?;
     let mut text = snapshot.text.clone();
     let mut original = review_text(opts, &snapshot, &text, lock, None)?;
-    if original.weakened() {
-        return Ok(report(agent, "rejected", 1, &original));
-    }
     if original.exit == 0 {
-        return Ok(report(agent, "clean", 0, &original));
+        return Ok(Plan::unchanged("clean", original));
     }
-    if original.exit != 1 {
-        return Ok(report(agent, "rejected", original.exit, &original));
+    if original.weakened() || original.exit != 1 {
+        return Ok(Plan::unchanged("rejected", original));
     }
     let mut history = History::new(&text);
     let mut current = &original;
     let mut next;
-    for _ in 0..3 {
-        let Some(candidate) =
-            history.apply(&text, &current.problems, |file| snapshot.matches(file))
-        else {
-            break;
-        };
-        let verify = || {
-            review_text(
-                opts,
-                &snapshot,
-                &candidate,
-                lock,
-                current.parsed().then_some(&text),
-            )
-        };
-        let review = verify()?;
-        if review.exit >= 3 || review.weakened() {
-            return Ok(report(agent, "rejected", review.exit, &review));
-        }
-        if !review.reduces(current) {
+    'round: for _ in 0..3 {
+        if progress.send(current.summary()).is_err() {
             break;
         }
-        if review.exit == 0 {
+        let proposals = history.proposals(&text, current, |file| snapshot.matches(file));
+        for candidate in proposals {
+            let verify = || {
+                review_text(
+                    opts,
+                    &snapshot,
+                    &candidate,
+                    lock,
+                    current.parsed().then_some(&text),
+                )
+            };
+            let review = verify()?;
+            if review.exit >= 3 || review.weakened() {
+                return Ok(Plan::unchanged("rejected", review));
+            }
+            if !review.reduces(current) {
+                continue;
+            }
+            if review.exit != 0 {
+                text = candidate;
+                next = review;
+                current = &next;
+                continue 'round;
+            }
             let replay = verify()?;
             if replay.weakened() {
-                return Ok(report(agent, "rejected", 1, &replay));
+                return Ok(Plan::unchanged("rejected", replay));
             }
             if replay != review {
-                break;
+                break 'round;
             }
             snapshot.validate(req)?;
-            if opts.check || !cfg!(any(unix, windows)) {
+            if opts.flags.check || !cfg!(any(unix, windows)) {
                 original.trust = replay.trust;
-                return Ok(report(agent, "planned", 1, &original));
+                return Ok(Plan::unchanged("planned", original));
             }
-            snapshot.publish(req, &candidate)?;
-            return Ok(report(agent, "fixed", 0, &replay));
+            return Ok(Plan {
+                status: "fixed",
+                review: replay,
+                change: Some((snapshot, candidate)),
+            });
         }
-        text = candidate;
-        next = review;
-        current = &next;
+        break;
     }
-    Ok(report(agent, "unresolved", 1, &original))
+    Ok(Plan::unchanged("unresolved", original))
 }
 
 #[cfg(test)]

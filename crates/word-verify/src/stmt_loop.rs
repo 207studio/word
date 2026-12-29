@@ -71,7 +71,24 @@ fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> 
     hi.starts_with("__for_hi_").then(|| counter.to_owned())
 }
 
-fn counted_invariant<'a>(prefix: &[Stmt], stmt: &'a Stmt) -> Option<(&'a str, &'a str, Expr)> {
+fn starts_at_zero(prefix: &[Stmt], var: &str) -> bool {
+    prefix
+        .iter()
+        .rev()
+        .find_map(|s| match &s.kind {
+            StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } if name == var => {
+                Some(matches!(value.kind, ExprKind::Int(0)))
+            }
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+fn counted_invariants(
+    st: &VerifyState,
+    prefix: &[Stmt],
+    stmt: &Stmt,
+) -> Option<Vec<(Expr, String)>> {
     let StmtKind::While {
         test_prefix,
         cond,
@@ -90,13 +107,7 @@ fn counted_invariant<'a>(prefix: &[Stmt], stmt: &'a Stmt) -> Option<(&'a str, &'
     {
         return None;
     }
-    let initial = prefix.iter().rev().find_map(|s| match &s.kind {
-        StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } if name == counter => {
-            Some(value)
-        }
-        _ => None,
-    })?;
-    if !matches!(initial.kind, ExprKind::Int(0)) {
+    if !starts_at_zero(prefix, counter) {
         return None;
     }
     let (lhs, rhs) = counted_bounds(cond)?;
@@ -115,14 +126,123 @@ fn counted_invariant<'a>(prefix: &[Stmt], stmt: &'a Stmt) -> Option<(&'a str, &'
     );
     let hi = binary(BinOp::Le, lhs.clone(), rhs.clone());
     let inv = binary(BinOp::And, lo, hi);
-    let source = inv.to_source();
-    (!invariants.iter().any(|e| e.to_source() == source)).then_some((counter, bound, inv))
+    let base = (!invariants.iter().any(|e| e.to_source() == inv.to_source())).then_some(inv);
+    let mut candidates = Vec::new();
+    if let Some(inv) = &base {
+        candidates.push((
+            inv.clone(),
+            format!("0 <= {counter} && {counter} <= {bound}"),
+        ));
+    }
+    for stmt in body {
+        let StmtKind::Assign { name, value } = &stmt.kind else {
+            continue;
+        };
+        let ExprKind::BinOp(BinOp::Add, acc, step) = &value.kind else {
+            continue;
+        };
+        if name == counter
+            || name == bound
+            || name.starts_with("__")
+            || !matches!(&acc.kind, ExprKind::Var(v) if v == name)
+            || !starts_at_zero(prefix, name)
+        {
+            continue;
+        }
+        let low = binary(
+            BinOp::Le,
+            Expr {
+                kind: ExprKind::Int(0),
+                span,
+            },
+            acc.as_ref().clone(),
+        );
+        let mut add = |bound: Expr| {
+            let clause = if let Some(base) = &base {
+                binary(BinOp::And, base.clone(), bound)
+            } else {
+                bound
+            };
+            let text = clause.to_source();
+            if !invariants.iter().any(|e| e.to_source() == text) {
+                candidates.push((clause, text));
+            }
+        };
+        add(low.clone());
+        let upper = match &step.kind {
+            ExprKind::Int(k) => Some(*k),
+            ExprKind::Var(v) => {
+                let key = if v == counter { bound } else { v.as_str() };
+                crate::interval::extract_lin_bounds(
+                    &st.path_conds,
+                    &LinExpr::var(st.current_ssa(key)),
+                )
+                .and_then(|(_, hi)| i64::try_from(hi).ok())
+            }
+            _ => None,
+        };
+        if let Some(k) = upper.filter(|&k| k > 0 && k < i64::MAX) {
+            let high = binary(
+                BinOp::Le,
+                acc.as_ref().clone(),
+                binary(
+                    BinOp::Mul,
+                    lhs.clone(),
+                    Expr {
+                        kind: ExprKind::Int(k),
+                        span,
+                    },
+                ),
+            );
+            add(binary(BinOp::And, low, high));
+        }
+        break;
+    }
+    (!candidates.is_empty()).then_some(candidates)
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    fn breaks_on_entry(&self, st: &VerifyState, cond: &Expr, body: &[Stmt]) -> bool {
+        let stop = match body.first().map(|s| &s.kind) {
+            Some(StmtKind::Break) => None,
+            Some(StmtKind::If {
+                cond: stop,
+                then_body,
+                ..
+            }) if matches!(then_body.first().map(|s| &s.kind), Some(StmtKind::Break)) => Some(stop),
+            _ => return false,
+        };
+        let scalar = |expr: &Expr| match &expr.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Var(name) => st.var_types.get(name).is_some_and(Type::is_integer),
+            _ => false,
+        };
+        let pure_cmp =
+            |test: &Expr| matches!(&test.kind, ExprKind::BinOp(_, a, b) if scalar(a) && scalar(b));
+        if !pure_cmp(cond) {
+            return false;
+        }
+        let Some(stop) = stop else {
+            return true;
+        };
+        if !pure_cmp(stop) {
+            return false;
+        }
+        let Some(cond_f) = self.expr_to_formula(cond, st, &HashMap::new()) else {
+            return false;
+        };
+        let Some(stop_f) = self.expr_to_formula(stop, st, &HashMap::new()) else {
+            return false;
+        };
+        let mut entered = st.path_conds.clone();
+        entered.push(cond_f);
+        self.prove_internal(&entered, &stop_f).is_ok()
+    }
+
     pub(crate) fn replay_invariant(
         &self,
         f: &FnDecl,
+        st: &VerifyState,
         span: &Span,
     ) -> Option<word_ast::EditCandidate> {
         let map = self.sourcemap.as_ref()?;
@@ -136,32 +256,22 @@ impl<'a> UnitCx<'_, 'a> {
         {
             return None;
         }
-        let (i, stmt, (counter, bound, inv)) =
-            f.body.iter().enumerate().rev().find_map(|(i, stmt)| {
-                if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
-                    return None;
+        let (i, stmt, candidates) = f.body.iter().enumerate().rev().find_map(|(i, stmt)| {
+            if (stmt.span.line, stmt.span.col) > (span.line, span.col) {
+                return None;
+            }
+            counted_invariants(st, &f.body[..i], stmt).map(|inv| (i, stmt, inv))
+        })?;
+        candidates.into_iter().find_map(|(inv, text)| {
+            let edit = crate::edits::Written::invariant(map, stmt, &text)?;
+            self.replay_edit(f, |decl| {
+                if let StmtKind::While { invariants, .. } = &mut decl.body[i].kind {
+                    invariants.push(inv);
                 }
-                counted_invariant(&f.body[..i], stmt).map(|inv| (i, stmt, inv))
-            })?;
-        let edit = crate::edits::Written::invariant(map, stmt, counter, bound)?;
-        let unit = self
-            .program
-            .functions
-            .iter()
-            .position(|decl| std::ptr::eq(decl, f))?;
-        let mut program = self.program.clone();
-        let StmtKind::While { invariants, .. } = &mut program.functions[unit].body[i].kind else {
-            return None;
-        };
-        invariants.push(inv);
-        let mut verifier = crate::Verifier::new_for_target(&program, &self.target)
-            .with_options(&self.options)
-            .with_cap_policy(self.cap_policy.clone());
-        verifier.prepare();
-        let mut trial = UnitCx::new(&verifier.frozen);
-        trial.written_first = true;
-        trial.verify_fn(crate::unit::UnitId::Function(unit));
-        (trial.diagnostics.is_empty() && !trial.unmodeled_assumption).then_some(edit)
+            })
+            .filter(Vec::is_empty)
+            .map(|_| edit)
+        })
     }
 
     pub(crate) fn for_range(
@@ -770,7 +880,9 @@ impl<'a> UnitCx<'_, 'a> {
         self.loop_audit_end(f, &audit);
         let header_freed = header.freed_bufs.clone();
         let outer_bufs: HashSet<_> = st.buf_caps.keys().cloned().collect();
-        if bottom.is_none() {
+        if bottom.is_none()
+            && !(test_prefix.is_empty() && !guard_writes && self.breaks_on_entry(st, cond, body))
+        {
             let mut out = if body_st.break_states.iter().any(|br| !br.continuing)
                 || stmts_contain_break(body)
             {

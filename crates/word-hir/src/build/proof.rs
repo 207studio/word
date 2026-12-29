@@ -911,12 +911,21 @@ pub(super) fn validate_calls(
     for (owner, id, span) in calls.iter().copied().chain(proofs) {
         if impure.contains(&id) {
             let decl = env.defs.get(owner);
+            let mut message = format!("proof depends on impure function {}", env.defs.get(id).name);
+            if env
+                .sigs
+                .get(&id)
+                .and_then(|s| s.decl)
+                .is_some_and(|f| !f.is_proof())
+            {
+                message.push_str("; remove effects and mutations, then mark helper as `ghost fn`");
+            }
             errors.push(HirError {
                 code: "E_PROOF_PURITY",
                 owner_crate: decl.crate_name.clone(),
                 function: decl.name.clone(),
                 span,
-                message: format!("proof depends on impure function {}", env.defs.get(id).name),
+                message,
             });
         }
     }
@@ -956,6 +965,25 @@ mod privacy_tests {
             hir.validate_complete().is_ok(),
             expected.is_empty(),
             "{source}"
+        );
+    }
+
+    #[test]
+    fn impure_contract_call_suggests_ghost_helper() {
+        let program = Parser::new(
+            tokenize("fn helper() -> bool eff { clock } { ret true; } fn f() req helper() {}")
+                .unwrap(),
+        )
+        .parse_program()
+        .unwrap();
+        let hir = build_hir(&program);
+        assert!(
+            hir.errors
+                .iter()
+                .any(|e| e.code == "E_PROOF_PURITY"
+                    && e.message.contains("mark helper as `ghost fn`")),
+            "{:?}",
+            hir.errors
         );
     }
 

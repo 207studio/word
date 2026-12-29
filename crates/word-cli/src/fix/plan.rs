@@ -3,7 +3,7 @@ use word_ast::{Applicability, EditCandidate, SourceSnapshot};
 use word_hash::sha256_hex;
 use word_parse::lexer::{tokenize, TokenKind};
 
-use super::replay::Problem;
+use super::replay::{Problem, Review};
 use crate::scan::Scan;
 
 const LIMIT: usize = 8;
@@ -23,6 +23,49 @@ impl History {
 
     pub fn visit(&mut self, text: &str) -> bool {
         self.hashes.insert(sha256_hex(text.as_bytes()))
+    }
+
+    pub fn proposals(
+        &mut self,
+        text: &str,
+        review: &Review,
+        matches: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        if !review.parsed()
+            || review
+                .problems
+                .iter()
+                .flat_map(|p| &p.edits)
+                .any(|edit| edit.applicability == Applicability::Certain)
+        {
+            return self
+                .apply(text, &review.problems, matches)
+                .into_iter()
+                .collect();
+        }
+        let Ok(scan) = Scan::new(text) else {
+            return Vec::new();
+        };
+        super::candidates::clauses(&scan, &review.problems, matches)
+            .into_iter()
+            .take(self.remaining)
+            .filter_map(|(pos, clause)| {
+                let at = scan.spans[pos].start;
+                let gap = if text[..at].ends_with(char::is_whitespace) {
+                    ""
+                } else {
+                    " "
+                };
+                let replacement = format!("{gap}{clause} ");
+                let addition = tokenize(&replacement).ok()?;
+                let added: Vec<_> = addition.iter().map(|t| &t.kind).collect();
+                let out = splice(text, &scan, pos, at, &replacement, &added)?;
+                self.visit(&out).then(|| {
+                    self.remaining -= 1;
+                    out
+                })
+            })
+            .collect()
     }
 
     pub fn apply(
@@ -184,17 +227,28 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
                     .rev()
                     .take_while(|t| !matches!(t.kind, Fn | RBrace | Semi))
                     .any(|t| t.kind == Eff) => {}
-        (code, [Inv, Int(0), Le, Ident(i), AndAnd, Ident(j), Le, Ident(n), Eof])
+        (code, [Inv, rest @ .., Eof])
             if invariant_code(code)
-                && i == j
-                && i != n
-                && edit.replacement.trim_start() == format!("inv 0 <= {i} && {i} <= {n} ")
+                && !rest.is_empty()
+                && rest.iter().all(|tok| match tok {
+                    Ident(name) => !is_blocked_measure_ident(name),
+                    Int(_) | Le | Lt | Ge | Gt | EqEq | AndAnd | Plus | Minus | Star | LParen
+                    | RParen => true,
+                    _ => false,
+                })
                 && text.get(at..)?.starts_with('{')
                 && before.tokens[..pos]
                     .iter()
                     .rev()
                     .take_while(|t| !matches!(t.kind, LBrace | RBrace | Semi | Fn))
                     .any(|t| t.kind == While) => {}
+        ("E_RECURSION_NON_TOTAL", [Dec, Ident(name), Eof])
+            if edit.replacement.trim_start() == format!("dec {name} ")
+                && text.get(at..)?.starts_with('{')
+                && !is_blocked_measure_ident(name)
+                && before.tokens[..pos].iter().any(|t| {
+                    t.kind == Fn && (t.span.line, t.span.col) == (problem.line, problem.col)
+                }) => {}
         ("E_LOOP_NON_TOTAL", [Dec, Ident(name), Eof])
             if edit.replacement.trim_start() == format!("dec {name} ")
                 && text.get(at..)?.starts_with('{')
@@ -213,8 +267,19 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
                 }) => {}
         _ => return None,
     }
+    splice(text, &before, pos, at, &replacement, &added)
+}
+
+fn splice(
+    text: &str,
+    before: &Scan,
+    pos: usize,
+    at: usize,
+    replacement: &str,
+    added: &[&TokenKind],
+) -> Option<String> {
     let mut result = text.to_owned();
-    result.insert_str(at, &replacement);
+    result.insert_str(at, replacement);
     let after = Scan::new(&result).ok()?;
     let original = before.tokens.iter().map(|t| &t.kind);
     let expected = original

@@ -43,7 +43,6 @@ pub type HostFn = Box<dyn Fn(&mut HostCtx<'_>, &[i64]) -> Result<i64, String>>;
 
 /// Host implementations of `extern "C"` symbols. Registered functions take
 /// precedence over the built-ins `abs labs sqrt sin cos fabs pow`.
-#[derive(Default)]
 pub struct HostRegistry {
     fns: BTreeMap<String, HostFn>,
     env: BTreeMap<Vec<u8>, Vec<u8>>,
@@ -52,6 +51,22 @@ pub struct HostRegistry {
     line_buffered: bool,
     cwd: Option<Vec<u8>>,
     step_limit: Option<u64>,
+    call_depth: usize,
+}
+
+impl Default for HostRegistry {
+    fn default() -> Self {
+        Self {
+            fns: BTreeMap::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            stdout: None,
+            line_buffered: false,
+            cwd: None,
+            step_limit: None,
+            call_depth: MAX_CALL_DEPTH,
+        }
+    }
 }
 
 impl HostRegistry {
@@ -91,6 +106,14 @@ impl HostRegistry {
     /// Instructions plus terminators after which execution fails (default 2e9).
     pub fn set_step_limit(&mut self, limit: u64) {
         self.step_limit = Some(limit);
+    }
+
+    pub fn set_call_depth(&mut self, depth: usize) {
+        self.call_depth = depth;
+    }
+
+    pub fn call_depth(&self) -> usize {
+        self.call_depth
     }
 }
 
@@ -576,7 +599,7 @@ impl<'a> Interpreter<'a> {
             })
     }
 
-    fn run_root(&mut self, func: &'a IrFunc, args: &[i64]) -> Result<InterpResult, String> {
+    fn execute_root(&mut self, func: &'a IrFunc, args: &[i64]) -> Result<InterpVal, String> {
         let prev_stack = self.mem.stack_len();
         let (sret_addr, sret_size) = match func.ret_ty {
             IrRetTy::SRet(sz) => {
@@ -595,7 +618,7 @@ impl<'a> Interpreter<'a> {
         let call_ret = self.exec_iterative(func, args, sret_addr)?;
 
         if let CallReturn::Exit(code) = call_ret {
-            return self.finish(InterpVal::Scalar(code));
+            return Ok(InterpVal::Scalar(code));
         }
 
         let ret = match func.ret_ty {
@@ -634,7 +657,7 @@ impl<'a> Interpreter<'a> {
 
         self.mem.pop_stack(prev_stack);
 
-        self.finish(ret)
+        Ok(ret)
     }
 
     fn flush_stdout(&mut self) -> Result<(), String> {
@@ -644,8 +667,11 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    fn finish(&mut self, ret: InterpVal) -> Result<InterpResult, String> {
-        self.flush_stdout()?;
+    fn run_root(&mut self, func: &'a IrFunc, args: &[i64]) -> Result<InterpResult, String> {
+        let result = self.execute_root(func, args);
+        let flushed = self.flush_stdout();
+        let ret = result?;
+        flushed?;
         Ok(InterpResult {
             ret,
             stdout: std::mem::take(&mut self.stdout),
@@ -662,10 +688,11 @@ impl<'a> Interpreter<'a> {
         ret_dst_len: Option<ValueId>,
         depth: usize,
     ) -> Result<Frame<'a>, String> {
-        if depth >= MAX_CALL_DEPTH {
+        let max_call_depth = self.hosts.map_or(MAX_CALL_DEPTH, HostRegistry::call_depth);
+        if depth >= max_call_depth {
             return Err(format!(
                 "interpreter: call depth limit ({}) exceeded calling '{}'",
-                MAX_CALL_DEPTH, func.name
+                max_call_depth, func.name
             ));
         }
 
@@ -2517,6 +2544,11 @@ mod tests {
         let m = make_module(vec![rec], Some(FuncId(0)), Vec::new());
         let err = interpret_entry(&m).unwrap_err();
         assert!(err.contains("call depth limit"), "unexpected err: {}", err);
+        let mut hosts = HostRegistry::new();
+        assert_eq!(hosts.call_depth(), 512);
+        hosts.set_call_depth(3);
+        let err = interpret_entry_with_hosts(&m, &hosts).unwrap_err();
+        assert!(err.contains("call depth limit (3)"), "{err}");
 
         let unr = base_fn(
             0,
@@ -2926,6 +2958,40 @@ mod tests {
     fn fails(insts: Vec<Inst>, needle: &str) {
         let err = run(insts, 0).unwrap_err();
         assert!(err.contains(needle), "expected '{}' in: {}", needle, err);
+    }
+
+    #[test]
+    fn buffered_stdout_survives_a_step_error_in_both_entry_points() {
+        use std::rc::Rc;
+        struct Sink(Rc<RefCell<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let module = make_module(
+            vec![main_fn(
+                vec![konst(0, 42), intr(Some(1), IntrinsicKind::IoPrintI64, &[0])],
+                1,
+            )],
+            Some(FuncId(0)),
+            Vec::new(),
+        );
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let mut hosts = HostRegistry::new();
+        hosts.set_stdout(Sink(bytes.clone()), false);
+        hosts.set_step_limit(2);
+        for result in [
+            interpret_entry_with_hosts(&module, &hosts),
+            interpret_fn_with_hosts(&module, "main", &[], &hosts),
+        ] {
+            let err = result.unwrap_err();
+            assert!(err.contains("step budget"), "{err}");
+        }
+        assert_eq!(&*bytes.borrow(), b"4242");
     }
 
     #[test]

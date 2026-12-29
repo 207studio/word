@@ -272,7 +272,14 @@ impl<'a> UnitCx<'_, 'a> {
             &expr.span,
             format!("unknown enum variant `{}::{}`", enum_name, variant),
             None,
-            format!("check declared variants of enum `{}`", enum_name),
+            crate::names::suggest(
+                format!("check declared variants of enum `{}`", enum_name),
+                variant,
+                self.enums
+                    .get(enum_name)
+                    .into_iter()
+                    .flat_map(|variants| variants.keys().map(String::as_str)),
+            ),
         );
         ExprInfo::none()
     }
@@ -307,9 +314,14 @@ impl<'a> UnitCx<'_, 'a> {
                         &fexpr.span,
                         format!("unknown field `{}` in struct literal `{}`", fname, sname),
                         None,
-                        format!(
-                            "remove `{}` or check fields declared on `struct {}`",
-                            fname, sname
+                        self.suggest_field(
+                            f,
+                            sname,
+                            fname,
+                            format!(
+                                "remove `{}` or check fields declared on `struct {}`",
+                                fname, sname
+                            ),
                         ),
                     );
                 }
@@ -538,7 +550,11 @@ impl<'a> UnitCx<'_, 'a> {
                 &expr.span,
                 format!("unknown struct `{}`", sname),
                 None,
-                format!("declare `struct {} {{ ... }}` at top level", sname),
+                self.suggest_struct(
+                    f,
+                    sname,
+                    format!("declare `struct {} {{ ... }}` at top level", sname),
+                ),
             );
             ExprInfo::none()
         }

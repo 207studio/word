@@ -2,7 +2,7 @@ use crate::call::CallCx;
 use crate::call_args::ArgEffects;
 use crate::call_post::PostSubst;
 use crate::cap::fn_canonical_key;
-use crate::smt_bridge::Obligation;
+use crate::smt_bridge::{Obligation, WitnessBinding};
 use crate::state::{ExprInfo, VerifyState};
 use crate::UnitCx;
 use std::collections::{BTreeSet, HashMap};
@@ -82,7 +82,7 @@ impl<'a> UnitCx<'_, 'a> {
                 &expr.span,
                 format!("undefined function '{}'", callee),
                 None,
-                format!("define `fn {}` or check spelling", callee),
+                self.suggest_function(f, callee),
             );
             return ExprInfo::none();
         };
@@ -378,7 +378,7 @@ impl<'a> UnitCx<'_, 'a> {
         for req in word_verify_contracts::requirements(&sig.requires) {
             match self.contract_formula_in(req, st, &mut req_st_view, subst) {
                 Some(goal) => {
-                    if self.check_obligation(
+                    if self.check_with_fallback(
                         f,
                         st,
                         &goal,
@@ -397,6 +397,8 @@ impl<'a> UnitCx<'_, 'a> {
                                 callee
                             ),
                         },
+                        None,
+                        Some(WitnessBinding::Arguments(call)),
                     ) {
                         st.path_conds.push(goal);
                         req_st_view.path_conds = st.path_conds.clone();

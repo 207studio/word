@@ -24,6 +24,21 @@ mod tests {
     }
 
     #[test]
+    fn migration_hints_point_to_word_syntax() {
+        for (src, hints) in [
+            ("pub trait Read {}", &["iface", "impl"][..]),
+            ("mod net;", &["use"]),
+            ("async fn f() {}", &["synchronous"]),
+            ("fn f(x: dyn Read) {}", &["static generics", "iface"]),
+            ("fn f(a: bool, b: bool) req a ==> b {}", &["!a || b"]),
+        ] {
+            let error = parse(src).unwrap_err();
+            assert!(hints.iter().all(|hint| error.contains(hint)), "{error}");
+        }
+        parse("fn f(dyn:i64) -> i64 { let trait = dyn; ret trait; }").unwrap();
+    }
+
+    #[test]
     fn ghost_fields_are_erased_from_layout_and_have_typed_defaults() {
         let p = parse(
             "struct Buffer { len: i64, ghost items: Seq<i64>, ghost n: i64, ghost ready: bool }

@@ -189,7 +189,9 @@ impl<'a> UnitCx<'_, 'a> {
         self.check_old_uses(f, &st);
 
         // Recursion termination setup (direct & mutual recursion via SCC):
-        if needs_measure && f.decreases.is_none() {
+        let missing_measure =
+            (needs_measure && f.decreases.is_none()).then_some(self.diagnostics.len());
+        if missing_measure.is_some() {
             self.emit_fn_diag(
                 f,
                 "E_RECURSION_NON_TOTAL",
@@ -268,6 +270,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        if let Some(index) = missing_measure {
+            if let Some(edit) = self.recursive_measure_edit(f) {
+                self.diagnostics[index].edits.push(edit);
+            }
+        }
         (
             st.proven_obligations,
             st.eliminated_bounds_checks,
@@ -452,6 +459,24 @@ impl<'a> UnitCx<'_, 'a> {
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {
         self.unmodeled_assumption = true;
+        let mut hint =
+            "express contract using linear arithmetic, comparisons, and boolean logic".to_string();
+        let mut pending = vec![e];
+        while let Some(node) = pending.pop() {
+            if let ExprKind::Call { callee, .. } = &node.kind {
+                if self
+                    .view
+                    .sig_named(&f.crate_name, callee)
+                    .is_some_and(|sig| !sig.is_proof() && !sig.is_extern_c)
+                {
+                    hint.push_str(&format!(
+                        "; for a pure specification-only `{callee}`, mark helper as `ghost fn`"
+                    ));
+                    break;
+                }
+            }
+            pending.extend(crate::own::children(node));
+        }
         self.emit_fn_diag(
             f,
             "E_CONTRACT_UNDECIDABLE",
@@ -461,7 +486,7 @@ impl<'a> UnitCx<'_, 'a> {
                 e.to_source()
             ),
             Some(e.to_source()),
-            "express contract using linear arithmetic, comparisons, and boolean logic".to_string(),
+            hint,
         );
     }
 

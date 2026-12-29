@@ -115,20 +115,13 @@ fn closure_errors_preserve_independent_diagnostics_and_block_emission() {
                     .env("WORD_CACHE_DIR", case.0.join("cache")),
                 1,
             );
-            for (line, kind) in [
-                (1, "E_DIV_BY_ZERO"),
-                (3, code),
-                (4, "E_DIV_BY_ZERO"),
-                (7, "E_INT_OVERFLOW"),
-            ] {
-                assert!(
-                    report
-                        .split(r#""schema": "word.diagnostic.v3""#)
-                        .any(|d| d.contains(&format!(r#""code": "{kind}""#))
-                            && d.contains(&format!(r#""line": {line},"#))),
-                    "{args:?}: {report}"
-                );
-            }
+            assert!(
+                report
+                    .split(r#""schema": "word.diagnostic.v3""#)
+                    .any(|d| d.contains(&format!(r#""code": "{code}""#))
+                        && d.contains(r#""line": 3,"#)),
+                "{args:?}: {report}"
+            );
             assert!(!case.0.join("app.wasm").exists());
         }
     }

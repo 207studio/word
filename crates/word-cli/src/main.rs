@@ -79,7 +79,7 @@ fn usage() {
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!(
-        "  wordc run --interp   <file.word> [--steps=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
+        "  wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
     );
     #[cfg(unix)]
     eprintln!("  wordc test           {}", test::USAGE);
@@ -343,12 +343,12 @@ fn report_rejection(
         let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
         println!(
             "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}], {}}}",
-            trust::solver_field(proof),
+            trust::solver_stats_field(proof),
             ws::std_root_field(std_used),
             parse_us,
             verify_us,
             diags.join(", "),
-            trust.json_field(),
+            trust.report_fields(&[]),
         );
     } else {
         if let Some(p) = std_used {
@@ -1106,6 +1106,31 @@ fn check_single<T>(
     }
 }
 
+fn qualify_locked_hints(diagnostics: &mut [word_verify::Diagnostic]) {
+    for diagnostic in diagnostics {
+        for hint in diagnostic
+            .fix_hint
+            .iter_mut()
+            .chain([&mut diagnostic.repair_hint])
+        {
+            let lower = hint.to_ascii_lowercase();
+            if [
+                "add precondition",
+                "add missing precondition",
+                "add range precondition",
+                "add `req",
+                "add a `req",
+                "add req",
+            ]
+            .iter()
+            .any(|s| lower.contains(s))
+            {
+                *hint = "under --spec-lock, preserve baseline preconditions and repair the implementation or loop invariant instead".into();
+            }
+        }
+    }
+}
+
 fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
@@ -1123,6 +1148,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let mut interp = false;
     let mut leak_check = false;
     let mut steps: Option<u64> = None;
+    let mut call_depth = None;
     let (args, std_dir) = take_std_flag(args);
     let (args, link_flags) = if matches!(cmd, "build" | "run") {
         take_link_flags(&args)
@@ -1209,24 +1235,28 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             interp = true;
         } else if cmd == "run" && arg == "--leak-check" {
             leak_check = true;
+        } else if cmd == "run" && (arg == "--call-depth" || arg.starts_with("--call-depth=")) {
+            let value = arg.strip_prefix("--call-depth=").unwrap_or_else(|| {
+                i += 1;
+                args.get(i).map_or("", String::as_str)
+            });
+            let depth = value.parse::<std::num::NonZeroUsize>().unwrap_or_else(|_| {
+                link::usage_exit(
+                    agent_fmt_early,
+                    "invalid --call-depth value",
+                    "pass `--call-depth=N` with N >= 1",
+                )
+            });
+            call_depth = Some(depth.get());
         } else if let Some(n) = arg.strip_prefix("--steps=").filter(|_| cmd == "run") {
-            match n.parse::<u64>() {
-                Ok(n) if n > 0 => steps = Some(n),
-                _ => {
-                    emit_error(
-                        agent_fmt_early,
-                        "E_CLI_USAGE",
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        "invalid --steps value",
-                        Some("pass `--steps=N` with N >= 1"),
-                    );
-                    process::exit(2);
-                }
-            }
+            let limit = n.parse::<std::num::NonZeroU64>().unwrap_or_else(|_| {
+                link::usage_exit(
+                    agent_fmt_early,
+                    "invalid --steps value",
+                    "pass `--steps=N` with N >= 1",
+                )
+            });
+            steps = Some(limit.get());
         } else if matches!(cmd, "build" | "run") && arg == "--release" {
             release = true;
         } else if cmd == "build" && matches!(arg, "--debug" | "-g") {
@@ -1367,7 +1397,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
-    if !interp && (leak_check || steps.is_some()) {
+    if !interp && (leak_check || steps.is_some() || call_depth.is_some()) {
         emit_error(
             format_agent,
             "E_CLI_USAGE",
@@ -1376,7 +1406,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             None,
             None,
             None,
-            "`--steps` and `--leak-check` require `--interp`",
+            "`--steps`, `--call-depth` and `--leak-check` require `--interp`",
             Some("use `wordc run --interp`"),
         );
         process::exit(2);
@@ -1500,13 +1530,15 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                     if let Ok(candidate_prog) = parser::Parser::new(tokens).parse_program_syntax() {
                         match fix::spec_lock::check_spec_lock(baseline_path, &candidate_prog, &file)
                         {
-                            Ok(diags) if !diags.is_empty() => {
+                            Ok(mut diags) if !diags.is_empty() => {
+                                qualify_locked_hints(&mut diags);
                                 if format_agent {
                                     let items: Vec<String> =
                                         diags.iter().map(diag_to_json).collect();
                                     println!(
-                                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], \"trust_assumptions\": []}}",
-                                        items.join(", ")
+                                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], {}}}",
+                                        items.join(", "),
+                                        trust::Trust::default().report_fields(&[])
                                     );
                                 } else {
                                     eprintln!("WORD SPEC-LOCK FAILED ({} error(s)):", diags.len());
@@ -1536,6 +1568,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 }
             }
         }
+        let mut verification = single::verify(&request);
+        if let (Some(_), Err(single::Failure::Rejected { diagnostics, .. })) =
+            (&spec_lock, &mut verification)
+        {
+            qualify_locked_hints(diagnostics);
+        }
         let single::Verification {
             report,
             unverified,
@@ -1543,17 +1581,12 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             parse_us,
             verify_us,
             trust,
-        } = check_single(
-            single::verify(&request),
-            format_agent,
-            &request.proof,
-            request.file,
-        );
+        } = check_single(verification, format_agent, &request.proof, request.file);
         let solver_field = trust::solver_stats_field(&request.proof);
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{{solver_field}{}\"ok\": true, \"status\": {}, \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{solver_field}{}\"ok\": true, \"status\": {}, \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 json_str(trust.status()),
                 json_str(&target),
@@ -1566,8 +1599,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 parse_us,
                 verify_us,
                 total_us,
-                trust::warnings_json(&unverified),
-                trust.json_field()
+                trust.report_fields(&unverified)
             );
         } else {
             ws::print_std_root(std_used.as_deref());
@@ -1625,6 +1657,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         run::interpret(
             &unit,
             steps.unwrap_or(run::DEFAULT_STEP_LIMIT),
+            call_depth,
             leak_check,
             format_agent,
         );
@@ -1905,7 +1938,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     if cmd == "build" {
         if format_agent {
             println!(
-                "{{{solver_field}{}{debug_field}{size_fields}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, \"warnings\": {}, {}}}",
+                "{{{solver_field}{}{debug_field}{size_fields}\"ok\": true, \"status\": \"built\", \"release\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"hir_fallbacks\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}, \"total_us\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
                 release,
                 json_str(&target),
@@ -1923,8 +1956,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 verify_us,
                 codegen_us,
                 total_us,
-                trust::warnings_json(&unverified),
-                trust.json_field()
+                trust.report_fields(&unverified)
             );
         } else {
             ws::print_std_root(std_used.as_deref());

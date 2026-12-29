@@ -1,10 +1,13 @@
-# WORD 3.1 agent reference
+# WORD agent reference
+
+See the [standard library and syntax cheatsheet](STD_CHEATSHEET.md) for signatures and runnable examples.
 
 ## 1. CLI edit–verify–fix loop
 
 ```text
 wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
-wordc fix <file> --format=agent
+wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-cache]
+wordc test <file>
 wordc run <file>
 wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
@@ -20,7 +23,9 @@ wordc ws audit <dir> --format=agent
 5. For a `Word.toml` workspace, verify members, build the selected crate and audit capability budgets.
 
 Use `--std=std/word-std` from the repository root for std imports. Keep it on run, fix and build.
-Check `wordc --help` for `--spec-lock` and native library flags on older compilers.
+`wordc fix` uses the proof cache by default. Budget expiry (default 12 seconds) gives `unresolved`,
+exit 1 and no source change. A `planned` preview also exits 1. Check the status before retrying.
+`wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
 
@@ -39,6 +44,20 @@ Check `wordc --help` for `--spec-lock` and native library flags on older compile
   For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
 - With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String.
   Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
+
+### Interfaces and standard library
+
+- Declare `iface Count { fn count(view self) -> i64; }`. Supply the method in `impl Count for Batch { ... }`.
+  Call it through a bound like `fn size<T: Count>(view item: T) -> i64 { ret item.count(); }`.
+  Implementations must accept the interface's inputs and preserve its guarantees.
+- Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
+  `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`.
+  For `String::as_slice()`, write `s.as_slice()` to borrow a `Slice<u8>`.
+- `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. Return `Ordering::Less`,
+  `Ordering::Equal` or `Ordering::Greater`. An `i64` comparator is invalid.
+- With `use std_fs::*;`, `read_to_string(path)` gives `Result<String, i64>` (`fs, mem`).
+  Use `write_all(path, s.as_slice())` to write text and handle its `Result<i64, i64>` (`fs` plus `mem` for the slice).
+  Paths are `Slice<u8>`. With `use std_os::*;`, `args()` returns `Vec<String>` and needs `os, mem`.
 
 ## 3. Ownership and borrowing
 
@@ -59,6 +78,9 @@ Check `wordc --help` for `--spec-lock` and native library flags on older compile
 - `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
 - Put `inv` after the loop condition. Prove it initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
+- Write implication as `!a || b`. WORD has no `==>` operator. Use parentheses around compound premises.
+- Define pure helpers like `ghost fn valid(x: i64) -> bool { ret x >= 0; }` for contracts such as
+  `req valid(x)`. Keep ghost calls out of runtime expressions.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
   including floating-point NaNs. `assert(...);` introduces a proof obligation.
@@ -73,6 +95,10 @@ Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination e
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
 Read the top-level agent JSON even after success.
 
+- `stack_bound` flags recursion whose stack use may be unbounded (also surfaced as `W_STACK_BOUND` in
+  `warnings[]`). A termination measure alone gives no machine stack guarantee. Use
+  `wordc run --interp --call-depth=N <file>` to adjust the interpreter recursion limit (default 512),
+  and `--steps=N` to cap interpreter steps.
 - `user_trust_assumptions` lists markers attributed to application code.
 - `std_trust_assumptions` lists markers attributed to the standard library. Both lists can overlap.
 - `trust_assumptions` combines assumptions. A safe collection call can rely on std raw memory.
@@ -91,7 +117,8 @@ Locate `diagnostics[]` by `file`, `line`, `col` and `fn`. Read `code`, `message`
 - `"budget_exceeded"` means verification exhausted its budget. Reduce the proof scope.
 - Inspect `warnings[]` even on success. For `W_SOLVER_UNAVAILABLE`, set `WORD_Z3` to the Z3
   executable and retry with `--solver=z3`. Default verification uses the built-in solver.
-- Read `fix_hint` and `edits[].applicability`. Only `certain` qualifies for automatic repair. Review
+- Read `fix_hint` and `edits[].applicability`. `fix` tries `certain` edits first, then can infer
+  missing recursive `dec` or accumulator `inv` clauses when no certain edit exists. Review
   `suggested` manually. Match `source_sha256` and apply a whole group at UTF-8 offsets `[start_byte, end_byte)`.
 
 ## 7. Contracted C FFI and native linking

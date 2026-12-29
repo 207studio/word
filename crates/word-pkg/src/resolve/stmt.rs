@@ -388,13 +388,35 @@ impl<'a> ResolveCtx<'a> {
             }
         }
 
+        let visible = self
+            .local
+            .fns
+            .keys()
+            .map(String::as_str)
+            .chain(self.scope.explicit.iter().filter_map(|(k, entries)| {
+                entries
+                    .iter()
+                    .any(|(_, _, kind)| *kind == RawSymKind::Fn)
+                    .then_some(k.as_str())
+            }))
+            .chain(self.scope.wildcard.iter().filter_map(|(k, entries)| {
+                entries
+                    .iter()
+                    .any(|(_, _, kind)| *kind == RawSymKind::Fn)
+                    .then_some(k.as_str())
+            }));
+        let hint = suggest_symbol(
+            "define the function in this crate or import it with `use dep_crate::fn_name;`",
+            callee,
+            visible,
+        );
         Err(span_error(
             PkgErrorCode::UnresolvedSymbol,
             format!("unresolved function '{}'", callee),
             &self.spec.name,
             span,
             self.source_map,
-            "define the function in this crate or import it with `use dep_crate::fn_name;`",
+            &hint,
         ))
     }
 
@@ -495,5 +517,44 @@ pub(super) fn spawn_target_name(arg: &Expr) -> Option<String> {
             ..
         } => Some(format!("{}::{}", enum_name, variant)),
         _ => None,
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    if a.len().abs_diff(b.len()) > 2 {
+        return 3;
+    }
+    let mut row: Vec<_> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.bytes().enumerate() {
+            let cost = (diagonal + usize::from(x != y)).min(1 + row[j].min(row[j + 1]));
+            diagonal = row[j + 1];
+            row[j + 1] = cost;
+        }
+        if row.iter().all(|&cost| cost > 2) {
+            return 3;
+        }
+    }
+    row[b.len()]
+}
+
+fn suggest_symbol<'a>(base: &str, name: &str, choices: impl Iterator<Item = &'a str>) -> String {
+    let query = name.to_ascii_lowercase();
+    let best = choices
+        .filter(|&s| s != name && !s.contains("__"))
+        .filter_map(|s| {
+            let candidate = s.to_ascii_lowercase();
+            let cost = edit_distance(&query, &candidate);
+            (cost <= 2
+                || (candidate.len().min(query.len()) >= 3
+                    && (query.contains(&candidate) || candidate.contains(&query))))
+            .then_some((cost, query.len().abs_diff(candidate.len()), s))
+        })
+        .min();
+    match best {
+        Some((_, _, best)) => format!("{base}; did you mean `{best}`?"),
+        None => base.to_string(),
     }
 }

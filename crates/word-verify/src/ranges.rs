@@ -1,5 +1,5 @@
 use crate::call_user::UserCall;
-use crate::smt_bridge::Obligation;
+use crate::smt_bridge::{Obligation, WitnessBinding};
 use crate::state::{ConstVal, VerifyState};
 use crate::summary::{field_path, paths_overlap};
 use crate::UnitCx;
@@ -384,6 +384,18 @@ impl UnitCx<'_, '_> {
         span: &Span,
         code: &'static str,
     ) -> bool {
+        self.check_range_at(f, st, range, value, (span, code), None)
+    }
+
+    fn check_range_at(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        range: &FrozenRange,
+        value: Option<&LinExpr>,
+        (span, code): (&Span, &'static str),
+        call: Option<&UserCall<'_>>,
+    ) -> bool {
         let Some(value) = value else {
             self.emit_fn_diag(
                 f,
@@ -398,7 +410,7 @@ impl UnitCx<'_, '_> {
             );
             return false;
         };
-        self.check_obligation(
+        self.check_with_fallback(
             f,
             st,
             &range.contains(value),
@@ -409,6 +421,8 @@ impl UnitCx<'_, '_> {
                 violated: Some(range.source.clone()),
                 hint: "guard the value or supply a contract that preserves its range",
             },
+            None,
+            call.map(WitnessBinding::Arguments),
         )
     }
 
@@ -573,8 +587,7 @@ impl UnitCx<'_, '_> {
                     let site = crate::hir_view::CheckAt::VecIndex;
                     let span = &call.cx.expr.span;
                     if let Some(value) = actuals.get(&p.name) {
-                        self.check_executable(
-                            site,
+                        self.check_with_fallback(
                             f,
                             st,
                             &range.contains(value),
@@ -585,6 +598,8 @@ impl UnitCx<'_, '_> {
                                 violated: Some(range.source.clone()),
                                 hint: "prove 0 <= index < sequence length",
                             },
+                            Some(site),
+                            Some(WitnessBinding::Arguments(call)),
                         );
                         continue;
                     }
@@ -592,13 +607,13 @@ impl UnitCx<'_, '_> {
                         continue;
                     }
                 }
-                if self.check_range_value(
+                if self.check_range_at(
                     f,
                     st,
                     &range,
                     actuals.get(&p.name),
-                    &arg.span,
-                    "E_PRECOND_FAIL",
+                    (&arg.span, "E_PRECOND_FAIL"),
+                    Some(call),
                 ) && p.ownership == Ownership::Inout
                     && !imported
                 {

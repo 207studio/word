@@ -213,6 +213,22 @@ impl Parser {
                 TokenKind::Fn => functions.push(self.parse_fn(is_pub, false)?),
                 _ => {
                     let t = self.peek();
+                    if let TokenKind::Ident(name) = &t.kind {
+                        let hint = match name.as_str() {
+                            "trait" => Some("declare an `iface` and provide an `impl`"),
+                            "mod" => {
+                                Some("import symbols with `use` or configure crates in Word.toml")
+                            }
+                            "async" => Some("WORD is synchronous, use a regular `fn`"),
+                            _ => None,
+                        };
+                        if let Some(hint) = hint {
+                            return Err(format!(
+                                "line {}:{}: unsupported `{name}`, {hint}",
+                                t.span.line, t.span.col
+                            ));
+                        }
+                    }
                     if is_pub {
                         return Err(format!(
                             "line {}:{}: expected 'fn', 'struct', 'enum', 'resource', 'type', or 'const' after 'pub', found {}",

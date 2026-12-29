@@ -1,6 +1,6 @@
 use crate::call::CallCx;
 use crate::call_user::UserCall;
-use crate::smt_bridge::Obligation;
+use crate::smt_bridge::{Obligation, WitnessBinding};
 use crate::state::{ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root, paths_overlap, place_root_var};
 use crate::UnitCx;
@@ -464,7 +464,7 @@ impl<'a> UnitCx<'_, 'a> {
                 pref_st_view.var_types.insert("v".to_string(), p_ty.clone());
                 match self.contract_formula_in(p_ref, st, &mut pref_st_view, &p_subst) {
                     Some(goal) => {
-                        self.check_obligation(
+                        self.check_with_fallback(
                             f,
                             st,
                             &goal,
@@ -485,6 +485,8 @@ impl<'a> UnitCx<'_, 'a> {
                                     callee
                                 ),
                             },
+                            None,
+                            Some(WitnessBinding::Arguments(call)),
                         );
                     }
                     None => self.push_undecidable(f, p_ref),

@@ -431,7 +431,7 @@ impl<'a> UnitCx<'_, 'a> {
                     };
                 }
                 None => {
-                    self.unknown_field(f, expr, field);
+                    self.unknown_field(f, expr, field, self.place_type(st, base).as_ref());
                     return ExprInfo {
                         lin: Some(LinExpr::var(st.current_ssa(&full_path))),
                         ty: Some(Type::I64),
@@ -581,7 +581,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        self.unknown_field(f, expr, field);
+        self.unknown_field(f, expr, field, base_info.ty.as_ref());
         let tmp = st.fresh("field");
         st.assume_i64_range(&tmp);
         ExprInfo::with_lin(LinExpr::var(tmp), Type::I64)

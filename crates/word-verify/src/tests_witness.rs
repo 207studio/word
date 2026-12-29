@@ -710,3 +710,149 @@ fn quantified_frame_counterexample_reports_the_entry_array() {
         |w| w["x"] > 0 && w["a[0]"] == 0 && w["a[1]"] == 0 && w["a[2]"] == 0,
     );
 }
+
+#[test]
+fn precondition_arguments_survive_projection() {
+    assert_real(
+        r#"extern "C" fn get_ver() -> i32 ens ret == 3000000 eff { ffi };
+           extern "C" fn busy(ms: i32) -> i32 req 0 <= ms && ms <= 10 eff { ffi };
+           fn bad() -> i32 eff { ffi } { let v = get_ver(); ret busy(50); }"#,
+        "E_PRECOND_FAIL",
+        |w| w.get("ms") == Some(&50),
+    );
+    assert_real(
+        "fn busy(ms:i64) req ms <= 10 {}
+         fn bad(x:i64) req x == 10 { busy(x + 1); }",
+        "E_PRECOND_FAIL",
+        |w| w.get("ms") == Some(&11) && w["x"] == 10,
+    );
+    assert_real(
+        "fn busy(ms:i64) req ms <= 10 {}
+         fn bad(ms:i64) req ms == 10 { busy(ms + 1); }",
+        "E_PRECOND_FAIL",
+        |w| w["ms"] == 10 && w["busy::ms"] == 11,
+    );
+}
+
+#[test]
+fn signed_cast_witness() {
+    assert_real(
+        "fn bad() -> u64 { let x: i64 = -1; ret x as u64; }",
+        "E_CAST_RANGE",
+        |w| w["x"] == -1,
+    );
+}
+
+#[test]
+fn literal_cast_witness() {
+    assert_real(
+        "fn bad() -> u64 { ret (-1) as u64; }",
+        "E_CAST_RANGE",
+        |w| w.values().any(|&v| v == -1),
+    );
+}
+
+#[test]
+fn empty_slice_witness() {
+    assert_real(
+        "fn bad() -> i64 { let items: Slice<i64> = []; ret items[0]; }",
+        "E_SLICE_BOUNDS",
+        |w| w["items.len"] == 0,
+    );
+}
+
+#[test]
+fn empty_sequence_witness() {
+    for signature in [
+        "idx: i64) req idx >= 0 && idx < b.len",
+        "idx: i64{0..b.len})",
+    ] {
+        let source = format!("opaque struct Buffer {{ size: i64 }} model len: i64 = size
+            fn read(view b: Buffer, {signature} {{}}
+            fn bad() {{ let b = Buffer {{ size: 0 }}; b.size = b.size + 1; b.size = b.size - 1; read(b, 0); }}");
+        assert_real(&source, "E_PRECOND_FAIL", |w| {
+            w["b.size"] == 0 && w.get("idx") == Some(&0)
+        });
+    }
+}
+
+#[test]
+fn immediate_break_witness() {
+    let source = "fn bad(n: i64) -> i64 req n >= 1 ens ret == n {
+        let i = 0;
+        while i < n inv 0 <= i && i <= n dec n - i { if i == 0 { break; } i += 1; }
+        ret i;
+    }";
+    assert_real(source, "E_POSTCOND_FAIL", |w| w["i"] == 0 && w["n"] >= 1);
+    let unreachable = source.replace("i == 0", "i < 0");
+    for d in verify(&unreachable) {
+        assert_ne!(d.cause, DiagCause::RealCounterexample, "{d:?}");
+    }
+}
+
+#[test]
+fn diagnostic_suggestions_follow_scope() {
+    for (src, name) in [
+        ("fn pool_open() {} fn f() { hashpool_open(); }", "pool_open"),
+        (
+            r#"extern "C" fn busy(); fn f() eff { ffi } { busi(); }"#,
+            "busy",
+        ),
+        ("fn f(count:i64) -> i64 { ret coutn; }", "count"),
+        (
+            "struct Cell { count:i64 } fn f(c:Cell) -> i64 { ret c.coutn; }",
+            "count",
+        ),
+        (
+            "struct Cell { count:i64 } fn f(c:Cell) { c.coutn = 1; }",
+            "count",
+        ),
+        (
+            "enum Mode { Ready, End } fn f() -> Mode { ret Mode::Raedy; }",
+            "Ready",
+        ),
+        (
+            "struct Record { x:i64 } fn f() { let a = Recrod { x:1 }; }",
+            "Record",
+        ),
+    ] {
+        let program = Parser::new(tokenize(src).unwrap())
+            .parse_program_syntax()
+            .unwrap();
+        let errors = Verifier::new(&program).verify_uncached().diagnostics;
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.hint().contains(&format!("did you mean `{name}`?"))),
+            "{src} {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn contract_predicate_suggests_ghost_helper() {
+    let errors = verify("fn valid(x:i64) -> bool { ret x >= 0; } fn f(x:i64) req valid(x) {}");
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.hint().contains("mark helper as `ghost fn`")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn suggestions_exclude_expired_bindings_and_other_types() {
+    for src in [
+        "fn f() -> i64 { if true { let count = 1; } ret coutn; }",
+        "struct Other { count:i64 } struct Row { data:i64 } fn f(r:Row) -> i64 { ret r.coutn; }",
+    ] {
+        let errors = verify(src);
+        assert!(
+            !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|d| !d.hint().contains("did you mean `count`?")),
+            "{errors:?}"
+        );
+    }
+}

@@ -3,10 +3,8 @@ mod support;
 use std::fs;
 use support::Scratch;
 
-const SPEC: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/AGENT_SPEC.md"
-));
+const SPEC: &str = include_str!("../../../docs/AGENT_SPEC.md");
+const CHEATSHEET: &str = include_str!("../../../docs/STD_CHEATSHEET.md");
 
 #[test]
 fn agent_spec_examples_verify_and_run() {
@@ -16,8 +14,19 @@ fn agent_spec_examples_verify_and_run() {
         "AGENT_SPEC.md has {count} lines"
     );
 
+    examples("AGENT_SPEC.md", SPEC, 4);
+}
+
+#[test]
+fn cheatsheet_examples_verify_and_run() {
+    let count = CHEATSHEET.lines().count();
+    assert!(count <= 180, "STD_CHEATSHEET.md has {count} lines");
+    examples("STD_CHEATSHEET.md", CHEATSHEET, 2);
+}
+
+fn examples(name: &str, doc: &str, minimum: usize) {
     let dir = Scratch::new();
-    let mut lines = SPEC.lines().enumerate();
+    let mut lines = doc.lines().enumerate();
     let mut examples = 0;
     while let Some((index, fence)) = lines.next() {
         if fence.trim() != "```word" {
@@ -28,7 +37,7 @@ fn agent_spec_examples_verify_and_run() {
         loop {
             let (_, line) = lines
                 .next()
-                .unwrap_or_else(|| panic!("AGENT_SPEC.md:{start} unclosed word fence"));
+                .unwrap_or_else(|| panic!("{name}:{start} unclosed word fence"));
             if line.trim() == "```" {
                 break;
             }
@@ -47,22 +56,20 @@ fn agent_spec_examples_verify_and_run() {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "AGENT_SPEC.md:{start} wordc {args:?} failed: {output:?}"
+                "{name}:{start} wordc {args:?} failed: {output:?}"
             );
             output
         };
         let verify = invoke(&["verify", &file, "--format=agent"]);
         let json = String::from_utf8(verify.stdout).unwrap();
-        assert!(
-            json.contains(r#""ok": true"#),
-            "AGENT_SPEC.md:{start} {json}"
-        );
-        if source.contains("fn main(") {
-            invoke(&["run", "--interp", &file]);
+        assert!(json.contains(r#""ok": true"#), "{name}:{start} {json}");
+        invoke(&["run", "--interp", &file]);
+        if source.contains("fn test_") {
+            invoke(&["test", &file]);
         }
     }
     assert!(
-        examples >= 4,
-        "expected at least 4 word fences, found {examples}"
+        examples >= minimum,
+        "{name} expected at least {minimum} word fences, found {examples}"
     );
 }

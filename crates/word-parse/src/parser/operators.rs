@@ -290,6 +290,17 @@ impl Parser {
                 return Ok(right);
             };
             let span = self.advance().span;
+            if op == Infix::Binary(BinOp::Eq)
+                && self.peek().kind == TokenKind::Gt
+                && self.peek().span.line == span.line
+                && self.peek().span.col == span.col + 2
+            {
+                self.record_failure(span);
+                return Err(format!(
+                    "line {}:{}: write logical implication `a ==> b` as `!a || b`",
+                    span.line, span.col
+                ));
+            }
             let height = std::mem::take(&mut self.expr_height);
             if op == Infix::Coalesce {
                 self.advance();

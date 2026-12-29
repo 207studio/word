@@ -158,14 +158,27 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    pub(crate) fn unknown_field(&mut self, f: &FnDecl, expr: &Expr, field: &str) {
+    pub(crate) fn unknown_field(
+        &mut self,
+        f: &FnDecl,
+        expr: &Expr,
+        field: &str,
+        owner: Option<&Type>,
+    ) {
+        let hint = "read a field the value's struct declares".to_string();
+        let hint = match owner {
+            Some(Type::Struct(name) | Type::Generic { name, .. }) => {
+                self.suggest_field(f, name, field, hint)
+            }
+            _ => hint,
+        };
         self.emit_fn_diag(
             f,
             "E_UNKNOWN_FIELD",
             &expr.span,
             format!("`{}` has no field `{}`", expr.to_source(), field),
             None,
-            "read a field the value's struct declares".to_string(),
+            hint,
         );
     }
 

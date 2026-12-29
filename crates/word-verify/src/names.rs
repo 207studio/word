@@ -36,3 +36,128 @@ pub(crate) fn in_source_witness(witness: BTreeMap<String, i128>) -> BTreeMap<Str
         .filter(|(name, _)| !name.starts_with(RESERVED))
         .collect()
 }
+
+fn distance(a: &str, b: &str) -> usize {
+    if a.len().abs_diff(b.len()) > 2 {
+        return 3;
+    }
+    let mut row: Vec<_> = (0..=b.len()).collect();
+    for (i, x) in a.bytes().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.bytes().enumerate() {
+            let cost = (diagonal + usize::from(x != y)).min(1 + row[j].min(row[j + 1]));
+            diagonal = row[j + 1];
+            row[j + 1] = cost;
+        }
+        if row.iter().all(|&cost| cost > 2) {
+            return 3;
+        }
+    }
+    row[b.len()]
+}
+
+pub(crate) fn suggest<'a>(
+    mut hint: String,
+    name: &str,
+    choices: impl Iterator<Item = &'a str>,
+) -> String {
+    let query = name.to_ascii_lowercase();
+    let best = choices
+        .filter(|&s| s != name && !s.contains(RESERVED))
+        .filter_map(|s| {
+            let candidate = s.to_ascii_lowercase();
+            let cost = distance(&query, &candidate);
+            (cost <= 2
+                || (candidate.len().min(query.len()) >= 3
+                    && (query.contains(&candidate) || candidate.contains(&query))))
+            .then_some((cost, query.len().abs_diff(candidate.len()), s))
+        })
+        .min();
+    if let Some((_, _, best)) = best {
+        hint.push_str(&format!("; did you mean `{best}`?"));
+    }
+    hint
+}
+
+impl crate::UnitCx<'_, '_> {
+    fn visible_name<'a>(
+        &self,
+        f: &word_ast::FnDecl,
+        owner: &str,
+        public: bool,
+        name: &'a str,
+    ) -> Option<&'a str> {
+        if owner != f.crate_name && !public {
+            return None;
+        }
+        if let Some((prefix, short)) = name.split_once(RESERVED) {
+            if prefix != owner.replace('-', "_")
+                || owner != f.crate_name
+                    && !self.program.uses.iter().any(|u| {
+                        u.crate_name == prefix && u.symbols.iter().any(|s| s == "*" || s == short)
+                    })
+            {
+                return None;
+            }
+            return Some(short);
+        }
+        Some(name)
+    }
+
+    pub(crate) fn suggest_function(&self, f: &word_ast::FnDecl, name: &str) -> String {
+        let functions = self
+            .program
+            .functions
+            .iter()
+            .filter(|decl| decl.mono_origin.is_none() && !decl.is_proof())
+            .filter_map(|decl| self.visible_name(f, &decl.crate_name, decl.is_pub, &decl.name));
+        let externs = self
+            .program
+            .extern_fns
+            .iter()
+            .filter_map(|decl| self.visible_name(f, &decl.crate_name, decl.is_pub, &decl.name));
+        suggest(
+            format!("define `fn {name}` or check spelling"),
+            name,
+            functions
+                .chain(externs)
+                .filter(|s| self.view.program.defs.lookup_fn(&f.crate_name, s).is_some()),
+        )
+    }
+
+    pub(crate) fn suggest_struct(&self, f: &word_ast::FnDecl, name: &str, hint: String) -> String {
+        let structs = self
+            .program
+            .structs
+            .iter()
+            .filter(|s| s.mono_origin.is_none())
+            .filter_map(|s| self.visible_name(f, &s.crate_name, s.is_pub, &s.name))
+            .filter(|s| {
+                self.view
+                    .program
+                    .defs
+                    .lookup(word_hir::DefKind::Struct, &f.crate_name, s)
+                    .is_some()
+            });
+        suggest(hint, name, structs)
+    }
+
+    pub(crate) fn suggest_field(
+        &self,
+        f: &word_ast::FnDecl,
+        owner: &str,
+        field: &str,
+        hint: String,
+    ) -> String {
+        suggest(
+            hint,
+            field,
+            self.types
+                .struct_decl(&f.crate_name, owner)
+                .filter(|s| !s.is_opaque || s.crate_name == f.crate_name)
+                .into_iter()
+                .flat_map(|s| s.fields.iter().map(|(name, _)| name.as_str())),
+        )
+    }
+}

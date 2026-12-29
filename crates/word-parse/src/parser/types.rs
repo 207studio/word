@@ -449,6 +449,13 @@ impl Parser {
             TokenKind::Ident(name) => {
                 let id_span = self.advance().span;
                 reject_reserved_ident(&name, id_span)?;
+                if name == "dyn" && matches!(self.peek().kind, TokenKind::Ident(_)) {
+                    self.record_failure(id_span);
+                    return Err(format!(
+                        "line {}:{}: use static generics with `iface` bounds instead of `dyn`",
+                        id_span.line, id_span.col
+                    ));
+                }
                 if name == "u8" {
                     (Type::U8, None)
                 } else if name == "Slice" {

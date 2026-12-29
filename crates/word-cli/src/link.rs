@@ -379,9 +379,10 @@ pub fn reject_link(
     if agent_fmt {
         let json: Vec<_> = diagnostics.iter().map(diag_to_json).collect();
         println!(
-            r#"{{{}"ok": false, "status": "rejected", "diagnostics": [{}]}}"#,
-            crate::trust::solver_field(proof),
-            json.join(", ")
+            r#"{{{}"ok": false, "status": "rejected", "diagnostics": [{}], {}}}"#,
+            crate::trust::solver_stats_field(proof),
+            json.join(", "),
+            crate::trust::Trust::default().report_fields(&[]),
         );
     } else {
         diagnostics.iter().for_each(emit_human_diag);
@@ -398,7 +399,7 @@ pub fn reject_link(
     );
 }
 
-fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
+pub(crate) fn usage_exit(agent_fmt: bool, message: &str, hint: &str) -> ! {
     emit_error(
         agent_fmt,
         "E_CLI_USAGE",
@@ -493,7 +494,7 @@ pub fn take_linker_flag(args: &[String]) -> (Vec<String>, Option<Linker>) {
 
 pub fn take_target_flag(args: &[String], agent_fmt: bool) -> (Vec<String>, String) {
     let (rest, value) = take_flag(args, "--target", agent_fmt);
-    let target = value.unwrap_or_else(|| "linux-x64".to_string());
+    let target = value.unwrap_or_else(|| default_target().to_string());
     if !is_valid_target(&target) {
         usage_exit(
             agent_fmt,

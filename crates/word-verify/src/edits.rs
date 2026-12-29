@@ -3,6 +3,31 @@ use word_ast::{
     SourceSnapshot, Span,
 };
 
+impl crate::UnitCx<'_, '_> {
+    pub(crate) fn replay_edit(
+        &self,
+        f: &word_ast::FnDecl,
+        change: impl FnOnce(&mut word_ast::FnDecl),
+    ) -> Option<Vec<crate::Diagnostic>> {
+        let unit = self
+            .program
+            .functions
+            .iter()
+            .position(|decl| std::ptr::eq(decl, f))?;
+        let mut program = self.program.clone();
+        change(&mut program.functions[unit]);
+        let mut verifier = crate::Verifier::new_for_target(&program, &self.target)
+            .with_options(&self.options)
+            .with_cap_policy(self.cap_policy.clone());
+        verifier.prepare();
+        let mut trial = crate::UnitCx::new(&verifier.frozen);
+        trial.written_first = true;
+        trial.verify_fn(crate::unit::UnitId::Function(unit));
+        (!trial.unmodeled_assumption && trial.work.exhausted().is_none())
+            .then_some(trial.diagnostics)
+    }
+}
+
 pub(crate) struct Written<'a> {
     snapshot: &'a SourceSnapshot,
     file: &'a str,
@@ -87,6 +112,17 @@ impl<'a> Written<'a> {
         Some((start, &prefix[..brace]))
     }
 
+    fn function_header(&self, f: &word_ast::FnDecl) -> Option<(usize, &str)> {
+        let (start, header) = self.header(f.span)?;
+        header
+            .strip_prefix("fn")?
+            .trim_start()
+            .strip_prefix(&f.name)?
+            .trim_start()
+            .starts_with(['(', '<'])
+            .then_some((start, header))
+    }
+
     pub(crate) fn effect(
         map: &'a SourceMap,
         f: &word_ast::FnDecl,
@@ -102,15 +138,7 @@ impl<'a> Written<'a> {
             return None;
         }
         let source = Self::at(map, f.body.first()?.span)?;
-        let (start, header) = source.header(f.span)?;
-        let signature = header.strip_prefix("fn")?.trim_start();
-        if !signature
-            .strip_prefix(&f.name)?
-            .trim_start()
-            .starts_with(['(', '<'])
-        {
-            return None;
-        }
+        let (start, header) = source.function_header(f)?;
         for (at, _) in header.rmatch_indices("eff") {
             let before = &header[..at];
             if before.ends_with(|c: char| c.is_alphanumeric() || c == '_')
@@ -138,35 +166,40 @@ impl<'a> Written<'a> {
         if !f.effects.is_empty() {
             return None;
         }
+        source.before_body(start, header, &format!("eff {{ {effect} }}"))
+    }
+
+    fn before_body(&self, start: usize, header: &str, clause: &str) -> Option<EditCandidate> {
         let gap = if header.ends_with(char::is_whitespace) {
             ""
         } else {
             " "
         };
-        source.insert(start + header.len(), format!("{gap}eff {{ {effect} }} "))
+        self.insert(start + header.len(), format!("{gap}{clause} "))
+    }
+
+    pub(crate) fn recursive_measure(
+        map: &'a SourceMap,
+        f: &word_ast::FnDecl,
+        name: &str,
+    ) -> Option<EditCandidate> {
+        let source = Self::at(map, f.body.first()?.span)?;
+        let (start, header) = source.function_header(f)?;
+        source.before_body(start, header, &format!("dec {name}"))
     }
 
     pub(crate) fn invariant(
         map: &'a SourceMap,
         stmt: &word_ast::Stmt,
-        counter: &str,
-        bound: &str,
+        condition: &str,
     ) -> Option<EditCandidate> {
         let word_ast::StmtKind::While { body, cond, .. } = &stmt.kind else {
             return None;
         };
         let source = Self::at(map, body.first()?.span)?;
-        let (start, header) = source.header(stmt.span)?;
         Self::at(map, stmt.span)?.guard_end(cond)?;
-        let gap = if header.ends_with(char::is_whitespace) {
-            ""
-        } else {
-            " "
-        };
-        source.insert(
-            start + header.len(),
-            format!("{gap}inv 0 <= {counter} && {counter} <= {bound} "),
-        )
+        let (start, header) = source.header(stmt.span)?;
+        source.before_body(start, header, &format!("inv {condition}"))
     }
 
     pub(crate) fn literal(&self, value: i128, proposed: i64) -> Option<EditCandidate> {
@@ -489,5 +522,85 @@ mod tests {
         let bad = src.replace("ret == n", "ret > n");
         let ds = diagnose(&bad, "test.word", true);
         assert!(!ds.is_empty() && ds.iter().all(|d| d.edits.is_empty()));
+    }
+
+    #[test]
+    fn recursive_measure_edit() {
+        let src = "fn down(n:i64) -> i64 req n >= 0 { if n == 0 { ret 0; } ret down(n - 1); }";
+        for good in [
+            src.to_owned(),
+            src.replace("n:i64) -> i64 req n >= 0", "n:i64{0..=100}) -> i64"),
+        ] {
+            let errors = diagnose(&good, "test.word", true);
+            let d = errors
+                .iter()
+                .find(|d| d.code == "E_RECURSION_NON_TOTAL")
+                .unwrap();
+            assert_eq!(apply(&good, d), good.replace("{ if", "dec n { if"));
+            assert_eq!(d.edits[0].applicability, Applicability::Certain);
+        }
+        for bad in [
+            src.replace("n - 1", "n"),
+            src.replace("n - 1", "n - 2"),
+            src.replace("req n >= 0", ""),
+            src.replace("ret down", "if n == 1 { ret down(n); } ret down"),
+        ] {
+            assert!(diagnose(&bad, "test.word", true)
+                .iter()
+                .all(|d| d.edits.is_empty()));
+        }
+    }
+
+    #[test]
+    fn recursive_measure_does_not_hide_independent_arithmetic_errors() {
+        let src = "fn fact(n:i64) -> i64 req n >= 0 { if n == 0 { ret 1; } ret n * fact(n - 1); }";
+        let errors = diagnose(src, "test.word", true);
+        assert!(
+            errors.iter().any(|d| d.code == "E_INT_OVERFLOW"),
+            "{errors:?}"
+        );
+        let edit = errors
+            .iter()
+            .find(|d| d.code == "E_RECURSION_NON_TOTAL")
+            .and_then(|d| d.edits.first())
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        let mut fixed = src.to_string();
+        fixed.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
+        let after = diagnose(&fixed, "test.word", true);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].code, "E_INT_OVERFLOW");
+    }
+
+    #[test]
+    fn accumulator_bound_edit() {
+        let body: String = (0..8)
+            .map(|k| format!("let d{k} = 0; while d{k} < i dec i - d{k} {{ d{k} += 1; }} "))
+            .collect();
+        let source = format!(
+            "fn total(n:i64) -> i64 req 0 <= n && n <= 100 ens ret >= 0 {{
+            let i = 0; let acc = 0;
+            while i < n inv 0 <= i && i <= n dec n - i {{ {body} acc += 3; i += 1; }}
+            ret acc;
+        }}"
+        );
+        let errors = diagnose(&source, "test.word", true);
+        let d = errors
+            .iter()
+            .find(|d| d.code == "E_INT_OVERFLOW")
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        let repaired = apply(&source, d);
+        assert!(
+            repaired.contains("0 <= acc") && repaired.contains("i * 3"),
+            "{repaired}"
+        );
+        assert_eq!(d.edits[0].applicability, Applicability::Certain);
+        let post = source.replace("dec n - i", "inv acc <= i * 3 dec n - i");
+        let d = single(&post);
+        assert_eq!(d.code, "E_POSTCOND_FAIL");
+        assert!(apply(&post, &d).contains("0 <= acc"));
+        let bad = source.replace("ret >= 0", "ret > 0");
+        assert!(diagnose(&bad, "test.word", true)
+            .iter()
+            .all(|d| d.edits.is_empty()));
     }
 }

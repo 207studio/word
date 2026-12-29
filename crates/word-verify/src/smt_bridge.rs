@@ -100,10 +100,48 @@ const UNCONFIRMED_HINT: &str =
     "unproven, not refuted: the condition may be valid, so check it before changing code; \
 state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
+pub(crate) enum WitnessBinding<'a> {
+    Arguments(&'a crate::call_user::UserCall<'a>),
+    Operand(&'a str, &'a LinExpr),
+}
+
+impl WitnessBinding<'_> {
+    fn project(&self, model: &Model, clean: &mut Model) {
+        let value = |lin: &LinExpr| {
+            if lin.coeffs.keys().all(|key| model.contains_key(key)) {
+                lin.checked_eval(model)
+            } else {
+                None
+            }
+        };
+        match self {
+            Self::Arguments(call) => {
+                for (param, arg) in call.sig.params.iter().zip(call.cx.arg_lins) {
+                    let Some(v) = arg.as_ref().and_then(value) else {
+                        continue;
+                    };
+                    let key = if clean.get(&param.name).is_some_and(|old| *old != v) {
+                        format!("{}::{}", call.cx.callee, param.name)
+                    } else {
+                        param.name.clone()
+                    };
+                    clean.insert(key, v);
+                }
+            }
+            Self::Operand(name, lin) => {
+                if let Some(v) = value(lin) {
+                    clean.entry((*name).to_owned()).or_insert(v);
+                }
+            }
+        }
+    }
+}
+
 fn source_model(
     f: &FnDecl,
     st: &VerifyState,
     model: Model,
+    binding: Option<WitnessBinding<'_>>,
     loop_model: bool,
     entry_copy: impl Fn(&Param) -> bool,
 ) -> Model {
@@ -151,6 +189,9 @@ fn source_model(
         if let Some(&v) = model.get(source) {
             clean.insert(source_name(src_name), v);
         }
+    }
+    if let Some(binding) = binding {
+        binding.project(&model, &mut clean);
     }
     if clean.is_empty() {
         model
@@ -269,7 +310,7 @@ impl<'a> UnitCx<'_, 'a> {
         goal: &Formula,
         obligation: Obligation<'_>,
     ) -> bool {
-        self.check_with_fallback(f, st, goal, obligation, None)
+        self.check_with_fallback(f, st, goal, obligation, None, None)
     }
 
     pub(crate) fn check_executable(
@@ -280,16 +321,17 @@ impl<'a> UnitCx<'_, 'a> {
         goal: &Formula,
         obligation: Obligation<'_>,
     ) -> bool {
-        self.check_with_fallback(f, st, goal, obligation, Some(site))
+        self.check_with_fallback(f, st, goal, obligation, Some(site), None)
     }
 
-    fn check_with_fallback(
+    pub(crate) fn check_with_fallback(
         &mut self,
         f: &FnDecl,
         st: &mut VerifyState,
         goal: &Formula,
         obligation: Obligation<'_>,
         site: Option<crate::hir_view::CheckAt>,
+        binding: Option<WitnessBinding<'_>>,
     ) -> bool {
         let Obligation {
             code,
@@ -360,6 +402,7 @@ impl<'a> UnitCx<'_, 'a> {
                         f,
                         st,
                         m,
+                        binding,
                         cause == crate::DiagCause::InsufficientInvariant,
                         |p| code == "E_POSTCOND_FAIL" && self.copies_aggregate(p.ownership, &p.ty),
                     )
@@ -408,7 +451,7 @@ impl<'a> UnitCx<'_, 'a> {
                     code,
                     "E_BOUNDS_UNPROVEN" | "E_INT_OVERFLOW" | "E_POSTCOND_FAIL"
                 ) {
-                    if let Some(edit) = self.replay_invariant(f, span) {
+                    if let Some(edit) = self.replay_invariant(f, st, span) {
                         self.diagnostics.last_mut().unwrap().edits.push(edit);
                     }
                 }

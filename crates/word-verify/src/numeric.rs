@@ -191,8 +191,7 @@ impl<'a> UnitCx<'_, 'a> {
             Formula::ge(lin.clone(), LinExpr::constant(lo)),
             Formula::le(lin.clone(), LinExpr::constant(hi)),
         ]);
-        self.check_executable(
-            site,
+        self.check_with_fallback(
             f,
             st,
             &goal,
@@ -209,6 +208,8 @@ impl<'a> UnitCx<'_, 'a> {
                     lo, src, hi
                 ),
             },
+            Some(site),
+            Some(crate::smt_bridge::WitnessBinding::Operand(&src, lin)),
         );
         st.ranges.push((lin.clone(), lo, hi));
     }

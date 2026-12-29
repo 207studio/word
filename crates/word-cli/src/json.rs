@@ -283,8 +283,12 @@ impl<'a> Issue<'a> {
     }
 
     pub fn fields(&self) -> String {
+        self.fields_with_trust(r#""trust_assumptions": []"#)
+    }
+
+    fn fields_with_trust(&self, trust: &str) -> String {
         format!(
-            r#""schema": "word.diagnostic.v3", "code": {}, "cause": "semantic", "classification": "semantic", "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": null, "counterexample": null, "known": [], "missing": null, "fix_hint": {}, "trust_assumptions": [], "edits": {}"#,
+            r#""schema": "word.diagnostic.v3", "code": {}, "cause": "semantic", "classification": "semantic", "crate": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}, "violated": null, "counterexample": null, "known": [], "missing": null, "fix_hint": {}, {trust}, "edits": {}"#,
             json_str(diagnostic_code(self.code, self.message)),
             json_opt_str(self.crate_name),
             json_opt_str(self.file.map(relative_file)),
@@ -303,10 +307,10 @@ impl<'a> Issue<'a> {
 
     pub fn emit(&self, agent: bool) {
         if agent {
-            let fields = self.fields();
+            let fields = self.fields_with_trust(&crate::trust::Trust::default().report_fields(&[]));
             println!(
-                r#"{{"ok": false, "status": "rejected", {fields}, "diagnostics": [{{{fields}}}], "warnings": {}}}"#,
-                crate::trust::warnings_json(&[])
+                r#"{{"ok": false, "status": "rejected", {fields}, "diagnostics": [{}]}}"#,
+                self.json()
             );
             return;
         }

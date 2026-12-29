@@ -440,24 +440,13 @@ impl CheckedUnit {
         cache: Option<&mut ProofCache>,
         scheduler: &crate::scheduler::Scheduler,
     ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
-        let Expansion {
-            program,
-            diagnostics,
-            dropped_returns,
-        } = expanded.into();
+        let Expansion { program } = expanded.into();
         let mut verifier = Verifier::new_for_target(&program, target)
             .with_options(&scheduler.proof)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
-        let cache = cache.filter(|_| diagnostics.is_empty());
         let enabled = cache.is_some();
         let mut report = verifier.verify_scheduled(cache, scheduler);
-        if !dropped_returns.is_empty() {
-            report.diagnostics.retain(|d| {
-                !(d.code == "E_MISSING_RETURN" && dropped_returns.contains(&d.function))
-            });
-        }
-        merge_diagnostics(&mut report.diagnostics, diagnostics);
         if !report.diagnostics.is_empty() {
             order_diagnostics(&mut report.diagnostics);
             return Err(report.diagnostics);
@@ -697,33 +686,12 @@ pub fn diag_file<'a>(program: &ast::Program, entry: &'a str) -> &'a str {
 #[derive(Debug)]
 pub struct Expansion {
     pub program: ast::Program,
-    pub diagnostics: Vec<Diagnostic>,
-    pub dropped_returns: BTreeSet<String>,
 }
 
 impl From<ast::Program> for Expansion {
     fn from(program: ast::Program) -> Self {
-        Self {
-            program,
-            diagnostics: Vec::new(),
-            dropped_returns: BTreeSet::new(),
-        }
+        Self { program }
     }
-}
-
-pub fn merge_diagnostics(into: &mut Vec<Diagnostic>, additions: Vec<Diagnostic>) {
-    if additions.is_empty() {
-        return;
-    }
-    let mut seen: BTreeSet<_> = into
-        .iter()
-        .map(|d| (d.span.file_id, d.line, d.col, d.code))
-        .collect();
-    into.extend(
-        additions
-            .into_iter()
-            .filter(|d| seen.insert((d.span.file_id, d.line, d.col, d.code))),
-    );
 }
 
 pub fn monomorphize(
@@ -734,10 +702,12 @@ pub fn monomorphize(
     policy: &CrateCapPolicy,
     proof: &word_verify::ProofOptions,
 ) -> Result<Expansion, Vec<Diagnostic>> {
-    let (program, issues, dropped_returns) =
-        word_mono::diagnose_program(program, |resolved, issues| {
-            word_verify::collect_closure_plan(resolved, policy, proof, issues)
-        });
+    let (program, issues, _) = word_mono::diagnose_program(program, |resolved, issues| {
+        word_verify::collect_closure_plan(resolved, policy, proof, issues)
+    });
+    if let Some(program) = program.filter(|_| issues.is_empty()) {
+        return Ok(Expansion { program });
+    }
     let diagnose = |message: String| {
         let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
             let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
@@ -770,19 +740,14 @@ pub fn monomorphize(
             fix_hint: Some(hint.to_string()),
         }
     };
-    let mut diagnostics = Vec::new();
-    merge_diagnostics(&mut diagnostics, issues.into_iter().map(diagnose).collect());
-    match program {
-        Some(program) => Ok(Expansion {
-            program,
-            diagnostics,
-            dropped_returns,
-        }),
-        None => {
-            order_diagnostics(&mut diagnostics);
-            Err(diagnostics)
-        }
-    }
+    let mut seen = BTreeSet::new();
+    let mut diagnostics: Vec<_> = issues
+        .into_iter()
+        .map(diagnose)
+        .filter(|d| seen.insert((d.span.file_id, d.line, d.col, d.code)))
+        .collect();
+    order_diagnostics(&mut diagnostics);
+    Err(diagnostics)
 }
 
 pub fn elaborate_checked(
@@ -859,16 +824,16 @@ pub fn instantiated_templates(mono: &ast::Program) -> BTreeSet<String> {
     structs.chain(enums).chain(functions).collect()
 }
 
-pub fn warnings_json(unverified: &[String]) -> String {
+pub fn unverified_warning_json(unverified: &[String]) -> Option<String> {
     if unverified.is_empty() {
-        return "[]".to_string();
+        return None;
     }
-    format!(
-        "[{{\"code\": {}, \"message\": {}, \"items\": {}}}]",
+    Some(format!(
+        "{{\"code\": {}, \"message\": {}, \"items\": {}}}",
         json_str(UNVERIFIED_GENERIC_CODE),
         json_str(UNVERIFIED_GENERIC_MESSAGE),
         json_str_array(unverified.iter().map(String::as_str)),
-    )
+    ))
 }
 
 pub fn print_unverified_warning(unverified: &[String]) {

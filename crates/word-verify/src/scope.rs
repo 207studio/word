@@ -8,14 +8,19 @@ use crate::UnitCx;
 struct Scopes<'c> {
     constants: &'c BTreeSet<&'c str>,
     bound: Vec<String>,
-    missing: Vec<(String, Span)>,
+    missing: Vec<(String, Span, String)>,
 }
 
 impl Scopes<'_> {
     fn name(&mut self, name: &str, span: Span) {
         let root = name.split_once('.').map_or(name, |(root, _)| root);
         if !self.bound.iter().any(|b| b == name || b == root) && !self.constants.contains(name) {
-            self.missing.push((name.to_string(), span));
+            let hint = crate::names::suggest(
+                format!("declare `{name}` before using it"),
+                root,
+                self.bound.iter().map(String::as_str),
+            );
+            self.missing.push((name.to_string(), span, hint));
         }
     }
 
@@ -196,14 +201,14 @@ impl<'a> UnitCx<'_, 'a> {
             scopes.contract(e, &["ret", "v"]);
         }
         scopes.block(&f.body);
-        for (name, span) in scopes.missing {
+        for (name, span, hint) in scopes.missing {
             self.emit_fn_diag(
                 f,
                 "E_UNDEFINED_VAR",
                 &span,
                 format!("undefined variable `{}` in `{}`", name, f.name),
                 None,
-                format!("declare `{}` before using it", name),
+                hint,
             );
         }
     }

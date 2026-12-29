@@ -12,7 +12,7 @@ use crate::json::{contract_projection_json, diag_to_json, Issue};
 use crate::trust::Trust;
 use crate::{load, load_source_with_imports, single, ws, LoadError};
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Problem {
     pub code: String,
     pub function: String,
@@ -25,6 +25,19 @@ pub struct Problem {
 }
 
 impl Problem {
+    pub(super) fn issue(issue: Issue) -> Self {
+        Self {
+            code: issue.code.into(),
+            function: issue.fn_name.unwrap_or_default().into(),
+            file: issue.file.unwrap_or_default().into(),
+            line: issue.line.unwrap_or_default(),
+            col: issue.col.unwrap_or_default(),
+            message: issue.message.into(),
+            json: issue.json(),
+            edits: issue.edits,
+        }
+    }
+
     fn diagnostic(d: Diagnostic) -> Self {
         Self {
             json: diag_to_json(&d),
@@ -95,12 +108,15 @@ struct Semantics {
     trust: Trust,
 }
 
+#[derive(PartialEq, Eq)]
+struct Declaration {
+    name: String,
+    effects: Vec<String>,
+    measure: Option<String>,
+}
+
 impl Semantics {
-    fn of(
-        program: &Program,
-        paths: Vec<PathBuf>,
-        entry: &Path,
-    ) -> (Self, Vec<(String, Vec<String>)>) {
+    fn of(program: &Program, paths: Vec<PathBuf>, entry: &Path) -> (Self, Vec<Declaration>) {
         let mut declarations = Vec::new();
         let mut normalized = program.clone();
         for f in normalized.functions.iter_mut().filter(|f| !f.is_proof()) {
@@ -109,7 +125,11 @@ impl Semantics {
                 .get(f.span.file_id as usize)
                 .is_some_and(|p| p == entry)
             {
-                declarations.push((f.name.clone(), f.effects.clone()));
+                declarations.push(Declaration {
+                    name: f.name.clone(),
+                    effects: f.effects.clone(),
+                    measure: f.decreases.take().map(|expr| expr.to_source()),
+                });
                 f.effects.retain(|e| !plan::safe_effect(e));
             }
         }
@@ -155,7 +175,7 @@ pub struct Review {
     pub exit: i32,
     unverified: Vec<String>,
     semantics: Option<Semantics>,
-    declarations: Vec<(String, Vec<String>)>,
+    declarations: Vec<Declaration>,
 }
 
 impl Review {
@@ -173,19 +193,18 @@ impl Review {
             },
             LoadError::Parse { .. } => 1,
         };
-        let problem = Problem {
-            code: issue.code.into(),
-            function: String::new(),
-            file: issue.file.unwrap_or_default().into(),
-            line: issue.line.unwrap_or_default(),
-            col: issue.col.unwrap_or_default(),
-            message: issue.message.into(),
-            json: issue.json(),
-            edits: issue.edits,
-        };
         Self {
             exit,
-            problems: vec![problem],
+            problems: vec![Problem::issue(issue)],
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn summary(&self) -> Self {
+        Self {
+            exit: self.exit,
+            problems: self.problems.clone(),
+            trust: self.trust.clone(),
             ..Self::default()
         }
     }
@@ -194,7 +213,7 @@ impl Review {
         Self::load(LoadError::pkg(error))
     }
 
-    fn rejected(diagnostics: Vec<Diagnostic>) -> Self {
+    pub(super) fn rejected(diagnostics: Vec<Diagnostic>) -> Self {
         let exit = if diagnostics
             .iter()
             .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
@@ -218,10 +237,12 @@ impl Review {
                 ..Self::default()
             },
             Err(single::Failure::Rejected {
+                trust,
                 diagnostics,
                 unverified,
                 ..
             }) => Self {
+                trust: *trust,
                 unverified,
                 ..Self::rejected(diagnostics)
             },
@@ -241,13 +262,15 @@ impl Review {
         if self.declarations.len() != old.declarations.len() {
             return false;
         }
-        for ((name, effects), (owner, previous)) in self.declarations.iter().zip(&old.declarations)
-        {
-            if name != owner || !effects.starts_with(previous) {
+        for (new, previous) in self.declarations.iter().zip(&old.declarations) {
+            if new.name != previous.name
+                || !new.effects.starts_with(&previous.effects)
+                || previous.measure.is_some() && new.measure != previous.measure
+            {
                 return false;
             }
-            for added in &effects[previous.len()..] {
-                if !old.problems.iter().any(|p| p.authorizes(name, added)) {
+            for added in &new.effects[previous.effects.len()..] {
+                if !old.problems.iter().any(|p| p.authorizes(&new.name, added)) {
                     return false;
                 }
             }
@@ -304,15 +327,12 @@ fn workspace(
         &order,
         req.target,
         &crate::scheduler::Scheduler::new(req.jobs),
-        None,
+        single::cache_root(req.use_cache).as_deref(),
     )
     .map_err(io::Error::other)?;
     let unverified = summary.unverified_generics();
     let mut review = if summary.is_ok() {
-        Review {
-            trust: Trust::of_crates(&ws, &order).with_unverified(&unverified),
-            ..Review::default()
-        }
+        Review::default()
     } else {
         Review::rejected(
             summary
@@ -322,6 +342,11 @@ fn workspace(
                 .collect(),
         )
     };
+    review.trust = match snapshot.std_root.as_deref() {
+        Some(root) => Trust::of_workspace(&ws, &order, Some(root)),
+        None => Trust::of_crates(&ws, &order),
+    }
+    .with_unverified(&unverified);
     review.unverified = unverified;
     let (shape, declarations) =
         Semantics::of(&ws.crates[owner].verify_program, paths, &snapshot.entry);

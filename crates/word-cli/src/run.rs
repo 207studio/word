@@ -45,7 +45,13 @@ fn set_process_stdout(hosts: &mut HostRegistry) {
     hosts.set_stdout(stdout, line_buffered);
 }
 
-pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bool) -> ! {
+pub fn interpret(
+    unit: &CheckedUnit,
+    steps: u64,
+    call_depth: Option<usize>,
+    leak_check: bool,
+    agent_fmt: bool,
+) -> ! {
     let module = match unit.to_ir(
         word_ir_lower::LowerOptions {
             keep_pub_exports: false,
@@ -57,6 +63,9 @@ pub fn interpret(unit: &CheckedUnit, steps: u64, leak_check: bool, agent_fmt: bo
     };
     let mut hosts = HostRegistry::new();
     hosts.set_step_limit(steps);
+    if let Some(depth) = call_depth {
+        hosts.set_call_depth(depth);
+    }
     hosts.set_stdin(std::io::stdin());
     set_process_stdout(&mut hosts);
     if let Ok(cwd) = std::env::current_dir() {
@@ -222,9 +231,10 @@ pub fn cmd_ws_run(args: &[String]) {
         if agent_fmt {
             let json: Vec<String> = diags.map(diag_to_json).collect();
             println!(
-                "{{{}\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}]}}",
-                crate::trust::solver_field(&proof),
-                json.join(", ")
+                "{{{}\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], {}}}",
+                crate::trust::solver_stats_field(&proof),
+                json.join(", "),
+                summary.rejection_fields(&ws, std_used.as_deref(), &proof),
             );
         } else {
             diags.for_each(emit_human_diag);

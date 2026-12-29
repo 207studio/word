@@ -1,0 +1,104 @@
+# WORD standard library and syntax
+
+Pass `--std=std/word-std` from the repository root on verify, fix, run and test for std imports.
+See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
+
+## Imports and signatures
+
+Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects
+in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes.
+
+### `use std_core::*;`
+
+- `Option<T>` has `Option::Some(x)` and `Option::None`. `Result<T, E>` has `Result::Ok(x)` and `Result::Err(e)`.
+- `fn checked_add_i64(a: i64, b: i64) -> Option<i64>` and `fn min_i64(a: i64, b: i64) -> i64` are pure.
+- Use `let x = r?;` to propagate an error or missing value from a compatible function.
+- A comparator returns `Ordering::Less`, `Ordering::Equal` or `Ordering::Greater`. Returning `i64` fails.
+
+### `use std_collections::*;`
+
+Call `vec_new::<T>()`, `map_new::<K, V>()` or `string_new()` with `eff { mem }`.
+Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("ok");`.
+
+| Owner | Signature | Effects |
+| --- | --- | --- |
+| Free | `fn vec_new<T>() -> Vec<T>` | mem |
+| Free | `fn map_new<K: Hash + Eq, V>() -> HashMap<K, V>` | mem |
+| Free | `fn string_new() -> String` | mem |
+| Vec | `fn len(view self) -> i64` | pure |
+| Vec | `fn push(inout self, own x: T)` | mem |
+| Vec | `fn get(view self, i: i64{0..self.len}) -> T` | mem |
+| Vec | `fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)` | mem |
+| HashMap | `fn insert(inout self, own k: K, own val: V) -> Option<V>` | mem |
+| HashMap | `fn get(view self, view k: K) -> Option<V>` | mem |
+| String | `fn push_str(inout self, view data: Slice<u8>)` | mem |
+| String | `fn as_slice(view self) -> Slice<u8>` | mem |
+
+For `Vec::sort_by`, call `xs.sort_by(compare);`. Use `xs.len()` in code and `xs.len` in contracts.
+For `String::as_slice()`, keep the owner alive while using the slice.
+
+### `use std_fs::*;` and `use std_os::*;`
+
+| Module | Signature | Effects |
+| --- | --- | --- |
+| std_fs | `fn read_to_string(view path: Slice<u8>) -> Result<String, i64>` | fs, mem |
+| std_fs | `fn write_all(view path: Slice<u8>, view data: Slice<u8>) -> Result<i64, i64>` | fs |
+| std_os | `fn args() -> Vec<String>` | os, mem |
+| std_os | `fn env(view key: Slice<u8>) -> Option<String>` | os, mem |
+| std_os | `fn cwd() -> Result<String, i64>` | os, mem |
+| std_os | `fn exit(code: i64)` | os |
+
+Write text with `write_all("out.txt", s.as_slice())`. The slice conversion needs `mem`. Handle both result variants.
+
+## Standalone examples without std
+
+Save each block separately. Use `wordc verify demo.word` and `wordc run --interp demo.word`.
+
+**Interface, implementation and generic bound**
+
+```word
+iface Count {
+    fn count(view self) -> i64;
+}
+struct Batch { size: i64 }
+impl Count for Batch {
+    fn count(view self) -> i64 { ret self.size; }
+}
+fn size<T: Count>(view item: T) -> i64 { ret item.count(); }
+fn main() -> i64 {
+    let b = Batch { size: 3 };
+    if size(b) != 3 { ret 1; }
+    ret 0;
+}
+```
+
+**Ghost predicate and test discovery**
+
+Use `ghost fn` in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
+A normal unit return or `i64` zero passes. For implication use `!a || b`. There is no `==>` operator.
+
+```word
+ghost fn valid(x: i64) -> bool { ret x >= 0 && x < 100; }
+fn next(x: i64) -> i64 req valid(x) ens ret == x + 1 {
+    ret x + 1;
+}
+fn test_next() -> i64 {
+    if next(41) != 42 { ret 1; }
+    ret 0;
+}
+fn main() -> i64 { ret test_next(); }
+```
+
+**Invariant and decreasing measure**
+
+```word
+fn count(n: i64) -> i64 req 0 <= n && n <= 20 ens ret == n {
+    let i = 0;
+    while i < n inv 0 <= i && i <= n dec n - i { i += 1; }
+    ret i;
+}
+fn main() -> i64 {
+    if count(7) != 7 { ret 1; }
+    ret 0;
+}
+```

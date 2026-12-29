@@ -180,6 +180,19 @@ impl WorkspaceVerifySummary {
         .with_check_origins(&self.results)
     }
 
+    pub(crate) fn rejection_fields(
+        &self,
+        ws: &ResolvedWorkspace,
+        std_used: Option<&str>,
+        proof: &word_verify::ProofOptions,
+    ) -> String {
+        let unverified = self.unverified_generics();
+        self.trust(ws, std_used)
+            .with_unverified(&unverified)
+            .with_proof(proof, self.results.iter().map(|r| r.runtime_checks).sum())
+            .report_fields(&unverified)
+    }
+
     pub fn is_ok(&self) -> bool {
         self.results.iter().all(|r| r.diagnostics.is_empty())
     }
@@ -592,11 +605,7 @@ fn verify_single_crate(
         }
     }
 
-    let pipeline::Expansion {
-        program,
-        diagnostics,
-        dropped_returns,
-    } = match pipeline::monomorphize(
+    let pipeline::Expansion { program } = match pipeline::monomorphize(
         &rc.verify_program,
         "",
         &rc.name,
@@ -633,15 +642,13 @@ fn verify_single_crate(
         .with_crate_budgets(all_budgets.clone())
         .with_dep_abi_hashes(proof_context);
 
-    let report =
-        verifier.verify_crate_scheduled(&cache, use_cache && diagnostics.is_empty(), scheduler);
+    let report = verifier.verify_crate_scheduled(&cache, use_cache, scheduler);
 
     // Filter out diagnostics emitted only for upstream empty-body pub fn stubs (which were
     // already verified in full in their own earlier DAG wave).
     let mut own_diags: Vec<Diagnostic> = report
         .diagnostics
         .into_iter()
-        .filter(|d| !(d.code == "E_MISSING_RETURN" && dropped_returns.contains(&d.function)))
         .filter(|d| {
             d.owner_crate.is_empty()
                 || d.owner_crate == rc.name
@@ -664,7 +671,6 @@ fn verify_single_crate(
                     .any(|x| x.mono_origin.is_some() && d.function.ends_with(&x.type_name))
         })
         .collect();
-    pipeline::merge_diagnostics(&mut own_diags, diagnostics);
     if own_diags.is_empty() {
         if let Err(error) =
             pipeline::validate_hir(&program, verifier.hir(), verifier.hir_fallbacks())
@@ -1190,7 +1196,7 @@ fn cmd_ws_verify(args: &[String]) {
             .map(diag_to_json)
             .collect();
         println!(
-            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], \"warnings\": {}, {}}}",
+            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             ok,
@@ -1207,8 +1213,7 @@ fn cmd_ws_verify(args: &[String]) {
             total_us,
             crates_json.join(", "),
             all_diags.join(", "),
-            crate::trust::warnings_json(&unverified),
-            trust.json_field(),
+            trust.report_fields(&unverified),
         );
     } else if ok {
         print_std_root(std_used.as_deref());
@@ -1747,16 +1752,13 @@ fn cmd_ws_build(args: &[String]) {
                     .collect();
                 println!(
                     "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
-                    crate::trust::solver_field(&proof),
+                    crate::trust::solver_stats_field(&proof),
                     json_str(target),
                     parse_us,
                     summary.total_verify_us,
                     crates_json.join(", "),
                     all_diags.join(", "),
-                    summary.trust(ws, loads[target].std_used.as_deref())
-                        .with_unverified(&summary.unverified_generics())
-                        .with_proof(&proof, summary.results.iter().map(|r| r.runtime_checks).sum())
-                        .json_field(),
+                    summary.rejection_fields(ws, loads[target].std_used.as_deref(), &proof),
                 );
             } else {
                 eprintln!("WS BUILD ABORTED — VERIFICATION FAILED [{}]:", target);
@@ -2129,15 +2131,14 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{{}{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], \"warnings\": {}, {}}}",
+            "{{{}{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             release,
             parse_us,
             total_us,
             items.join(", "),
-            crate::trust::warnings_json(&unverified),
-            trust.json_field(),
+            trust.report_fields(&unverified),
         );
     } else {
         print_std_root(std_used.as_deref());
