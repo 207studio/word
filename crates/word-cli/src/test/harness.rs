@@ -15,7 +15,7 @@ use word_ir::{Inst, IntrinsicKind, IrModule, IrParam, IrType, StrId, ValueId};
 use word_ir_lower::LowerOptions;
 use word_parse::{lexer, parser::Parser};
 
-use crate::link::{link_object, TempDir};
+use crate::link::{link_object_with_flags, LinkFlags, TempDir};
 use crate::pipeline::CheckedUnit;
 
 use super::{Captured, Options, Outcome, Report};
@@ -228,7 +228,7 @@ fn build_suite(mut module: IrModule, target: &str, temp: &TempDir) -> Result<Pat
     if target == "macos-arm64" {
         let obj = temp.write_executable("suite.o", &bytes)?;
         let exe = temp.path.join("suite");
-        link_object(&obj, &exe)?;
+        link_object_with_flags(&obj, &exe, &LinkFlags::default())?;
         Ok(exe)
     } else {
         temp.write_executable("suite", &bytes)

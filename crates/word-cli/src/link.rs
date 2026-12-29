@@ -175,10 +175,6 @@ impl LinkFlags {
     }
 }
 
-pub fn link_object(object: &Path, exe: &Path) -> Result<(), String> {
-    link_object_with_flags(object, exe, &LinkFlags::default())
-}
-
 pub fn link_object_with_flags(object: &Path, exe: &Path, flags: &LinkFlags) -> Result<(), String> {
     let mut cc = Command::new("cc");
     cc.arg(object).arg("-o").arg(exe);

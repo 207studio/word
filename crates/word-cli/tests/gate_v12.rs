@@ -270,6 +270,7 @@ fn merge(base: &str, a: &str, b: &str) -> (Output, String) {
         "base.word",
         "a.word",
         "b.word",
+        "--allow-contract-weakening",
         "-o",
         "out.word",
     ]);
