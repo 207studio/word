@@ -1,5 +1,6 @@
 use crate::LocalId;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use word_ast::{CallableBound, CallableKind, Span, Type};
 
 pub type CallableSig = CallableBound;
@@ -47,11 +48,43 @@ pub struct ClosurePlan {
     pub origin: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Eq)]
 pub struct StaticArg {
     pub key: ClosureKey,
     pub signature: CallableSig,
     pub captures: Vec<(CaptureMode, Type)>,
+}
+
+impl StaticArg {
+    fn identity(&self) -> impl Eq + Hash + '_ {
+        let CallableBound {
+            kind,
+            inputs,
+            result,
+            allowed_effects,
+            span: _,
+        } = &self.signature;
+        (
+            &self.key,
+            kind,
+            inputs,
+            result,
+            allowed_effects,
+            &self.captures,
+        )
+    }
+}
+
+impl PartialEq for StaticArg {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Hash for StaticArg {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity().hash(state);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

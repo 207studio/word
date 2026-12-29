@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use word_ast::ast::Type;
+use word_ast::ast::{ClosureExpr, Type};
 
 pub(crate) fn mangle_type(ty: &Type, consts: &HashMap<String, i64>) -> String {
     match ty {
@@ -33,6 +33,36 @@ pub(crate) fn fingerprint(key: &impl std::hash::Hash) -> u64 {
     let mut state = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut state);
     state.finish()
+}
+
+pub(crate) fn closure_source(closure: &ClosureExpr) -> String {
+    let source = closure.to_source();
+    if !source.contains("__pattern_") {
+        return source;
+    }
+    let mut names = HashMap::new();
+    let mut canonical = String::with_capacity(source.len());
+    let mut quoted = false;
+    let mut escaped = false;
+    let delimiter = |c: char| c != '_' && !c.is_alphanumeric();
+    for part in source.split_inclusive(delimiter) {
+        if !quoted && part.starts_with("__pattern_") {
+            let name = part.trim_end_matches(delimiter);
+            let next = names.len();
+            let alias = names
+                .entry(name)
+                .or_insert_with(|| format!("__pattern_{next}"));
+            canonical.push_str(alias);
+            canonical.push_str(&part[name.len()..]);
+        } else {
+            canonical.push_str(part);
+        }
+        if part.ends_with('"') && !escaped {
+            quoted = !quoted;
+        }
+        escaped = part.ends_with('\\') && !escaped;
+    }
+    canonical
 }
 
 pub(crate) fn mangle_body(argument: &word_hir::StaticArg, definition: u64) -> String {

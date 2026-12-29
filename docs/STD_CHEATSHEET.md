@@ -14,6 +14,11 @@ Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop
 The pure built-in `slice.from_array(arr, off, len)` returns a `Slice<T>` over an `[T; N]` array.
 Use nonnegative offsets and lengths with `off + len <= N`. The third argument counts elements.
 
+### `use std_alloc::*;`
+
+With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap.
+Borrow with `box_at(b)` or `box_at_mut(b)`. After the borrow ends, `box_into(b)` consumes the box and returns its value.
+
 ### `use std_core::*;`
 
 - `Option<T>` has `Option::Some(x)` and `Option::None`. `Result<T, E>` has `Result::Ok(x)` and `Result::Err(e)`.
@@ -62,6 +67,14 @@ Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, 
 | std_os | `fn exit(code: i64)` | os |
 
 Write text with `write_all("out.txt", s.as_slice())`. The slice conversion needs `mem`. Handle both result variants.
+
+## Language and verification tips
+
+- Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
+- Use `move |x: i64| x +% offset` to capture by value. Scalars copy and owned non-Copy values move.
+- Range `for` loops infer index bounds. Simple `while` counters can infer bounds and progress.
+  Add an explicit `inv` for missing facts such as a relation between the accumulator and the processed prefix.
+- With `--spec-lock`, `--allow-safe-effects` permits adding only `mem` and `io`.
 
 ## Standalone examples without std
 

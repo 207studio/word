@@ -461,7 +461,6 @@ impl Trust {
 
     pub fn with_traps(mut self, traps: Option<TrapSites>) -> Self {
         if let Some(traps) = traps {
-            self.user_assumptions.remove("rt.trap");
             self.std_assumptions.remove("rt.trap");
             for site in &traps.0 {
                 if let Some(key) = site.path.last() {

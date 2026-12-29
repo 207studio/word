@@ -10,6 +10,9 @@ pub struct ParseIssue {
 }
 
 impl ParseIssue {
+    pub const MATCH_HINT: &'static str =
+        "add the missing variant arms or an unguarded wildcard `_ => { ... }` arm";
+
     pub(super) fn new(span: Span, message: String) -> Self {
         Self {
             message,

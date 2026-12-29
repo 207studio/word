@@ -657,7 +657,13 @@ impl Builder<'_, '_> {
             ResultRule::Numeric if args.len() == 2 => self.numeric_args(args, goal.want),
             ResultRule::Old => {
                 let site = self.site;
-                if !self.ret_visible || !types.is_empty() || args.len() != 1 {
+                if self.in_loop_invariant {
+                    self.error(
+                        "E_OLD_POSITION",
+                        goal.span,
+                        "old(...) is only allowed in `ens` postconditions; bind a local variable before the loop to reference pre-loop values in `inv`".into(),
+                    );
+                } else if !self.ret_visible || !types.is_empty() || args.len() != 1 {
                     self.error(
                         "E_OLD_POSITION",
                         goal.span,

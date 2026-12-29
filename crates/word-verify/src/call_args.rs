@@ -154,7 +154,10 @@ impl<'a> UnitCx<'_, 'a> {
             if arg_is_view {
                 fx.any_view_slice_arg = true;
             }
-            if param.ownership != Ownership::View && arg_is_view {
+            let captured_view = param.ownership == Ownership::Copy
+                && crate::closures::lengths::captured(call.sig, param)
+                && !self.may_write_argument(call, i, param);
+            if param.ownership != Ownership::View && !captured_view && arg_is_view {
                 self.emit_fn_diag(
                     f,
                     "E_VIEW_MUTATE",
@@ -167,7 +170,7 @@ impl<'a> UnitCx<'_, 'a> {
             if let Some(slen) = arg_slen {
                 fx.subst.insert(format!("{}.len", param.name), slen);
             }
-            if param.ownership != Ownership::View {
+            if param.ownership != Ownership::View && !captured_view {
                 let fp = field_path(arg);
                 let is_indexed = fp.is_none();
                 let key = fp.or_else(|| place_root_var(arg).map(str::to_string));

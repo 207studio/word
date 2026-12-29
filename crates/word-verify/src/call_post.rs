@@ -502,7 +502,6 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         };
         if sig.is_ghost
-            || sig.params.is_empty()
             || sig.has_generics()
             || sig.ret_refinement.is_some()
             || sig.crate_name != call.cx.f.crate_name

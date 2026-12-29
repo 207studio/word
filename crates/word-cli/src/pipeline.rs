@@ -61,7 +61,7 @@ pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) 
             "prove every call satisfies its input range and every return satisfies its result range",
         ),
         ("E_DUPLICATE_PATTERN", "remove the unreachable pattern or narrow the preceding arms"),
-        ("E_NON_EXHAUSTIVE_MATCH", "cover the missing cases or add a wildcard arm"),
+        ("E_NON_EXHAUSTIVE_MATCH", word_parse::ParseIssue::MATCH_HINT),
         ("E_UNKNOWN_VARIANT", "use a declared variant of the matched enum"),
         ("E_PARTIAL_MOVE", "move the entire owner into the closure"),
         ("E_RESOURCE_LEAK", "consume the linear resource on every path"),
@@ -717,11 +717,18 @@ pub fn monomorphize(
         let (owner, file) = location
             .and_then(|(_, id)| sources.get(id))
             .unwrap_or((crate_name, file));
-        let (line, col) = extract_line_col(message);
-        let (line, col) = (line.unwrap_or(0), col.unwrap_or(0));
-        let (code, hint) = mono_code_and_hint(message);
-        let hint = word_pkg::resolve::method_hint(program, owner, message)
-            .unwrap_or_else(|| hint.to_string());
+        let (span, code, message, hint) =
+            match word_pkg::resolve::unresolved_constructor(program, file_id, message) {
+                Some((span, message, hint)) => (span, "E_UNKNOWN_FN", message, hint.to_string()),
+                None => {
+                    let (line, col) = extract_line_col(message);
+                    let span = Span::with_file(file_id, line.unwrap_or(0), col.unwrap_or(0));
+                    let (code, hint) = mono_code_and_hint(message);
+                    let hint = word_pkg::resolve::method_hint(program, owner, message)
+                        .unwrap_or_else(|| hint.to_string());
+                    (span, code, message.to_string(), hint)
+                }
+            };
         Diagnostic {
             code,
             cause: word_verify::DiagCause::Semantic,
@@ -729,10 +736,10 @@ pub fn monomorphize(
             owner_crate: owner.to_string(),
             file: file.to_string(),
             function: String::new(),
-            line,
-            col,
-            span: Span::with_file(file_id, line, col),
-            message: message.to_string(),
+            line: span.line,
+            col: span.col,
+            span,
+            message,
             violated_contract: None,
             counterexample: None,
             edits: Vec::new(),

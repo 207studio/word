@@ -37,7 +37,7 @@ mod verify;
 use aliases::AliasDecl;
 pub(crate) use errors::span_error;
 pub use sources::{selected_sources, single_file_graph};
-pub use stmt::{collection_constructor_hint, method_hint};
+pub use stmt::{collection_constructor_hint, method_hint, unresolved_constructor};
 use symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
 
 #[derive(Debug, Clone)]

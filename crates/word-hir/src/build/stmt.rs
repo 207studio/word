@@ -16,6 +16,34 @@ struct LetParts<'a> {
     refinement: Option<&'a Expr>,
 }
 
+pub fn statement_hint<'a, T>(remaining: &[Stmt], tail: Option<&'a T>, ret: &'a T) -> Option<&'a T> {
+    let [current, next, rest @ ..] = remaining else {
+        return tail;
+    };
+    let StmtKind::LetMatch {
+        name,
+        ty: Type::Infer,
+        ..
+    } = &current.kind
+    else {
+        return None;
+    };
+    if !name.starts_with("__") {
+        return None;
+    }
+    match &next.kind {
+        StmtKind::Return(Expr {
+            kind: ExprKind::Var(v),
+            ..
+        }) if v == name => Some(ret),
+        StmtKind::Expr(Expr {
+            kind: ExprKind::Var(v),
+            ..
+        }) if rest.is_empty() && v == name => tail,
+        _ => None,
+    }
+}
+
 fn tail_of(body: &[HirStmt]) -> Option<&HirExpr> {
     match &body.last()?.kind {
         HirStmtKind::Expr(e) => Some(e),
@@ -113,8 +141,8 @@ impl Builder<'_, '_> {
     pub(crate) fn stmts(&mut self, stmts: &[Stmt], tail: Option<&HirTy>) -> Vec<HirStmt> {
         let mut out = Vec::with_capacity(stmts.len());
         for (i, s) in stmts.iter().enumerate() {
-            let want = tail.filter(|_| i + 1 == stmts.len());
-            out.push(self.stmt(s, want));
+            let want = statement_hint(&stmts[i..], tail, &self.ret_ty).cloned();
+            out.push(self.stmt(s, want.as_ref()));
         }
         out
     }
@@ -179,7 +207,7 @@ impl Builder<'_, '_> {
                     declared: ty,
                     refinement: refinement.as_ref(),
                 };
-                self.let_match(s, parts, *ownership, (scrutinee, arms))
+                self.let_match(s, parts, *ownership, (scrutinee, arms), tail)
             }
             StmtKind::Assign { name, value } => self.assign(s, name, value),
             StmtKind::FieldAssign {
@@ -220,7 +248,9 @@ impl Builder<'_, '_> {
                 body,
             } => {
                 let saved = self.enter_contract();
+                let outer = std::mem::replace(&mut self.in_loop_invariant, true);
                 let invariants = invariants.iter().map(|i| self.condition(i)).collect();
+                self.in_loop_invariant = outer;
                 let decreases = decreases.as_ref().map(|d| self.expr(d, None));
                 self.site = saved;
                 let mark = self.locals.mark();
@@ -319,11 +349,12 @@ impl Builder<'_, '_> {
         parts: LetParts<'_>,
         ownership: word_ast::ast::Ownership,
         (scrutinee, arms): (&Expr, &[MatchArm]),
+        want: Option<&HirTy>,
     ) -> HirStmtKind {
         let declared = self.declared(&parts, s);
         let local = self.locals.reserve(parts.name, s.span);
         let scrutinee = self.expr(scrutinee, None);
-        let mut arms = self.arms(&scrutinee.ty, arms, declared.as_ref());
+        let mut arms = self.arms(&scrutinee.ty, arms, declared.as_ref().or(want));
         let ty = declared.unwrap_or_else(|| {
             let bodies: Vec<&[HirStmt]> = arms.iter().map(|a| a.body.as_slice()).collect();
             let diverging = bodies.iter().all(|b| tail_of(b).is_none_or(diverges));

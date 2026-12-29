@@ -291,9 +291,10 @@ impl<'a> Issue<'a> {
                 line: Some(issue.span.line),
                 col: Some(issue.span.col),
                 edits: issue.edits.clone(),
-                fix_hint: Some(
-                    "fix the syntax error in the WORD source file at the reported line and column",
-                ),
+                fix_hint: Some(match diagnostic_code("E_PARSE", &issue.message) {
+                    "E_NON_EXHAUSTIVE_MATCH" => word_parse::ParseIssue::MATCH_HINT,
+                    _ => "fix the syntax error in the WORD source file at the reported line and column",
+                }),
                 ..Self::default()
             },
         }

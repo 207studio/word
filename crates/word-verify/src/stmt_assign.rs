@@ -1016,7 +1016,11 @@ impl<'a> UnitCx<'_, 'a> {
                             msg: &format!("slice write `{}[{}]` out of bounds (must prove `0 <= idx && idx < {}.len`)", array, index.to_source(), array),
                             violated: Some(format!("0 <= {} && {} < {}.len", index.to_source(), index.to_source(), array)),
                             span: &stmt.span,
-                            hint: &format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array),
+                            hint: &if matches!(&index.kind, ExprKind::Var(_)) {
+                                format!("guard `if {0} >= 0 && {0} < {1}.len` or iterate with `for {0} in 0..{1}.len`", index.to_source(), array)
+                            } else {
+                                format!("guard `if {0} >= 0 && {0} < {1}.len`", index.to_source(), array)
+                            },
                         },
                     ) {
                         st.eliminated_bounds_checks += 1;

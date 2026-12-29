@@ -12,9 +12,14 @@ impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
         let f = unit.declaration(self.frozen);
         self.work_span = f.span;
+        let before = self.diagnostics.len();
         let result = self.verify_body(unit);
+        self.work.charge(self.work_span, "function verification", 0);
         if let Some(stop) = self.work.exhausted() {
+            self.diagnostics.truncate(before);
+            self.runtime_checks.clear();
             self.report_limit(f, stop);
+            return (0, 0, 0);
         }
         result
     }
@@ -130,6 +135,14 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        if let Some(lengths) = self.capture_lengths.get(&fn_canonical_key(f)) {
+            for (name, &n) in lengths {
+                st.path_conds.push(Formula::ge(
+                    LinExpr::var(st.current_ssa(&format!("{name}.len"))),
+                    LinExpr::constant(n),
+                ));
+            }
+        }
         self.enter_param_ranges(f, &mut st);
         for p in &f.params {
             for ref_expr in p
@@ -311,7 +324,10 @@ impl<'a> UnitCx<'_, 'a> {
             if !has_reqs && f.ensures.is_empty() {
                 continue;
             }
+            self.work = Rc::new(crate::budget::WorkBudget::new(crate::budget::PROOF_LIMITS));
+            self.work_span = f.span;
             let mut st = VerifyState::new();
+            st.crate_name.clone_from(&f.crate_name);
             for p in &f.params {
                 let p_ty = p.ty.clone();
                 st.var_types.insert(p.name.clone(), p_ty.clone());
@@ -461,7 +477,33 @@ impl<'a> UnitCx<'_, 'a> {
                 st.path_conds.push(form);
                 defined &= self.proof_arithmetic(&rewritten, &st, &ens_subst).is_some();
             }
-            let result = self.extern_bounds_hold(f, &inputs, &st, &input_vars);
+            let result = self.functional_extern(f, &inputs).unwrap_or_else(|| {
+                self.extern_bounds_hold(f, &inputs, &st, &input_vars)
+                    .map_err(|error| {
+                        let ProveErr::Counterexample(model) = error else {
+                            return error;
+                        };
+                        let mut fixed = st.isolated();
+                        for name in inputs.ssa_map.values() {
+                            fixed.path_conds.push(Formula::eq(
+                                LinExpr::var(name),
+                                LinExpr::constant(model.get(name).copied().unwrap_or(0)),
+                            ));
+                        }
+                        if let Some(entry) = self.confirm_entry(f, &inputs, &Formula::False, &model)
+                        {
+                            if self.prove(&fixed.path_conds, &Formula::False).is_ok() {
+                                return ProveErr::Counterexample(entry);
+                            }
+                        }
+                        ProveErr::Unknown("unconfirmed extern input".into())
+                    })
+            });
+            if let Some(stop) = self.work.exhausted() {
+                self.report_limit(f, stop);
+                self.entry_ssa = saved_entry;
+                continue;
+            }
             if result.is_err() || !defined || self.inconsistent_entry(f, &st) {
                 self.emit_fn_diag(
                     f,
@@ -488,6 +530,60 @@ impl<'a> UnitCx<'_, 'a> {
             }
             self.entry_ssa = saved_entry;
         }
+    }
+
+    fn functional_extern(&self, f: &FnDecl, inputs: &VerifyState) -> Option<Result<(), ProveErr>> {
+        let (lo, hi) = f.ret_ty.int_bounds()?;
+        if f.params.iter().any(|p| p.ownership == Ownership::Inout) {
+            return None;
+        }
+        let clauses: Vec<_> = word_verify_contracts::requirements(&f.ensures).collect();
+        let result = |e: &Expr| matches!(&e.kind, ExprKind::Var(v) if v == "ret");
+        let rhs = clauses.iter().find_map(|e| {
+            let ExprKind::BinOp(BinOp::Eq, l, r) = &e.kind else {
+                return None;
+            };
+            let value = if result(l) {
+                r
+            } else if result(r) {
+                l
+            } else {
+                return None;
+            };
+            let mut stack = vec![value.as_ref()];
+            while let Some(node) = stack.pop() {
+                if result(node) {
+                    return None;
+                }
+                stack.extend(crate::own::children(node));
+            }
+            Some(value.as_ref())
+        })?;
+        let mut state = inputs.isolated();
+        let value = self.contract_measure_on(rhs, &mut state, &HashMap::new())?;
+        let mut goals = vec![
+            Formula::ge(value.clone(), LinExpr::constant(lo)),
+            Formula::le(value.clone(), LinExpr::constant(hi)),
+        ];
+        let subst = HashMap::from([("ret".to_owned(), value)]);
+        for e in clauses {
+            goals.push(self.contract_formula(e, &mut state, &subst)?);
+        }
+        let goal = Formula::And(goals);
+        let proof = self.prove(&state.path_conds, &goal);
+        if proof.is_ok() {
+            return Some(Ok(()));
+        }
+        let proposal = match &proof {
+            Err(ProveErr::Counterexample(model)) => model.clone(),
+            _ => Default::default(),
+        };
+        for model in crate::concrete::inputs(f, &inputs.path_conds, &proposal) {
+            if let Some(entry) = self.confirm_entry(f, &state, &goal, &model) {
+                return Some(Err(ProveErr::Counterexample(entry)));
+            }
+        }
+        Some(self.fallback(&state.path_conds, &goal, "unconfirmed extern result".into()))
     }
 
     fn extern_bounds_hold(
@@ -565,6 +661,12 @@ impl<'a> UnitCx<'_, 'a> {
             });
             for (lo, a) in lower {
                 for (hi, b) in &upper {
+                    if !self
+                        .work
+                        .charge(f.span, "extern projection", 1 + inequalities.len())
+                    {
+                        return Err(ProveErr::Unknown("extern proof budget".into()));
+                    }
                     if a < -1 || *b > 1 {
                         let q = self.theory.borrow_mut().scalar();
                         let mut below = lo.clone();

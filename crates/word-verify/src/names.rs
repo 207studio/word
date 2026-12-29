@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 const RESERVED: &str = "__";
+const PAYLOAD: &str = "word_local_payload_";
 
 pub(crate) fn in_source_terms(text: String) -> String {
-    if !text.contains(RESERVED) {
+    if !text.contains(RESERVED) && !text.contains(PAYLOAD) {
         return text;
     }
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
@@ -15,7 +16,9 @@ pub(crate) fn in_source_terms(text: String) -> String {
             .unwrap_or(rest.len());
         let (token, tail) = rest.split_at(end);
         rest = tail;
-        if !token.starts_with(RESERVED) {
+        if token.starts_with(PAYLOAD) {
+            out.push_str("<payload>");
+        } else if !token.starts_with(RESERVED) {
             out.push_str(token);
         } else if token == "__iface" {
             rest = tail.strip_prefix("::").unwrap_or(tail);
@@ -33,7 +36,7 @@ pub(crate) fn in_source_terms(text: String) -> String {
 pub(crate) fn in_source_witness(witness: BTreeMap<String, i128>) -> BTreeMap<String, i128> {
     witness
         .into_iter()
-        .filter(|(name, _)| !name.starts_with(RESERVED))
+        .filter(|(name, _)| !name.starts_with(RESERVED) && !name.contains(PAYLOAD))
         .collect()
 }
 

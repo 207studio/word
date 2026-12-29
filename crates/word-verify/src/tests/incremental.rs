@@ -74,11 +74,18 @@ fn leaf_reuse_and_failure_preserve_cold_results() {
         assert_eq!(failed.cached_hits, 2);
         assert!(!failed.diagnostics.is_empty());
         assert!(failed.diagnostics.iter().all(|d| d.function == "a"));
-        let removed = run(2, "");
+        let removed = run(0, "");
         assert_eq!(removed.cached_hits, expected_hits);
         assert!(removed.fresh_queries > 0);
         assert!(removed.diagnostics.iter().any(|d| d.function == "b"));
     }
+    let inferred = run(2, "");
+    assert!(
+        inferred.diagnostics.is_empty(),
+        "{:?}",
+        inferred.diagnostics
+    );
+    assert_eq!(inferred.cached_hits, 1);
     let reverted = run(1, "ens ret > 0");
     assert_eq!(reverted.cached_hits, 3);
     same_semantics(&reverted, &cold);

@@ -974,7 +974,51 @@ impl<'t, 'a> Flow<'t, 'a> {
                 then_body,
                 else_body,
             } => self.if_value(cond, then_body, else_body),
-            ExprKind::Try(x) => self.consume(x),
+            ExprKind::Try(x) => {
+                let scr = self.consume(x);
+                let (decl, args) = match &scr.ty {
+                    Some(Type::Enum(n)) => (self.cx.table.enum_decl(&self.crate_name, n), &[][..]),
+                    Some(Type::Generic { name: n, args }) => (
+                        self.cx.table.enum_decl(&self.crate_name, n),
+                        args.as_slice(),
+                    ),
+                    _ => (None, &[][..]),
+                };
+                let success = decl.and_then(|d| {
+                    d.variants
+                        .iter()
+                        .find(|v| matches!(v.name.as_str(), "Ok" | "Some"))
+                        .or_else(|| d.variants.first())
+                        .map(|v| (d, v))
+                });
+                if let Some((d, variant)) = success {
+                    let field = format!("?{}", variant.name);
+                    let ty = variant.payload.clone().map(|p| match p {
+                        Type::TypeParam(ref tp) => d
+                            .type_params
+                            .iter()
+                            .position(|name| name == tp)
+                            .and_then(|idx| args.get(idx))
+                            .cloned()
+                            .unwrap_or(p),
+                        other => other,
+                    });
+                    let prov = self.project(&scr.prov, &field, scr.sweep);
+                    let roots = scr.project_roots(&field);
+                    self.filtered(Val {
+                        prov,
+                        roots,
+                        borrow: scr.borrow,
+                        owns: scr.owns && self.needs_drop(ty.as_ref()),
+                        ty,
+                        sweep: scr.sweep,
+                        temp: true,
+                        ..Val::default()
+                    })
+                } else {
+                    scr
+                }
+            }
             ExprKind::Closure(_) | ExprKind::MethodCall { .. } => Val::default(),
         }
     }

@@ -855,6 +855,37 @@ fn closure_contracts_include_ownership_ranges_kind_and_effects() {
 }
 
 #[test]
+fn generic_callback_proofs_ignore_locations_but_track_the_body() {
+    let keys = |src: &str, file| {
+        let p = Parser::new_with_file(
+            word_parse::lexer::tokenize_with_file(src, file).unwrap(),
+            file,
+        )
+        .parse_program_raw()
+        .unwrap();
+        let f = &p.functions[1];
+        assert_eq!(word_hir::plan_closures(&p).unwrap().closures.len(), 1);
+        [
+            proof_unit_hash(f, &p),
+            proof_unit_hash_v2(f, &p, "native", "caps", &BTreeMap::new()),
+        ]
+    };
+    let src = "fn apply<T, F: Fn(view T, view T) -> i64>(view xs: [T; 2], f: F) -> i64 {
+        ret f(xs[0], xs[1]);
+    }
+    fn main(view xs: [i64; 2]) -> i64 { ret apply(xs, |a, b| { ret a + b; }); }";
+    let original = keys(src, 0);
+    let formatted = format!(
+        "\n\n// comparator\n{}",
+        src.replace("ret a + b", "\n        ret a  +  b")
+    );
+    assert_eq!(original, keys(&formatted, 42));
+    let changed = keys(&src.replace("a + b", "a - b"), 0);
+    assert_ne!(original[0], changed[0]);
+    assert_ne!(original[1], changed[1]);
+}
+
+#[test]
 fn closure_hashes_are_lexical_and_span_independent() {
     let digest = |body: &str| {
         let p = parse(&format!(

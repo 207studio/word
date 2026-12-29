@@ -532,15 +532,13 @@ fn verify_single_crate(
     policy.pal_constructors = load::pal_constructors(ws);
 
     let mut proof_context = rc.dep_abi_hashes.clone();
-    if rc.kind == CrateKind::Bin {
-        for name in ws
-            .graph
-            .transitive_closure(cname)
-            .map_err(|e| e.to_string())?
-        {
-            if name != cname {
-                proof_context.insert(name.clone(), ws.crates[&name].crate_abi_hash.clone());
-            }
+    for name in ws
+        .graph
+        .transitive_closure(cname)
+        .map_err(|e| e.to_string())?
+    {
+        if name != cname {
+            proof_context.insert(name.clone(), ws.crates[&name].crate_abi_hash.clone());
         }
     }
     proof_context.extend(target_source_hashes(ws, cname, target));

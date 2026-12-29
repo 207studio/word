@@ -432,17 +432,27 @@ impl<'a> UnitCx<'_, 'a> {
                     return;
                 };
                 if c > 0 && c <= MAX_MODELLED_DIVISOR {
-                    let quotient = self.theory.borrow_mut().scalar();
-                    st.define(
-                        &quotient,
-                        Term::Binary {
-                            op: BinOp::Div,
-                            lhs: num.clone(),
-                            rhs: denom.clone(),
-                            ty: ty.clone(),
-                        },
-                    );
-                    let mq = LinExpr::var(quotient);
+                    let operands = vec![
+                        self.resolve_operand(st, &num),
+                        self.resolve_operand(st, &denom),
+                    ];
+                    let mq = self
+                        .find_op(st, BinOp::Div, ty, &operands)
+                        .unwrap_or_else(|| {
+                            let quotient = self.theory.borrow_mut().scalar();
+                            st.define(
+                                &quotient,
+                                Term::Binary {
+                                    op: BinOp::Div,
+                                    lhs: num.clone(),
+                                    rhs: denom.clone(),
+                                    ty: ty.clone(),
+                                },
+                            );
+                            let value = LinExpr::var(quotient);
+                            self.record_op(st, BinOp::Div, ty, operands, &value);
+                            value
+                        });
                     if let Some(cmq) = mq.checked_scale(divisor) {
                         if let Some(sum) = cmq.checked_add(&q) {
                             st.path_conds.push(Formula::eq(num.clone(), sum));

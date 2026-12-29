@@ -324,6 +324,9 @@ impl<'a> UnitCx<'_, 'a> {
                 st.bind_ssa(len_key.clone(), len_ssa.clone());
                 st.slice_len_keys.insert(len_key);
                 st.assume_slice_len_range(&len_ssa);
+                if let Some(token) = scr_value.and_then(crate::enum_eq::payload_var) {
+                    st.equate(&len_ssa, self.select("$slice_length", token));
+                }
                 if !scr_buf_origins.is_empty() {
                     st.slice_buf_origin
                         .insert(bname.to_string(), scr_buf_origins.clone());

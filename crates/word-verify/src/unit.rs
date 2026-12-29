@@ -501,7 +501,7 @@ impl Verifier<'_> {
         let units = if cx.diagnostics.iter().any(|d| {
             matches!(
                 d.code,
-                "E_RECURSIVE_TYPE" | "E_HIR_DISAGREE" | "E_VERIFICATION_BUDGET"
+                "E_RECURSIVE_TYPE" | "E_HIR_DISAGREE" | "E_VERIFY_BUDGET"
             )
         }) {
             Vec::new()

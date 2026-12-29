@@ -621,7 +621,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 match self.contract_formula_in(&rewritten, st, &mut post_st, &ens_subst) {
                     Some(goal) => {
-                        self.check_obligation(
+                        self.check_with_fallback(
                             f,
                             st,
                             &goal,
@@ -629,9 +629,15 @@ impl<'a> UnitCx<'_, 'a> {
                                 code: "E_POSTCOND_FAIL",
                                 msg: &format!("postcondition `ens {}` violated", ens.to_source()),
                                 violated: Some(format!("ens {}", ens.to_source())),
-                                span,
+                                span: if matches!(ens.kind, ExprKind::Quantifier { .. }) {
+                                    &ens.span
+                                } else {
+                                    span
+                                },
                                 hint: "fix implementation logic or add missing precondition `req`",
                             },
+                            None,
+                            Some(crate::smt_bridge::WitnessBinding::Predicate(ens)),
                         );
                     }
                     None => self.push_undecidable(f, ens),

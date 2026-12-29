@@ -731,3 +731,129 @@ fn indexed_projection_cannot_hide_allocations_or_writes() {
         );
     }
 }
+
+fn lowered_errors(src: &str) -> Vec<Diagnostic> {
+    let program = word_mono::elaborate_program(&parse(src)).unwrap();
+    Verifier::new(&program).verify_uncached().diagnostics
+}
+
+#[test]
+fn wave35_try_loop() {
+    let src = "opaque struct Ledger { data:Slice<i64> }
+model len: i64 = data.len
+model items:Seq<i64> = seq_view(data)
+impl Ledger {
+  fn len(view self) -> i64 ens ret == self.len { ret self.data.len; }
+  fn get(view self, i:i64{0..self.len}) -> i64
+    ens same_value(ret,seq_get(self.items,i)) eff {mem} { ret self.data[i]; }
+}
+enum Result<T,E> { Ok(T), Err(E) }
+fn step(b:i64,x:i64)->Result<i64,i64> {
+    if x < 0 { ret .Err(x); } ret .Ok(b +% x);
+}
+fn fold(view xs:Ledger)->Result<i64,i64> eff { mem } {
+    let i=0; let bal=0;
+    while i < xs.len() { let nb = step(bal,xs.get(i))?; bal=nb; i+=1; }
+    ret .Ok(bal);
+}";
+    let run = |text: &str| {
+        let program = word_mono::elaborate_program(&parse(text)).unwrap();
+        let report = Verifier::new(&program).verify_uncached();
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        assert!(report.proven_obligations > 0);
+        report.fresh_queries
+    };
+    let explicit = src.replace(
+        "let nb = step(bal,xs.get(i))?; bal=nb;",
+        "match step(bal,xs.get(i)) { .Ok(nb) => { bal=nb; } .Err(e) => { ret .Err(e); } }",
+    );
+    let baseline = run(&explicit);
+    let queries = run(src);
+    assert!(queries <= 2 * baseline, "{queries} vs {baseline}");
+    let program = word_mono::elaborate_program(&parse(src)).unwrap();
+    let mut verifier = Verifier::new(&program);
+    verifier.prepare();
+    let mut cx = UnitCx::new(&verifier.frozen);
+    cx.work = std::rc::Rc::new(crate::budget::WorkBudget::new(
+        crate::borrow::budget::Limits {
+            function: 4,
+            obligation: 65536,
+        },
+    ));
+    let index = program
+        .functions
+        .iter()
+        .position(|f| f.name == "fold")
+        .unwrap();
+    cx.verify_fn(crate::unit::UnitId::Function(index));
+    assert_eq!(cx.diagnostics.len(), 1, "{:?}", cx.diagnostics);
+    assert_eq!(cx.diagnostics[0].code, "E_VERIFY_BUDGET");
+}
+
+#[test]
+fn wave35_match_contract() {
+    let src = "enum Res { Ok(i64), Err(i64) }
+        fn make(x:i64)->Res ens match ret { Res::Ok(v) => v >= 0, Res::Err(e) => e < 0 } {
+            if x >= 0 { ret Res::Ok(x); } ret Res::Err(x);
+        }";
+    let errors = lowered_errors(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!lowered_errors(&src.replace("e < 0", "e >= 0")).is_empty());
+    let require = "enum Res { Ok(i64), Err(i64) }
+        fn read(x:Res)->i64 req match x { Res::Ok(v)=> v>=0, Res::Err(e)=> e<0 }
+        ens ret>=0 { match x { Res::Ok(y)=> {ret y;}, Res::Err(e)=> {ret 0;} } }";
+    let errors = lowered_errors(require);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn wave35_slice_payload() {
+    ok("enum Wrap { S(Slice<i64>) }
+        fn f(view s:Slice<i64>)->i64 req s.len >= 1 {
+            let w = Wrap::S(s); match w { Wrap::S(t) => { ret t[0]; } }
+        }");
+}
+
+#[test]
+fn wave35_capture() {
+    let src = "fn run<F:Fn(i64)->i64>(cb:F)->i64 { ret cb(1); }
+        fn f(view s:Slice<i64>)->i64 req s.len >= 1 { ret run(|i| s[0] +% i); }";
+    let errors = lowered_errors(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!lowered_errors(&src.replace(">= 1", ">= 0")).is_empty());
+    let field = "struct Holder { data:Slice<i64> }
+        fn run<F:Fn(i64)->i64>(cb:F)->i64 { ret cb(1); }
+        fn outer(view s:Holder)->i64 req s.data.len == 4 { ret run(|i| s.data[3] +% i); }";
+    let errors = lowered_errors(field);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!lowered_errors(&field.replace("[3]", "[4]")).is_empty());
+}
+
+#[test]
+fn wave35_pure_constant() {
+    ok("fn three()->i64 { ret 3; } fn f()->i64 ens ret == 0 { ret three()-3; }");
+}
+
+#[test]
+fn wave35_view_guard() {
+    ok(
+        "fn ready(view s:Slice<i64>, i:i64)->bool eff { mem } { ret i < s.len; }
+        fn run(view s:Slice<i64>) eff { mem } { let i=0; while ready(s,i) { break; } }",
+    );
+}
+
+#[test]
+fn wave35_match_guard() {
+    let src = "enum Opt { Some(i64), None }
+        fn is_small(x:i64)->bool { ret x < 10; }
+        fn f(o:Opt)->i64 ens ret < 10 { match o {
+            Opt::Some(a) if is_small(a) => { ret a; }, _ => { ret 0; }
+        } }";
+    let errors = lowered_errors(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let bad = lowered_errors(&src.replace("ret < 10", "ret < 9"));
+    assert!(
+        !bad.is_empty() && !format!("{bad:?}").contains("word_local_payload_"),
+        "{bad:?}"
+    );
+}

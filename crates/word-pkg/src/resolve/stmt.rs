@@ -224,6 +224,17 @@ impl<'a> ResolveCtx<'a> {
             {
                 if type_part.contains("::") || self.resolve_target_crate(type_part, span).is_err() {
                     *callee = format!("{}::{}", mangled_ty, method_name);
+                    if let Some(hint) = collection_constructor_hint(callee) {
+                        let name = callee.trim_start_matches("std_collections__");
+                        return Err(span_error(
+                            PkgErrorCode::UnresolvedSymbol,
+                            format!("undefined function '{name}'"),
+                            &self.spec.name,
+                            span,
+                            self.source_map,
+                            hint,
+                        ));
+                    }
                     return Ok(());
                 }
             }
@@ -558,7 +569,7 @@ fn receiver_constructor<'a>(
     body: &'a [Stmt],
     location: (usize, usize),
     method: &str,
-) -> Option<&'a str> {
+) -> Option<(Span, &'a str)> {
     let (index, receiver) = body.iter().enumerate().find_map(|(index, stmt)| {
         let expr = match &stmt.kind {
             StmtKind::Expr(e) | StmtKind::Return(e) | StmtKind::Let { value: e, .. } => e,
@@ -590,9 +601,31 @@ fn receiver_constructor<'a>(
         _ => receiver,
     };
     match &value.kind {
-        ExprKind::Call { callee, .. } => Some(callee),
+        ExprKind::Call { callee, .. } => Some((value.span, callee)),
         _ => None,
     }
+}
+
+pub fn unresolved_constructor(
+    program: &word_ast::Program,
+    file_id: u32,
+    message: &str,
+) -> Option<(Span, String, &'static str)> {
+    let (_, reason) = message.split_once(": ")?;
+    let method = reason
+        .strip_prefix("no method `")?
+        .strip_suffix("` found for receiver of type `<unknown>`")?;
+    let location = super::errors::extract_line_col(message)?;
+    let (span, callee) = program
+        .functions
+        .iter()
+        .filter(|f| f.span.file_id == file_id)
+        .find_map(|f| receiver_constructor(&f.body, location, method))?;
+    Some((
+        span,
+        format!("undefined function '{callee}'"),
+        collection_constructor_hint(callee)?,
+    ))
 }
 
 pub fn method_hint(program: &word_ast::Program, owner: &str, message: &str) -> Option<String> {
@@ -601,15 +634,6 @@ pub fn method_hint(program: &word_ast::Program, owner: &str, message: &str) -> O
         .strip_prefix("no method `")?
         .strip_suffix('`')?
         .split_once("` found for receiver of type `")?;
-    if receiver == "<unknown>" {
-        let location = super::errors::extract_line_col(message)?;
-        let callee = program
-            .functions
-            .iter()
-            .filter(|f| f.crate_name == owner || f.crate_name.is_empty())
-            .find_map(|f| receiver_constructor(&f.body, location, method))?;
-        return collection_constructor_hint(callee).map(String::from);
-    }
     let base = receiver.split_once('<').map_or(receiver, |(name, _)| name);
     let visible = program.functions.iter().filter_map(|f| {
         let target = f.method_of.as_deref()?;

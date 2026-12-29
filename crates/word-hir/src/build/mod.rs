@@ -11,6 +11,7 @@ mod stmt;
 mod try_plan;
 
 pub use closure::{collect_closure_plans, plan_closures, plan_closures_with_effects};
+pub use stmt::statement_hint;
 pub use try_plan::{plan_tries, TryPlans};
 
 use word_ast::ast::{Bound, DropDecl, FnDecl, Program, Span, Type};
@@ -55,6 +56,7 @@ pub(crate) struct Builder<'e, 'p> {
     instances: &'e [typeck::Subst],
     privacy_instances: &'e [typeck::Subst],
     in_invariant: bool,
+    in_loop_invariant: bool,
     ghosts: std::collections::HashSet<LocalId>,
     writable: std::collections::HashSet<LocalId>,
     planning: Option<Box<closure::Planning<'e>>>,
@@ -79,6 +81,7 @@ impl<'e, 'p> Builder<'e, 'p> {
             instances: &[],
             privacy_instances: &[],
             in_invariant: false,
+            in_loop_invariant: false,
             ghosts: Default::default(),
             writable: Default::default(),
             planning: None,

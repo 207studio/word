@@ -415,7 +415,7 @@ fn exhausted_ownership_analysis_names_the_unfinished_function_and_source() {
         let (out, _) = check_in(&dir, flags, &source, 1);
         let report = String::from_utf8(out).unwrap();
         for part in [
-            "E_VERIFICATION_BUDGET",
+            "E_VERIFY_BUDGET",
             "solver_budget_exceeded",
             "input.word",
             r#""fn": "heavy""#,

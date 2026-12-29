@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use word_ir_lower::OptLevel;
 use word_pkg::{ManifestFile, ResolvedWorkspace};
-use word_verify::Diagnostic;
+use word_verify::{Diagnostic, ProofOptions};
 
 use crate::json::{
     diag_to_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
@@ -22,9 +22,10 @@ use harness::Suite;
 pub(crate) use harness::DISPATCH;
 
 pub const USAGE: &str =
-    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--format=agent|human]";
+    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--solver=z3] [--runtime-checks] [--format=agent|human]";
 
 struct Options<'a> {
+    proof: ProofOptions,
     target: &'static str,
     std: Option<&'a Path>,
     filter: Option<&'a str>,
@@ -53,9 +54,11 @@ pub fn command(args: &[String]) {
     let mut filter = None;
     let mut timeout = Duration::from_secs(60);
     let mut opt = OptLevel::Fast;
+    let mut proof = ProofOptions::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            value if crate::trust::proof_flag(value, &mut proof) => (),
             "--release" => opt = OptLevel::Release,
             "--format=agent" | "--json" | "--format=human" => (),
             "--format" if matches!(args.next().map(String::as_str), Some("agent" | "human")) => (),
@@ -78,6 +81,7 @@ pub fn command(args: &[String]) {
         usage("native tests are unsupported on this host")
     };
     let options = Options {
+        proof,
         target,
         filter,
         timeout,
@@ -95,7 +99,10 @@ pub fn command(args: &[String]) {
                 .push(format!("no tests matched --filter={filter}"));
         }
     }
-    process::exit(report.print(agent));
+    report.trust = report
+        .trust
+        .with_proof(&options.proof, report.runtime_checks);
+    process::exit(report.print(agent, &options.proof));
 }
 
 type Result<T> = std::result::Result<T, String>;
@@ -193,7 +200,7 @@ impl Options<'_> {
             program.functions.push(suite.dispatch.clone());
         }
         let req = single::Request {
-            proof: Default::default(),
+            proof: self.proof.clone(),
             file,
             target: self.target,
             std_dir: self.std,
@@ -208,12 +215,21 @@ impl Options<'_> {
         let checked = match single::check_plain(&req, program, map, start) {
             Ok(checked) => checked,
             Err(single::Failure::Load(e)) => return Err(report.load_error(e)),
-            Err(single::Failure::Rejected { diagnostics, .. }) => {
+            Err(single::Failure::Rejected {
+                diagnostics,
+                trust,
+                unverified,
+                ..
+            }) => {
+                report.trust = report.trust.union(*trust);
+                report.unverified.extend(unverified);
                 report.diagnostics.extend(diagnostics);
                 return Ok(());
             }
         };
         report.trust = report.trust.union(checked.trust);
+        report.runtime_checks += checked.unit.runtime_checks.len();
+        report.unverified.extend(checked.unverified);
         if let Some(suite) = suite {
             suite.run(&checked.unit, self, report)?;
         }
@@ -272,7 +288,8 @@ impl Options<'_> {
             .filter(|k| selected.contains(*k))
             .cloned()
             .collect();
-        let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs());
+        let scheduler =
+            crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&self.proof);
         let mut summary =
             ws::verify_workspace_crates(&workspace, &order, self.target, &scheduler, false, None);
         let mut rejected = BTreeSet::new();
@@ -285,9 +302,14 @@ impl Options<'_> {
             false
         });
         let verified = summary.results.iter().map(|result| &result.crate_name);
+        let unverified = summary.unverified_generics();
         report.trust = report.trust.union(
-            Trust::of_crates(&workspace, verified).with_unverified(&summary.unverified_generics()),
+            Trust::of_crates(&workspace, verified)
+                .with_unverified(&unverified)
+                .with_check_origins(&summary.results)
+                .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum()),
         );
+        report.unverified.extend(unverified);
         for (name, deps, suite) in suites {
             if deps.iter().any(|dep| rejected.contains(dep)) {
                 continue;
@@ -312,6 +334,7 @@ impl Options<'_> {
                 }
                 Err(LinkError::Pkg(e)) => return Err(report.package(&e)),
             };
+            report.runtime_checks += unit.runtime_checks.len();
             if let Err(e) = suite.run(&unit, self, report) {
                 report
                     .errors
@@ -346,6 +369,8 @@ struct Outcome {
 #[derive(Default)]
 struct Report {
     trust: Trust,
+    runtime_checks: usize,
+    unverified: Vec<String>,
     tests: Vec<Outcome>,
     captured_bytes: usize,
     diagnostics: Vec<Diagnostic>,
@@ -368,7 +393,7 @@ impl Report {
         }
     }
 
-    fn print(&self, agent: bool) -> i32 {
+    fn print(&self, agent: bool, proof: &ProofOptions) -> i32 {
         let failed = self
             .tests
             .iter()
@@ -414,12 +439,14 @@ impl Report {
                 );
             }
             println!(
-                r#"], "diagnostics": [{}], "errors": {}, {}}}"#,
+                r#"], "diagnostics": [{}], "errors": {}, {}{}}}"#,
                 diagnostics.join(", "),
                 json_str_array(self.errors.iter().map(String::as_str)),
-                self.trust.json_field()
+                crate::trust::solver_stats_field(proof),
+                self.trust.report_fields(&self.unverified)
             );
         } else {
+            self.trust.print_proof(proof, agent);
             for test in &self.tests {
                 let status = if test.error.is_none() { "PASS" } else { "FAIL" };
                 println!(

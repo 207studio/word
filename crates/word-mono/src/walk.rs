@@ -1853,9 +1853,8 @@ impl Mono<'_> {
         self.scopes.push(HashMap::new());
         let mut out = Vec::with_capacity(stmts.len());
         for (i, s) in stmts.iter().enumerate() {
-            let tail = tail.filter(|_| i + 1 == stmts.len());
             let checkpoint = (self.scopes.len(), self.loop_entry.len(), out.len());
-            if let Err(issue) = self.emit_statement(s, tail, &mut out) {
+            if let Err(issue) = self.emit_statement(&stmts[i..], tail, &mut out) {
                 let Some(issues) = self.issues.as_mut() else {
                     return Err(issue);
                 };
@@ -1887,12 +1886,14 @@ impl Mono<'_> {
 
     fn emit_statement(
         &mut self,
-        s: &Stmt,
+        remaining: &[Stmt],
         tail: Option<&Type>,
         out: &mut Vec<Stmt>,
     ) -> Result<(), String> {
+        let s = &remaining[0];
         if !self.bind_closure(s, out)? {
-            out.push(self.stmt(s, tail)?);
+            let hint = word_hir::statement_hint(remaining, tail, &self.ret_ty).cloned();
+            out.push(self.stmt(s, hint.as_ref())?);
         }
         Ok(())
     }
@@ -1996,8 +1997,11 @@ impl Mono<'_> {
             } => {
                 let declared = self.annotation(ty)?;
                 let scrutinee = self.expr(scrutinee, None)?;
-                let (arms, inferred) =
-                    self.rewrite_let_match_arms(arms, &scrutinee.slot(), declared.as_ref())?;
+                let (arms, inferred) = self.rewrite_let_match_arms(
+                    arms,
+                    &scrutinee.slot(),
+                    declared.as_ref().or(tail),
+                )?;
                 self.span = s.span;
                 let (ty, mut var) = self.let_types(ty, declared, inferred)?;
                 var.local = Local::parameter(*ownership);
@@ -2119,8 +2123,8 @@ impl Mono<'_> {
                 let entry = self.scopes.clone();
                 self.scopes.push(HashMap::new());
                 let mut prefix = Vec::new();
-                for stmt in test_prefix {
-                    self.emit_statement(stmt, None, &mut prefix)?;
+                for i in 0..test_prefix.len() {
+                    self.emit_statement(&test_prefix[i..], None, &mut prefix)?;
                 }
                 let test_prefix = prefix;
                 let cond = self.rewrite(cond, Some(&Type::Bool))?;
@@ -2267,8 +2271,8 @@ impl Mono<'_> {
                 .as_ref()
                 .map(|n| self.projected(n, &[]).0.to_owned());
             let mut prefix = Vec::with_capacity(prefix_len);
-            for s in &arm.body[..prefix_len] {
-                self.emit_statement(s, None, &mut prefix)?;
+            for i in 0..prefix_len {
+                self.emit_statement(&arm.body[i..], None, &mut prefix)?;
             }
             let after_prefix_scopes = self.scopes.clone();
             let tail_done = if prefix_len < arm.body.len() {
@@ -2432,9 +2436,8 @@ impl Mono<'_> {
             .as_ref()
             .map(|n| self.projected(n, &[]).0.to_owned());
         let mut body = Vec::with_capacity(arm.body.len());
-        for (i, s) in arm.body.iter().enumerate() {
-            let hint = tail.filter(|_| i + 1 == arm.body.len());
-            self.emit_statement(s, hint, &mut body)?;
+        for i in 0..arm.body.len() {
+            self.emit_statement(&arm.body[i..], tail, &mut body)?;
         }
         self.scopes.pop();
         Ok(MatchArm {

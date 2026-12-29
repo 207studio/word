@@ -912,6 +912,19 @@ impl<'a> UnitCx<'_, 'a> {
             return true;
         }
 
+        if is_exhaustive && surviving_arms.len() == 1 {
+            let mut arm = surviving_arms.pop().unwrap();
+            let mut roots: HashSet<_> = st.var_types.keys().cloned().collect();
+            roots.insert(name.clone());
+            arm.drop_scoped_locals(&roots);
+            arm.ssa_counter = st.ssa_counter;
+            arm.proven_obligations = st.proven_obligations;
+            arm.eliminated_bounds_checks = st.eliminated_bounds_checks;
+            arm.eliminated_div_checks = st.eliminated_div_checks;
+            arm.break_states = std::mem::take(&mut st.break_states);
+            *st = arm;
+            return false;
+        }
         let final_ty = inferred_ty.unwrap_or(resolved_ty);
         if let Some(range) = range {
             st.persistent.insert(name.clone(), range);

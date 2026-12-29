@@ -126,7 +126,8 @@ fn both_parallel_commands_classify_each_contract_by_agent() {
             r#"
 assert report["contract_strengthenings"] == ["agent_a:f"]
 assert report["contract_weakenings"] == ["agent_b:g"]
-assert report["contract_changes"] == report["contract_breaks"] == ["agent_a:f", "agent_b:g"]
+assert report["contract_changes"] == ["agent_a:f", "agent_b:g"]
+assert report["contract_breaks"] == ["agent_b:g"]
 assert report["parallel_safe"] is False
 "#,
         );

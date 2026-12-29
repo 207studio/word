@@ -21,7 +21,7 @@ mod visit;
 
 pub use build::{
     build_hir, collect_closure_plans, plan_closures, plan_closures_with_effects, plan_tries,
-    TryPlans,
+    statement_hint, TryPlans,
 };
 pub use complete::{HirCompleteness, HirIssue, HirIssueKind};
 pub use const_eval::{eval_program_consts, ConstTable, ConstVal};
@@ -67,6 +67,26 @@ mod tests {
 
     fn parse(src: &str) -> word_ast::ast::Program {
         Parser::new(tokenize(src).unwrap()).parse_program().unwrap()
+    }
+
+    #[test]
+    fn loop_invariant_old_suggests_a_snapshot() {
+        let p = parse(
+            "fn f(x: i64) ens old(x) == x {
+            while x > 0 inv x == old(x) { break; }
+        }",
+        );
+        let hir = build_hir(&p);
+        assert_eq!(hir.errors.len(), 1, "{:?}", hir.errors);
+        let error = &hir.errors[0];
+        assert_eq!(error.code, "E_OLD_POSITION");
+        assert_eq!(error.span.line, 2);
+        assert!(
+            error
+                .message
+                .contains("bind a local variable before the loop"),
+            "{error:?}"
+        );
     }
 
     #[test]

@@ -353,7 +353,8 @@ fn test_all_16_v1_soundness_regressions_rejected() {
 // =========================================================================
 #[test]
 fn proof_work_limits_identify_the_first_unfinished_obligation() {
-    use crate::borrow::budget::{Budget, Limits};
+    use crate::borrow::budget::Limits;
+    use crate::budget::WorkBudget;
     let mut sm = SourceMap::new();
     let id = sm.add_file("accounting", "totals.word");
     let program = parse_with_file(
@@ -370,7 +371,7 @@ fn proof_work_limits_identify_the_first_unfinished_obligation() {
         verifier.prepare();
         for (scope, function, obligation) in [("obligation", 256, 2), ("function", 6, 256)] {
             let mut cx = UnitCx::new(&verifier.frozen);
-            cx.work = std::rc::Rc::new(Budget::new(Limits {
+            cx.work = std::rc::Rc::new(WorkBudget::new(Limits {
                 function,
                 obligation,
             }));
@@ -378,7 +379,7 @@ fn proof_work_limits_identify_the_first_unfinished_obligation() {
             let [d] = cx.diagnostics.as_slice() else {
                 panic!("{:?}", cx.diagnostics)
             };
-            assert_eq!(d.code, "E_VERIFICATION_BUDGET");
+            assert_eq!(d.code, "E_VERIFY_BUDGET");
             assert_eq!(d.cause, DiagCause::SolverBudgetExceeded);
             assert_eq!(
                 (d.file.as_str(), d.function.as_str(), d.line),

@@ -53,6 +53,121 @@ const PAIR: &str = "struct Pair<A, B> { a: A, b: B }\n";
 const OPT: &str = "enum Option<T> { None, Some(T) }\n";
 
 #[test]
+fn closure_specializations_ignore_source_locations() {
+    let names = |src: &str, file| {
+        let input = Parser::new_with_file(
+            word_parse::lexer::tokenize_with_file(src, file).unwrap(),
+            file,
+        )
+        .parse_program_raw()
+        .unwrap();
+        let out = check(&input);
+        ["__closure_", "apply__g_"].map(|prefix| {
+            fn_names(&out)
+                .into_iter()
+                .find(|name| name.starts_with(prefix))
+                .unwrap()
+                .to_owned()
+        })
+    };
+    for body in [
+        "a + b",
+        "{ ret a + b; }",
+        "match a & 3 { 0..=1 => a + b, _ => 2 }",
+    ] {
+        let src = format!(
+            "fn apply<T, F: Fn(view T, view T) -> i64>(view xs: [T; 2], f: F) -> i64 {{
+            ret f(xs[0], xs[1]);
+        }}
+        fn main(view xs: [i64; 2]) -> i64 {{ ret apply(xs, |a, b| {body}); }}"
+        );
+        let original = names(&src, 0);
+        let formatted = format!(
+            "\n\n// comparator\n{}",
+            src.replace("ret apply", "    ret apply")
+                .replace("a + b", "a  +  b")
+        );
+        assert_eq!(original, names(&formatted, 42));
+        let changed = names(&src.replace("a + b", "a - b"), 0);
+        assert_ne!(original[0], changed[0]);
+        assert_ne!(original[1], changed[1]);
+    }
+}
+
+#[test]
+fn return_branches_infer_generic_enum_arguments() {
+    let src = "enum Result<T, E> { Ok(T), Err(E) }
+        enum Option<T> { None, Some(T) }
+        fn f(x: i64) -> Result<i64, i64> {
+            ret match x { 0 => Result::Ok(1), _ => Result::Err(2) };
+        }
+        fn g(x: i64) -> Option<i64> {
+            ret if x > 0 { Option::Some(x) } else { Option::None };
+        }";
+    let raw = Parser::new(tokenize(src).unwrap())
+        .parse_program_raw()
+        .unwrap();
+    for input in [raw, parse(src)] {
+        let out = check(&input);
+        let hir = word_hir::build_hir(&input);
+        for f in &hir.fns {
+            if let word_hir::HirStmtKind::LetMatch { ty, .. } = &f.body[0].kind {
+                assert_eq!(*ty, f.ret_ty);
+            }
+        }
+        assert_eq!(
+            func(&out, "f").ret_ty,
+            Type::Enum("Result__i64__i64".into())
+        );
+        assert_eq!(func(&out, "g").ret_ty, Type::Enum("Option__i64".into()));
+        word_hir::build_hir(&out).validate_complete().unwrap();
+    }
+}
+
+#[test]
+fn captured_slice_length_uses_the_slice_parameter() {
+    let out = mono(
+        "fn apply<F: Fn(i64) -> i64>(f: F) -> i64 { ret f(0); }
+        fn main(view xs: Slice<i64>) -> i64 {
+            let size = |x: i64| xs.len + x;
+            ret apply(size);
+        }",
+    );
+    let closure = out
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("__closure_"))
+        .unwrap();
+    assert_eq!(closure.params[0].ty, Type::Slice(Box::new(Type::I64)));
+    assert_eq!(closure.params[0].name, "xs");
+    assert_eq!(closure.params[0].ownership, Ownership::View);
+    let StmtKind::Return(call) = &func(&out, "main").body[0].kind else {
+        panic!()
+    };
+    let apply = out
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("apply__g_"))
+        .unwrap();
+    assert_eq!(call.to_source(), format!("{}(xs)", apply.name));
+    assert_eq!(apply.params[0].ty, closure.params[0].ty);
+    assert_eq!(apply.params[0].ownership, Ownership::View);
+    assert!(!apply.params[0].name.starts_with("__"));
+    let StmtKind::Return(forward) = &apply.body[0].kind else {
+        panic!()
+    };
+    assert_eq!(
+        forward.to_source(),
+        format!("{}({}, 0)", closure.name, apply.params[0].name)
+    );
+    let StmtKind::Return(value) = &closure.body[0].kind else {
+        panic!()
+    };
+    assert_eq!(value.to_source(), "(xs.len + x)");
+    word_hir::build_hir(&out).validate_complete().unwrap();
+}
+
+#[test]
 fn non_generic_is_returned_unchanged() {
     let p = parse("struct P { x: i64 } fn main() -> i64 { let p = P { x: 1 }; ret p.x; }");
     let out = monomorphize_program(&p).unwrap();

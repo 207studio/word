@@ -173,7 +173,7 @@ pub struct Review {
     pub problems: Vec<Problem>,
     pub trust: Trust,
     pub exit: i32,
-    unverified: Vec<String>,
+    pub(super) unverified: Vec<String>,
     semantics: Option<Semantics>,
     declarations: Vec<Declaration>,
 }

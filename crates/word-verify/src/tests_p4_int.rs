@@ -736,7 +736,7 @@ fn a_product_invariant_is_checked_after_the_body_changes_a_factor() {
 fn an_invariant_that_stops_translating_inside_the_loop_is_reported_not_assumed() {
     let src = |exit: &str| {
         format!(
-            "fn wild() -> i64 {{ ret 5 }}
+            "fn wild() -> i64 {{ let n=5; ret n; }}
              fn f() {{
                  let i = wild(); let s = i << 1; let c = 0;
                  while c < 3 inv c >= 0 && c <= 3 inv (i << 1) == s || c == 0 dec 3 - c {{ i = wild(); c = c + 1; {exit} }}

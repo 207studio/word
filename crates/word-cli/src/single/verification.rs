@@ -19,7 +19,7 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_5");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_6");
     hash.write_str(&graph.target);
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
@@ -104,24 +104,41 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     }
     add_source(&mut hash, &graph.crates[app], &main, &text)?;
     let parse_us = start.elapsed().as_micros();
-    let record = record::read(
+    let (report, trust) = read_summary(
         &cache_root(true)?,
-        DOMAIN_PROOF,
         &hash.finish_hex(),
-        b"verify",
+        &word_hash::sha256_bytes(text.trim_end().as_bytes()),
     )?;
+    Some(Verification {
+        report,
+        unverified: Vec::new(),
+        std_used: Some(root.to_str()?.to_owned()),
+        parse_us,
+        verify_us: start.elapsed().as_micros() - parse_us,
+        trust,
+    })
+}
+
+pub(super) fn resolved_summary(
+    ws: &word_pkg::ResolvedWorkspace,
+    dir: &Path,
+) -> Option<(Stats, Trust)> {
+    let (key, source) = resolved_key(ws)?;
+    read_summary(dir, &key, &source)
+}
+
+fn read_summary(dir: &Path, key: &str, digest: &[u8; 32]) -> Option<(Stats, Trust)> {
+    let record = record::read(dir, DOMAIN_PROOF, key, b"verify")?;
     let [proven_obligations, eliminated_bounds_checks, eliminated_div_checks] = record.counts;
     let (count, payload) = record.payload.split_first_chunk::<4>()?;
     let (source, flags) = payload.split_first_chunk::<32>()?;
     let trust = Trust::decode_strict(flags)?;
-    if trust.has_source_locations()
-        && source != &word_hash::sha256_bytes(text.trim_end().as_bytes())
-    {
+    if trust.has_source_locations() && source != digest {
         return None;
     }
     let total_functions = u32::from_le_bytes(*count) as usize;
-    Some(Verification {
-        report: Stats {
+    Some((
+        Stats {
             total_functions,
             cached_hits: total_functions,
             proven_obligations,
@@ -129,12 +146,8 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
             eliminated_div_checks,
             ..Stats::default()
         },
-        unverified: Vec::new(),
-        std_used: Some(root.to_str()?.to_owned()),
-        parse_us,
-        verify_us: start.elapsed().as_micros() - parse_us,
         trust,
-    })
+    ))
 }
 
 fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, [u8; 32])> {

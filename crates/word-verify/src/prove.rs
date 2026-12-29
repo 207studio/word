@@ -111,14 +111,18 @@ impl<'a> UnitCx<'_, 'a> {
         span: word_ast::Span,
         obligation: &'static str,
     ) -> Result<(), ProveErr> {
+        if self.work.exhausted().is_some() {
+            return Err(ProveErr::Unknown(
+                "verification work budget exceeded".into(),
+            ));
+        }
         if !self.discovery_query() {
             return Err(ProveErr::Unknown("loop discovery budget".into()));
         }
-        if !self.work.charge(
-            span,
-            obligation,
-            crate::budget::query_work(conds.len(), goal),
-        ) {
+        if !self
+            .work
+            .charge(span, obligation, crate::budget::query_work(conds, goal))
+        {
             return Err(ProveErr::Unknown(
                 "verification work budget exceeded".into(),
             ));

@@ -98,10 +98,14 @@ pub fn inspect(req: Request) -> Result<Checked, Failure> {
     }
 }
 
-pub fn check_input(req: &Request, replacement: Option<&str>) -> Result<Checked, Failure> {
+pub fn check_input(
+    req: &Request,
+    replacement: Option<&str>,
+    reuse_summary: bool,
+) -> Result<Checked, Failure> {
     let t_parse = Instant::now();
     match imports::load_input(req, replacement)? {
-        Some(loaded) => check_std(req, loaded, t_parse.elapsed().as_micros()),
+        Some(loaded) => check_std_input(req, loaded, t_parse.elapsed().as_micros(), reuse_summary),
         None => check_file(req, replacement, t_parse),
     }
 }
@@ -223,6 +227,15 @@ pub(crate) fn check_std(
     loaded: LoadedWorkspace,
     parse_us: u128,
 ) -> Result<Checked, Failure> {
+    check_std_input(req, loaded, parse_us, false)
+}
+
+fn check_std_input(
+    req: &Request,
+    loaded: LoadedWorkspace,
+    parse_us: u128,
+    reuse_summary: bool,
+) -> Result<Checked, Failure> {
     let LoadedWorkspace { mut ws, std_used } = loaded;
     crate::ws::prepare_verification(&mut ws);
     let t_ver = Instant::now();
@@ -253,6 +266,33 @@ pub(crate) fn check_std(
     };
     let linked =
         linked_target_program(&ws, "root", req.target, artifact, &scheduler, req.use_cache);
+    let cached = cache
+        .dir
+        .as_deref()
+        .filter(|_| {
+            reuse_summary
+                && linked.is_ok()
+                && req.proof.is_default()
+                && artifact == pipeline::ArtifactKind::build(req.target, false)
+        })
+        .and_then(|dir| verification::resolved_summary(&ws, dir));
+    let linked = match (linked, cached) {
+        (Ok((unit, stats)), Some((mut report, trust))) => {
+            report.fresh_queries = stats.fresh_queries;
+            report.hir_fallbacks = unit.hir_fallbacks();
+            return Ok(Checked {
+                trust,
+                unit,
+                source_map: ws.source_map,
+                report,
+                unverified: Vec::new(),
+                std_used,
+                parse_us,
+                verify_us: t_ver.elapsed().as_micros(),
+            });
+        }
+        (linked, _) => linked,
+    };
     let root_error = matches!(&linked, Err(LinkError::Rejected(diagnostics))
         if diagnostics.iter().any(|d| d.owner_crate == "root" && d.cause == word_verify::DiagCause::Semantic));
     let results = if root_error {

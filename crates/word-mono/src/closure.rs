@@ -61,7 +61,6 @@ pub(crate) struct Body {
 }
 
 struct Field {
-    origin: Span,
     param: Param,
     value: Expr,
     mode: CaptureMode,
@@ -83,7 +82,6 @@ pub(crate) type Specialization = Vec<(usize, Callback)>;
 
 #[derive(Clone)]
 pub(crate) struct Binding {
-    origin: Span,
     callback: Callback,
     values: Vec<Expr>,
     spent: bool,
@@ -347,11 +345,11 @@ impl Mono<'_> {
                 ));
             }
             let (root, _) = self.projected(&capture.name, &capture.fields);
-            if let Some(ownership) = self
+            let borrowed = self
                 .lookup_local(&capture.name)
                 .or_else(|| self.lookup_local(root))
-                .and_then(Local::borrowed)
-            {
+                .and_then(Local::borrowed);
+            if let Some(ownership) = borrowed {
                 if c.move_kw || (writes && ownership == Ownership::View) {
                     return Err(Self::error(
                         capture.first_use,
@@ -360,11 +358,13 @@ impl Mono<'_> {
                     ));
                 }
             }
+            let snapshot = copy
+                && !(borrowed == Some(Ownership::View) && matches!(capture.ty, Type::Slice(_)));
             capture.mode = if c.move_kw {
                 CaptureMode::Move
             } else if writes {
                 CaptureMode::Unique
-            } else if copy {
+            } else if snapshot {
                 CaptureMode::Copy
             } else {
                 CaptureMode::Shared
@@ -375,7 +375,7 @@ impl Mono<'_> {
             } else if writes {
                 kind = kind.max(CallableKind::FnMut);
                 Ownership::Inout
-            } else if copy {
+            } else if snapshot {
                 Ownership::Copy
             } else {
                 Ownership::View
@@ -392,12 +392,19 @@ impl Mono<'_> {
                     drops.extend(needed);
                 }
             }
-            let name = format!("__capture_{}", environment.len());
+            let name = if matches!(capture.ty, Type::Slice(_)) {
+                std::iter::once(&capture.name)
+                    .chain(&capture.fields)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join("$")
+            } else {
+                format!("__capture_{}", environment.len())
+            };
             context
                 .projections
                 .push((capture.name.clone(), capture.fields.clone(), name.clone()));
             environment.push(Field {
-                origin: capture.origin,
                 param: Param {
                     name,
                     ownership: access,
@@ -411,15 +418,7 @@ impl Mono<'_> {
             });
         }
         let mut dependencies = Vec::new();
-        let mut callbacks = usage.callbacks;
-        callbacks.sort_by_key(|name| match self.lookup_local(name) {
-            Some(Local::Callback(b)) => {
-                let span = b.origin;
-                (span.file_id, span.line, span.col)
-            }
-            _ => unreachable!(),
-        });
-        for name in callbacks {
+        for name in usage.callbacks {
             let mut b = self.acquire(&name, None, c.origin)?;
             self.release(&name, c.origin)?;
             kind = kind.max(b.callback.kind);
@@ -454,10 +453,13 @@ impl Mono<'_> {
                         continue;
                     }
                 }
-                let alias = format!("__capture_{}", environment.len());
+                let alias = if matches!(ty, Type::Slice(_)) {
+                    format!("{name}$slice{j}")
+                } else {
+                    format!("__capture_{}", environment.len())
+                };
                 b.callback.storage[j] = access;
                 environment.push(Field {
-                    origin: b.origin,
                     param: Param {
                         name: alias.clone(),
                         ty: ty.clone(),
@@ -471,10 +473,6 @@ impl Mono<'_> {
                 });
             }
             context.forwarded.push((name, b));
-        }
-        if !context.forwarded.is_empty() {
-            environment
-                .sort_by_key(|field| (field.origin.file_id, field.origin.line, field.origin.col));
         }
         let argument = StaticArg {
             key: plan.key,
@@ -493,7 +491,7 @@ impl Mono<'_> {
         let definition = crate::mangle::fingerprint(&(
             &plan.body_definition,
             dependencies,
-            format!("{:?}", c.body),
+            crate::mangle::closure_source(c),
         ));
         let target = mangle_body(&argument, definition);
         let callback = Callback {
@@ -558,7 +556,6 @@ impl Mono<'_> {
             },
         )?;
         Ok(Binding {
-            origin: c.origin,
             callback,
             values,
             spent: false,
@@ -862,7 +859,11 @@ impl Mono<'_> {
             let (_, callback) = iter.next().unwrap();
             let mut values = Vec::new();
             for (j, (_, ty)) in callback.argument.captures.iter().enumerate() {
-                let name = format!("__env_{i}_{j}");
+                let name = if matches!(ty, Type::Slice(_)) {
+                    format!("{}$slice{j}", p.name)
+                } else {
+                    format!("__env_{i}_{j}")
+                };
                 values.push(var(&name, p.span));
                 out.params.push(Param {
                     name,
@@ -875,7 +876,6 @@ impl Mono<'_> {
             self.bind(
                 &p.name,
                 Slot::callback(Binding {
-                    origin: p.span,
                     callback,
                     values,
                     spent: false,

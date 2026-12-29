@@ -145,7 +145,7 @@ fn proof_position(tokens: &[word_parse::lexer::Token], at: usize) -> bool {
 }
 
 pub(super) fn safe_effect(name: &str) -> bool {
-    matches!(name, "io" | "mem" | "fs" | "net" | "os" | "sync" | "thread")
+    matches!(name, "mem" | "io")
 }
 
 pub(super) fn effect(edit: &EditCandidate) -> Option<&str> {

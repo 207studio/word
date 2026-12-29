@@ -99,7 +99,7 @@ fn report_error(agent: bool, exit: i32, issue: Issue) -> i32 {
         println!(
             r#"{{"ok": false, "status": "rejected", "diagnostics": [{}], {}}}"#,
             issue.json(),
-            crate::trust::Trust::default().json_field()
+            crate::trust::Trust::default().report_fields(&[])
         );
     } else {
         issue.emit(false);
@@ -169,7 +169,7 @@ fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
             r#"{{"ok": {}, "status": "{status}", "diagnostics": [{}], {}}}"#,
             exit == 0,
             diagnostics.join(", "),
-            review.trust.json_field()
+            review.trust.report_fields(&review.unverified)
         );
     } else {
         for problem in &review.problems {

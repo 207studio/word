@@ -387,6 +387,27 @@ impl<'a> UnitCx<'_, 'a> {
                 )
             })
             .collect();
+        if let Some(lengths) = self.capture_lengths.get(callee_key).cloned() {
+            for (name, n) in lengths {
+                let goal = subst
+                    .get(&format!("{name}.len"))
+                    .map_or(Formula::False, |len| {
+                        Formula::ge(len.clone(), LinExpr::constant(n))
+                    });
+                self.check_obligation(
+                    f,
+                    st,
+                    &goal,
+                    Obligation {
+                        code: "E_SLICE_BOUNDS",
+                        msg: "captured slice may be too short",
+                        violated: Some(format!("captured slice length >= {n}")),
+                        span: &expr.span,
+                        hint: "establish the slice length before creating the closure",
+                    },
+                );
+            }
+        }
         for req in word_verify_contracts::requirements(&sig.requires) {
             match self.contract_formula_in(req, st, &mut req_st_view, subst) {
                 Some(goal) => {

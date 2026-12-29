@@ -332,7 +332,8 @@ impl<'a> UnitCx<'_, 'a> {
         let target = self.callee_of(f, None, callee);
         let Some(sig) = self.target_sig(f, &target, callee, type_args) else {
             let reads = matches!(callee.as_str(), "slice.len" | "seq_view" | "perm")
-                || callee.starts_with("slice.load");
+                || callee.starts_with("slice.load")
+                || word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::Wrapping;
             let skipped = usize::from(callee == "thread.spawn");
             for arg in args.iter().skip(skipped) {
                 if reads {
@@ -603,7 +604,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn may_write_argument(&self, call: &UserCall<'_>, at: usize, p: &Param) -> bool {
+    pub(crate) fn may_write_argument(&self, call: &UserCall<'_>, at: usize, p: &Param) -> bool {
         p.ownership == Ownership::Inout
             || (!scalar(&p.ty)
                 && self.writes_position(&self.param_writes, call.cx.target, call.sig, at))
@@ -664,11 +665,10 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let readonly = matches!(call.cx.target, Callee::Direct(_))
             && self.has_visible_body(call.sig)
-            && call
-                .sig
-                .params
-                .iter()
-                .all(|p| p.ownership == Ownership::View)
+            && call.sig.effects.iter().all(|e| e == "mem")
+            && call.sig.params.iter().all(|p| {
+                p.ownership == Ownership::View || (p.ownership == Ownership::Copy && scalar(&p.ty))
+            })
             && self
                 .view
                 .program

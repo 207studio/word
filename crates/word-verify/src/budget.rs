@@ -1,5 +1,7 @@
-use crate::borrow::budget::{Exhausted, Limits};
+use crate::borrow::budget::{Budget, Exhausted, Limits};
 use crate::{DiagCause, Owner, Report, UnitCx};
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 use word_ast::FnDecl;
 use word_smt::Formula;
 
@@ -8,9 +10,55 @@ pub(crate) const PROOF_LIMITS: Limits = Limits {
     obligation: 65_536,
 };
 
-pub(crate) fn query_work(facts: usize, goal: &Formula) -> usize {
-    let mut cost = facts;
-    let mut pending = vec![goal];
+const FUNCTION_SECONDS: usize = 90;
+
+pub(crate) struct WorkBudget {
+    work: Budget,
+    start: Instant,
+    timeout: Cell<Option<Exhausted>>,
+}
+
+impl WorkBudget {
+    pub(crate) fn new(limits: Limits) -> Self {
+        Self {
+            work: Budget::new(limits),
+            start: Instant::now(),
+            timeout: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> Option<Exhausted> {
+        self.work.exhausted().or(self.timeout.get())
+    }
+
+    pub(crate) fn charge(
+        &self,
+        span: word_ast::Span,
+        obligation: &'static str,
+        units: usize,
+    ) -> bool {
+        if self.exhausted().is_some() {
+            return false;
+        }
+        if self.start.elapsed() >= Duration::from_secs(FUNCTION_SECONDS as u64) {
+            self.timeout.set(Some(Exhausted {
+                span,
+                obligation,
+                scope: "elapsed time",
+                limit: FUNCTION_SECONDS,
+            }));
+            return false;
+        }
+        self.work.charge(span, obligation, units)
+    }
+}
+
+pub(crate) fn query_work(facts: &crate::facts::Facts, goal: &Formula) -> usize {
+    if facts.len() >= PROOF_LIMITS.obligation {
+        return PROOF_LIMITS.obligation + 1;
+    }
+    let mut cost = 0usize;
+    let mut pending: Vec<_> = facts.iter().chain([goal]).collect();
     while let Some(formula) = pending.pop() {
         cost = cost.saturating_add(1);
         match formula {
@@ -39,13 +87,18 @@ impl UnitCx<'_, '_> {
             scope,
             limit,
         } = stop;
+        let units = if scope == "elapsed time" {
+            "seconds"
+        } else {
+            "work units"
+        };
         self.emit_diag_structured(Report {
-            code: "E_VERIFICATION_BUDGET",
+            code: "E_VERIFY_BUDGET",
             cause: DiagCause::SolverBudgetExceeded,
             owner: Owner { function: &f.name, crate_hint: &f.crate_name },
             span: &span,
             message: format!(
-                "verification of `{}` exceeded the {scope} budget of {limit} work units while checking {obligation}",
+                "verification of `{}` exceeded the {scope} budget of {limit} {units} while checking {obligation}",
                 f.name
             ),
             violated_contract: Some(obligation.to_owned()),

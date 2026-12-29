@@ -21,6 +21,7 @@ impl crate::UnitCx<'_, '_> {
             .with_cap_policy(self.cap_policy.clone());
         verifier.prepare();
         let mut trial = crate::UnitCx::new(&verifier.frozen);
+        trial.work = self.work.clone();
         trial.written_first = true;
         trial.verify_fn(crate::unit::UnitId::Function(unit));
         (!trial.unmodeled_assumption && trial.work.exhausted().is_none())

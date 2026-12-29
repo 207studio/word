@@ -16,7 +16,7 @@ fn agent(case: &Scratch, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-fn report(case: &Scratch, args: &[&str], trap: bool) -> String {
+fn report(case: &Scratch, args: &[&str], reachable: bool, assumed: bool) -> String {
     let output = agent(case, args);
     let out = String::from_utf8(output.stdout).unwrap();
     assert!(output.status.success(), "{out} {:?}", output.stderr);
@@ -27,15 +27,20 @@ fn report(case: &Scratch, args: &[&str], trap: bool) -> String {
         .split(']')
         .next()
         .unwrap();
-    assert_eq!(out.contains(r#""trap_sites": ["#), trap, "{out}");
-    assert_eq!(assumptions.contains(r#""rt.trap""#), trap, "{out}");
+    assert_eq!(out.contains(r#""trap_sites": ["#), reachable, "{out}");
+    assert_eq!(assumptions.contains(r#""rt.trap""#), assumed, "{out}");
     out
 }
 
-fn verify(source: &str, trap: bool) -> String {
+fn verify(source: &str, reachable: bool) -> String {
     let case = Scratch::new();
     fs::write(case.0.join("main.word"), source).unwrap();
-    report(&case, &["verify", "main.word", "--no-cache"], trap)
+    report(
+        &case,
+        &["verify", "main.word", "--no-cache"],
+        reachable,
+        true,
+    )
 }
 
 #[test]
@@ -65,9 +70,9 @@ fn root() { leaf(1); }
 fn main() -> i64 { root(); ret 0; }",
     )
     .unwrap();
-    let uncached = report(&case, &["verify", "main.word", "--no-cache"], true);
-    report(&case, &["verify", "main.word"], true);
-    let warm = report(&case, &["verify", "main.word"], true);
+    let uncached = report(&case, &["verify", "main.word", "--no-cache"], true, true);
+    report(&case, &["verify", "main.word"], true, true);
+    let warm = report(&case, &["verify", "main.word"], true, true);
     let hits = warm
         .split_once(r#""cache_hits": "#)
         .unwrap()
@@ -76,7 +81,7 @@ fn main() -> i64 { root(); ret 0; }",
         .next()
         .unwrap();
     assert!(hits.parse::<usize>().unwrap() > 0, "{warm}");
-    let built = report(&case, &["build", "main.word", "-o", "out.wasm"], true);
+    let built = report(&case, &["build", "main.word", "-o", "out.wasm"], true, true);
     for out in [&uncached, &warm, &built] {
         assert_eq!(
             out.matches(r#""path": ["main", "root", "leaf"]"#).count(),
@@ -123,7 +128,7 @@ fn main() -> i64 { ret mem.size_of::<Owned>(); }";
             &["verify", "main.word"][..],
             &["build", "main.word", "-o", "out.wasm"],
         ] {
-            let out = report(&case, args, trap);
+            let out = report(&case, args, trap, true);
             if trap {
                 assert!(out.contains(r#""drop Owned", "destroy""#), "{out}");
             }
@@ -145,11 +150,14 @@ fn main() -> i64 { let x = Owned { n: 1 }; ret 0; }";
 
 #[test]
 fn std_alloc_traps_belong_to_the_called_operation() {
-    let safe = verify(
+    let case = Scratch::new();
+    fs::write(
+        case.0.join("main.word"),
         "use std_alloc::*;
 fn main() -> i64 eff { mem } { let b = box_new(7); ret box_into(b); }",
-        false,
-    );
+    )
+    .unwrap();
+    let safe = report(&case, &["verify", "main.word", "--no-cache"], false, false);
     assert!(safe.contains("raw_mem"), "{safe}");
     let push = verify(
         "use std_alloc::*;
@@ -189,9 +197,9 @@ fn workspace_binary_uses_its_own_roots_and_library_keeps_all_declarations() {
             &format!("use util::*;\nfn main() -> i64 {{ {callee}(); ret 0; }}\n"),
         );
         for action in ["verify", "build"] {
-            report(&case, &["ws", action, ".", "--crate=app"], trap);
+            report(&case, &["ws", action, ".", "--crate=app"], trap, true);
         }
     }
-    report(&case, &["ws", "verify", ".", "--crate=util"], true);
-    report(&case, &["ws", "verify", "."], true);
+    report(&case, &["ws", "verify", ".", "--crate=util"], true, true);
+    report(&case, &["ws", "verify", "."], true, true);
 }

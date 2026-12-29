@@ -51,7 +51,7 @@ impl Diagnostic {
     pub fn classification(&self) -> &'static str {
         use DiagCause::*;
         match (self.cause, self.code) {
-            (SolverBudgetExceeded, _) | (_, "E_VERIFICATION_BUDGET") => "budget_exceeded",
+            (SolverBudgetExceeded, _) | (_, "E_VERIFY_BUDGET") => "budget_exceeded",
             (RealCounterexample | ContractCounterexample, _) => "counterexample",
             (InsufficientInvariant | UnsupportedTheory | UnconfirmedCounterexample, _)
             | (_, "E_PROOF_UNKNOWN" | "E_BOUNDS_UNPROVEN" | "E_MEM_BOUNDS_UNPROVEN") => {

@@ -600,7 +600,7 @@ fn loop_model_that_satisfies_the_condition_is_dropped() {
 }
 
 #[test]
-fn preservation_witness_uses_the_guarded_loop_header() {
+fn preservation_witness_replays_the_first_failing_edge() {
     for (invariant, update) in [
         ("acc == i", "acc = acc + 2;"),
         ("2 * acc == i * (i - 1)", "acc = acc + i + 1;"),
@@ -620,21 +620,10 @@ fn preservation_witness_uses_the_guarded_loop_header() {
             .iter()
             .find(|d| d.code == "E_LOOP_INV_PRESERVE")
             .unwrap();
-        assert_eq!(error.cause, DiagCause::InsufficientInvariant);
-        if invariant == "acc == i" {
-            assert!(error.counterexample.is_some(), "{error:?}");
-        }
-        if let Some(model) = &error.counterexample {
-            let (n, i, acc) = (model["n"], model["i"], model["acc"]);
-            assert!((1..=100).contains(&n) && (0..n).contains(&i), "{model:?}");
-            if invariant == "acc == i" {
-                assert_eq!(acc, i);
-            } else {
-                assert_eq!(2 * acc, i * (i - 1));
-            }
-        } else {
-            assert!(error.message.contains("unconfirmed"), "{error:?}");
-        }
+        assert_eq!(error.cause, DiagCause::RealCounterexample, "{error:?}");
+        let model = error.counterexample.as_ref().unwrap();
+        assert!((1..=100).contains(&model["n"]));
+        assert_eq!((model["i"], model["acc"]), (0, 0));
     }
 }
 
@@ -649,10 +638,9 @@ fn mutated_parameter_has_distinct_entry_and_loop_header_values() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     let d = &errors[0];
     assert_eq!(d.code, "E_LOOP_INV_PRESERVE");
-    assert_eq!(d.cause, DiagCause::InsufficientInvariant);
-    assert!(d.message.contains("unconfirmed"));
+    assert_eq!(d.cause, DiagCause::RealCounterexample);
     let w = d.counterexample.as_ref().unwrap();
-    assert_eq!(d.classification(), "solver_incomplete");
+    assert_eq!(d.classification(), "counterexample");
     assert_eq!((w["old(i)"], w["i"]), (41, 0));
 }
 
@@ -1178,4 +1166,95 @@ fn precision_wrapping_products_and_differences() {
         "E_POSTCOND_FAIL",
         |w| (w["a"] as i64).wrapping_mul(2) < w["a"] as i64,
     );
+}
+
+#[test]
+fn wave35_functional_extern() {
+    let square = r#"extern "C" fn sq_lt(n:i64) -> i64 req 0 <= n && n <= 100 ens ret == n * n && ret < 10000 eff { ffi };"#;
+    let half = r#"extern "C" fn half_exact(n:i64) -> i64 req 0 <= n && n <= 100 && n % 2 == 0 ens ret == n / 2 && ret + ret == n eff { ffi };"#;
+    for enabled in [false, true] {
+        let mut options = crate::ProofOptions::default();
+        if enabled {
+            options.enable_z3();
+        }
+        let check = |src| {
+            let program = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
+            Verifier::new(&program)
+                .with_options(&options)
+                .verify_uncached()
+                .diagnostics
+        };
+        let errors = check(square);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "E_EXTERN_ENS_UNSAT");
+        assert_eq!(
+            errors[0].counterexample,
+            Some(Witness::from([("n".into(), 100)]))
+        );
+        for src in [half, &square.replace("< 10000", "<= 10000")] {
+            let errors = check(src);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn wave35_concrete_loop() {
+    assert_real(
+        "fn f(n:i64) -> i64 req 0 <= n && n <= 10 ens ret == n {
+        let i = 0; let r = 0; while i < n { i += 1; r += 2; } ret r;
+    }",
+        "E_POSTCOND_FAIL",
+        |w| w["n"] == 1 && w["i"] == 1 && w["r"] == 2,
+    );
+}
+
+#[test]
+fn wave35_constant_after_ffi() {
+    assert_real(
+        r#"extern "C" fn acquire() -> i64 eff { ffi };
+        extern "C" fn changes(db:i64) -> i64 req db != 0 eff { ffi };
+        fn main() -> i64 eff { ffi } { let h = acquire(); ret changes(0); }"#,
+        "E_PRECOND_FAIL",
+        |w| w == &Witness::from([("db".into(), 0)]),
+    );
+}
+
+#[test]
+fn wave35_bounded_replay() {
+    let src = "fn f(n:i64)->i64 req n==0 ens ret==n {
+        let i=0; let t=0; while i<=4 { t=i; i+=1; } ret t;
+    }";
+    for last in [4, 7] {
+        assert_real(
+            &src.replace("<=4", &format!("<={last}")),
+            "E_POSTCOND_FAIL",
+            |w| w["i"] == last + 1 && w["t"] == last,
+        );
+    }
+    let errors = verify(&src.replace("<=4", "<=8"));
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == "E_POSTCOND_FAIL" && d.cause == DiagCause::InsufficientInvariant),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn wave35_array_witness_omits_abstract_locals() {
+    let src = "fn f(n:i64) req 0<=n && n<=5 {
+        let a:[i64;4]=[0;4]; let t=0; for i in 0..n { let k=a[i]; t=i; }
+    }";
+    let program = Parser::new(tokenize(src).unwrap()).parse_program().unwrap();
+    let lowered = word_mono::elaborate_program(&program).unwrap();
+    let errors = Verifier::new(&lowered).verify_uncached().diagnostics;
+    let error = errors
+        .iter()
+        .find(|d| d.code == "E_BOUNDS_UNPROVEN")
+        .unwrap();
+    assert_eq!(error.cause, DiagCause::RealCounterexample, "{error:?}");
+    let witness = error.counterexample.as_ref().unwrap();
+    assert_eq!((witness["n"], witness["i"]), (5, 4));
+    assert!(!witness.contains_key("t"), "{witness:?}");
 }

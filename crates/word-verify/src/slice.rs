@@ -611,7 +611,11 @@ impl<'a> UnitCx<'_, 'a> {
                     msg: &format!("`{}({}, {})` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
                     violated: Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
                     span,
-                    hint: &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                    hint: &if matches!(&args[1].kind, ExprKind::Var(_)) {
+                        format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source())
+                    } else {
+                        format!("guard `if {1} >= 0 && {1} < {0}.len`", args[0].to_source(), args[1].to_source())
+                    },
                 },
             ) {
                 st.eliminated_bounds_checks += 1;
@@ -770,7 +774,11 @@ impl<'a> UnitCx<'_, 'a> {
                     msg: &format!("`{}({}, {}, ...)` out of bounds (must prove `0 <= idx && idx < {}.len`)", callee, args[0].to_source(), args[1].to_source(), args[0].to_source()),
                     violated: Some(format!("0 <= {1} && {1} < {0}.len", args[0].to_source(), args[1].to_source())),
                     span,
-                    hint: &format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source()),
+                    hint: &if matches!(&args[1].kind, ExprKind::Var(_)) {
+                        format!("guard `if {1} >= 0 && {1} < {0}.len` or iterate with `for {1} in 0..{0}.len`", args[0].to_source(), args[1].to_source())
+                    } else {
+                        format!("guard `if {1} >= 0 && {1} < {0}.len`", args[0].to_source(), args[1].to_source())
+                    },
                 },
             ) {
                 st.eliminated_bounds_checks += 1;

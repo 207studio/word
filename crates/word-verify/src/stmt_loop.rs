@@ -1285,7 +1285,7 @@ impl<'a> UnitCx<'_, 'a> {
             if let Some(inv_form) =
                 self.contract_formula_in(inv, body_st, &mut loop_scope_st, &HashMap::new())
             {
-                self.check_obligation(
+                self.check_with_fallback(
                     f,
                     body_st,
                     &inv_form,
@@ -1299,6 +1299,8 @@ impl<'a> UnitCx<'_, 'a> {
                         span: &inv.span,
                         hint: "adjust loop body updates or strengthen `inv`",
                     },
+                    None,
+                    Some(crate::smt_bridge::WitnessBinding::Predicate(inv)),
                 );
             } else {
                 self.push_undecidable_once(f, inv);

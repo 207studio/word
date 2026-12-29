@@ -19,6 +19,7 @@ pub use closures::{
     check_closures, checked_closure_plan, checked_closure_plan_with_options,
     checked_closure_plan_with_policy, collect_closure_plan,
 };
+mod concrete;
 mod construct;
 mod consts;
 mod content;
@@ -154,6 +155,7 @@ pub(crate) struct Frozen<'a> {
     /// read-only `view`/`.rodata` slice payload (prevents mutability laundering via payload enums).
     fn_returns_ro_enum: BTreeMap<String, bool>,
     payload_bounds: BTreeMap<String, summary::PayloadBounds>,
+    capture_lengths: closures::lengths::Bounds,
     /// Conservative fixed-point summary: for each function and mutable struct param index,
     /// relative field paths that may be assigned a read-only `view`/`.rodata` slice.
     fn_writes_ro_to_param_fields: BTreeMap<String, BTreeMap<usize, BTreeSet<String>>>,
@@ -366,6 +368,7 @@ impl<'a> Verifier<'a> {
                 fn_returns_ro_struct_fields,
                 fn_returns_ro_enum,
                 payload_bounds,
+                capture_lengths: closures::lengths::collect(program, &view),
                 fn_writes_ro_to_param_fields,
                 view,
                 fn_frees_params,

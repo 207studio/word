@@ -61,6 +61,22 @@ impl UnitCx<'_, '_> {
     }
 }
 
+fn loop_fact_holds(st: &VerifyState, goal: &Formula) -> bool {
+    let known = |f: &Formula| {
+        st.path_conds
+            .iter()
+            .any(|fact| crate::prove::same_formula(fact, f))
+    };
+    if known(goal) {
+        return true;
+    }
+    let [.., first, second] = st.witness_guards.as_slice() else {
+        return false;
+    };
+    let opposite = |a: &Formula, b: &Formula| matches!(a, Formula::Not(inner) if crate::prove::same_formula(inner,b));
+    (opposite(first, second) || opposite(second, first)) && known(first) && known(second)
+}
+
 fn exact_range_witness(st: &VerifyState, goal: &Formula) -> bool {
     if st.active_loop_invs.is_empty() {
         return false;
@@ -137,6 +153,7 @@ state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
 pub(crate) enum WitnessBinding<'a> {
     Arguments(&'a crate::call_user::UserCall<'a>),
+    Predicate(&'a Expr),
     Operand(&'a str, &'a LinExpr),
 }
 
@@ -150,6 +167,7 @@ impl WitnessBinding<'_> {
             }
         };
         match self {
+            Self::Predicate(_) => {}
             Self::Arguments(call) => {
                 for (param, arg) in call.sig.params.iter().zip(call.cx.arg_lins) {
                     let Some(v) = arg.as_ref().and_then(value) else {
@@ -209,6 +227,19 @@ fn source_model(
                     || entry_copy(p)
                     || p.ownership == Ownership::Inout && crate::array_ssa::is_element(src_name))
         });
+        if !loop_model
+            && !entry
+            && (!st.active_loop_invs.is_empty() || !st.loop_entries.is_empty())
+            && !st.active_loop_invs.iter().any(|frame| {
+                frame.exact_counter.as_ref() == Some(src_name)
+                    || frame
+                        .return_step
+                        .as_ref()
+                        .is_some_and(|(counter, _)| counter == src_name)
+            })
+        {
+            continue;
+        }
         if loop_model && entry && src_name != ssa_name {
             let name = source_name(src_name);
             clean.remove(&name);
@@ -228,7 +259,7 @@ fn source_model(
     if let Some(binding) = binding {
         binding.project(&model, &mut clean);
     }
-    if clean.is_empty() {
+    if clean.is_empty() && st.active_loop_invs.is_empty() && st.loop_entries.is_empty() {
         model
     } else {
         clean
@@ -368,6 +399,26 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         None
+    }
+
+    pub(crate) fn confirm_entry(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        goal: &Formula,
+        model: &Model,
+    ) -> Option<Model> {
+        let (crate::DiagCause::RealCounterexample, Some(confirmed)) =
+            self.classify_model(f, st, goal, model)
+        else {
+            return None;
+        };
+        Some(
+            f.params
+                .iter()
+                .map(|p| (p.name.clone(), confirmed.get(&p.name).copied().unwrap_or(0)))
+                .collect(),
+        )
     }
 
     fn classify_model(
@@ -551,7 +602,9 @@ impl<'a> UnitCx<'_, 'a> {
             Err(ProveErr::Unknown(
                 "forced loop solver budget exhaustion".into(),
             ))
-        } else if !st.join_bounds.is_empty() && st.proved_by_join_bounds(goal) {
+        } else if !st.join_bounds.is_empty() && st.proved_by_join_bounds(goal)
+            || code == "E_LOOP_INV_BREAK" && loop_fact_holds(st, goal)
+        {
             Ok(())
         } else {
             match self.prove_at(&st.path_conds, goal, *span, code) {
@@ -572,13 +625,48 @@ impl<'a> UnitCx<'_, 'a> {
             }
             other => other,
         };
+        let concrete = match (&outcome, &binding) {
+            (Err(_), Some(args @ WitnessBinding::Arguments(_)))
+                if code == "E_PRECOND_FAIL"
+                    && st.witness_guards.is_empty()
+                    && st.active_loop_invs.is_empty()
+                    && st.loop_entries.is_empty()
+                    && goal.vars().is_empty()
+                    && goal.eval(&Model::new()) == Some(false) =>
+            {
+                let mut values = Model::new();
+                args.project(&Model::new(), &mut values);
+                (!values.is_empty()).then_some(values)
+            }
+            (Err(error), Some(WitnessBinding::Predicate(predicate)))
+                if !self.discovery.in_trial()
+                    && (!st.loop_entries.is_empty() || !st.active_loop_invs.is_empty()) =>
+            {
+                let empty = Model::new();
+                let proposal = match error {
+                    ProveErr::Counterexample(model) => model,
+                    ProveErr::Unknown(_) => &empty,
+                };
+                crate::concrete::replay(f, &self.entry_facts, proposal, span, code, predicate)
+            }
+            _ => None,
+        };
+        let outcome = if concrete.is_some() {
+            Err(ProveErr::Counterexample(Model::new()))
+        } else {
+            outcome
+        };
         match outcome {
             Ok(()) => {
                 st.proven_obligations += 1;
                 true
             }
             Err(ProveErr::Counterexample(raw_model)) => {
-                let (mut cause, mut model) = self.classify_model(f, st, goal, &raw_model);
+                let (mut cause, mut model) = if concrete.is_some() {
+                    (crate::DiagCause::RealCounterexample, Some(Model::new()))
+                } else {
+                    self.classify_model(f, st, goal, &raw_model)
+                };
                 if code == "E_PRECOND_FAIL"
                     && model.is_none()
                     && matches!(binding, Some(WitnessBinding::Arguments(_)))
@@ -611,15 +699,20 @@ impl<'a> UnitCx<'_, 'a> {
                 if site.is_some_and(|at| self.defer_check(at, span)) {
                     return false;
                 }
-                let clean_ce = model.map(|m| {
-                    source_model(
-                        f,
-                        st,
-                        m,
-                        binding,
-                        cause == crate::DiagCause::InsufficientInvariant,
-                        |p| code == "E_POSTCOND_FAIL" && self.copies_aggregate(p.ownership, &p.ty),
-                    )
+                let clean_ce = concrete.or_else(|| {
+                    model.map(|m| {
+                        source_model(
+                            f,
+                            st,
+                            m,
+                            binding,
+                            cause == crate::DiagCause::InsufficientInvariant,
+                            |p| {
+                                code == "E_POSTCOND_FAIL"
+                                    && self.copies_aggregate(p.ownership, &p.ty)
+                            },
+                        )
+                    })
                 });
                 let (message, hint) = match cause {
                     crate::DiagCause::InsufficientInvariant if clean_ce.is_none() => (
@@ -674,6 +767,16 @@ impl<'a> UnitCx<'_, 'a> {
             }
             Err(ProveErr::Unknown(_)) if site.is_some_and(|at| self.defer_check(at, span)) => false,
             Err(ProveErr::Unknown(reason)) => {
+                if code == "E_POSTCOND_FAIL"
+                    && self.nonlinear_goal(st, goal)
+                    && self.diagnostics.iter().any(|d| {
+                        d.code == "E_PROOF_UNKNOWN"
+                            && d.span == *span
+                            && d.violated_contract == violated
+                    })
+                {
+                    return false;
+                }
                 let reason = if reason.contains("dead-branch limit") {
                     "this branch has too many facts to track. Split the function or add an explicit invariant".to_owned()
                 } else {

@@ -7,7 +7,7 @@ See the [standard library and syntax cheatsheet](STD_CHEATSHEET.md) for signatur
 ```text
 wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
 wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-cache]
-wordc test <file>
+wordc test <file> [--solver=z3] [--runtime-checks]
 wordc run <file>
 wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
@@ -23,6 +23,7 @@ wordc ws audit <dir> --format=agent
 5. For a `Word.toml` workspace, verify members, build the selected crate and audit capability budgets.
 
 Use `--std=std/word-std` from the repository root for std imports. Keep it on run, fix and build.
+With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
 `wordc fix` uses the proof cache by default. Budget expiry (default 12 seconds) gives `unresolved`,
 exit 1 and no source change. A `planned` preview also exits 1. Check the status before retrying.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
@@ -31,13 +32,14 @@ exit 1 and no source change. A `planned` preview also exits 1. Check the status 
 
 - Declare `fn id(x: i64) -> i64 { ret x; }`. Omit the result for unit. Use braces for bodies.
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`.
-- Scalars include signed `i64`, unsigned `u64`, `bool` (`true`, `false`) and `f64` (`1.5`).
+- Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. `.Value(x) if x > 0 => x` binds a payload and tests a guard.
   Cover guard failure too. Use `_` for fallback. A bare in-scope local matches by value equality.
   Choose a fresh name for a binding. End a returned match expression with `};`.
 - Write `|x| expr` where a callable bound supplies the type, or `|x: i64| x` for a local.
+  Use `move |x: i64| x +% offset` for capture by value. This copies scalars and moves owned non-Copy values.
 - `for i in 0..n` excludes n. `for (k, v) in map` borrows key/value pairs from a HashMap.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
 - With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type.
@@ -69,6 +71,7 @@ exit 1 and no source change. A `planned` preview also exits 1. Check the status 
   Read Copy elements by index. Borrow move-only elements with `let label = ys.at(0);`.
   Finish using the borrow before `ys.set(0, f"new");`. Prove each index in bounds.
 - Define `drop T(self)` for automatic cleanup. Include cleanup effects in the enclosing function.
+- With `use std_alloc::*;` and `eff { mem }`, `box_new(x)` creates a `Box<T>` and `box_into(b)` consumes it.
 
 ## 4. Contracts and termination
 
@@ -76,7 +79,8 @@ exit 1 and no source change. A `planned` preview also exits 1. Check the status 
   Each `ens` must hold on every return. In it, `ret` denotes the result and `old(n)` the entry value.
 - `i64{0..n}` requires 0 ≤ value < n. Use `0..=n` to include n. Parameter bounds use entry values.
 - `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
-- Put `inv` after the loop condition. Prove it initially and after each iteration.
+- Range `for` loops infer index bounds. Simple counting `while` loops can infer bounds and progress.
+  Add `inv` after the range or condition for other facts. Prove it initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
 - Define pure helpers with `ghost fn valid(x: i64) -> bool { ret x >= 0; }` or pure single-expression
@@ -93,14 +97,13 @@ OS services, synchronization and threads. These permissions alone add no trust a
 
 Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
-Read the top-level agent JSON even after success.
 
 - `stack_bound` flags recursion whose stack use may be unbounded (also surfaced as `W_STACK_BOUND` in
   `warnings[]`). A termination measure alone gives no machine stack guarantee. Use
   `wordc run --interp --call-depth=N <file>` to adjust the interpreter recursion limit (default 512),
   and `--steps=N` to cap interpreter steps.
-- `user_trust_assumptions` lists markers attributed to application code.
-- `std_trust_assumptions` lists markers attributed to the standard library. Both lists can overlap.
+- `user_trust_assumptions` includes `rt.trap` even in uncalled user functions.
+- `std_trust_assumptions` lists library markers. For binaries it includes only reachable std `rt.trap` calls.
 - `trust_assumptions` combines assumptions. A safe collection call can rely on std raw memory.
 - `ffi_calls` records foreign call sites with caller, callee, symbol, file, line and column (`col`).
   Unused declarations produce no call site. Check each symbol against the linked implementation.

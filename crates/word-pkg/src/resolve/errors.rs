@@ -33,6 +33,8 @@ pub(super) fn syntax_error(
         } else {
             "check lexical syntax at the reported line and column"
         }
+    } else if raw.contains("E_NON_EXHAUSTIVE_MATCH:") {
+        word_parse::ParseIssue::MATCH_HINT
     } else if raw.contains("unknown type") {
         "declare the type locally, import it via `use crate_name::Type;`, or qualify it as `crate_name::Type`"
     } else if raw.contains("duplicate enum") {

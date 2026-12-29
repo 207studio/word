@@ -863,3 +863,18 @@ fn precision_slice_argument() {
         fn test() { let a:[i64;4] = [1,2,3,4]; check(slice.from_array(a,0,4)); }",
     );
 }
+
+#[test]
+fn wave35_quantified_diagnostic() {
+    let errors = diagnostics(
+        "fn check(view xs:Slice<i64>, n:i64) -> i64 req 0 <= n && n <= xs.len
+        ens forall j in 0..n => xs[j] == j * j { if n > 5 { ret 1; } ret 2; }",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0]
+            .hint()
+            .contains("retry with `--solver=z3` for nonlinear arithmetic"),
+        "{errors:?}"
+    );
+}

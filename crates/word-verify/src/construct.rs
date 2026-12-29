@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use word_ast::ast::*;
 use word_ir::layout::join_element_types;
-use word_smt::LinExpr;
+use word_smt::{Formula, LinExpr};
 
 pub(crate) struct VariantExpr<'a> {
     pub(crate) enum_name: &'a str,
@@ -175,6 +175,15 @@ impl<'a> UnitCx<'_, 'a> {
                     };
                     let aggregate = if self.record_type(&resolved) {
                         self.record_payload(st, pexpr, &pinfo, &resolved)
+                    } else if matches!(resolved, Type::Slice(_)) {
+                        pinfo.slice_len.clone().map(|len| {
+                            let token = self.opaque_value();
+                            st.path_conds.push(Formula::eq(
+                                self.select("$slice_length", token.clone()),
+                                len,
+                            ));
+                            token
+                        })
                     } else if let Type::Array(_, n) = &resolved {
                         crate::summary::field_path(pexpr)
                             .and_then(|path| self.array_snapshot(st, &path))

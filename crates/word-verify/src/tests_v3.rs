@@ -165,8 +165,9 @@ fn unsigned_range_facts_are_available() {
 #[test]
 fn call_results_loops_and_match_bindings_keep_width_bounds() {
     ok("fn g() -> u16 { ret 1 } fn f() -> u32 { let x: u32 = g(); ret x + x }");
+    ok("fn g() -> u16 { ret 1 } fn f() -> u16 { let x = g(); ret x + x }");
     rejects(
-        "fn g() -> u16 { ret 1 } fn f() -> u16 { let x = g(); ret x + x }",
+        "fn g() -> u16 { ret 65535 } fn f() -> u16 { let x = g(); ret x + x }",
         "E_INT_OVERFLOW",
     );
     ok("enum E { A(u16), B } fn f(e: E) -> i64 ens ret <= 65535 { match e { E::A(v) => { ret v } E::B => { ret 0 } } }");
