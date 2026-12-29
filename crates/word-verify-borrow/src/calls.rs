@@ -188,13 +188,14 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         }
         if let Some(callee_out) = known {
+            let site = self.expr_site(e);
             let sites: BTreeSet<usize> = callee_out
                 .rets
                 .values()
                 .chain(callee_out.exits.values())
                 .flat_map(BTreeMap::keys)
                 .filter_map(|o| match o {
-                    Outside::Fresh(n) => self.ids.known(&Source::Site(e.span, n + 1)),
+                    Outside::Fresh(n) => self.ids.known(&Source::Site(e.span, site, n + 1)),
                     _ => None,
                 })
                 .collect();
@@ -204,7 +205,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 .map(|(_, v)| v.clone())
                 .collect();
             for ((i, path), slot) in &callee_out.exits {
-                exits.push((*i, path.clone(), self.import(slot, &before, e.span)));
+                exits.push((*i, path.clone(), self.import(slot, &before, e.span, site)));
             }
             for ((i, path, key), slot) in &callee_out.cells {
                 if let Some(v) = before.get(*i) {
@@ -212,7 +213,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                         .project(&v.prov, path, v.sweep)
                         .remove("")
                         .unwrap_or_default();
-                    let got = self.import(slot, &before, e.span);
+                    let got = self.import(slot, &before, e.span, site);
                     cells.extend(
                         holders
                             .into_keys()
@@ -222,12 +223,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
             }
             for ((fresh_id, key), slot) in &callee_out.fresh_cells {
-                let holder = self.ids.id(Source::Site(e.span, *fresh_id + 1));
-                let got = self.import(slot, &before, e.span);
+                let holder = self.ids.id(Source::Site(e.span, site, *fresh_id + 1));
+                let got = self.import(slot, &before, e.span, site);
                 cells.push((holder, key.clone(), got));
             }
             for (path, slot) in &callee_out.rets {
-                let got = self.import(slot, &before, e.span);
+                let got = self.import(slot, &before, e.span, site);
                 embed(&mut ret, path, &got);
             }
             self.apply_kills(
@@ -434,8 +435,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             };
             self.st.push("", v);
         }
-        let allocation = matches!(callee, "mem.alloc" | "mem.try_alloc" | "mem.realloc")
-            .then(|| self.fresh(e.span, 0));
+        let allocation =
+            matches!(callee, "mem.alloc" | "mem.try_alloc" | "mem.realloc").then(|| {
+                let site = self.expr_site(e);
+                self.fresh(e.span, site, 0)
+            });
         let vals: Vec<Rc<Val>> = self
             .st
             .vars

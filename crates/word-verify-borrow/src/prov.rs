@@ -19,7 +19,7 @@ const KILL_LIMIT: usize = 64;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Zero,
-    Site(Span, u32),
+    Site(Span, u32, u32),
     Entry(usize),
     Field(Origin, String),
 }

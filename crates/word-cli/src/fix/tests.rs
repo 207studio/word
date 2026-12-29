@@ -400,11 +400,16 @@ fn replay_accepts_only_the_diagnosed_effect_on_its_owner() {
     let src = "fn f() { io.println(1) } fn g() {}";
     fs::write(&path, src).unwrap();
     let args = [path.display().to_string()];
-    let req = options(&args).unwrap().req;
-    let snapshot = Snapshot::read(&req).unwrap();
-    let review = |text: &str| replay::verify(&req, &snapshot, text, None, Some(src)).unwrap();
+    let opts = options(&args).unwrap();
+    let snapshot = Snapshot::read(&opts.req).unwrap();
+    let review = |text: &str| review_text(&opts, &snapshot, text, None, Some(src)).unwrap();
     let old = review(src);
     let repaired = src.replace("f() {", "f() eff { io } {");
+    assert!(
+        replay::verify(&opts.req, &snapshot, &repaired, None, Some(src))
+            .unwrap()
+            .weakened()
+    );
     assert!(review(&repaired).reduces(&old));
     for change in [
         repaired.replace("{ io }", "{ io, mem }"),

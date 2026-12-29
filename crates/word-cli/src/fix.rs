@@ -14,22 +14,25 @@ use snapshot::Snapshot;
 use std::io;
 use std::path::Path;
 
-pub const USAGE: &str = "<file.word> [--check] [--spec-lock=<baseline.word>] [--format=agent|human] [--target=<t>] [--std=DIR]";
+pub const USAGE: &str = "<file.word> [--check] [--spec-lock=<baseline.word> [--allow-safe-effects]] [--format=agent|human] [--target=<t>] [--std=DIR]";
 
 struct Options<'a> {
     req: single::Request<'a>,
     check: bool,
+    allow_safe_effects: bool,
 }
 
 fn options(args: &[String]) -> Option<Options<'_>> {
     let mut file = None;
     let mut check = false;
+    let mut allow_safe_effects = false;
     let mut target = None;
     let mut std_dir = None;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "--check" => check = true,
+            "--allow-safe-effects" if !allow_safe_effects => allow_safe_effects = true,
             "--format=human" | "--format=agent" | "--json" => (),
             "--format" if matches!(args.next()?, "human" | "agent") => (),
             "--target" if target.is_none() => target = Some(args.next()?),
@@ -59,6 +62,7 @@ fn options(args: &[String]) -> Option<Options<'_>> {
             artifact: crate::pipeline::ArtifactKind::CheckOnly,
         },
         check,
+        allow_safe_effects,
     })
 }
 
@@ -91,7 +95,7 @@ pub fn command(args: &[String]) -> i32 {
             )
         }
     };
-    let Some(opts) = options(&args) else {
+    let Some(opts) = options(&args).filter(|o| !o.allow_safe_effects || lock.is_some()) else {
         return report_error(
             agent,
             2,
@@ -158,11 +162,52 @@ fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
     exit
 }
 
+fn review_text(
+    opts: &Options,
+    snapshot: &Snapshot,
+    text: &str,
+    lock: Option<&Path>,
+    previous: Option<&str>,
+) -> io::Result<Review> {
+    let req = &opts.req;
+    let allow_safe_effects = match lock {
+        Some(_) => opts.allow_safe_effects,
+        None => previous.is_some(),
+    };
+    if !allow_safe_effects {
+        return replay::verify(req, snapshot, text, lock, previous);
+    }
+    let Ok(program) = spec_lock::parse(text) else {
+        return replay::verify(req, snapshot, text, lock, previous);
+    };
+    let issues = spec_lock::check_repair(lock, previous, &program, req.file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if issues.is_empty() {
+        return replay::verify(req, snapshot, text, None, None);
+    }
+    let mut review = Review::default();
+    review.exit = 1;
+    review.problems = issues
+        .into_iter()
+        .map(|d| replay::Problem {
+            json: crate::json::diag_to_json(&d),
+            code: d.code.into(),
+            function: d.function,
+            file: d.file,
+            line: d.line,
+            col: d.col,
+            message: d.message,
+            edits: d.edits,
+        })
+        .collect();
+    Ok(review)
+}
+
 fn run(opts: &Options, agent: bool, lock: Option<&Path>) -> io::Result<i32> {
     let req = &opts.req;
     let snapshot = Snapshot::read(req)?;
     let mut text = snapshot.text.clone();
-    let mut original = replay::verify(req, &snapshot, &text, lock, None)?;
+    let mut original = review_text(opts, &snapshot, &text, lock, None)?;
     if original.weakened() {
         return Ok(report(agent, "rejected", 1, &original));
     }
@@ -182,8 +227,8 @@ fn run(opts: &Options, agent: bool, lock: Option<&Path>) -> io::Result<i32> {
             break;
         };
         let verify = || {
-            replay::verify(
-                req,
+            review_text(
+                opts,
                 &snapshot,
                 &candidate,
                 lock,

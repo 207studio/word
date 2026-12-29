@@ -507,6 +507,7 @@ impl Verifier<'_> {
         } else {
             cx.verify_iface_decls_and_bounds(filter);
             cx.verify_iface_impls_inner(filter, modular);
+            cx.verify_extern_contracts(filter);
             selection.select(&mut cx)
         };
         let mut names = Vec::new();

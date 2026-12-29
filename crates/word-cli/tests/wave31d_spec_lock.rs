@@ -129,22 +129,25 @@ fn strengthening_and_refactoring_are_clean() {
 
 fn repair(baseline: &str, original: &str, code: &str, expected: &str) {
     let case = Case::new(baseline, original);
-    let plan = case.run(
-        &[
-            "fix",
-            "candidate.word",
-            "--check",
-            "--spec-lock=baseline.word",
-        ],
-        1,
-    );
+    let mut args = vec!["fix", "candidate.word", "--spec-lock=baseline.word"];
+    if code == "E_EFFECT_DENIED" {
+        assert!(case.locked(1).contains("E_SPEC_WEAKENED"));
+        args.push("--check");
+        assert!(case.run(&args, 1).contains("E_SPEC_WEAKENED"));
+        assert_eq!(case.text(), original);
+        args.pop();
+        args.push("--allow-safe-effects");
+    }
+    args.push("--check");
+    let plan = case.run(&args, 1);
+    args.pop();
     for value in ["planned", "certain", code] {
         assert!(plan.contains(value), "{original}: {plan}");
     }
     assert_eq!(case.text(), original);
-    assert!(case.locked(0).contains("fixed"));
+    assert!(case.run(&args, 0).contains("fixed"));
     assert_eq!(case.text(), expected);
-    assert!(case.locked(0).contains("clean"));
+    assert!(case.run(&args, 0).contains("clean"));
     case.run(&["verify", "candidate.word", "--no-cache"], 0);
 }
 

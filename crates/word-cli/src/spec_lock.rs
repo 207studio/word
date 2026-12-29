@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use word_ast::{ast, Expr, ExprKind, Span, Stmt, StmtKind};
 use word_verify::{DiagCause, Diagnostic};
@@ -33,10 +33,36 @@ pub fn check_spec_lock(
     candidate_program: &ast::Program,
     candidate_file: &str,
 ) -> Result<Vec<Diagnostic>, String> {
+    Ok(compare(
+        &read_baseline(baseline_path)?,
+        candidate_program,
+        candidate_file,
+        false,
+    ))
+}
+
+fn read_baseline(baseline_path: &Path) -> Result<ast::Program, String> {
     let baseline = std::fs::read_to_string(baseline_path)
         .map_err(|e| format!("{}: {e}", baseline_path.display()))?;
-    let program = parse(&baseline).map_err(|e| format!("{}: {e}", baseline_path.display()))?;
-    Ok(compare(&program, candidate_program, candidate_file))
+    parse(&baseline).map_err(|e| format!("{}: {e}", baseline_path.display()))
+}
+
+pub(super) fn check_repair(
+    lock: Option<&Path>,
+    previous: Option<&str>,
+    candidate: &ast::Program,
+    file: &str,
+) -> Result<Vec<Diagnostic>, String> {
+    if let Some(path) = lock {
+        let issues = compare(&read_baseline(path)?, candidate, file, true);
+        if !issues.is_empty() {
+            return Ok(issues);
+        }
+    }
+    if let Some(before) = previous {
+        return Ok(compare(&parse(before)?, candidate, file, true));
+    }
+    Ok(Vec::new())
 }
 
 pub fn check_spec_lock_sources(
@@ -48,22 +74,80 @@ pub fn check_spec_lock_sources(
         &parse(baseline_src)?,
         &parse(candidate_src)?,
         candidate_file,
+        false,
     ))
 }
 
-fn callable_types(f: &ast::FnDecl) -> Vec<ast::CallableBound> {
-    f.type_bounds
-        .iter()
-        .flat_map(|(_, bounds)| bounds.iter().filter_map(ast::Bound::callable))
-        .map(|bound| ast::CallableBound {
-            span: Span::new(1, 1),
-            ..bound.clone()
+fn source(expr: &Option<Expr>) -> Option<String> {
+    expr.as_ref().map(Expr::to_source)
+}
+
+fn clause_set(exprs: &[Expr]) -> BTreeSet<String> {
+    exprs.iter().map(Expr::to_source).collect()
+}
+
+fn same_effects(old: &[String], new: &[String]) -> bool {
+    old.iter().collect::<BTreeSet<_>>() == new.iter().collect()
+}
+
+fn same_params(old: &[ast::Param], new: &[ast::Param]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.name == b.name
+                && a.ownership == b.ownership
+                && a.ty == b.ty
+                && source(&a.refinement) == source(&b.refinement)
         })
-        .collect()
+}
+
+fn bounds(f: &ast::FnDecl) -> Vec<(String, Vec<ast::Bound>)> {
+    let mut bounds = f.type_bounds.clone();
+    for (_, group) in &mut bounds {
+        for bound in group {
+            match bound {
+                ast::Bound::Interface(b) => b.span = Span::new(1, 1),
+                ast::Bound::Callable(b) => b.span = Span::new(1, 1),
+            }
+        }
+    }
+    bounds
+}
+
+fn body_source(f: &ast::FnDecl) -> String {
+    ast::ClosureExpr {
+        lexical_path: Vec::new(),
+        move_kw: false,
+        params: Vec::new(),
+        result_hint: None,
+        body: ast::ClosureBody::Block(f.body.clone()),
+        origin: f.span,
+    }
+    .to_source()
+}
+
+fn same_method(a: &ast::IfaceMethodDecl, b: &ast::IfaceMethodDecl) -> bool {
+    a.name == b.name
+        && same_params(&a.params, &b.params)
+        && a.ret_ty == b.ret_ty
+        && a.ret_ownership == b.ret_ownership
+        && source(&a.ret_refinement) == source(&b.ret_refinement)
+        && clause_set(&a.requires) == clause_set(&b.requires)
+        && clause_set(&a.ensures) == clause_set(&b.ensures)
+        && source(&a.decreases) == source(&b.decreases)
+        && same_effects(&a.effects, &b.effects)
+}
+
+fn same_model(a: &ast::ModelField, b: &ast::ModelField) -> bool {
+    a.name == b.name
+        && a.ty == b.ty
+        && a.is_key == b.is_key
+        && a.is_ghost == b.is_ghost
+        && a.expr.to_source() == b.expr.to_source()
 }
 
 struct Guard<'a> {
     file: &'a str,
+    allow_safe_effects: bool,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -106,31 +190,110 @@ impl Guard<'_> {
         }
     }
 
+    fn declarations<'a, T>(
+        &mut self,
+        kind: &str,
+        old: &[T],
+        new: &'a [T],
+        identify: fn(&T) -> (&str, Span),
+        mut compare: impl FnMut(&mut Self, &T, &T),
+    ) -> BTreeMap<&'a str, &'a T> {
+        let mut remaining = BTreeMap::new();
+        for item in new {
+            let (name, span) = identify(item);
+            if remaining.insert(name, item).is_some() {
+                self.reject(name, span, format!("duplicate {kind}"));
+            }
+        }
+        for item in old {
+            let (name, _) = identify(item);
+            if let Some(next) = remaining.remove(name) {
+                compare(self, item, next);
+            } else {
+                self.reject(name, Span::new(1, 1), format!("missing baseline {kind}"));
+            }
+        }
+        remaining
+    }
+
+    fn structure(&mut self, program: &ast::Program, a: &ast::StructDecl, b: &ast::StructDecl) {
+        if a.is_opaque != b.is_opaque
+            || a.is_pub != b.is_pub
+            || a.type_params != b.type_params
+            || a.fields != b.fields
+            || a.view_fields != b.view_fields
+            || !a
+                .field_ranges
+                .iter()
+                .map(source)
+                .eq(b.field_ranges.iter().map(source))
+            || !a
+                .defaults
+                .iter()
+                .map(source)
+                .eq(b.defaults.iter().map(source))
+            || a.models.len() != b.models.len()
+            || !a
+                .models
+                .iter()
+                .zip(&b.models)
+                .all(|(x, y)| same_model(x, y))
+        {
+            self.reject(&b.name, b.span, "changed struct definition".into());
+            return;
+        }
+        let actual: BTreeSet<_> = flatten_conjuncts(&b.invariants)
+            .into_iter()
+            .map(Expr::to_source)
+            .collect();
+        for goal in flatten_conjuncts(&a.invariants) {
+            let text = goal.to_source();
+            if !actual.contains(&text) && !implies_invariant(program, b, goal) {
+                self.reject(&b.name, b.span, format!("removed struct `inv {text}`"));
+            }
+        }
+    }
+
+    fn effects(&mut self, f: &ast::FnDecl, ceiling: &[String]) {
+        for effect in &f.effects {
+            if !(ceiling.contains(effect)
+                || self.allow_safe_effects && super::plan::safe_effect(effect))
+            {
+                self.reject(&f.name, f.span, format!("added effect `{effect}`"));
+            }
+        }
+    }
+
     fn function(&mut self, old_prog: &ast::Program, old: &ast::FnDecl, new: &ast::FnDecl) {
         let name = &new.name;
-        let signature = |p: &ast::Param| {
-            (
-                p.ownership,
-                p.ty.clone(),
-                p.refinement.as_ref().map(Expr::to_source),
-            )
-        };
-        if !old
-            .params
-            .iter()
-            .map(signature)
-            .eq(new.params.iter().map(signature))
+        if !same_params(&old.params, &new.params)
             || old.type_params != new.type_params
-            || callable_types(old) != callable_types(new)
+            || bounds(old) != bounds(new)
             || old.ret_ty != new.ret_ty
             || old.ret_ownership != new.ret_ownership
-            || old.ret_refinement.as_ref().map(Expr::to_source)
-                != new.ret_refinement.as_ref().map(Expr::to_source)
+            || source(&old.ret_refinement) != source(&new.ret_refinement)
             || old.is_lemma != new.is_lemma
             || old.is_ghost != new.is_ghost
+            || old.is_extern_c != new.is_extern_c
+            || old.is_pub != new.is_pub
         {
             self.reject(name, new.span, "changed function signature".into());
+            return;
         }
+        if old.is_proof() || old.is_extern_c {
+            if clause_set(&old.requires) != clause_set(&new.requires)
+                || clause_set(&old.ensures) != clause_set(&new.ensures)
+                || source(&old.decreases) != source(&new.decreases)
+                || !same_effects(&old.effects, &new.effects)
+            {
+                self.reject(name, new.span, "changed locked function contract".into());
+            }
+            if old.is_proof() && body_source(old) != body_source(new) {
+                self.reject(name, new.span, "changed proof body".into());
+            }
+            return;
+        }
+        self.effects(new, &old.effects);
         let mut actual_ens: Vec<_> = flatten_conjuncts(&new.ensures)
             .into_iter()
             .map(Expr::to_source)
@@ -366,6 +529,49 @@ fn proves_implication(
             requires.push(r);
         }
     }
+    verify_implication(old_prog, params, ret_ty, body, requires, goal)
+}
+
+fn implies_invariant(program: &ast::Program, item: &ast::StructDecl, goal: &Expr) -> bool {
+    if item.invariants.is_empty()
+        || !item.type_params.is_empty()
+        || rewrite_ret(goal, None).is_none()
+    {
+        return false;
+    }
+    let params = item
+        .fields
+        .iter()
+        .map(|(name, ty)| ast::Param {
+            name: name.clone(),
+            ownership: if ty.is_numeric() || *ty == ast::Type::Bool {
+                ast::Ownership::Copy
+            } else {
+                ast::Ownership::View
+            },
+            ty: ty.clone(),
+            refinement: None,
+            span: item.span,
+        })
+        .collect();
+    verify_implication(
+        program,
+        params,
+        ast::Type::Unit,
+        Vec::new(),
+        item.invariants.clone(),
+        goal,
+    )
+}
+
+fn verify_implication(
+    old_prog: &ast::Program,
+    params: Vec<ast::Param>,
+    ret_ty: ast::Type,
+    body: Vec<Stmt>,
+    requires: Vec<Expr>,
+    goal: &Expr,
+) -> bool {
     let check_fn = ast::FnDecl {
         is_pub: false,
         is_extern_c: false,
@@ -387,7 +593,7 @@ fn proves_implication(
         mono_origin: None,
         method_of: None,
         method_name: None,
-        span,
+        span: goal.span,
     };
     let synth = ast::Program {
         consts: old_prog.consts.clone(),
@@ -527,11 +733,6 @@ fn sites(program: &ast::Program) -> BTreeMap<String, Sites<'_>> {
         s.effects(&d.effects, d.span);
         s.body(&d.body);
     }
-    for f in &program.extern_fns {
-        let s = result.entry(format!("extern {}", f.name)).or_default();
-        s.marker("ffi", f.span);
-        s.effects(&f.effects, f.span);
-    }
     for i in &program.ifaces {
         for m in &i.methods {
             let s = result
@@ -560,17 +761,111 @@ fn sites(program: &ast::Program) -> BTreeMap<String, Sites<'_>> {
     result
 }
 
-fn compare(old: &ast::Program, new: &ast::Program, file: &str) -> Vec<Diagnostic> {
+fn compare(
+    old: &ast::Program,
+    new: &ast::Program,
+    file: &str,
+    allow_safe_effects: bool,
+) -> Vec<Diagnostic> {
     let mut guard = Guard {
         file,
+        allow_safe_effects,
         diagnostics: Vec::new(),
     };
-    let functions: BTreeMap<_, _> = new.functions.iter().map(|f| (&f.name, f)).collect();
-    for f in &old.functions {
-        if let Some(next) = functions.get(&f.name) {
-            guard.function(old, f, next);
+    guard.declarations(
+        "const",
+        &old.consts,
+        &new.consts,
+        |c| (&c.name, c.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub || a.ty != b.ty || a.value.to_source() != b.value.to_source() {
+                g.reject(&b.name, b.span, "changed constant definition".into());
+            }
+        },
+    );
+    guard.declarations(
+        "type alias",
+        &old.type_aliases,
+        &new.type_aliases,
+        |t| (&t.name, t.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub
+                || a.base != b.base
+                || source(&a.refinement) != source(&b.refinement)
+            {
+                g.reject(&b.name, b.span, "changed type alias".into());
+            }
+        },
+    );
+    guard.declarations(
+        "struct",
+        &old.structs,
+        &new.structs,
+        |s| (&s.name, s.span),
+        |g, a, b| g.structure(old, a, b),
+    );
+    guard.declarations(
+        "enum",
+        &old.enums,
+        &new.enums,
+        |e| (&e.name, e.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub || a.type_params != b.type_params || a.variants != b.variants {
+                g.reject(&b.name, b.span, "changed enum definition".into());
+            }
+        },
+    );
+    guard.declarations(
+        "iface",
+        &old.ifaces,
+        &new.ifaces,
+        |i| (&i.name, i.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub
+                || a.type_params != b.type_params
+                || a.methods.len() != b.methods.len()
+                || !a
+                    .methods
+                    .iter()
+                    .zip(&b.methods)
+                    .all(|(x, y)| same_method(x, y))
+            {
+                g.reject(&b.name, b.span, "changed interface definition".into());
+            }
+        },
+    );
+    let externs = guard.declarations(
+        "extern function",
+        &old.extern_fns,
+        &new.extern_fns,
+        |f| (&f.name, f.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub
+                || !same_params(&a.params, &b.params)
+                || a.ret_ty != b.ret_ty
+                || clause_set(&a.requires) != clause_set(&b.requires)
+                || clause_set(&a.ensures) != clause_set(&b.ensures)
+                || !same_effects(&a.effects, &b.effects)
+            {
+                g.reject(&b.name, b.span, "changed extern declaration".into());
+            }
+        },
+    );
+    for f in externs.values() {
+        guard.reject(&f.name, f.span, "added extern declaration".into());
+    }
+    let added = guard.declarations(
+        "function",
+        &old.functions,
+        &new.functions,
+        |f| (&f.name, f.span),
+        |g, a, b| g.function(old, a, b),
+    );
+    for f in added.values() {
+        if f.is_extern_c {
+            guard.reject(&f.name, f.span, "added extern function".into());
         } else {
-            guard.reject(&f.name, Span::new(1, 1), "missing baseline function".into());
+            guard.effects(f, &[]);
         }
     }
     let old = sites(old);

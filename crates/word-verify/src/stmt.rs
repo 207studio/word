@@ -291,6 +291,165 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn verify_extern_contracts(&mut self, filter: &str) {
+        let externs = self.items.externs.clone();
+        for ext in &externs {
+            let f = ext.as_ref();
+            if !filter.is_empty() && !f.crate_name.is_empty() && f.crate_name != filter {
+                continue;
+            }
+            let has_reqs =
+                !f.requires.is_empty() || f.params.iter().any(|p| p.refinement.is_some());
+            if !has_reqs && f.ensures.is_empty() {
+                continue;
+            }
+            let mut st = VerifyState::new();
+            for p in &f.params {
+                let p_ty = p.ty.clone();
+                st.var_types.insert(p.name.clone(), p_ty.clone());
+                st.var_ownership.insert(p.name.clone(), p.ownership);
+                st.bind_ssa(p.name.clone(), p.name.clone());
+                match &p_ty {
+                    t if t.is_integer() => self.assume_range_for_ssa_key(&mut st, &p.name, &p.name),
+                    Type::Bool => st.assume_bool_range(&p.name),
+                    Type::Slice(_) => {
+                        let key = crate::quantified::cells(&p.name);
+                        st.bind_ssa(key.clone(), key);
+                        let len_key = format!("{}.len", p.name);
+                        st.bind_ssa(len_key.clone(), len_key.clone());
+                        st.slice_len_keys.insert(len_key.clone());
+                        st.path_conds
+                            .push(Formula::ge(LinExpr::var(&len_key), LinExpr::constant(0)));
+                        st.path_conds.push(Formula::le(
+                            LinExpr::var(&len_key),
+                            LinExpr::constant(i64::MAX as i128),
+                        ));
+                    }
+                    Type::Array(..) => self.track_array_param(&mut st, &p.name, &p_ty),
+                    Type::Enum(ename) => self.assume_enum_range(&mut st, &p.name, ename),
+                    Type::Struct(sname) => {
+                        self.register_struct_fields_ssa(&mut st, &p.name, sname, 0);
+                    }
+                    Type::Generic { name: sname, args } if self.structs.contains_key(sname) => {
+                        self.register_struct_fields_ssa_generic(&mut st, &p.name, sname, args, 0);
+                    }
+                    _ => {}
+                }
+            }
+            self.enter_param_ranges(f, &mut st);
+            for p in &f.params {
+                for ref_expr in p
+                    .refinement
+                    .iter()
+                    .flat_map(word_verify_contracts::free_predicates)
+                {
+                    let mut subst = HashMap::new();
+                    subst.insert("v".to_string(), LinExpr::var(&p.name));
+                    subst.insert(p.name.clone(), LinExpr::var(&p.name));
+                    if let Some(form) = self.contract_formula(ref_expr, &mut st, &subst) {
+                        st.path_conds.push(form);
+                    }
+                }
+            }
+            let empty_subst = HashMap::new();
+            for req in word_verify_contracts::requirements(&f.requires) {
+                if let Some(form) = self.contract_formula(req, &mut st, &empty_subst) {
+                    st.path_conds.push(form);
+                }
+            }
+            if has_reqs && self.inconsistent_entry(f, &st) {
+                self.emit_fn_diag(
+                    f,
+                    "E_REQ_UNSAT",
+                    &f.span,
+                    format!(
+                        "unsatisfiable precondition/refinement in extern \"C\" fn '{}': entry assumptions are contradictory",
+                        f.name
+                    ),
+                    Some("extern preconditions and parameter refinements must be satisfiable".to_string()),
+                    "relax contradictory `req` or parameter refinement constraints on the extern declaration".to_string(),
+                );
+                continue;
+            }
+            if f.ensures.is_empty() {
+                continue;
+            }
+            let saved_entry = std::mem::take(&mut self.entry_ssa);
+            self.entry_ssa = st
+                .ssa_map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for p in &f.params {
+                if p.ownership == Ownership::Inout {
+                    let prefix = format!("{}.", p.name);
+                    let keys: Vec<String> = st
+                        .ssa_map
+                        .keys()
+                        .filter(|k| *k == &p.name || k.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for key in keys {
+                        let fresh = st.fresh(&key);
+                        st.bind_ssa(key.clone(), fresh.clone());
+                        if let Some(ty) = self.resolve_ssa_key_type(&st, &key) {
+                            if ty.is_integer() {
+                                self.assume_range_for_ssa_key(&mut st, &key, &fresh);
+                            } else if ty == Type::Bool {
+                                st.assume_bool_range(&fresh);
+                            }
+                        }
+                    }
+                }
+            }
+            if f.ret_ty != Type::Unit {
+                let ret_ty = f.ret_ty.clone();
+                st.var_types.insert("ret".to_string(), ret_ty.clone());
+                st.bind_ssa("ret".to_string(), "ret".to_string());
+                match &ret_ty {
+                    t if t.is_integer() => self.assume_range_for_ssa_key(&mut st, "ret", "ret"),
+                    Type::Bool => st.assume_bool_range("ret"),
+                    Type::Enum(ename) => self.assume_enum_range(&mut st, "ret", ename),
+                    Type::Struct(sname) => {
+                        self.register_struct_fields_ssa(&mut st, "ret", sname, 0);
+                    }
+                    _ => {}
+                }
+            }
+            let mut ens_subst = HashMap::new();
+            if f.ret_ty.is_integer() || f.ret_ty == Type::Bool || matches!(f.ret_ty, Type::Enum(_))
+            {
+                ens_subst.insert("ret".to_string(), LinExpr::var("ret"));
+            }
+            for ens in &f.ensures {
+                let mut old_paths = Vec::new();
+                let rewritten = crate::old::rewrite_old(ens, &mut old_paths);
+                for path in &old_paths {
+                    if let Some(pre) = self.entry_ssa.get(path) {
+                        crate::old::bind_old(&mut ens_subst, path, LinExpr::var(pre));
+                    }
+                }
+                if let Some(form) = self.contract_formula(&rewritten, &mut st, &ens_subst) {
+                    st.path_conds.push(form);
+                }
+            }
+            if self.inconsistent_entry(f, &st) {
+                self.emit_fn_diag(
+                    f,
+                    "E_EXTERN_ENS_UNSAT",
+                    &f.span,
+                    format!(
+                        "unsatisfiable postcondition in extern \"C\" fn '{}': `req` and `ens` are contradictory",
+                        f.name
+                    ),
+                    Some("extern `req && ens` must be satisfiable".to_string()),
+                    "fix contradictory `ens` clauses on the `extern \"C\"` declaration".to_string(),
+                );
+            }
+            self.entry_ssa = saved_entry;
+        }
+    }
+
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {
         self.unmodeled_assumption = true;
         self.emit_fn_diag(

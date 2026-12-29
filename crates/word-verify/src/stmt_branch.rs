@@ -1,7 +1,7 @@
 use crate::array_ssa::is_element;
 use crate::confirm::{Guard, Term};
 use crate::interval::extract_lin_bounds;
-use crate::prove::same_formula;
+use crate::prove::{formula_vars, same_formula};
 use crate::state::{ResourceStatus, VerifyState};
 use crate::struct_ssa::Scrutinee;
 use crate::UnitCx;
@@ -579,9 +579,25 @@ impl<'a> UnitCx<'_, 'a> {
                     );
                 }
             };
+            let pre_outer_ssa: HashSet<String> = st
+                .ssa_map
+                .values()
+                .cloned()
+                .chain(
+                    st.var_types
+                        .keys()
+                        .filter(|k| !st.ssa_map.contains_key(*k))
+                        .cloned(),
+                )
+                .collect();
             let mut merged_pairs: Vec<(String, String, String)> =
                 Vec::with_capacity(modified.len());
+            let mut outer_merged_indices: Vec<usize> = Vec::new();
             for (index, var) in modified.iter().enumerate() {
+                let root = var.split('.').next().unwrap_or(var.as_str());
+                if st.var_types.contains_key(root) {
+                    outer_merged_indices.push(index);
+                }
                 let t_ssa = then_st.current_ssa(var);
                 let e_ssa = else_st.current_ssa(var);
                 let merged = st.fresh(var);
@@ -598,11 +614,68 @@ impl<'a> UnitCx<'_, 'a> {
                 merged_pairs.push((merged, t_ssa, e_ssa));
             }
             let element_only = merged_pairs.iter().all(|(merged, ..)| is_element(merged));
-            let joined = linear.is_none()
+            let allow_join = linear.is_none()
                 && (element_only || or_count < 8)
-                && then_new <= 64
-                && else_new <= 64
                 && st.admit_join(merged_pairs.iter().map(|p| p.0.as_str()), narrowed);
+            let full_join = allow_join && then_new <= 64 && else_new <= 64;
+            let projected_arms = if allow_join && !full_join {
+                let keep_inner_or = or_count < 4;
+                let project = |arm: &VerifyState, pick: fn(&(String, String, String)) -> &str| {
+                    let new_facts: Vec<&Formula> =
+                        arm.path_conds.iter().skip(pre_path_len).collect();
+                    let fact_vars: Vec<Vec<&str>> = new_facts
+                        .iter()
+                        .map(|fact| {
+                            let mut vars = Vec::new();
+                            formula_vars(fact, &mut vars);
+                            vars
+                        })
+                        .collect();
+                    let mut frontier: HashSet<&str> = outer_merged_indices
+                        .iter()
+                        .map(|&idx| pick(&merged_pairs[idx]))
+                        .filter(|v| !pre_outer_ssa.contains(*v))
+                        .collect();
+                    let mut seen_vars: HashSet<&str> = frontier.clone();
+                    let mut kept = vec![false; new_facts.len()];
+                    let mut kept_count = 0usize;
+                    for _ in 0..4 {
+                        if frontier.is_empty() || kept_count >= 64 {
+                            break;
+                        }
+                        let mut next_frontier = HashSet::new();
+                        for (idx, (&fact, vars)) in new_facts.iter().zip(&fact_vars).enumerate() {
+                            if kept[idx] || (!keep_inner_or && matches!(fact, Formula::Or(_))) {
+                                continue;
+                            }
+                            if !vars.is_empty() && vars.iter().any(|v| frontier.contains(v)) {
+                                kept[idx] = true;
+                                kept_count += 1;
+                                for &v in vars {
+                                    if !pre_outer_ssa.contains(v) && seen_vars.insert(v) {
+                                        next_frontier.insert(v);
+                                    }
+                                }
+                                if kept_count >= 64 {
+                                    break;
+                                }
+                            }
+                        }
+                        frontier = next_frontier;
+                    }
+                    let out: Vec<Formula> = new_facts
+                        .iter()
+                        .enumerate()
+                        .filter(|&(idx, _)| kept[idx])
+                        .map(|(_, &fact)| fact.clone())
+                        .collect();
+                    Some(out)
+                };
+                project(&then_st, |p| p.1.as_str()).zip(project(&else_st, |p| p.2.as_str()))
+            } else {
+                None
+            };
+            let joined = full_join || projected_arms.is_some();
             let inner_or = |branch: &VerifyState| {
                 branch
                     .path_conds
@@ -612,7 +685,7 @@ impl<'a> UnitCx<'_, 'a> {
             };
             self.unmodeled_assumption |= linear.is_none()
                 && (narrowed || !merged_pairs.is_empty())
-                && (!joined || (or_count >= 4 && (inner_or(&then_st) || inner_or(&else_st))));
+                && (!full_join || (or_count >= 4 && (inner_or(&then_st) || inner_or(&else_st))));
             if !joined && linear.is_none() && modified.len() > 1 {
                 let pairs = modified
                     .iter()
@@ -638,29 +711,34 @@ impl<'a> UnitCx<'_, 'a> {
                 if let Some(ref cf) = cond_form {
                     then_branch.push(cf.clone());
                 }
-                let keep_inner_or = or_count < 4;
-                then_branch.extend(
-                    then_st
-                        .path_conds
-                        .iter()
-                        .skip(pre_path_len)
-                        .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
-                        .cloned(),
-                );
                 for (merged, _, e_ssa) in &merged_pairs {
                     else_branch.push(Formula::eq(LinExpr::var(merged), LinExpr::var(e_ssa)));
                 }
                 if let Some(ref ef) = else_form {
                     else_branch.push(ef.clone());
                 }
-                else_branch.extend(
-                    else_st
-                        .path_conds
-                        .iter()
-                        .skip(pre_path_len)
-                        .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
-                        .cloned(),
-                );
+                if let Some((then_proj, else_proj)) = projected_arms {
+                    then_branch.extend(then_proj);
+                    else_branch.extend(else_proj);
+                } else {
+                    let keep_inner_or = or_count < 4;
+                    then_branch.extend(
+                        then_st
+                            .path_conds
+                            .iter()
+                            .skip(pre_path_len)
+                            .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
+                            .cloned(),
+                    );
+                    else_branch.extend(
+                        else_st
+                            .path_conds
+                            .iter()
+                            .skip(pre_path_len)
+                            .filter(|f| keep_inner_or || !matches!(f, Formula::Or(_)))
+                            .cloned(),
+                    );
+                }
                 st.path_conds.push(Formula::Or(vec![
                     Formula::And(then_branch),
                     Formula::And(else_branch),

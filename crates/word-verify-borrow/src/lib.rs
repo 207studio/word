@@ -366,6 +366,7 @@ struct Flow<'t, 'a> {
     loops: Vec<Loop>,
     heads: HashMap<*const Stmt, State>,
     bits: HashMap<*const Stmt, Mask>,
+    sites: HashMap<*const Expr, u32>,
     indexed: BTreeSet<String>,
     guards: Vec<(usize, String)>,
     decrements: HashSet<counts::Decrement>,
@@ -1116,8 +1117,13 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
-    fn fresh(&mut self, span: Span, n: u32) -> Origin {
-        let source = Source::Site(span, n);
+    fn expr_site(&mut self, e: &Expr) -> u32 {
+        let next = self.sites.len() as u32;
+        *self.sites.entry(e as *const Expr).or_insert(next)
+    }
+
+    fn fresh(&mut self, span: Span, site: u32, n: u32) -> Origin {
+        let source = Source::Site(span, site, n);
         if let Some(known) = self.ids.known(&source) {
             self.age(&BTreeSet::from([known]));
         }
@@ -1242,12 +1248,12 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.kill(&slot, v.sweep, span, &BTreeSet::new());
     }
 
-    fn import(&mut self, out: &OutSlot, args: &[Rc<Val>], span: Span) -> Paths {
+    fn import(&mut self, out: &OutSlot, args: &[Rc<Val>], span: Span, site: u32) -> Paths {
         let mut paths = Paths::new();
         for (from, dead) in out {
             let mut got = match from {
                 Outside::Zero => single(ZERO),
-                Outside::Fresh(n) => single(self.ids.id(Source::Site(span, n + 1))),
+                Outside::Fresh(n) => single(self.ids.id(Source::Site(span, site, n + 1))),
                 Outside::Entry(i, path) => match args.get(*i) {
                     Some(v) => self.project(&v.prov, path, v.sweep),
                     None => continue,
@@ -1549,7 +1555,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         if base.is_some_and(|b| self.varying(b).is_some()) {
             return Val {
-                prov: single(self.fresh(span, 0)),
+                prov: single(self.fresh(span, u32::MAX, 0)),
                 ..Val::default()
             };
         }
@@ -1656,6 +1662,7 @@ fn analyze_with(
         loops: Vec::new(),
         heads: HashMap::new(),
         bits: HashMap::new(),
+        sites: HashMap::new(),
         indexed: BTreeSet::new(),
         guards: Vec::new(),
         decrements: HashSet::new(),
