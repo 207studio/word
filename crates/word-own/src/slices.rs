@@ -5,6 +5,7 @@ pub struct SliceSource {
     pub param: usize,
     pub projection: Vec<String>,
     pub holder: Vec<String>,
+    pub forwarded: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +40,7 @@ impl TypeTable<'_> {
                             param,
                             projection: Vec::new(),
                             holder: Vec::new(),
+                            forwarded: matches!(p.ty, Type::Slice(_)),
                         });
                     }
                 }
@@ -103,6 +105,7 @@ impl Pass<'_, '_> {
                     Vec::new()
                 },
                 holder: loan.holder,
+                forwarded: loan.symbolic,
             });
         }
     }

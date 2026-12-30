@@ -1394,7 +1394,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 borrowed_input |= matches!(p.ownership, Ownership::View | Ownership::Inout);
                 for src in inputs.iter().filter(|src| src.param == i) {
                     let mut held = loans::project(v.loans.clone(), &src.projection);
-                    if held.is_empty()
+                    if (held.is_empty() && (!src.forwarded || p.ownership == Ownership::Inout))
                         || matches!(eff_param_ty, Type::Array(..) | Type::NamedArray(..))
                     {
                         self.origins(arg, p.ownership == Ownership::Inout, &mut held);

@@ -129,6 +129,18 @@ fn forwarded_loans_end_at_last_use_and_skip_unreturned_inputs() {
     ] {
         expect(&forwarded(body), &[], &[]);
     }
+    let static_reuse = r#"
+        struct Req { a: Slice<u8>, b: Slice<u8> }
+        fn split(raw: Slice<u8>) -> Req {
+            ret Req { a: slice.sub(raw, 0, 1), b: slice.sub(raw, 1, 2) };
+        }
+        fn f() -> u8 {
+            let raw = slice.from_str("ab");
+            let r1 = split(raw);
+            let r2 = split(raw);
+            ret r1.a[0] + r2.b[0];
+        }"#;
+    expect(&run(static_reuse), &[], &[]);
 }
 
 #[test]
