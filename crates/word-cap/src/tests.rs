@@ -1041,19 +1041,7 @@ fn loop_prefix_contributes_effects_before_the_condition() {
     assert_eq!(direct_effects(body), set(&["mem"]));
 }
 
-#[test]
-fn callback_invocation_charges_the_bound_and_arguments_instead_of_a_shadowed_global() {
-    let mut apply = function(
-        "app",
-        "apply",
-        vec![("f", Ownership::Copy, param())],
-        Type::I64,
-        vec![ret(call(
-            "f",
-            vec![call("clock.now_ns", vec![], vec![])],
-            vec![],
-        ))],
-    );
+fn callback_bound(apply: &mut FnDecl, effects: &[&str]) {
     apply.type_bounds.push((
         "T".into(),
         vec![Bound::Callable(CallableBound {
@@ -1067,10 +1055,120 @@ fn callback_invocation_charges_the_bound_and_arguments_instead_of_a_shadowed_glo
                 ty: Type::I64,
                 refinement: None,
             },
-            allowed_effects: strings(&["io"]),
+            allowed_effects: strings(effects),
             span: at(),
         })],
     ));
+}
+
+#[test]
+fn callback_has_no_back_edge_to_its_caller_but_self_recursion_keeps_its_edge() {
+    let mut ap = function(
+        "app",
+        "ap",
+        vec![
+            ("f", Ownership::Copy, param()),
+            ("x", Ownership::Copy, Type::I64),
+        ],
+        Type::I64,
+        vec![ret(call("f", vec![var("x")], vec![]))],
+    );
+    callback_bound(&mut ap, &[]);
+    let increment = expr(ExprKind::Closure(Box::new(ClosureExpr {
+        lexical_path: vec![0],
+        move_kw: false,
+        params: vec![ClosureParam {
+            name: "v".into(),
+            ty: Some(Type::I64),
+            ownership: Ownership::Copy,
+            refinement: None,
+            origin: at(),
+        }],
+        result_hint: None,
+        body: ClosureBody::Expr(call("wrapping_add", vec![var("v"), int(1)], vec![])),
+        origin: at(),
+    })));
+    let mut f = function(
+        "app",
+        "f",
+        vec![("n", Ownership::Copy, Type::I64)],
+        Type::I64,
+        vec![ret(call("ap", vec![increment, var("n")], vec![]))],
+    );
+    f.type_params.clear();
+    f.effects = strings(&["fs"]);
+    let mut program = Program {
+        functions: vec![ap, f],
+        ..Program::default()
+    };
+    let edges = |program: &Program| {
+        let (items, _) = items::build(program);
+        items
+            .functions()
+            .filter_map(|(f, _)| match &f.body[0].kind {
+                StmtKind::Return(Expr {
+                    kind: ExprKind::Call { callee, .. },
+                    ..
+                }) => Some((f.name.clone(), callee.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(edges(&program), [("f".to_owned(), "ap".to_owned())]);
+    assert!(reached(&program, "ap").is_empty());
+    assert_eq!(reached(&program, "f"), set(&["fs"]));
+    program.functions[1].body = vec![ret(call("f", vec![var("n")], vec![]))];
+    assert_eq!(edges(&program), [("f".to_owned(), "f".to_owned())]);
+}
+
+#[test]
+fn local_callback_alias_shadows_only_inside_its_block() {
+    let mut ap = function(
+        "app",
+        "ap",
+        vec![("cb", Ownership::Copy, param())],
+        Type::I64,
+        vec![
+            stmt(StmtKind::If {
+                cond: expr(ExprKind::Bool(true)),
+                then_body: vec![bind("f", var("cb")), ret(call("f", vec![int(0)], vec![]))],
+                else_body: vec![],
+            }),
+            ret(int(0)),
+        ],
+    );
+    callback_bound(&mut ap, &["io"]);
+    let mut f = function(
+        "app",
+        "f",
+        vec![("x", Ownership::Copy, Type::I64)],
+        Type::I64,
+        vec![ret(var("x"))],
+    );
+    f.effects = strings(&["fs"]);
+    let mut program = Program {
+        functions: vec![ap, f],
+        ..Program::default()
+    };
+    assert_eq!(reached(&program, "ap"), set(&["io"]));
+    program.functions[0].body[1] = ret(call("f", vec![int(0)], vec![]));
+    assert_eq!(reached(&program, "ap"), set(&["io", "fs"]));
+}
+
+#[test]
+fn callback_invocation_charges_the_bound_and_arguments_instead_of_a_shadowed_global() {
+    let mut apply = function(
+        "app",
+        "apply",
+        vec![("f", Ownership::Copy, param())],
+        Type::I64,
+        vec![ret(call(
+            "f",
+            vec![call("clock.now_ns", vec![], vec![])],
+            vec![],
+        ))],
+    );
+    callback_bound(&mut apply, &["io"]);
     let mut shadowed = function("app", "f", vec![], Type::I64, vec![ret(int(0))]);
     shadowed.effects.push("fs".into());
     let program = Program {

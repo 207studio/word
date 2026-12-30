@@ -511,6 +511,7 @@ impl<'a> UnitCx<'_, 'a> {
         let found = self.find_op(st, op, ty, &lookup);
         if found.is_none() {
             self.want(Wanted {
+                wrapping: false,
                 op,
                 ty: ty.clone(),
                 a: wanted.0,

@@ -276,6 +276,8 @@ impl MayFacts {
 
 #[derive(Clone)]
 struct CapCollectCtx<'a> {
+    function: &'a FnDecl,
+    callbacks: BTreeMap<String, Vec<String>>,
     proofs: &'a word_own::ProofCalls<'a>,
     fn_crate: &'a str,
     fn_declares_raw_mem: bool,
@@ -308,6 +310,21 @@ impl<'a> CapCollectCtx<'a> {
         let mut branch = self.clone();
         branch.shadowed_allocs.clear();
         branch
+    }
+
+    fn bind_callback(&mut self, name: &str, ty: &Type, value: Option<&Expr>) {
+        let effects = callable_bound(self.function, ty)
+            .map(|b| b.allowed_effects.clone())
+            .or_else(|| ty.stored_signature().map(|b| b.allowed_effects))
+            .or_else(|| match &value?.kind {
+                ExprKind::Var(v) => self.callbacks.get(v).cloned(),
+                _ => None,
+            });
+        if let Some(effects) = effects {
+            self.callbacks.insert(name.to_owned(), effects);
+        } else {
+            self.callbacks.remove(name);
+        }
     }
 
     fn shadow_alloc(&mut self, name: &str) {
@@ -571,6 +588,7 @@ fn collect_stmt_direct_calls_and_effects(
             } else {
                 ctx.var_structs.remove(name);
             }
+            ctx.bind_callback(name, ty, Some(value));
             ctx.shadow_alloc(name);
             if CapCollectCtx::is_mem_alloc_expr(value) {
                 ctx.alloc_vars.insert(name.clone());
@@ -600,6 +618,7 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 let mut arm_ctx = ctx.enter_branch();
                 if let Some(bname) = &arm.binding {
+                    arm_ctx.callbacks.remove(bname);
                     arm_ctx.shadow_alloc(bname);
                     arm_ctx.alloc_vars.remove(bname);
                 }
@@ -649,6 +668,7 @@ fn collect_stmt_direct_calls_and_effects(
             }
             let may_skip = !ctx.exits().is_exhaustive(arms);
             ctx.join(branches, may_skip);
+            ctx.bind_callback(name, ty, None);
             ctx.shadow_alloc(name);
             if !may_skip && any_falling_arm && all_arms_alloc {
                 ctx.alloc_vars.insert(name.clone());
@@ -731,6 +751,7 @@ fn collect_stmt_direct_calls_and_effects(
                 }
                 let mut arm_ctx = ctx.enter_branch();
                 if let Some(bname) = &arm.binding {
+                    arm_ctx.callbacks.remove(bname);
                     arm_ctx.shadow_alloc(bname);
                     arm_ctx.alloc_vars.remove(bname);
                 }
@@ -773,6 +794,7 @@ fn collect_stmt_direct_calls_and_effects(
             for b in &invalidated {
                 ctx.alloc_vars.remove(b);
             }
+            let entry_callbacks = ctx.callbacks.clone();
             let entry_allocs = ctx.alloc_vars.clone();
             let outer_breaks = std::mem::take(&mut ctx.breaks);
 
@@ -783,6 +805,7 @@ fn collect_stmt_direct_calls_and_effects(
             for s in body {
                 collect_stmt_direct_calls_and_effects(s, ctx, callees, intrinsic_effs);
             }
+            ctx.callbacks = entry_callbacks;
             ctx.alloc_vars = entry_allocs;
             let breaks = std::mem::replace(&mut ctx.breaks, outer_breaks);
             breaks.union_into(&mut ctx.slice_vars, &mut ctx.var_structs);
@@ -808,6 +831,22 @@ fn collect_expr_direct_calls_and_effects(
     intrinsic_effs: &mut BTreeSet<String>,
 ) {
     match &expr.kind {
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } if method == INVOKE_METHOD => {
+            collect_expr_direct_calls_and_effects(receiver, ctx, callees, intrinsic_effs);
+            for arg in args {
+                collect_expr_direct_calls_and_effects(arg, ctx, callees, intrinsic_effs);
+            }
+            if let ExprKind::Var(name) = &receiver.kind {
+                if let Some(effects) = ctx.callbacks.get(name) {
+                    intrinsic_effs.extend(effects.iter().cloned());
+                }
+            }
+        }
         ExprKind::Call { callee, args, .. } => {
             for a in args {
                 collect_expr_direct_calls_and_effects(a, ctx, callees, intrinsic_effs);
@@ -1162,6 +1201,8 @@ fn effects_of<'p>(
         }
         let default_queue = RefCell::new(DefaultQueue::default());
         let mut ctx = CapCollectCtx {
+            function: f,
+            callbacks: BTreeMap::new(),
             proofs: &proofs,
             fn_crate: &f.crate_name,
             fn_declares_raw_mem: effs.contains("raw_mem"),
@@ -1180,6 +1221,9 @@ fn effects_of<'p>(
             shadowed_allocs: BTreeMap::new(),
             breaks: MayFacts::default(),
         };
+        for p in &f.params {
+            ctx.bind_callback(&p.name, &p.ty, None);
+        }
         for s in f.body.iter().chain(implicit) {
             collect_stmt_direct_calls_and_effects(s, &mut ctx, &mut raw_callees, &mut effs);
         }
@@ -1193,15 +1237,6 @@ fn effects_of<'p>(
         for c in raw_callees {
             if pal::system_call(&c) {
                 resolved.insert((c, false));
-                continue;
-            }
-            if let Some(bound) = f
-                .params
-                .iter()
-                .find(|p| p.name == c)
-                .and_then(|p| callable_bound(f, &p.ty))
-            {
-                effs.extend(bound.allowed_effects.iter().cloned());
                 continue;
             }
             let same_crate = format!("{}::{}", f.crate_name, c);

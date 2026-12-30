@@ -59,17 +59,8 @@ fn weakened_contracts_are_rejected_before_any_write() {
         ("fn f(x:i64) dec x {}", "fn f(x:i64) {}"),
         (
             loop_spec,
-            "fn f() { let i = 5; while i > 0 dec i { i = i - 1; } }",
-        ),
-        (
-            loop_spec,
-            "fn f() { let i = 5; while i > 0 inv i >= -1 dec i { i = i - 1; } }",
-        ),
-        (
-            loop_spec,
             "fn f() { let i = 5; while i > 0 inv i >= 0 { i = i - 1; } }",
         ),
-        (loop_spec, "fn f() {}"),
         ("fn f() {}", "fn f() eff { raw_mem } {}"),
         ("fn f() {}", "fn f() eff { ffi } {}"),
         ("fn f() {}", "fn f() eff { diverge } {}"),
@@ -102,7 +93,17 @@ fn weakened_contracts_are_rejected_before_any_write() {
 
 #[test]
 fn strengthening_and_refactoring_are_clean() {
+    let loop_spec = "fn f() { let i = 5; while i > 0 inv i >= 0 dec i { i = i - 1; } }";
     for (baseline, candidate) in [
+        (
+            loop_spec,
+            "fn f() { let i = 5; while i > 0 dec i { i = i - 1; } }",
+        ),
+        (
+            loop_spec,
+            "fn f() { let i = 5; while i > 0 inv i >= -1 dec i { i = i - 1; } }",
+        ),
+        (loop_spec, "fn f() {}"),
         (
             "fn f(x:i64) -> i64 req x >= 0 ens ret==x { ret x }",
             "fn f(x:i64) -> i64 ens ret == x ens ret <= x { let y = x; ret y }",

@@ -33,7 +33,11 @@ impl<'a> UnitCx<'_, 'a> {
             "thread.join" | "thread.wait" => return self.verify_join(f, expr, callee, args, st),
             _ => {}
         }
-        let target = self.callee_of(f, self.facts.expr, callee);
+        let target = if st.var_types.contains_key(callee) {
+            Callee::Static
+        } else {
+            self.callee_of(f, self.facts.expr, callee)
+        };
         let signature = self.target_sig(f, &target, callee, type_args);
         let mut expected: Vec<Type> = match &signature {
             Some(sig) => sig

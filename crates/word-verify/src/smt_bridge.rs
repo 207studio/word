@@ -448,6 +448,12 @@ impl<'a> UnitCx<'_, 'a> {
         goal: &Formula,
         model: &Model,
     ) -> (crate::DiagCause, Option<Model>) {
+        if is_closure_body_name(&f.name)
+            || is_static_instance_name(&f.name)
+                && f.params.iter().any(|p| p.name.starts_with("__env_"))
+        {
+            return (crate::DiagCause::UnconfirmedCounterexample, None);
+        }
         let terms = st.terms.borrow();
         let candidate = Candidate {
             terms: &terms,
@@ -656,6 +662,7 @@ impl<'a> UnitCx<'_, 'a> {
             other => other,
         };
         let concrete = match (&outcome, &binding) {
+            _ if is_closure_body_name(&f.name) => None,
             (Err(error), Some(WitnessBinding::Precondition(call, req)))
                 if st.active_loop_invs.is_empty() =>
             {
@@ -975,15 +982,21 @@ impl<'a> UnitCx<'_, 'a> {
                     && self.view.sig_named(&st.crate_name, callee).is_none()
                 {
                     let [l, r] = args.as_slice() else { return None };
-                    let ty = self.joined_integer_ty((l, r), st, subst)?;
-                    let (lo, hi) = ty.int_bounds()?;
-                    let operand = |arg| {
-                        let value = self.expr_to_lin_depth(arg, st, subst, depth + 1)?;
-                        let fixed = crate::numeric::fixed_int(st, &value)?;
-                        (lo..=hi).contains(&fixed).then_some(fixed)
-                    };
-                    return crate::numeric::fold_builtin(callee, operand(l)?, operand(r)?, &ty)
-                        .map(LinExpr::constant);
+                    let ty = self.contract_integer_ty(e, st, subst)?;
+                    let op = crate::numeric::wrapping_op(callee)?;
+                    let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
+                    let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
+                    let value = self.wrapping_value(st, op, &ty, &a, &b);
+                    if value.is_none() {
+                        self.want(crate::nonlinear::Wanted {
+                            wrapping: true,
+                            op,
+                            ty,
+                            a,
+                            b,
+                        });
+                    }
+                    return value;
                 }
                 if callee == "old" {
                     if let [Expr {

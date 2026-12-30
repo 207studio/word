@@ -164,6 +164,12 @@ fn mapped_edits(file: Option<&str>, edits: &[EditCandidate]) -> String {
 }
 
 fn import_hint(code: &str, message: &str) -> Option<&'static str> {
+    if matches!(
+        message,
+        "undefined function 'Some'" | "unresolved function 'Some'" | "unknown function `Some`"
+    ) {
+        return Some("import `use std_core::*;` and construct the value with `Option::Some(...)`");
+    }
     if let Some(hint) = message
         .strip_prefix("undefined function '")
         .and_then(|name| name.strip_suffix('\''))

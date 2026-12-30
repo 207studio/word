@@ -6,6 +6,8 @@ use crate::drops::DropReach;
 use crate::{fn_canonical_key, Generics};
 use word_own::{analyze, children, drop_node_name, OwnReport, TypeTable};
 
+mod indirect;
+
 pub struct ItemDiag {
     pub code: &'static str,
     pub item: String,
@@ -28,6 +30,7 @@ pub struct Items<'p> {
     pub externs: Vec<Arc<FnDecl>>,
     pub own: BTreeMap<String, OwnReport>,
     implicit: Vec<Vec<Stmt>>,
+    resolved: BTreeMap<usize, Box<FnDecl>>,
     pub generics: Generics,
 }
 
@@ -37,6 +40,8 @@ impl Items<'_> {
             .functions
             .iter()
             .chain(self.units.iter().map(|u| &u.function))
+            .enumerate()
+            .map(|(i, f)| self.resolved.get(&i).map_or(f, Box::as_ref))
             .zip(self.implicit.iter().map(Vec::as_slice))
             .chain(self.externs.iter().map(|f| (f.as_ref(), &[][..])))
     }
@@ -906,7 +911,16 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
             .iter()
             .map(|u| (&u.function, Some(&u.function.params[0]))),
     );
-    for (f, self_param) in all {
+    let globals = all
+        .clone()
+        .map(|(f, _)| f.name.as_str())
+        .chain(program.extern_fns.iter().map(|f| f.name.as_str()))
+        .collect();
+    let mut resolved = BTreeMap::new();
+    for (i, (f, self_param)) in all.enumerate() {
+        if let Some(decl) = indirect::resolve(f, &globals) {
+            resolved.insert(i, decl);
+        }
         let report = analyze(&table, f, self_param.map(|p| p.name.as_str()));
         let mut calls = Vec::new();
         let drops = report.effect_drops();
@@ -936,6 +950,7 @@ pub fn build(program: &Program) -> (Items<'_>, Vec<ItemDiag>) {
             externs,
             own,
             implicit,
+            resolved,
             generics,
         },
         diags,

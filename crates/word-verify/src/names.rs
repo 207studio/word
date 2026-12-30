@@ -3,7 +3,65 @@ use std::collections::BTreeMap;
 const RESERVED: &str = "__";
 const PAYLOAD: &str = "word_local_payload_";
 
-pub(crate) fn in_source_terms(text: String) -> String {
+pub(crate) fn capture_names(
+    program: &word_ast::Program,
+    owner: &str,
+    name: &str,
+) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::new();
+    if !word_ast::is_closure_body_name(name) {
+        return names;
+    }
+    let Some(body) = program
+        .functions
+        .iter()
+        .find(|f| f.name == name && f.crate_name == owner)
+    else {
+        return names;
+    };
+    let mut sources: std::collections::HashMap<_, std::collections::BTreeSet<_>> = body
+        .params
+        .iter()
+        .filter(|p| p.name.starts_with("__capture_"))
+        .map(|p| (p.span, Default::default()))
+        .collect();
+    if sources.is_empty() {
+        return names;
+    }
+    for f in program
+        .functions
+        .iter()
+        .filter(|f| f.crate_name == owner && !word_ast::is_closure_body_name(&f.name))
+    {
+        let mut pending = Vec::new();
+        word_verify_contracts::contract_stmt_exprs(&f.body, &mut pending);
+        while let Some(e) = pending.pop() {
+            if let Some(paths) = sources.get_mut(&e.span) {
+                if let Some(path) = crate::summary::field_path(e) {
+                    if !path.starts_with(RESERVED) {
+                        paths.insert(path);
+                    }
+                    continue;
+                }
+            }
+            pending.extend(crate::own::children(e));
+        }
+    }
+    for p in body
+        .params
+        .iter()
+        .filter(|p| p.name.starts_with("__capture_"))
+    {
+        if let Some(paths) = sources.get(&p.span).filter(|set| set.len() == 1) {
+            if let Some(path) = paths.first() {
+                names.insert(p.name.clone(), path.clone());
+            }
+        }
+    }
+    names
+}
+
+pub(crate) fn in_source_terms(text: String, captures: &BTreeMap<String, String>) -> String {
     if !text.contains(RESERVED) && !text.contains(PAYLOAD) {
         return text;
     }
@@ -20,6 +78,14 @@ pub(crate) fn in_source_terms(text: String) -> String {
             out.push_str("<payload>");
         } else if !token.starts_with(RESERVED) {
             out.push_str(token);
+        } else if let Some(source) = captures.get(token) {
+            out.push_str(source);
+        } else if let Some(i) = token
+            .strip_prefix("__capture_")
+            .or_else(|| token.strip_prefix("__env_"))
+        {
+            out.push_str("capture ");
+            out.push_str(i);
         } else if token == "__iface" {
             rest = tail.strip_prefix("::").unwrap_or(tail);
         } else if token.starts_with("__for_lo_") {

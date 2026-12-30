@@ -25,16 +25,58 @@ pub(crate) fn inputs(f: &FnDecl, facts: &Facts, proposal: &Model) -> Vec<Model> 
 }
 
 pub(crate) fn eval(e: &Expr, vars: &Model) -> Option<i128> {
-    eval_with(e, vars, &|_| false, &mut |_, _, _| None)
+    eval_with(e, vars, &BTreeMap::new(), &|_| false, &mut |_, _, _| None)
+}
+
+fn replay_type(e: &Expr, types: &BTreeMap<String, Type>) -> Option<Type> {
+    let ty = |x| replay_type(x, types);
+    match &e.kind {
+        ExprKind::Var(name) => types.get(name).cloned(),
+        ExprKind::Index(base, _) => match ty(base)? {
+            Type::Array(elem, _) | Type::Slice(elem) => Some(*elem),
+            _ => None,
+        },
+        ExprKind::Call { callee, args, .. } => {
+            crate::numeric::wrapping_op(callee)?;
+            let [a, b] = args.as_slice() else { return None };
+            crate::numeric::wrapping_type((a, ty(a)?), (b, ty(b)?))
+        }
+        ExprKind::Int(_) => Some(Type::I64),
+        ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
+        ExprKind::UnOp(UnOp::Neg, x) => Some(match ty(x)? {
+            Type::U8 => Type::I64,
+            t => t,
+        }),
+        ExprKind::BinOp(op, _, _) if crate::numeric::is_comparison(*op) => Some(Type::Bool),
+        ExprKind::BinOp(BinOp::Shr, x, _) => ty(x),
+        ExprKind::BinOp(BinOp::Shl, x, _) => Some(match ty(x)? {
+            Type::U8 => Type::I64,
+            t => t,
+        }),
+        ExprKind::BinOp(_, a, b) => Some(
+            match crate::numeric::wrapping_type((a, ty(a)?), (b, ty(b)?))? {
+                Type::U8 => Type::I64,
+                t => t,
+            },
+        ),
+        _ => None,
+    }
+}
+
+fn fits(value: i128, ty: &Type) -> bool {
+    ty.int_bounds()
+        .is_some_and(|(lo, hi)| (lo..=hi).contains(&value))
+        || *ty == Type::Bool && matches!(value, 0 | 1)
 }
 
 fn eval_with(
     e: &Expr,
     vars: &Model,
+    types: &BTreeMap<String, Type>,
     builtin: &dyn Fn(&str) -> bool,
     read: &mut impl FnMut(&Expr, &str, i128) -> Option<i128>,
 ) -> Option<i128> {
-    let mut get = |x| eval_with(x, vars, builtin, read);
+    let mut get = |x| eval_with(x, vars, types, builtin, read);
     let value = match &e.kind {
         ExprKind::Var(v) => *vars.get(v)?,
         ExprKind::Index(base, at) => {
@@ -47,7 +89,7 @@ fn eval_with(
         ExprKind::Call { callee, args, .. } if builtin(callee) => {
             let [a, b] = args.as_slice() else { return None };
             let op = crate::numeric::wrapping_op(callee)?;
-            crate::numeric::fixed_width(op, get(a)?, get(b)?, &Type::I64)?
+            crate::numeric::fixed_width(op, get(a)?, get(b)?, &replay_type(e, types)?)?
         }
         ExprKind::Int(n) => i128::from(*n),
         ExprKind::Bool(b) => i128::from(*b),
@@ -66,12 +108,23 @@ fn eval_with(
                 BinOp::Lt => i128::from(a < get(r)?),
                 BinOp::Ge => i128::from(a >= get(r)?),
                 BinOp::Le => i128::from(a <= get(r)?),
-                _ => crate::confirm::apply(*op, a, get(r)?, &Type::I64)?,
+                _ => {
+                    let ty = if types.is_empty() {
+                        Type::I64
+                    } else {
+                        replay_type(e, types)?
+                    };
+                    crate::confirm::apply(*op, a, get(r)?, &ty)?
+                }
             }
         }
         _ => return None,
     };
-    i64::try_from(value).ok().map(i128::from)
+    if types.is_empty() {
+        i64::try_from(value).ok().map(i128::from)
+    } else {
+        fits(value, &replay_type(e, types)?).then_some(value)
+    }
 }
 
 enum Flow {
@@ -83,6 +136,7 @@ enum Flow {
 
 struct Replay<'a> {
     vars: Model,
+    types: BTreeMap<String, Type>,
     remaining: usize,
     target: &'a Span,
     steps: usize,
@@ -101,17 +155,23 @@ fn index_witness(index: &Expr, value: i128, vars: &Model) -> Model {
 
 impl Replay<'_> {
     fn value(&mut self, expr: &Expr) -> Option<i128> {
-        eval_with(expr, &self.vars, self.builtin, &mut |at, name, index| {
-            let seq = self.sequences.get(name)?;
-            let value = usize::try_from(index).ok().and_then(|i| seq.get(i));
-            if value.is_none() && at.span == *self.target {
-                let ExprKind::Index(_, idx) = &at.kind else {
-                    return None;
-                };
-                self.failed_access = Some(index_witness(idx, index, &self.vars));
-            }
-            value.copied()
-        })
+        eval_with(
+            expr,
+            &self.vars,
+            &self.types,
+            self.builtin,
+            &mut |at, name, index| {
+                let seq = self.sequences.get(name)?;
+                let value = usize::try_from(index).ok().and_then(|i| seq.get(i));
+                if value.is_none() && at.span == *self.target {
+                    let ExprKind::Index(_, idx) = &at.kind else {
+                        return None;
+                    };
+                    self.failed_access = Some(index_witness(idx, index, &self.vars));
+                }
+                value.copied()
+            },
+        )
     }
 
     fn sequence(&self, expr: &Expr) -> Option<Vec<i128>> {
@@ -159,9 +219,40 @@ impl Replay<'_> {
                             _ => return None,
                         }
                         self.has_views |= matches!(value.kind, ExprKind::Call { .. });
+                        let elem = if let Type::Infer = ty {
+                            match &value.kind {
+                                ExprKind::ArrayLit(items) => {
+                                    replay_type(items.first()?, &self.types)?
+                                }
+                                ExprKind::ArrayRepeat(item, _) => replay_type(item, &self.types)?,
+                                ExprKind::Call { args, .. } => {
+                                    match replay_type(args.first()?, &self.types)? {
+                                        Type::Array(elem, _) | Type::Slice(elem) => *elem,
+                                        _ => return None,
+                                    }
+                                }
+                                _ => return None,
+                            }
+                        } else {
+                            Type::I64
+                        };
+                        self.types
+                            .insert(name.clone(), Type::Array(Box::new(elem), seq.len()));
                         self.sequences.insert(name.clone(), seq);
-                    } else if matches!(ty, Type::I64 | Type::Bool | Type::Infer) {
+                    } else if ty.is_integer() || matches!(ty, Type::Bool | Type::Infer) {
                         let n = self.value(value)?;
+                        let ty = if *ty == Type::Infer {
+                            match replay_type(value, &self.types)? {
+                                Type::U8 => Type::I64,
+                                t => t,
+                            }
+                        } else {
+                            ty.clone()
+                        };
+                        if !fits(n, &ty) {
+                            return None;
+                        }
+                        self.types.insert(name.clone(), ty);
                         self.vars.insert(name.clone(), n);
                     } else {
                         return None;
@@ -173,6 +264,9 @@ impl Replay<'_> {
                 }
                 StmtKind::Assign { name, value } => {
                     let n = self.value(value)?;
+                    if !fits(n, self.types.get(name)?) {
+                        return None;
+                    }
                     *self.vars.get_mut(name)? = n;
                 }
                 StmtKind::IndexAssign {
@@ -190,6 +284,12 @@ impl Replay<'_> {
                         }
                         return None;
                     };
+                    let Type::Array(elem, _) = self.types.get(array)? else {
+                        return None;
+                    };
+                    if !fits(rhs, elem) {
+                        return None;
+                    }
                     *slot = rhs;
                 }
                 StmtKind::If {
@@ -225,7 +325,7 @@ impl Replay<'_> {
                             exit => return Some(exit),
                         }
                         if let Some(inv) = inv {
-                            if eval(inv, &self.vars)? == 0 {
+                            if self.value(inv)? == 0 {
                                 return Some(Flow::Failed(before?));
                             }
                         }
@@ -237,6 +337,7 @@ impl Replay<'_> {
         }
         for name in locals {
             self.vars.remove(name);
+            self.types.remove(name);
             self.sequences.remove(name);
         }
         Some(Flow::Next)
@@ -256,9 +357,8 @@ pub(crate) fn replay(
     if !bounds && !matches!(code, "E_POSTCOND_FAIL" | "E_LOOP_INV_PRESERVE")
         || f.params.iter().any(|p| {
             p.refinement.is_some()
-                || p.ownership == Ownership::Inout
-                || !(matches!(p.ty, Type::I64 | Type::Bool)
-                    || bounds && matches!(&p.ty, Type::Array(elem, n) if *n <= 512 && (elem.is_integer() || **elem == Type::Bool)))
+                || !(bounds && matches!(&p.ty, Type::Array(elem, n) if *n <= 512 && (elem.is_integer() || **elem == Type::Bool))
+                    || p.ownership != Ownership::Inout && (p.ty.is_integer() || p.ty == Type::Bool))
         })
     {
         return None;
@@ -271,11 +371,13 @@ pub(crate) fn replay(
                 sequences.insert(p.name.clone(), vec![0; n]);
             }
         }
-        if !f.requires.iter().all(|req| eval(req, &entry) == Some(1)) {
-            return None;
-        }
         let mut run = Replay {
             vars: entry.clone(),
+            types: f
+                .params
+                .iter()
+                .map(|p| (p.name.clone(), p.ty.clone()))
+                .collect(),
             remaining: if bounds { 16 } else { 8 },
             sequences,
             has_views: false,
@@ -284,6 +386,9 @@ pub(crate) fn replay(
             target: span,
             steps: 512,
         };
+        if !f.requires.iter().all(|req| run.value(req) == Some(1)) {
+            return None;
+        }
         let mut values = match run.block(&f.body) {
             None if bounds => {
                 let mut witness = run.failed_access?;
@@ -295,7 +400,8 @@ pub(crate) fn replay(
             Some(Flow::Return(at, v)) if at == *span && code == "E_POSTCOND_FAIL" => {
                 let mut scope = entry.clone();
                 scope.insert("ret".into(), v);
-                if eval(predicate?, &scope)? != 0 {
+                run.types.insert("ret".into(), f.ret_ty.clone());
+                if eval_with(predicate?, &scope, &run.types, builtin, &mut |_, _, _| None)? != 0 {
                     return None;
                 }
                 run.vars

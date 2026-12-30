@@ -405,3 +405,23 @@ fn wave37_proof_body_inherits_stable_owner_capture_requires() {
         }";
     assert!(check_closures(&parse(shadowed)).is_err());
 }
+
+#[test]
+fn wave38_template_proofs_use_the_capture_site() {
+    let src = "fn owner<T:Fn()->i64>(cb:T, view s:Slice<i64>)->i64 req s.len==3 {
+        let n=s.len; let f=|| n+2; n=9223372036854775807; ret f();
+    }";
+    ok(src);
+    reject(
+        &src.replace("let f=", "n=9223372036854775807; let f="),
+        "E_INT_OVERFLOW",
+    );
+    let src = "fn owner<T:Fn()->i64>(cb:T, k:i64)->i64 req k<=3 {
+        let f=|| k+2; k=9223372036854775807; ret f();
+    }";
+    ok(src);
+    reject(
+        &src.replace("let f=", "k=9223372036854775807; let f="),
+        "E_INT_OVERFLOW",
+    );
+}

@@ -360,6 +360,9 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn callee_of(&self, f: &FnDecl, node: Option<&HirExpr>, callee: &str) -> Callee {
+        if f.params.iter().any(|p| p.name == callee) {
+            return Callee::Static;
+        }
         let target = node.and_then(|e| match &e.kind {
             HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. } => {
                 Some(target)
@@ -404,6 +407,9 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn resolve_callee_sig(&self, f: &FnDecl, callee: &str) -> Option<Signature<'a>> {
+        if f.params.iter().any(|p| p.name == callee) {
+            return self.target_sig(f, &Callee::Static, callee, &[]);
+        }
         self.view.sig_named(&f.crate_name, callee)
     }
 

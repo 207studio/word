@@ -58,12 +58,45 @@ impl<'a> UnitCx<'_, 'a> {
             self.report_limit(f, stop);
             return (0, 0, 0);
         }
-        if self.diagnostics[before..]
-            .iter()
-            .any(|d| d.fatal_semantic_error())
-        {
+        if self.diagnostics.len() > before {
             let mut function_diags = self.diagnostics.split_off(before);
-            function_diags.retain(|d| !d.proof_failure());
+            let fatal = function_diags.iter().any(|d| d.fatal_semantic_error());
+            let mut seen = std::collections::HashSet::new();
+            let mut undecidable = None;
+            let detailed_views: std::collections::HashSet<_> = function_diags
+                .iter()
+                .filter(|d| d.code == "E_VIEW_MUTATE" && d.violated_contract.is_some())
+                .map(|d| d.span)
+                .collect();
+            function_diags.retain(|d| {
+                if fatal && d.proof_failure() {
+                    return false;
+                }
+                if d.code == "E_VIEW_MUTATE"
+                    && d.violated_contract.is_none()
+                    && detailed_views.contains(&d.span)
+                {
+                    return false;
+                }
+                if d.code == "E_CONTRACT_UNDECIDABLE" {
+                    undecidable.get_or_insert(d.span);
+                } else if let Some(at) = undecidable {
+                    let enclosing_assertion = d.code == "E_ASSERT_FAIL"
+                        && d.span.file_id == at.file_id
+                        && (d.line, d.col) < (at.line, at.col);
+                    if !enclosing_assertion
+                        && matches!(
+                            d.cause,
+                            crate::DiagCause::UnconfirmedCounterexample
+                                | crate::DiagCause::InsufficientInvariant
+                                | crate::DiagCause::UnsupportedTheory
+                        )
+                    {
+                        return false;
+                    }
+                }
+                seen.insert((d.code, d.span, d.message.clone()))
+            });
             self.diagnostics.extend(function_diags);
         }
         result
@@ -657,52 +690,86 @@ impl<'a> UnitCx<'_, 'a> {
         post: &VerifyState,
         input_vars: &BTreeSet<String>,
     ) -> Result<(), ProveErr> {
-        let mut pending: Vec<_> = post
-            .path_conds
-            .iter()
-            .skip(inputs.path_conds.len())
+        let postconditions = Formula::And(
+            post.path_conds
+                .iter()
+                .skip(inputs.path_conds.len())
+                .cloned()
+                .collect(),
+        )
+        .to_nnf();
+        let outputs: BTreeSet<_> = postconditions
+            .vars()
+            .difference(input_vars)
+            .cloned()
             .collect();
-        let mut outputs: BTreeSet<_> = pending
-            .iter()
-            .flat_map(|f| f.vars())
-            .filter(|name| !input_vars.contains(name))
-            .collect();
-        let mut incomplete = outputs
-            .iter()
-            .any(|name| post.terms.borrow().binary_of(name).is_some());
-        let mut inequalities = Vec::new();
-        while let Some(clause) = pending.pop() {
-            match clause {
-                Formula::And(parts) => pending.extend(parts),
-                _ if clause.vars().is_disjoint(&outputs) => {
-                    self.prove(&inputs.path_conds, clause)?;
-                }
-                Formula::Or(parts) => {
-                    incomplete = true;
-                    let guards: Vec<_> = parts
-                        .iter()
-                        .filter(|p| p.vars().is_disjoint(&outputs))
-                        .cloned()
-                        .collect();
-                    if !guards.is_empty() {
-                        let guard = Formula::Or(guards);
-                        let mut guarded = inputs.clone();
-                        guarded.path_conds.push(Formula::negation(guard.clone()));
-                        guarded.path_conds.extend(
-                            post.path_conds
-                                .iter()
-                                .skip(inputs.path_conds.len())
-                                .cloned(),
-                        );
-                        if self.inconsistent_entry(f, &guarded) {
-                            self.prove(&inputs.path_conds, &guard)?;
-                        }
+        let mut incomplete = outputs.iter().any(|name| {
+            post.terms.borrow().binary_of(name).is_some()
+                || !post.ssa_map.values().any(|v| v == name)
+        });
+        let mut branches = vec![(vec![&postconditions], Vec::new())];
+        let mut projected = Vec::new();
+        while let Some((mut pending, mut inequalities)) = branches.pop() {
+            let mut possible = true;
+            while let Some(clause) = pending.pop() {
+                match clause {
+                    Formula::True => {}
+                    Formula::False => {
+                        possible = false;
+                        break;
                     }
+                    Formula::And(parts) => pending.extend(parts),
+                    Formula::Or(parts) => {
+                        let Some((first, rest)) = parts.split_first() else {
+                            possible = false;
+                            break;
+                        };
+                        if branches.len() + projected.len() + rest.len() >= 64 {
+                            return Err(ProveErr::Unknown("extern disjunction limit".into()));
+                        }
+                        for part in rest {
+                            if !self.work.charge(
+                                f.span,
+                                "extern disjunction",
+                                1 + pending.len() + inequalities.len(),
+                            ) {
+                                return Err(ProveErr::Unknown("extern proof budget".into()));
+                            }
+                            let mut next = pending.clone();
+                            next.push(part);
+                            branches.push((next, inequalities.clone()));
+                        }
+                        pending.push(first);
+                    }
+                    Formula::Le(expr) => inequalities.push(expr.clone()),
+                    _ => incomplete = true,
                 }
-                Formula::Le(expr) => inequalities.push(expr.clone()),
-                _ => incomplete = true,
+            }
+            if possible {
+                projected.push(self.project_extern_branch(
+                    f,
+                    inputs,
+                    outputs.clone(),
+                    inequalities,
+                )?);
             }
         }
+        self.prove(&inputs.path_conds, &Formula::Or(projected))?;
+        if incomplete {
+            return Err(ProveErr::Unknown(
+                "incomplete extern result projection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn project_extern_branch(
+        &self,
+        f: &FnDecl,
+        inputs: &VerifyState,
+        mut outputs: BTreeSet<String>,
+        mut inequalities: Vec<LinExpr>,
+    ) -> Result<Formula, ProveErr> {
         let overflow = || ProveErr::Unknown("extern integer projection overflow".into());
         while let Some(name) = outputs
             .iter()
@@ -751,9 +818,9 @@ impl<'a> UnitCx<'_, 'a> {
                         .checked_scale(*b)
                         .and_then(|lhs| lhs.checked_sub(&hi.checked_scale(a)?))
                         .ok_or_else(overflow)?;
-                    if projected.coeffs.keys().all(|v| input_vars.contains(v)) {
-                        if !projected.coeffs.is_empty() || projected.constant > 0 {
-                            self.prove(&inputs.path_conds, &Formula::Le(projected))?;
+                    if projected.coeffs.is_empty() {
+                        if projected.constant > 0 {
+                            return Ok(Formula::False);
                         }
                     } else if !inequalities.contains(&projected) {
                         inequalities.push(projected);
@@ -761,12 +828,9 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        if incomplete {
-            return Err(ProveErr::Unknown(
-                "incomplete extern result projection".into(),
-            ));
-        }
-        Ok(())
+        Ok(Formula::And(
+            inequalities.into_iter().map(Formula::Le).collect(),
+        ))
     }
 
     pub(crate) fn push_undecidable(&mut self, f: &FnDecl, e: &Expr) {

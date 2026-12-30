@@ -22,7 +22,9 @@ struct Bindings<'a> {
 }
 
 pub(crate) fn has_definition(f: &FnDecl) -> bool {
-    f.is_ghost || crate::summary::returned_expression(f).is_some()
+    f.is_ghost
+        || crate::summary::pure_return(f).is_some()
+            && !word_verify_contracts::recursive_postcondition(f)
 }
 
 fn mathematical_signature(f: &FnDecl) -> bool {
@@ -87,8 +89,20 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         if depth > DEFINITION_LIMIT {
             return None;
         }
+        if caller.is_some_and(|b| b.values.contains_key(callee))
+            || caller.is_none()
+                && self
+                    .inputs
+                    .is_some_and(|(st, _)| st.var_types.contains_key(callee))
+        {
+            return None;
+        }
         let sig = self.cx.view.sig_named(owner, callee)?;
-        let inline = has_definition(&sig);
+        let defined = has_definition(&sig);
+        let contract = (!sig.is_ghost)
+            .then(|| sig.ensures.iter().find_map(returned_definition))
+            .flatten();
+        let inline = defined && contract.is_none();
         if matches!(self.purpose, Purpose::Totality(_)) && !mathematical_signature(&sig) {
             return None;
         }
@@ -97,7 +111,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             || sig.is_lemma
             || !sig.effects.is_empty()
             || !sig.requires.is_empty()
-                && (!inline || sig.is_ghost || !matches!(self.purpose, Purpose::Definition))
+                && (!defined || sig.is_ghost || !matches!(self.purpose, Purpose::Definition))
             || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
             || sig.params.len() != args.len()
             || sig.params.iter().any(|p| {
@@ -123,7 +137,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             return None;
         }
         let outer = self.in_definition;
-        self.in_definition |= inline;
+        self.in_definition |= inline || defined && !matches!(self.purpose, Purpose::Invariant);
         let mut values = HashMap::new();
         for (p, arg) in sig.params.iter().zip(args) {
             let actual = self.expr(arg, owner, caller, depth + 1)?;
@@ -140,7 +154,9 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 self.cx.prove(&st.path_conds, &goal).ok()?;
             }
         }
-        let body = if inline {
+        let body = if let Some(body) = contract {
+            body
+        } else if inline {
             let (tail, lets) = sig.body.split_last()?;
             for stmt in lets {
                 let (name, ty, value) = match &stmt.kind {
@@ -172,7 +188,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             };
             value
         } else {
-            sig.ensures.iter().find_map(returned_definition)?
+            return None;
         };
         let result = self.expr(body, &sig.crate_name, Some(&bindings), depth + 1);
         self.active.pop();

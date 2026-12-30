@@ -39,7 +39,9 @@ pub fn dispatch(view index: Slice<u8>) -> i64 {
         selector = wrapping_add(wrapping_mul(selector, 10), digit - 48);
         i = i + 1;
     }
-    ret 2;
+    let status = 2;
+    if status < 0 || status > 255 { ret 1; }
+    ret status;
 }
 "#;
 
@@ -103,7 +105,7 @@ impl Suite {
             .iter()
             .enumerate()
             .map(|(i, (_, f))| branch(i as i64 + 1, f));
-        let fallback = dispatch.body.len() - 1;
+        let fallback = dispatch.body.len() - 2;
         dispatch.body.splice(fallback..fallback, branches);
         let cases = cases
             .into_iter()
@@ -152,25 +154,29 @@ fn branch(selector: i64, test: &FnDecl) -> Stmt {
     let expr = |kind| Expr { kind, span };
     let stmt = |kind| Stmt { kind, span };
     let number = |value| expr(ExprKind::Int(value));
-    let compare =
-        |left: Expr, op, right| expr(ExprKind::BinOp(op, Box::new(left), Box::new(number(right))));
     let call = expr(ExprKind::Call {
         callee: test.name.clone(),
         args: vec![],
         type_args: vec![],
     });
-    let check = if test.ret_ty == Type::Unit {
-        stmt(StmtKind::Expr(call))
+    let then_body = if test.ret_ty == Type::Unit {
+        vec![
+            stmt(StmtKind::Expr(call)),
+            stmt(StmtKind::Return(number(0))),
+        ]
     } else {
-        stmt(StmtKind::If {
-            cond: compare(call, BinOp::Ne, 0),
-            then_body: vec![stmt(StmtKind::Return(number(1)))],
-            else_body: vec![],
-        })
+        vec![stmt(StmtKind::Assign {
+            name: "status".into(),
+            value: call,
+        })]
     };
     stmt(StmtKind::If {
-        cond: compare(expr(ExprKind::Var("selector".into())), BinOp::Eq, selector),
-        then_body: vec![check, stmt(StmtKind::Return(number(0)))],
+        cond: expr(ExprKind::BinOp(
+            BinOp::Eq,
+            Box::new(expr(ExprKind::Var("selector".into()))),
+            Box::new(number(selector)),
+        )),
+        then_body,
         else_body: vec![],
     })
 }

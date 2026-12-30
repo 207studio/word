@@ -217,3 +217,27 @@ fn overlap_uses_hir_array_lengths() {
     local.iface_args.push(named.target_ty);
     assert!(!cx.impls_overlap(&local, &other));
 }
+
+#[test]
+fn spec_dependencies_include_nested_model_and_invariant_calls() {
+    let call = |name: &str, args: Vec<Expr>| Expr {
+        kind: ExprKind::Call {
+            callee: name.into(),
+            args,
+            type_args: vec![],
+        },
+        span: SPAN,
+    };
+    let mut decl = property("db", "raw");
+    decl.models[0].expr = call("db::read", vec![var("raw")]);
+    decl.invariants
+        .push(call("permitted", vec![call("size", vec![var("raw")])]));
+    let program = Program {
+        structs: vec![decl],
+        ..Program::default()
+    };
+    assert_eq!(
+        specification_callees(&program),
+        ["read".into(), "size".into(), "permitted".into()].into()
+    );
+}

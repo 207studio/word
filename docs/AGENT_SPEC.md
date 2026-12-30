@@ -11,12 +11,11 @@ wordc test <file> [--solver=z3] [--runtime-checks]
 wordc run <file> [-- args...]  |  wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
 wordc ws verify <dir> --format=agent
-wordc ws build <dir> --crate=<name>
+wordc ws build <dir> --crate=<name> [--linker=none]
 wordc ws audit <dir> --format=agent
 ```
 
-Save the baseline separately. Verify before and after each repair with the same target and imports.
-Require exit 0 and `"ok": true` for agent verification. Review warnings and trust (§5–6).
+Save the baseline. Verify each repair with the same target and imports. Require exit 0 and `"ok": true`.
 
 - 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
 - 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure,
@@ -29,7 +28,10 @@ Require exit 0 and `"ok": true` for agent verification. Review warnings and trus
   It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-Keep contract imports and trap guards stable. `parallel-check` and `parallel-merge` accept `--std=DIR` or `WORD_STD`.
+Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
+`wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing a file.
+`wordc parallel-merge base.word a.word b.word -o out.word` verifies the merged program before writing it.
+Both commands accept `--std=DIR` or `WORD_STD`.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
@@ -42,8 +44,8 @@ Keep contract imports and trap guards stable. `parallel-check` and `parallel-mer
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
-- Use `|x| expr` with a callable bound or `move |x: i64| { ret x +% offset; }` to capture by value.
-  Put `eff` on the function or callable bound. A closure header takes no `eff`.
+- Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Use `move` to capture by value.
+  `F: Fn(i64{0..=100}) -> i64{0..=1005}` bounds callback inputs and results. Put `eff` on the bound or function.
 - `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
 - With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type.
@@ -85,7 +87,7 @@ Keep contract imports and trap guards stable. `parallel-check` and `parallel-mer
 - `i64{0..n}` requires 0 ≤ value < n. Use `0..=n` to include n. Parameter bounds use entry values.
 - `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
 - Range `for` loops infer index bounds. Simple counting `while` loops can infer bounds and progress.
-  Add `inv` after the range or condition for other facts. Prove it initially and after each iteration.
+  `inv` is a reserved keyword. Put it after the range or condition. Prove the invariant initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
 - Use pure single-expression helpers or proof-only `ghost fn valid(x: i64) -> bool { ret x >= 0; }`.
@@ -102,10 +104,8 @@ OS services, synchronization and threads. These permissions alone add no trust a
 Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
 
-- `stack_bound` flags recursion whose stack use may be unbounded (also surfaced as `W_STACK_BOUND` in
-  `warnings[]`). A termination measure alone gives no machine stack guarantee. Use
-  `wordc run --interp --call-depth=N <file>` to adjust the interpreter recursion limit (default 512),
-  and `--steps=N` to cap interpreter steps.
+- `stack_bound` and `W_STACK_BOUND` flag potentially unbounded stack use even with a termination measure.
+  `wordc run --interp --call-depth=N <file>` sets the recursion limit (default 512). `--steps=N` caps steps.
 - `user_trust_assumptions` includes `rt.trap` even in uncalled user functions.
 - `std_trust_assumptions` lists library markers. For binaries it includes only reachable std `rt.trap` calls.
 - `trust_assumptions` combines assumptions. A safe collection call can rely on std raw memory.
@@ -219,11 +219,11 @@ fn main() -> i64 {
 **Pure closure and console output**
 
 ```word
-fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 {
+fn apply<F: Fn(i64{0..=100}) -> i64{0..=1005}>(f: F, x: i64{0..=100}) -> i64 {
     ret f(x);
 }
 fn main() -> i64 eff { io } {
-    let n = apply(|x| x +% 1, 41);
+    let n = apply(|x| x + 1, 41);
     io.println(n);
     if n != 42 { ret 1; }
     ret 0;

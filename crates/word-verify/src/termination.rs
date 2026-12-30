@@ -33,6 +33,7 @@ pub(crate) struct CallGraph {
 }
 
 struct Scan<'p> {
+    locals: Vec<String>,
     fn_sigs: &'p HashMap<String, String>,
     structs: &'p [StructDecl],
     expanded: BTreeSet<(String, String, String)>,
@@ -67,6 +68,7 @@ impl CallGraph {
             let key = fn_canonical_key(f);
             let edges = adj.entry(key.clone()).or_default();
             let mut scan = Scan {
+                locals: f.params.iter().map(|p| p.name.clone()).collect(),
                 fn_sigs: &fn_sigs,
                 structs: &items.program.structs,
                 expanded: BTreeSet::new(),
@@ -249,6 +251,7 @@ fn collect_stmt_calls(
     scan: &mut Scan<'_>,
     out: &mut BTreeSet<String>,
 ) {
+    let mark = scan.locals.len();
     for stmt in stmts {
         match &stmt.kind {
             StmtKind::GhostLet { value, .. }
@@ -279,9 +282,7 @@ fn collect_stmt_calls(
                 scrutinee, arms, ..
             } => {
                 collect_expr_calls(caller_crate, scrutinee, scan, out);
-                for arm in arms {
-                    collect_stmt_calls(caller_crate, &arm.body, scan, out);
-                }
+                collect_arm_calls(caller_crate, arms, scan, out);
             }
             StmtKind::While {
                 test_prefix,
@@ -298,6 +299,31 @@ fn collect_stmt_calls(
             | StmtKind::Transition { .. }
             | StmtKind::Consume { .. } => {}
         }
+        if let StmtKind::Let { name, .. }
+        | StmtKind::LetMatch { name, .. }
+        | StmtKind::GhostLet {
+            name,
+            update: false,
+            ..
+        } = &stmt.kind
+        {
+            scan.locals.push(name.clone());
+        }
+    }
+    scan.locals.truncate(mark);
+}
+
+fn collect_arm_calls(
+    caller_crate: &str,
+    arms: &[MatchArm],
+    scan: &mut Scan<'_>,
+    out: &mut BTreeSet<String>,
+) {
+    let mark = scan.locals.len();
+    for arm in arms {
+        scan.locals.extend(arm.binding.iter().cloned());
+        collect_stmt_calls(caller_crate, &arm.body, scan, out);
+        scan.locals.truncate(mark);
     }
 }
 
@@ -311,6 +337,9 @@ fn collect_expr_calls(
         ExprKind::Call { callee, args, .. } => {
             for a in args {
                 collect_expr_calls(caller_crate, a, scan, out);
+            }
+            if scan.locals.iter().rev().any(|name| name == callee) {
+                return;
             }
             if let Some(k) = resolve_key(caller_crate, callee, scan.fn_sigs) {
                 out.insert(k);
@@ -332,7 +361,9 @@ fn collect_expr_calls(
                         field.clone(),
                     ))
                 {
+                    let locals = std::mem::take(&mut scan.locals);
                     collect_expr_calls(&decl.crate_name, default, scan, out);
+                    scan.locals = locals;
                 }
             }
         }
@@ -347,9 +378,7 @@ fn collect_expr_calls(
         }
         ExprKind::MatchExpr { scrutinee, arms } => {
             collect_expr_calls(caller_crate, scrutinee, scan, out);
-            for arm in arms {
-                collect_stmt_calls(caller_crate, &arm.body, scan, out);
-            }
+            collect_arm_calls(caller_crate, arms, scan, out);
         }
         _ => {
             for child in crate::own::children(expr) {

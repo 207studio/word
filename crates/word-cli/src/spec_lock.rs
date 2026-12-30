@@ -110,8 +110,8 @@ fn same_params(old: &[ast::Param], new: &[ast::Param]) -> bool {
         })
 }
 
-fn bounds(f: &ast::FnDecl) -> Vec<(String, Vec<ast::Bound>)> {
-    let mut bounds = f.type_bounds.clone();
+fn bounds(groups: &[(String, Vec<ast::Bound>)]) -> Vec<(String, Vec<ast::Bound>)> {
+    let mut bounds = groups.to_vec();
     for (_, group) in &mut bounds {
         for bound in group {
             match bound {
@@ -121,6 +121,19 @@ fn bounds(f: &ast::FnDecl) -> Vec<(String, Vec<ast::Bound>)> {
         }
     }
     bounds
+}
+
+fn impl_name(imp: &ast::IfaceImplDecl) -> String {
+    let mut iface = imp.iface_name.clone();
+    if !imp.iface_args.is_empty() {
+        let args = imp
+            .iface_args
+            .iter()
+            .map(ast::Type::display)
+            .collect::<Vec<_>>();
+        iface = format!("{iface}<{}>", args.join(", "));
+    }
+    format!("impl {iface} for {}", imp.target_ty.display())
 }
 
 fn body_source(f: &ast::FnDecl) -> String {
@@ -189,21 +202,6 @@ impl Guard<'_> {
         });
     }
 
-    fn clauses(&mut self, name: &str, span: Span, kind: &str, required: &[Expr], actual: &[Expr]) {
-        let mut remaining: Vec<_> = flatten_conjuncts(actual)
-            .into_iter()
-            .map(Expr::to_source)
-            .collect();
-        for clause in flatten_conjuncts(required).into_iter().map(Expr::to_source) {
-            if let Some(i) = remaining.iter().position(|e| e == &clause) {
-                remaining.swap_remove(i);
-            } else {
-                let change = if kind == "req" { "added" } else { "removed" };
-                self.reject(name, span, format!("{change} `{kind} {clause}`"));
-            }
-        }
-    }
-
     fn declarations<'a, T>(
         &mut self,
         kind: &str,
@@ -268,12 +266,62 @@ impl Guard<'_> {
         }
     }
 
-    fn effects(&mut self, f: &ast::FnDecl, ceiling: &[String]) {
-        for effect in &f.effects {
-            if !(ceiling.contains(effect)
-                || self.allow_safe_effects && super::plan::safe_effect(effect))
+    fn effects(
+        &mut self,
+        name: &str,
+        span: Span,
+        effects: &[String],
+        allowed: impl Fn(&String) -> bool,
+    ) {
+        for effect in effects {
+            if !allowed(effect) {
+                self.reject(name, span, format!("added effect `{effect}`"));
+            }
+        }
+    }
+
+    fn function_effects(&mut self, f: &ast::FnDecl, ceiling: &[String]) {
+        let allow_safe = self.allow_safe_effects;
+        self.effects(&f.name, f.span, &f.effects, |effect| {
+            ceiling.contains(effect) || allow_safe && super::plan::safe_effect(effect)
+        });
+    }
+
+    fn loops(&mut self, name: &str, old: &[(Span, bool)], new: &[(Span, bool)]) {
+        if old.len() != new.len() {
+            let unbounded = old.iter().filter(|(_, dec)| !dec).count();
+            if let Some(&(at, _)) = new.iter().filter(|(_, dec)| !dec).nth(unbounded) {
+                self.reject(name, at, "introduced unbounded loop without `dec`".into());
+                return;
+            }
+            let (shorter, longer) = if old.len() < new.len() {
+                (old, new)
+            } else {
+                (new, old)
+            };
+            let mut remaining = longer.iter();
+            if shorter
+                .iter()
+                .all(|(_, dec)| remaining.any(|(_, other)| dec == other))
             {
-                self.reject(&f.name, f.span, format!("added effect `{effect}`"));
+                return;
+            }
+            if old.len() < new.len() {
+                if let Some((i, &(at, _))) = new
+                    .iter()
+                    .enumerate()
+                    .find(|(i, (_, dec))| !dec && !matches!(old.get(*i), Some((_, false))))
+                {
+                    self.reject(name, at, format!("removed `dec` from loop {}", i + 1));
+                } else {
+                    self.reject(name, new[0].0, "changed loop `dec` sequence".into());
+                }
+                return;
+            }
+        }
+        for (i, (&(_, dec), &(at, has_dec))) in old.iter().zip(new).enumerate() {
+            if dec && !has_dec {
+                self.reject(name, at, format!("removed `dec` from loop {}", i + 1));
             }
         }
     }
@@ -282,7 +330,7 @@ impl Guard<'_> {
         let name = &new.name;
         if !same_params(&old.params, &new.params)
             || old.type_params != new.type_params
-            || bounds(old) != bounds(new)
+            || bounds(&old.type_bounds) != bounds(&new.type_bounds)
             || old.ret_ty != new.ret_ty
             || old.ret_ownership != new.ret_ownership
             || source(&old.ret_refinement) != source(&new.ret_refinement)
@@ -310,7 +358,7 @@ impl Guard<'_> {
             }
             return;
         }
-        self.effects(new, &old.effects);
+        self.function_effects(new, &old.effects);
         let mut actual_ens: Vec<_> = flatten_conjuncts(&new.ensures)
             .into_iter()
             .map(Expr::to_source)
@@ -615,14 +663,14 @@ fn verify_implication(
     };
     let old_prog = baseline.program;
     let mut dependencies = Sites::default();
-    dependencies.signature(&check_fn);
+    dependencies.function(&check_fn, false);
     let mut functions = dependencies
-        .reachable(&baseline.helpers)
+        .reachable(old_prog, &baseline.helpers)
         .into_values()
         .cloned()
         .collect::<Vec<_>>();
     functions.push(check_fn);
-    let synth = ast::Program {
+    let mut synth = ast::Program {
         consts: old_prog.consts.clone(),
         resources: old_prog.resources.clone(),
         structs: old_prog.structs.clone(),
@@ -630,6 +678,9 @@ fn verify_implication(
         functions,
         ..ast::Program::default()
     };
+    if word_surface::resolve_names_and_defaults(&mut synth).is_err() {
+        return false;
+    }
     let report = word_verify::Verifier::new(&synth).verify_uncached();
     report.diagnostics.is_empty()
 }
@@ -637,7 +688,7 @@ fn verify_implication(
 struct Baseline<'a> {
     program: &'a ast::Program,
     helpers: BTreeMap<&'a str, &'a ast::FnDecl>,
-    traps: BTreeMap<&'a str, (String, BTreeSet<&'a str>)>,
+    traps: BTreeMap<TrapNode<'a>, (TrapProjection<'a>, BTreeSet<&'a str>)>,
 }
 
 #[derive(Default)]
@@ -719,6 +770,9 @@ impl<'a> Scope<'a> {
     }
 
     fn rebound(&self, next: &Self, name: &str) -> bool {
+        if let Some((prefix, _)) = name.split_once("::") {
+            return self.rebound(next, prefix);
+        }
         if name.contains([':', '.']) || self.local.contains(name) {
             return false;
         }
@@ -732,160 +786,277 @@ impl<'a> Baseline<'a> {
     fn new(
         program: &'a ast::Program,
         sites: &BTreeMap<String, Sites<'a>>,
-        next: &BTreeMap<String, Sites>,
+        next: &TrapTargets,
     ) -> Self {
+        let prior = TrapTargets::new(program, sites);
         let mut roots = Sites::default();
         let mut functions = BTreeMap::new();
         let mut traps = BTreeMap::new();
+        let mut lock = |node, body, span, sites| {
+            let mut deps = Sites::default();
+            let slice = prior.projection(body, span, sites, &mut deps);
+            deps.definitions(program);
+            roots.calls.extend(deps.calls);
+            roots.values.extend(deps.values);
+            roots.methods.extend(deps.methods);
+            traps.insert(node, (slice, deps.names));
+        };
         for f in &program.functions {
             functions.insert(f.name.as_str(), f);
-            roots.signature(f);
-            if f.is_proof() {
-                roots.body(&f.body);
-            }
-            let prior = sites[&f.name].markers.get("rt.trap").map_or(0, Vec::len);
-            let retained = next
-                .get(&f.name)
-                .and_then(|s| s.markers.get("rt.trap"))
-                .map_or(0, Vec::len);
-            if retained > 0 && retained <= prior {
-                let mut deps = Sites::default();
-                let slice = trap_slice(&f.body, false, &mut deps);
-                roots.calls.extend(deps.calls);
-                roots.methods.extend(deps.methods);
-                traps.insert(f.name.as_str(), (block_source(&slice, f.span), deps.names));
+            if prior.function(&f.name)
+                && next.function(&f.name)
+                && next.direct.get(f.name.as_str()) <= prior.direct.get(f.name.as_str())
+            {
+                lock(
+                    TrapNode::Function(&f.name),
+                    &f.body,
+                    f.span,
+                    &sites[&f.name],
+                );
             }
         }
-        for f in &program.extern_fns {
-            roots.params(&f.params);
-            roots.exprs(f.requires.iter().chain(&f.ensures));
-        }
-        for m in program.ifaces.iter().flat_map(|i| &i.methods) {
-            roots.params(&m.params);
-            roots.exprs(
-                m.requires
-                    .iter()
-                    .chain(&m.ensures)
-                    .chain(&m.ret_refinement)
-                    .chain(&m.decreases),
+        for d in &program.drops {
+            lock(
+                TrapNode::Drop(&d.type_name),
+                &d.body,
+                d.span,
+                &sites[&format!("drop {}", d.type_name)],
             );
         }
-        for item in &program.structs {
-            roots.exprs(item.field_ranges.iter().flatten().chain(&item.invariants));
-            roots.exprs(item.models.iter().map(|m| &m.expr));
+        for f in &program.functions {
+            roots.function(f, f.is_proof());
         }
-        roots.exprs(
-            program
-                .type_aliases
-                .iter()
-                .filter_map(|t| t.refinement.as_ref()),
-        );
         for s in sites.values() {
+            if s.declaration_span.is_some() {
+                roots.calls.extend(&s.calls);
+                roots.values.extend(&s.values);
+                roots.methods.extend(&s.methods);
+            }
             roots.exprs(s.local_contracts.iter().copied());
         }
         Self {
             program,
-            helpers: roots.reachable(&functions),
+            helpers: roots.reachable(program, &functions),
             traps,
         }
     }
 }
 
+fn root_var(mut expr: &Expr) -> Option<&str> {
+    while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &expr.kind {
+        expr = base;
+    }
+    match &expr.kind {
+        ExprKind::Var(name) => Some(name),
+        _ => None,
+    }
+}
+
+fn write_target(stmt: &Stmt) -> Option<&str> {
+    use StmtKind::*;
+    match &stmt.kind {
+        Assign { name, .. }
+        | FieldAssign { target: name, .. }
+        | IndexAssign { array: name, .. } => Some(name),
+        PlaceAssign { target, .. } => root_var(target),
+        _ => None,
+    }
+}
+
+struct Argument<'a> {
+    target: TrapNode<'a>,
+    index: usize,
+    variables: std::ops::Range<usize>,
+    root: Option<&'a str>,
+}
+
 #[derive(Default)]
 struct Sites<'a> {
+    declaration_span: Option<Span>,
     markers: BTreeMap<String, Vec<Span>>,
-    loops: Vec<(Span, &'a [Expr], bool)>,
+    loops: Vec<(Span, bool)>,
     local_contracts: Vec<&'a Expr>,
     calls: Vec<&'a str>,
+    values: Vec<&'a str>,
     methods: Vec<&'a str>,
+    variables: Vec<&'a str>,
+    arguments: Vec<Argument<'a>>,
+    literals: Vec<(&'a str, &'a [(String, Expr)])>,
+    owned: Vec<&'a str>,
+    owned_bindings: Vec<(&'a str, &'a str)>,
     names: BTreeSet<&'a str>,
     locals: Vec<&'a str>,
+    bindings: Vec<(&'a str, &'a Stmt)>,
+    payloads: Vec<(&'a str, &'a Expr)>,
+    return_ty: Option<&'a ast::Type>,
+    in_closure: bool,
+    has_local_call: bool,
+    writes: BTreeSet<&'a str>,
+    captured_writes: BTreeSet<&'a str>,
     may_exit: bool,
 }
 
 impl<'a> Sites<'a> {
-    fn ty(&mut self, ty: &'a ast::Type) {
+    fn declaration(span: Span) -> Self {
+        Self {
+            declaration_span: Some(span),
+            ..Self::default()
+        }
+    }
+
+    fn owned_type(&mut self, ty: &'a ast::Type) {
+        use ast::Type::*;
+        if ty.is_stored_fn() {
+            return;
+        }
+        match ty {
+            Struct(name) | Enum(name) | Resource { name, .. } => {
+                self.owned.push(name);
+            }
+            Generic { name, args } => {
+                self.construct(name, args);
+            }
+            Array(inner, _) | NamedArray(inner, _) | Slice(inner) => self.owned_type(inner),
+            _ => {}
+        }
+    }
+
+    fn construct(&mut self, name: &'a str, args: &'a [ast::Type]) {
+        self.owned.push(name);
+        for ty in args {
+            self.owned_type(ty);
+        }
+    }
+
+    fn owned_binding(&mut self, name: &'a str, ty: &'a ast::Type) {
+        let start = self.owned.len();
+        self.owned_type(ty);
+        self.owned_bindings
+            .extend(self.owned[start..].iter().map(|&ty| (name, ty)));
+    }
+
+    fn binding(&mut self, stmt: &'a Stmt) {
+        if let StmtKind::Let { name, ty, .. } | StmtKind::LetMatch { name, ty, .. } = &stmt.kind {
+            self.owned_binding(name, ty);
+            self.bindings.push((name, stmt));
+        } else if let Some(name) = write_target(stmt) {
+            self.bindings.push((name, stmt));
+            if !self.locals.contains(&name) {
+                self.writes.insert(name);
+            }
+        }
+    }
+
+    fn ty(&mut self, ty: &'a ast::Type, span: Span) {
         use ast::Type::*;
         match ty {
             Struct(name) | Enum(name) | Resource { name, .. } => {
                 self.names.insert(name);
             }
             Generic { name, args } => {
+                if let Some(sig) = ty.stored_signature() {
+                    self.effects(&sig.allowed_effects, span);
+                }
                 self.names.insert(name);
-                self.types(args);
+                self.types(args, span);
             }
-            Array(inner, _) | Slice(inner) => self.ty(inner),
+            Array(inner, _) | Slice(inner) => self.ty(inner, span),
             NamedArray(inner, name) => {
                 self.names.insert(name);
-                self.ty(inner);
+                self.ty(inner, span);
             }
             _ => {}
         }
     }
 
-    fn types(&mut self, types: &'a [ast::Type]) {
+    fn types(&mut self, types: &'a [ast::Type], span: Span) {
         for ty in types {
-            self.ty(ty);
+            self.ty(ty, span);
         }
     }
 
     fn definitions(&mut self, program: &'a ast::Program) {
         let mut visited = BTreeSet::new();
+        self.expand_definitions(program, &mut visited);
+        self.names = visited;
+    }
+
+    fn expand_definitions(&mut self, program: &'a ast::Program, visited: &mut BTreeSet<&'a str>) {
         while let Some(name) = self.names.pop_first() {
             if !visited.insert(name) {
                 continue;
             }
             if let Some(c) = program.consts.iter().find(|c| c.name == name) {
-                self.ty(&c.ty);
+                self.ty(&c.ty, c.span);
                 self.expr(&c.value);
             }
+            if let Some(alias) = program.type_aliases.iter().find(|t| t.name == name) {
+                self.type_alias(alias);
+            }
             if let Some(item) = program.structs.iter().find(|s| s.name == name) {
-                for (_, ty) in &item.fields {
-                    self.ty(ty);
-                }
-                self.locals
-                    .extend(item.fields.iter().map(|(field, _)| field.as_str()));
-                self.exprs(item.field_ranges.iter().flatten().chain(&item.invariants));
+                self.structure(item);
                 for model in &item.models {
-                    self.ty(&model.ty);
+                    self.ty(&model.ty, model.span);
                     self.expr(&model.expr);
                 }
                 self.locals.clear();
             }
             if let Some(item) = program.enums.iter().find(|e| e.name == name) {
                 for ty in item.variants.iter().filter_map(|v| v.payload.as_ref()) {
-                    self.ty(ty);
+                    self.ty(ty, item.span);
                 }
             }
         }
-        self.names = visited;
+    }
+
+    fn structure(&mut self, item: &'a ast::StructDecl) {
+        for (_, ty) in &item.fields {
+            self.ty(ty, item.span);
+        }
+        self.exprs(item.defaults.iter().flatten());
+        self.locals
+            .extend(item.fields.iter().map(|(field, _)| field.as_str()));
+        self.exprs(item.field_ranges.iter().flatten().chain(&item.invariants));
+    }
+
+    fn type_alias(&mut self, alias: &'a ast::TypeAlias) {
+        self.ty(&alias.base, alias.span);
+        self.locals.push("v");
+        self.exprs(&alias.refinement);
+        self.locals.pop();
     }
 
     fn params(&mut self, params: &'a [ast::Param]) {
         for param in params {
-            self.ty(&param.ty);
+            self.locals.push(&param.name);
+            self.ty(&param.ty, param.span);
         }
         self.exprs(params.iter().filter_map(|p| p.refinement.as_ref()));
     }
 
-    fn signature(&mut self, f: &'a ast::FnDecl) {
-        self.ty(&f.ret_ty);
-        for (_, bounds) in &f.type_bounds {
+    fn type_bounds(&mut self, groups: &'a [(String, Vec<ast::Bound>)]) {
+        for (_, bounds) in groups {
             for bound in bounds {
                 match bound {
                     ast::Bound::Interface(b) => {
                         self.names.insert(&b.iface);
-                        self.types(&b.args);
+                        self.types(&b.args, b.span);
                     }
                     ast::Bound::Callable(b) => {
+                        self.effects(&b.allowed_effects, b.span);
                         for param in &b.inputs {
-                            self.ty(&param.ty);
+                            self.ty(&param.ty, b.span);
                         }
-                        self.ty(&b.result.ty);
+                        self.ty(&b.result.ty, b.span);
                     }
                 }
             }
         }
+    }
+
+    fn function(&mut self, f: &'a ast::FnDecl, include_body: bool) {
+        self.ty(&f.ret_ty, f.span);
+        self.type_bounds(&f.type_bounds);
         self.params(&f.params);
         self.exprs(
             f.requires
@@ -894,14 +1065,30 @@ impl<'a> Sites<'a> {
                 .chain(&f.ret_refinement)
                 .chain(&f.decreases),
         );
+        if include_body {
+            self.body(&f.body);
+        }
+        self.locals.clear();
     }
 
     fn reachable(
         mut self,
+        program: &'a ast::Program,
         functions: &BTreeMap<&'a str, &'a ast::FnDecl>,
     ) -> BTreeMap<&'a str, &'a ast::FnDecl> {
+        let qualified: BTreeMap<_, _> = functions
+            .values()
+            .filter_map(|f| {
+                let owner = f.method_of.as_deref()?;
+                let method = f.method_name.as_deref()?;
+                Some((format!("{owner}::{method}"), f.name.as_str()))
+            })
+            .collect();
         let mut found = BTreeMap::new();
-        while !self.calls.is_empty() || !self.methods.is_empty() {
+        let mut visited = BTreeSet::new();
+        loop {
+            self.expand_definitions(program, &mut visited);
+            self.calls.append(&mut self.values);
             for method in self.methods.drain(..) {
                 self.calls.extend(
                     functions
@@ -910,12 +1097,15 @@ impl<'a> Sites<'a> {
                         .map(|f| f.name.as_str()),
                 );
             }
-            while let Some(name) = self.calls.pop() {
-                if let Some(&f) = functions.get(name) {
-                    if found.insert(name, f).is_none() {
-                        self.signature(f);
-                        self.body(&f.body);
-                    }
+            let Some(name) = self.calls.pop() else {
+                break;
+            };
+            for key in std::iter::once(name).chain(qualified.get(name).copied()) {
+                let Some(&f) = functions.get(key) else {
+                    continue;
+                };
+                if found.insert(f.name.as_str(), f).is_none() {
+                    self.function(f, true);
                 }
             }
         }
@@ -937,9 +1127,21 @@ impl<'a> Sites<'a> {
         }
     }
 
+    fn arm(&mut self, scrutinee: &'a Expr, arm: &'a ast::MatchArm) {
+        self.exprs(&arm.pattern);
+        let before = self.locals.len();
+        if let Some(name) = arm.binding.as_deref() {
+            self.payloads.push((name, scrutinee));
+            self.locals.push(name);
+        }
+        self.body(&arm.body);
+        self.locals.truncate(before);
+    }
+
     fn body(&mut self, body: &'a [Stmt]) {
         let scope = self.locals.len();
         for stmt in body {
+            self.binding(stmt);
             if let StmtKind::Let { refinement, .. } | StmtKind::LetMatch { refinement, .. } =
                 &stmt.kind
             {
@@ -952,32 +1154,41 @@ impl<'a> Sites<'a> {
                     decreases,
                     ..
                 } => {
-                    self.loops
-                        .push((stmt.span, invariants, decreases.is_some()));
-                    self.local_contracts
-                        .extend(invariants.iter().chain(decreases));
+                    self.loops.push((stmt.span, decreases.is_some()));
+                    self.local_contracts.extend(decreases);
                     self.exprs(invariants.iter().chain(decreases));
                 }
                 StmtKind::GhostLet { value, .. } => self.expr(value),
-                StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
-                    self.exprs(arms.iter().filter_map(|a| a.pattern.as_ref()));
+                StmtKind::Return(value) => {
+                    self.may_exit = true;
+                    if !self.in_closure {
+                        if let (Some(name), Some(ty)) = (root_var(value), self.return_ty) {
+                            self.owned_binding(name, ty);
+                        }
+                    }
                 }
+                StmtKind::Break | StmtKind::Continue => self.may_exit = true,
                 _ => {}
             }
             word_cap::items::for_each_stmt_expr(stmt, &mut |e| self.expr(e));
-            for (index, block) in word_cap::items::child_blocks(stmt).into_iter().enumerate() {
-                let before = self.locals.len();
-                if let StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } = &stmt.kind {
-                    self.locals.extend(arms[index].binding.as_deref());
+            if let StmtKind::Match { scrutinee, arms }
+            | StmtKind::LetMatch {
+                scrutinee, arms, ..
+            } = &stmt.kind
+            {
+                for arm in arms {
+                    self.arm(scrutinee, arm);
                 }
-                self.body(block);
-                self.locals.truncate(before);
+            } else {
+                for block in word_cap::items::child_blocks(stmt) {
+                    self.body(block);
+                }
             }
             if let StmtKind::Let { name, ty, .. }
             | StmtKind::LetMatch { name, ty, .. }
             | StmtKind::GhostLet { name, ty, .. } = &stmt.kind
             {
-                self.ty(ty);
+                self.ty(ty, stmt.span);
                 self.locals.push(name);
             }
         }
@@ -990,27 +1201,64 @@ impl<'a> Sites<'a> {
         }
     }
 
+    fn arguments(
+        &mut self,
+        target: TrapNode<'a>,
+        span: Span,
+        type_args: &'a [ast::Type],
+        args: impl IntoIterator<Item = &'a Expr>,
+    ) {
+        for ty in type_args {
+            self.ty(ty, span);
+            self.owned_type(ty);
+        }
+        for (index, arg) in args.into_iter().enumerate() {
+            let start = self.variables.len();
+            let free = self.values.len();
+            self.expr(arg);
+            if self.in_closure {
+                self.captured_writes.extend(&self.values[free..]);
+            }
+            if start < self.variables.len() {
+                self.arguments.push(Argument {
+                    target,
+                    index,
+                    variables: start..self.variables.len(),
+                    root: root_var(arg),
+                });
+            }
+        }
+    }
+
     fn expr(&mut self, e: &'a Expr) {
         use ExprKind::*;
         match &e.kind {
-            Var(name) if name != "ret" && !self.locals.contains(&name.as_str()) => {
-                self.names.insert(name);
+            Var(name) if name != "ret" => {
+                self.variables.push(name);
+                if !self.locals.contains(&name.as_str()) {
+                    self.names.insert(name);
+                    self.values.push(name);
+                }
             }
             Call {
                 callee,
                 args,
                 type_args,
             } => {
-                self.types(type_args);
                 if !self.locals.contains(&callee.as_str()) {
+                    if let Some((prefix, _)) = callee.split_once("::") {
+                        self.names.insert(prefix);
+                    }
                     self.names.insert(callee);
+                    self.calls.push(callee);
+                } else if !self.in_closure {
+                    self.has_local_call = true;
                 }
-                self.calls.push(callee);
                 self.marker(callee, e.span);
                 for effect in word_cap::intrinsic_required_effects(callee) {
                     self.marker(effect, e.span);
                 }
-                self.exprs(args);
+                self.arguments(TrapNode::Function(callee), e.span, type_args, args);
             }
             MethodCall {
                 receiver,
@@ -1018,10 +1266,13 @@ impl<'a> Sites<'a> {
                 args,
                 type_args,
             } => {
-                self.types(type_args);
                 self.methods.push(method);
-                self.expr(receiver);
-                self.exprs(args);
+                self.arguments(
+                    TrapNode::Method(method),
+                    e.span,
+                    type_args,
+                    std::iter::once(&**receiver).chain(args),
+                );
             }
             Quantifier {
                 lower,
@@ -1037,7 +1288,7 @@ impl<'a> Sites<'a> {
             }
             BinOp(_, a, b) | Index(a, b) => self.exprs([&**a, b]),
             Cast(x, ty) => {
-                self.ty(ty);
+                self.ty(ty, e.span);
                 self.expr(x);
             }
             ArrayRepeatConst(x, name) => {
@@ -1056,7 +1307,9 @@ impl<'a> Sites<'a> {
                 type_args,
             } => {
                 self.names.insert(name);
-                self.types(type_args);
+                self.literals.push((name, fields));
+                self.construct(name, type_args);
+                self.types(type_args, e.span);
                 self.exprs(fields.iter().map(|(_, x)| x));
             }
             EnumVariant {
@@ -1066,24 +1319,32 @@ impl<'a> Sites<'a> {
                 ..
             } => {
                 self.names.insert(enum_name);
-                self.types(type_args);
+                self.construct(enum_name, type_args);
+                self.types(type_args, e.span);
                 self.exprs(payload.as_deref());
             }
             Closure(c) => {
                 let before = self.locals.len();
+                let in_closure = std::mem::replace(&mut self.in_closure, true);
+                let writes = std::mem::take(&mut self.writes);
+                let may_exit = self.may_exit;
                 for p in &c.params {
                     self.locals.push(&p.name);
                     if let Some(ty) = &p.ty {
-                        self.ty(ty);
+                        self.ty(ty, p.origin);
                     }
                 }
                 if let Some(hint) = &c.result_hint {
-                    self.ty(&hint.ty);
+                    self.ty(&hint.ty, e.span);
                 }
                 match &c.body {
                     ast::ClosureBody::Expr(x) => self.expr(x),
                     ast::ClosureBody::Block(block) => self.body(block),
                 }
+                self.captured_writes.append(&mut self.writes);
+                self.in_closure = in_closure;
+                self.writes = writes;
+                self.may_exit = may_exit;
                 self.locals.truncate(before);
             }
             IfExpr {
@@ -1098,8 +1359,7 @@ impl<'a> Sites<'a> {
             MatchExpr { scrutinee, arms } => {
                 self.expr(scrutinee);
                 for arm in arms {
-                    self.exprs(&arm.pattern);
-                    self.body(&arm.body);
+                    self.arm(scrutinee, arm);
                 }
             }
             _ => {}
@@ -1111,20 +1371,22 @@ fn sites(program: &ast::Program) -> BTreeMap<String, Sites<'_>> {
     let mut result = BTreeMap::<String, Sites>::new();
     for f in &program.functions {
         let s = result.entry(f.name.clone()).or_default();
+        s.owned_type(&f.ret_ty);
+        for param in &f.params {
+            if matches!(param.ownership, ast::Ownership::Own | ast::Ownership::Inout) {
+                s.owned_binding(&param.name, &param.ty);
+            }
+        }
         s.effects(&f.effects, f.span);
         if f.is_extern_c {
             s.marker("ffi", f.span);
         }
-        for (_, bounds) in &f.type_bounds {
-            for bound in bounds.iter().filter_map(ast::Bound::callable) {
-                s.effects(&bound.allowed_effects, bound.span);
-            }
-        }
-        s.exprs(f.requires.iter().chain(&f.ensures).chain(&f.decreases));
-        s.body(&f.body);
+        s.return_ty = Some(&f.ret_ty);
+        s.function(f, true);
     }
     for d in &program.drops {
         let s = result.entry(format!("drop {}", d.type_name)).or_default();
+        s.owned_bindings.push((&d.self_name, &d.type_name));
         s.effects(&d.effects, d.span);
         s.body(&d.body);
     }
@@ -1132,47 +1394,483 @@ fn sites(program: &ast::Program) -> BTreeMap<String, Sites<'_>> {
         for m in &i.methods {
             let s = result
                 .entry(format!("iface {}.{}", i.name, m.name))
-                .or_default();
+                .or_insert_with(|| Sites::declaration(m.span));
+            s.params(&m.params);
+            s.ty(&m.ret_ty, m.span);
             s.effects(&m.effects, m.span);
-            s.exprs(m.requires.iter().chain(&m.ensures).chain(&m.decreases));
+            s.exprs(
+                m.requires
+                    .iter()
+                    .chain(&m.ensures)
+                    .chain(&m.ret_refinement)
+                    .chain(&m.decreases),
+            );
+            s.locals.clear();
         }
+    }
+    for imp in &program.iface_impls {
+        let mut s = Sites::declaration(imp.span);
+        s.names.insert(&imp.iface_name);
+        s.types(&imp.iface_args, imp.span);
+        s.ty(&imp.target_ty, imp.span);
+        s.type_bounds(&imp.type_bounds);
+        result.insert(impl_name(imp), s);
     }
     for item in &program.structs {
-        let s = result.entry(format!("struct {}", item.name)).or_default();
-        s.exprs(item.defaults.iter().flatten().chain(&item.invariants));
+        let mut s = Sites::declaration(item.span);
+        s.structure(item);
         for m in &item.models {
-            result
+            let model = result
                 .entry(format!("model {}.{}", item.name, m.name))
-                .or_default()
-                .expr(&m.expr);
+                .or_insert_with(|| Sites::declaration(m.span));
+            model.locals.clone_from(&s.locals);
+            model.ty(&m.ty, m.span);
+            model.expr(&m.expr);
+            model.locals.clear();
         }
+        result.insert(format!("struct {}", item.name), s);
+    }
+    for t in &program.type_aliases {
+        let mut s = Sites::declaration(t.span);
+        s.type_alias(t);
+        result.insert(format!("type {}", t.name), s);
     }
     for c in &program.consts {
-        result
-            .entry(format!("const {}", c.name))
-            .or_default()
-            .expr(&c.value);
+        let mut s = Sites::declaration(c.span);
+        s.ty(&c.ty, c.span);
+        s.expr(&c.value);
+        result.insert(format!("const {}", c.name), s);
+    }
+    for e in &program.enums {
+        let mut s = Sites::declaration(e.span);
+        for ty in e.variants.iter().filter_map(|v| v.payload.as_ref()) {
+            s.ty(ty, e.span);
+        }
+        result.insert(format!("enum {}", e.name), s);
+    }
+    for f in &program.extern_fns {
+        let mut s = Sites::declaration(f.span);
+        s.params(&f.params);
+        s.ty(&f.ret_ty, f.span);
+        s.effects(&f.effects, f.span);
+        if !s.markers.contains_key("ffi") {
+            s.marker("ffi", f.span);
+        }
+        s.exprs(f.requires.iter().chain(&f.ensures));
+        result.insert(format!("extern {}", f.name), s);
     }
     result
 }
 
-fn trap_slice<'a>(body: &'a [Stmt], later: bool, deps: &mut Sites<'a>) -> Vec<Stmt> {
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum TrapNode<'a> {
+    Function(&'a str),
+    Method(&'a str),
+    Default(&'a str, &'a str),
+    Drop(&'a str),
+}
+
+#[derive(Default, PartialEq)]
+struct TrapProjection<'a> {
+    body: String,
+    implicit: BTreeSet<TrapNode<'a>>,
+}
+
+struct Aliases<'a> {
+    trapping: BTreeSet<&'a str>,
+    trapping_drops: BTreeSet<&'a str>,
+    closure_writes: BTreeMap<&'a str, BTreeSet<&'a str>>,
+}
+
+impl Aliases<'_> {
+    fn mutates(&self, exprs: &Sites, names: &BTreeSet<&str>) -> bool {
+        !exprs.writes.is_disjoint(names)
+            || !exprs.captured_writes.is_disjoint(names)
+            || exprs.names.iter().any(|name| {
+                self.closure_writes
+                    .get(name)
+                    .is_some_and(|writes| !writes.is_disjoint(names))
+            })
+    }
+}
+
+struct CallSignature<'a> {
+    params: &'a [ast::Param],
+    generic: bool,
+    scalar: bool,
+    returns_drop: bool,
+}
+
+impl CallSignature<'_> {
+    fn may_mutate(&self, index: usize) -> bool {
+        self.generic
+            || self
+                .params
+                .get(index)
+                .is_none_or(|p| matches!(p.ownership, ast::Ownership::Own | ast::Ownership::Inout))
+    }
+}
+
+#[derive(Default)]
+struct TrapTargets<'a> {
+    direct: BTreeMap<&'a str, usize>,
+    reached: BTreeSet<TrapNode<'a>>,
+    qualified: BTreeMap<String, &'a str>,
+    defaults: BTreeMap<&'a str, Vec<&'a str>>,
+    signatures: BTreeMap<TrapNode<'a>, Vec<CallSignature<'a>>>,
+}
+
+fn propagate<T: Copy + Ord>(
+    mut pending: Vec<T>,
+    mut dependents: BTreeMap<T, Vec<T>>,
+) -> BTreeSet<T> {
+    let mut reached = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        if reached.insert(node) {
+            pending.extend(dependents.remove(&node).into_iter().flatten());
+        }
+    }
+    reached
+}
+
+impl<'a> TrapTargets<'a> {
+    fn new(program: &'a ast::Program, sites: &BTreeMap<String, Sites<'a>>) -> Self {
+        use TrapNode::*;
+        let mut targets = Self::default();
+        let mut callers = BTreeMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
+        for f in &program.functions {
+            let node = Function(&f.name);
+            if let Some(spans) = sites[&f.name].markers.get("rt.trap") {
+                targets.direct.insert(&f.name, spans.len());
+            }
+            if let Some(method) = f.method_name.as_deref() {
+                callers.entry(node).or_default().push(Method(method));
+                if let Some(owner) = &f.method_of {
+                    targets
+                        .qualified
+                        .insert(format!("{owner}::{method}"), &f.name);
+                }
+            }
+        }
+        for item in &program.structs {
+            for ((field, _), default) in item.fields.iter().zip(&item.defaults) {
+                if default.is_some() {
+                    targets.defaults.entry(&item.name).or_default().push(field);
+                }
+            }
+        }
+        let mut connect = |node, s: &Sites<'a>| {
+            if s.markers.contains_key("rt.trap") {
+                pending.push(node);
+            }
+            for target in targets.dependencies(s) {
+                callers.entry(target).or_default().push(node);
+            }
+        };
+        for f in &program.functions {
+            connect(Function(&f.name), &sites[&f.name]);
+        }
+        for c in &program.consts {
+            connect(Function(&c.name), &sites[&format!("const {}", c.name)]);
+        }
+        for f in &program.extern_fns {
+            let mut result = Sites::default();
+            result.owned_type(&f.ret_ty);
+            connect(Function(&f.name), &result);
+        }
+        for d in &program.drops {
+            connect(Drop(&d.type_name), &sites[&format!("drop {}", d.type_name)]);
+        }
+        for item in &program.structs {
+            let mut members = Sites::default();
+            for (field, ty) in &item.fields {
+                if !item.view_fields.contains(field) {
+                    members.owned_type(ty);
+                }
+            }
+            connect(Drop(&item.name), &members);
+            for ((field, _), default) in item.fields.iter().zip(&item.defaults) {
+                if let Some(value) = default {
+                    let mut s = Sites::default();
+                    s.expr(value);
+                    connect(Default(&item.name, field), &s);
+                }
+            }
+        }
+        for item in &program.enums {
+            let mut members = Sites::default();
+            for ty in item.variants.iter().filter_map(|v| v.payload.as_ref()) {
+                members.owned_type(ty);
+            }
+            connect(Drop(&item.name), &members);
+        }
+        targets.reached = propagate(pending, callers);
+        for f in &program.functions {
+            let generic = !f.type_params.is_empty();
+            targets.signature(Function(&f.name), &f.params, generic, &f.ret_ty);
+            if let Some(method) = f.method_name.as_deref() {
+                targets.signature(Method(method), &f.params, generic, &f.ret_ty);
+            }
+        }
+        for f in &program.extern_fns {
+            targets.signature(Function(&f.name), &f.params, false, &f.ret_ty);
+        }
+        targets
+    }
+
+    fn type_drops(&self, ty: &'a ast::Type) -> bool {
+        let mut sites = Sites::default();
+        sites.owned_type(ty);
+        self.reaches_target(&sites)
+    }
+
+    fn signature(
+        &mut self,
+        target: TrapNode<'a>,
+        params: &'a [ast::Param],
+        generic: bool,
+        ty: &'a ast::Type,
+    ) {
+        let returns_drop = self.type_drops(ty);
+        self.signatures
+            .entry(target)
+            .or_default()
+            .push(CallSignature {
+                params,
+                generic,
+                scalar: Self::scalar(ty),
+                returns_drop,
+            });
+    }
+
+    fn callee(&self, name: &'a str) -> TrapNode<'a> {
+        TrapNode::Function(self.qualified.get(name).copied().unwrap_or(name))
+    }
+
+    fn function(&self, name: &'a str) -> bool {
+        self.reached.contains(&self.callee(name))
+    }
+
+    fn dependencies<'b>(&'b self, s: &'b Sites<'a>) -> impl Iterator<Item = TrapNode<'a>> + 'b {
+        use TrapNode::*;
+        let functions = s
+            .calls
+            .iter()
+            .chain(&s.values)
+            .map(|name| self.callee(name));
+        let defaults = s.literals.iter().flat_map(|&(name, fields)| {
+            self.defaults
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter_map(move |&field| {
+                    (!fields.iter().any(|(key, _)| key == field)).then_some(Default(name, field))
+                })
+        });
+        functions
+            .chain(s.methods.iter().map(|m| Method(m)))
+            .chain(s.owned.iter().map(|ty| Drop(ty)))
+            .chain(defaults)
+    }
+
+    fn reaches_target(&self, sites: &Sites<'a>) -> bool {
+        sites.markers.contains_key("rt.trap")
+            || self
+                .dependencies(sites)
+                .any(|target| self.reached.contains(&target))
+    }
+
+    fn signatures_for(&self, target: TrapNode<'a>) -> Option<&[CallSignature<'a>]> {
+        let target = match target {
+            TrapNode::Function(name) => self.callee(name),
+            _ => target,
+        };
+        self.signatures.get(&target).map(Vec::as_slice)
+    }
+
+    fn passes_drop(&self, sites: &Sites<'a>, aliases: &Aliases) -> bool {
+        sites.arguments.iter().any(|arg| {
+            sites.variables[arg.variables.clone()]
+                .iter()
+                .any(|v| aliases.trapping_drops.contains(v))
+                && self
+                    .signatures_for(arg.target)
+                    .is_none_or(|signatures| signatures.iter().any(|s| s.may_mutate(arg.index)))
+        })
+    }
+
+    fn reached_by(&self, sites: &Sites<'a>, aliases: &Aliases) -> bool {
+        self.reaches_target(sites)
+            || self.passes_drop(sites, aliases)
+            || aliases.mutates(sites, &aliases.trapping_drops)
+            || sites.bindings.iter().any(|(name, stmt)| {
+                aliases.trapping_drops.contains(name) && write_target(stmt).is_some()
+            })
+            || sites
+                .calls
+                .iter()
+                .chain(&sites.values)
+                .any(|n| aliases.trapping.contains(n))
+    }
+
+    fn scalar(ty: &ast::Type) -> bool {
+        ty.is_numeric() || matches!(ty, ast::Type::Bool | ast::Type::Unit)
+    }
+
+    fn scalar_call(&self, value: &'a Expr) -> bool {
+        let target = match &value.kind {
+            ExprKind::Call { callee, .. } => self.callee(callee),
+            ExprKind::MethodCall { method, .. } => TrapNode::Method(method),
+            _ => return false,
+        };
+        self.signatures
+            .get(&target)
+            .is_some_and(|s| s.iter().all(|sig| sig.scalar))
+    }
+
+    fn aliases(&self, sites: &Sites<'a>) -> Aliases<'a> {
+        use StmtKind::*;
+        let mut dependents = BTreeMap::<_, Vec<_>>::new();
+        let mut pending = Vec::new();
+        let mut drop_dependents = BTreeMap::<_, Vec<_>>::new();
+        let mut drops = Vec::new();
+        for &(name, ty) in &sites.owned_bindings {
+            if self.reached.contains(&TrapNode::Drop(ty)) {
+                drops.push(name);
+            }
+        }
+        for arg in &sites.arguments {
+            let Some(root) = arg.root else { continue };
+            if self.signatures_for(arg.target).is_some_and(|signatures| {
+                signatures
+                    .iter()
+                    .filter_map(|s| s.params.get(arg.index))
+                    .any(|param| self.type_drops(&param.ty))
+            }) {
+                drops.push(root);
+            }
+        }
+        let bindings = sites.bindings.iter().filter_map(|&(name, stmt)| {
+            let mut binding = Sites::default();
+            match &stmt.kind {
+                Let { ty, .. } | LetMatch { ty, .. } if Self::scalar(ty) => return None,
+                LetMatch { .. } => binding.body(std::slice::from_ref(stmt)),
+                Let { value, .. } | Assign { value, .. } if self.scalar_call(value) => return None,
+                Let { value, .. }
+                | Assign { value, .. }
+                | FieldAssign { value, .. }
+                | IndexAssign { value, .. }
+                | PlaceAssign { value, .. } => binding.expr(value),
+                _ => return None,
+            }
+            Some((name, binding))
+        });
+        let payloads = sites.payloads.iter().map(|&(name, scrutinee)| {
+            let mut binding = Sites::default();
+            binding.expr(scrutinee);
+            (name, binding)
+        });
+        let mut writes = Vec::new();
+        for (name, binding) in bindings.chain(payloads) {
+            if self.reaches_target(&binding) {
+                pending.push(name);
+            }
+            if self.dependencies(&binding).any(|node| match node {
+                TrapNode::Drop(_) => self.reached.contains(&node),
+                _ => self
+                    .signatures
+                    .get(&node)
+                    .is_some_and(|s| s.iter().any(|sig| sig.returns_drop)),
+            }) {
+                drops.push(name);
+            }
+            for dep in binding.variables {
+                drop_dependents.entry(dep).or_default().push(name);
+            }
+            writes.extend(binding.captured_writes.into_iter().map(|var| (name, var)));
+            for dep in binding.calls.into_iter().chain(binding.values) {
+                dependents.entry(dep).or_default().push(name);
+            }
+        }
+        let mut closure_writes = BTreeMap::<_, BTreeSet<_>>::new();
+        while let Some((name, var)) = writes.pop() {
+            if closure_writes.entry(name).or_default().insert(var) {
+                if let Some(aliases) = dependents.get(name) {
+                    writes.extend(aliases.iter().map(|&alias| (alias, var)));
+                }
+            }
+        }
+        Aliases {
+            trapping: propagate(pending, dependents),
+            trapping_drops: propagate(drops, drop_dependents),
+            closure_writes,
+        }
+    }
+
+    fn projection(
+        &self,
+        body: &'a [Stmt],
+        span: Span,
+        sites: &Sites<'a>,
+        deps: &mut Sites<'a>,
+    ) -> TrapProjection<'a> {
+        let aliases = self.aliases(sites);
+        let mut slice = trap_slice(body, false, deps, self, &aliases);
+        super::replay::strip_loop_proofs(&mut slice);
+        let implicit = self
+            .dependencies(sites)
+            .filter(|node| {
+                matches!(node, TrapNode::Drop(_) | TrapNode::Default(..))
+                    && self.reached.contains(node)
+            })
+            .collect();
+        TrapProjection {
+            body: if slice.is_empty() {
+                String::new()
+            } else {
+                block_source(&slice, span)
+            },
+            implicit,
+        }
+    }
+}
+
+fn trap_slice<'a>(
+    body: &'a [Stmt],
+    later: bool,
+    deps: &mut Sites<'a>,
+    traps: &TrapTargets<'a>,
+    aliases: &Aliases,
+) -> Vec<Stmt> {
     use StmtKind::*;
     let mut kept = Vec::new();
     for stmt in body.iter().rev() {
         let reaches = later || !kept.is_empty();
         let mut exprs = Sites::default();
+        exprs.binding(stmt);
         word_cap::items::for_each_stmt_expr(stmt, &mut |e| exprs.expr(e));
+        let drop_return = !aliases.trapping_drops.is_empty() && matches!(stmt.kind, Return(_));
+        let trapping = drop_return || traps.reached_by(&exprs, aliases);
+        if trapping && (drop_return || !word_cap::items::child_blocks(stmt).is_empty()) {
+            deps.body(std::slice::from_ref(stmt));
+            kept.push(stmt.clone());
+            continue;
+        }
+        let mutates = reaches && aliases.mutates(&exprs, &deps.names);
+        let has_call = exprs.has_local_call || !exprs.calls.is_empty() || !exprs.methods.is_empty();
+        let affects_later = mutates
+            || reaches && (exprs.may_exit || has_call && !exprs.names.is_disjoint(&deps.names));
         let kind = match &stmt.kind {
-            _ if exprs.markers.contains_key("rt.trap") => stmt.kind.clone(),
+            _ if trapping => stmt.kind.clone(),
             If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let then_body = trap_slice(then_body, reaches, deps);
-                let else_body = trap_slice(else_body, reaches, deps);
-                if then_body.is_empty() && else_body.is_empty() {
+                let then_body = trap_slice(then_body, reaches, deps, traps, aliases);
+                let else_body = trap_slice(else_body, reaches, deps, traps, aliases);
+                if then_body.is_empty() && else_body.is_empty() && !affects_later {
                     continue;
                 }
                 If {
@@ -1185,11 +1883,11 @@ fn trap_slice<'a>(body: &'a [Stmt], later: bool, deps: &mut Sites<'a>) -> Vec<St
                 let projected: Vec<_> = arms
                     .iter()
                     .map(|arm| ast::MatchArm {
-                        body: trap_slice(&arm.body, reaches, deps),
+                        body: trap_slice(&arm.body, reaches, deps, traps, aliases),
                         ..arm.clone()
                     })
                     .collect();
-                if projected.iter().all(|a| a.body.is_empty()) {
+                if projected.iter().all(|a| a.body.is_empty()) && !affects_later {
                     continue;
                 }
                 deps.exprs(arms.iter().filter_map(|a| a.pattern.as_ref()));
@@ -1201,37 +1899,56 @@ fn trap_slice<'a>(body: &'a [Stmt], later: bool, deps: &mut Sites<'a>) -> Vec<St
             While { .. } | LetMatch { .. } => {
                 let mut nested = Sites::default();
                 nested.body(std::slice::from_ref(stmt));
-                if !reaches && !nested.markers.contains_key("rt.trap") {
+                if !reaches && !traps.reached_by(&nested, aliases) {
                     continue;
                 }
                 deps.body(std::slice::from_ref(stmt));
                 stmt.kind.clone()
             }
-            Return(_) if reaches => Return(ast::Expr {
+            Return(_) if reaches && !mutates => Return(ast::Expr {
                 kind: ExprKind::Unit,
                 span: stmt.span,
             }),
             Break | Continue if reaches => stmt.kind.clone(),
-            Let { name, .. }
-            | Assign { name, .. }
-            | FieldAssign { target: name, .. }
-            | IndexAssign { array: name, .. }
-                if reaches && deps.names.contains(name.as_str()) =>
-            {
-                stmt.kind.clone()
-            }
+            Let { name, .. } if reaches && deps.names.contains(name.as_str()) => stmt.kind.clone(),
             PlaceAssign { .. } if reaches => stmt.kind.clone(),
-            _ if reaches
-                && (exprs.may_exit
-                    || (!exprs.calls.is_empty() || !exprs.methods.is_empty())
-                        && !exprs.names.is_disjoint(&deps.names)) =>
-            {
-                stmt.kind.clone()
-            }
+            _ if affects_later => stmt.kind.clone(),
             _ => continue,
         };
-        if !matches!(kind, Return(_)) {
-            word_cap::items::for_each_stmt_expr(stmt, &mut |e| deps.expr(e));
+        if trapping || !matches!(kind, Return(_)) {
+            let discarded = match &stmt.kind {
+                Return(e) | Expr(e) => Some(&e.kind),
+                Let { name, value, .. } | Assign { name, value }
+                    if !deps.names.contains(name.as_str()) =>
+                {
+                    Some(&value.kind)
+                }
+                _ => None,
+            };
+            match discarded.filter(|_| !affects_later) {
+                Some(ExprKind::Call { callee, args, .. })
+                    if traps.function(callee) && !traps.passes_drop(&exprs, aliases) =>
+                {
+                    deps.exprs(args)
+                }
+                Some(ExprKind::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                    ..
+                }) if traps.reached.contains(&TrapNode::Method(method))
+                    && !traps.passes_drop(&exprs, aliases) =>
+                {
+                    deps.expr(receiver);
+                    deps.exprs(args);
+                }
+                _ => {
+                    deps.calls.extend(exprs.calls);
+                    deps.methods.extend(exprs.methods);
+                    deps.calls.extend(exprs.values);
+                }
+            }
+            deps.names.extend(exprs.names);
         }
         kept.push(Stmt {
             kind,
@@ -1246,6 +1963,9 @@ fn check_bindings(
     guard: &mut Guard,
     baseline: &Baseline,
     new: &ast::Program,
+    old_sites: &BTreeMap<String, Sites>,
+    sites: &BTreeMap<String, Sites>,
+    traps: &TrapTargets,
     req: Option<&Request>,
 ) {
     let old = baseline.program;
@@ -1266,30 +1986,54 @@ fn check_bindings(
             after.resolve(&loaded.ws);
         }
     }
+    for (key, refs) in old_sites {
+        let Some(span) = refs.declaration_span else {
+            continue;
+        };
+        for &name in &refs.names {
+            if before.rebound(&after, name) {
+                let span = sites
+                    .get(key)
+                    .and_then(|s| s.declaration_span)
+                    .unwrap_or(span);
+                guard.reject(key, span, format!("rebound contract symbol `{name}`"));
+            }
+        }
+    }
     let functions: BTreeMap<_, _> = new.functions.iter().map(|f| (f.name.as_str(), f)).collect();
     for f in &old.functions {
         let Some(next) = functions.get(f.name.as_str()) else {
             continue;
         };
         let mut refs = Sites::default();
-        if let Some((previous, names)) = baseline.traps.get(f.name.as_str()) {
+        if let Some((previous, names)) = baseline.traps.get(&TrapNode::Function(&f.name)) {
             refs.names.extend(names);
-            let current = trap_slice(&next.body, false, &mut Sites::default());
-            if *previous != block_source(&current, next.span) {
+            let current = traps.projection(
+                &next.body,
+                next.span,
+                &sites[&next.name],
+                &mut Sites::default(),
+            );
+            if *previous != current {
                 guard.reject(
                     &f.name,
                     next.span,
                     "changed reachability of `rt.trap`".into(),
                 );
             }
+        } else if traps.function(&f.name) && !traps.direct.contains_key(f.name.as_str()) {
+            guard.reject(
+                &f.name,
+                next.span,
+                "introduced reachability of `rt.trap`".into(),
+            );
         }
-        refs.locals.extend(f.params.iter().map(|p| p.name.as_str()));
-        refs.names.retain(|name| !refs.locals.contains(name));
-        refs.signature(f);
-        if f.is_proof() || baseline.helpers.contains_key(f.name.as_str()) {
-            refs.body(&f.body);
-        }
-        refs.locals.clear();
+        refs.names
+            .retain(|name| !f.params.iter().any(|p| p.name == *name));
+        refs.function(
+            f,
+            f.is_proof() || baseline.helpers.contains_key(f.name.as_str()),
+        );
         refs.definitions(old);
         for name in refs.names {
             if before.rebound(&after, name) {
@@ -1299,6 +2043,44 @@ fn check_bindings(
                     format!("rebound contract symbol `{name}`"),
                 );
             }
+        }
+    }
+    let mut drops: BTreeMap<_, _> = new
+        .drops
+        .iter()
+        .map(|d| (d.type_name.as_str(), d))
+        .collect();
+    for d in &old.drops {
+        let key = format!("drop {}", d.type_name);
+        let Some(next) = drops.remove(d.type_name.as_str()) else {
+            guard.reject(&key, d.span, "missing baseline drop".into());
+            continue;
+        };
+        guard.effects(&key, next.span, &next.effects, |effect| {
+            d.effects.contains(effect)
+        });
+        let (previous, names) = &baseline.traps[&TrapNode::Drop(&d.type_name)];
+        let current = traps.projection(&next.body, next.span, &sites[&key], &mut Sites::default());
+        if *previous != current {
+            guard.reject(&key, next.span, "changed reachability of `rt.trap`".into());
+        }
+        for &name in names {
+            if name != d.self_name && before.rebound(&after, name) {
+                guard.reject(&key, next.span, format!("rebound contract symbol `{name}`"));
+            }
+        }
+    }
+    for d in drops.values() {
+        let key = format!("drop {}", d.type_name);
+        if !d.effects.is_empty() {
+            guard.reject(&key, d.span, "introduced effect in drop".into());
+        }
+        if (old.structs.iter().any(|s| s.name == d.type_name)
+            || old.enums.iter().any(|e| e.name == d.type_name))
+            && (traps.reaches_target(&sites[&key])
+                || traps.reached.contains(&TrapNode::Drop(&d.type_name)))
+        {
+            guard.reject(&key, d.span, "introduced reachability of `rt.trap`".into());
         }
     }
 }
@@ -1312,13 +2094,38 @@ pub(crate) fn compare(
 ) -> Vec<Diagnostic> {
     let old_sites = sites(old);
     let next_sites = sites(new);
-    let baseline = Baseline::new(old, &old_sites, &next_sites);
+    let traps = TrapTargets::new(new, &next_sites);
+    let baseline = Baseline::new(old, &old_sites, &traps);
     let mut guard = Guard {
         file,
         allow_safe_effects,
         diagnostics: Vec::new(),
     };
-    check_bindings(&mut guard, &baseline, new, req);
+    let old_imports: BTreeSet<_> = old.imports.iter().collect();
+    let new_imports: BTreeSet<_> = new.imports.iter().collect();
+    for path in old_imports.difference(&new_imports) {
+        guard.reject(
+            &format!("import {path}"),
+            Span::new(1, 1),
+            format!("missing baseline import `{path}`"),
+        );
+    }
+    for path in new_imports.difference(&old_imports) {
+        guard.reject(
+            &format!("import {path}"),
+            Span::new(1, 1),
+            format!("introduced import `{path}`"),
+        );
+    }
+    check_bindings(
+        &mut guard,
+        &baseline,
+        new,
+        &old_sites,
+        &next_sites,
+        &traps,
+        req,
+    );
     guard.declarations(
         "const",
         &old.consts,
@@ -1363,6 +2170,17 @@ pub(crate) fn compare(
         },
     );
     guard.declarations(
+        "resource",
+        &old.resources,
+        &new.resources,
+        |r| (&r.name, r.span),
+        |g, a, b| {
+            if a.is_pub != b.is_pub || a.states != b.states {
+                g.reject(&b.name, b.span, "changed resource definition".into());
+            }
+        },
+    );
+    guard.declarations(
         "iface",
         &old.ifaces,
         &new.ifaces,
@@ -1381,6 +2199,28 @@ pub(crate) fn compare(
             }
         },
     );
+    let mut implementations = BTreeMap::new();
+    for imp in &new.iface_impls {
+        let key = impl_name(imp);
+        if implementations.insert(key.clone(), imp).is_some() {
+            guard.reject(&key, imp.span, "duplicate interface implementation".into());
+        }
+    }
+    for imp in &old.iface_impls {
+        let key = impl_name(imp);
+        let Some(next) = implementations.remove(&key) else {
+            guard.reject(&key, imp.span, "missing baseline impl".into());
+            continue;
+        };
+        if imp.iface_args != next.iface_args
+            || imp.target_ty != next.target_ty
+            || imp.type_params != next.type_params
+            || bounds(&imp.type_bounds) != bounds(&next.type_bounds)
+            || imp.method_fns != next.method_fns
+        {
+            guard.reject(&key, next.span, "changed interface implementation".into());
+        }
+    }
     let externs = guard.declarations(
         "extern function",
         &old.extern_fns,
@@ -1412,7 +2252,7 @@ pub(crate) fn compare(
         if f.is_extern_c {
             guard.reject(&f.name, f.span, "added extern function".into());
         } else {
-            guard.effects(f, &[]);
+            guard.function_effects(f, &[]);
         }
     }
     for (name, next) in next_sites {
@@ -1426,14 +2266,7 @@ pub(crate) fn compare(
             }
         }
         if let Some(previous) = previous {
-            for (i, &(span, inv, dec)) in previous.loops.iter().enumerate() {
-                let (at, remaining, has_dec) =
-                    next.loops.get(i).copied().unwrap_or((span, &[], false));
-                guard.clauses(&name, at, "inv", inv, remaining);
-                if dec && !has_dec {
-                    guard.reject(&name, at, format!("removed `dec` from loop {}", i + 1));
-                }
-            }
+            guard.loops(&name, &previous.loops, &next.loops);
         }
     }
     guard.diagnostics

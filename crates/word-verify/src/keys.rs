@@ -27,6 +27,7 @@ pub(crate) struct ProofGroup<'a> {
 #[derive(Default)]
 struct ProofReads {
     summaries: BTreeMap<String, String>,
+    spec_calls: BTreeSet<String>,
     projections: BTreeMap<DefId, Projection>,
 }
 
@@ -185,7 +186,7 @@ impl Frozen<'_> {
             "solver:bounded-v2",
             options.solver_identity().unwrap_or("z3-unavailable"),
             "synthesis:cfg-v3",
-            "intrinsics:checked-v3",
+            "intrinsics:checked-v4",
             "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
@@ -254,7 +255,7 @@ impl Frozen<'_> {
         env.finish_hex()
     }
 
-    fn summary(&self, key: &str) -> String {
+    fn summary(&self, key: &str, spec_calls: &BTreeSet<String>) -> String {
         let mut h = DomainHasher::new("WORD_SUMMARY_3");
         h.write_str(key);
         let summary = self.view.program.summaries.by_key.get(key);
@@ -282,9 +283,14 @@ impl Frozen<'_> {
                 continue;
             };
             let slice = matches!(f.ret_ty, word_ast::Type::Slice(_)) && f.body.len() == 1;
+            let inline = if seen.is_empty() && !spec_calls.contains(&f.name) {
+                crate::summary::returned_expression(f)
+            } else {
+                crate::summary::pure_return(f)
+            };
             if f.is_ghost
                 || !slice
-                    && (crate::summary::returned_expression(f).is_none()
+                    && (inline.is_none()
                         || !(f.ret_ty.is_integer() || f.ret_ty == word_ast::Type::Bool))
                 || !seen.insert(fn_canonical_key(f))
             {
@@ -456,7 +462,7 @@ impl Frozen<'_> {
             reads
                 .summaries
                 .entry(key.to_owned())
-                .or_insert_with(|| self.summary(key))
+                .or_insert_with(|| self.summary(key, &reads.spec_calls))
                 .clone()
         };
         let interface = record::digest(
@@ -485,7 +491,10 @@ impl Frozen<'_> {
     }
 
     pub(crate) fn proof_groups(&self, units: Vec<UnitId>) -> Vec<ProofGroup<'_>> {
-        let mut reads = ProofReads::default();
+        let mut reads = ProofReads {
+            spec_calls: word_verify_contracts::specification_callees(self.program),
+            ..ProofReads::default()
+        };
         let mut members: Vec<_> = units
             .into_iter()
             .map(|unit| self.member(unit, &mut reads))

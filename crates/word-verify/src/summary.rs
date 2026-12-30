@@ -7,6 +7,13 @@ use word_ast::ast::*;
 pub(crate) type PayloadBounds = BTreeMap<i64, (i128, i128)>;
 
 pub(crate) fn returned_expression(f: &FnDecl) -> Option<&Expr> {
+    if !f.ensures.is_empty() {
+        return None;
+    }
+    pure_return(f)
+}
+
+pub(crate) fn pure_return(f: &FnDecl) -> Option<&Expr> {
     let [Stmt {
         kind: StmtKind::Return(expr),
         ..
@@ -17,7 +24,6 @@ pub(crate) fn returned_expression(f: &FnDecl) -> Option<&Expr> {
     (!f.is_lemma
         && !f.is_extern_c
         && f.effects.is_empty()
-        && f.ensures.is_empty()
         && f.ret_ownership == Ownership::Copy
         && f.params
             .iter()

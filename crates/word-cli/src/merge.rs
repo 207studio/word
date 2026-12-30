@@ -237,23 +237,26 @@ pub fn run_parallel_op(
 
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
     let decls_base = declarations(&src_base);
-    for (agent, path, src, program, hashes, changed) in [
-        ("agent_a", a_p, &src_a, &prog_a, &a_c, &mut a_changed),
-        ("agent_b", b_p, &src_b, &prog_b, &b_c, &mut b_changed),
-    ] {
-        let weakened: BTreeSet<_> = spec_lock::compare(
+    let weakenings = |program: &ast::Program, path: &str, input: &str| {
+        spec_lock::compare(
             &base,
             program,
             path,
             false,
-            Some(&request(path, target, std_dir)),
+            Some(&request(input, target, std_dir)),
         )
         .into_iter()
         .filter(|d| d.code == "E_SPEC_WEAKENED")
-        .map(|d| d.function)
-        .collect();
+        .map(|d| d.function.replace(' ', ":"))
+        .collect::<BTreeSet<_>>()
+    };
+    for (agent, path, src, program, hashes, changed) in [
+        ("agent_a", a_p, &src_a, &prog_a, &a_c, &mut a_changed),
+        ("agent_b", b_p, &src_b, &prog_b, &b_c, &mut b_changed),
+    ] {
+        let mut weakened = weakenings(program, path, path);
         for name in &all_fns {
-            let rejected = weakened.contains(name);
+            let rejected = weakened.remove(name);
             if rejected || hashes.get(name) != base_c.get(name) {
                 contracts.record(agent, name, rejected);
             }
@@ -264,21 +267,36 @@ pub fn run_parallel_op(
             let Some((kind, name)) = key.split_once(':') else {
                 continue;
             };
-            if decls_base.get(key) == decls.get(key) {
+            let modified = decls_base.get(key) != decls.get(key);
+            if kind == "drop" {
+                if weakened.remove(key) {
+                    contracts.record(agent, key, true);
+                }
+                if modified && !changed.contains(key) {
+                    changed.push(key.clone());
+                }
                 continue;
             }
-            let rejected = weakened.contains(name);
-            match kind {
-                "drop" => {}
-                "extern" => contracts.record(agent, key, rejected),
-                "const" | "type" | "struct" | "enum" | "iface" if rejected => {
-                    contracts.record(agent, key, true)
-                }
-                _ => continue,
+            if !modified
+                || !matches!(
+                    kind,
+                    "extern" | "const" | "type" | "struct" | "enum" | "resource" | "iface"
+                )
+            {
+                continue;
             }
+            let by_name = weakened.remove(name);
+            let rejected = weakened.remove(key) || by_name;
+            if !rejected && kind != "extern" {
+                continue;
+            }
+            contracts.record(agent, key, rejected);
             if !changed.contains(key) {
                 changed.push(key.clone());
             }
+        }
+        for key in weakened {
+            contracts.record(agent, &key, true);
         }
     }
     if contracts.weakened.is_empty()
@@ -288,18 +306,8 @@ pub fn run_parallel_op(
     {
         let path = merge_out.unwrap_or(base_p);
         let merged = parse(path, &src_merge.merged);
-        for name in spec_lock::compare(
-            &base,
-            &merged,
-            path,
-            false,
-            Some(&request(base_p, target, std_dir)),
-        )
-        .into_iter()
-        .map(|d| d.function)
-        .collect::<BTreeSet<_>>()
-        {
-            contracts.record("merged", &name, true);
+        for key in weakenings(&merged, path, base_p) {
+            contracts.record("merged", &key, true);
         }
     }
     let contract_fields = contracts.fields(agent_fmt);
@@ -317,7 +325,7 @@ pub fn run_parallel_op(
         if !allow_contract_weakening && !contracts.weakened.is_empty() {
             if agent_fmt {
                 println!(
-                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "warnings": [], {contract_fields}}}"#
+                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", "warnings": [], {contract_fields}}}"#
                 );
             } else {
                 eprintln!("[E_SPEC_WEAKENED] merge would weaken contracts. Use --allow-contract-weakening to permit this change | {contract_fields}");
@@ -417,8 +425,13 @@ pub fn run_parallel_op(
     };
 
     if agent_fmt {
+        let code = if status == "contract_weakened" {
+            r#""code": "E_SPEC_WEAKENED", "#
+        } else {
+            ""
+        };
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}{}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, {code}\"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}{}}}",
             ok,
             json_str(status),
             mergeable,
@@ -430,6 +443,9 @@ pub fn run_parallel_op(
             merged_trust.map(|(t, unverified)| format!(", {}", t.report_fields(&unverified))).unwrap_or_else(|| r#", "warnings": []"#.to_owned())
         );
     } else {
+        if status == "contract_weakened" {
+            eprintln!("[E_SPEC_WEAKENED] merge would weaken contracts");
+        }
         let assumed = merged_trust
             .and_then(|(t, _)| t.qualifier().map(|_| format!(" | {}", t.proven())))
             .unwrap_or_default();

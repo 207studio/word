@@ -16,10 +16,7 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     let snapshot = SourceSnapshot::new(0, text);
     let hash = sha256_hex(text.as_bytes());
     let mut edits = Vec::new();
-    while edits.len() < LIMIT {
-        let Err(message) = word_parse::Parser::new(tokens.clone()).parse_program_syntax() else {
-            break;
-        };
+    while let Err(message) = word_parse::Parser::new(tokens.clone()).parse_program_syntax() {
         let (Some(line), Some(col)) = crate::json::extract_line_col(&message) else {
             break;
         };
@@ -81,6 +78,7 @@ pub struct Insertion {
 pub struct Proposal {
     pub text: String,
     pub insertions: Vec<Insertion>,
+    pub keyword_repair: bool,
 }
 
 pub struct History {
@@ -134,6 +132,7 @@ impl History {
                     Proposal {
                         text: out,
                         insertions: Vec::new(),
+                        keyword_repair: false,
                     }
                 })
             })
@@ -159,6 +158,7 @@ impl History {
                 return self.visit(&out).then_some(Proposal {
                     text: out,
                     insertions: Vec::new(),
+                    keyword_repair: true,
                 });
             }
         }
@@ -221,6 +221,7 @@ impl History {
         self.visit(&out).then_some(Proposal {
             text: out,
             insertions,
+            keyword_repair: false,
         })
     }
 }

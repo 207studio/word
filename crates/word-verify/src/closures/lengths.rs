@@ -137,110 +137,58 @@ fn literal_length(value: &Expr) -> Option<i128> {
     (n > 0).then_some(n)
 }
 
-#[derive(Default)]
-struct Locals<'a> {
-    values: BTreeMap<&'a str, &'a Expr>,
-    unstable: BTreeSet<&'a str>,
+#[derive(Clone, Default)]
+struct Locals {
+    values: BTreeMap<String, LinExpr>,
+    version: usize,
 }
 
-impl<'a> Locals<'a> {
-    fn new(f: &'a FnDecl, view: &HirView<'_>) -> Self {
-        let mut names: BTreeSet<_> = f.params.iter().map(|p| p.name.as_str()).collect();
-        let mut locals = Self::default();
-        let mut blocks = vec![f.body.as_slice()];
-        let mut exprs = Vec::new();
-        while let Some(block) = blocks.pop() {
-            for stmt in block {
-                blocks.extend(word_cap::items::child_blocks(stmt));
-                word_cap::items::for_each_stmt_expr(stmt, &mut |e| exprs.push(e));
-                if let StmtKind::LetMatch { arms, .. } | StmtKind::Match { arms, .. } = &stmt.kind {
-                    locals
-                        .unstable
-                        .extend(arms.iter().filter_map(|arm| arm.binding.as_deref()));
-                }
-                match &stmt.kind {
-                    StmtKind::Let { name, value, .. } => {
-                        if !names.insert(name) {
-                            locals.unstable.insert(name);
-                        }
-                        locals.values.insert(name, value);
-                    }
-                    StmtKind::Assign { name, .. }
-                    | StmtKind::LetMatch { name, .. }
-                    | StmtKind::FieldAssign { target: name, .. } => {
-                        locals.unstable.insert(name);
-                    }
-                    _ => {}
-                }
+impl Locals {
+    fn path(&self, path: &str) -> Option<LinExpr> {
+        if let Some(v) = self.values.get(path) {
+            return Some(v.clone());
+        }
+        if let Some((root, tail)) = path.split_once('.') {
+            if let Some(v) = self.values.get(root) {
+                let name = crate::state::single_var(v)?;
+                return Some(LinExpr::var(format!("{name}.{tail}")));
             }
         }
-        while let Some(e) = exprs.pop() {
-            exprs.extend(crate::own::children(e));
-            if let ExprKind::Call { callee, args, .. } = &e.kind {
-                if let Some(sig) = view.sig_named(&f.crate_name, callee) {
-                    for (arg, param) in args.iter().zip(&sig.params) {
-                        if param.ownership == Ownership::Inout {
-                            if let Some(root) = crate::summary::place_root_var(arg) {
-                                locals.unstable.insert(root);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        locals
+        Some(LinExpr::var(path))
+    }
+
+    fn bind(&mut self, name: &str, rhs: Option<&Expr>) {
+        let value = rhs.and_then(|e| self.value(e, false));
+        let length = rhs.and_then(|e| self.value(e, true));
+        self.version += 1;
+        let symbol = format!("$local{}:{name}", self.version);
+        self.values.insert(
+            name.to_owned(),
+            value.unwrap_or_else(|| LinExpr::var(&symbol)),
+        );
+        self.values.insert(
+            format!("{name}.len"),
+            length.unwrap_or_else(|| LinExpr::var(format!("{symbol}.len"))),
+        );
     }
 
     fn value(&self, e: &Expr, length: bool) -> Option<LinExpr> {
-        let mut current = e;
-        let mut length = length;
-        for _ in 0..=self.values.len() {
-            if length {
-                if let Some(n) = literal_length(current) {
-                    return Some(LinExpr::constant(n));
-                }
-            } else {
-                if let Some(n) = current.pattern_integer() {
-                    return Some(LinExpr::constant(n));
-                }
-                match &current.kind {
-                    ExprKind::Bool(b) => return Some(LinExpr::constant(i128::from(*b))),
-                    ExprKind::Call { callee, args, .. }
-                        if callee == "slice.len" && args.len() == 1 =>
-                    {
-                        current = &args[0];
-                        length = true;
-                    }
-                    _ => {}
-                }
+        if length {
+            if let Some(n) = literal_length(e) {
+                return Some(LinExpr::constant(n));
             }
-            let path = field_path(current)?;
-            let base = if let Some(base) = path.strip_suffix(".len").filter(|_| !length) {
-                length = true;
-                base
-            } else {
-                path.as_str()
-            };
-            if self.unstable.contains(base.split('.').next()?) {
-                return None;
-            }
-            let Some(value) = self.values.get(base).filter(|v| {
-                matches!(
-                    v.kind,
-                    ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Bool(_)
-                ) || v.pattern_integer().is_some()
-                    || length && literal_length(v).is_some()
-                    || matches!(&v.kind, ExprKind::Call { callee, .. } if callee == "slice.len")
-            }) else {
-                return Some(LinExpr::var(if length {
-                    format!("{base}.len")
-                } else {
-                    path
-                }));
-            };
-            current = value;
+            return self.path(&format!("{}.len", field_path(e)?));
         }
-        None
+        if let Some(n) = e.pattern_integer() {
+            return Some(LinExpr::constant(n));
+        }
+        match &e.kind {
+            ExprKind::Bool(b) => Some(LinExpr::constant(i128::from(*b))),
+            ExprKind::Call { callee, args, .. } if callee == "slice.len" && args.len() == 1 => {
+                self.value(&args[0], true)
+            }
+            _ => self.path(&field_path(e)?),
+        }
     }
 
     fn linear(&self, e: &Expr) -> Option<LinExpr> {
@@ -261,7 +209,7 @@ impl<'a> Locals<'a> {
     fn assume(
         &self,
         program: &Program,
-        crate_name: &str,
+        owner: &FnDecl,
         facts: &mut Facts,
         e: &Expr,
         positive: bool,
@@ -279,10 +227,14 @@ impl<'a> Locals<'a> {
                     pending.push(((**r).clone(), positive, depth));
                 }
                 ExprKind::BinOp(op, l, r) => self.compare(facts, *op, l, r, positive),
-                ExprKind::Call { callee, args, .. } if depth < 4 => {
+                ExprKind::Call { callee, args, .. }
+                    if depth < 4
+                        && !self.values.contains_key(callee)
+                        && !owner.params.iter().any(|p| p.name == *callee) =>
+                {
                     if let Some(cand) = program.functions.iter().find(|cand| {
                         (cand.name == *callee || crate::cap::fn_canonical_key(cand) == *callee)
-                            && (cand.crate_name == crate_name || cand.crate_name.is_empty())
+                            && (cand.crate_name == owner.crate_name || cand.crate_name.is_empty())
                             && cand.effects.is_empty()
                             && cand.requires.is_empty()
                             && cand.type_params.is_empty()
@@ -299,7 +251,9 @@ impl<'a> Locals<'a> {
                                 .zip(args)
                                 .map(|(p, a)| (p.name.as_str(), a))
                                 .collect();
-                            pending.push((subst_expr(body, &map), positive, depth + 1));
+                            if let Some(body) = subst_expr(body, Substitution::Helper(&map)) {
+                                pending.push((body, positive, depth + 1));
+                            }
                         }
                     }
                 }
@@ -344,6 +298,7 @@ impl<'a> Locals<'a> {
     }
 }
 
+#[derive(Default)]
 struct Site {
     caller: String,
     names: BTreeMap<String, String>,
@@ -358,9 +313,417 @@ impl Site {
         }
         out
     }
+
+    fn bind(&mut self, key: String, value: LinExpr) {
+        if let Some(path) = crate::state::single_var(&value) {
+            if let Some(other) = self.names.insert(path.to_owned(), key.clone()) {
+                self.facts
+                    .add(Formula::eq(LinExpr::var(key), LinExpr::var(other)));
+            }
+        } else if value.as_const().is_some() {
+            self.facts.add(Formula::eq(LinExpr::var(key), value));
+        }
+    }
 }
 
-pub(crate) fn collect(program: &Program, view: &HirView<'_>) -> Bounds {
+#[derive(Clone, Default)]
+pub(super) struct Snapshot {
+    locals: Locals,
+    guards: Facts,
+}
+
+impl Snapshot {
+    pub(super) fn unchanged(&self, name: &str) -> bool {
+        !self.locals.values.contains_key(name)
+    }
+
+    pub(super) fn captures(&self, params: &[Param]) -> Facts {
+        let mut site = Site::default();
+        for p in params {
+            if p.ownership == Ownership::Inout {
+                continue;
+            }
+            let key = match &p.ty {
+                Type::Slice(_) => format!("{}.len", p.name),
+                ty if ty.is_integer() || *ty == Type::Bool => p.name.clone(),
+                _ => continue,
+            };
+            if let Some(value) = self.locals.path(&key) {
+                site.bind(key, value);
+            }
+        }
+        self.guards.translate(&site.names, &mut site.facts);
+        site.facts
+    }
+
+    fn invalidate(&mut self, names: &BTreeSet<&str>) {
+        for name in names {
+            self.locals.bind(name, None);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LocalCallback<'a> {
+    params: &'a [ClosureParam],
+    writes: BTreeSet<&'a str>,
+}
+
+type Callbacks<'a> = BTreeMap<&'a str, LocalCallback<'a>>;
+
+fn call_writes<'a>(
+    program: &Program,
+    f: &FnDecl,
+    types: &word_own::TypeTable,
+    callbacks: &Callbacks<'a>,
+    e: &'a Expr,
+    mut write: impl FnMut(&'a str),
+) {
+    let callback;
+    let (receiver, args, params, unknown) = match &e.kind {
+        ExprKind::Call { callee, args, .. } => {
+            if let Some(local) = callbacks.get(callee.as_str()) {
+                local.writes.iter().copied().for_each(&mut write);
+                for (param, arg) in local.params.iter().zip(args) {
+                    if param.ownership == Ownership::Inout {
+                        if let Some(root) = crate::summary::place_root_var(arg) {
+                            write(root);
+                        }
+                    }
+                }
+                return;
+            }
+            callback = super::parameter_signature(f, callee);
+            let params = callback
+                .as_ref()
+                .map(|sig| sig.params.as_slice())
+                .or_else(|| types.sig(&f.crate_name, callee).map(|sig| sig.params));
+            (
+                None,
+                args,
+                params,
+                word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::Other,
+            )
+        }
+        ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+            ..
+        } => {
+            let mut methods = program.functions.iter().filter(|m| {
+                m.method_name.as_ref() == Some(method) && m.params.len() == args.len() + 1
+            });
+            let params = methods
+                .next()
+                .filter(|_| methods.next().is_none())
+                .map(|m| m.params.as_slice());
+            (Some(receiver.as_ref()), args, params, true)
+        }
+        _ => return,
+    };
+    for (i, arg) in receiver.into_iter().chain(args).enumerate() {
+        let Some(root) = crate::summary::place_root_var(arg) else {
+            continue;
+        };
+        if let Some(local) = callbacks.get(root) {
+            local.writes.iter().copied().for_each(&mut write);
+        }
+        if params
+            .and_then(|ps| ps.get(i))
+            .map_or(unknown, |p| p.ownership == Ownership::Inout)
+        {
+            write(root);
+        }
+    }
+}
+
+enum WriteNode<'a> {
+    Block(Option<&'a str>, &'a [Stmt]),
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+    Bind(&'a str),
+    Restore(usize),
+}
+
+fn writes_in<'a>(
+    program: &Program,
+    f: &FnDecl,
+    types: &word_own::TypeTable,
+    callbacks: &Callbacks<'a>,
+    mut pending: Vec<WriteNode<'a>>,
+) -> BTreeSet<&'a str> {
+    use WriteNode::*;
+    let mut writes = BTreeSet::new();
+    let mut bound = Vec::new();
+    while let Some(node) = pending.pop() {
+        let mut write = |name| {
+            if !bound.contains(&name) {
+                writes.insert(name);
+            }
+        };
+        match node {
+            Bind(name) => bound.push(name),
+            Restore(mark) => bound.truncate(mark),
+            Block(binding, body) => {
+                pending.push(Restore(bound.len()));
+                bound.extend(binding);
+                pending.extend(body.iter().rev().map(Stmt));
+            }
+            Stmt(stmt) => {
+                match &stmt.kind {
+                    StmtKind::Assign { name, .. }
+                    | StmtKind::FieldAssign { target: name, .. }
+                    | StmtKind::IndexAssign { array: name, .. }
+                    | StmtKind::GhostLet {
+                        name, update: true, ..
+                    } => write(name.as_str()),
+                    StmtKind::PlaceAssign { target, .. } => {
+                        if let Some(root) = crate::summary::place_root_var(target) {
+                            write(root);
+                        }
+                    }
+                    StmtKind::Let { name, .. }
+                    | StmtKind::LetMatch { name, .. }
+                    | StmtKind::GhostLet { name, .. } => pending.push(Bind(name)),
+                    _ => {}
+                }
+                match &stmt.kind {
+                    StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                        pending.extend(arms.iter().map(|a| Block(a.binding.as_deref(), &a.body)));
+                    }
+                    _ => pending.extend(
+                        word_cap::items::child_blocks(stmt)
+                            .into_iter()
+                            .map(|b| Block(None, b)),
+                    ),
+                }
+                word_cap::items::for_each_stmt_expr(stmt, &mut |e| pending.push(Expr(e)));
+            }
+            Expr(e) => match &e.kind {
+                ExprKind::Closure(c) => {
+                    pending.push(Restore(bound.len()));
+                    bound.extend(c.params.iter().map(|p| p.name.as_str()));
+                    match &c.body {
+                        ClosureBody::Block(body) => pending.push(Block(None, body)),
+                        ClosureBody::Expr(value) => pending.push(Expr(value)),
+                    }
+                }
+                ExprKind::IfExpr {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    pending.extend([Expr(cond), Block(None, then_body), Block(None, else_body)]);
+                }
+                ExprKind::MatchExpr { scrutinee, arms } => {
+                    pending.push(Expr(scrutinee));
+                    pending.extend(arms.iter().map(|a| Block(a.binding.as_deref(), &a.body)));
+                }
+                _ => {
+                    call_writes(program, f, types, callbacks, e, write);
+                    pending.extend(crate::own::children(e).into_iter().map(Expr));
+                }
+            },
+        }
+    }
+    writes
+}
+
+pub(super) fn walk_sites<'a>(
+    program: &Program,
+    types: &word_own::TypeTable,
+    f: &'a FnDecl,
+    mut visit: impl FnMut(&'a Expr, &Snapshot),
+) {
+    let mut entry = Snapshot::default();
+    for req in &f.requires {
+        entry
+            .locals
+            .assume(program, f, &mut entry.guards, req, true);
+    }
+    for p in &f.params {
+        if let Some(ref pred) = p.refinement {
+            let target = Expr {
+                span: p.span,
+                kind: ExprKind::Var(p.name.clone()),
+            };
+            if let Some(pred) = subst_expr(pred, Substitution::Predicate(&target)) {
+                entry
+                    .locals
+                    .assume(program, f, &mut entry.guards, &pred, true);
+            }
+        }
+    }
+    let mut blocks = vec![(f.body.as_slice(), entry, Callbacks::new())];
+    while let Some((block, mut state, mut callbacks)) = blocks.pop() {
+        for stmt in block {
+            let children = word_cap::items::child_blocks(stmt);
+            let writes = if children.is_empty() {
+                BTreeSet::new()
+            } else {
+                writes_in(program, f, types, &callbacks, vec![WriteNode::Stmt(stmt)])
+            };
+            if matches!(stmt.kind, StmtKind::While { .. }) {
+                state.invalidate(&writes);
+            }
+            let mut pending = Vec::new();
+            word_cap::items::for_each_stmt_expr(stmt, &mut |e| pending.push(e));
+            match &stmt.kind {
+                StmtKind::GhostLet { value, .. } => pending.push(value),
+                StmtKind::While {
+                    invariants,
+                    decreases,
+                    ..
+                } => {
+                    pending.extend(invariants);
+                    pending.extend(decreases);
+                }
+                StmtKind::Let { refinement, .. } | StmtKind::LetMatch { refinement, .. } => {
+                    pending.extend(refinement)
+                }
+                _ => {}
+            }
+            enum Step<'a> {
+                Eval(&'a Expr),
+                Call(&'a Expr),
+                Branches(Vec<(Option<&'a str>, &'a [Stmt])>),
+            }
+            use Step::*;
+            let mut pending: Vec<_> = pending.into_iter().rev().map(Eval).collect();
+            let version_before_exprs = state.locals.version;
+            while let Some(step) = pending.pop() {
+                match step {
+                    Eval(e) => match &e.kind {
+                        ExprKind::Closure(c) => {
+                            visit(e, &state);
+                            let effects =
+                                writes_in(program, f, types, &callbacks, vec![WriteNode::Expr(e)]);
+                            state.invalidate(&effects);
+                            if let StmtKind::Let { name, value, .. } = &stmt.kind {
+                                if std::ptr::eq(value, e) {
+                                    callbacks.insert(
+                                        name,
+                                        LocalCallback {
+                                            params: &c.params,
+                                            writes: effects,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        ExprKind::IfExpr {
+                            cond,
+                            then_body,
+                            else_body,
+                        } => {
+                            pending.push(Branches(vec![(None, then_body), (None, else_body)]));
+                            pending.push(Eval(cond));
+                        }
+                        ExprKind::MatchExpr { scrutinee, arms } => {
+                            pending.push(Branches(
+                                arms.iter()
+                                    .map(|a| (a.binding.as_deref(), a.body.as_slice()))
+                                    .collect(),
+                            ));
+                            pending.push(Eval(scrutinee));
+                        }
+                        _ => {
+                            if matches!(e.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+                            {
+                                pending.push(Call(e));
+                            }
+                            pending.extend(crate::own::children(e).into_iter().rev().map(Eval));
+                        }
+                    },
+                    Call(e) => {
+                        call_writes(program, f, types, &callbacks, e, |name| {
+                            state.locals.bind(name, None)
+                        });
+                        visit(e, &state);
+                    }
+                    Branches(branches) => {
+                        let mut roots = Vec::new();
+                        for (binding, body) in branches {
+                            let mut branch = state.clone();
+                            if let Some(name) = binding {
+                                branch.locals.bind(name, None);
+                            }
+                            blocks.push((body, branch, callbacks.clone()));
+                            roots.push(WriteNode::Block(binding, body));
+                        }
+                        state.invalidate(&writes_in(program, f, types, &callbacks, roots));
+                    }
+                }
+            }
+            if let StmtKind::Let { name, value, .. } = &stmt.kind {
+                if !matches!(value.kind, ExprKind::Closure(_)) {
+                    callbacks.remove(name.as_str());
+                }
+            }
+            match &stmt.kind {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } if state.locals.version == version_before_exprs => {
+                    for (body, positive) in [(then_body, true), (else_body, false)] {
+                        let mut branch = state.clone();
+                        branch
+                            .locals
+                            .assume(program, f, &mut branch.guards, cond, positive);
+                        blocks.push((body, branch, callbacks.clone()));
+                    }
+                    for (body, positive) in [(then_body, false), (else_body, true)] {
+                        if body
+                            .last()
+                            .is_some_and(|s| matches!(s.kind, StmtKind::Return(_)))
+                        {
+                            state
+                                .locals
+                                .assume(program, f, &mut state.guards, cond, positive);
+                        }
+                    }
+                }
+                StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
+                    for arm in arms {
+                        let mut branch = state.clone();
+                        if let Some(name) = &arm.binding {
+                            branch.locals.bind(name, None);
+                        }
+                        blocks.push((&arm.body, branch, callbacks.clone()));
+                    }
+                }
+                _ => blocks.extend(
+                    children
+                        .into_iter()
+                        .map(|b| (b, state.clone(), callbacks.clone())),
+                ),
+            }
+            state.invalidate(&writes);
+            match &stmt.kind {
+                StmtKind::Let { name, value, .. }
+                | StmtKind::GhostLet { name, value, .. }
+                | StmtKind::Assign { name, value } => state.locals.bind(name, Some(value)),
+                StmtKind::LetMatch { name, .. }
+                | StmtKind::FieldAssign { target: name, .. }
+                | StmtKind::IndexAssign { array: name, .. } => state.locals.bind(name, None),
+                StmtKind::PlaceAssign { target, .. } => {
+                    if let Some(root) = crate::summary::place_root_var(target) {
+                        state.locals.bind(root, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(crate) fn collect(
+    program: &Program,
+    view: &HirView<'_>,
+    types: &word_own::TypeTable,
+) -> Bounds {
     if !program
         .functions
         .iter()
@@ -370,118 +733,43 @@ pub(crate) fn collect(program: &Program, view: &HirView<'_>) -> Bounds {
     }
     let mut incoming = BTreeMap::<String, Vec<Site>>::new();
     for f in &program.functions {
-        let locals = Locals::new(f, view);
-        let mut entry = Facts::default();
-        for req in &f.requires {
-            locals.assume(program, &f.crate_name, &mut entry, req, true);
-        }
-        for p in &f.params {
-            if let Some(ref pred) = p.refinement {
-                let target = Expr {
-                    span: p.span,
-                    kind: ExprKind::Var(p.name.clone()),
-                };
-                locals.assume(
-                    program,
-                    &f.crate_name,
-                    &mut entry,
-                    &subst_subject(pred, &target),
-                    true,
-                );
+        walk_sites(program, types, f, |e, state| {
+            let ExprKind::Call { callee, args, .. } = &e.kind else {
+                return;
+            };
+            if !state.unchanged(callee) || f.params.iter().any(|p| p.name == *callee) {
+                return;
             }
-        }
-        let mut blocks = vec![(f.body.as_slice(), entry)];
-        while let Some((block, mut guards)) = blocks.pop() {
-            for stmt in block {
-                let mut pending = Vec::new();
-                word_cap::items::for_each_stmt_expr(stmt, &mut |e| pending.push(e));
-                match &stmt.kind {
-                    StmtKind::GhostLet { value, .. } => pending.push(value),
-                    StmtKind::While {
-                        invariants,
-                        decreases,
-                        ..
-                    } => {
-                        pending.extend(invariants);
-                        pending.extend(decreases);
-                    }
-                    StmtKind::Let { refinement, .. } | StmtKind::LetMatch { refinement, .. } => {
-                        pending.extend(refinement)
-                    }
-                    _ => {}
+            let Some(sig) = view.sig_named(&f.crate_name, callee) else {
+                return;
+            };
+            if !is_closure_body_name(&sig.name) && !is_static_instance_name(&sig.name) {
+                return;
+            }
+            let mut site = Site {
+                caller: fn_canonical_key(f),
+                ..Site::default()
+            };
+            for (param, arg) in sig.params.iter().zip(args) {
+                let length = captured(&sig, param);
+                if !length && !scalar_capture(&sig, param) {
+                    continue;
                 }
-                while let Some(e) = pending.pop() {
-                    pending.extend(crate::own::children(e));
-                    let ExprKind::Call { callee, args, .. } = &e.kind else {
-                        continue;
-                    };
-                    let Some(sig) = view.sig_named(&f.crate_name, callee) else {
-                        continue;
-                    };
-                    if !is_closure_body_name(&sig.name) && !is_static_instance_name(&sig.name) {
-                        continue;
-                    }
-                    let mut site = Site {
-                        caller: fn_canonical_key(f),
-                        names: BTreeMap::new(),
-                        facts: Facts::default(),
-                    };
-                    for (param, arg) in sig.params.iter().zip(args) {
-                        let length = captured(&sig, param);
-                        if !length && !scalar_capture(&sig, param) {
-                            continue;
-                        }
-                        let key = if length {
-                            format!("{}.len", param.name)
-                        } else {
-                            param.name.clone()
-                        };
-                        let Some(value) = locals.value(arg, length) else {
-                            continue;
-                        };
-                        if let Some(path) = crate::state::single_var(&value) {
-                            if let Some(other) = site.names.insert(path.to_owned(), key.clone()) {
-                                site.facts
-                                    .add(Formula::eq(LinExpr::var(key), LinExpr::var(other)));
-                            }
-                        } else if value.as_const().is_some() {
-                            site.facts.add(Formula::eq(LinExpr::var(key), value));
-                        }
-                    }
-                    guards.translate(&site.names, &mut site.facts);
-                    incoming
-                        .entry(fn_canonical_key(&sig))
-                        .or_default()
-                        .push(site);
-                }
-                if let StmtKind::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } = &stmt.kind
-                {
-                    for (body, positive) in [(then_body, true), (else_body, false)] {
-                        let mut branch = guards.clone();
-                        locals.assume(program, &f.crate_name, &mut branch, cond, positive);
-                        blocks.push((body, branch));
-                    }
-                    for (body, positive) in [(then_body, false), (else_body, true)] {
-                        if body
-                            .last()
-                            .is_some_and(|s| matches!(s.kind, StmtKind::Return(_)))
-                        {
-                            locals.assume(program, &f.crate_name, &mut guards, cond, positive);
-                        }
-                    }
+                let key = if length {
+                    format!("{}.len", param.name)
                 } else {
-                    blocks.extend(
-                        word_cap::items::child_blocks(stmt)
-                            .into_iter()
-                            .map(|b| (b, guards.clone())),
-                    );
+                    param.name.clone()
+                };
+                if let Some(value) = state.locals.value(arg, length) {
+                    site.bind(key, value);
                 }
             }
-        }
+            state.guards.translate(&site.names, &mut site.facts);
+            incoming
+                .entry(fn_canonical_key(&sig))
+                .or_default()
+                .push(site);
+        });
     }
     let mut known = Bounds::new();
     loop {
@@ -502,59 +790,54 @@ pub(crate) fn collect(program: &Program, view: &HirView<'_>) -> Bounds {
     }
 }
 
-fn subst_expr(e: &Expr, map: &BTreeMap<&str, &Expr>) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::Var(name) => {
-            if let Some(rep) = map.get(name.as_str()) {
-                return (*rep).clone();
-            }
-            e.kind.clone()
-        }
-        ExprKind::UnOp(op, inner) => ExprKind::UnOp(*op, Box::new(subst_expr(inner, map))),
-        ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
-            *op,
-            Box::new(subst_expr(l, map)),
-            Box::new(subst_expr(r, map)),
-        ),
-        ExprKind::FieldAccess(base, field) => {
-            ExprKind::FieldAccess(Box::new(subst_expr(base, map)), field.clone())
-        }
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => ExprKind::Call {
-            callee: callee.clone(),
-            args: args.iter().map(|a| subst_expr(a, map)).collect(),
-            type_args: type_args.clone(),
-        },
-        _ => e.kind.clone(),
-    };
-    Expr { span: e.span, kind }
+#[derive(Clone, Copy)]
+enum Substitution<'a> {
+    Helper(&'a BTreeMap<&'a str, &'a Expr>),
+    Predicate(&'a Expr),
+    Range(&'a Expr),
 }
 
-fn subst_subject(e: &Expr, target: &Expr) -> Expr {
-    let kind = match &e.kind {
-        ExprKind::RefSubject(_) => return target.clone(),
-        ExprKind::UnOp(op, inner) => ExprKind::UnOp(*op, Box::new(subst_subject(inner, target))),
-        ExprKind::BinOp(op, l, r) => ExprKind::BinOp(
-            *op,
-            Box::new(subst_subject(l, target)),
-            Box::new(subst_subject(r, target)),
-        ),
-        ExprKind::FieldAccess(base, field) => {
-            ExprKind::FieldAccess(Box::new(subst_subject(base, target)), field.clone())
+fn subst_expr(e: &Expr, scope: Substitution<'_>) -> Option<Expr> {
+    use Substitution::*;
+    let mut out = e.clone();
+    let mut pending = vec![(&mut out, scope)];
+    while let Some((expr, scope)) = pending.pop() {
+        let scope = match (scope, &expr.kind) {
+            (Helper(map), ExprKind::Var(name)) => {
+                *expr = (*map.get(name.as_str())?).clone();
+                continue;
+            }
+            (Predicate(target), ExprKind::Var(name)) if name == "v" => {
+                *expr = target.clone();
+                continue;
+            }
+            (Range(target), ExprKind::RefSubject(_)) => {
+                *expr = target.clone();
+                continue;
+            }
+            (Predicate(target), _) if expr.range_spec().is_some() => Range(target),
+            _ => scope,
+        };
+        match &mut expr.kind {
+            ExprKind::UnOp(_, inner) | ExprKind::FieldAccess(inner, _) => {
+                pending.push((inner, scope));
+            }
+            ExprKind::BinOp(_, l, r) => {
+                pending.push((l, scope));
+                pending.push((r, scope));
+            }
+            ExprKind::Call { args, .. } => {
+                pending.extend(args.iter_mut().map(|arg| (arg, scope)));
+            }
+            ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Unit
+            | ExprKind::Float(_) => {}
+            _ if matches!(scope, Helper(_)) => return None,
+            _ => {}
         }
-        ExprKind::Call {
-            callee,
-            args,
-            type_args,
-        } => ExprKind::Call {
-            callee: callee.clone(),
-            args: args.iter().map(|a| subst_subject(a, target)).collect(),
-            type_args: type_args.clone(),
-        },
-        _ => e.kind.clone(),
-    };
-    Expr { span: e.span, kind }
+    }
+    Some(out)
 }

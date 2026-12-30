@@ -368,7 +368,7 @@ impl<'a> Verifier<'a> {
                 fn_returns_ro_struct_fields,
                 fn_returns_ro_enum,
                 payload_bounds,
-                capture_lengths: closures::lengths::collect(program, &view),
+                capture_lengths: closures::lengths::collect(program, &view, &types),
                 fn_writes_ro_to_param_fields,
                 view,
                 fn_frees_params,
@@ -491,6 +491,8 @@ impl<'a> UnitCx<'_, 'a> {
         } else {
             self.cap_policy.crate_name.clone()
         };
+        let captures = names::capture_names(self.program, crate_hint, fn_name);
+        let in_source_terms = |text| in_source_terms(text, &captures);
         let hint = in_source_terms(hint);
         let destination = if code.starts_with("W_") {
             &mut self.warnings
@@ -773,5 +775,7 @@ mod tests_p4_float;
 mod tests_p4_int;
 #[cfg(test)]
 mod tests_quantified;
+#[cfg(test)]
+mod tests_wave38;
 #[cfg(test)]
 mod tests_witness;

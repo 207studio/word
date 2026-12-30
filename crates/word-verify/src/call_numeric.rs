@@ -6,7 +6,91 @@ use crate::UnitCx;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
+fn linear_wrapping_term(st: &VerifyState, op: BinOp, a: &LinExpr, b: &LinExpr) -> Option<LinExpr> {
+    match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => fixed_int(st, a)
+            .and_then(|k| b.checked_scale(k))
+            .or_else(|| fixed_int(st, b).and_then(|k| a.checked_scale(k)))
+            .or_else(|| crate::nonlinear::find_product(st, a, b).map(LinExpr::var)),
+        _ => None,
+    }
+}
+
+fn wrapping_alternatives(st: &VerifyState, exact: &LinExpr, ty: &Type) -> Option<Vec<LinExpr>> {
+    let (lo, hi) = ty.int_bounds()?;
+    let width = hi - lo + 1;
+    let (min, max) = crate::interval::extract_lin_bounds(&st.path_conds, exact)?;
+    let first = min.checked_sub(lo)?.div_euclid(width);
+    let last = max.checked_sub(lo)?.div_euclid(width);
+    if first > last || last.checked_sub(first)? > 2 {
+        return None;
+    }
+    (first..=last)
+        .map(|q| exact.checked_sub(&LinExpr::constant(q.checked_mul(width)?)))
+        .collect()
+}
+
 impl<'a> UnitCx<'_, 'a> {
+    pub(crate) fn wrapping_value(
+        &self,
+        st: &VerifyState,
+        op: BinOp,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+    ) -> Option<LinExpr> {
+        let (x, y) = (fixed_int(st, a), fixed_int(st, b));
+        if let (Some(x), Some(y)) = (x, y) {
+            return crate::numeric::fixed_width(op, x, y, ty).map(LinExpr::constant);
+        }
+        if let Some(value) = self.find_op(st, op, ty, &[a.clone(), b.clone()]) {
+            return Some(value);
+        }
+        let exact = linear_wrapping_term(st, op, a, b)?;
+        if self.in_type_range(st, &exact, ty) {
+            return Some(exact);
+        }
+        let mut cases = wrapping_alternatives(st, &exact, ty)?;
+        (cases.len() == 1).then(|| cases.remove(0))
+    }
+
+    pub(crate) fn materialise_wrapping(
+        &self,
+        st: &mut VerifyState,
+        op: BinOp,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+    ) -> LinExpr {
+        if op == BinOp::Mul && Self::bounded_product(st, ty, a, b) {
+            self.contract_product(st, ty, a, b);
+            if let Some(name) = crate::nonlinear::find_product(st, a, b) {
+                return LinExpr::var(name);
+            }
+        }
+        let operands = vec![a.clone(), b.clone()];
+        if let Some(value) = self.find_op(st, op, ty, &operands) {
+            return value;
+        }
+        let name = self.theory.borrow_mut().scalar();
+        self.assume_range_for_type(st, ty, &name);
+        let value = LinExpr::var(name);
+        if let Some(cases) =
+            linear_wrapping_term(st, op, a, b).and_then(|term| wrapping_alternatives(st, &term, ty))
+        {
+            st.path_conds.push(Formula::Or(
+                cases
+                    .into_iter()
+                    .map(|case| Formula::eq(value.clone(), case))
+                    .collect(),
+            ));
+        }
+        self.record_op(st, op, ty, operands, &value);
+        value
+    }
+
     pub(crate) fn judge_numeric_call(&mut self, cx: &CallCx<'_>, st: &mut VerifyState) -> ExprInfo {
         let CallCx {
             f,
@@ -27,67 +111,34 @@ impl<'a> UnitCx<'_, 'a> {
                 );
             }
         }
-        let byte_literal = |i: usize| {
-            word_ir::is_numeric_literal(&args[i])
-                && arg_lins[i]
-                    .as_ref()
-                    .and_then(LinExpr::as_const)
-                    .is_some_and(|v| (0..=255).contains(&v))
-        };
-        let byte_wrapping = crate::numeric::wrapping_op(callee).is_some()
-            && match (&arg_infos[0].ty, &arg_infos[1].ty) {
-                (Some(Type::U8), Some(Type::U8)) => true,
-                (Some(Type::U8), _) => byte_literal(1),
-                (_, Some(Type::U8)) => byte_literal(0),
-                _ => false,
-            };
-        let ty = if byte_wrapping {
-            Type::U8
-        } else {
-            self.common_int_type(
-                f,
-                (&arg_infos[0], &args[0]),
-                (&arg_infos[1], &args[1]),
-                &expr.span,
-            )
-        };
+        let wrapping = crate::numeric::wrapping_op(callee);
+        let ty = wrapping
+            .and_then(|_| {
+                crate::numeric::wrapping_type(
+                    (&args[0], arg_infos[0].ty.clone()?),
+                    (&args[1], arg_infos[1].ty.clone()?),
+                )
+            })
+            .unwrap_or_else(|| {
+                self.common_int_type(
+                    f,
+                    (&arg_infos[0], &args[0]),
+                    (&arg_infos[1], &args[1]),
+                    &expr.span,
+                )
+            });
+        if let (Some(op), Some(a), Some(b)) = (wrapping, &arg_lins[0], &arg_lins[1]) {
+            let value = self
+                .wrapping_value(st, op, &ty, a, b)
+                .unwrap_or_else(|| self.materialise_wrapping(st, op, &ty, a, b));
+            return ExprInfo::with_lin(value, ty);
+        }
         let constant = |i: usize| fixed_int(st, arg_lins[i].as_ref()?);
         if let Some(value) = constant(0)
             .zip(constant(1))
             .and_then(|(a, b)| fold_builtin(callee, a, b, &ty))
         {
             return ExprInfo::with_lin(LinExpr::constant(value), ty);
-        }
-        if let (Some(op), Some(a), Some(b)) = (
-            crate::numeric::wrapping_op(callee),
-            &arg_lins[0],
-            &arg_lins[1],
-        ) {
-            let exact = match op {
-                BinOp::Add => a.checked_add(b),
-                BinOp::Sub => a.checked_sub(b),
-                BinOp::Mul => constant(0)
-                    .and_then(|k| b.checked_scale(k))
-                    .or_else(|| constant(1).and_then(|k| a.checked_scale(k)))
-                    .or_else(|| {
-                        if !Self::bounded_product(st, &ty, a, b) {
-                            return None;
-                        }
-                        self.contract_product(st, &ty, a, b);
-                        crate::nonlinear::find_product(st, a, b).map(LinExpr::var)
-                    }),
-                _ => None,
-            };
-            if let Some(value) = exact.filter(|v| self.in_type_range(st, v, &ty)) {
-                return ExprInfo::with_lin(value, ty);
-            }
-            let operands = vec![a.clone(), b.clone()];
-            if let Some(value) = self.find_op(st, op, &ty, &operands) {
-                return ExprInfo::with_lin(value, ty);
-            }
-            let value = LinExpr::var(self.fresh_op(st, "wrap", &ty, None));
-            self.record_op(st, op, &ty, operands, &value);
-            return ExprInfo::with_lin(value, ty);
         }
         let r = st.fresh(match callee {
             "min" => "min",

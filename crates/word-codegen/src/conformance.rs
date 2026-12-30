@@ -64,9 +64,51 @@ macro_rules! wrapping_probe {
     };
 }
 
+macro_rules! direct_wrapping_probe {
+    ($ty:literal, $x:literal, $sum:literal, $difference:literal, $product:literal) => {
+        concat!(
+            "pub fn direct_",
+            $ty,
+            "() -> i64 {",
+            "let x: ",
+            $ty,
+            " = ",
+            $x,
+            ";",
+            "let y: ",
+            $ty,
+            " = 10;",
+            "if x +% y != ",
+            $sum,
+            " { ret 1; }",
+            "if y -% x != ",
+            $difference,
+            " { ret 2; }",
+            "if x *% y != ",
+            $product,
+            " { ret 3; }",
+            "ret 0; }\n",
+        )
+    };
+}
+
 const WRAPPING: Group = Group {
     name: "wrapping_widths",
     src: concat!(
+        direct_wrapping_probe!("u8", 250, 4, 16, 196),
+        direct_wrapping_probe!("i8", 122, -124, -112, -60),
+        direct_wrapping_probe!("u16", 65530, 4, 16, 65476),
+        direct_wrapping_probe!("i16", 32762, -32764, -32752, -60),
+        direct_wrapping_probe!("u32", 4294967290, 4, 16, 4294967236),
+        direct_wrapping_probe!("i32", 2147483642, -2147483644, -2147483632, -60),
+        direct_wrapping_probe!("u64", "((-6) as u64)", 4, 16, "((-60) as u64)"),
+        direct_wrapping_probe!(
+            "i64",
+            9223372036854775802,
+            -9223372036854775804,
+            -9223372036854775792,
+            -60
+        ),
         wrapping_probe!("u8", 255, 0, 254),
         wrapping_probe!("i8", 127, -128, -2),
         wrapping_probe!("u16", 65535, 0, 65534),
@@ -75,6 +117,14 @@ const WRAPPING: Group = Group {
         wrapping_probe!("i32", 2147483647, -2147483648, -2),
     ),
     probes: &[
+        ("direct_u8", 0),
+        ("direct_i8", 0),
+        ("direct_u16", 0),
+        ("direct_i16", 0),
+        ("direct_u32", 0),
+        ("direct_i32", 0),
+        ("direct_u64", 0),
+        ("direct_i64", 0),
         ("wrap_u8", 0),
         ("wrap_i8", 0),
         ("wrap_u16", 0),

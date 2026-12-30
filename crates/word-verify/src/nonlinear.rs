@@ -15,6 +15,7 @@ const MAX_TYPE_DEPTH: usize = 32;
 const MAX_MODELLED_DIVISOR: i128 = 1_000_000_000;
 
 pub(crate) struct Wanted {
+    pub(crate) wrapping: bool,
     pub(crate) op: BinOp,
     pub(crate) ty: Type,
     pub(crate) a: LinExpr,
@@ -661,6 +662,20 @@ impl<'a> UnitCx<'_, 'a> {
                 other => Some(other),
             },
             ExprKind::Call { callee, args, .. } => {
+                if let [l, r] = args.as_slice() {
+                    if crate::numeric::wrapping_op(callee).is_some()
+                        && self.view.sig_named(&st.crate_name, callee).is_none()
+                    {
+                        let operand = |x| {
+                            self.operand_ty(x, st, subst, depth + 1)
+                                .map(OperandTy::integer)
+                        };
+                        return typed(crate::numeric::wrapping_type(
+                            (l, operand(l)?),
+                            (r, operand(r)?),
+                        )?);
+                    }
+                }
                 if let ("min" | "max", [l, r]) = (callee.as_str(), args.as_slice()) {
                     if self.view.sig_named(&st.crate_name, callee).is_none() {
                         return self.joined_ty((l, r), st, subst, depth + 1);
@@ -892,6 +907,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if known.is_none() || st.mul_terms.len() > 1 && self.wanted.borrow().is_some() {
             self.want(Wanted {
+                wrapping: false,
                 op: BinOp::Mul,
                 ty,
                 a,
@@ -903,9 +919,14 @@ impl<'a> UnitCx<'_, 'a> {
 
     pub(crate) fn request_payload_terms(&self, outer: &VerifyState, inner: &VerifyState) {
         for t in inner.op_terms.iter().skip(outer.op_terms.len()) {
-            if let (BinOp::Div | BinOp::Mod, [a, b]) = (t.op, t.operands.as_slice()) {
-                if self.division_defined(outer, &t.ty, a, b, false) {
+            if let [a, b] = t.operands.as_slice() {
+                let wrapping = matches!(t.op, BinOp::Add | BinOp::Sub | BinOp::Mul);
+                if wrapping
+                    || matches!(t.op, BinOp::Div | BinOp::Mod)
+                        && self.division_defined(outer, &t.ty, a, b, false)
+                {
                     self.want(Wanted {
+                        wrapping,
                         op: t.op,
                         ty: t.ty.clone(),
                         a: a.clone(),
@@ -917,6 +938,7 @@ impl<'a> UnitCx<'_, 'a> {
         for (a, b, id) in inner.mul_terms.iter().skip(outer.mul_terms.len()) {
             if let Some((op, _, _, ty)) = inner.terms.borrow().binary_of(id) {
                 self.want(Wanted {
+                    wrapping: false,
                     op,
                     ty,
                     a: a.clone(),
@@ -933,7 +955,18 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     fn materialise_one(&self, st: &mut VerifyState, wanted: Wanted) -> bool {
-        let Wanted { op, ty, a, b } = wanted;
+        let Wanted {
+            op,
+            ty,
+            a,
+            b,
+            wrapping,
+        } = wanted;
+        if wrapping {
+            let before = st.op_terms.len() + st.mul_terms.len();
+            self.materialise_wrapping(st, op, &ty, &a, &b);
+            return st.op_terms.len() + st.mul_terms.len() > before;
+        }
         if op == BinOp::Mul {
             return self.contract_product(st, &ty, &a, &b);
         }

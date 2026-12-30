@@ -55,6 +55,40 @@ fn fold_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
     Some(i128::from(value))
 }
 
+fn literal_integer(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Int(n) => Some(i128::from(*n)),
+        ExprKind::UnOp(UnOp::Neg, x) => fold_literal(BinOp::Sub, 0, literal_integer(x)?),
+        ExprKind::BinOp(op, l, r) => fold_literal(*op, literal_integer(l)?, literal_integer(r)?),
+        _ => None,
+    }
+}
+
+pub(crate) fn wrapping_type((l, a): (&Expr, Type), (r, b): (&Expr, Type)) -> Option<Type> {
+    if !a.is_integer() || !b.is_integer() {
+        return None;
+    }
+    match (is_numeric_literal(l), is_numeric_literal(r)) {
+        (true, true) => Some(Type::I64),
+        (true, false) | (false, true) => {
+            let (literal, ty) = if is_numeric_literal(l) {
+                (l, b)
+            } else {
+                (r, a)
+            };
+            let value = literal_integer(literal)?;
+            if within(value, &ty) {
+                Some(ty)
+            } else {
+                (ty == Type::U8).then_some(Type::I64)
+            }
+        }
+        _ if a == b || b.can_widen_to(&a) => Some(a),
+        _ if a.can_widen_to(&b) => Some(b),
+        _ => None,
+    }
+}
+
 pub(crate) fn wrapping_op(callee: &str) -> Option<BinOp> {
     match callee {
         "wrapping_add" => Some(BinOp::Add),
@@ -85,7 +119,7 @@ pub(crate) fn fold_builtin(callee: &str, a: i128, b: i128, ty: &Type) -> Option<
         "min" => Some(a.min(b)),
         "max" => Some(a.max(b)),
         "sat_sub" => Some((a - b).max(0)).filter(|v| *v <= hi),
-        _ => fixed_width(wrapping_op(callee)?, a, b, ty),
+        _ => None,
     }
 }
 

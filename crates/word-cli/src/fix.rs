@@ -299,6 +299,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
         for plan::Proposal {
             text: candidate,
             insertions,
+            keyword_repair,
         } in proposals
         {
             let verify = || {
@@ -314,10 +315,13 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if review.exit >= 3 || review.weakened() {
                 return Ok(Plan::unchanged("rejected", review));
             }
-            if !review.reduces(current, &insertions) {
+            let repaired_syntax = keyword_repair
+                && review.exit <= 1
+                && (lock.is_none() || review.parsed() || spec_lock::parse(&candidate).is_ok());
+            if !repaired_syntax && !review.reduces(current, &insertions) {
                 continue;
             }
-            if review.exit == 0 || round == 0 && current.has_certain_edits() {
+            if review.exit == 0 || repaired_syntax || round == 0 && current.has_certain_edits() {
                 let replay = verify()?;
                 if replay.weakened() {
                     return Ok(Plan::unchanged("rejected", replay));

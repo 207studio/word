@@ -456,3 +456,98 @@ fn contract_child_exprs<'b>(expr: &'b Expr, out: &mut Vec<&'b Expr>) {
         | ExprKind::NewResource { .. } => {}
     }
 }
+
+fn calls_in(mut stack: Vec<&Expr>) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        while let Some(e) = stack.pop() {
+            contract_child_exprs(e, &mut stack);
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                return Some(callee.as_str());
+            }
+        }
+        None
+    })
+}
+
+pub fn recursive_postcondition(f: &FnDecl) -> bool {
+    calls_in(f.ensures.iter().collect()).any(|name| {
+        name == f.name
+            || name
+                .strip_prefix(&f.crate_name)
+                .and_then(|n| n.strip_prefix("::"))
+                == Some(&f.name)
+    })
+}
+
+pub fn specification_callees(program: &Program) -> std::collections::BTreeSet<String> {
+    let mut roots = Vec::new();
+    for f in &program.functions {
+        roots.extend(&f.requires);
+        roots.extend(&f.ensures);
+        roots.extend(&f.ret_refinement);
+        roots.extend(&f.decreases);
+        roots.extend(f.params.iter().filter_map(|p| p.refinement.as_ref()));
+        if f.is_proof() {
+            contract_stmt_exprs(&f.body, &mut roots);
+        } else {
+            let mut stmts: Vec<_> = f.body.iter().collect();
+            while let Some(stmt) = stmts.pop() {
+                match &stmt.kind {
+                    StmtKind::Let { refinement, .. } => roots.extend(refinement),
+                    StmtKind::LetMatch {
+                        refinement, arms, ..
+                    } => {
+                        roots.extend(refinement);
+                        stmts.extend(arms.iter().flat_map(|a| &a.body));
+                    }
+                    StmtKind::Match { arms, .. } => stmts.extend(arms.iter().flat_map(|a| &a.body)),
+                    StmtKind::While {
+                        test_prefix,
+                        invariants,
+                        decreases,
+                        body,
+                        ..
+                    } => {
+                        roots.extend(invariants);
+                        roots.extend(decreases);
+                        stmts.extend(test_prefix);
+                        stmts.extend(body);
+                    }
+                    StmtKind::If {
+                        then_body,
+                        else_body,
+                        ..
+                    } => {
+                        stmts.extend(then_body);
+                        stmts.extend(else_body);
+                    }
+                    StmtKind::GhostLet { value, .. } => roots.push(value),
+                    StmtKind::Expr(e) if matches!(&e.kind,ExprKind::Call{callee,..} if callee=="assert") => {
+                        roots.push(e)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for f in &program.extern_fns {
+        roots.extend(&f.requires);
+        roots.extend(&f.ensures);
+        roots.extend(f.params.iter().filter_map(|p| p.refinement.as_ref()));
+    }
+    for s in &program.structs {
+        roots.extend(&s.invariants);
+        roots.extend(s.field_ranges.iter().flatten());
+        roots.extend(s.models.iter().map(|m| &m.expr));
+    }
+    for m in program.ifaces.iter().flat_map(|i| &i.methods) {
+        roots.extend(&m.requires);
+        roots.extend(&m.ensures);
+        roots.extend(&m.ret_refinement);
+        roots.extend(&m.decreases);
+        roots.extend(m.params.iter().filter_map(|p| p.refinement.as_ref()));
+    }
+    calls_in(roots)
+        .map(|name| name.rsplit("::").next().unwrap_or(name).to_owned())
+        .collect()
+}

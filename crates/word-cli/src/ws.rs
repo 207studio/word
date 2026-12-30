@@ -1406,23 +1406,6 @@ fn resolve_artifact_output_path(
     }
 }
 
-fn needs_native_link(ws: &ResolvedWorkspace, bin: &str, target: &str) -> bool {
-    ws.graph.crates[bin].kind == CrateKind::Bin
-        && check_system_linker(target, true).is_ok()
-        && ws
-            .graph
-            .transitive_closure(bin)
-            .expect("validated closure")
-            .iter()
-            .any(|name| {
-                ws.graph.crates[name]
-                    .link
-                    .as_ref()
-                    .is_some_and(|link| !link.libs.is_empty() || !link.search.is_empty())
-                    || !ws.crates[name].resolved_program.extern_fns.is_empty()
-            })
-}
-
 fn cmd_ws_build(args: &[String]) {
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
@@ -1853,12 +1836,12 @@ fn cmd_ws_build(args: &[String]) {
             let (bin_crate, target) = &plan[i];
             let ws = &loads[target].ws;
             let t_cg = Instant::now();
+            let bin = ws.graph.crates[bin_crate].kind == CrateKind::Bin;
             let linker = linker.or_else(|| {
-                (default_target && needs_native_link(ws, bin_crate, target))
+                (default_target && bin && check_system_linker(target, true).is_ok())
                     .then_some(Linker::System)
             });
-            let system =
-                linker == Some(Linker::System) && ws.graph.crates[bin_crate].kind == CrateKind::Bin;
+            let system = linker == Some(Linker::System) && bin;
             if !system && !cli_flags.is_empty() {
                 return Err(AssemblyError::Linker(
                     "native library flags require a binary with --linker=system".into(),
@@ -2972,7 +2955,7 @@ fn cmd_ws_audit(args: &[String]) {
                 println!(
                     r#"{{"command": "ws audit", "ok": false, "diagnostics": [{}], {}}}"#,
                     crate::json::diag_to_json(&diagnostic),
-                    trust().json_field(),
+                    trust().report_fields(&[]),
                 );
             } else {
                 emit_human_diag(&diagnostic);
@@ -3082,7 +3065,7 @@ fn cmd_ws_audit(args: &[String]) {
             elapsed_us,
             crates_json.join(", "),
             all_viols.join(", "),
-            trust().json_field(),
+            trust().report_fields(&[]),
         );
     } else {
         println!(

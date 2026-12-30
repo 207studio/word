@@ -470,7 +470,9 @@ impl Report {
                 self.trust.report_fields(&self.unverified)
             );
         } else {
-            self.trust.print_proof(proof, agent);
+            if !rejected {
+                self.trust.print_proof(proof, agent);
+            }
             for test in &self.tests {
                 let status = if test.error.is_none() { "PASS" } else { "FAIL" };
                 println!(
@@ -498,7 +500,14 @@ impl Report {
             for error in &self.errors {
                 eprintln!("error: {error}");
             }
-            println!("{passed} passed, {failed} failed");
+            if !self.diagnostics.is_empty() {
+                println!("Verification failed");
+            } else if !self.errors.is_empty() {
+                println!("Test run rejected");
+            }
+            if !rejected || !self.tests.is_empty() {
+                println!("{passed} passed, {failed} failed");
+            }
         }
         if self
             .diagnostics

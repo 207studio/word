@@ -1,7 +1,9 @@
 # WORD standard library and syntax
 
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace.
-This also works for `parallel-check` and `parallel-merge`. A new merge output is written after verification.
+Both parallel commands accept the same std options. `wordc parallel-check base.word a.word b.word` checks for
+conflicts and contract weakening without writing. `wordc parallel-merge base.word a.word b.word -o out.word`
+verifies the combined program before writing `out.word`.
 For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`.
 Use hyphens in package names and underscores in WORD imports.
 
@@ -16,7 +18,8 @@ deps = ["std-core", "std-collections"]
 In `main.word`, write `use std_core::*;` and `use std_collections::*;`.
 Add any other packages used directly, such as `"std-alloc"`, to the same `deps` array.
 
-`wordc ws build` and `wordc ws run` default to the host target and automatically link `[link]` libraries on macOS ARM64 and Linux x64.
+`wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`.
+Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
 See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
 
 ## Imports and signatures
@@ -98,8 +101,12 @@ It supplies only a synthetic argv[0] and rejects unsupported OS operations such 
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
 - Use `move |x: i64| { ret x +% offset; }` to capture by value. Scalars copy and owned non-Copy values move.
   Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
+- Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`.
+  With `F: Fn(i64{0..=100}) -> i64{0..=1005}`, callers prove the input is in 0–100.
+  The callback must return a value in 0–1005 for every such input. An inline `|x| x * 10 + 5` fits this bound.
 - Range `for` loops infer index bounds. Simple `while` counters can infer bounds and progress.
   Add an explicit `inv` for missing facts such as a relation between the accumulator and the processed prefix.
+  `inv` is a reserved keyword. Use another name for variables and functions.
 - With `--spec-lock`, `--allow-safe-effects` permits adding only `mem` and `io`.
 
 ## Standalone examples without std

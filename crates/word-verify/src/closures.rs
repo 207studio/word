@@ -96,6 +96,7 @@ struct Check<'s, 'a> {
     continues: Vec<Flow>,
     nesting: usize,
     receivers: BTreeMap<usize, CallableKind>,
+    snapshots: Vec<(&'a ClosureExpr, lengths::Snapshot)>,
 }
 
 pub fn check_closures(program: &Program) -> Result<(), String> {
@@ -188,7 +189,14 @@ pub fn collect_closure_plan(
         proofs: proof::Proofs::default(),
     };
     for f in targets {
+        let mut snapshots = Vec::new();
+        lengths::walk_sites(program, &cx.table, f, |e, state| {
+            if let ExprKind::Closure(c) = &e.kind {
+                snapshots.push((c.as_ref(), state.clone()));
+            }
+        });
         let mut check = Check {
+            snapshots,
             cx: &mut cx,
             owner: f,
             plans: plans
@@ -472,7 +480,13 @@ impl Check<'_, '_> {
         let mut effects = std::mem::replace(&mut self.effects, outer);
         effects.extend(plan.effects.iter().cloned());
         effects.extend(drops);
-        self.cx.proofs.body(self.owner, plan, closure, &effects);
+        let snapshot = self
+            .snapshots
+            .iter()
+            .find_map(|(c, s)| std::ptr::eq(*c, closure).then_some(s));
+        self.cx
+            .proofs
+            .body(self.owner, plan, closure, &effects, snapshot);
         Ok(Callback {
             sig,
             env,

@@ -76,7 +76,7 @@ impl Problem {
     }
 }
 
-fn normalize(body: &mut [Stmt]) {
+pub(super) fn strip_loop_proofs(body: &mut [Stmt]) {
     for stmt in body {
         match &mut stmt.kind {
             StmtKind::While {
@@ -88,20 +88,20 @@ fn normalize(body: &mut [Stmt]) {
             } => {
                 *decreases = None;
                 invariants.clear();
-                normalize(test_prefix);
-                normalize(body);
+                strip_loop_proofs(test_prefix);
+                strip_loop_proofs(body);
             }
             StmtKind::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                normalize(then_body);
-                normalize(else_body);
+                strip_loop_proofs(then_body);
+                strip_loop_proofs(else_body);
             }
             StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                 for arm in arms {
-                    normalize(&mut arm.body);
+                    strip_loop_proofs(&mut arm.body);
                 }
             }
             _ => (),
@@ -132,7 +132,7 @@ impl Semantics {
         let mut declarations = Vec::new();
         let mut normalized = program.clone();
         for f in normalized.functions.iter_mut().filter(|f| !f.is_proof()) {
-            normalize(&mut f.body);
+            strip_loop_proofs(&mut f.body);
             if paths
                 .get(f.span.file_id as usize)
                 .is_some_and(|p| p == entry)
@@ -146,7 +146,7 @@ impl Semantics {
             }
         }
         for d in &mut normalized.drops {
-            normalize(&mut d.body);
+            strip_loop_proofs(&mut d.body);
         }
         let hir = word_hir::build_hir(&normalized);
         let index = ProgramIndex::with_hir(&normalized, &hir);
