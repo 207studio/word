@@ -176,7 +176,7 @@ fn a_callee_parameter_name_never_reads_the_callers_array() {
     rejects(
         "fn need(a: [i64; 2]) req a[0] == 1 {} \
          fn g(b: [f64; 2]) { let a: [i64; 2] = [1, 0]; need(b) }",
-        "E_CONTRACT_UNDECIDABLE",
+        "E_TYPE_MISMATCH",
     );
     rejects(
         "fn need(a: [i64; 2]) req a[0] == 1 {} \

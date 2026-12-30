@@ -8,24 +8,28 @@ See the [standard library and syntax cheatsheet](STD_CHEATSHEET.md) for signatur
 wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
 wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-cache]
 wordc test <file> [--solver=z3] [--runtime-checks]
-wordc run [--interp] <file>
+wordc run <file> [-- args...]  |  wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
 wordc ws verify <dir> --format=agent
 wordc ws build <dir> --crate=<name>
 wordc ws audit <dir> --format=agent
 ```
 
-1. Save the original specification separately. Edit one function and its callers.
-2. Verify. Require exit 0 and top-level `"ok": true`. Review warnings and trust (§5–6).
-3. Preview repairs with `wordc fix <file> --check --format=agent`. Omit `--check` to write.
-4. Reverify with the same baseline, target and imports. Run representative inputs, then build.
-5. Verify workspace members, build the selected crate and audit capability budgets.
+Save the baseline separately. Verify before and after each repair with the same target and imports.
+Require exit 0 and `"ok": true` for agent verification. Review warnings and trust (§5–6).
 
-Exit codes are 0 for success, 1 for proof, merge or lock failure, 2 for parse, CLI or semantic errors,
-3 for audit or policy violations and 4 for I/O or interpreter errors. Use `--std=std/word-std` for std imports.
+- 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
+- 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure,
+  merge conflicts, failed tests and changes needed by `fmt --check`.
+- 2 covers CLI usage, parsing, package resolution and target errors. `fmt` also uses 2 for I/O failures.
+- 3 means a capability budget was exceeded. 4 covers direct I/O, codegen, linking, launch and interpreter errors.
+- `test` reports input and harness failures as 1. `fix` reports repairable parse errors as 1.
+  `fix --check` with a plan and timeouts (12 s default) exit 1 without writing. `partial` writes and exits 1.
+- `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97.
+  It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
+
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-`fix` uses cached proofs. Preview (`planned`) and timeout (12 s default, `unresolved`) exit 1 without writing.
-`partial` exits 1 after applying verified `certain` edits. Review the remaining diagnostics.
+Keep contract imports and trap guards stable. `parallel-check` and `parallel-merge` accept `--std=DIR` or `WORD_STD`.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
@@ -36,12 +40,11 @@ With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions
 - Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
-- `match` tries arms in order. `.Value(x) if x > 0 => x` binds a payload and tests a guard.
-  Cover guard failure too. Use `_` for fallback. A bare in-scope local matches by value equality.
-  Use fresh bindings and end a returned match with `};`.
-- Write `|x| expr` where a callable bound supplies the type, or `|x: i64| x` for a local.
-  Use `move |x: i64| x +% offset` for capture by value. This copies scalars and moves owned non-Copy values.
-- `for i in 0..n` excludes n. `for (k, v) in map` borrows key/value pairs from a HashMap.
+- `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality.
+- Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
+- Use `|x| expr` with a callable bound or `move |x: i64| { ret x +% offset; }` to capture by value.
+  Put `eff` on the function or callable bound. A closure header takes no `eff`.
+- `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
 - With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type.
   For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
@@ -53,7 +56,8 @@ With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions
 - Declare `iface Count { fn count(view self) -> i64; }`. Supply the method in `impl Count for Batch { ... }`.
   Call it through a bound like `fn size<T: Count>(view item: T) -> i64 { ret item.count(); }`.
   Implementations must accept the interface's inputs and preserve its guarantees.
-- Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
+- In a member's `Word.toml`, set `deps = ["std-core", "std-collections"]` under `[package]`.
+  Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
   `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`.
   For `String::as_slice()`, write `s.as_slice()` to borrow a `Slice<u8>`.
 - `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. Return `Ordering::Less`,
@@ -72,7 +76,7 @@ With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions
   Read Copy elements by index. Borrow move-only elements with `let label = ys.at(0);`.
   Finish using the borrow before `ys.set(0, f"new");`. Prove each index in bounds.
 - Define `drop T(self)` for automatic cleanup. Include cleanup effects in the enclosing function.
-- With `use std_alloc::*;` and `eff { mem }`, `box_new(x)` creates a `Box<T>` and `box_into(b)` consumes it.
+- With `use std_alloc::*;` and `mem`, borrow a box via `let view x = box_at(b);` before consuming it with `box_into(b)`.
 
 ## 4. Contracts and termination
 
@@ -126,7 +130,7 @@ Locate `diagnostics[]` by `file`, `line`, `col` and `fn`. Read `code`, `message`
 
 ## 7. Contracted C FFI and native linking
 
-The following template requires a compiler with extern contracts and a matching C implementation.
+An `extern "C"` parameter of type `Slice<T>` passes two arguments `(ptr, usize)`. Length counts elements.
 
 ```word-example
 extern "C" fn next(n: i64) -> i64
@@ -232,11 +236,7 @@ fn main() -> i64 eff { io } {
 struct Ticket { id: i64 }
 drop Ticket(self) eff { io } { io.println(self.id); }
 fn close(own t: Ticket) eff { io } {}
-fn main() -> i64 eff { io } {
-    let t = Ticket { id: 9 };
-    close(t);
-    ret 0;
-}
+fn main() -> i64 eff { io } { close(Ticket { id: 9 }); ret 0; }
 ```
 
 ## 9. Top six pitfalls

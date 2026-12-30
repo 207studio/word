@@ -66,6 +66,46 @@ impl Diagnostic {
         }
     }
 
+    pub(crate) fn fatal_semantic_error(&self) -> bool {
+        self.cause == DiagCause::Semantic
+            && matches!(
+                self.code,
+                "E_ALIAS_CONFLICT"
+                    | "E_MISSING_RETURN"
+                    | "E_TYPE_MISMATCH"
+                    | "E_ARITY_MISMATCH"
+                    | "E_UNDEFINED_VAR"
+                    | "E_UNKNOWN_FN"
+                    | "E_UNKNOWN_FIELD"
+                    | "E_UNKNOWN_STRUCT"
+                    | "E_UNKNOWN_VARIANT"
+                    | "E_USE_AFTER_MOVE"
+                    | "E_PARTIAL_MOVE"
+                    | "E_USE_AFTER_FREE"
+                    | "E_STACK_ESCAPE"
+                    | "E_VIEW_MUTATE"
+                    | "E_RESOURCE_LEAK"
+                    | "E_DROP_TEMP"
+                    | "E_UNSUPPORTED_DROP"
+                    | "E_EXIT_PLAN"
+            )
+    }
+
+    pub(crate) fn proof_failure(&self) -> bool {
+        matches!(
+            self.classification(),
+            "counterexample" | "solver_incomplete"
+        ) || matches!(
+            self.code,
+            "E_POSTCOND_FAIL"
+                | "E_PRECOND_FAIL"
+                | "E_ASSERT_FAIL"
+                | "E_DIV_BY_ZERO"
+                | "E_INT_OVERFLOW"
+                | "E_SLICE_BOUNDS"
+        )
+    }
+
     pub fn fn_name(&self) -> &str {
         &self.function
     }
@@ -144,4 +184,5 @@ pub struct VerifyReport {
     #[allow(dead_code)]
     pub proof_hashes: BTreeMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
 }

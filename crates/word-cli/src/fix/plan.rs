@@ -8,6 +8,69 @@ use crate::scan::Scan;
 
 const LIMIT: usize = 8;
 
+pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
+    use TokenKind::*;
+    let Ok((mut tokens, mut ranges)) = word_parse::lexer::tokenize_with_ranges(text, 0) else {
+        return Vec::new();
+    };
+    let snapshot = SourceSnapshot::new(0, text);
+    let hash = sha256_hex(text.as_bytes());
+    let mut edits = Vec::new();
+    while edits.len() < LIMIT {
+        let Err(message) = word_parse::Parser::new(tokens.clone()).parse_program_syntax() else {
+            break;
+        };
+        let (Some(line), Some(col)) = crate::json::extract_line_col(&message) else {
+            break;
+        };
+        let Some(i) = tokens
+            .iter()
+            .position(|t| (t.span.line, t.span.col) == (line, col))
+        else {
+            break;
+        };
+        let mut range = ranges[i];
+        let replacement = match &tokens[i].kind {
+            Ident(name)
+                if name == "return" && message.contains("use `ret` instead of `return`") =>
+            {
+                tokens[i].kind = Ret;
+                "ret"
+            }
+            Ident(name)
+                if name == "mut"
+                    && i > 0
+                    && tokens[i - 1].kind == Let
+                    && message.contains("bindings are reassignable by default") =>
+            {
+                let next = ranges[i + 1].start;
+                if text[range.end..next]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t'))
+                {
+                    range.end = next;
+                }
+                tokens.remove(i);
+                ranges.remove(i);
+                ""
+            }
+            _ => break,
+        };
+        let Some(edit) = EditCandidate::new(
+            &snapshot,
+            file,
+            &hash,
+            range,
+            replacement,
+            Applicability::Certain,
+        ) else {
+            break;
+        };
+        edits.push(edit);
+    }
+    edits
+}
+
 pub struct Insertion {
     pub file: String,
     pub line: usize,
@@ -83,6 +146,22 @@ impl History {
         problems: &[Problem],
         matches: impl Fn(&str) -> bool,
     ) -> Option<Proposal> {
+        if let [problem] = problems {
+            if matches!(problem.code.as_str(), "E_PARSE" | "E_PARSE_ERROR")
+                && matches(&problem.file)
+                && problem.edits.iter().any(|e| e.start_byte != e.end_byte)
+                && problem.edits == syntax_edits(&problem.file, text)
+            {
+                let mut out = text.to_owned();
+                for edit in problem.edits.iter().rev() {
+                    out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
+                }
+                return self.visit(&out).then_some(Proposal {
+                    text: out,
+                    insertions: Vec::new(),
+                });
+            }
+        }
         let snapshot = SourceSnapshot::new(0, text);
         let hash = sha256_hex(text.as_bytes());
         let mut selected = Vec::new();

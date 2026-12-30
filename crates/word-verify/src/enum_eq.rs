@@ -323,6 +323,7 @@ impl<'a> UnitCx<'_, 'a> {
                 self.bind_predicate_payload(&mut inner, &mut scoped, binding, ty, &tag, arg)?;
             }
             let holds = self.scoped_formula(body, &mut inner, &scoped)?;
+            self.request_payload_terms(st, &inner);
             cases.push(Formula::And(vec![guard, holds]));
         }
         if !remaining.is_empty() {

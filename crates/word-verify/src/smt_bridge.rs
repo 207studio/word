@@ -41,9 +41,8 @@ impl UnitCx<'_, '_> {
                 return true;
             }
             if let Some((op, lhs, rhs, _)) = terms.binary_of(&name) {
-                if rhs.as_const().is_none()
-                    && (matches!(op, BinOp::Div | BinOp::Mod)
-                        || op == BinOp::Mul && lhs.as_const().is_none())
+                if matches!(op, BinOp::Div | BinOp::Mod)
+                    || op == BinOp::Mul && lhs.as_const().is_none() && rhs.as_const().is_none()
                 {
                     return true;
                 }
@@ -671,6 +670,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if !self.discovery.in_trial()
                     && (!st.loop_entries.is_empty() || !st.active_loop_invs.is_empty())
                     && (matches!(binding, Some(WitnessBinding::Predicate(_)))
+                        || matches!(site, Some(crate::hir_view::CheckAt::Store))
                         || matches!(site, Some(crate::hir_view::CheckAt::Index))
                             && !exact_range_witness(st, goal)) =>
             {
@@ -958,6 +958,19 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
             ExprKind::Call { callee, args, .. } => {
+                if let ("min" | "max", [l, r]) = (callee.as_str(), args.as_slice()) {
+                    if self.view.sig_named(&st.crate_name, callee).is_none() {
+                        self.joined_integer_ty((l, r), st, subst)?;
+                        let a = self.expr_to_lin_depth(l, st, subst, depth + 1)?;
+                        let b = self.expr_to_lin_depth(r, st, subst, depth + 1)?;
+                        let cmp = if callee == "min" {
+                            Formula::le
+                        } else {
+                            Formula::ge
+                        };
+                        return Some(self.choose_value(cmp(a.clone(), b.clone()), a, b));
+                    }
+                }
                 if word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::Wrapping
                     && self.view.sig_named(&st.crate_name, callee).is_none()
                 {

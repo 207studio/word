@@ -374,3 +374,34 @@ fn wave36_sealed_capture_drop() {
     let err = checked_closure_plan_with_policy(&program, &policy).unwrap_err();
     assert!(err.contains("`mem`"), "{err}");
 }
+
+#[test]
+fn wave37_proof_body_inherits_stable_owner_capture_requires() {
+    let good = "fn small(b: i64) -> bool { ret 0 <= b && b <= 100; }
+        fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 { ret f(x); }
+        fn capmul(base: i64) -> i64 req small(base) {
+            let f = move |x: i64| -> i64 { if 0 <= x && x <= 100 { ret x * base; } ret 0; };
+            ret apply(f, 5);
+        }";
+    check_closures(&parse(good)).unwrap();
+    let mutated = "fn small(b: i64) -> bool { ret 0 <= b && b <= 100; }
+        fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 { ret f(x); }
+        fn capmul(base: i64) -> i64 req small(base) {
+            base = 9223372036854775807;
+            let f = move |x: i64| -> i64 { if 0 <= x && x <= 100 { ret x * base; } ret 0; };
+            ret apply(f, 5);
+        }";
+    assert!(check_closures(&parse(mutated)).is_err());
+    let unguarded = "fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 { ret f(x); }
+        fn capmul(base: i64) -> i64 {
+            let f = move |x: i64| -> i64 { if 0 <= x && x <= 100 { ret x * base; } ret 0; };
+            ret apply(f, 5);
+        }";
+    assert!(check_closures(&parse(unguarded)).is_err());
+    let shadowed = "fn apply<F: Fn(i64) -> i64>(f: F, x: i64) -> i64 { ret f(x); }
+        fn bad(x: i64) -> i64 req 0 <= x && x <= 100 {
+            let f = |x: i64| -> i64 { ret x * x; };
+            ret apply(f, 5);
+        }";
+    assert!(check_closures(&parse(shadowed)).is_err());
+}

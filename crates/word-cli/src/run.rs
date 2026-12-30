@@ -4,7 +4,9 @@ use std::process::{self, Command};
 
 use word_ir_interp::{interpret_entry_with_hosts, HostRegistry, InterpVal};
 
-use crate::json::{diag_to_json, emit_error, emit_human_diag, emit_pkg_error, wants_agent_format};
+use crate::json::{
+    diagnostics_json, emit_error, emit_human_diag, emit_pkg_error, wants_agent_format,
+};
 use crate::link::{
     host_target, link_object_with_flags, linked_target_program, take_link_flags, take_std_flag,
     LinkError, TempDir, LINK_HINT,
@@ -231,7 +233,7 @@ pub fn cmd_ws_run(args: &[String]) {
     if !summary.is_ok() {
         let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
         if agent_fmt {
-            let json: Vec<String> = diags.map(diag_to_json).collect();
+            let json: Vec<String> = diagnostics_json(diags);
             println!(
                 "{{{}\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], {}}}",
                 crate::trust::solver_stats_field(&proof),

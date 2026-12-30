@@ -174,6 +174,9 @@ impl Privacy<'_, '_> {
                     return self.read_ty(&f.crate_name, read, args, type_args, infer);
                 }
                 match (callee.as_str(), args.as_slice()) {
+                    ("min" | "max", [a, b]) if self.sig_named(&f.crate_name, callee).is_none() => {
+                        return infer(a).or_else(|| infer(b)).filter(Type::is_integer);
+                    }
                     ("perm" | "same_value" | "same_key" | "key_determined", [_, _]) => {
                         return Some(Type::Bool)
                     }

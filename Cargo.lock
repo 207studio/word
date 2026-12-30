@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "word-ast"
-version = "3.6.0"
+version = "3.7.0"
 
 [[package]]
 name = "word-c-abi"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-ir",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "word-cap"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-own",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "word-cli"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-cap",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-aarch64"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-pe64"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-wasm"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "word-codegen-x64"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "word-hash"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-hir",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "word-hir"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-ir",
@@ -133,21 +133,21 @@ dependencies = [
 
 [[package]]
 name = "word-ir"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
 ]
 
 [[package]]
 name = "word-ir-interp"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ir",
 ]
 
 [[package]]
 name = "word-ir-lower"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-c-abi",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "word-ir-opt"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ir",
  "word-ir-interp",
@@ -170,11 +170,11 @@ dependencies = [
 
 [[package]]
 name = "word-manifest"
-version = "3.6.0"
+version = "3.7.0"
 
 [[package]]
 name = "word-mono"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-hir",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "word-own"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-parse",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "word-parse"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-surface",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "word-pkg"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-hash",
@@ -212,18 +212,18 @@ dependencies = [
 
 [[package]]
 name = "word-smt"
-version = "3.6.0"
+version = "3.7.0"
 
 [[package]]
 name = "word-surface"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
 ]
 
 [[package]]
 name = "word-verify"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-cap",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "word-verify-borrow"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-own",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "word-verify-contracts"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-hir",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "word-verify-logic"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ast",
  "word-smt",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "word-x86-encode"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "word-ir",
 ]

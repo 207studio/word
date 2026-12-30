@@ -378,12 +378,19 @@ impl<'a> UnitCx<'_, 'a> {
             is_stack_slice: true,
             ..ExprInfo::none()
         };
-        if arg_lins[1].as_ref().and_then(LinExpr::as_const) == Some(0) {
+        if let Some(off) = &arg_lins[1] {
             let id = crate::summary::field_path(&args[0])
                 .and_then(|name| st.ssa_map.get(&crate::quantified::cells(&name)).cloned())
                 .or_else(|| self.literal_cells(&arg_infos[0]));
             if let Some(id) = id {
-                view.struct_field_ssas.insert("$cells".into(), id);
+                let cells = if off.as_const() == Some(0) {
+                    id
+                } else {
+                    let key = self.theory.borrow_mut().scalar();
+                    self.slice_offsets.insert(key.clone(), (id, off.clone()));
+                    key
+                };
+                view.struct_field_ssas.insert("$cells".into(), cells);
             }
         }
         view

@@ -11,9 +11,9 @@ use word_manifest::manifest::TARGET_NAMES;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::{PkgError, PkgErrorCode};
 
-use crate::fix::spec_lock::check_spec_lock_sources;
+use crate::fix::spec_lock;
 use crate::json::{
-    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, json_str, json_str_array,
+    diagnostics_json, emit_error, emit_human_diag, emit_pkg_error, json_str, json_str_array,
 };
 use crate::link;
 use crate::load;
@@ -47,11 +47,24 @@ pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
     });
 }
 
+fn request<'a>(file: &'a str, target: &'a str, std_dir: Option<&'a Path>) -> single::Request<'a> {
+    single::Request {
+        proof: Default::default(),
+        file,
+        target,
+        std_dir,
+        use_cache: true,
+        jobs: default_jobs(),
+        artifact: crate::pipeline::ArtifactKind::CheckOnly,
+    }
+}
+
 fn publish_verified(
     out: &str,
     content: &str,
     target: &str,
-) -> Result<(Trust, Vec<String>), single::Failure> {
+    std_dir: Option<&Path>,
+) -> Result<(Trust, Vec<String>, single::Stats), single::Failure> {
     let dest = Path::new(out);
     let io = |error: std::io::Error| {
         single::Failure::Load(LoadError::Io {
@@ -62,19 +75,36 @@ fn publish_verified(
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(io)?;
     }
-    let checked = single::check_input(
-        &single::Request {
-            proof: Default::default(),
-            file: out,
-            target,
-            std_dir: None,
-            use_cache: false,
-            jobs: crate::ws::default_jobs(),
-            artifact: crate::pipeline::ArtifactKind::CheckOnly,
-        },
-        Some(content),
-        false,
-    )?;
+    let (trust, unverified, report) =
+        if let Some(root) = std_dir.filter(|root| load::uses_std(content, root)) {
+            let scratch = link::TempDir::create().map_err(|e| io(std::io::Error::other(e)))?;
+            let path = scratch.path.join(dest.file_name().unwrap_or_default());
+            fs::write(&path, content).map_err(io)?;
+            let file = path.to_string_lossy();
+            let checked =
+                single::verify(&request(&file, target, Some(root))).map_err(|mut failure| {
+                    match &mut failure {
+                        single::Failure::Rejected { diagnostics, .. } => {
+                            for d in diagnostics.iter_mut().filter(|d| d.owner_crate == "root") {
+                                d.file = out.to_owned();
+                                d.edits.clear();
+                            }
+                        }
+                        single::Failure::Load(LoadError::Pkg(error))
+                            if error.crate_name.as_deref() == Some("root") =>
+                        {
+                            error.file = Some(out.to_owned());
+                            error.edits.clear();
+                        }
+                        _ => {}
+                    }
+                    failure
+                })?;
+            (checked.trust, checked.unverified, checked.report)
+        } else {
+            let checked = single::check_input(&request(out, target, std_dir), Some(content), true)?;
+            (checked.trust, checked.unverified, checked.report)
+        };
     let tmp = dest.with_extension(format!("merge-{}.tmp", process::id()));
     let mut file = fs::File::create_new(&tmp).map_err(io)?;
     let publish = || {
@@ -92,7 +122,7 @@ fn publish_verified(
         return Err(io(error));
     }
     source::written(dest, content);
-    Ok((checked.trust, checked.unverified))
+    Ok((trust, unverified, report))
 }
 
 #[derive(Default)]
@@ -135,18 +165,43 @@ pub fn run_parallel_op(
     a_p: &str,
     b_p: &str,
     merge_out: Option<&str>,
+    std_dir: Option<&Path>,
     allow_contract_weakening: bool,
     agent_fmt: bool,
 ) {
     let t0 = Instant::now();
     let target = link::default_target();
-    let load = |file| {
-        load::declarations(file, target, None).unwrap_or_else(|e| handle_load_error(e, agent_fmt))
+    let read = |path: &str| {
+        source::read(Path::new(path)).unwrap_or_else(|e| {
+            handle_load_error(
+                LoadError::Io {
+                    file: path.into(),
+                    message: format!("cannot read '{}': {}", path, e),
+                },
+                agent_fmt,
+            )
+        })
     };
-    let base = load(base_p);
-    let prog_a = load(a_p);
-    let prog_b = load(b_p);
-
+    let (src_base, src_a, src_b) = (read(base_p), read(a_p), read(b_p));
+    let parse = |path: &str, src: &str| {
+        spec_lock::parse(src).unwrap_or_else(|message| {
+            emit_error(
+                agent_fmt,
+                "E_PARSE",
+                None,
+                Some(path),
+                None,
+                None,
+                None,
+                &message,
+                None,
+            );
+            process::exit(2);
+        })
+    };
+    let base = parse(base_p, &src_base);
+    let prog_a = parse(a_p, &src_a);
+    let prog_b = parse(b_p, &src_b);
     let (base_c, base_decls) = declaration_hashes(&base);
     let (a_c, a_decls) = declaration_hashes(&prog_a);
     let (b_c, b_decls) = declaration_hashes(&prog_b);
@@ -180,43 +235,23 @@ pub fn run_parallel_op(
         }
     }
 
-    let read = |path: &str| {
-        source::read(Path::new(path)).unwrap_or_else(|e| {
-            handle_load_error(
-                LoadError::Io {
-                    file: path.into(),
-                    message: format!("cannot read '{}': {}", path, e),
-                },
-                agent_fmt,
-            )
-        })
-    };
-    let (src_base, src_a, src_b) = (read(base_p), read(a_p), read(b_p));
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
     let decls_base = declarations(&src_base);
-    for (agent, path, src, hashes, changed) in [
-        ("agent_a", a_p, &src_a, &a_c, &mut a_changed),
-        ("agent_b", b_p, &src_b, &b_c, &mut b_changed),
+    for (agent, path, src, program, hashes, changed) in [
+        ("agent_a", a_p, &src_a, &prog_a, &a_c, &mut a_changed),
+        ("agent_b", b_p, &src_b, &prog_b, &b_c, &mut b_changed),
     ] {
-        let weakened: BTreeSet<_> = check_spec_lock_sources(&src_base, src, path)
-            .unwrap_or_else(|message| {
-                emit_error(
-                    agent_fmt,
-                    "E_PARSE",
-                    None,
-                    Some(path),
-                    None,
-                    None,
-                    None,
-                    &message,
-                    None,
-                );
-                process::exit(2);
-            })
-            .into_iter()
-            .filter(|d| d.code == "E_SPEC_WEAKENED")
-            .map(|d| d.function)
-            .collect();
+        let weakened: BTreeSet<_> = spec_lock::compare(
+            &base,
+            program,
+            path,
+            false,
+            Some(&request(path, target, std_dir)),
+        )
+        .into_iter()
+        .filter(|d| d.code == "E_SPEC_WEAKENED")
+        .map(|d| d.function)
+        .collect();
         for name in &all_fns {
             let rejected = weakened.contains(name);
             if rejected || hashes.get(name) != base_c.get(name) {
@@ -246,6 +281,27 @@ pub fn run_parallel_op(
             }
         }
     }
+    if contracts.weakened.is_empty()
+        && src_merge.conflicts.is_empty()
+        && src_merge.merged != *src_a
+        && src_merge.merged != *src_b
+    {
+        let path = merge_out.unwrap_or(base_p);
+        let merged = parse(path, &src_merge.merged);
+        for name in spec_lock::compare(
+            &base,
+            &merged,
+            path,
+            false,
+            Some(&request(base_p, target, std_dir)),
+        )
+        .into_iter()
+        .map(|d| d.function)
+        .collect::<BTreeSet<_>>()
+        {
+            contracts.record("merged", &name, true);
+        }
+    }
     let contract_fields = contracts.fields(agent_fmt);
 
     for c in &src_merge.conflicts {
@@ -254,6 +310,8 @@ pub fn run_parallel_op(
         }
     }
 
+    let mut hits = 0;
+    let mut fresh = 0;
     let mut merged_trust = None;
     if let Some(out_file) = merge_out {
         if !allow_contract_weakening && !contracts.weakened.is_empty() {
@@ -283,41 +341,67 @@ pub fn run_parallel_op(
             }
             process::exit(1);
         }
-
-        match publish_verified(out_file, &src_merge.merged, target) {
-            Ok(trust) => {
-                merged_trust = Some(trust);
-            }
-            Err(single::Failure::Load(e)) => handle_load_error(e, agent_fmt),
-            Err(single::Failure::Rejected {
-                diagnostics,
-                trust,
-                unverified,
-                ..
-            }) => {
-                let has_cap = diagnostics
-                    .iter()
-                    .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
-                if agent_fmt {
-                    let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
-                    println!(
-                        "{{\"ok\": false, \"status\": \"merge_verify_failed\", {contract_fields}, \"diagnostics\": [{}], {}}}",
-                        diags.join(", "), trust.report_fields(&unverified)
-                    );
-                } else {
-                    eprintln!(
-                        "MERGE VERIFICATION FAILED ({} error(s)) | {contract_fields}:",
-                        diagnostics.len()
-                    );
-                    for d in &diagnostics {
-                        emit_human_diag(d);
-                    }
+    }
+    if conflicts.is_empty() && (contracts.weakened.is_empty() || allow_contract_weakening) {
+        let std_root = load::std_root(
+            Path::new(base_p).parent().unwrap_or(Path::new(".")),
+            std_dir,
+        )
+        .unwrap_or_else(|e| handle_load_error(LoadError::pkg(e), agent_fmt));
+        let std_dir = std_root.as_deref();
+        let mut seen = BTreeSet::new();
+        for (path, src) in [(base_p, &src_base), (a_p, &src_a), (b_p, &src_b)] {
+            if std_dir.is_some_and(|root| load::uses_std(src, root)) {
+                if seen.insert(src.as_ref()) {
+                    let req = request(path, target, std_dir);
+                    let result =
+                        crate::check_single(single::verify(&req), agent_fmt, &req.proof, path);
+                    hits += result.report.cached_hits;
+                    fresh += result.report.fresh_queries;
                 }
-                process::exit(if has_cap { 3 } else { 1 });
+            } else {
+                load::declarations(path, target, std_dir)
+                    .unwrap_or_else(|e| handle_load_error(e, agent_fmt));
+            }
+        }
+        if let Some(out_file) = merge_out {
+            match publish_verified(out_file, &src_merge.merged, target, std_dir) {
+                Ok((trust, unverified, report)) => {
+                    hits += report.cached_hits;
+                    fresh += report.fresh_queries;
+                    merged_trust = Some((trust, unverified));
+                }
+                Err(single::Failure::Load(e)) => handle_load_error(e, agent_fmt),
+                Err(single::Failure::Rejected {
+                    diagnostics,
+                    trust,
+                    unverified,
+                    ..
+                }) => {
+                    let has_cap = diagnostics
+                        .iter()
+                        .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED");
+                    if agent_fmt {
+                        let diags: Vec<String> = diagnostics_json(diagnostics.iter());
+                        println!(
+                            r#"{{"ok": false, "status": "merge_verify_failed", "parallel_safe": false, "merged_verified": false, {contract_fields}, "diagnostics": [{}], {}}}"#,
+                            diags.join(", "),
+                            trust.report_fields(&unverified)
+                        );
+                    } else {
+                        eprintln!(
+                            "MERGE VERIFICATION FAILED ({} error(s)) | {contract_fields}:",
+                            diagnostics.len()
+                        );
+                        for d in &diagnostics {
+                            emit_human_diag(d);
+                        }
+                    }
+                    process::exit(if has_cap { 3 } else { 1 });
+                }
             }
         }
     }
-
     let elapsed_us = t0.elapsed().as_micros();
     let mergeable = conflicts.is_empty() && contracts.weakened.is_empty();
     let merged_written = merged_trust.is_some();
@@ -334,7 +418,7 @@ pub fn run_parallel_op(
 
     if agent_fmt {
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"elapsed_us\": {}{}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, \"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}{}}}",
             ok,
             json_str(status),
             mergeable,
@@ -728,7 +812,7 @@ impl MergeFailure {
             }
             Self::Diagnostics(diagnostics) => {
                 if agent_fmt {
-                    let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
+                    let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
                         r#"{{"ok": false, "status": "merge_verify_failed", "warnings": [], "output_dir": {}, "diagnostics": [{}]}}"#,
                         json_str(&out),

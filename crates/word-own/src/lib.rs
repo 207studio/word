@@ -479,6 +479,12 @@ struct Val {
 }
 
 impl Val {
+    fn is_scalar(&self) -> bool {
+        self.ty
+            .as_ref()
+            .is_some_and(|ty| ty.is_numeric() || *ty == Type::Bool)
+    }
+
     fn of(ty: Option<Type>) -> Self {
         Val {
             ty,
@@ -909,6 +915,9 @@ impl<'t, 'a> Pass<'t, 'a> {
                 from_drop: true,
                 ..val
             };
+        }
+        if val.is_scalar() {
+            return Val::of(val.ty);
         }
         if matches!(mode, Use::Read | Use::Base) && !is_place(e) && self.needs_drop(val.ty.as_ref())
         {
@@ -2317,7 +2326,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                     if let Some((i, j)) = self.find(temp) {
                         let tuple = &mut self.scopes[i][j];
                         if !tuple.borrow {
-                            projected.derived = tuple.derived;
+                            projected.derived = tuple.derived && !projected.is_scalar();
                             if last {
                                 tuple.live = false;
                                 tuple.moved = true;

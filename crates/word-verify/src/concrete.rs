@@ -87,8 +87,16 @@ struct Replay<'a> {
     target: &'a Span,
     steps: usize,
     sequences: BTreeMap<String, Vec<i128>>,
-    failed_read: Option<Model>,
+    failed_access: Option<Model>,
+    has_views: bool,
     builtin: &'a dyn Fn(&str) -> bool,
+}
+
+fn index_witness(index: &Expr, value: i128, vars: &Model) -> Model {
+    match &index.kind {
+        ExprKind::Var(key) => Model::from([(key.clone(), value)]),
+        _ => vars.clone(),
+    }
 }
 
 impl Replay<'_> {
@@ -100,10 +108,7 @@ impl Replay<'_> {
                 let ExprKind::Index(_, idx) = &at.kind else {
                     return None;
                 };
-                self.failed_read = Some(match &idx.kind {
-                    ExprKind::Var(key) => Model::from([(key.clone(), index)]),
-                    _ => self.vars.clone(),
-                });
+                self.failed_access = Some(index_witness(idx, index, &self.vars));
             }
             value.copied()
         })
@@ -153,6 +158,7 @@ impl Replay<'_> {
                             Type::Array(elem, _) | Type::Slice(elem) if **elem == Type::I64 => {}
                             _ => return None,
                         }
+                        self.has_views |= matches!(value.kind, ExprKind::Call { .. });
                         self.sequences.insert(name.clone(), seq);
                     } else if matches!(ty, Type::I64 | Type::Bool | Type::Infer) {
                         let n = self.value(value)?;
@@ -168,6 +174,23 @@ impl Replay<'_> {
                 StmtKind::Assign { name, value } => {
                     let n = self.value(value)?;
                     *self.vars.get_mut(name)? = n;
+                }
+                StmtKind::IndexAssign {
+                    array,
+                    index,
+                    value,
+                    fields,
+                } if fields.is_empty() && !self.has_views => {
+                    let at = self.value(index)?;
+                    let rhs = self.value(value)?;
+                    let seq = self.sequences.get_mut(array)?;
+                    let Some(slot) = usize::try_from(at).ok().and_then(|i| seq.get_mut(i)) else {
+                        if stmt.span == *self.target {
+                            self.failed_access = Some(index_witness(index, at, &self.vars));
+                        }
+                        return None;
+                    };
+                    *slot = rhs;
                 }
                 StmtKind::If {
                     cond,
@@ -232,29 +255,38 @@ pub(crate) fn replay(
     let bounds = matches!(code, "E_BOUNDS_UNPROVEN" | "E_SLICE_BOUNDS");
     if !bounds && !matches!(code, "E_POSTCOND_FAIL" | "E_LOOP_INV_PRESERVE")
         || f.params.iter().any(|p| {
-            !matches!(p.ty, Type::I64 | Type::Bool)
-                || p.refinement.is_some()
+            p.refinement.is_some()
                 || p.ownership == Ownership::Inout
+                || !(matches!(p.ty, Type::I64 | Type::Bool)
+                    || bounds && matches!(&p.ty, Type::Array(elem, n) if *n <= 512 && (elem.is_integer() || **elem == Type::Bool)))
         })
     {
         return None;
     }
-    inputs(f, facts, model).into_iter().find_map(|entry| {
+    inputs(f, facts, model).into_iter().find_map(|mut entry| {
+        let mut sequences = BTreeMap::new();
+        for p in &f.params {
+            if let Type::Array(_, n) = p.ty {
+                entry.remove(&p.name);
+                sequences.insert(p.name.clone(), vec![0; n]);
+            }
+        }
         if !f.requires.iter().all(|req| eval(req, &entry) == Some(1)) {
             return None;
         }
         let mut run = Replay {
             vars: entry.clone(),
             remaining: if bounds { 16 } else { 8 },
-            sequences: BTreeMap::new(),
-            failed_read: None,
+            sequences,
+            has_views: false,
+            failed_access: None,
             builtin,
             target: span,
             steps: 512,
         };
         let mut values = match run.block(&f.body) {
             None if bounds => {
-                let mut witness = run.failed_read?;
+                let mut witness = run.failed_access?;
                 for (key, n) in &entry {
                     witness.entry(key.clone()).or_insert(*n);
                 }

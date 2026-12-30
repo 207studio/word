@@ -835,7 +835,16 @@ impl<'a> FnLowerCtx<'a> {
         }
         let out = self.emit_binop(op, lv, rv, ty);
         let wraps = !matches!(op, IrBinOp::Min | IrBinOp::Max | IrBinOp::SatSub);
-        Ok(if wraps && is_narrow(ty) {
+        let byte_literal = |arg: &Expr| matches!(literal_value(arg), Some(Literal::Int(0..=255)));
+        let byte_operands = match (a, b) {
+            (IrType::U8, IrType::U8) => true,
+            (IrType::U8, IrType::I64) => byte_literal(&args[1]),
+            (IrType::I64, IrType::U8) => byte_literal(&args[0]),
+            _ => false,
+        };
+        Ok(if wraps && byte_operands {
+            self.emit_mask_u8(out)
+        } else if wraps && is_narrow(ty) {
             self.emit_cast(out, ty)
         } else {
             out

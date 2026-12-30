@@ -19,7 +19,7 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_6");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_7");
     hash.write_str(&graph.target);
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
@@ -30,7 +30,7 @@ fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
         dependencies::hash_spec(&mut hash, graph, name);
         hash.write_str(&spec.ident);
         hash.write_bool(spec.entry.is_some());
-        if let Some(entry) = &spec.entry {
+        if let Some(entry) = spec.entry.as_ref().filter(|_| name != "root") {
             dependencies::hash_path(&mut hash, entry);
         }
     }
@@ -44,8 +44,8 @@ fn add_source(
     text: &str,
 ) -> Option<()> {
     hash.write_str(&spec.name);
-    dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
     if spec.name != "root" {
+        dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
         hash.write_str(text);
         return Some(());
     }
@@ -63,6 +63,13 @@ fn add_source(
         end = range.end;
     }
     Some(())
+}
+
+fn location_digest(path: &Path, text: &str) -> [u8; 32] {
+    let file = path.to_string_lossy();
+    word_hash::sha256_bytes(
+        format!("{}\0{}", crate::json::relative_file(&file), text.trim_end()).as_bytes(),
+    )
 }
 
 fn lookup(req: &Request, start: Instant) -> Option<Verification> {
@@ -107,7 +114,7 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     let (report, trust) = read_summary(
         &cache_root(true)?,
         &hash.finish_hex(),
-        &word_hash::sha256_bytes(text.trim_end().as_bytes()),
+        &location_digest(&main, &text),
     )?;
     Some(Verification {
         report,
@@ -162,14 +169,11 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, [u8; 32])> 
             )?;
         }
     }
-    let [(id, _)] = ws.crates.get("root")?.source_files.as_slice() else {
+    let [(id, path)] = ws.crates.get("root")?.source_files.as_slice() else {
         return None;
     };
     let text = ws.source_map.snapshot(*id)?.text();
-    Some((
-        hash.finish_hex(),
-        word_hash::sha256_bytes(text.trim_end().as_bytes()),
-    ))
+    Some((hash.finish_hex(), location_digest(path, text)))
 }
 
 impl Verification {

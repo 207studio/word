@@ -1358,3 +1358,98 @@ fn wave36_nonlinear_fact_hint() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn wave37_loop_bounds() {
+    for src in [
+        "fn f() {let a=[0;5]; for i in 0..=5 {a[i]=i;}}",
+        "fn f() {let a=[0;5]; let i=0; while i<=5 {a[i]=i; i=i+1;}}",
+        "fn f(view a:[i64;5])->i64 {let s=0; for i in 0..=5 {s=s+%a[i];} ret s;}",
+        "fn f(view a:[i64;5])->i64 {let s=0; let i=0; while i<=5 {s=s+%a[i]; i=i+1;} ret s;}",
+    ] {
+        assert_real(src, "E_BOUNDS_UNPROVEN", |w| {
+            w == &Witness::from([("i".into(), 5)])
+        });
+        let safe = verify(&src.replace("=5 {", "=4 {"));
+        assert!(
+            safe.iter().all(|d| d.code != "E_BOUNDS_UNPROVEN"),
+            "{safe:?}"
+        );
+    }
+}
+
+#[test]
+fn wave37_fatal_diagnostics() {
+    for (body, code) in [
+        ("let x=1; g(x,x); ret 1;", "E_ALIAS_CONFLICT"),
+        ("if b {ret 1;}", "E_MISSING_RETURN"),
+    ] {
+        let src=format!("fn g(inout a:i64,inout b:i64) {{}} fn bad(b:bool)->i64 ens ret==0 {{ {body} }} fn other()->i64 ens ret==0 {{ret 1;}}");
+        let errors = verify(&src);
+        assert!(
+            errors.iter().any(|d| d.code == code && d.function == "bad"),
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|d| d.code == "E_POSTCOND_FAIL" && d.function == "bad"),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.code == "E_POSTCOND_FAIL" && d.function == "other"),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn wave37_extern_warnings() {
+    for (ens, expected) in [
+        (
+            "(ret & 1) == 1 && ret % 2 == 0",
+            Some("W_EXTERN_ENS_UNKNOWN"),
+        ),
+        (
+            "7 % ret == 0 && 1 < ret && ret < 7",
+            Some("W_EXTERN_ENS_UNKNOWN"),
+        ),
+        ("ret==1 && ret==2", Some("E_EXTERN_ENS_UNSAT")),
+        ("ret==1", None),
+    ] {
+        let src = format!(r#"extern "C" fn native()->i64 ens {ens} eff {{ffi}};"#);
+        let program = Parser::new(tokenize(&src).unwrap())
+            .parse_program()
+            .unwrap();
+        let report = Verifier::new(&program).verify_uncached();
+        let codes = report
+            .diagnostics
+            .iter()
+            .chain(&report.warnings)
+            .map(|d| d.code)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            codes,
+            expected.into_iter().collect::<Vec<_>>(),
+            "{ens}: {report:?}"
+        );
+        assert!(report.warnings.iter().all(|d| d.function == "native"
+            && d.code.starts_with("W_")
+            && d.counterexample.is_none()));
+        assert!(report.diagnostics.iter().all(|d| d.code.starts_with("E_")));
+    }
+}
+
+#[test]
+fn wave37_division_hints() {
+    for op in ["/", "%"] {
+        let src = format!(
+            "fn f(x:i64)->i64 req 0<=x && x<=100 ens ret>=0 {{
+            let k=x {op} 7; ret (k & 12) - (k & 8);
+        }}"
+        );
+        assert_unconfirmed(&src, "E_POSTCOND_FAIL", true);
+    }
+}

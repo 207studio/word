@@ -661,6 +661,11 @@ impl<'a> UnitCx<'_, 'a> {
                 other => Some(other),
             },
             ExprKind::Call { callee, args, .. } => {
+                if let ("min" | "max", [l, r]) = (callee.as_str(), args.as_slice()) {
+                    if self.view.sig_named(&st.crate_name, callee).is_none() {
+                        return self.joined_ty((l, r), st, subst, depth + 1);
+                    }
+                }
                 if (callee == "slice.len" || callee == "str.len") && args.len() == 1 {
                     return typed(Type::I64);
                 }
@@ -894,6 +899,31 @@ impl<'a> UnitCx<'_, 'a> {
             });
         }
         known
+    }
+
+    pub(crate) fn request_payload_terms(&self, outer: &VerifyState, inner: &VerifyState) {
+        for t in inner.op_terms.iter().skip(outer.op_terms.len()) {
+            if let (BinOp::Div | BinOp::Mod, [a, b]) = (t.op, t.operands.as_slice()) {
+                if self.division_defined(outer, &t.ty, a, b, false) {
+                    self.want(Wanted {
+                        op: t.op,
+                        ty: t.ty.clone(),
+                        a: a.clone(),
+                        b: b.clone(),
+                    });
+                }
+            }
+        }
+        for (a, b, id) in inner.mul_terms.iter().skip(outer.mul_terms.len()) {
+            if let Some((op, _, _, ty)) = inner.terms.borrow().binary_of(id) {
+                self.want(Wanted {
+                    op,
+                    ty,
+                    a: a.clone(),
+                    b: b.clone(),
+                });
+            }
+        }
     }
 
     pub(crate) fn want(&self, wanted: Wanted) {

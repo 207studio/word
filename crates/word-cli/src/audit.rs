@@ -211,19 +211,19 @@ fn instantiation(
 fn instantiated(
     declared: &ast::Program,
     calls: &[ast::Program],
-    policy: &CrateCapPolicy,
+    plan: &word_hir::Elaboration,
 ) -> Vec<ast::Program> {
     let mut program = declared.clone();
     calls
         .iter()
         .for_each(|call| append(&mut program, call.clone()));
-    match crate::pipeline::elaborate_checked(&program, policy) {
+    match word_mono::elaborate_program_with(&program, |_| Ok(plan.clone())) {
         Ok(mono) => vec![mono],
         Err(_) if calls.len() < 2 => Vec::new(),
         Err(_) => {
             let (left, right) = calls.split_at(calls.len() / 2);
-            let mut found = instantiated(declared, left, policy);
-            found.extend(instantiated(declared, right, policy));
+            let mut found = instantiated(declared, left, plan);
+            found.extend(instantiated(declared, right, plan));
             found
         }
     }
@@ -242,17 +242,38 @@ fn add_missing<T>(
     );
 }
 
-fn audited(declared: &ast::Program, policy: &CrateCapPolicy) -> Result<ast::Program, String> {
-    let mut program = crate::pipeline::elaborate_checked(declared, policy)?;
+fn audited(
+    declared: &ast::Program,
+    policy: &CrateCapPolicy,
+    proof: &word_verify::ProofOptions,
+    covered: &BTreeSet<String>,
+) -> Result<ast::Program, String> {
+    let mut plan = word_hir::Elaboration::default();
+    let mut program = word_mono::elaborate_program_with(declared, |resolved| {
+        plan = word_verify::checked_closure_plan_with_options(resolved, policy, proof)?;
+        Ok(plan.clone())
+    })?;
     let calls: Vec<ast::Program> = declared
         .functions
         .iter()
         .filter(|f| !f.type_params.is_empty())
         .enumerate()
+        .filter(|(_, f)| {
+            !covered.contains(&format!(
+                "fn {}",
+                word_hir::canonical_key(&f.crate_name, &f.name)
+            ))
+        })
+        .filter(|(_, f)| {
+            !f.type_bounds
+                .iter()
+                .flat_map(|(_, bounds)| bounds)
+                .any(|b| b.callable().is_some())
+        })
         .filter_map(|(index, f)| instantiation(declared, f, index))
         .collect();
     if !calls.is_empty() {
-        for expanded in instantiated(declared, &calls, policy) {
+        for expanded in instantiated(declared, &calls, &plan) {
             let named = |crate_name: &str, name: &str| (crate_name.to_string(), name.to_string());
             let written = |name: &str| !name.starts_with(PLACEHOLDER);
             add_missing(
@@ -358,6 +379,7 @@ pub fn checked_pal(
 pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
+    cache: &crate::ws::ProofLayers,
 ) -> Result<EffectAuditReport, String> {
     let mut declared = declarations(ws, &ws.graph.topo_order);
     for function in &mut declared.functions {
@@ -377,7 +399,15 @@ pub fn report(
         }
     }
     let policy = workspace_policy(ws, budgets.clone());
-    let program = audited(&declared, &policy)?;
+    let covered = crate::single::dependencies::audited_templates(ws, cache);
+    let proof = crate::single::dependencies::with_libraries(
+        ws,
+        &ws.graph.topo_order,
+        &ws.graph.target,
+        cache,
+        &Default::default(),
+    );
+    let program = audited(&declared, &policy, &proof, &covered)?;
     let mut report = word_cap::audit_program_effects_with_policy(&program, &policy);
     let shown = |name: &str| match name.find(PLACEHOLDER) {
         Some(at) => name[..at].trim_end_matches('_').to_string(),

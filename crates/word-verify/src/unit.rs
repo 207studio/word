@@ -516,6 +516,7 @@ impl Verifier<'_> {
             total_functions: units.len(),
             fresh_queries: cx.fresh_queries.get(),
             diagnostics: cx.diagnostics,
+            warnings: cx.warnings,
             ..VerifyReport::default()
         };
         let frozen = &self.frozen;

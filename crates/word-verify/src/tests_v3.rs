@@ -1039,6 +1039,10 @@ fn range_frozen_and_hygienic() {
     ok("fn read(view xs: Slice<i64>, i: i64{0..xs.len}) -> i64 { ret xs[i] }");
     rejects(
         "fn read(view xs: Slice<i64>, i: i64{0..xs.len}) -> i64 { xs = []; ret xs[i] }",
+        "E_VIEW_MUTATE",
+    );
+    rejects(
+        "fn read(xs: Slice<i64>, i: i64{0..xs.len}) -> i64 { xs = []; ret xs[i] }",
         "E_SLICE_BOUNDS",
     );
 }
@@ -1060,7 +1064,12 @@ fn range_writebacks() {
         "fn set(inout x: i64{0..9}) { x = 3 } fn f() { let i: i64{0..5} = 1; set(i) }",
         "E_RANGE_WRITE",
     );
-    rejects("fn change(inout n: i64) -> i64 ens n == 0 && ret == 2 { n = 0; ret 2 } fn take(inout n: i64, i: i64{0..n}) {} fn f() { let n = 5; take(n, change(n)) }", "E_PRECOND_FAIL");
+    let src = "fn change(inout n: i64) -> i64 ens n == 0 && ret == 2 { n = 0; ret 2 } fn take(inout n: i64, i: i64{0..n}) {} fn f() { let n = 5; take(n, change(n)) }";
+    rejects(src, "E_ALIAS_CONFLICT");
+    rejects(
+        &src.replace("take(n, change(n))", "let i = change(n); take(n, i)"),
+        "E_PRECOND_FAIL",
+    );
 }
 
 #[test]

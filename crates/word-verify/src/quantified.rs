@@ -80,6 +80,11 @@ impl<'a> SliceLoan<'a> {
 
 impl UnitCx<'_, '_> {
     pub(crate) fn select(&self, array: &str, index: LinExpr) -> LinExpr {
+        if let Some((source, offset)) = self.slice_offsets.get(array) {
+            if let Some(at) = offset.checked_add(&index) {
+                return self.theory.borrow_mut().select(source, at);
+            }
+        }
         self.theory.borrow_mut().select(array, index)
     }
 
@@ -261,10 +266,7 @@ impl UnitCx<'_, '_> {
         }
         let key = cells(name);
         let source = match &expr.kind {
-            ExprKind::Call { callee, args, .. }
-                if callee == "slice.from_array"
-                    && matches!(args.get(1).map(|x| &x.kind), Some(ExprKind::Int(0))) =>
-            {
+            ExprKind::Call { callee, args, .. } if callee == "slice.from_array" => {
                 args.first().and_then(field_path)
             }
             _ => field_path(expr),
@@ -276,7 +278,7 @@ impl UnitCx<'_, '_> {
                 st.bind_ssa(origin_key(st, name), root);
             }
         }
-        let array = source
+        let array = field_path(expr)
             .and_then(|path| st.ssa_map.get(&cells(&path)).cloned())
             .or_else(|| info.struct_field_ssas.get("$cells").cloned())
             .or_else(|| self.byte_cells(expr))

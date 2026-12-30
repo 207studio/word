@@ -702,9 +702,100 @@ pub struct Expansion {
     pub program: ast::Program,
 }
 
+fn mono_context<'a>(
+    program: &ast::Program,
+    span: Span,
+    code: &str,
+    message: &'a str,
+) -> (String, &'a str) {
+    let detail = message
+        .strip_prefix(&format!("line {}:{}: ", span.line, span.col))
+        .unwrap_or(message);
+    let detail = detail.strip_prefix(&format!("{code}: ")).unwrap_or(detail);
+    let position = |s: Span| (s.line, s.col);
+    let owner = program
+        .functions
+        .iter()
+        .filter(|f| f.span.file_id == span.file_id && position(f.span) <= position(span))
+        .max_by_key(|f| position(f.span))
+        .filter(|f| {
+            !program
+                .structs
+                .iter()
+                .map(|s| s.span)
+                .chain(program.enums.iter().map(|s| s.span))
+                .chain(program.ifaces.iter().map(|s| s.span))
+                .chain(program.consts.iter().map(|s| s.span))
+                .chain(program.type_aliases.iter().map(|s| s.span))
+                .chain(program.resources.iter().map(|s| s.span))
+                .chain(program.drops.iter().map(|s| s.span))
+                .chain(program.extern_fns.iter().map(|s| s.span))
+                .any(|s| {
+                    s.file_id == span.file_id
+                        && position(f.span) < position(s)
+                        && position(s) <= position(span)
+                })
+        })
+        .map(|f| {
+            crate::ws::demangle_local(&word_pkg::normalize_crate_ident(&f.crate_name), &f.name)
+                .to_owned()
+        })
+        .unwrap_or_default();
+    (owner, detail)
+}
+
 impl From<ast::Program> for Expansion {
     fn from(program: ast::Program) -> Self {
         Self { program }
+    }
+}
+
+pub(crate) fn mono_diagnostic(
+    program: &ast::Program,
+    file: &str,
+    crate_name: &str,
+    sources: &word_ast::SourceMap,
+    message: String,
+) -> Diagnostic {
+    let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
+        let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
+        Some((text, id))
+    });
+    let (message, file_id) = location.unwrap_or((&message, 0));
+    let (owner, file) = location
+        .and_then(|(_, id)| sources.get(id))
+        .unwrap_or((crate_name, file));
+    let (span, code, message, hint) =
+        match word_pkg::resolve::unresolved_constructor(program, file_id, message) {
+            Some((span, message, hint)) => (span, "E_UNKNOWN_FN", message, hint.to_string()),
+            None => {
+                let (line, col) = extract_line_col(message);
+                let span = Span::with_file(file_id, line.unwrap_or(0), col.unwrap_or(0));
+                let (code, hint) = mono_code_and_hint(message);
+                let hint = word_pkg::resolve::method_hint(program, owner, message)
+                    .unwrap_or_else(|| hint.to_string());
+                (span, code, message.to_string(), hint)
+            }
+        };
+    let (function, message) = mono_context(program, span, code, &message);
+    Diagnostic {
+        code,
+        cause: word_verify::DiagCause::Semantic,
+        crate_name: crate_name.to_string(),
+        owner_crate: owner.to_string(),
+        file: file.to_string(),
+        function,
+        line: span.line,
+        col: span.col,
+        span,
+        message: message.to_owned(),
+        violated_contract: None,
+        counterexample: None,
+        edits: Vec::new(),
+        known: Vec::new(),
+        missing: None,
+        repair_hint: hint.clone(),
+        fix_hint: Some(hint),
     }
 }
 
@@ -722,52 +813,20 @@ pub fn monomorphize(
     if let Some(program) = expanded.filter(|_| issues.is_empty()) {
         return Ok(Expansion { program });
     }
-    let diagnose = |message: String| {
-        let location = message.rsplit_once(" [file_id=").and_then(|(text, id)| {
-            let id = id.strip_suffix(']')?.parse::<u32>().ok()?;
-            Some((text, id))
-        });
-        let (message, file_id) = location.unwrap_or((&message, 0));
-        let (owner, file) = location
-            .and_then(|(_, id)| sources.get(id))
-            .unwrap_or((crate_name, file));
-        let (span, code, message, hint) =
-            match word_pkg::resolve::unresolved_constructor(program, file_id, message) {
-                Some((span, message, hint)) => (span, "E_UNKNOWN_FN", message, hint.to_string()),
-                None => {
-                    let (line, col) = extract_line_col(message);
-                    let span = Span::with_file(file_id, line.unwrap_or(0), col.unwrap_or(0));
-                    let (code, hint) = mono_code_and_hint(message);
-                    let hint = word_pkg::resolve::method_hint(program, owner, message)
-                        .unwrap_or_else(|| hint.to_string());
-                    (span, code, message.to_string(), hint)
-                }
-            };
-        Diagnostic {
-            code,
-            cause: word_verify::DiagCause::Semantic,
-            crate_name: crate_name.to_string(),
-            owner_crate: owner.to_string(),
-            file: file.to_string(),
-            function: String::new(),
-            line: span.line,
-            col: span.col,
-            span,
-            message,
-            violated_contract: None,
-            counterexample: None,
-            edits: Vec::new(),
-            known: Vec::new(),
-            missing: None,
-            repair_hint: hint.clone(),
-            fix_hint: Some(hint),
-        }
-    };
     let mut seen = BTreeSet::new();
     let mut diagnostics: Vec<_> = issues
         .into_iter()
-        .map(diagnose)
-        .filter(|d| seen.insert((d.span.file_id, d.line, d.col, d.code)))
+        .map(|message| mono_diagnostic(program, file, crate_name, sources, message))
+        .filter(|d| {
+            seen.insert((
+                d.span.file_id,
+                d.line,
+                d.col,
+                d.code,
+                d.function.clone(),
+                d.message.clone(),
+            ))
+        })
         .collect();
     order_diagnostics(&mut diagnostics);
     Err(diagnostics)

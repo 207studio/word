@@ -27,12 +27,30 @@ impl<'a> UnitCx<'_, 'a> {
                 );
             }
         }
-        let ty = self.common_int_type(
-            f,
-            (&arg_infos[0], &args[0]),
-            (&arg_infos[1], &args[1]),
-            &expr.span,
-        );
+        let byte_literal = |i: usize| {
+            word_ir::is_numeric_literal(&args[i])
+                && arg_lins[i]
+                    .as_ref()
+                    .and_then(LinExpr::as_const)
+                    .is_some_and(|v| (0..=255).contains(&v))
+        };
+        let byte_wrapping = crate::numeric::wrapping_op(callee).is_some()
+            && match (&arg_infos[0].ty, &arg_infos[1].ty) {
+                (Some(Type::U8), Some(Type::U8)) => true,
+                (Some(Type::U8), _) => byte_literal(1),
+                (_, Some(Type::U8)) => byte_literal(0),
+                _ => false,
+            };
+        let ty = if byte_wrapping {
+            Type::U8
+        } else {
+            self.common_int_type(
+                f,
+                (&arg_infos[0], &args[0]),
+                (&arg_infos[1], &args[1]),
+                &expr.span,
+            )
+        };
         let constant = |i: usize| fixed_int(st, arg_lins[i].as_ref()?);
         if let Some(value) = constant(0)
             .zip(constant(1))

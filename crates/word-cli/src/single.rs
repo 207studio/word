@@ -201,6 +201,7 @@ pub fn check_plain(
     let trust = trust
         .union(Trust::of_program(unit.program()))
         .for_unit(&unit)
+        .with_warnings(&report.warnings)
         .with_unverified(&unverified);
     Ok(Checked {
         trust,

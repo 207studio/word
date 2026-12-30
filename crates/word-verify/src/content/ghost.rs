@@ -320,7 +320,7 @@ impl UnitCx<'_, '_> {
         }
     }
 
-    fn choose_value(&self, guard: Formula, yes: LinExpr, no: LinExpr) -> LinExpr {
+    pub(crate) fn choose_value(&self, guard: Formula, yes: LinExpr, no: LinExpr) -> LinExpr {
         if yes == no {
             return yes;
         }

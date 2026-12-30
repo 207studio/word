@@ -375,6 +375,7 @@ impl UnitCx<'_, '_> {
             entry_ssa: self.entry_ssa.clone(),
             lemma: self.lemma,
             theory: self.theory.clone(),
+            slice_offsets: self.slice_offsets.clone(),
             named_bools: self.named_bools,
             opaque_counter: self.opaque_counter.clone(),
             definitions: self.definitions.clone(),

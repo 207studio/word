@@ -23,7 +23,7 @@ use word_verify::{CrateCapPolicy, Diagnostic, Verifier};
 
 use crate::audit;
 use crate::json::{
-    diag_to_json, emit_error, emit_human_diag, emit_pkg_error, generic_suffix, json_opt_str,
+    diagnostics_json, emit_error, emit_human_diag, emit_pkg_error, generic_suffix, json_opt_str,
     json_str, json_str_array, ownership_prefix, wants_agent_format,
 };
 use crate::link::{
@@ -158,6 +158,7 @@ pub struct CrateVerifyResult {
     pub eliminated_div_checks: usize,
     pub verify_us: u128,
     pub diagnostics: Vec<Diagnostic>,
+    pub warnings: Vec<Diagnostic>,
     pub templates: BTreeSet<String>,
     pub instantiated: BTreeSet<String>,
     pub checked: BTreeSet<String>,
@@ -172,12 +173,16 @@ pub struct WorkspaceVerifySummary {
 
 impl WorkspaceVerifySummary {
     fn trust(&self, ws: &ResolvedWorkspace, std_used: Option<&str>) -> Trust {
-        Trust::of_workspace(
+        let mut trust = Trust::of_workspace(
             ws,
             self.results.iter().map(|r| &r.crate_name),
             std_used.map(Path::new),
         )
-        .with_check_origins(&self.results)
+        .with_check_origins(&self.results);
+        for r in &self.results {
+            trust = trust.with_warnings(&r.warnings);
+        }
+        trust
     }
 
     pub(crate) fn rejection_fields(
@@ -592,6 +597,7 @@ fn verify_single_crate(
                     eliminated_div_checks: mod_report.eliminated_div_checks,
                     verify_us: t0.elapsed().as_micros(),
                     diagnostics: mod_report.diagnostics,
+                    warnings: mod_report.warnings,
                     templates,
                     instantiated: BTreeSet::new(),
                     checked: BTreeSet::new(),
@@ -625,6 +631,7 @@ fn verify_single_crate(
                 eliminated_div_checks: 0,
                 verify_us: t0.elapsed().as_micros(),
                 diagnostics: d,
+                warnings: Vec::new(),
                 templates: BTreeSet::new(),
                 instantiated: BTreeSet::new(),
                 checked: BTreeSet::new(),
@@ -698,6 +705,7 @@ fn verify_single_crate(
         eliminated_div_checks: report.eliminated_div_checks,
         verify_us: t0.elapsed().as_micros(),
         diagnostics: own_diags,
+        warnings: report.warnings,
         templates,
         instantiated,
         checked,
@@ -927,7 +935,7 @@ fn select_crates_for_verify(
 }
 
 fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
-    let diags: Vec<String> = r.diagnostics.iter().map(diag_to_json).collect();
+    let diags: Vec<String> = diagnostics_json(r.diagnostics.iter());
     format!(
         "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
         json_str(&r.crate_name),
@@ -1218,12 +1226,8 @@ fn cmd_ws_verify(args: &[String]) {
             .iter()
             .map(crate_verify_result_to_json)
             .collect();
-        let all_diags: Vec<String> = summary
-            .results
-            .iter()
-            .flat_map(|r| r.diagnostics.iter())
-            .map(diag_to_json)
-            .collect();
+        let all_diags: Vec<String> =
+            diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
         println!(
             "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
@@ -1787,12 +1791,8 @@ fn cmd_ws_build(args: &[String]) {
                     .iter()
                     .map(crate_verify_result_to_json)
                     .collect();
-                let all_diags: Vec<String> = summary
-                    .results
-                    .iter()
-                    .flat_map(|r| r.diagnostics.iter())
-                    .map(diag_to_json)
-                    .collect();
+                let all_diags: Vec<String> =
+                    diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
                 println!(
                     "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
                     crate::trust::solver_stats_field(&proof),
@@ -2957,23 +2957,25 @@ fn cmd_ws_audit(args: &[String]) {
             std_used.as_deref().map(Path::new),
         )
     };
-    let report = match audit::report(&ws, &budgets) {
+    let cache = ProofLayers::new(&ws, true, std_used.as_deref());
+    let report = match audit::report(&ws, &budgets, &cache) {
         Ok(report) => report,
         Err(e) => {
-            let (code, _) = pipeline::mono_code_and_hint(&e);
+            let diagnostic = pipeline::mono_diagnostic(
+                &audit::declarations(&ws, &ws.graph.topo_order),
+                "",
+                "",
+                &ws.source_map,
+                e,
+            );
             if agent_fmt {
                 println!(
-                    "{{\"command\": \"ws audit\", \"ok\": false, \"diagnostics\": [{}], {}}}",
-                    crate::json::Issue {
-                        code,
-                        message: &e,
-                        ..Default::default()
-                    }
-                    .json(),
+                    r#"{{"command": "ws audit", "ok": false, "diagnostics": [{}], {}}}"#,
+                    crate::json::diag_to_json(&diagnostic),
                     trust().json_field(),
                 );
             } else {
-                eprintln!("[{code}] {e}");
+                emit_human_diag(&diagnostic);
             }
             process::exit(2);
         }

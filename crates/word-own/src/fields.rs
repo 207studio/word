@@ -126,6 +126,7 @@ fn projection(mut e: &Expr) -> (&Expr, Path) {
 impl Pass<'_, '_> {
     fn member(&self, ty: &Type, field: &str) -> Option<Type> {
         let (name, args) = match ty {
+            Type::Slice(_) if field == "len" => return Some(Type::I64),
             Type::Struct(name) => (name, &[][..]),
             Type::Generic { name, args } => (name, args.as_slice()),
             _ => return None,
@@ -255,11 +256,7 @@ impl Pass<'_, '_> {
                 Use::Base
             },
         );
-        let ty = if matches!(b.ty, Some(Type::Slice(_))) && fields == ["len"] {
-            Some(Type::I64)
-        } else {
-            self.field_type(b.ty.as_ref(), &fields)
-        };
+        let ty = self.field_type(b.ty.as_ref(), &fields);
         let loans = if self.contains_slice(ty.as_ref()) {
             loans::project(b.loans, &fields)
         } else {

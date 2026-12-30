@@ -387,23 +387,18 @@ impl<'a> UnitCx<'_, 'a> {
                 )
             })
             .collect();
-        if let Some(lengths) = self.capture_lengths.get(callee_key).cloned() {
-            for (name, n) in lengths {
-                let goal = subst
-                    .get(&format!("{name}.len"))
-                    .map_or(Formula::False, |len| {
-                        Formula::ge(len.clone(), LinExpr::constant(n))
-                    });
+        if let Some(facts) = self.capture_lengths.get(callee_key) {
+            for goal in facts.formulas(|name| subst.get(name).cloned()) {
                 self.check_obligation(
                     f,
                     st,
                     &goal,
                     Obligation {
-                        code: "E_SLICE_BOUNDS",
-                        msg: "captured slice may be too short",
-                        violated: Some(format!("captured slice length >= {n}")),
+                        code: "E_PRECOND_FAIL",
+                        msg: "captured value may violate a closure assumption",
+                        violated: Some("closure capture constraint".into()),
                         span: &expr.span,
-                        hint: "establish the slice length before creating the closure",
+                        hint: "establish the capture constraint before calling the closure",
                     },
                 );
             }

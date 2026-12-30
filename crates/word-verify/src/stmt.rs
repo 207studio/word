@@ -8,6 +8,43 @@ use std::rc::Rc;
 use word_ast::ast::*;
 use word_smt::{Formula, LinExpr, ProveErr};
 
+fn has_output_arithmetic(f: &FnDecl, expr: &Expr) -> bool {
+    let mut pending = vec![(expr, false)];
+    while let Some((node, arithmetic)) = pending.pop() {
+        if let ExprKind::Var(name) = &node.kind {
+            if arithmetic
+                && (name == "ret"
+                    || f.params
+                        .iter()
+                        .any(|p| p.ownership == Ownership::Inout && p.name == *name))
+            {
+                return true;
+            }
+        }
+        let arithmetic = arithmetic
+            || matches!(
+                node.kind,
+                ExprKind::BinOp(
+                    BinOp::Div
+                        | BinOp::Mod
+                        | BinOp::Mul
+                        | BinOp::BitAnd
+                        | BinOp::BitXor
+                        | BinOp::BitOr
+                        | BinOp::Shl
+                        | BinOp::Shr,
+                    ..
+                )
+            );
+        pending.extend(
+            crate::own::children(node)
+                .into_iter()
+                .map(|child| (child, arithmetic)),
+        );
+    }
+    false
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
         let f = unit.declaration(self.frozen);
@@ -20,6 +57,14 @@ impl<'a> UnitCx<'_, 'a> {
             self.runtime_checks.clear();
             self.report_limit(f, stop);
             return (0, 0, 0);
+        }
+        if self.diagnostics[before..]
+            .iter()
+            .any(|d| d.fatal_semantic_error())
+        {
+            let mut function_diags = self.diagnostics.split_off(before);
+            function_diags.retain(|d| !d.proof_failure());
+            self.diagnostics.extend(function_diags);
         }
         result
     }
@@ -135,13 +180,9 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        if let Some(lengths) = self.capture_lengths.get(&fn_canonical_key(f)) {
-            for (name, &n) in lengths {
-                st.path_conds.push(Formula::ge(
-                    LinExpr::var(st.current_ssa(&format!("{name}.len"))),
-                    LinExpr::constant(n),
-                ));
-            }
+        if let Some(facts) = self.capture_lengths.get(&fn_canonical_key(f)) {
+            let forms = facts.formulas(|name| Some(LinExpr::var(st.current_ssa(name))));
+            st.path_conds.extend(forms);
         }
         self.enter_param_ranges(f, &mut st);
         for p in &f.params {
@@ -459,6 +500,7 @@ impl<'a> UnitCx<'_, 'a> {
                 ens_subst.insert("ret".to_string(), LinExpr::var("ret"));
             }
             let mut defined = true;
+            let mut unmodeled_result = false;
             for ens in &f.ensures {
                 let mut old_paths = Vec::new();
                 let rewritten = crate::old::rewrite_old(ens, &mut old_paths);
@@ -469,6 +511,10 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let products = st.mul_terms.len();
                 let Some(form) = self.contract_formula(&rewritten, &mut st, &ens_subst) else {
+                    if has_output_arithmetic(f, &rewritten) {
+                        unmodeled_result = true;
+                        continue;
+                    }
                     defined = false;
                     break;
                 };
@@ -510,7 +556,10 @@ impl<'a> UnitCx<'_, 'a> {
                 self.entry_ssa = saved_entry;
                 continue;
             }
-            if result.is_err() || !defined || self.inconsistent_entry(f, &st) {
+            if matches!(result, Err(ProveErr::Counterexample(_)))
+                || !defined
+                || self.inconsistent_entry(f, &st)
+            {
                 self.emit_fn_diag(
                     f,
                     "E_EXTERN_ENS_UNSAT",
@@ -533,6 +582,15 @@ impl<'a> UnitCx<'_, 'a> {
                             .collect(),
                     );
                 }
+            } else if unmodeled_result || matches!(result, Err(ProveErr::Unknown(_))) {
+                self.emit_fn_diag(
+                    f,
+                    "W_EXTERN_ENS_UNKNOWN",
+                    &f.span,
+                    format!("could not establish that every permitted input to extern \"C\" fn '{}' admits a result satisfying its postconditions", f.name),
+                    None,
+                    "check the extern specification or provide a simpler result constraint".into(),
+                );
             }
             self.entry_ssa = saved_entry;
         }
@@ -609,6 +667,9 @@ impl<'a> UnitCx<'_, 'a> {
             .flat_map(|f| f.vars())
             .filter(|name| !input_vars.contains(name))
             .collect();
+        let mut incomplete = outputs
+            .iter()
+            .any(|name| post.terms.borrow().binary_of(name).is_some());
         let mut inequalities = Vec::new();
         while let Some(clause) = pending.pop() {
             match clause {
@@ -617,6 +678,7 @@ impl<'a> UnitCx<'_, 'a> {
                     self.prove(&inputs.path_conds, clause)?;
                 }
                 Formula::Or(parts) => {
+                    incomplete = true;
                     let guards: Vec<_> = parts
                         .iter()
                         .filter(|p| p.vars().is_disjoint(&outputs))
@@ -638,7 +700,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                 }
                 Formula::Le(expr) => inequalities.push(expr.clone()),
-                _ => {}
+                _ => incomplete = true,
             }
         }
         let overflow = || ProveErr::Unknown("extern integer projection overflow".into());
@@ -699,6 +761,11 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
+        if incomplete {
+            return Err(ProveErr::Unknown(
+                "incomplete extern result projection".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -711,9 +778,10 @@ impl<'a> UnitCx<'_, 'a> {
         let mut helper = false;
         while let Some(node) = pending.pop() {
             if let ExprKind::BinOp(op, a, b) = &node.kind {
-                nonlinear |= b.pattern_integer().is_none()
-                    && (matches!(op, BinOp::Div | BinOp::Mod)
-                        || *op == BinOp::Mul && a.pattern_integer().is_none());
+                nonlinear |= matches!(op, BinOp::Div | BinOp::Mod)
+                    || *op == BinOp::Mul
+                        && a.pattern_integer().is_none()
+                        && b.pattern_integer().is_none();
             }
             if let ExprKind::Call { callee, .. } = &node.kind {
                 if !helper

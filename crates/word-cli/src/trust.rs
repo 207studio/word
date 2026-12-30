@@ -159,6 +159,7 @@ pub struct Trust {
     traps: TrapSites,
     runtime_checks: usize,
     crate_runtime_checks: usize,
+    extra_warnings: BTreeSet<(String, String, Option<String>)>,
 }
 
 fn write_name(bytes: &mut Vec<u8>, name: &str) -> Option<()> {
@@ -189,6 +190,9 @@ impl Trust {
     }
 
     pub fn encode_strict(&self) -> Option<Vec<u8>> {
+        if !self.extra_warnings.is_empty() {
+            return None;
+        }
         let mut bytes = Vec::new();
         for group in [&self.user_assumptions, &self.std_assumptions] {
             if !group.iter().all(|name| STRICT.contains(name)) {
@@ -482,6 +486,17 @@ impl Trust {
         other.runtime_checks += self.runtime_checks;
         other.crate_runtime_checks += self.crate_runtime_checks;
         other
+            .extra_warnings
+            .extend(self.extra_warnings.iter().cloned());
+        other
+    }
+
+    pub fn with_warnings(mut self, warnings: &[word_verify::Diagnostic]) -> Self {
+        for w in warnings {
+            self.extra_warnings
+                .insert((w.code.to_owned(), w.message.clone(), w.fix_hint.clone()));
+        }
+        self
     }
 
     pub fn with_check_origins(mut self, results: &[crate::ws::CrateVerifyResult]) -> Self {
@@ -602,6 +617,22 @@ impl Trust {
         }
         if self.assumptions().contains(&"stack_bound") {
             warnings.push(r#"{"code": "W_STACK_BOUND", "message": "unbounded recursion relies on runtime stack_bound; consider bounded recursion or iteration"}"#.to_owned());
+        }
+        for (code, message, hint) in &self.extra_warnings {
+            if let Some(hint) = hint {
+                warnings.push(format!(
+                    r#"{{"code": {}, "message": {}, "hint": {}}}"#,
+                    json_str(code),
+                    json_str(message),
+                    json_str(hint)
+                ));
+            } else {
+                warnings.push(format!(
+                    r#"{{"code": {}, "message": {}}}"#,
+                    json_str(code),
+                    json_str(message)
+                ));
+            }
         }
         format!(
             r#""warnings": [{}], {}"#,

@@ -300,6 +300,22 @@ fn test_all_16_v1_soundness_regressions_rejected() {
             "clobber_and_stop(inout c: Cell)",
         );
     let report = verify_src_raw(&mutable);
+    let separate = verify_src_raw(
+        &mutable
+            .replace("mut_pair(s, s)", "let t = Cell { val: 0 }; mut_pair(s, t)")
+            .replace(
+                "while clobber_and_stop(s) == 1",
+                "let stop = clobber_and_stop(s); while stop == 1",
+            ),
+    );
+    for attack in [
+        "attack_struct_alias_and_ssa",
+        "attack_while_cond_mut_struct",
+    ] {
+        assert!(!diag_codes_for(&report, attack).contains(&"E_DIV_BY_ZERO"));
+        assert!(!diag_codes_for(&separate, attack).contains(&"E_ALIAS_CONFLICT"));
+        assert!(diag_codes_for(&separate, attack).contains(&"E_DIV_BY_ZERO"));
+    }
 
     let expected: &[(&str, &str)] = &[
         ("attack_overflow", "E_INT_OVERFLOW"),
@@ -308,7 +324,6 @@ fn test_all_16_v1_soundness_regressions_rejected() {
         ("attack_match_linear", "E_LINEAR_BRANCH_DIVERGE"),
         ("attack_while_linear", "E_LINEAR_LOOP_VIOLATION"),
         ("attack_struct_alias_and_ssa", "E_ALIAS_CONFLICT"),
-        ("attack_struct_alias_and_ssa", "E_DIV_BY_ZERO"),
         ("attack_ens_contradiction", "E_DIV_BY_ZERO"),
         ("attack_while_mut_struct", "E_DIV_BY_ZERO"),
         ("attack_while_cond_div0", "E_DIV_BY_ZERO"),
@@ -318,7 +333,7 @@ fn test_all_16_v1_soundness_regressions_rejected() {
         ("attack_raw_mem_cap", "E_EFFECT_DENIED"),
         ("attack_unbounded_argv", "E_ARGV_BOUNDS"),
         ("attack_buf_reassign_oob", "E_EFFECT_DENIED"),
-        ("attack_while_cond_mut_struct", "E_DIV_BY_ZERO"),
+        ("attack_while_cond_mut_struct", "E_ALIAS_CONFLICT"),
     ];
 
     for (fn_name, code) in expected {
@@ -486,6 +501,13 @@ fn test_crate_cap_policy_direct_and_transitive_violations() {
     assert!(diag_codes_for(&report, "pure_ok").is_empty());
     assert!(diag_codes_for(&report, "direct_violation").contains(&"E_CAP_BUDGET_EXCEEDED"));
     assert!(diag_codes_for(&report, "transitive_violation").contains(&"E_CAP_BUDGET_EXCEEDED"));
+    for d in report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E_CAP_BUDGET_EXCEEDED")
+    {
+        assert!(d.hint().contains("allowed_effects in Word.toml"), "{d:?}");
+    }
 
     // 2. Audit report (`wordc ws audit`)
     let audit = audit_program_effects(&p_io, &budgets);
@@ -889,7 +911,8 @@ fn test_slice_adversarial_attacks_rejected() {
         }
         "#,
     );
-    assert!(diag_codes_for(&r5, "bad_uaf_buf").contains(&"E_SLICE_BOUNDS"));
+    assert!(diag_codes_for(&r5, "bad_uaf_buf").contains(&"E_USE_AFTER_FREE"));
+    assert!(!diag_codes_for(&r5, "bad_uaf_buf").contains(&"E_SLICE_BOUNDS"));
     assert!(diag_codes_for(&r5, "bad_free_zero").contains(&"E_MEM_BOUNDS_UNPROVEN"));
     assert!(diag_codes_for(&r5, "bad_from_buf_oob").contains(&"E_SLICE_BOUNDS"));
     assert!(diag_codes_for(&r5, "bad_from_array_oob").contains(&"E_SLICE_BOUNDS"));
@@ -922,8 +945,8 @@ fn test_slice_len_havoc_in_while_and_if_is_sound() {
                 inv i >= 0 && i <= n
                 dec n - i
             {
-                if cur.len >= 1 {
-                    cur = slice.sub(cur, 1, cur.len)
+                if i < s.len {
+                    cur = slice.sub(s, i + 1, s.len)
                 }
                 i = i + 1
             }

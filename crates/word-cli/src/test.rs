@@ -12,7 +12,7 @@ use word_pkg::ManifestFile;
 use word_verify::{Diagnostic, ProofOptions};
 
 use crate::json::{
-    diag_to_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
+    diagnostics_json, emit_error, emit_human_diag, json_opt_str, json_str, json_str_array,
     wants_agent_format, Issue,
 };
 use crate::link::{check_linked, host_target, take_std_flag, LinkError};
@@ -427,10 +427,8 @@ impl Report {
         let rejected = !self.diagnostics.is_empty() || !self.errors.is_empty();
         let ok = failed == 0 && !rejected;
         if agent {
-            let diagnostics: Vec<_> = self
-                .diagnostics
-                .iter()
-                .map(diag_to_json)
+            let diagnostics: Vec<_> = diagnostics_json(&self.diagnostics)
+                .into_iter()
                 .chain(self.issues.iter().cloned())
                 .collect();
             let status = if rejected {

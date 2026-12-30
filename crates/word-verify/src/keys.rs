@@ -262,13 +262,8 @@ impl Frozen<'_> {
         if let Some(summary) = summary {
             h.write_bytes(&summary.canonical_bytes());
         }
-        if let Some(lengths) = self.capture_lengths.get(key) {
-            h.write_tag("CapturedLengths");
-            h.write_u64(lengths.len() as u64);
-            for (name, n) in lengths {
-                h.write_str(name);
-                h.write_bytes(&n.to_le_bytes());
-            }
+        if let Some(facts) = self.capture_lengths.get(key) {
+            facts.hash(&mut h);
         }
         if let Some(bounds) = self.payload_bounds.get(key) {
             h.write_tag("PayloadBounds");

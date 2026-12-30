@@ -1,6 +1,20 @@
 # WORD standard library and syntax
 
-Pass `--std=std/word-std` from the repository root on verify, fix, run and test for std imports.
+Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace.
+This also works for `parallel-check` and `parallel-merge`. A new merge output is written after verification.
+For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`.
+Use hyphens in package names and underscores in WORD imports.
+
+```toml
+[package]
+name = "app"
+kind = "bin"
+entry = "main.word"
+deps = ["std-core", "std-collections"]
+```
+
+In `main.word`, write `use std_core::*;` and `use std_collections::*;`.
+Add any other packages used directly, such as `"std-alloc"`, to the same `deps` array.
 
 `wordc ws build` and `wordc ws run` default to the host target and automatically link `[link]` libraries on macOS ARM64 and Linux x64.
 See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
@@ -13,11 +27,14 @@ Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop
 
 The pure built-in `slice.from_array(arr, off, len)` returns a `Slice<T>` over an `[T; N]` array.
 Use nonnegative offsets and lengths with `off + len <= N`. The third argument counts elements.
+An `extern "C"` slice parameter uses the two-argument ABI `(ptr, usize)`.
+For `view bytes: Slice<u8>`, the C parameters are `const uint8_t *ptr, size_t len`. Pass the element count.
 
 ### `use std_alloc::*;`
 
 With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap.
-Borrow with `box_at(b)` or `box_at_mut(b)`. After the borrow ends, `box_into(b)` consumes the box and returns its value.
+Write `let view x = box_at(b);` to borrow the value. Use `box_at_mut(b)` for exclusive access.
+After the borrow ends, `box_into(b)` consumes the box and returns its value.
 
 ### `use std_core::*;`
 
@@ -25,6 +42,8 @@ Borrow with `box_at(b)` or `box_at_mut(b)`. After the borrow ends, `box_into(b)`
 - `fn checked_add_i64(a: i64, b: i64) -> Option<i64>` and `fn min_i64(a: i64, b: i64) -> i64` are pure.
 - `fn parse_i64(view s: Slice<u8>) -> Option<i64>` is pure. For a `String`, call `parse_i64(s.as_slice())` with `eff { mem }`.
 - Use `let x = r?;` to propagate an error or missing value from a compatible function.
+- Use `if let .Some(x) = opt { ... }` to handle just the successful pattern. An `else` block is optional.
+- Group two values with `let pair = (1, 2);` and unpack them with `let (a, b) = pair;`.
 - A comparator returns `Ordering::Less`, `Ordering::Equal` or `Ordering::Greater`. Returning `i64` fails.
 
 ### `use std_collections::*;`
@@ -52,6 +71,7 @@ Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("
 | String | `fn trim(view self) -> Result<String, i64>` | mem |
 
 For `Vec::sort_by`, call `xs.sort_by(compare);`. Use `xs.len()` in code and `xs.len` in contracts.
+Use `for x in vec { ... }` to visit each element. The loop borrows the vector. Mutate it after the loop.
 For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
 
@@ -68,10 +88,16 @@ Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, 
 
 Write text with `write_all("out.txt", s.as_slice())`. The slice conversion needs `mem`. Handle both result variants.
 
+Use native `wordc run app.word -- arg1 arg2` for real arguments, filesystem access, sockets or linked C calls.
+Everything after `--` goes to the program, including strings beginning with a dash.
+The pure interpreter (`wordc run --interp app.word`) supports console streams, environment and cwd.
+It supplies only a synthetic argv[0] and rejects unsupported OS operations such as opening files or sockets.
+
 ## Language and verification tips
 
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
-- Use `move |x: i64| x +% offset` to capture by value. Scalars copy and owned non-Copy values move.
+- Use `move |x: i64| { ret x +% offset; }` to capture by value. Scalars copy and owned non-Copy values move.
+  Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
 - Range `for` loops infer index bounds. Simple `while` counters can infer bounds and progress.
   Add an explicit `inv` for missing facts such as a relation between the accumulator and the processed prefix.
 - With `--spec-lock`, `--allow-safe-effects` permits adding only `mem` and `io`.

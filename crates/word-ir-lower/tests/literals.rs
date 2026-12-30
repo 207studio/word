@@ -283,3 +283,47 @@ fn f32_literal_expressions_round_once() {
         }
     }
 }
+
+#[test]
+fn byte_wrapping_preserves_width_until_explicit_widening() {
+    for (expr, want) in [
+        ("a +% b", 4),
+        ("a +% 10", 4),
+        ("wrapping_add(10, a)", 4),
+        ("(3 as u8) -% (10 as u8)", 249),
+        ("(20 as u8) *% (20 as u8)", 144),
+        ("wrapping_sub(a +% b, b)", 250),
+        ("a +% (b as i64)", 260),
+        ("a +% 300", 550),
+        ("a + b", 260),
+    ] {
+        let body = format!("let a: u8 = 250; let b: u8 = 10; ret ({expr}) as i64;");
+        assert_eq!(main_i64(&body), want, "{expr}");
+    }
+}
+
+#[test]
+fn folded_and_runtime_shifts_discard_the_same_high_bits() {
+    let want = 436870397225_i64.wrapping_shl(27);
+    for lhs in ["436870397225", "x"] {
+        let body = format!("let x: i64 = 436870397225; let a: i64 = -1; ret ({lhs} << 27) & a;");
+        assert_eq!(main_i64(&body), want);
+    }
+}
+
+#[test]
+fn signed_byte_and_word_wrapping_boundaries() {
+    assert_eq!(main_i64("let x: i8 = 120; ret (x +% 20) as i64;"), -116);
+    assert_eq!(main_i64("let x: i8 = -120; ret (x -% 20) as i64;"), 116);
+    for ty in ["i64", "u64"] {
+        let prefix = format!("let x: {ty} = 9223372036854775807; let y: {ty} = 1;");
+        for (expr, want) in [
+            ("x +% y", i64::MIN),
+            ("wrapping_sub(y, x)", i64::MIN + 2),
+            ("x *% 2", -2),
+        ] {
+            let body = format!("{prefix} ret ({expr}) as i64;");
+            assert_eq!(main_i64(&body), want, "{body}");
+        }
+    }
+}

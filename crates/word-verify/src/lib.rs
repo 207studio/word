@@ -492,7 +492,12 @@ impl<'a> UnitCx<'_, 'a> {
             self.cap_policy.crate_name.clone()
         };
         let hint = in_source_terms(hint);
-        self.diagnostics.push(Diagnostic {
+        let destination = if code.starts_with("W_") {
+            &mut self.warnings
+        } else {
+            &mut self.diagnostics
+        };
+        destination.push(Diagnostic {
             code,
             cause,
             crate_name,
@@ -699,7 +704,7 @@ impl<'a> UnitCx<'_, 'a> {
                             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
                         ),
                         format!(
-                            "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
+                            "remove call to `{}` from `{}` or add \"{}\" to crate `{}` allowed_effects in Word.toml",
                             callee, f.name, eff, crate_display
                         ),
                     ),
@@ -712,7 +717,7 @@ impl<'a> UnitCx<'_, 'a> {
                             allowed.iter().cloned().collect::<Vec<_>>().join(", ")
                         ),
                         format!(
-                            "remove `eff {{ {} }}` from `{}` or add \"{}\" to crate `{}` allowed_effects in word.toml",
+                            "remove `eff {{ {} }}` from `{}` or add \"{}\" to crate `{}` allowed_effects in Word.toml",
                             eff, f.name, eff, crate_display
                         ),
                     ),

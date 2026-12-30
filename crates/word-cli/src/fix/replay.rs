@@ -234,9 +234,23 @@ impl Review {
         } else {
             1
         };
+        let mut seen = BTreeSet::new();
         Self {
             exit,
-            problems: diagnostics.into_iter().map(Problem::diagnostic).collect(),
+            problems: diagnostics
+                .into_iter()
+                .filter(|d| {
+                    seen.insert((
+                        d.code,
+                        crate::json::relative_file(&d.file).to_owned(),
+                        d.line,
+                        d.col,
+                        d.function.clone(),
+                        d.message.clone(),
+                    ))
+                })
+                .map(Problem::diagnostic)
+                .collect(),
             ..Self::default()
         }
     }
@@ -387,7 +401,7 @@ pub fn verify(
         match spec_lock::parse(text) {
             Ok(program) => {
                 let issues =
-                    spec_lock::check_spec_lock(path, &program, req.file).map_err(invalid)?;
+                    spec_lock::check_baseline(path, &program, req, false).map_err(invalid)?;
                 if !issues.is_empty() {
                     return Ok(Review::rejected(issues));
                 }

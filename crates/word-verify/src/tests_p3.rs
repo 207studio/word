@@ -919,3 +919,165 @@ fn wave36_shared_capture_uses_weakest_caller() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn wave37_captures() {
+    for src in [
+        "fn good()->i64 {let n=2; let f=|x:i64| 42/n; ret f(1);}",
+        "fn good(n:i64)->i64 req n > 0 {let f=|x:i64| 42/n; ret f(1);}",
+        "fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {ret f(x);} fn good(n:i64)->i64 req n != 0 {let f=|x:i64| 42/n; ret apply(f,1);}",
+        "fn good(base:i64)->i64 req 0 <= base && base <= 100 {let f=move |x:i64| -> i64 {if 0<=x && x<=100 {ret x*base;} ret 0;}; ret f(1);}",
+        "fn good(n:i64)->i64 {if n==0 {ret 0;} else {let f=|x:i64| 42/n; ret f(1);}}",
+        "fn good(view xs:Slice<i64>)->i64 {let n=xs.len; let f=|k:i64| -> i64 {if 0 <= k && k < n {ret xs[k];} ret 0;}; ret f(0);}",
+        "fn good(n:i64)->i64 {if n>0 {let f=|x:i64| 42/n; ret f(1);} ret 0;}",
+        "fn good(n:i64)->i64 {if n==0 {ret 0;} let f=|x:i64| 42/n; ret f(1);}",
+        "fn good()->i64 {let b=true; let f=|x:i64| -> i64 { assert(b); ret x; }; ret f(1);}",
+    ] {
+        let errors=lowered_errors(src);
+        assert!(errors.is_empty(),"{src}: {errors:?}");
+    }
+}
+
+#[test]
+fn wave37_shared_captures() {
+    for (src,code) in [
+        ("fn strong(n:i64)->i64 req n>0 {let f=|x:i64| 42/n; ret f(1);}","E_DIV_BY_ZERO"),
+        ("fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {ret f(x);} fn strong(n:i64)->i64 req n>0 {let f=|x:i64| 42/n; ret apply(f,1);}","E_DIV_BY_ZERO"),
+        ("fn strong(n:i64)->i64 req 0<=n && n<=100 {let f=move |x:i64| 2*n; ret f(1);}","E_INT_OVERFLOW"),
+        ("fn strong(view xs:Slice<i64>,n:i64)->i64 req n==xs.len {let f=|k:i64| -> i64 {if 0<=k && k<n {ret xs[k];} ret 0;}; ret f(0);}","E_SLICE_BOUNDS"),
+    ] {
+        let mut program = word_mono::elaborate_program(&parse(src)).unwrap();
+        let errors = Verifier::new(&program).verify_uncached().diagnostics;
+        assert!(errors.is_empty(),"{src}: {errors:?}");
+        let mut weak = program.functions.iter().find(|f|f.name=="strong").unwrap().clone();
+        weak.name="weak".into();
+        weak.requires.clear();
+        program.functions.push(weak);
+        let mut verifier=Verifier::new(&program);
+        assert!(verifier.frozen.capture_lengths.is_empty(),"{src}");
+        let errors=verifier.verify_uncached().diagnostics;
+        assert!(errors.iter().any(|d|d.code==code),"{src}: {errors:?}");
+    }
+    for (src, code) in [
+        (
+            "fn f()->i64 {let n=0; let g=|x:i64| 42/n; ret g(1);}",
+            "E_DIV_BY_ZERO",
+        ),
+        (
+            "fn f(n:i64)->i64 req n>0 {n=0; let g=|x:i64| 42/n; ret g(1);}",
+            "E_DIV_BY_ZERO",
+        ),
+        (
+            "fn f(n:i64)->i64 {if n>0 {ret 0;} let g=|x:i64| 42/n; ret g(1);}",
+            "E_DIV_BY_ZERO",
+        ),
+        (
+            "fn f()->i64 {let b=false; let g=|x:i64| -> i64 {assert(b);ret x;};ret g(1);}",
+            "E_ASSERT_FAIL",
+        ),
+    ] {
+        let errors = lowered_errors(src);
+        assert!(errors.iter().any(|d| d.code == code), "{src}: {errors:?}");
+    }
+}
+
+#[test]
+fn wave37_fee() {
+    let src = "fn cap() -> i64 { ret 1000000; }
+fn fee(x: i64) -> i64 { ret x / 100; }
+ghost fn solvent(b: i64) -> bool { ret 0 <= b && b <= cap(); }
+struct Account { id: i64, balance: i64 }
+enum Res { Ok(i64), Err(i64) }
+fn quote(balance: i64, amount: i64) -> Res
+    req solvent(balance) && 0 <= amount && amount <= cap()
+    ens match ret {
+        Res::Ok(rest) => rest == balance - amount - fee(amount) && rest >= 0,
+        Res::Err(short) => short > 0
+    }
+{
+    let need = amount + amount / 100;
+    if need > balance { ret Res::Err(need - balance); }
+    ret Res::Ok(balance - need);
+}
+fn withdraw(inout a: Account, amount: i64) -> bool
+    req solvent(a.balance) && 0 <= amount && amount <= cap()
+    ens solvent(a.balance)
+    ens ret ==> a.balance == old(a.balance) - amount - fee(amount)
+    ens !ret ==> a.balance == old(a.balance)
+{
+    let q = quote(a.balance, amount);
+    match q {
+        Res::Ok(rest) => { a.balance = rest; ret true; },
+        Res::Err(_) => { ret false; }
+    };
+}";
+    let errors = lowered_errors(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let bad = lowered_errors(&src.replace(
+        "old(a.balance) - amount - fee(amount)",
+        "old(a.balance) - amount",
+    ));
+    assert!(bad.iter().any(|d| d.code == "E_POSTCOND_FAIL"), "{bad:?}");
+}
+
+#[test]
+fn wave37_offset() {
+    let src = "fn f()->i64 {let xs=[5,6,7,8]; let sl=slice.from_array(xs,1,3);
+    assert(sl[2]==8); assert(forall i in 0..sl.len => sl[i]>=5); ret sl[2];}";
+    ok(src);
+    rejects(&src.replace("==8", "==7"), "E_ASSERT_FAIL");
+    rejects(&src.replace(">=5", ">=7"), "E_ASSERT_FAIL");
+    let inline = "fn check(view xs:Slice<i64>) req forall i in 0..xs.len => xs[i]>=6 {}
+        fn f() {let xs=[5,6,7,8]; check(slice.from_array(xs,1,3));}";
+    ok(inline);
+    rejects(&inline.replace(">=6", ">=7"), "E_PRECOND_FAIL");
+}
+
+#[test]
+fn wave37_extrema() {
+    let src = "fn f(a:i64,b:i64)->i64 req min(a,b)>=0 ens ret==max(a,b) && ret>=0 {
+        assert(min(a,b)<=a && b<=max(a,b)); if a>b {ret a;} ret b;
+    }";
+    ok(src);
+    rejects(&src.replace("ret==max", "ret==min"), "E_POSTCOND_FAIL");
+    ok("fn f(n:i64) req 0<=n && n<=10 {let i=0; while i<n inv 0<=i && i<=max(0,n) dec n-i {i=i+1;} }");
+}
+
+#[test]
+fn wave37_payload_arithmetic() {
+    for value in ["n / 7", "n % 7", "n * n"] {
+        let src = format!(
+            "enum R {{ Yes(i64), No }}
+            fn pick(n:i64)->R req 0<=n && n<=100
+            ens match ret {{ R::Yes(y)=>y=={value}, R::No=>true }} {{
+                if n==0 {{ret R::No;}} ret R::Yes({value});
+            }}
+            fn caller(n:i64) req 0<=n && n<=100 {{
+                let r=pick(n);
+                match r {{R::Yes(y)=>{{assert(y=={value});}},R::No=>{{}}}};
+            }}"
+        );
+        let errors = lowered_errors(&src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+        let bad = lowered_errors(&src.replace("assert(y==", "assert(y!="));
+        assert!(bad.iter().any(|d| d.code == "E_ASSERT_FAIL"), "{bad:?}");
+    }
+}
+
+#[test]
+fn wave37_symbolic_offset() {
+    let src = "fn f(view xs:[i64;4], off:i64) req 0<=off && off<3 {
+        let sl=slice.from_array(xs,off,2);
+        assert(sl[1]==xs[off+1]);
+    }";
+    ok(src);
+    rejects(&src.replace("off+1", "off"), "E_ASSERT_FAIL");
+    rejects(
+        "fn f() {let xs=[5,6,7,8]; let sl=slice.from_array(xs,1,3); xs[3]=0; assert(sl[2]==8);}",
+        "E_ALIAS_CONFLICT",
+    );
+    rejects(
+        "fn f() eff {mem} {let xs=[5,6,7,8]; let sl=slice.from_array(xs,1,3); sl[2]=0; assert(sl[2]==8);}",
+        "E_ASSERT_FAIL",
+    );
+}

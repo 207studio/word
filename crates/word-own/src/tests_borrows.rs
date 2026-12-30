@@ -144,6 +144,95 @@ fn forwarded_loans_end_at_last_use_and_skip_unreturned_inputs() {
 }
 
 #[test]
+fn wrapscalar_copies_nested_slice_length() {
+    let source = "struct S { data: Slice<i64> }
+        fn f() -> i64 {
+            let a = [1, 2];
+            let q = S { data: slice.from_array(a, 0, 2) };
+            let n: i64 = q.data.len;
+            a[0] = 9;
+            ret n;
+        }";
+    expect(&run(source), &[], &[]);
+}
+
+fn wrapped_slice(binding: &str, result: &str) -> OwnReport {
+    let source = format!(
+        "fn identity(s: Slice<i64>) -> Slice<i64> {{ ret s; }}
+         struct W {{ data: Slice<i64> }}
+         fn wrap(s: Slice<i64>) -> W {{ ret W {{ data: identity(s) }}; }}
+         fn main() -> i64 {{
+             let xs = [1, 2];
+             let ys = [3, 4];
+             let q = wrap(slice.from_array(xs, 0, 2));
+             {binding}
+             xs[0] = 4;
+             ret {result};
+         }}"
+    );
+    run_as(&source, "main", None)
+}
+
+const SCALAR_READS: [&str; 4] = [
+    "q.data.len",
+    "slice.len(q.data)",
+    "q.data[0]",
+    "slice.get(q.data, 0)",
+];
+
+#[test]
+fn wraplast_len_and_scalar_elements_end_the_wrappers_loan() {
+    for value in SCALAR_READS {
+        expect(&wrapped_slice(&format!("let n = {value};"), "n"), &[], &[]);
+    }
+}
+
+#[test]
+fn scalar_bounds_do_not_tie_a_subslice_to_a_droppable_owner() {
+    for bound in SCALAR_READS {
+        let source = format!(
+            "struct S {{ data: Slice<i64> }} drop S(self) eff {{ mem }} {{}}
+             fn f(q: S, s: Slice<i64>) -> Slice<i64> {{
+                 ret slice.sub(s, 0, {bound});
+             }}"
+        );
+        expect(&run(&source), &[], &["S"]);
+    }
+}
+
+#[test]
+fn scalar_fields_do_not_keep_sibling_slices_live() {
+    for (ty, value) in [("i64", "7"), ("bool", "true")] {
+        let source = format!(
+            "struct S {{ data: Slice<i64>, tag: {ty} }}
+             fn f() -> {ty} {{
+                 let a = [1, 2];
+                 let q = S {{ data: slice.from_array(a, 0, 2), tag: {value} }};
+                 let n = q.tag;
+                 a[0] = 9;
+                 ret n;
+             }}"
+        );
+        expect(&run(&source), &[], &[]);
+    }
+}
+
+#[test]
+fn later_wrapper_reads_and_slice_copies_keep_the_loan_live() {
+    for (binding, result) in [
+        ("let n = q.data.len;", "n + q.data[0]"),
+        ("let n = q.data.len;", "q.data.len"),
+        ("let t = q.data;", "t[0]"),
+    ] {
+        expect(
+            &wrapped_slice(binding, result),
+            &[("E_ALIAS_CONFLICT", 10, "xs.[]")],
+            &[],
+        );
+    }
+}
+
+#[test]
 fn live_slice_excludes_owner_mutation() {
     for body in [
         "let s = slice.from_array(x, 0, 2); let r = m(x, s); ret r;",
@@ -174,6 +263,8 @@ fn live_slice_excludes_owner_mutation() {
 #[test]
 fn slice_loans_end_at_last_use_and_allow_shared_reads() {
     for body in [
+        "let t = (slice.from_array(x, 0, 2), 1); let n = t.0.len; mutate(x); ret n;",
+        "let e = Maybe::Some(slice.from_array(x, 0, 2)); let n = match e { Maybe::Some(s) => s.len, Maybe::Empty => 0 }; mutate(x); ret n;",
         "let s = slice.from_array(x, 0, 2); let v = s[0]; x[0] = 9; ret v + x[0];",
         "x[0] = 9; let s = slice.from_array(x, 0, 2); ret s[0];",
         "let s = slice.from_array(x, 0, 2); ret x[0] + s[0];",

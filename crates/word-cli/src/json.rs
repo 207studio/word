@@ -163,18 +163,61 @@ fn mapped_edits(file: Option<&str>, edits: &[EditCandidate]) -> String {
     edits_json(&mapped)
 }
 
-fn diagnostic_hint(d: &Diagnostic) -> &str {
-    if d.code == "E_UNKNOWN_FN" {
-        if let Some(hint) = d
-            .message
-            .strip_prefix("undefined function '")
-            .and_then(|name| name.strip_suffix('\''))
-            .and_then(word_pkg::resolve::collection_constructor_hint)
-        {
-            return hint;
-        }
+fn import_hint(code: &str, message: &str) -> Option<&'static str> {
+    if let Some(hint) = message
+        .strip_prefix("undefined function '")
+        .and_then(|name| name.strip_suffix('\''))
+        .and_then(word_pkg::resolve::collection_constructor_hint)
+    {
+        return Some(hint);
     }
-    d.hint()
+    if code != "E_UNRESOLVED_SYMBOL"
+        && !message.contains("unknown type")
+        && !message.contains("unknown generic type")
+    {
+        return None;
+    }
+    message
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .find_map(|name| match name {
+            "Option" | "Result" => Some("import the type with `use std_core::*;`"),
+            "Vec" | "HashMap" | "String" => Some("import the type with `use std_collections::*;`"),
+            _ => None,
+        })
+}
+
+fn diagnostic_hint(d: &Diagnostic) -> &str {
+    import_hint(d.code, &d.message).unwrap_or_else(|| d.hint())
+}
+
+fn package_hint(err: &PkgError) -> Option<&str> {
+    let hint = err.fix_hint.as_deref();
+    if err.code == word_pkg::PkgErrorCode::DepMissing
+        && (err.message.contains("not declared")
+            || hint.is_some_and(|s| s.contains("[dependencies]")))
+        && (err.message.contains("std_") || err.message.contains("std-"))
+    {
+        return Some("use hyphenated std package names under [package] in Word.toml, e.g. `deps = [\"std-core\", \"std-collections\"]`, and pass `--std=DIR`");
+    }
+    import_hint(err.code.as_str(), &err.message).or(hint)
+}
+
+pub fn diagnostics_json<'a>(diagnostics: impl IntoIterator<Item = &'a Diagnostic>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    diagnostics
+        .into_iter()
+        .filter(|d| {
+            seen.insert((
+                d.code,
+                relative_file(&d.file),
+                d.line,
+                d.col,
+                &d.function,
+                &d.message,
+            ))
+        })
+        .map(diag_to_json)
+        .collect()
 }
 
 pub fn diag_to_json(d: &Diagnostic) -> String {
@@ -255,6 +298,22 @@ pub struct Issue<'a> {
 }
 
 impl<'a> Issue<'a> {
+    fn with_syntax_edits(mut self) -> Self {
+        if self.edits.is_empty()
+            && (self.message.contains("use `ret` instead of `return`")
+                || self
+                    .message
+                    .contains("bindings are reassignable by default"))
+        {
+            if let Some(file) = self.file {
+                if let Ok(text) = crate::source::read(std::path::Path::new(file)) {
+                    self.edits = crate::fix::syntax_edits(file, &text);
+                }
+            }
+        }
+        self
+    }
+
     pub fn package(err: &'a PkgError) -> Self {
         let (line, col) = if err.line.is_some() || err.col.is_some() {
             (err.line, err.col)
@@ -268,10 +327,11 @@ impl<'a> Issue<'a> {
             line,
             col,
             message: &err.message,
-            fix_hint: err.fix_hint.as_deref(),
+            fix_hint: package_hint(err),
             edits: word_pkg::diagnostic_edits(err),
             ..Self::default()
         }
+        .with_syntax_edits()
     }
 
     pub fn load(err: &'a LoadError) -> Self {
@@ -291,12 +351,12 @@ impl<'a> Issue<'a> {
                 line: Some(issue.span.line),
                 col: Some(issue.span.col),
                 edits: issue.edits.clone(),
-                fix_hint: Some(match diagnostic_code("E_PARSE", &issue.message) {
+                fix_hint: import_hint("E_PARSE", &issue.message).or(Some(match diagnostic_code("E_PARSE", &issue.message) {
                     "E_NON_EXHAUSTIVE_MATCH" => word_parse::ParseIssue::MATCH_HINT,
                     _ => "fix the syntax error in the WORD source file at the reported line and column",
-                }),
+                })),
                 ..Self::default()
-            },
+            }.with_syntax_edits(),
         }
     }
 

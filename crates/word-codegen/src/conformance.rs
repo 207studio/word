@@ -41,7 +41,83 @@ void trace_rec(long long x) { acc = acc * 100 + x; }
 long long trace_take(void) { long long r = acc; acc = 0; return r; }
 "#;
 
+macro_rules! wrapping_probe {
+    ($ty:literal, $high:literal, $low:literal, $product:literal) => {
+        concat!(
+            concat!("fn check_", $ty, "(hi: ", $ty, ", lo: ", $ty, ") -> i64 {"),
+            concat!("let one: ", $ty, " = 1;"),
+            concat!("let two: ", $ty, " = 2;"),
+            "if ((hi +% one) as i64) != (lo as i64) { ret 1; }",
+            "if ((lo -% one) as i64) != (hi as i64) { ret 2; }",
+            concat!("if ((hi *% two) as i64) != ", $product, " { ret 3; }"),
+            "if (wrapping_add(hi, one) as i64) != (lo as i64) { ret 4; }",
+            "if (wrapping_sub(lo, one) as i64) != (hi as i64) { ret 5; }",
+            concat!(
+                "if (wrapping_mul(hi, two) as i64) != ",
+                $product,
+                " { ret 6; }"
+            ),
+            "ret 0; }\n",
+            concat!("pub fn wrap_", $ty, "() -> i64 { ret check_", $ty, "("),
+            concat!($high, ", ", $low, "); }\n"),
+        )
+    };
+}
+
+const WRAPPING: Group = Group {
+    name: "wrapping_widths",
+    src: concat!(
+        wrapping_probe!("u8", 255, 0, 254),
+        wrapping_probe!("i8", 127, -128, -2),
+        wrapping_probe!("u16", 65535, 0, 65534),
+        wrapping_probe!("i16", 32767, -32768, -2),
+        wrapping_probe!("u32", 4294967295, 0, 4294967294),
+        wrapping_probe!("i32", 2147483647, -2147483648, -2),
+    ),
+    probes: &[
+        ("wrap_u8", 0),
+        ("wrap_i8", 0),
+        ("wrap_u16", 0),
+        ("wrap_i16", 0),
+        ("wrap_u32", 0),
+        ("wrap_i32", 0),
+    ],
+};
+
+#[test]
+fn wrapping_x64_executables() {
+    let mut src = library_source(&WRAPPING);
+    src.push_str("fn main() -> i64 {");
+    for (name, _) in WRAPPING.probes {
+        src.push_str(&format!("if {name}() != 0 {{ ret 1; }}"));
+    }
+    src.push_str("ret 0; }");
+    let program = parse(&src);
+    let elf = compile_to_elf_bytes(&program).unwrap();
+    let pe = compile_to_pe64_bytes(&program).unwrap();
+    assert_elf(&elf, ET_LOADABLE, 62, WRAPPING.name);
+    assert_pe64(&pe, WRAPPING.name);
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "linux", target_os = "windows")
+    ))]
+    {
+        let dir = TempDir::new();
+        let exe = dir.0.join("wrap.exe");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&exe, elf).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(target_os = "windows")]
+        fs::write(&exe, pe).unwrap();
+        assert!(Command::new(exe).status().unwrap().success());
+    }
+}
+
 const GROUPS: &[Group] = &[
+    WRAPPING,
     Group {
         name: "float_bytes",
         src: r#"

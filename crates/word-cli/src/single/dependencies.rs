@@ -70,6 +70,36 @@ impl Dependencies {
         Some((key, Self::new(ws, &closure)?))
     }
 
+    fn key(&self, library: &str, options: &ProofOptions) -> Option<String> {
+        Some(record::digest(
+            "WORD_STD_SCOPE_3",
+            &[
+                library.as_bytes(),
+                self.inputs.as_bytes(),
+                options.solver_identity()?.as_bytes(),
+                &[options.runtime_checks as u8],
+            ],
+        ))
+    }
+
+    fn load(
+        &self,
+        ws: &ResolvedWorkspace,
+        name: &str,
+        library: &str,
+        cache: &ProofLayers,
+        options: &ProofOptions,
+    ) -> Option<CrateVerifyResult> {
+        record::read(
+            cache.dir.as_deref()?,
+            DOMAIN_PROOF,
+            &self.key(library, options)?,
+            self.inputs.as_bytes(),
+        )
+        .and_then(|record| Self::decode(record, ws, name, options))
+        .or_else(|| self.seeded(ws, name, library, cache.fallback(name)?))
+    }
+
     fn seeded(
         &self,
         ws: &ResolvedWorkspace,
@@ -147,6 +177,7 @@ impl Dependencies {
             eliminated_bounds_checks,
             eliminated_div_checks,
             diagnostics: Vec::new(),
+            warnings: Vec::new(),
             templates: generic_templates(&unit.resolved_program),
             instantiated,
             checked,
@@ -185,6 +216,19 @@ impl Dependencies {
         }
         Some(payload)
     }
+}
+
+pub(crate) fn audited_templates(ws: &ResolvedWorkspace, cache: &ProofLayers) -> BTreeSet<String> {
+    ws.graph
+        .topo_order
+        .iter()
+        .filter(|name| cache.is_library(name))
+        .filter_map(|name| {
+            let (key, summary) = Dependencies::library(ws, name, &ws.graph.target)?;
+            summary.load(ws, name, &key, cache, &ProofOptions::default())
+        })
+        .flat_map(|result| result.instantiated)
+        .collect()
 }
 
 pub(crate) fn seeded(
@@ -336,35 +380,19 @@ pub(crate) fn verify_selected(
             missing.push(name.clone());
             continue;
         };
-        let key = |options: &ProofOptions| {
-            Some(record::digest(
-                "WORD_STD_SCOPE_3",
-                &[
-                    library.as_bytes(),
-                    summary.inputs.as_bytes(),
-                    options.solver_identity()?.as_bytes(),
-                    &[options.runtime_checks as u8],
-                ],
-            ))
-        };
-        let load = |options: &ProofOptions| {
-            let record =
-                record::read(dir, DOMAIN_PROOF, &key(options)?, summary.inputs.as_bytes())?;
-            Dependencies::decode(record, ws, name, options)
-        };
-        let hit = load(&strict)
-            .or_else(|| summary.seeded(ws, name, &library, cache.fallback(name)?))
+        let hit = summary
+            .load(ws, name, &library, cache, &strict)
             .or_else(|| {
                 if proof.is_default() {
                     None
                 } else {
-                    load(proof)
+                    summary.load(ws, name, &library, cache, proof)
                 }
             });
         if let Some(result) = hit {
             cached.insert(name.clone(), result);
         } else {
-            if let Some(key) = key(proof) {
+            if let Some(key) = summary.key(&library, proof) {
                 pending.insert(name.clone(), (key, summary));
             }
             missing.push(name.clone());

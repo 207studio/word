@@ -2,6 +2,7 @@ mod candidates;
 mod plan;
 mod replay;
 mod snapshot;
+pub(crate) use plan::syntax_edits;
 #[path = "spec_lock.rs"]
 pub mod spec_lock;
 
@@ -210,7 +211,7 @@ fn review_text(
     let Ok(program) = spec_lock::parse(text) else {
         return replay::verify(req, snapshot, text, lock, previous);
     };
-    let issues = spec_lock::check_repair(lock, previous, &program, req.file)
+    let issues = spec_lock::check_repair(lock, previous, &program, req)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if issues.is_empty() {
         return replay::verify(req, snapshot, text, None, None);

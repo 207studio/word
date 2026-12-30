@@ -15,7 +15,7 @@ use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
 use word_verify::Diagnostic;
 
-use crate::json::{diag_to_json, emit_error, emit_human_diag};
+use crate::json::{diagnostics_json, emit_error, emit_human_diag};
 use crate::pipeline::{self, ArtifactKind};
 use crate::scheduler::Scheduler;
 use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
@@ -373,7 +373,7 @@ pub fn reject_link(
     proof: &word_verify::ProofOptions,
 ) -> ! {
     if agent_fmt {
-        let json: Vec<_> = diagnostics.iter().map(diag_to_json).collect();
+        let json: Vec<_> = diagnostics_json(diagnostics.iter());
         println!(
             r#"{{{}"ok": false, "status": "rejected", "diagnostics": [{}], {}}}"#,
             crate::trust::solver_stats_field(proof),

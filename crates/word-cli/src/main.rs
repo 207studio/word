@@ -36,8 +36,8 @@ use word_parse::{lexer, parser};
 use word_pkg::{PkgError, PkgErrorCode};
 
 use crate::json::{
-    contract_projection_json, diag_to_json, emit_error, emit_human_diag, generic_suffix, json_str,
-    ownership_prefix, wants_agent_format,
+    contract_projection_json, diagnostics_json, emit_error, emit_human_diag, generic_suffix,
+    json_str, ownership_prefix, wants_agent_format,
 };
 use crate::link::{
     can_link_apple, check_system_linker, link_debug_executable_with_flags,
@@ -77,7 +77,7 @@ fn usage() {
     eprintln!("  wordc verify         <file.word> [--spec-lock=<baseline.word> [--allow-safe-effects]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
-    eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache] [-- args...]");
     eprintln!(
         "  wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
     );
@@ -88,9 +88,9 @@ fn usage() {
     eprintln!("  wordc fmt            [--check] <file.word|dir>...");
     eprintln!("  wordc inspect        <file.word|dir> [--std=DIR] [--format=agent|human]");
     eprintln!(
-        "  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--format=agent|human]"
+        "  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--std=DIR] [--format=agent|human]"
     );
-    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--allow-contract-weakening] [--format=agent|human]");
+    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--std=DIR] [--allow-contract-weakening] [--format=agent|human]");
     eprintln!("  Targets: {}", ws::target_list());
     eprintln!();
     ws::ws_usage();
@@ -340,7 +340,7 @@ fn report_rejection(
     trust: &trust::Trust,
 ) {
     if format_agent {
-        let diags: Vec<String> = diagnostics.iter().map(diag_to_json).collect();
+        let diags: Vec<String> = diagnostics_json(diagnostics.iter());
         println!(
             "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}], {}}}",
             trust::solver_stats_field(proof),
@@ -599,6 +599,7 @@ fn cmd_ir(args: &[String]) {
 
 fn cmd_parallel(cmd: &str, args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
+    let (args, std_dir) = take_std_flag(args);
     let mut positional: Vec<String> = Vec::new();
     let mut agent_fmt = false;
     let mut out_file: Option<String> = None;
@@ -715,6 +716,7 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
         &positional[1],
         &positional[2],
         out_file.as_deref(),
+        std_dir.as_deref(),
         allow_contract_weakening,
         agent_fmt,
     );
@@ -1139,6 +1141,10 @@ fn qualify_locked_hints(diagnostics: &mut [word_verify::Diagnostic]) {
 }
 
 fn cmd_single_file(cmd: &str, args: &[String]) {
+    let (args, program_args) = match args.iter().position(|a| a == "--") {
+        Some(i) if cmd == "run" => (&args[..i], &args[i + 1..]),
+        _ => (args, &[][..]),
+    };
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut file: Option<String> = None;
@@ -1499,6 +1505,13 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         process::exit(2);
     }
 
+    if interp && !program_args.is_empty() {
+        link::usage_exit(
+            format_agent,
+            "the interpreter has no runtime argument input",
+            "use native `wordc run <file> -- args...`",
+        );
+    }
     let t0 = Instant::now();
     let request = single::Request {
         proof,
@@ -1542,50 +1555,66 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 );
                 process::exit(4);
             }
-            if let Ok(candidate_src) = fs::read_to_string(&file) {
-                if let Ok(tokens) = lexer::tokenize(&candidate_src) {
-                    if let Ok(candidate_prog) = parser::Parser::new(tokens).parse_program_syntax() {
-                        match fix::spec_lock::check_baseline(
-                            baseline_path,
-                            &candidate_prog,
-                            &file,
-                            allow_safe_effects,
-                        ) {
-                            Ok(mut diags) if !diags.is_empty() => {
-                                qualify_locked_hints(&mut diags);
-                                if format_agent {
-                                    let items: Vec<String> =
-                                        diags.iter().map(diag_to_json).collect();
-                                    println!(
-                                        "{{\"ok\": false, \"status\": \"rejected\", \"diagnostics\": [{}], {}}}",
-                                        items.join(", "),
-                                        trust::Trust::default().report_fields(&[])
-                                    );
-                                } else {
-                                    eprintln!("WORD SPEC-LOCK FAILED ({} error(s)):", diags.len());
-                                    for d in &diags {
-                                        emit_human_diag(d);
-                                    }
-                                }
-                                process::exit(1);
-                            }
-                            Ok(_) => {}
-                            Err(msg) => {
-                                emit_error(
-                                    format_agent,
-                                    "E_PARSE",
-                                    None,
-                                    Some(&baseline_path.display().to_string()),
-                                    None,
-                                    None,
-                                    None,
-                                    &msg,
-                                    Some("fix syntax errors in the --spec-lock baseline file"),
-                                );
-                                process::exit(2);
-                            }
+            let candidate_src = source::read(Path::new(&file)).unwrap_or_else(|error| {
+                merge::handle_load_error(
+                    LoadError::Io {
+                        file: file.clone(),
+                        message: error.to_string(),
+                    },
+                    format_agent,
+                )
+            });
+            let candidate_prog = fix::spec_lock::parse(&candidate_src).unwrap_or_else(|message| {
+                let (line, col) = json::extract_line_col(&message);
+                json::Issue {
+                    code: "E_PARSE",
+                    file: Some(&file),
+                    message: &message,
+                    line,
+                    col,
+                    edits: fix::syntax_edits(&file, &candidate_src),
+                    ..Default::default()
+                }
+                .emit(format_agent);
+                process::exit(2);
+            });
+            match fix::spec_lock::check_baseline(
+                baseline_path,
+                &candidate_prog,
+                &request,
+                allow_safe_effects,
+            ) {
+                Ok(mut diags) if !diags.is_empty() => {
+                    qualify_locked_hints(&mut diags);
+                    if format_agent {
+                        let items: Vec<String> = diagnostics_json(diags.iter());
+                        println!(
+                            r#"{{"ok": false, "status": "rejected", "diagnostics": [{}], {}}}"#,
+                            items.join(", "),
+                            trust::Trust::default().report_fields(&[])
+                        );
+                    } else {
+                        eprintln!("WORD SPEC-LOCK FAILED ({} error(s)):", diags.len());
+                        for d in &diags {
+                            emit_human_diag(d);
                         }
                     }
+                    process::exit(1);
+                }
+                Ok(_) => {}
+                Err(msg) => {
+                    emit_error(
+                        format_agent,
+                        "E_PARSE",
+                        None,
+                        Some(&baseline_path.display().to_string()),
+                        None,
+                        None,
+                        None,
+                        &msg,
+                        Some("fix syntax errors in the --spec-lock baseline file"),
+                    );
+                    process::exit(2);
                 }
             }
         }
@@ -2002,7 +2031,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         return;
     }
 
-    let status = Command::new(&target_bin).status();
+    let status = Command::new(&target_bin).args(program_args).status();
     drop(run_dir_guard);
     match status {
         Ok(st) => {
