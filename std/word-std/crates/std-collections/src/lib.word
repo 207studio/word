@@ -2104,7 +2104,7 @@ impl Vec<String> {
         ens perm(self, old(self))
         eff { mem }
     {
-        self.sort_by(|a, b| a.cmp(b));
+        sort_ordered(self);
     }
 }
 
@@ -2778,7 +2778,6 @@ fn verify_instances() eff { mem } {
     let words: Vec<String> = vec_new();
     let word: String = string_new();
     vec_push(words, word);
-    sort_ordered(words);
     if vec_len(words) > 0 {
         let size: i64 = string_len(vec_at(words, 0));
         string_clear(vec_at_mut(words, 0));
