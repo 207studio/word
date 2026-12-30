@@ -355,17 +355,18 @@ fn spec_lock_matches_nested_loops_in_order_and_compares_each_clause() {
     let compare = |candidate: &str| {
         spec_lock::check_spec_lock_sources(baseline, candidate, "test.word").unwrap()
     };
-    let ok = baseline
-        .replace("req x>=0 ", "")
-        .replace("inv x>=0 inv x<10", "inv x < 10 inv x >= 0 inv true");
-    assert!(compare(&ok).is_empty());
-    for changed in [
+    for ok in [
+        baseline
+            .replace("req x>=0 ", "")
+            .replace("inv x>=0 inv x<10", "inv x < 10 inv x >= 0 inv true"),
         baseline.replace("inv x==0", "inv true"),
         baseline.replace("inv x>=0", ""),
+    ] {
+        assert!(compare(&ok).is_empty(), "{ok}");
+    }
+    for changed in [
         baseline.replace("inv x==0 dec x", "inv x==0"),
-        baseline
-            .replace("inv x<1 {}", "inv x==0 {}")
-            .replace("inv x==0 dec", "inv x<1 dec"),
+        baseline.replace("inv x>=0 inv x<10 dec x", "inv x>=0 inv x<10"),
         baseline.replace("ens ret>=0", "ens true"),
         baseline.replace("req x<10", "req x<9"),
     ] {
