@@ -74,7 +74,10 @@ fn usage() {
     );
     eprintln!("Usage:");
     eprintln!("  Proof options for verify, build, run, test and ir: --solver=z3 (fallback on Unknown), --runtime-checks (trap on unproved arithmetic or bounds)");
-    eprintln!("  wordc verify         <file.word> [--spec-lock=<baseline.word> [--allow-safe-effects]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("  wordc verify         <file.word> [--deny-warnings] [--spec-lock=<baseline.word> [--allow-safe-effects] [--lock-tests] [--lock-asserts]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
+    eprintln!("    --deny-warnings    Reject verification warnings with E_WARNINGS_DENIED (also for ws verify)");
+    eprintln!("    --lock-tests       Preserve the bodies of baseline test_* functions");
+    eprintln!("    --lock-asserts     Preserve each baseline assertion, including duplicates");
     eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
     eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache] [-- args...]");
@@ -1141,6 +1144,10 @@ fn qualify_locked_hints(diagnostics: &mut [word_verify::Diagnostic]) {
 }
 
 fn cmd_single_file(cmd: &str, args: &[String]) {
+    if cmd == "verify" && matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        usage();
+        return;
+    }
     let (args, program_args) = match args.iter().position(|a| a == "--") {
         Some(i) if cmd == "run" => (&args[..i], &args[i + 1..]),
         _ => (args, &[][..]),
@@ -1168,7 +1175,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     } else {
         (args, LinkFlags::default())
     };
-    let mut allow_safe_effects = false;
+    let mut lock_options = fix::spec_lock::LockOptions::default();
+    let mut deny_warnings = false;
     let (args, spec_lock) = if cmd == "verify" {
         match fix::spec_lock::take_spec_lock_flag(&args) {
             Ok(parsed) => parsed,
@@ -1243,15 +1251,27 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         } else if arg == "--jobs" {
             i += 1;
             jobs = ws::parse_jobs(args.get(i).map_or("", String::as_str), agent_fmt_early);
-        } else if cmd == "verify" && arg == "--allow-safe-effects" {
-            if spec_lock.is_none() || allow_safe_effects {
+        } else if cmd == "verify" && arg == "--deny-warnings" {
+            deny_warnings = true;
+        } else if cmd == "verify"
+            && matches!(
+                arg,
+                "--allow-safe-effects" | "--lock-tests" | "--lock-asserts"
+            )
+        {
+            let flag = match arg {
+                "--lock-tests" => &mut lock_options.tests,
+                "--lock-asserts" => &mut lock_options.asserts,
+                _ => &mut lock_options.allow_safe_effects,
+            };
+            if spec_lock.is_none() || *flag {
                 link::usage_exit(
                     agent_fmt_early,
-                    "expected --allow-safe-effects once with --spec-lock",
-                    "pass --spec-lock=<baseline.word> --allow-safe-effects",
+                    &format!("expected {arg} once with --spec-lock"),
+                    &format!("pass --spec-lock=<baseline.word> {arg}"),
                 );
             }
-            allow_safe_effects = true;
+            *flag = true;
         } else if arg == "--no-cache" || trust::proof_flag(arg, &mut proof) {
             use_cache &= arg != "--no-cache";
         } else if cmd == "run" && arg == "--interp" {
@@ -1582,7 +1602,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 baseline_path,
                 &candidate_prog,
                 &request,
-                allow_safe_effects,
+                lock_options,
             ) {
                 Ok(mut diags) if !diags.is_empty() => {
                     qualify_locked_hints(&mut diags);
@@ -1632,13 +1652,16 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             verify_us,
             trust,
         } = check_single(verification, format_agent, &request.proof, request.file);
+        let denial = trust.warning_denial(deny_warnings, &unverified);
         let solver_field = trust::solver_stats_field(&request.proof);
         let total_us = t0.elapsed().as_micros();
         if format_agent {
             println!(
-                "{{{solver_field}{}\"ok\": true, \"status\": {}, \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, {}}}",
+                "{{{solver_field}{}\"ok\": {}, \"status\": {}, \"diagnostics\": [{}], \"target\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, {}}}",
                 ws::std_root_field(std_used.as_deref()),
-                json_str(trust.status()),
+                denial.is_none(),
+                json_str(if denial.is_some() { "rejected" } else { trust.status() }),
+                denial.as_ref().map(json::Issue::json).unwrap_or_default(),
                 json_str(&target),
                 report.total_functions,
                 report.cached_hits,
@@ -1651,6 +1674,8 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 total_us,
                 trust.report_fields(&unverified)
             );
+        } else if let Some(issue) = &denial {
+            issue.emit(false);
         } else {
             ws::print_std_root(std_used.as_deref());
             pipeline::print_unverified_warning(&unverified);
@@ -1666,6 +1691,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 verify_us,
                 total_us
             );
+        }
+        if denial.is_some() {
+            process::exit(1);
         }
         return;
     }

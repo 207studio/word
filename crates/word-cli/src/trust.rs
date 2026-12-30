@@ -3,7 +3,6 @@ use std::path::Path;
 
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_hir::canonical_key;
-use word_manifest::manifest::CrateKind;
 use word_pkg::resolve::ResolvedWorkspace;
 use word_verify::{audit_program_effects, recursive_functions, ProofOptions, SolverStats};
 
@@ -131,6 +130,7 @@ struct FfiCallSite {
     caller: String,
     callee: String,
     symbol: String,
+    file_id: u32,
     file: String,
     line: usize,
     col: usize,
@@ -184,12 +184,41 @@ fn read_number(data: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*n))
 }
 
-impl Trust {
-    pub fn has_source_locations(&self) -> bool {
-        !self.ffi_calls.is_empty() || !self.traps.0.is_empty()
+pub struct RootLocations {
+    pub id: u32,
+    pub file: String,
+    pub tokens: Vec<ast::Span>,
+}
+
+impl RootLocations {
+    fn write(&self, bytes: &mut Vec<u8>, id: u32, line: usize, col: usize) -> Option<()> {
+        bytes.extend(id.to_le_bytes());
+        if id == self.id {
+            let index = self
+                .tokens
+                .binary_search_by_key(&(line, col), |s| (s.line, s.col))
+                .ok()?;
+            bytes.extend(u32::try_from(index).ok()?.to_le_bytes());
+        } else {
+            bytes.extend(u32::try_from(line).ok()?.to_le_bytes());
+            bytes.extend(u32::try_from(col).ok()?.to_le_bytes());
+        }
+        Some(())
     }
 
-    pub fn encode_strict(&self) -> Option<Vec<u8>> {
+    fn read(&self, data: &mut &[u8]) -> Option<ast::Span> {
+        let id = read_number(data)?;
+        let first = read_number(data)? as usize;
+        if id == self.id {
+            return self.tokens.get(first).copied();
+        }
+        let col = read_number(data)? as usize;
+        (first > 0 && col > 0).then(|| ast::Span::with_file(id, first, col))
+    }
+}
+
+impl Trust {
+    pub fn encode_strict(&self, root: &RootLocations) -> Option<Vec<u8>> {
         if !self.extra_warnings.is_empty() {
             return None;
         }
@@ -208,15 +237,14 @@ impl Trust {
             write_name(&mut bytes, &call.caller)?;
             write_name(&mut bytes, &call.callee)?;
             write_name(&mut bytes, &call.symbol)?;
-            write_name(&mut bytes, &call.file)?;
-            bytes.extend_from_slice(&u32::try_from(call.line).ok()?.to_le_bytes());
-            bytes.extend_from_slice(&u32::try_from(call.col).ok()?.to_le_bytes());
+            root.write(&mut bytes, call.file_id, call.line, call.col)?;
+            if call.file_id != root.id {
+                write_name(&mut bytes, &call.file)?;
+            }
         }
         bytes.push(0);
         for site in &self.traps.0 {
-            bytes.extend_from_slice(&site.file_id.to_le_bytes());
-            bytes.extend_from_slice(&u32::try_from(site.line).ok()?.to_le_bytes());
-            bytes.extend_from_slice(&u32::try_from(site.col).ok()?.to_le_bytes());
+            root.write(&mut bytes, site.file_id, site.line, site.col)?;
             for name in &site.path {
                 write_name(&mut bytes, name)?;
             }
@@ -225,7 +253,7 @@ impl Trust {
         Some(bytes)
     }
 
-    pub fn decode_strict(mut data: &[u8]) -> Option<Self> {
+    pub fn decode_strict(mut data: &[u8], root: &RootLocations) -> Option<Self> {
         let mut trust = Self::default();
         for group in [&mut trust.user_assumptions, &mut trust.std_assumptions] {
             for name in STRICT {
@@ -256,9 +284,12 @@ impl Trust {
             }
             let callee = read_name(&mut data)?;
             let symbol = read_name(&mut data)?;
-            let file = read_name(&mut data)?;
-            let line = read_number(&mut data)? as usize;
-            let col = read_number(&mut data)? as usize;
+            let ast::Span { file_id, line, col } = root.read(&mut data)?;
+            let file = if file_id == root.id {
+                &root.file
+            } else {
+                read_name(&mut data)?
+            };
             if callee.is_empty() || symbol.is_empty() || file.is_empty() || line == 0 || col == 0 {
                 return None;
             }
@@ -266,15 +297,14 @@ impl Trust {
                 caller: caller.to_owned(),
                 callee: callee.to_owned(),
                 symbol: symbol.to_owned(),
+                file_id,
                 file: file.to_owned(),
                 line,
                 col,
             });
         }
         while !data.is_empty() {
-            let file_id = read_number(&mut data)?;
-            let line = read_number(&mut data)? as usize;
-            let col = read_number(&mut data)? as usize;
+            let ast::Span { file_id, line, col } = root.read(&mut data)?;
             let mut path = Vec::new();
             loop {
                 let name = read_name(&mut data)?;
@@ -383,6 +413,7 @@ impl Trust {
                     caller,
                     callee,
                     symbol,
+                    file_id: span.file_id,
                     file: relative_file(file).to_owned(),
                     line: span.line,
                     col: span.col,
@@ -432,35 +463,6 @@ impl Trust {
             return self;
         }
         self.with_traps(TrapSites::for_unit(unit))
-    }
-
-    pub fn for_workspace(
-        self,
-        ws: &ResolvedWorkspace,
-        selected: &[String],
-        filter: Option<&str>,
-        target: &str,
-    ) -> Self {
-        if self.traps.0.is_empty() {
-            return self;
-        }
-        let requested = filter.and_then(|name| ws.graph.resolve_crate_name(name));
-        let bins = selected
-            .iter()
-            .filter(|name| requested.is_none_or(|bin| *name == bin));
-        let traps = bins.map(|name| {
-            if ws.crates[name].kind != CrateKind::Bin {
-                return None;
-            }
-            let kind = ArtifactKind::build(target, false);
-            let (linked, _) = ws
-                .linked_program_for(name, target, |p| kind.declarations(p))
-                .ok()?;
-            let policy = audit::workspace_policy(ws, crate::ws::collect_all_budgets(ws));
-            let program = pipeline::elaborate_checked(&linked, &policy).ok()?;
-            TrapSites::rooted(&program, target, None)
-        });
-        self.with_traps(TrapSites::combine(traps))
     }
 
     pub fn with_traps(mut self, traps: Option<TrapSites>) -> Self {
@@ -605,7 +607,20 @@ impl Trust {
         )
     }
 
-    pub fn report_fields(&self, unverified: &[String]) -> String {
+    pub fn warning_denial(
+        &self,
+        deny: bool,
+        unverified: &[String],
+    ) -> Option<crate::json::Issue<'static>> {
+        (deny && !self.warnings(unverified).is_empty()).then(|| crate::json::Issue {
+            code: "E_WARNINGS_DENIED",
+            message: "verification warnings are errors under --deny-warnings",
+            fix_hint: Some("resolve the reported warnings or omit --deny-warnings"),
+            ..Default::default()
+        })
+    }
+
+    fn warnings(&self, unverified: &[String]) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(warning) = pipeline::unverified_warning_json(unverified) {
             warnings.push(warning);
@@ -634,9 +649,13 @@ impl Trust {
                 ));
             }
         }
+        warnings
+    }
+
+    pub fn report_fields(&self, unverified: &[String]) -> String {
         format!(
             r#""warnings": [{}], {}"#,
-            warnings.join(", "),
+            self.warnings(unverified).join(", "),
             self.json_field()
         )
     }

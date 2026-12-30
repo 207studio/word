@@ -49,7 +49,13 @@ impl Builder<'_, '_> {
             _ => element(ty) && self.env.proof_value(ty),
         };
         if !valid {
-            self.error("E_PROOF_TYPE", span, format!("invalid ghost type {ty:?}"));
+            let borrowed = |t: &Ty| matches!(t, Ty::Slice(_)) && !valid_element(t);
+            let message = match ty {
+                Ty::Seq(t) if borrowed(t) => "borrowed Slice<T> cannot be stored in a Vec<T> or Seq ghost model. Use owned elements or an index/range wrapper".into(),
+                Ty::Map(k, v) if borrowed(k) || borrowed(v) => "borrowed Slice<T> cannot be stored in a Map ghost model. Use owned keys and values or an index/range wrapper".into(),
+                _ => format!("invalid ghost type {ty:?}"),
+            };
+            self.error("E_PROOF_TYPE", span, message);
         }
     }
 

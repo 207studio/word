@@ -295,7 +295,7 @@ impl UnitCx<'_, '_> {
         })
     }
 
-    fn projection(&self, token: &LinExpr, path: &str) -> LinExpr {
+    pub(crate) fn projection(&self, token: &LinExpr, path: &str) -> LinExpr {
         self.select(&format!("$field:{path}"), token.clone())
     }
 

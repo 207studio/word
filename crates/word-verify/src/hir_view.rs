@@ -242,6 +242,26 @@ impl<'a> HirView<'a> {
         externs: impl IntoIterator<Item = std::sync::Arc<FnDecl>>,
         program: Cow<'a, HirProgram>,
     ) -> Self {
+        let mut program = program;
+        if program
+            .errors
+            .iter()
+            .any(|e| matches!(e.code, "E_PROOF_PURITY" | "E_PROOF_TYPE"))
+        {
+            let errors = program
+                .errors
+                .iter()
+                .cloned()
+                .filter_map(|mut error| {
+                    if crate::proof_match::validate(source, &program, &mut error) {
+                        None
+                    } else {
+                        Some(error)
+                    }
+                })
+                .collect();
+            program.to_mut().errors = errors;
+        }
         let contracts = word_verify_contracts::prepare(&program, source)
             .map(|index| index.with_externs(&program, externs));
         Self { program, contracts }

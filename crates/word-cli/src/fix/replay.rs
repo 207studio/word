@@ -400,8 +400,8 @@ pub fn verify(
     if let Some(path) = lock {
         match spec_lock::parse(text) {
             Ok(program) => {
-                let issues =
-                    spec_lock::check_baseline(path, &program, req, false).map_err(invalid)?;
+                let issues = spec_lock::check_baseline(path, &program, req, Default::default())
+                    .map_err(invalid)?;
                 if !issues.is_empty() {
                     return Ok(Review::rejected(issues));
                 }

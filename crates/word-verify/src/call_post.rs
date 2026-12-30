@@ -493,7 +493,7 @@ impl<'a> UnitCx<'_, 'a> {
         &mut self,
         call: &UserCall<'_>,
         st: &mut VerifyState,
-        view: &VerifyState,
+        view: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
         ret: &CallResult,
     ) {
@@ -501,13 +501,18 @@ impl<'a> UnitCx<'_, 'a> {
         let Some(body) = crate::summary::returned_expression(sig) else {
             return;
         };
+        let body = body.as_ref();
         if sig.is_ghost
             || sig.has_generics()
             || sig.ret_refinement.is_some()
             || sig.crate_name != call.cx.f.crate_name
             || self.call_graph.is_recursive(call.callee_key)
             || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
-            || self.proof_arithmetic(body, view, subst).is_none()
+            || self
+                .materialise(st, Some(view), |scope| {
+                    self.proof_arithmetic(body, scope, subst)
+                })
+                .is_none()
         {
             return;
         }
@@ -572,7 +577,7 @@ impl<'a> UnitCx<'_, 'a> {
         callee_st_view.crate_name = sig.crate_name.clone();
         callee_st_view.ssa_map = Default::default();
         callee_st_view.var_types = sig_param_tys.into();
-        self.infer_return(call, st, &callee_st_view, &pre_call, ret);
+        self.infer_return(call, st, &mut callee_st_view, &pre_call, ret);
         let readable = !is_projection
             || (sig.ret_ownership == Ownership::View
                 && sig.params.iter().all(|p| p.ownership != Ownership::Inout));

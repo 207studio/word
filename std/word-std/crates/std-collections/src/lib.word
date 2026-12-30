@@ -604,6 +604,12 @@ pub iface Eq {
         eff { mem };
 }
 
+impl Eq for u8 {
+    fn eq(view self, view other: u8) -> bool {
+        ret self == other;
+    }
+}
+
 impl Hash for i64 {
     fn hash(view self) -> i64 {
         ret hash_i64(self);
@@ -1959,7 +1965,35 @@ fn prepare_i64_sort(inout xs: RawBuf<i64>)
     }
 }
 
+impl<T: Eq> Vec<T> {
+    pub fn contains(view self, view needle: T) -> bool
+        ens ret == false || self.len > 0
+        eff { mem }
+    {
+        for i in 0..vec_len(self) {
+            if needle.eq(vec_at(self, i)) { ret true; }
+        }
+        ret false;
+    }
+}
+
+impl Vec<u8> {
+    pub fn contains_u8(view self, needle: u8) -> bool
+        ens ret == false || self.len > 0
+        eff { mem }
+    {
+        ret self.contains(needle);
+    }
+}
+
 impl Vec<i64> {
+    pub fn contains_i64(view self, needle: i64) -> bool
+        ens ret == false || self.len > 0
+        eff { mem }
+    {
+        ret self.contains(needle);
+    }
+
     pub fn sort(inout self)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
         ens forall i in 0..self.len - 1 => vec_at(self, i) <= vec_at(self, i + 1)
@@ -1996,6 +2030,13 @@ impl Vec<i64> {
 }
 
 impl Vec<u64> {
+    pub fn contains_u64(view self, needle: u64) -> bool
+        ens ret == false || self.len > 0
+        eff { mem }
+    {
+        ret self.contains(needle);
+    }
+
     pub fn sort(inout self)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
         ens forall i in 0..self.len - 1 => vec_at(self, i) <= vec_at(self, i + 1)
@@ -2037,7 +2078,7 @@ pub iface Ord {
 
 impl Ord for String {
     fn compare(view self, view other: String) -> Ordering eff { mem } {
-        ret cmp_bytes(string_as_slice(self), string_as_slice(other));
+        ret self.cmp(other);
     }
 }
 
@@ -2264,6 +2305,46 @@ impl<T> Vec<T> {
 }
 
 impl String {
+    pub fn starts_with(view self, view prefix: Slice<u8>) -> bool
+        ens ret == false || slice.len(prefix) <= self.len
+        ens slice.len(prefix) != 0 || ret == true
+        eff { mem }
+    {
+        let n = slice.len(prefix);
+        if n > self.len() { ret false; }
+        ret bytes_eq(slice.sub(self.as_slice(), 0, n), prefix);
+    }
+
+    pub fn ends_with(view self, view suffix: Slice<u8>) -> bool
+        ens ret == false || slice.len(suffix) <= self.len
+        ens slice.len(suffix) != 0 || ret == true
+        eff { mem }
+    {
+        let n = slice.len(suffix);
+        let end = self.len();
+        if n > end { ret false; }
+        ret bytes_eq(slice.sub(self.as_slice(), end - n, end), suffix);
+    }
+
+    pub fn cmp(view self, view other: String) -> Ordering
+        ens self.len == other.len || ret != Ordering::Equal
+        ens self.len != 0 || other.len != 0 || ret == Ordering::Equal
+        ens self.len != 0 || other.len == 0 || ret == Ordering::Less
+        ens self.len == 0 || other.len != 0 || ret == Ordering::Greater
+        eff { mem }
+    {
+        ret cmp_bytes(self.as_slice(), other.as_slice());
+    }
+
+    pub fn index_of_byte(view self, needle: u8) -> Option<i64>
+        ens match ret { Option::Some(i) => 0 <= i && i < self.len, Option::None => true }
+        eff { mem }
+    {
+        let i = bytes_find(self.as_slice(), needle);
+        if i < 0 { ret Option::None; }
+        ret Option::Some(i);
+    }
+
     pub fn contains(view self, view needle: Slice<u8>) -> bool
         eff { mem }
     {
@@ -2442,6 +2523,14 @@ impl<K: Hash + Eq, V> HashMap<K, V> {
         ret map_contains(self, k);
     }
 
+    pub fn contains_key(view self, view k: K) -> bool
+        ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
+        eff { mem }
+    {
+        ret self.contains(k);
+    }
+
     pub fn remove(inout self, view k: K) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
         ens self.entries == map_del(old(self.entries), k)
@@ -2490,6 +2579,14 @@ impl<V> HashMap<i64, V> {
         ret map_contains_i64(self, k);
     }
 
+    pub fn contains_key_i64(view self, k: i64) -> bool
+        ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
+        eff { mem }
+    {
+        ret self.contains_i64(k);
+    }
+
     pub fn remove_i64(inout self, k: i64) -> Option<V>
         ens self.len == old(self.len) || self.len == old(self.len) - 1
         ens self.entries == map_del(old(self.entries), k)
@@ -2536,6 +2633,14 @@ impl<V> HashMap<u64, V> {
         eff { mem }
     {
         ret map_contains_u64(self, k);
+    }
+
+    pub fn contains_key_u64(view self, k: u64) -> bool
+        ens ret == false || self.len > 0
+        ens ret == map_has(self.entries, k)
+        eff { mem }
+    {
+        ret self.contains_u64(k);
     }
 
     pub fn remove_u64(inout self, k: u64) -> Option<V>
@@ -2598,6 +2703,14 @@ impl<V> HashMap<String, V> {
         eff { mem }
     {
         ret map_contains_str(self, k);
+    }
+
+    pub fn contains_key_str(view self, view k: Slice<u8>) -> bool
+        ens ret == false || self.len > 0
+        ens ret == old(map_has(self.entries, k))
+        eff { mem }
+    {
+        ret self.contains_str(k);
     }
 
     pub fn remove_str(inout self, view k: Slice<u8>) -> Option<V>
@@ -2673,6 +2786,7 @@ fn verify_instances() eff { mem } {
     let equal: bool = text.eq(other);
     let same_bytes: bool = text.eq_bytes(other.as_slice());
     words.push(text);
+    let has_word: bool = words.contains(other);
     if words.len() > 0 {
         let word_len: i64 = string_len(words.at(0));
         string_clear(words.at_mut(0));
@@ -2711,7 +2825,7 @@ fn verify_instances() eff { mem } {
     let g: Option<i64> = map_get_i64(ints, 1);
     let replaced: Option<i64> = ints.insert_i64(1, 3);
     let found: Option<i64> = ints.get_i64(1);
-    let present: bool = ints.contains_i64(1);
+    let present: bool = ints.contains_key_i64(1);
     let taken: Option<i64> = ints.remove_i64(1);
     let remaining: i64 = ints.len();
     ints.clear();
@@ -2721,7 +2835,7 @@ fn verify_instances() eff { mem } {
     let entry = by_u.get_or_insert(key, 4);
     let replaced_value = by_u.insert(key, 5);
     let value_at_key = by_u.get(key);
-    let has_key = by_u.contains(key);
+    let has_key = by_u.contains_key(key);
     let position = by_u.find(key);
     let unsigned_position = map_find_u64(by_u, key);
     let removed_value = by_u.remove(key);
@@ -2732,7 +2846,7 @@ fn verify_instances() eff { mem } {
     let k: Option<i64> = map_remove_u64(by_u, 1);
     let old_unsigned: Option<i64> = by_u.insert_u64(2, 3);
     let unsigned_value: Option<i64> = by_u.get_u64(2);
-    let has_unsigned: bool = by_u.contains_u64(2);
+    let has_unsigned: bool = by_u.contains_key_u64(2);
     let removed_unsigned: Option<i64> = by_u.remove_u64(2);
 
     let by_str: HashMap<String, Vec<i64>> = map_new::<String, Vec<i64>>();
@@ -2748,7 +2862,7 @@ fn verify_instances() eff { mem } {
     let old_count: Option<i64> = counts.insert_str(string_from_str(slice.from_str("a")), 2);
     counts.update_str("a", 0, |inout count| { count +%= 1; });
     let count_a: Option<i64> = counts.get_str(slice.from_str("a"));
-    let has_a: bool = counts.contains_str(slice.from_str("a"));
+    let has_a: bool = counts.contains_key_str(slice.from_str("a"));
     let removed_count: Option<i64> = counts.remove_str(slice.from_str("a"));
 }
 

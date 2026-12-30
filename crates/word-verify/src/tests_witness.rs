@@ -669,7 +669,7 @@ fn loop_exit_models_do_not_blame_callee_contracts() {
     assert_eq!(d.code, "E_POSTCOND_FAIL");
     assert_eq!(d.cause, DiagCause::InsufficientInvariant);
     assert!(d.message.contains("loop-exit") && d.message.contains("unconfirmed"));
-    assert_eq!(d.counterexample.as_ref().unwrap()["i"], 2);
+    assert!(d.counterexample.is_none(), "{d:?}");
     assert!(verify(&weak.replace("i <= 2", "i <= 1")).is_empty());
     let pick = "fn pick() -> i64 ens ret >= 0 { ret 1; }";
     for body in ["let x = pick(); ret x;", "ret 0;"] {
@@ -679,7 +679,7 @@ fn loop_exit_models_do_not_blame_callee_contracts() {
         assert_eq!(errors.len(), 1, "{errors:?}");
         let d = &errors[0];
         assert_eq!(d.cause, DiagCause::InsufficientInvariant, "{d:?}");
-        assert_eq!(d.counterexample.as_ref().unwrap()["i"], 2);
+        assert!(d.counterexample.is_none(), "{d:?}");
         assert!(d.message.contains("unconfirmed"));
         assert!(verify(&src.replace("i <= 2", "i <= 1")).is_empty());
     }

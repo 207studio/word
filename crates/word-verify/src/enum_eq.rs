@@ -15,6 +15,12 @@ pub(crate) enum PayloadValue {
     Bool(Formula, Formula),
 }
 
+enum PatternValue {
+    Linear(LinExpr),
+    Bool(crate::facts::Meaning),
+    Float(crate::float_order::FloatValue),
+}
+
 fn enum_name_of(ty: &Type) -> Option<(&str, &[Type])> {
     match ty {
         Type::Enum(n) => Some((n, &[])),
@@ -198,36 +204,51 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn pattern_value(
+        &self,
+        inner: &VerifyState,
+        scoped: &HashMap<String, LinExpr>,
+        ty: &Type,
+        token: Option<LinExpr>,
+        literal: Option<&Expr>,
+    ) -> Option<PatternValue> {
+        if !self.is_comparable_payload(ty) {
+            return None;
+        }
+        Some(match literal {
+            Some(arg) if ty.is_float() => {
+                PatternValue::Float(self.float_value(arg, inner, scoped)?)
+            }
+            Some(arg) if *ty == Type::Bool => {
+                PatternValue::Bool(self.bool_meaning_of(arg, inner, scoped)?.into())
+            }
+            Some(arg) => PatternValue::Linear(self.expr_to_lin(arg, inner, scoped)?),
+            None => PatternValue::Linear(token.unwrap_or_else(|| self.opaque_value())),
+        })
+    }
+
     fn bind_predicate_payload(
         &self,
         inner: &mut VerifyState,
         scoped: &mut HashMap<String, LinExpr>,
         binding: &str,
         ty: Type,
-        tag: &LinExpr,
-        literal: Option<&Expr>,
+        payload: PatternValue,
     ) -> Option<()> {
-        if !self.is_comparable_payload(&ty) {
-            return None;
-        }
-        let value = match literal {
-            Some(arg) if ty.is_float() => {
-                let float = self.float_value(arg, inner, scoped)?;
-                inner.float_input(binding, &ty, &float)?
-            }
-            Some(arg) if ty == Type::Bool => {
+        let assume_range = !matches!(payload, PatternValue::Float(_));
+        let value = match payload {
+            PatternValue::Float(float) => inner.float_input(binding, &ty, &float)?,
+            PatternValue::Bool(meaning) => {
                 let value = self.opaque_value();
-                let meaning = self.bool_meaning_of(arg, inner, scoped)?;
                 inner
                     .bool_defs
-                    .insert(single_var(&value)?.to_owned(), meaning.into());
+                    .insert(single_var(&value)?.to_owned(), meaning);
                 value
             }
-            Some(arg) => self.expr_to_lin(arg, inner, scoped)?,
-            None => payload_var(tag).unwrap_or_else(|| self.opaque_value()),
+            PatternValue::Linear(value) => value,
         };
         if let Some(ssa) = single_var(&value) {
-            if !ty.is_float() || literal.is_none() {
+            if assume_range {
                 self.assume_range_for_type(inner, &ty, ssa);
             }
             inner.bind_ssa(binding.to_owned(), ssa.to_owned());
@@ -238,16 +259,178 @@ impl<'a> UnitCx<'_, 'a> {
         Some(())
     }
 
+    fn bind_pattern(
+        &self,
+        inner: &mut VerifyState,
+        scoped: &mut HashMap<String, LinExpr>,
+        (binding, prefix): (&str, &[Stmt]),
+        ty: Type,
+        tag: &LinExpr,
+        literal: Option<&Expr>,
+    ) -> Option<()> {
+        let token = payload_var(tag);
+        if prefix.is_empty() {
+            let value = self.pattern_value(inner, scoped, &ty, token, literal)?;
+            return self.bind_predicate_payload(inner, scoped, binding, ty, value);
+        }
+        if unpack_arity(binding)? != prefix.len() {
+            return None;
+        }
+        let mut bindings = Vec::with_capacity(prefix.len());
+        for (i, stmt) in prefix.iter().enumerate() {
+            let StmtKind::Let {
+                name,
+                value,
+                ownership: Ownership::Copy,
+                refinement: None,
+                ..
+            } = &stmt.kind
+            else {
+                return None;
+            };
+            let ExprKind::FieldAccess(base, field) = &value.kind else {
+                return None;
+            };
+            if *field != i.to_string() || !matches!(&base.kind, ExprKind::Var(n) if n == binding) {
+                return None;
+            }
+            let field_ty = self.resolve_field_chain_type(&ty, std::slice::from_ref(field))?;
+            if !field_ty.is_integer() && field_ty != Type::Bool {
+                return None;
+            }
+            let arg = match literal {
+                Some(Expr {
+                    kind: ExprKind::StructLit { fields, .. },
+                    ..
+                }) => Some(&fields.iter().find(|(key, _)| key == field)?.1),
+                Some(_) => return None,
+                None => None,
+            };
+            let projected = token.as_ref().map(|t| self.projection(t, field));
+            let value = self.pattern_value(inner, scoped, &field_ty, projected, arg)?;
+            bindings.push((name, field_ty, value));
+        }
+        for (name, field_ty, value) in bindings {
+            self.bind_predicate_payload(inner, scoped, name, field_ty, value)?;
+        }
+        Some(())
+    }
+
     pub(crate) fn payload_predicate(
         &self,
         e: &Expr,
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<(Formula, Formula)> {
+        let cases = self.match_cases(e, st, subst, |body, inner, scoped| {
+            self.scoped_formula(body, inner, scoped)
+        })?;
+        let yes = Formula::Or(
+            cases
+                .into_iter()
+                .map(|(guard, holds)| Formula::And(vec![guard, holds]))
+                .collect(),
+        );
+        Some((yes.clone(), Formula::negation(yes)))
+    }
+
+    pub(crate) fn match_value(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<LinExpr> {
+        let mut cases = self.match_cases(e, st, subst, |body, inner, scoped| {
+            let value = self.contract_measure_on(body, inner, scoped)?;
+            self.checked_proof_arguments(body, inner, scoped)?;
+            Some(value)
+        })?;
+        let (_, last) = cases.pop()?;
+        Some(cases.into_iter().rev().fold(last, |other, (guard, value)| {
+            self.choose_value(guard, value, other)
+        }))
+    }
+
+    fn scalar_cases<T>(
+        &self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        translate: impl Fn(&Expr, &mut VerifyState, &HashMap<String, LinExpr>) -> Option<T>,
+    ) -> Option<Vec<(Formula, T)>> {
+        self.proof_arithmetic(scrutinee, st, subst)?;
+        let boolean = self.is_bool_expr(scrutinee, st, subst);
+        let tag = if boolean {
+            None
+        } else {
+            Some(self.expr_to_lin(scrutinee, st, subst)?)
+        };
+        let mut guards = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut complete = false;
+        let mut cases = Vec::new();
+        for arm in arms {
+            let [Stmt {
+                kind: StmtKind::Expr(body),
+                ..
+            }] = arm.body.as_slice()
+            else {
+                return None;
+            };
+            if complete || arm.inout || arm.binding.is_some() {
+                return None;
+            }
+            let guard = match &arm.pattern {
+                Some(pat) => {
+                    let (n, guard) = if let Some(tag) = &tag {
+                        let n = pat.pattern_integer()?;
+                        (n, Formula::eq(tag.clone(), LinExpr::constant(n)))
+                    } else {
+                        let ExprKind::Bool(b) = pat.kind else {
+                            return None;
+                        };
+                        let (yes, no) = self.bool_meaning_of(scrutinee, st, subst)?;
+                        (i128::from(b), if b { yes } else { no })
+                    };
+                    if !seen.insert(n) {
+                        return None;
+                    }
+                    complete = boolean && seen.len() == 2;
+                    guards.push(guard.clone());
+                    guard
+                }
+                None => {
+                    complete = true;
+                    Formula::negation(Formula::Or(std::mem::take(&mut guards)))
+                }
+            };
+            let mut inner = st.clone();
+            inner.path_conds.push(guard.clone());
+            cases.push((guard, translate(body, &mut inner, subst)?));
+            self.request_payload_terms(st, &inner);
+        }
+        complete.then_some(cases)
+    }
+
+    fn match_cases<T>(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        translate: impl Fn(&Expr, &mut VerifyState, &HashMap<String, LinExpr>) -> Option<T>,
+    ) -> Option<Vec<(Formula, T)>> {
         let ExprKind::MatchExpr { scrutinee, arms } = &e.kind else {
             return None;
         };
         let ty = self.static_type_of(scrutinee, st);
+        if ty
+            .as_ref()
+            .is_none_or(|t| t.is_integer() || *t == Type::Bool)
+            && !matches!(scrutinee.kind, ExprKind::EnumVariant { .. })
+        {
+            return self.scalar_cases(scrutinee, arms, st, subst, translate);
+        }
         let (name, args, literal) = match &scrutinee.kind {
             ExprKind::EnumVariant {
                 enum_name,
@@ -273,11 +456,8 @@ impl<'a> UnitCx<'_, 'a> {
         let selected = |disc: i64| Formula::eq(tag.clone(), LinExpr::constant(disc.into()));
         let mut cases = Vec::with_capacity(arms.len());
         for arm in arms {
-            let [Stmt {
-                kind: StmtKind::Expr(body),
-                ..
-            }] = arm.body.as_slice()
-            else {
+            let (tail, prefix) = arm.body.split_last()?;
+            let StmtKind::Expr(body) = &tail.kind else {
                 return None;
             };
             if arm.inout || remaining.is_empty() {
@@ -320,17 +500,15 @@ impl<'a> UnitCx<'_, 'a> {
                     Some(disc) if disc == i128::from(variant.discriminant) => Some(literal?),
                     _ => None,
                 };
-                self.bind_predicate_payload(&mut inner, &mut scoped, binding, ty, &tag, arg)?;
+                self.bind_pattern(&mut inner, &mut scoped, (binding, prefix), ty, &tag, arg)?;
+            } else if !prefix.is_empty() {
+                return None;
             }
-            let holds = self.scoped_formula(body, &mut inner, &scoped)?;
+            let holds = translate(body, &mut inner, &scoped)?;
             self.request_payload_terms(st, &inner);
-            cases.push(Formula::And(vec![guard, holds]));
+            cases.push((guard, holds));
         }
-        if !remaining.is_empty() {
-            return None;
-        }
-        let yes = Formula::Or(cases);
-        Some((yes.clone(), Formula::negation(yes)))
+        remaining.is_empty().then_some(cases)
     }
 
     pub(crate) fn enum_comparison_meaning(

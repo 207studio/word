@@ -723,6 +723,31 @@ impl<'a> UnitCx<'_, 'a> {
                 } else {
                     self.classify_model(f, st, goal, &raw_model)
                 };
+                let mut concrete = concrete;
+                if cause == crate::DiagCause::UnconfirmedCounterexample
+                    && !self.unmodeled_assumption
+                    && st.loop_entries.is_empty()
+                    && st.active_loop_invs.is_empty()
+                    && code == "E_POSTCOND_FAIL"
+                    && !self.discovery.in_trial()
+                    && !is_closure_body_name(&f.name)
+                {
+                    if let Some(WitnessBinding::Predicate(predicate)) = binding {
+                        concrete = crate::concrete::replay(
+                            f,
+                            &self.entry_facts,
+                            &raw_model,
+                            span,
+                            code,
+                            Some(predicate),
+                            &|name| self.view.sig_named(&f.crate_name, name).is_none(),
+                        );
+                        if concrete.is_some() {
+                            cause = crate::DiagCause::RealCounterexample;
+                            model = Some(Model::new());
+                        }
+                    }
+                }
                 if code == "E_PRECOND_FAIL"
                     && model.is_none()
                     && matches!(binding, Some(WitnessBinding::Precondition(..)))
@@ -891,6 +916,7 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         }
         match &e.kind {
+            ExprKind::MatchExpr { .. } => self.match_value(e, st, subst),
             ExprKind::SpecInt(BoundLit(n)) => Some(LinExpr::constant(*n)),
             ExprKind::Int(n) => Some(LinExpr::constant(*n as i128)),
             ExprKind::Bool(b) => Some(LinExpr::constant(if *b { 1 } else { 0 })),
@@ -1178,9 +1204,7 @@ impl<'a> UnitCx<'_, 'a> {
                     Some(ConstVal::Bool(_))
                 ) || st.bool_ssas.contains(&st.current_ssa(name))
             }
-            ExprKind::Var(name) if !subst.contains_key(name) => {
-                st.var_types.get(name) == Some(&Type::Bool)
-            }
+            ExprKind::Var(name) if st.var_types.get(name) == Some(&Type::Bool) => true,
             ExprKind::Index(base, _) if matches!(field_path(base).and_then(|n| self.resolve_ssa_key_type(st, &n)), Some(Type::Slice(t) | Type::Array(t,_)) if *t==Type::Bool) => {
                 true
             }

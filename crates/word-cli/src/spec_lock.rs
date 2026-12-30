@@ -29,17 +29,24 @@ pub(crate) fn parse(src: &str) -> Result<ast::Program, String> {
     word_parse::Parser::new(word_parse::lexer::tokenize(src)?).parse_program_syntax()
 }
 
+#[derive(Default, Clone, Copy)]
+pub struct LockOptions {
+    pub allow_safe_effects: bool,
+    pub tests: bool,
+    pub asserts: bool,
+}
+
 pub fn check_baseline(
     baseline_path: &Path,
     candidate_program: &ast::Program,
     req: &Request,
-    allow_safe_effects: bool,
+    options: LockOptions,
 ) -> Result<Vec<Diagnostic>, String> {
     Ok(compare(
         &read_baseline(baseline_path)?,
         candidate_program,
         req.file,
-        allow_safe_effects,
+        options,
         Some(req),
     ))
 }
@@ -57,7 +64,15 @@ pub(super) fn check_repair(
     req: &Request,
 ) -> Result<Vec<Diagnostic>, String> {
     if let Some(path) = lock {
-        let issues = check_baseline(path, candidate, req, true)?;
+        let issues = check_baseline(
+            path,
+            candidate,
+            req,
+            LockOptions {
+                allow_safe_effects: true,
+                ..Default::default()
+            },
+        )?;
         if !issues.is_empty() {
             return Ok(issues);
         }
@@ -67,7 +82,10 @@ pub(super) fn check_repair(
             &parse(before)?,
             candidate,
             req.file,
-            true,
+            LockOptions {
+                allow_safe_effects: true,
+                ..Default::default()
+            },
             Some(req),
         ));
     }
@@ -83,7 +101,7 @@ pub fn check_spec_lock_sources(
         &parse(baseline_src)?,
         &parse(candidate_src)?,
         candidate_file,
-        false,
+        LockOptions::default(),
         None,
     ))
 }
@@ -174,7 +192,7 @@ fn same_model(a: &ast::ModelField, b: &ast::ModelField) -> bool {
 
 struct Guard<'a> {
     file: &'a str,
-    allow_safe_effects: bool,
+    options: LockOptions,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -281,7 +299,7 @@ impl Guard<'_> {
     }
 
     fn function_effects(&mut self, f: &ast::FnDecl, ceiling: &[String]) {
-        let allow_safe = self.allow_safe_effects;
+        let allow_safe = self.options.allow_safe_effects;
         self.effects(&f.name, f.span, &f.effects, |effect| {
             ceiling.contains(effect) || allow_safe && super::plan::safe_effect(effect)
         });
@@ -344,6 +362,9 @@ impl Guard<'_> {
             self.reject(name, new.span, "changed function signature".into());
             return;
         }
+        if self.options.tests && name.starts_with("test_") && body_source(old) != body_source(new) {
+            self.reject(name, new.span, "changed locked test body".into());
+        }
         let locked = old.is_proof() || old_prog.helpers.contains_key(name.as_str());
         if locked || old.is_extern_c {
             if clause_set(&old.requires) != clause_set(&new.requires)
@@ -354,7 +375,12 @@ impl Guard<'_> {
                 self.reject(name, new.span, "changed locked function contract".into());
             }
             if locked && body_source(old) != body_source(new) {
-                self.reject(name, new.span, "changed locked function body".into());
+                let reason = if old_prog.helpers.contains_key(name.as_str()) {
+                    "changed locked function body referenced by a contract, rt.trap() guard or locked assertion"
+                } else {
+                    "changed locked function body"
+                };
+                self.reject(name, new.span, reason.into());
             }
             return;
         }
@@ -688,7 +714,13 @@ fn verify_implication(
 struct Baseline<'a> {
     program: &'a ast::Program,
     helpers: BTreeMap<&'a str, &'a ast::FnDecl>,
-    traps: BTreeMap<TrapNode<'a>, (TrapProjection<'a>, BTreeSet<&'a str>)>,
+    locks: BTreeMap<TrapNode<'a>, BodyLock<'a>>,
+}
+
+struct BodyLock<'a> {
+    trap: Option<TrapProjection<'a>>,
+    assertions: BTreeMap<String, usize>,
+    names: BTreeSet<&'a str>,
 }
 
 #[derive(Default)]
@@ -787,33 +819,48 @@ impl<'a> Baseline<'a> {
         program: &'a ast::Program,
         sites: &BTreeMap<String, Sites<'a>>,
         next: &TrapTargets,
+        lock_asserts: bool,
     ) -> Self {
         let prior = TrapTargets::new(program, sites);
         let mut roots = Sites::default();
         let mut functions = BTreeMap::new();
-        let mut traps = BTreeMap::new();
-        let mut lock = |node, body, span, sites| {
+        let mut locks = BTreeMap::new();
+        let mut lock = |node, body, span, sites: &Sites<'a>, lock_traps: bool| {
+            if !lock_traps && (!lock_asserts || sites.assertions.is_empty()) {
+                return;
+            }
             let mut deps = Sites::default();
-            let slice = prior.projection(body, span, sites, &mut deps);
+            let trap = lock_traps.then(|| prior.projection(body, span, sites, &mut deps));
+            let assertions = if lock_asserts {
+                prior.assertion_projections(body, span, sites, &mut deps)
+            } else {
+                BTreeMap::new()
+            };
             deps.definitions(program);
             roots.calls.extend(deps.calls);
             roots.values.extend(deps.values);
             roots.methods.extend(deps.methods);
-            traps.insert(node, (slice, deps.names));
+            locks.insert(
+                node,
+                BodyLock {
+                    trap,
+                    assertions,
+                    names: deps.names,
+                },
+            );
         };
         for f in &program.functions {
             functions.insert(f.name.as_str(), f);
-            if prior.function(&f.name)
+            let lock_traps = prior.function(&f.name)
                 && next.function(&f.name)
-                && next.direct.get(f.name.as_str()) <= prior.direct.get(f.name.as_str())
-            {
-                lock(
-                    TrapNode::Function(&f.name),
-                    &f.body,
-                    f.span,
-                    &sites[&f.name],
-                );
-            }
+                && next.direct.get(f.name.as_str()) <= prior.direct.get(f.name.as_str());
+            lock(
+                TrapNode::Function(&f.name),
+                &f.body,
+                f.span,
+                &sites[&f.name],
+                lock_traps,
+            );
         }
         for d in &program.drops {
             lock(
@@ -821,6 +868,7 @@ impl<'a> Baseline<'a> {
                 &d.body,
                 d.span,
                 &sites[&format!("drop {}", d.type_name)],
+                true,
             );
         }
         for f in &program.functions {
@@ -837,7 +885,7 @@ impl<'a> Baseline<'a> {
         Self {
             program,
             helpers: roots.reachable(program, &functions),
-            traps,
+            locks,
         }
     }
 }
@@ -875,6 +923,7 @@ struct Sites<'a> {
     declaration_span: Option<Span>,
     markers: BTreeMap<String, Vec<Span>>,
     loops: Vec<(Span, bool)>,
+    assertions: Vec<&'a Expr>,
     local_contracts: Vec<&'a Expr>,
     calls: Vec<&'a str>,
     values: Vec<&'a str>,
@@ -1245,6 +1294,9 @@ impl<'a> Sites<'a> {
                 args,
                 type_args,
             } => {
+                if callee == "assert" {
+                    self.assertions.push(e);
+                }
                 if !self.locals.contains(&callee.as_str()) {
                     if let Some((prefix, _)) = callee.split_once("::") {
                         self.names.insert(prefix);
@@ -1816,8 +1868,7 @@ impl<'a> TrapTargets<'a> {
         deps: &mut Sites<'a>,
     ) -> TrapProjection<'a> {
         let aliases = self.aliases(sites);
-        let mut slice = trap_slice(body, false, deps, self, &aliases);
-        super::replay::strip_loop_proofs(&mut slice);
+        let slice = lock_slice(body, false, deps, self, &aliases, None);
         let implicit = self
             .dependencies(sites)
             .filter(|node| {
@@ -1826,33 +1877,170 @@ impl<'a> TrapTargets<'a> {
             })
             .collect();
         TrapProjection {
-            body: if slice.is_empty() {
-                String::new()
-            } else {
-                block_source(&slice, span)
-            },
+            body: projection_source(slice, span),
             implicit,
+        }
+    }
+
+    fn assertion_projections(
+        &self,
+        body: &'a [Stmt],
+        span: Span,
+        sites: &Sites<'a>,
+        deps: &mut Sites<'a>,
+    ) -> BTreeMap<String, usize> {
+        let mut projections = BTreeMap::new();
+        if sites.assertions.is_empty() {
+            return projections;
+        }
+        let aliases = self.aliases(sites);
+        for &assertion in &sites.assertions {
+            let mut inputs = Sites::default();
+            let slice = lock_slice(body, false, &mut inputs, self, &aliases, Some(assertion));
+            *projections
+                .entry(projection_source(slice, span))
+                .or_default() += 1;
+            deps.names.extend(inputs.names);
+            deps.calls.extend(inputs.calls);
+            deps.values.extend(inputs.values);
+            deps.methods.extend(inputs.methods);
+        }
+        projections
+    }
+}
+
+fn projection_source(mut slice: Vec<Stmt>, span: Span) -> String {
+    if slice.is_empty() {
+        return String::new();
+    }
+    super::replay::strip_loop_proofs(&mut slice);
+    normalize_guards(&mut slice);
+    block_source(&slice, span)
+}
+
+fn pure_operand(expr: &Expr) -> bool {
+    use ExprKind::*;
+    match &expr.kind {
+        Var(_) | Int(_) | SpecInt(_) | Bool(_) | Str(_) | Float(_) | Unit => true,
+        FieldAccess(base, _) => pure_operand(base),
+        _ => false,
+    }
+}
+
+fn normalize_comparison(expr: &mut Expr) {
+    use ast::BinOp::*;
+    match &mut expr.kind {
+        ExprKind::BinOp(op, a, b) => {
+            normalize_comparison(a);
+            normalize_comparison(b);
+            if matches!(op, Eq | Ne | Lt | Le | Gt | Ge)
+                && pure_operand(a)
+                && pure_operand(b)
+                && a.to_source() > b.to_source()
+            {
+                std::mem::swap(a, b);
+                *op = match *op {
+                    Lt => Gt,
+                    Le => Ge,
+                    Gt => Lt,
+                    Ge => Le,
+                    other => other,
+                };
+            }
+        }
+        ExprKind::UnOp(_, value) => normalize_comparison(value),
+        ExprKind::Call { callee, args, .. } if callee == "assert" => {
+            for arg in args {
+                normalize_comparison(arg);
+            }
+        }
+        ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            normalize_comparison(cond);
+            normalize_guards(then_body);
+            normalize_guards(else_body);
+        }
+        _ => {}
+    }
+}
+
+fn normalize_guards(body: &mut [Stmt]) {
+    use StmtKind::*;
+    for stmt in body {
+        match &mut stmt.kind {
+            If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                normalize_comparison(cond);
+                normalize_guards(then_body);
+                normalize_guards(else_body);
+            }
+            While {
+                cond,
+                test_prefix,
+                body,
+                ..
+            } => {
+                normalize_guards(test_prefix);
+                normalize_comparison(cond);
+                normalize_guards(body);
+            }
+            Match { scrutinee, arms }
+            | LetMatch {
+                scrutinee, arms, ..
+            } => {
+                normalize_comparison(scrutinee);
+                for arm in arms {
+                    normalize_guards(&mut arm.body);
+                }
+            }
+            Let { value, .. } | Assign { value, .. } | Return(value) | Expr(value) => {
+                normalize_comparison(value)
+            }
+            _ => {}
         }
     }
 }
 
-fn trap_slice<'a>(
+fn lock_slice<'a>(
     body: &'a [Stmt],
     later: bool,
     deps: &mut Sites<'a>,
     traps: &TrapTargets<'a>,
     aliases: &Aliases,
+    assertion: Option<&'a Expr>,
 ) -> Vec<Stmt> {
     use StmtKind::*;
+    let is_sink = |sites: &Sites<'a>| match assertion {
+        Some(target) => sites.assertions.iter().any(|&e| std::ptr::eq(e, target)),
+        None => traps.reached_by(sites, aliases),
+    };
     let mut kept = Vec::new();
     for stmt in body.iter().rev() {
+        if let (Some(target), Expr(e)) = (assertion, &stmt.kind) {
+            if !std::ptr::eq(e, target)
+                && matches!(&e.kind, ExprKind::Call { callee, .. } if callee == "assert")
+            {
+                continue;
+            }
+        }
         let reaches = later || !kept.is_empty();
         let mut exprs = Sites::default();
         exprs.binding(stmt);
+        if let GhostLet { value, .. } = &stmt.kind {
+            exprs.expr(value);
+        }
         word_cap::items::for_each_stmt_expr(stmt, &mut |e| exprs.expr(e));
-        let drop_return = !aliases.trapping_drops.is_empty() && matches!(stmt.kind, Return(_));
-        let trapping = drop_return || traps.reached_by(&exprs, aliases);
-        if trapping && (drop_return || !word_cap::items::child_blocks(stmt).is_empty()) {
+        let drop_return = assertion.is_none()
+            && !aliases.trapping_drops.is_empty()
+            && matches!(stmt.kind, Return(_));
+        let sink = drop_return || is_sink(&exprs);
+        if sink && (drop_return || !word_cap::items::child_blocks(stmt).is_empty()) {
             deps.body(std::slice::from_ref(stmt));
             kept.push(stmt.clone());
             continue;
@@ -1860,16 +2048,19 @@ fn trap_slice<'a>(
         let mutates = reaches && aliases.mutates(&exprs, &deps.names);
         let has_call = exprs.has_local_call || !exprs.calls.is_empty() || !exprs.methods.is_empty();
         let affects_later = mutates
-            || reaches && (exprs.may_exit || has_call && !exprs.names.is_disjoint(&deps.names));
+            || reaches
+                && (exprs.may_exit
+                    || assertion.is_some() && traps.reached_by(&exprs, aliases)
+                    || has_call && !exprs.names.is_disjoint(&deps.names));
         let kind = match &stmt.kind {
-            _ if trapping => stmt.kind.clone(),
+            _ if sink => stmt.kind.clone(),
             If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let then_body = trap_slice(then_body, reaches, deps, traps, aliases);
-                let else_body = trap_slice(else_body, reaches, deps, traps, aliases);
+                let then_body = lock_slice(then_body, reaches, deps, traps, aliases, assertion);
+                let else_body = lock_slice(else_body, reaches, deps, traps, aliases, assertion);
                 if then_body.is_empty() && else_body.is_empty() && !affects_later {
                     continue;
                 }
@@ -1883,7 +2074,7 @@ fn trap_slice<'a>(
                 let projected: Vec<_> = arms
                     .iter()
                     .map(|arm| ast::MatchArm {
-                        body: trap_slice(&arm.body, reaches, deps, traps, aliases),
+                        body: lock_slice(&arm.body, reaches, deps, traps, aliases, assertion),
                         ..arm.clone()
                     })
                     .collect();
@@ -1896,10 +2087,41 @@ fn trap_slice<'a>(
                     arms: projected,
                 }
             }
+            While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } if assertion.is_some() => {
+                if !reaches {
+                    let mut nested = Sites::default();
+                    nested.body(test_prefix);
+                    nested.body(body);
+                    if !is_sink(&nested) {
+                        continue;
+                    }
+                }
+                deps.names.extend(&exprs.names);
+                loop {
+                    let before = deps.names.len();
+                    let body = lock_slice(body, true, deps, traps, aliases, assertion);
+                    let test_prefix =
+                        lock_slice(test_prefix, true, deps, traps, aliases, assertion);
+                    if before == deps.names.len() {
+                        break While {
+                            test_prefix,
+                            cond: cond.clone(),
+                            invariants: Vec::new(),
+                            decreases: None,
+                            body,
+                        };
+                    }
+                }
+            }
             While { .. } | LetMatch { .. } => {
                 let mut nested = Sites::default();
                 nested.body(std::slice::from_ref(stmt));
-                if !reaches && !traps.reached_by(&nested, aliases) {
+                if !reaches && !is_sink(&nested) {
                     continue;
                 }
                 deps.body(std::slice::from_ref(stmt));
@@ -1910,12 +2132,16 @@ fn trap_slice<'a>(
                 span: stmt.span,
             }),
             Break | Continue if reaches => stmt.kind.clone(),
-            Let { name, .. } if reaches && deps.names.contains(name.as_str()) => stmt.kind.clone(),
+            Let { name, .. } | GhostLet { name, .. }
+                if reaches && deps.names.contains(name.as_str()) =>
+            {
+                stmt.kind.clone()
+            }
             PlaceAssign { .. } if reaches => stmt.kind.clone(),
             _ if affects_later => stmt.kind.clone(),
             _ => continue,
         };
-        if trapping || !matches!(kind, Return(_)) {
+        if sink || !matches!(kind, Return(_)) {
             let discarded = match &stmt.kind {
                 Return(e) | Expr(e) => Some(&e.kind),
                 Let { name, value, .. } | Assign { name, value }
@@ -1925,7 +2151,7 @@ fn trap_slice<'a>(
                 }
                 _ => None,
             };
-            match discarded.filter(|_| !affects_later) {
+            match discarded.filter(|_| assertion.is_none() && !affects_later) {
                 Some(ExprKind::Call { callee, args, .. })
                     if traps.function(callee) && !traps.passes_drop(&exprs, aliases) =>
                 {
@@ -1957,6 +2183,39 @@ fn trap_slice<'a>(
     }
     kept.reverse();
     kept
+}
+
+impl BodyLock<'_> {
+    fn check(
+        &self,
+        guard: &mut Guard,
+        name: &str,
+        body: &[Stmt],
+        span: Span,
+        sites: &Sites,
+        traps: &TrapTargets,
+    ) {
+        if let Some(previous) = &self.trap {
+            let current = traps.projection(body, span, sites, &mut Sites::default());
+            if *previous != current {
+                guard.reject(name, span, "changed reachability of `rt.trap`".into());
+            }
+        }
+        if !self.assertions.is_empty() {
+            let current = traps.assertion_projections(body, span, sites, &mut Sites::default());
+            if self
+                .assertions
+                .iter()
+                .any(|(key, count)| current.get(key) < Some(count))
+            {
+                guard.reject(
+                    name,
+                    span,
+                    "removed or changed a locked assertion or its reachability".into(),
+                );
+            }
+        }
+    }
 }
 
 fn check_bindings(
@@ -2006,22 +2265,22 @@ fn check_bindings(
             continue;
         };
         let mut refs = Sites::default();
-        if let Some((previous, names)) = baseline.traps.get(&TrapNode::Function(&f.name)) {
-            refs.names.extend(names);
-            let current = traps.projection(
+        let lock = baseline.locks.get(&TrapNode::Function(&f.name));
+        if let Some(lock) = lock {
+            refs.names.extend(&lock.names);
+            lock.check(
+                guard,
+                &f.name,
                 &next.body,
                 next.span,
                 &sites[&next.name],
-                &mut Sites::default(),
+                traps,
             );
-            if *previous != current {
-                guard.reject(
-                    &f.name,
-                    next.span,
-                    "changed reachability of `rt.trap`".into(),
-                );
-            }
-        } else if traps.function(&f.name) && !traps.direct.contains_key(f.name.as_str()) {
+        }
+        if lock.is_none_or(|l| l.trap.is_none())
+            && traps.function(&f.name)
+            && !traps.direct.contains_key(f.name.as_str())
+        {
             guard.reject(
                 &f.name,
                 next.span,
@@ -2059,12 +2318,9 @@ fn check_bindings(
         guard.effects(&key, next.span, &next.effects, |effect| {
             d.effects.contains(effect)
         });
-        let (previous, names) = &baseline.traps[&TrapNode::Drop(&d.type_name)];
-        let current = traps.projection(&next.body, next.span, &sites[&key], &mut Sites::default());
-        if *previous != current {
-            guard.reject(&key, next.span, "changed reachability of `rt.trap`".into());
-        }
-        for &name in names {
+        let lock = &baseline.locks[&TrapNode::Drop(&d.type_name)];
+        lock.check(guard, &key, &next.body, next.span, &sites[&key], traps);
+        for &name in &lock.names {
             if name != d.self_name && before.rebound(&after, name) {
                 guard.reject(&key, next.span, format!("rebound contract symbol `{name}`"));
             }
@@ -2089,16 +2345,16 @@ pub(crate) fn compare(
     old: &ast::Program,
     new: &ast::Program,
     file: &str,
-    allow_safe_effects: bool,
+    options: LockOptions,
     req: Option<&Request>,
 ) -> Vec<Diagnostic> {
     let old_sites = sites(old);
     let next_sites = sites(new);
     let traps = TrapTargets::new(new, &next_sites);
-    let baseline = Baseline::new(old, &old_sites, &traps);
+    let baseline = Baseline::new(old, &old_sites, &traps, options.asserts);
     let mut guard = Guard {
         file,
-        allow_safe_effects,
+        options,
         diagnostics: Vec::new(),
     };
     let old_imports: BTreeSet<_> = old.imports.iter().collect();

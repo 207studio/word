@@ -590,8 +590,7 @@ impl<'a> UnitCx<'_, 'a> {
                 continue;
             }
             if matches!(result, Err(ProveErr::Counterexample(_)))
-                || !defined
-                || self.inconsistent_entry(f, &st)
+                || defined && !unmodeled_result && self.inconsistent_entry(f, &st)
             {
                 self.emit_fn_diag(
                     f,
@@ -611,11 +610,12 @@ impl<'a> UnitCx<'_, 'a> {
                         inputs
                             .ssa_map
                             .iter()
+                            .filter(|(key, _)| !key.starts_with('$'))
                             .filter_map(|(key, name)| Some((key.clone(), *model.get(name)?)))
                             .collect(),
                     );
                 }
-            } else if unmodeled_result || matches!(result, Err(ProveErr::Unknown(_))) {
+            } else if !defined || unmodeled_result || matches!(result, Err(ProveErr::Unknown(_))) {
                 self.emit_fn_diag(
                     f,
                     "W_EXTERN_ENS_UNKNOWN",
@@ -657,6 +657,23 @@ impl<'a> UnitCx<'_, 'a> {
             Some(value.as_ref())
         })?;
         let mut state = inputs.isolated();
+        if let ExprKind::BinOp(op @ (BinOp::Div | BinOp::Mod | BinOp::Mul), l, r) = &rhs.kind {
+            let ty = self.contract_op_ty(*op, l, r, inputs, &HashMap::new())?;
+            for model in crate::concrete::inputs(f, &inputs.path_conds, &Default::default()) {
+                let Some(entry) = self.confirm_entry(f, inputs, &Formula::False, &model) else {
+                    continue;
+                };
+                let operand = |e: &Expr| match &e.kind {
+                    ExprKind::Var(name) => entry.get(name).copied(),
+                    _ => e.pattern_integer(),
+                };
+                if let (Some(a), Some(b)) = (operand(l), operand(r)) {
+                    if crate::confirm::apply(*op, a, b, &ty).is_none() {
+                        return Some(Err(ProveErr::Counterexample(entry)));
+                    }
+                }
+            }
+        }
         let value = self.contract_measure_on(rhs, &mut state, &HashMap::new())?;
         let mut goals = vec![
             Formula::ge(value.clone(), LinExpr::constant(lo)),

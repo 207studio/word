@@ -101,7 +101,9 @@ pub(crate) fn in_source_terms(text: String, captures: &BTreeMap<String, String>)
 
 pub(crate) fn in_source_witness(witness: BTreeMap<String, i128>) -> BTreeMap<String, i128> {
     let mut values = witness;
-    values.retain(|name, _| !name.starts_with(RESERVED) && !name.contains(PAYLOAD));
+    values.retain(|name, _| {
+        !name.starts_with('$') && !name.starts_with(RESERVED) && !name.contains(PAYLOAD)
+    });
     let visible = |name: &str| {
         !name.contains('#')
             && !name.ends_with(".buf.cap")

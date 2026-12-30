@@ -321,6 +321,9 @@ fn check_std_input(
         .with_unverified(&unverified)
         .with_check_origins(&results)
         .with_crate_checks(results.iter().map(|r| r.runtime_checks).sum());
+    let trust = results
+        .iter()
+        .fold(trust, |t, r| t.with_warnings(&r.warnings));
     let rejected = |diagnostics| Failure::Rejected {
         trust: Box::new(trust.clone().with_proof(&proof, 0)),
         diagnostics,

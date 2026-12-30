@@ -242,7 +242,7 @@ pub fn run_parallel_op(
             &base,
             program,
             path,
-            false,
+            Default::default(),
             Some(&request(input, target, std_dir)),
         )
         .into_iter()
@@ -257,7 +257,7 @@ pub fn run_parallel_op(
         let mut weakened = weakenings(program, path, path);
         for name in &all_fns {
             let rejected = weakened.remove(name);
-            if rejected || hashes.get(name) != base_c.get(name) {
+            if rejected || base_c.contains_key(name) && hashes.get(name) != base_c.get(name) {
                 contracts.record(agent, name, rejected);
             }
         }
@@ -321,11 +321,14 @@ pub fn run_parallel_op(
     let mut hits = 0;
     let mut fresh = 0;
     let mut merged_trust = None;
+    let mut input_trust = Trust::default();
+    let mut input_unverified = BTreeSet::new();
     if let Some(out_file) = merge_out {
         if !allow_contract_weakening && !contracts.weakened.is_empty() {
             if agent_fmt {
                 println!(
-                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", "warnings": [], {contract_fields}}}"#
+                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", {}, {contract_fields}}}"#,
+                    Trust::default().report_fields(&[])
                 );
             } else {
                 eprintln!("[E_SPEC_WEAKENED] merge would weaken contracts. Use --allow-contract-weakening to permit this change | {contract_fields}");
@@ -339,7 +342,8 @@ pub fn run_parallel_op(
             );
             if agent_fmt {
                 println!(
-                    "{{\"ok\": false, \"status\": \"conflict\", \"warnings\": [], \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": {}, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, {contract_fields}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the same symbol before merging\"}}",
+                    "{{\"ok\": false, \"status\": \"conflict\", {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": {}, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, {contract_fields}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the same symbol before merging\"}}",
+                    Trust::default().report_fields(&[]),
                     json_str(out_file),
                     json_str(&msg),
                     json_str_array(conflicts.iter().map(String::as_str)),
@@ -364,9 +368,18 @@ pub fn run_parallel_op(
                     let req = request(path, target, std_dir);
                     let result =
                         crate::check_single(single::verify(&req), agent_fmt, &req.proof, path);
+                    if merge_out.is_none() {
+                        input_trust = input_trust.union(result.trust);
+                        input_unverified.extend(result.unverified);
+                    }
                     hits += result.report.cached_hits;
                     fresh += result.report.fresh_queries;
                 }
+            } else if merge_out.is_none() && agent_fmt {
+                let (program, sources) = crate::load_program_with_imports(path)
+                    .unwrap_or_else(|e| handle_load_error(e, agent_fmt));
+                input_trust =
+                    input_trust.union(Trust::of_program(&program).with_calls(&program, &sources));
             } else {
                 load::declarations(path, target, std_dir)
                     .unwrap_or_else(|e| handle_load_error(e, agent_fmt));
@@ -431,7 +444,7 @@ pub fn run_parallel_op(
             ""
         };
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, {code}\"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}{}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, {code}\"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}, {}}}",
             ok,
             json_str(status),
             mergeable,
@@ -440,7 +453,7 @@ pub fn run_parallel_op(
             json_str_array(b_changed.iter().map(String::as_str)),
             json_str_array(conflicts.iter().map(String::as_str)),
             elapsed_us,
-            merged_trust.map(|(t, unverified)| format!(", {}", t.report_fields(&unverified))).unwrap_or_else(|| r#", "warnings": []"#.to_owned())
+            merged_trust.map(|(t, unverified)| t.report_fields(&unverified)).unwrap_or_else(|| input_trust.report_fields(&input_unverified.into_iter().collect::<Vec<_>>()))
         );
     } else {
         if status == "contract_weakened" {
@@ -729,7 +742,8 @@ pub fn run_ws_parallel_merge(
         );
         if agent_fmt {
             println!(
-                "{{\"ok\": false, \"status\": \"conflict\", \"warnings\": [], \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                "{{\"ok\": false, \"status\": \"conflict\", {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                Trust::default().report_fields(&[]),
                 json_str(&msg),
                 json_str_array(conflicts.iter().map(String::as_str)),
             );
@@ -830,7 +844,8 @@ impl MergeFailure {
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
-                        r#"{{"ok": false, "status": "merge_verify_failed", "warnings": [], "output_dir": {}, "diagnostics": [{}]}}"#,
+                        r#"{{"ok": false, "status": "merge_verify_failed", {}, "output_dir": {}, "diagnostics": [{}]}}"#,
+                        Trust::default().report_fields(&[]),
                         json_str(&out),
                         diags.join(", "),
                     );

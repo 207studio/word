@@ -1312,19 +1312,45 @@ pub opaque struct Rng {
     state: u64
 }
 
+fn rng_advance(state: u64) -> u64 {
+    let gamma: u64 = 11400714819323198485;
+    ret wrapping_add(state, gamma);
+}
+
 pub fn rng_new(seed: u64) -> Rng {
-    ret Rng { state: seed };
+    ret Rng { state: rng_advance(seed) };
 }
 
 pub fn rng_next_u64(inout rng: Rng) -> u64 {
-    let gamma: u64 = 11400714819323198485;
-    rng.state = wrapping_add(rng.state, gamma);
-    ret mix_u64(rng.state);
+    let value = mix_u64(rng.state);
+    rng.state = rng_advance(rng.state);
+    ret value;
 }
 
 impl Rng {
     pub fn next_u64(inout self) -> u64 {
         ret rng_next_u64(self);
+    }
+
+    pub fn next_bounded(inout self, bound: u64) -> u64
+        req bound > 0
+        ens ret < bound
+    {
+        let zero: u64 = 0;
+        let threshold = wrapping_sub(zero, bound) % bound;
+        let value = self.next_u64();
+        let remaining = threshold;
+        while value < threshold && remaining > 0
+            dec remaining
+        {
+            value = self.next_u64();
+            remaining = remaining - 1;
+        }
+        ret value % bound;
+    }
+
+    pub fn next_bool(inout self) -> bool {
+        ret self.next_u64() >> 63 != 0;
     }
 }
 

@@ -297,6 +297,12 @@ impl<'a> UnitCx<'_, 'a> {
         self.havoc_written_arrays(call, st, &mut ens_subst, cell);
 
         let writebacks = self.projected_outputs(call, st, &mut ens_subst);
+        if sig.ensures.is_empty()
+            && sig.ret_refinement.is_none()
+            && (sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
+        {
+            st.terms.borrow_mut().set_havocking(false);
+        }
         let (ret, rr_subst) = self.bind_call_result(call, st, &mut ens_subst);
 
         st.terms.borrow_mut().set_havocking(false);

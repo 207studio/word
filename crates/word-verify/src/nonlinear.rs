@@ -1007,7 +1007,7 @@ impl<'a> UnitCx<'_, 'a> {
         st.op_terms.len() > before
     }
 
-    fn materialise<T>(
+    pub(crate) fn materialise<T>(
         &self,
         st: &mut VerifyState,
         mut view: Option<&mut VerifyState>,

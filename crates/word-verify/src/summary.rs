@@ -6,29 +6,69 @@ use word_ast::ast::*;
 
 pub(crate) type PayloadBounds = BTreeMap<i64, (i128, i128)>;
 
-pub(crate) fn returned_expression(f: &FnDecl) -> Option<&Expr> {
+pub(crate) fn returned_expression(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
     if !f.ensures.is_empty() {
         return None;
     }
     pure_return(f)
 }
 
-pub(crate) fn pure_return(f: &FnDecl) -> Option<&Expr> {
-    let [Stmt {
-        kind: StmtKind::Return(expr),
-        ..
-    }] = f.body.as_slice()
-    else {
-        return None;
-    };
-    (!f.is_lemma
-        && !f.is_extern_c
-        && f.effects.is_empty()
-        && f.ret_ownership == Ownership::Copy
-        && f.params
+pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
+    use std::borrow::Cow;
+    if f.is_lemma
+        || f.is_extern_c
+        || !f.effects.is_empty()
+        || f.ret_ownership != Ownership::Copy
+        || f.params
             .iter()
-            .all(|p| matches!(p.ownership, Ownership::Copy | Ownership::View)))
-    .then_some(expr)
+            .any(|p| !matches!(p.ownership, Ownership::Copy | Ownership::View))
+    {
+        return None;
+    }
+    let (tail, prefix) = f.body.split_last()?;
+    let (scrutinee, arms, span) = match (&tail.kind, prefix) {
+        (StmtKind::Return(expr), []) => return Some(Cow::Borrowed(expr)),
+        (StmtKind::Match { scrutinee, arms }, []) => (scrutinee, arms, tail.span),
+        (
+            StmtKind::Return(expr),
+            [Stmt {
+                kind:
+                    StmtKind::LetMatch {
+                        name,
+                        ownership: Ownership::Copy,
+                        refinement: None,
+                        scrutinee,
+                        arms,
+                        ..
+                    },
+                span,
+            }],
+        ) if *span == expr.span && matches!(&expr.kind, ExprKind::Var(v) if v == name) => {
+            (scrutinee, arms, *span)
+        }
+        _ => return None,
+    };
+    let mut arms = arms.clone();
+    for arm in &mut arms {
+        let [stmt] = arm.body.as_mut_slice() else {
+            return None;
+        };
+        if arm.inout {
+            return None;
+        }
+        match (&stmt.kind, prefix.is_empty()) {
+            (StmtKind::Return(e), true) => stmt.kind = StmtKind::Expr(e.clone()),
+            (StmtKind::Expr(_), false) => {}
+            _ => return None,
+        }
+    }
+    Some(Cow::Owned(Expr {
+        kind: ExprKind::MatchExpr {
+            scrutinee: Box::new(scrutinee.clone()),
+            arms,
+        },
+        span,
+    }))
 }
 
 fn fixed_range(refinement: Option<&Expr>) -> Option<(i128, i128)> {

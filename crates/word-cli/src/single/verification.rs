@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use crate::trust::RootLocations;
 use word_hash::{record, DomainHasher, DOMAIN_PROOF};
 use word_pkg::resolve::{selected_sources, single_file_graph};
 use word_pkg::WorkspaceGraph;
@@ -19,7 +20,7 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_7");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_8");
     hash.write_str(&graph.target);
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
@@ -37,19 +38,27 @@ fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
     Some(hash)
 }
 
-fn add_source(
+fn add_dependency(
     hash: &mut DomainHasher,
     spec: &word_pkg::CrateSpec,
     path: &Path,
     text: &str,
 ) -> Option<()> {
     hash.write_str(&spec.name);
-    if spec.name != "root" {
-        dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
-        hash.write_str(text);
-        return Some(());
-    }
-    let (_, ranges) = word_parse::lexer::tokenize_with_ranges(text, 0).ok()?;
+    dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
+    hash.write_str(text);
+    Some(())
+}
+
+fn add_root(
+    mut hash: DomainHasher,
+    id: u32,
+    path: &Path,
+    text: &str,
+) -> Option<(String, RootLocations)> {
+    hash.write_str("root");
+    hash.write_u64(id.into());
+    let (tokens, ranges) = word_parse::lexer::tokenize_with_ranges(text, id).ok()?;
     hash.write_u64(ranges.len() as u64);
     let mut previous = "";
     let mut end = 0;
@@ -62,14 +71,12 @@ fn add_source(
         previous = token;
         end = range.end;
     }
-    Some(())
-}
-
-fn location_digest(path: &Path, text: &str) -> [u8; 32] {
-    let file = path.to_string_lossy();
-    word_hash::sha256_bytes(
-        format!("{}\0{}", crate::json::relative_file(&file), text.trim_end()).as_bytes(),
-    )
+    let locations = RootLocations {
+        id,
+        file: crate::json::relative_file(&path.to_string_lossy()).to_owned(),
+        tokens: tokens.into_iter().map(|token| token.span).collect(),
+    };
+    Some((hash.finish_hex(), locations))
 }
 
 fn lookup(req: &Request, start: Instant) -> Option<Verification> {
@@ -91,6 +98,10 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
         return None;
     }
     let (app, deps) = graph.topo_order.split_last()?;
+    if app != "root" {
+        return None;
+    }
+    let id = u32::try_from(paths.len()).ok()?;
     let mut paths = paths.into_iter().peekable();
     for name in deps {
         let spec = &graph.crates[name];
@@ -98,7 +109,7 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
             if path.canonicalize().ok()? == canonical {
                 return None;
             }
-            add_source(
+            add_dependency(
                 &mut hash,
                 spec,
                 &path,
@@ -109,13 +120,9 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     if paths.next().is_some() {
         return None;
     }
-    add_source(&mut hash, &graph.crates[app], &main, &text)?;
+    let (key, locations) = add_root(hash, id, &main, &text)?;
     let parse_us = start.elapsed().as_micros();
-    let (report, trust) = read_summary(
-        &cache_root(true)?,
-        &hash.finish_hex(),
-        &location_digest(&main, &text),
-    )?;
+    let (report, trust) = read_summary(&cache_root(true)?, &key, &locations)?;
     Some(Verification {
         report,
         unverified: Vec::new(),
@@ -134,15 +141,11 @@ pub(super) fn resolved_summary(
     read_summary(dir, &key, &source)
 }
 
-fn read_summary(dir: &Path, key: &str, digest: &[u8; 32]) -> Option<(Stats, Trust)> {
+fn read_summary(dir: &Path, key: &str, locations: &RootLocations) -> Option<(Stats, Trust)> {
     let record = record::read(dir, DOMAIN_PROOF, key, b"verify")?;
     let [proven_obligations, eliminated_bounds_checks, eliminated_div_checks] = record.counts;
     let (count, payload) = record.payload.split_first_chunk::<4>()?;
-    let (source, flags) = payload.split_first_chunk::<32>()?;
-    let trust = Trust::decode_strict(flags)?;
-    if trust.has_source_locations() && source != digest {
-        return None;
-    }
+    let trust = Trust::decode_strict(payload, locations)?;
     let total_functions = u32::from_le_bytes(*count) as usize;
     Some((
         Stats {
@@ -157,11 +160,15 @@ fn read_summary(dir: &Path, key: &str, digest: &[u8; 32]) -> Option<(Stats, Trus
     ))
 }
 
-fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, [u8; 32])> {
+fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, RootLocations)> {
     let mut hash = graph_inputs(&ws.graph)?;
-    for name in &ws.graph.topo_order {
+    let (root, deps) = ws.graph.topo_order.split_last()?;
+    if root != "root" {
+        return None;
+    }
+    for name in deps {
         for (id, path) in &ws.crates[name].source_files {
-            add_source(
+            add_dependency(
                 &mut hash,
                 &ws.graph.crates[name],
                 path,
@@ -173,11 +180,11 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, [u8; 32])> 
         return None;
     };
     let text = ws.source_map.snapshot(*id)?.text();
-    Some((hash.finish_hex(), location_digest(path, text)))
+    add_root(hash, *id, path, text)
 }
 
 impl Verification {
-    fn save(&self, key: &str, source: [u8; 32]) -> Option<()> {
+    fn save(&self, key: &str, locations: RootLocations) -> Option<()> {
         let report = &self.report;
         if !self.unverified.is_empty() || report.hir_fallbacks != 0 {
             return None;
@@ -186,8 +193,7 @@ impl Verification {
             .ok()?
             .to_le_bytes()
             .to_vec();
-        payload.extend(source);
-        payload.extend(self.trust.encode_strict()?);
+        payload.extend(self.trust.encode_strict(&locations)?);
         let counts = [
             report.proven_obligations,
             report.eliminated_bounds_checks,

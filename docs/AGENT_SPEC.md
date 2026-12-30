@@ -1,6 +1,6 @@
 # WORD agent reference
 
-See the [standard library and syntax cheatsheet](STD_CHEATSHEET.md) for signatures and runnable examples.
+Use the [cheatsheet](STD_CHEATSHEET.md) for examples and [docs/STD_API.md](STD_API.md) for all public std signatures.
 
 ## 1. CLI edit–verify–fix loop
 
@@ -28,10 +28,12 @@ Save the baseline. Verify each repair with the same target and imports. Require 
   It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
+On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*` bodies against edits or removal.
+`--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
+In strict CI, use `--deny-warnings` to reject warnings including `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
 `wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing a file.
-`wordc parallel-merge base.word a.word b.word -o out.word` verifies the merged program before writing it.
-Both commands accept `--std=DIR` or `WORD_STD`.
+`wordc parallel-merge base.word a.word b.word -o out.word` verifies the merged program before writing it. Both accept `--std=DIR` or `WORD_STD`.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
@@ -44,7 +46,7 @@ Both commands accept `--std=DIR` or `WORD_STD`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
-- Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Use `move` to capture by value.
+- Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`.
   `F: Fn(i64{0..=100}) -> i64{0..=1005}` bounds callback inputs and results. Put `eff` on the bound or function.
 - `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
@@ -70,6 +72,12 @@ Both commands accept `--std=DIR` or `WORD_STD`.
 
 ## 3. Ownership and borrowing
 
+| Closure capture | Behavior |
+| --- | --- |
+| Scalars and fixed-size arrays | Snapshot by value at closure creation, even without `move`. |
+| `view` references | Stay read-only. |
+| `move` with owned `Vec`, `String` or `Box` | Transfers ownership into the closure. |
+
 - `own t: Ticket` takes ownership. Passing a non-Copy value consumes it. Scalars copy.
 - `view xs: [i64; 4]` shares read access. `inout n: i64` grants exclusive read/write access.
   Pass the place directly as in `drain(left)`. Local borrows use `let view a = xs;` or `let inout b = xs;`.
@@ -90,7 +98,9 @@ Both commands accept `--std=DIR` or `WORD_STD`.
   `inv` is a reserved keyword. Put it after the range or condition. Prove the invariant initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
-- Use pure single-expression helpers or proof-only `ghost fn valid(x: i64) -> bool { ret x >= 0; }`.
+- Contracts unfold pure single-return helpers, including `ret match`. For multiple statements or loops, supply `ens` or a proof-only `ghost fn`.
+- `ens match ret` supports scalar matches and enum patterns, including variants with multiple fields.
+- A nonlinear `extern "C"` postcondition (`ens`) triggers `W_EXTERN_ENS_UNKNOWN` if realizability is undecided.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
   including floating-point NaNs. `assert(...);` introduces a proof obligation.
@@ -155,7 +165,7 @@ search = ["lib"]
 
 ## 8. Working verified examples
 
-Each block is a separate file. Each main returns 0 on success.
+Save each block separately. Success returns 0.
 
 **Bounded prefix sum**
 
@@ -165,9 +175,7 @@ fn sum(view xs: [i64; 4], n: i64{0..=4}) -> i64
     ens 0 <= ret && ret <= 40
 {
     let total = 0;
-    for i in 0..n inv 0 <= total && total <= i * 10 {
-        total += xs[i];
-    }
+    for i in 0..n inv 0 <= total && total <= i * 10 { total += xs[i]; }
     ret total;
 }
 fn main() -> i64 {
@@ -180,14 +188,9 @@ fn main() -> i64 {
 **Countdown with entry-state postcondition**
 
 ```word
-fn drain(inout n: i64) -> i64
-    req n >= 0
-    ens n == 0 && ret == old(n)
-{
+fn drain(inout n: i64) -> i64 req n >= 0 ens n == 0 && ret == old(n) {
     let start = n;
-    while n > 0 inv n >= 0 dec n {
-        n -= 1;
-    }
+    while n > 0 inv n >= 0 dec n { n -= 1; }
     ret start;
 }
 fn main() -> i64 {
@@ -203,10 +206,7 @@ fn main() -> i64 {
 ```word
 enum Reading { Value(i64), Missing }
 fn positive(r: Reading) -> i64 {
-    ret match r {
-        .Value(x) if x > 0 => x,
-        _ => 0
-    };
+    ret match r { .Value(x) if x > 0 => x, _ => 0 };
 }
 fn main() -> i64 {
     let expected = 7;

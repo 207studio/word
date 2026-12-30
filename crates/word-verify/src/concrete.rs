@@ -37,7 +37,9 @@ fn replay_type(e: &Expr, types: &BTreeMap<String, Type>) -> Option<Type> {
             _ => None,
         },
         ExprKind::Call { callee, args, .. } => {
-            crate::numeric::wrapping_op(callee)?;
+            if !matches!(callee.as_str(), "min" | "max") {
+                crate::numeric::wrapping_op(callee)?;
+            }
             let [a, b] = args.as_slice() else { return None };
             crate::numeric::wrapping_type((a, ty(a)?), (b, ty(b)?))
         }
@@ -88,8 +90,12 @@ fn eval_with(
         }
         ExprKind::Call { callee, args, .. } if builtin(callee) => {
             let [a, b] = args.as_slice() else { return None };
-            let op = crate::numeric::wrapping_op(callee)?;
-            crate::numeric::fixed_width(op, get(a)?, get(b)?, &replay_type(e, types)?)?
+            let ty = replay_type(e, types)?;
+            if let Some(op) = crate::numeric::wrapping_op(callee) {
+                crate::numeric::fixed_width(op, get(a)?, get(b)?, &ty)?
+            } else {
+                crate::numeric::fold_builtin(callee, get(a)?, get(b)?, &ty)?
+            }
         }
         ExprKind::Int(n) => i128::from(*n),
         ExprKind::Bool(b) => i128::from(*b),

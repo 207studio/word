@@ -70,6 +70,29 @@ impl Dependencies {
         Some((key, Self::new(ws, &closure)?))
     }
 
+    fn workspace(ws: &ResolvedWorkspace, name: &str, target: &str) -> Option<(String, Self)> {
+        let closure = ws.graph.transitive_closure(name).ok()?;
+        let mut scope = DomainHasher::new("WORD_WORKSPACE_CRATE_1");
+        scope.write_str(target);
+        scope.write_str(name);
+        for dep in &closure {
+            let spec = &ws.graph.crates[dep];
+            if spec.pal.is_some() {
+                return None;
+            }
+            scope.write_str(&spec.ident);
+            scope.write_bool(spec.entry.is_some());
+            if let Some(entry) = &spec.entry {
+                hash_path(&mut scope, entry);
+            }
+        }
+        for (owner, hash) in ws::proof_context(ws, name, target).ok()? {
+            scope.write_str(&owner);
+            scope.write_str(&hash);
+        }
+        Some((scope.finish_hex(), Self::new(ws, &closure)?))
+    }
+
     fn key(&self, library: &str, options: &ProofOptions) -> Option<String> {
         Some(record::digest(
             "WORD_STD_SCOPE_3",
@@ -191,7 +214,7 @@ impl Dependencies {
 
     fn encode(result: &CrateVerifyResult, used_z3: bool) -> Option<Vec<u8>> {
         let mut payload = vec![if used_z3 { b'1' } else { b'0' }, 0];
-        if !result.diagnostics.is_empty() {
+        if !result.diagnostics.is_empty() || !result.warnings.is_empty() {
             return None;
         }
         for n in [
@@ -367,28 +390,22 @@ pub(crate) fn verify_selected(
         return check(selected);
     };
     let proof = &scheduler.proof;
-    let strict = ProofOptions::default();
     let mut cached = BTreeMap::new();
     let mut missing = Vec::new();
     let mut pending = BTreeMap::new();
     for name in selected {
-        let Some((library, summary)) = cache
-            .is_library(name)
-            .then(|| Dependencies::library(ws, name, target))
-            .flatten()
-        else {
+        let entry = if cache.excluded(name) {
+            None
+        } else if cache.is_library(name) {
+            Dependencies::library(ws, name, target)
+        } else {
+            Dependencies::workspace(ws, name, target)
+        };
+        let Some((library, summary)) = entry else {
             missing.push(name.clone());
             continue;
         };
-        let hit = summary
-            .load(ws, name, &library, cache, &strict)
-            .or_else(|| {
-                if proof.is_default() {
-                    None
-                } else {
-                    summary.load(ws, name, &library, cache, proof)
-                }
-            });
+        let hit = summary.load(ws, name, &library, cache, proof);
         if let Some(result) = hit {
             cached.insert(name.clone(), result);
         } else {

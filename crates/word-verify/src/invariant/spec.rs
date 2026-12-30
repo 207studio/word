@@ -122,7 +122,11 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                         Ownership::Own if inline => true,
                         Ownership::Copy if sig.is_ghost && matches!(p.ty, Type::Array(..)) => false,
                         Ownership::Copy
-                            if inline && matches!(p.ty, Type::Struct(_) | Type::Generic { .. }) =>
+                            if inline
+                                && matches!(
+                                    p.ty,
+                                    Type::Struct(_) | Type::Enum(_) | Type::Generic { .. }
+                                ) =>
                         {
                             self.cx.drop_info.is_move_only(&p.ty)
                         }
@@ -154,8 +158,12 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 self.cx.prove(&st.path_conds, &goal).ok()?;
             }
         }
+        let returned;
         let body = if let Some(body) = contract {
             body
+        } else if inline && !sig.is_ghost {
+            returned = crate::summary::pure_return(&sig)?;
+            returned.as_ref()
         } else if inline {
             let (tail, lets) = sig.body.split_last()?;
             for stmt in lets {
@@ -274,6 +282,42 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                     ConstVal::Bool(b) => ExprKind::Bool(b),
                     ConstVal::Float(_) => return None,
                 }
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                let scrutinee = Box::new(self.expr(scrutinee, owner, scope, depth)?);
+                let mut arms = arms.clone();
+                for arm in &mut arms {
+                    let [Stmt {
+                        kind: StmtKind::Expr(body),
+                        ..
+                    }] = arm.body.as_mut_slice()
+                    else {
+                        return None;
+                    };
+                    if arm.inout {
+                        return None;
+                    }
+                    if let Some(binding) = arm.binding.as_mut() {
+                        let outer = scope?;
+                        let fresh = format!("$match_bound_{}", self.remaining);
+                        let mut nested = Bindings {
+                            sig: outer.sig,
+                            values: outer.values.clone(),
+                        };
+                        nested.values.insert(
+                            binding,
+                            Expr {
+                                kind: ExprKind::Var(fresh.clone()),
+                                span: e.span,
+                            },
+                        );
+                        *body = self.expr(body, owner, Some(&nested), depth)?;
+                        *binding = fresh;
+                    } else {
+                        *body = self.expr(body, owner, scope, depth)?;
+                    }
+                }
+                ExprKind::MatchExpr { scrutinee, arms }
             }
             ExprKind::FieldAccess(base, field) => {
                 let base = self.expr(base, owner, scope, depth)?;

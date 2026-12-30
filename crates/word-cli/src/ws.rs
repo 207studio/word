@@ -172,6 +172,40 @@ pub struct WorkspaceVerifySummary {
 }
 
 impl WorkspaceVerifySummary {
+    fn verify_binaries(
+        &mut self,
+        ws: &ResolvedWorkspace,
+        target: &str,
+        scheduler: &Scheduler,
+        use_cache: bool,
+        filter: Option<&str>,
+    ) -> Result<Option<TrapSites>, PkgError> {
+        let start = Instant::now();
+        let requested = filter.and_then(|name| ws.graph.resolve_crate_name(name));
+        let mut sites = Vec::new();
+        for result in &mut self.results {
+            let name = &result.crate_name;
+            if requested.is_some_and(|bin| bin != name) {
+                continue;
+            }
+            if ws.crates[name].kind != CrateKind::Bin {
+                sites.push(None);
+                continue;
+            }
+            let kind = ArtifactKind::build(target, false);
+            match linked_target_program(ws, name, target, kind, scheduler, use_cache) {
+                Ok((unit, stats)) => {
+                    result.fresh_queries += stats.fresh_queries;
+                    sites.push(TrapSites::for_unit(&unit));
+                }
+                Err(LinkError::Rejected(diagnostics)) => result.diagnostics.extend(diagnostics),
+                Err(LinkError::Pkg(e)) => return Err(e),
+            }
+        }
+        self.total_verify_us += start.elapsed().as_micros();
+        Ok(TrapSites::combine(sites.into_iter()))
+    }
+
     fn trust(&self, ws: &ResolvedWorkspace, std_used: Option<&str>) -> Trust {
         let mut trust = Trust::of_workspace(
             ws,
@@ -306,7 +340,7 @@ pub fn dispatch_ws(args: &[String]) {
 
 pub fn ws_usage() {
     eprintln!("WORD v{} Workspace Commands", env!("CARGO_PKG_VERSION"));
-    eprintln!("  wordc ws verify         [dir] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws verify         [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]");
     eprintln!("    Strictly verify a library workspace under <std_root>/crates and write proofs to <std_root>/.wordcache.");
     eprintln!(
@@ -536,17 +570,7 @@ fn verify_single_crate(
     policy.model_sources = ws.graph.model_sources.clone();
     policy.pal_constructors = load::pal_constructors(ws);
 
-    let mut proof_context = rc.dep_abi_hashes.clone();
-    for name in ws
-        .graph
-        .transitive_closure(cname)
-        .map_err(|e| e.to_string())?
-    {
-        if name != cname {
-            proof_context.insert(name.clone(), ws.crates[&name].crate_abi_hash.clone());
-        }
-    }
-    proof_context.extend(target_source_hashes(ws, cname, target));
+    let proof_context = proof_context(ws, cname, target)?;
 
     let templates = pipeline::generic_templates(&rc.resolved_program);
     let mut modular_verified = BTreeSet::new();
@@ -719,6 +743,25 @@ fn verification_io_error<T>(message: String) -> T {
     process::exit(4);
 }
 
+pub(crate) fn proof_context(
+    ws: &ResolvedWorkspace,
+    cname: &str,
+    target: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut context = ws.crates[cname].dep_abi_hashes.clone();
+    for name in ws
+        .graph
+        .transitive_closure(cname)
+        .map_err(|e| e.to_string())?
+    {
+        if name != cname {
+            context.insert(name.clone(), ws.crates[&name].crate_abi_hash.clone());
+        }
+    }
+    context.extend(target_source_hashes(ws, cname, target));
+    Ok(context)
+}
+
 fn target_source_hashes(
     ws: &ResolvedWorkspace,
     cname: &str,
@@ -748,6 +791,7 @@ pub(crate) struct ProofLayers {
     pub dir: Option<PathBuf>,
     source: Option<ProofSource>,
     eligible: BTreeSet<String>,
+    excluded: BTreeSet<String>,
 }
 
 impl ProofLayers {
@@ -777,6 +821,10 @@ impl ProofLayers {
         layers
     }
 
+    pub fn excluded(&self, name: &str) -> bool {
+        self.excluded.contains(name)
+    }
+
     pub fn is_library(&self, name: &str) -> bool {
         self.eligible.contains(name)
     }
@@ -784,6 +832,7 @@ impl ProofLayers {
     #[cfg(unix)]
     pub fn exclude(&mut self, name: &str) {
         self.eligible.remove(name);
+        self.excluded.insert(name.to_owned());
     }
 
     pub fn verify(
@@ -967,6 +1016,7 @@ fn cmd_ws_verify(args: &[String]) {
 
     let (args, std_dir) = take_std_flag(args);
     let args = args.as_slice();
+    let mut deny_warnings = false;
     let seed = args.iter().any(|arg| arg == "--seed-std-cache");
     let seed_usage = |message: &str| -> ! {
         emit_error(
@@ -1024,6 +1074,8 @@ fn cmd_ws_verify(args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if arg == "--deny-warnings" {
+            deny_warnings = true;
         } else if arg == "--seed-std-cache" {
             use_cache = false;
         } else if seed
@@ -1103,7 +1155,7 @@ fn cmd_ws_verify(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws verify`", arg),
-                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-cache, --seed-std-cache"),
+                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-cache, --deny-warnings, --seed-std-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -1118,7 +1170,7 @@ fn cmd_ws_verify(args: &[String]) {
                 None,
                 None,
                 &format!("unexpected positional argument '{}' for `ws verify`", arg),
-                Some("usage: wordc ws verify [dir] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-cache]"),
+                Some("usage: wordc ws verify [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-cache]"),
             );
             process::exit(2);
         }
@@ -1173,7 +1225,7 @@ fn cmd_ws_verify(args: &[String]) {
         seed_usage("--seed-std-cache requires a workspace containing only libraries under <std_root>/crates with local sources and dependencies");
     }
     let scheduler = Scheduler::new(jobs).with_proof(&proof);
-    let summary = verify_workspace_crates(
+    let mut summary = verify_workspace_crates(
         &ws,
         &selected,
         &target,
@@ -1181,7 +1233,28 @@ fn cmd_ws_verify(args: &[String]) {
         use_cache,
         std_used.as_deref(),
     );
-    if seed && summary.is_ok() {
+    release_verification(&mut ws);
+    let linked_sites = if summary.is_ok() {
+        summary
+            .verify_binaries(&ws, &target, &scheduler, use_cache, crate_filter.as_deref())
+            .unwrap_or_else(|error| {
+                emit_pkg_error(&error, agent_fmt);
+                process::exit(2);
+            })
+    } else {
+        None
+    };
+    let unverified = summary.unverified_generics();
+    let mut trust = summary
+        .trust(&ws, std_used.as_deref())
+        .with_unverified(&unverified)
+        .with_proof(
+            &proof,
+            summary.results.iter().map(|r| r.runtime_checks).sum(),
+        );
+    let denial = trust.warning_denial(deny_warnings, &unverified);
+    let ok = summary.is_ok() && denial.is_none();
+    if seed && ok {
         if let Err(error) = dependencies::seed(
             &ws.graph.root_dir,
             &ws,
@@ -1205,20 +1278,10 @@ fn cmd_ws_verify(args: &[String]) {
             process::exit(4);
         }
     }
-    release_verification(&mut ws);
-    let total_us = t0.elapsed().as_micros();
-    let ok = summary.is_ok();
-    let unverified = summary.unverified_generics();
-    let mut trust = summary
-        .trust(&ws, std_used.as_deref())
-        .with_unverified(&unverified)
-        .with_proof(
-            &proof,
-            summary.results.iter().map(|r| r.runtime_checks).sum(),
-        );
     if ok {
-        trust = trust.for_workspace(&ws, &selected, crate_filter.as_deref(), &target);
+        trust = trust.with_traps(linked_sites);
     }
+    let total_us = t0.elapsed().as_micros();
 
     if agent_fmt {
         let crates_json: Vec<String> = summary
@@ -1226,8 +1289,8 @@ fn cmd_ws_verify(args: &[String]) {
             .iter()
             .map(crate_verify_result_to_json)
             .collect();
-        let all_diags: Vec<String> =
-            diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
+        let mut all_diags = diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
+        all_diags.extend(denial.iter().map(crate::json::Issue::json));
         println!(
             "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
@@ -1276,7 +1339,15 @@ fn cmd_ws_verify(args: &[String]) {
             );
         }
     } else {
-        let total_errs: usize = summary.results.iter().map(|r| r.diagnostics.len()).sum();
+        let total_errs = summary
+            .results
+            .iter()
+            .map(|r| r.diagnostics.len())
+            .sum::<usize>()
+            + usize::from(denial.is_some());
+        if let Some(issue) = &denial {
+            issue.emit(false);
+        }
         eprintln!(
             "WS VERIFICATION FAILED [{}] ({} error(s), parse={}µs, verify={}µs):",
             target, total_errs, parse_us, summary.total_verify_us
@@ -2162,7 +2233,7 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{{}{}\"ok\": true, \"status\": \"built\", \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], {}}}",
+            "{{{}{}\"ok\": true, \"status\": \"built\", \"diagnostics\": [], \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             release,
@@ -3055,7 +3126,7 @@ fn cmd_ws_audit(args: &[String]) {
         let all_viols: Vec<String> = report.violations.iter().map(violation).collect();
 
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], {}}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], \"diagnostics\": [{}], {}}}",
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
@@ -3064,6 +3135,7 @@ fn cmd_ws_audit(args: &[String]) {
             if ok { "null".to_string() } else { json_str("E_CAP_BUDGET_EXCEEDED") },
             elapsed_us,
             crates_json.join(", "),
+            all_viols.join(", "),
             all_viols.join(", "),
             trust().report_fields(&[]),
         );

@@ -1,9 +1,8 @@
 # WORD standard library and syntax
 
+See [docs/STD_API.md](STD_API.md) for the generated catalog of all 425 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace.
-Both parallel commands accept the same std options. `wordc parallel-check base.word a.word b.word` checks for
-conflicts and contract weakening without writing. `wordc parallel-merge base.word a.word b.word -o out.word`
-verifies the combined program before writing `out.word`.
+Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`.
 Use hyphens in package names and underscores in WORD imports.
 
@@ -20,7 +19,6 @@ Add any other packages used directly, such as `"std-alloc"`, to the same `deps` 
 
 `wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`.
 Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
-See [AGENT_SPEC.md](AGENT_SPEC.md) for diagnostics, trust and the repair loop.
 
 ## Imports and signatures
 
@@ -78,28 +76,40 @@ Use `for x in vec { ... }` to visit each element. The loop borrows the vector. M
 For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
 
-### `use std_fs::*;` and `use std_os::*;`
+### Common calls by module
 
-| Module | Signature | Effects |
+Import each module with `use module_name::*;`. These fragments assume compatible return types for `?`.
+
+| Module | Example | Effects |
 | --- | --- | --- |
-| std_fs | `fn read_to_string(view path: Slice<u8>) -> Result<String, i64>` | fs, mem |
-| std_fs | `fn write_all(view path: Slice<u8>, view data: Slice<u8>) -> Result<i64, i64>` | fs |
-| std_os | `fn args() -> Vec<String>` | os, mem |
-| std_os | `fn env(view key: Slice<u8>) -> Option<String>` | os, mem |
-| std_os | `fn cwd() -> Result<String, i64>` | os, mem |
-| std_os | `fn exit(code: i64)` | os |
+| std_json | `let limits = default_limits(); let doc = parse("42", limits)?; let n = i64_value(doc, root(doc));` | mem |
+| std_net | `let socket = stream_connect(ipv4(127, 0, 0, 1), 8080)?; let sent = stream_write_all(socket, "hi")?;` | net, mem |
+| std_fs | `let s = read_to_string("in.txt")?; let written = write_all("out.txt", s.as_slice())?;` | fs, mem |
+| std_os | `let argv = args(); let home = env("HOME"); let dir = cwd()?;` Use `exit(code)` to terminate. | os, mem |
+| std_path | `let base = normalize("src", Flavor::Posix)?; let path = join(base, "lib.word")?;` | mem |
+| std_sync | `let counter = atomic_new(0); let n = atomic_load(counter);` | mem, sync |
+| std_scoped | Given an owned `Thread@Running` handle, `let (sender, slot) = completion::<i64>(); sender.send(42); let worker = slot.bind(handle); let result = worker.join();` | mem, sync, thread, diverge |
 
-Write text with `write_all("out.txt", s.as_slice())`. The slice conversion needs `mem`. Handle both result variants.
+For `Vec::map`, `Vec::retain` and `Vec::pop` with `mem`, use `let ys: Vec<i64> = xs.map(|x| x +% 1); ys.retain(|x| x > 0); let last = ys.pop();` (`Option<i64>`).
+Create a `std_core::Rng` with `let rng = rng_new(1);`. Advance it with `let bits = rng.next_u64();` (`Rng::next_u64`).
 
 Use native `wordc run app.word -- arg1 arg2` for real arguments, filesystem access, sockets or linked C calls.
 Everything after `--` goes to the program, including strings beginning with a dash.
 The pure interpreter (`wordc run --interp app.word`) supports console streams, environment and cwd.
 It supplies only a synthetic argv[0] and rejects unsupported OS operations such as opening files or sockets.
 
+### Collection & PRNG helpers (v3.9.0)
+
+- `Rng::next_bounded` requires a positive bound. Try `let roll = rng.next_bounded(6); let heads = rng.next_bool();` (`Rng::next_bool`).
+- For `Vec` membership (`contains*`), call `xs.contains(needle)` (when `T: Eq`), `xs.contains_i64(7)`, `ids.contains_u64(9)`, or `bytes.contains_u8(65)`.
+- `String::starts_with` and `String::ends_with` take byte slices, e.g. `s.starts_with("a") && s.ends_with("z")`.
+- `String::cmp` returns `Ordering` in `s.cmp(other)`. `String::index_of_byte` returns `Option<i64>` in `s.index_of_byte(65)`.
+- `HashMap::contains_key` aliases `contains`, e.g. `m.contains_key(k)`. `HashMap::contains_key_i64`, `HashMap::contains_key_u64` and `HashMap::contains_key_str` follow `contains_i64`, `contains_u64` and `contains_str`, e.g. `names.contains_key_str("key")`.
+
 ## Language and verification tips
 
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
-- Use `move |x: i64| { ret x +% offset; }` to capture by value. Scalars copy and owned non-Copy values move.
+- Scalars and fixed arrays snapshot even without `move`. Use `move` to transfer owned collections.
   Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
 - Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`.
   With `F: Fn(i64{0..=100}) -> i64{0..=1005}`, callers prove the input is in 0–100.
@@ -127,13 +137,9 @@ fn main() -> i64 {
 **Interface, implementation and generic bound**
 
 ```word
-iface Count {
-    fn count(view self) -> i64;
-}
+iface Count { fn count(view self) -> i64; }
 struct Batch { size: i64 }
-impl Count for Batch {
-    fn count(view self) -> i64 { ret self.size; }
-}
+impl Count for Batch { fn count(view self) -> i64 { ret self.size; } }
 fn size<T: Count>(view item: T) -> i64 { ret item.count(); }
 fn main() -> i64 {
     let b = Batch { size: 3 };
@@ -149,9 +155,7 @@ A normal unit return or `i64` zero passes. Implication `a ==> b` works in contra
 
 ```word
 ghost fn valid(x: i64) -> bool { ret x >= 0 && x < 100; }
-fn next(x: i64) -> i64 req valid(x) ens ret == x + 1 {
-    ret x + 1;
-}
+fn next(x: i64) -> i64 req valid(x) ens ret == x + 1 { ret x + 1; }
 fn test_next() -> i64 {
     if next(41) != 42 { ret 1; }
     ret 0;

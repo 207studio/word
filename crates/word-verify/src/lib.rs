@@ -53,6 +53,7 @@ mod numeric;
 mod old;
 mod options;
 mod permutation;
+mod proof_match;
 mod prove;
 mod quantified;
 pub(crate) use word_own as own;
@@ -102,7 +103,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "word-spec-v22";
+const RULES_VERSION: &str = "word-spec-v23";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -493,7 +494,14 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let captures = names::capture_names(self.program, crate_hint, fn_name);
         let in_source_terms = |text| in_source_terms(text, &captures);
-        let hint = in_source_terms(hint);
+        let mut hint = in_source_terms(hint);
+        if matches!(
+            code,
+            "E_INT_OVERFLOW" | "E_NARROW_OVERFLOW" | "E_CAST_RANGE"
+        ) && !hint.contains("+%")
+        {
+            hint.push_str(". Use `+%`/`-%`/`*%` for modular wrapping arithmetic");
+        }
         let destination = if code.starts_with("W_") {
             &mut self.warnings
         } else {
@@ -511,9 +519,18 @@ impl<'a> UnitCx<'_, 'a> {
             span: *span,
             message: in_source_terms(message),
             violated_contract: violated_contract.map(in_source_terms),
-            counterexample: counterexample.map(in_source_witness).filter(|w| {
-                !w.is_empty() || cause == DiagCause::RealCounterexample && code == "E_INT_OVERFLOW"
-            }),
+            counterexample: counterexample
+                .filter(|_| {
+                    matches!(
+                        cause,
+                        DiagCause::RealCounterexample | DiagCause::ContractCounterexample
+                    )
+                })
+                .map(in_source_witness)
+                .filter(|w| {
+                    !w.is_empty()
+                        || cause == DiagCause::RealCounterexample && code == "E_INT_OVERFLOW"
+                }),
             known: known.into_iter().map(in_source_terms).collect(),
             missing: missing.map(in_source_terms),
             repair_hint: hint.clone(),
@@ -777,5 +794,7 @@ mod tests_p4_int;
 mod tests_quantified;
 #[cfg(test)]
 mod tests_wave38;
+#[cfg(test)]
+mod tests_wave39;
 #[cfg(test)]
 mod tests_witness;
