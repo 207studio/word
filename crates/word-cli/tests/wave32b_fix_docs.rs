@@ -84,10 +84,15 @@ fn recursion_measure_cannot_hide_unproved_multiplication() {
     fs::write(&file, input).unwrap();
     let json = agent(&dir, &["fix", "input.word", "--no-cache"], 1);
     assert!(
-        json.contains("E_INT_OVERFLOW") && json.contains("unresolved"),
+        json.contains("E_INT_OVERFLOW")
+            && !json.contains("E_RECURSION_NON_TOTAL")
+            && json.contains(r#""status": "partial""#),
         "{json}"
     );
-    assert_eq!(fs::read_to_string(file).unwrap(), input);
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        input.replace("{ if", "dec n { if")
+    );
 }
 
 #[test]
