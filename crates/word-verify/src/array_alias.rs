@@ -38,6 +38,7 @@ struct Touch {
 
 #[derive(Default)]
 struct Scan<'s> {
+    slices: Vec<(&'s str, &'s str)>,
     touched: BTreeMap<&'s str, Touch>,
     rebound: BTreeSet<&'s str>,
     callees: BTreeSet<String>,
@@ -197,6 +198,22 @@ impl<'s> Scan<'s> {
 
     fn stmt(&mut self, s: &'s Stmt, stack: &mut Vec<Item<'s>>) {
         match &s.kind {
+            StmtKind::Let {
+                name,
+                value:
+                    Expr {
+                        kind: ExprKind::Call { callee, args, .. },
+                        ..
+                    },
+                ..
+            } if callee == "slice.from_array"
+                && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Var(_))) =>
+            {
+                if let ExprKind::Var(root) = &args[0].kind {
+                    self.slices.push((name, root));
+                }
+                stack.extend(args.iter().map(|arg| Item::Expr(arg, Mode::Read)));
+            }
             StmtKind::GhostLet { value, .. }
             | StmtKind::Let { value, .. }
             | StmtKind::Return(value)
@@ -400,6 +417,17 @@ impl<'a> UnitCx<'_, 'a> {
                     self.scan_call(f, table, e, &mut scan, &mut stack)
                 }
                 Item::Expr(e, mode) => scan.expr(e, mode, &mut stack),
+            }
+        }
+        for (slice, root) in std::mem::take(&mut scan.slices) {
+            let usage = scan.of(slice);
+            if usage.written
+                || usage.bare
+                || usage.copied
+                || usage.part
+                || scan.rebound.contains(slice)
+            {
+                scan.touch(root).bare = true;
             }
         }
         scan

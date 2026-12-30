@@ -351,9 +351,8 @@ pub fn ws_usage() {
     eprintln!("  wordc ws run            [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]");
     eprintln!("  wordc ws inspect        [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]");
     eprintln!("  wordc ws audit          [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
-    eprintln!(
-        "  wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]"
-    );
+    eprintln!("  {MERGE_USAGE}");
+    eprintln!("    Defaults to the host with fallback for unsupported crates. Use --target=all to check every supported target.");
     eprintln!("  Kit directories: --std=DIR (WORD_STD), --pal=DIR (WORD_PAL), --ui=DIR (WORD_UI)");
     eprintln!("  Targets: {}", target_list());
 }
@@ -430,28 +429,31 @@ pub fn print_std_root(std_used: Option<&str>) {
     }
 }
 
-fn validate_target_or_exit(target: &str, agent_fmt: bool) {
-    if !is_valid_target(target) {
-        emit_error(
-            agent_fmt,
-            "E_CLI_USAGE",
-            None,
-            None,
-            None,
-            None,
-            None,
-            &format!(
-                "unknown target '{}' (supported targets: {})",
-                target,
-                target_list()
-            ),
-            Some(&format!(
-                "pass `--target=<t>` where `<t>` is one of: {}",
-                target_list()
-            )),
-        );
-        process::exit(2);
-    }
+fn validate_target_or_exit(target: &str, agent_fmt: bool) -> &'static str {
+    TARGET_NAMES
+        .into_iter()
+        .find(|t| *t == target)
+        .unwrap_or_else(|| {
+            emit_error(
+                agent_fmt,
+                "E_CLI_USAGE",
+                None,
+                None,
+                None,
+                None,
+                None,
+                &format!(
+                    "unknown target '{}' (supported targets: {})",
+                    target,
+                    target_list()
+                ),
+                Some(&format!(
+                    "pass `--target=<t>` where `<t>` is one of: {}",
+                    target_list()
+                )),
+            );
+            process::exit(2);
+        })
 }
 
 pub(crate) fn collect_all_budgets(ws: &ResolvedWorkspace) -> BTreeMap<String, BTreeSet<String>> {
@@ -608,7 +610,11 @@ fn verify_single_crate(
                 .verify_modular_generics_with_crate_cache(&cache, use_cache);
             modular_queries = mod_report.fresh_queries;
             if !mod_report.diagnostics.is_empty() {
-                pipeline::order_diagnostics(&mut mod_report.diagnostics);
+                pipeline::order_diagnostics(
+                    &mut mod_report.diagnostics,
+                    &raw_resolved,
+                    &ws.source_map,
+                );
                 return Ok(CrateVerifyResult {
                     runtime_checks: 0,
                     crate_name: rc.name.clone(),
@@ -716,7 +722,7 @@ fn verify_single_crate(
         .collect();
     checked.extend(modular_verified.iter().cloned());
     instantiated.extend(modular_verified);
-    pipeline::order_diagnostics(&mut own_diags);
+    pipeline::order_diagnostics(&mut own_diags, &program, &ws.source_map);
     let result = CrateVerifyResult {
         runtime_checks: report.runtime_checks.len(),
         crate_name: rc.name.clone(),
@@ -829,7 +835,6 @@ impl ProofLayers {
         self.eligible.contains(name)
     }
 
-    #[cfg(unix)]
     pub fn exclude(&mut self, name: &str) {
         self.eligible.remove(name);
         self.excluded.insert(name.to_owned());
@@ -888,9 +893,7 @@ pub fn verify_workspace_crates(
     std_used: Option<&str>,
 ) -> WorkspaceVerifySummary {
     let layers = ProofLayers::new(ws, use_cache, std_used);
-    let proof = dependencies::with_libraries(ws, selected, target, &layers, &scheduler.proof);
-    layers
-        .verify(ws, selected, target, &scheduler.with_proof(&proof))
+    try_verify_workspace_crates(ws, selected, target, scheduler, &layers)
         .unwrap_or_else(verification_io_error)
 }
 
@@ -899,13 +902,10 @@ pub(crate) fn try_verify_workspace_crates(
     selected: &[String],
     target: &str,
     scheduler: &Scheduler,
-    cache_dir: Option<&Path>,
+    layers: &ProofLayers,
 ) -> Result<WorkspaceVerifySummary, String> {
-    let layers = ProofLayers {
-        dir: cache_dir.map(Path::to_owned),
-        ..ProofLayers::default()
-    };
-    verify_with_layers(ws, selected, target, scheduler, &layers)
+    let proof = dependencies::with_libraries(ws, selected, target, layers, &scheduler.proof);
+    layers.verify(ws, selected, target, &scheduler.with_proof(&proof))
 }
 
 pub(crate) fn verify_with_layers(
@@ -3240,7 +3240,15 @@ fn cmd_ws_audit(args: &[String]) {
     }
 }
 
+const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
+
 fn cmd_ws_parallel_merge(args: &[String]) {
+    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
+        ws_usage();
+        return;
+    }
+    let mut targets = None;
+    let mut use_cache = true;
     let agent_fmt_early = wants_agent_format(args, false);
     let mut positional: Vec<String> = Vec::new();
     let mut out_dir: Option<String> = None;
@@ -3290,6 +3298,25 @@ fn cmd_ws_parallel_merge(args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if arg == "--no-cache" {
+            use_cache = false;
+        } else if targets.is_none() && (arg == "--target" || arg.starts_with("--target=")) {
+            let raw = arg.strip_prefix("--target=").unwrap_or_else(|| {
+                i += 1;
+                args.get(i).map_or("", String::as_str)
+            });
+            let mut selected = Vec::new();
+            if raw == "all" {
+                selected.extend(TARGET_NAMES);
+            } else {
+                for name in raw.split(',').map(str::trim) {
+                    let target = validate_target_or_exit(name, agent_fmt_early);
+                    if !selected.contains(&target) {
+                        selected.push(target);
+                    }
+                }
+            }
+            targets = Some(selected);
         } else if let Some(o) = arg.strip_prefix("-o=") {
             out_dir = Some(o.to_string());
         } else if arg == "-o" {
@@ -3319,7 +3346,7 @@ fn cmd_ws_parallel_merge(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws parallel-merge`", arg),
-                Some("usage: wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent|human]"),
+                Some(MERGE_USAGE),
             );
             process::exit(2);
         } else {
@@ -3338,7 +3365,7 @@ fn cmd_ws_parallel_merge(args: &[String]) {
             None,
             None,
             "expected exactly 3 directory arguments: <base_dir> <a_dir> <b_dir>",
-            Some("usage: wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--format=agent]"),
+            Some(MERGE_USAGE),
         );
         process::exit(2);
     }
@@ -3367,6 +3394,10 @@ fn cmd_ws_parallel_merge(args: &[String]) {
         Path::new(&positional[2]),
         Path::new(&out_dir),
         agent_fmt,
-        std_dir.as_deref(),
+        merge::MergeOptions {
+            std_dir: std_dir.as_deref(),
+            targets: targets.as_deref(),
+            use_cache,
+        },
     );
 }

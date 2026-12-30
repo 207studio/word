@@ -52,7 +52,7 @@ impl Problem {
     }
 
     fn authorizes(&self, function: &str, effect: &str) -> bool {
-        self.code == "E_EFFECT_DENIED"
+        plan::effect_code(&self.code)
             && self.function == function
             && self.edits.iter().any(|edit| {
                 edit.applicability == Applicability::Certain && plan::effect(edit) == Some(effect)
@@ -311,6 +311,30 @@ impl Review {
         true
     }
 
+    pub fn propagates_effects(&self, old: &Self) -> bool {
+        let repairable = |p: &Problem| {
+            plan::effect_code(&p.code)
+                && p.edits
+                    .iter()
+                    .any(|e| e.applicability == Applicability::Certain && plan::effect(e).is_some())
+        };
+        self.exit == 1
+            && old.parsed()
+            && self.semantics == old.semantics
+            && self.preserves_declarations(old)
+            && self
+                .declarations
+                .iter()
+                .zip(&old.declarations)
+                .any(|(new, prev)| new.effects.len() > prev.effects.len())
+            && self
+                .unverified
+                .iter()
+                .all(|name| old.unverified.contains(name))
+            && old.problems.iter().all(repairable)
+            && self.problems.iter().all(repairable)
+    }
+
     pub fn reduces(&self, old: &Self, insertions: &[plan::Insertion]) -> bool {
         let previous: BTreeSet<_> = old.problems.iter().map(|p| p.key(insertions)).collect();
         let next: BTreeSet<_> = self.problems.iter().map(|p| p.key(&[])).collect();
@@ -361,7 +385,11 @@ fn workspace(
         &order,
         req.target,
         &crate::scheduler::Scheduler::new(req.jobs),
-        single::cache_root(req.use_cache).as_deref(),
+        &ws::ProofLayers::new(
+            &ws,
+            req.use_cache,
+            snapshot.std_root.as_deref().and_then(Path::to_str),
+        ),
     )
     .map_err(io::Error::other)?;
     let unverified = summary.unverified_generics();

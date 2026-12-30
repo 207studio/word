@@ -6,8 +6,8 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::{FnDecl, NodeKey};
 use word_hash::{
-    record, target_data_model, DependencyKind, DomainHasher, ProofBody, DOMAIN_PROOF,
-    SCHEMA_VERSION,
+    proof_name, proof_summary, record, target_data_model, DependencyKind, DomainHasher, ProofBody,
+    DOMAIN_PROOF, SCHEMA_VERSION,
 };
 use word_hir::{DefId, HirCallTarget, HirExprKind};
 
@@ -26,7 +26,7 @@ pub(crate) struct ProofGroup<'a> {
 
 #[derive(Default)]
 struct ProofReads {
-    summaries: BTreeMap<String, String>,
+    summaries: BTreeMap<(String, Option<String>), String>,
     spec_calls: BTreeSet<String>,
     projections: BTreeMap<DefId, Projection>,
 }
@@ -255,13 +255,13 @@ impl Frozen<'_> {
         env.finish_hex()
     }
 
-    fn summary(&self, key: &str, spec_calls: &BTreeSet<String>) -> String {
+    fn summary(&self, key: &str, spec_calls: &BTreeSet<String>, forwarded: Option<&str>) -> String {
         let mut h = DomainHasher::new("WORD_SUMMARY_3");
-        h.write_str(key);
+        h.write_str(&proof_name(key));
         let summary = self.view.program.summaries.by_key.get(key);
         h.write_bool(summary.is_some());
         if let Some(summary) = summary {
-            h.write_bytes(&summary.canonical_bytes());
+            h.write_bytes(&proof_summary(summary));
         }
         if let Some(facts) = self.capture_lengths.get(key) {
             facts.hash(&mut h);
@@ -282,7 +282,17 @@ impl Frozen<'_> {
             let Some(f) = self.view.contracts().function(&owner, &name) else {
                 continue;
             };
+            if forwarded == Some(&f.name)
+                && !spec_calls.contains(&f.name)
+                && crate::summary::wrapping_callback(f)
+            {
+                continue;
+            }
             let slice = matches!(f.ret_ty, word_ast::Type::Slice(_)) && f.body.len() == 1;
+            let callee = fn_canonical_key(f);
+            if !slice && self.call_graph.is_recursive(&callee) {
+                continue;
+            }
             let inline = if seen.is_empty() && !spec_calls.contains(&f.name) {
                 crate::summary::returned_expression(f)
             } else {
@@ -292,7 +302,7 @@ impl Frozen<'_> {
                 || !slice
                     && (inline.is_none()
                         || !(f.ret_ty.is_integer() || f.ret_ty == word_ast::Type::Bool))
-                || !seen.insert(fn_canonical_key(f))
+                || !seen.insert(callee)
             {
                 continue;
             }
@@ -301,8 +311,8 @@ impl Frozen<'_> {
             h.write_tag("InlineDefinition");
             h.write_str(&inputs.body);
             h.write_str(&inputs.dependencies);
-            for callee in inputs.calls {
-                let (owner, name) = callee.split_once("::").unwrap_or(("", &callee));
+            for (_, callee) in inputs.ordered(&inputs.calls) {
+                let (owner, name) = callee.split_once("::").unwrap_or(("", callee));
                 pending.push((owner.to_owned(), name.to_owned()));
             }
         }
@@ -347,10 +357,21 @@ impl Frozen<'_> {
                         .is_some_and(|set| set.contains(&source.effect)),
                 );
                 optional(&mut h, source.via_type.as_ref());
-                optional(&mut h, via.as_ref());
+                optional(
+                    &mut h,
+                    via.as_ref().map(|s| proof_name(s).into_owned()).as_ref(),
+                );
             }
         }
-        optional(&mut h, self.items.generics.instances.get(key));
+        optional(
+            &mut h,
+            self.items
+                .generics
+                .instances
+                .get(key)
+                .map(|s| proof_name(s).into_owned())
+                .as_ref(),
+        );
         optional(&mut h, self.items.generics.drop_types.get(key));
         h.finish_hex()
     }
@@ -390,26 +411,32 @@ impl Frozen<'_> {
         deps.write_bool(recursive);
         let descent_complete =
             !recursive || UnitCx::new(self).descent_dependencies(unit, &name, &mut deps, reads);
-        deps.write_tag("Edges");
-        deps.write_u64(edges.len() as u64);
-        for target in &edges {
-            deps.write_str(target);
-            deps.write_bool(self.call_graph.in_same_recursive_scc(&name, target));
-        }
-        for asked in [
+        let direct = edges.clone();
+        let queries = [
             self.placed.asked.get(&name),
             self.param_writes.get(&name).map(|w| &w.callees),
-        ] {
-            deps.write_u64(asked.map_or(0, BTreeSet::len) as u64);
-            for key in asked.into_iter().flatten() {
-                deps.write_str(key);
-                edges.insert(key.clone());
-            }
+        ];
+        for asked in queries.into_iter().flatten() {
+            edges.extend(asked.iter().cloned());
         }
         if let Some(sum) = self.view.program.summaries.by_key.get(&name) {
             edges.extend(sum.scc_members.iter().cloned());
         }
         let inputs = self.program_index.proof_inputs(input, &edges);
+        deps.write_tag("Edges");
+        deps.write_u64(direct.len() as u64);
+        for (id, target) in inputs.ordered(&direct) {
+            deps.write_str(&id);
+            deps.write_bool(self.call_graph.in_same_recursive_scc(&name, target));
+        }
+        for asked in queries {
+            deps.write_u64(asked.map_or(0, BTreeSet::len) as u64);
+            if let Some(keys) = asked {
+                for (id, _) in inputs.ordered(keys) {
+                    deps.write_str(&id);
+                }
+            }
+        }
         deps.write_dependency(DependencyKind::EffectPolicy);
         let seals = self.cap_policy.sealed.iter().filter(|(key, _)| {
             *key == owner
@@ -458,11 +485,12 @@ impl Frozen<'_> {
         if let Some(own) = self.items.own.get(&name) {
             exits(&mut body, f, &own.exits);
         }
+        let forwarded = crate::summary::forwarded_callback(f);
         let mut leaf = |key: &str| {
             reads
                 .summaries
-                .entry(key.to_owned())
-                .or_insert_with(|| self.summary(key, &reads.spec_calls))
+                .entry((key.to_owned(), forwarded.map(str::to_owned)))
+                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded))
                 .clone()
         };
         let interface = record::digest(
@@ -472,8 +500,8 @@ impl Frozen<'_> {
         deps.write_str(&inputs.dependencies);
         deps.write_dependency(DependencyKind::Summary);
         deps.write_u64(inputs.calls.len() as u64);
-        for key in &inputs.calls {
-            deps.write_str(key);
+        for (id, key) in inputs.ordered(&inputs.calls) {
+            deps.write_str(&id);
             deps.write_str(&leaf(key));
         }
         Member {
@@ -543,25 +571,31 @@ impl ProofGroup<'_> {
                     m.budget.as_bytes(),
                 ],
             );
-            group.write_str(&m.name);
+            let identity = if word_ast::is_static_instance_name(&m.name) && self.members.len() == 1
+            {
+                proof_name(&m.name)
+            } else {
+                m.name.as_str().into()
+            };
+            group.write_str(&identity);
             group.write_str(&m.body);
             group.write_str(&m.interface);
             group.write_str(&env);
             group.write_str(&m.dependencies);
-            environments.push(env);
+            environments.push((env, identity));
         }
         let group = group.finish_hex();
         self.members
             .iter()
             .zip(environments)
-            .map(|((order, m), env)| ProofKey {
+            .map(|((order, m), (env, identity))| ProofKey {
                 order: *order,
                 unit: m.unit,
                 digest: record::digest(
                     DOMAIN_PROOF,
                     &[
                         env.as_bytes(),
-                        m.name.as_bytes(),
+                        identity.as_bytes(),
                         m.body.as_bytes(),
                         m.interface.as_bytes(),
                         group.as_bytes(),

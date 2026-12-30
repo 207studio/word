@@ -103,7 +103,7 @@ use word_ir::layout::TypeLayouts;
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
 /// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "word-spec-v23";
+const RULES_VERSION: &str = "word-spec-v24";
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -792,6 +792,8 @@ mod tests_p4_float;
 mod tests_p4_int;
 #[cfg(test)]
 mod tests_quantified;
+#[cfg(test)]
+mod tests_wave310;
 #[cfg(test)]
 mod tests_wave38;
 #[cfg(test)]

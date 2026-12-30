@@ -79,6 +79,7 @@ pub(crate) fn collect_type_bound_refs(bounds: &[(String, Vec<Bound>)], refs: &mu
 /// Collected references from a function's signature, contracts, and body.
 #[derive(Default)]
 pub(crate) struct SymbolRefs {
+    pub(crate) names: Option<crate::semantic::ProofNames>,
     pub(crate) owners: BTreeSet<String>,
     pub(crate) has_closure: bool,
     pub(crate) callees: BTreeSet<String>,
@@ -87,6 +88,17 @@ pub(crate) struct SymbolRefs {
     pub(crate) ifaces: BTreeSet<String>,
     pub(crate) explicit_consts: BTreeSet<String>,
     pub(crate) free_vars: BTreeSet<String>,
+}
+
+impl SymbolRefs {
+    pub(crate) fn write_callee(&mut self, h: &mut DomainHasher, key: &str) {
+        if let Some(names) = &mut self.names {
+            names.register(key);
+            h.write_str(&names.get(key));
+        } else {
+            h.write_str(key);
+        }
+    }
 }
 
 pub(crate) fn collect_type_refs(ty: &Type, refs: &mut SymbolRefs) {

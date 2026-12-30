@@ -155,7 +155,7 @@ fn effect_ceilings_are_per_function() {
 }
 
 #[test]
-fn safe_effect_opt_in_requires_a_lock() {
+fn safe_effect_opt_in_is_scoped_to_fix_or_locked_verify() {
     let dir = Scratch::new();
     let path = dir.0.join("candidate.word");
     let run = |args: &[&str], exit, expected: &str| {
@@ -176,7 +176,7 @@ fn safe_effect_opt_in_requires_a_lock() {
     let original = "fn f() { io.println(1) }";
     fs::write(&path, original).unwrap();
     fs::write(dir.0.join("baseline.word"), original).unwrap();
-    run(&["fix", flag], 2, "E_CLI_USAGE");
+    run(&["fix", flag, "--check"], 1, "planned");
     run(&["fix", lock, flag, flag], 2, "E_CLI_USAGE");
     run(&["verify", flag], 2, "E_CLI_USAGE");
     assert_eq!(fs::read_to_string(&path).unwrap(), original);

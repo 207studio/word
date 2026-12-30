@@ -1043,7 +1043,7 @@ fn precision_extern_call() {
         fn bad() -> i64 eff { ffi } { let v = native(0); assert(false); ret v; }"#,
     );
     assert!(
-        errors.iter().any(|d| d.code == "E_ASSERT_FAIL"),
+        !errors.iter().any(|d| d.code == "E_ASSERT_FAIL"),
         "{errors:?}"
     );
     assert!(

@@ -684,13 +684,27 @@ fn read_only_pairs_are_bounded_by_length() {
             include_str!("../../../std/word-std/crates/std-collections/tests/read_only.word"),
         ),
     ]);
-    let p = word_mono::elaborate_program(&program).unwrap();
     let mut policy =
         CrateCapPolicy::from_budgets(BTreeMap::from([("client".into(), BTreeSet::new())]));
     policy.sealed.insert("storage".into(), set(&["raw_mem"]));
     policy
         .model_sources
         .insert("collections".into(), set(&["storage"]));
+    let p = word_mono::elaborate_program_with(&program, |resolved| {
+        let mut issues = Vec::new();
+        let plan = crate::collect_closure_plan(
+            resolved,
+            &policy,
+            &crate::ProofOptions::default(),
+            &mut issues,
+        );
+        if issues.is_empty() {
+            Ok(plan)
+        } else {
+            Err(issues.join("\n"))
+        }
+    })
+    .unwrap();
     let report = Verifier::new(&p).with_cap_policy(policy).verify_uncached();
     let problems: Vec<_> = report
         .diagnostics

@@ -141,7 +141,19 @@ fn captured_slice_length_uses_the_slice_parameter() {
     assert_eq!(closure.params[0].ty, Type::Slice(Box::new(Type::I64)));
     assert_eq!(closure.params[0].name, "xs");
     assert_eq!(closure.params[0].ownership, Ownership::View);
-    let StmtKind::Return(call) = &func(&out, "main").body[0].kind else {
+    let body = &func(&out, "main").body;
+    let StmtKind::GhostLet {
+        name,
+        ty: Type::I64,
+        value,
+        update: false,
+    } = &body[0].kind
+    else {
+        panic!()
+    };
+    assert_eq!(*name, format!("{}_slot_0", closure.name));
+    assert_eq!(value.to_source(), "slice.len(xs)");
+    let StmtKind::Return(call) = &body[1].kind else {
         panic!()
     };
     let apply = out

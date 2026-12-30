@@ -26,7 +26,7 @@ pub use expr::collect_fn_callees;
 pub use hasher::DomainHasher;
 pub use index::ProgramIndex;
 pub use proof::{proof_unit_hash, proof_unit_hash_v2, target_data_model, ProofUnitContext};
-pub use semantic::{DependencyKind, ProofBody, ProofInputs};
+pub use semantic::{proof_name, proof_summary, DependencyKind, ProofBody, ProofInputs};
 
 /// Schema / verifier version baked into every v2 Merkle digest so soundness upgrades
 /// cleanly invalidate stale proof certificates.

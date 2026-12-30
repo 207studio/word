@@ -340,6 +340,7 @@ impl<'a> UnitCx<'_, 'a> {
         );
         if let Some(previous) = before_post.filter(|_| self.inconsistent_entry(f, st)) {
             *st = previous;
+            st.path_conds.push(Formula::False);
             self.emit_fn_diag(
                 f, "E_EXTERN_ENS_UNSAT", &expr.span,
                 format!("extern postcondition is contradictory at this call site for `{callee}`"),

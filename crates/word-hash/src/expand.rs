@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use word_ast::ast::Ownership;
 
@@ -24,6 +24,7 @@ pub(crate) enum Closure {
 }
 
 struct Expansion {
+    contracts: BTreeMap<String, String>,
     drop_digests: BTreeSet<(String, String)>,
     template_digests: BTreeSet<(String, String)>,
     ref_consts: BTreeSet<String>,
@@ -42,6 +43,7 @@ impl<'a> ProgramIndex<'a> {
     }
 
     fn expand_refs(&self, refs: &mut SymbolRefs, closure: Closure) -> Expansion {
+        let mut contracts = BTreeMap::new();
         let mut visited_callees: BTreeSet<String> = BTreeSet::new();
         let mut visited_types: BTreeSet<String> = BTreeSet::new();
         let mut drop_digests: BTreeSet<(String, String)> = BTreeSet::new();
@@ -76,7 +78,21 @@ impl<'a> ProgramIndex<'a> {
                         if closure == Closure::Verified {
                             refs.owners.insert(cf.crate_name.clone());
                         }
-                        collect_fn_sig_refs(cf, refs);
+                        let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
+                        if refs.names.is_some()
+                            && (word_ast::is_static_instance_name(&cf.name)
+                                || word_ast::is_closure_body_name(&cf.name))
+                        {
+                            contracts.entry(key).or_insert_with(|| {
+                                crate::contract::proof_contract(cf, cf.mono_origin.as_deref(), refs)
+                            });
+                            crate::refs::collect_type_bound_refs(&cf.type_bounds, refs);
+                            for ty in cf.params.iter().map(|p| &p.ty).chain([&cf.ret_ty]) {
+                                collect_type_refs(ty, refs);
+                            }
+                        } else {
+                            collect_fn_sig_refs(cf, refs);
+                        }
                         if cf.is_ghost
                             || (closure != Closure::Proof && !cf.type_params.is_empty())
                             || (closure == Closure::Verified
@@ -268,6 +284,7 @@ impl<'a> ProgramIndex<'a> {
             }
         }
         Expansion {
+            contracts,
             drop_digests,
             template_digests,
             ref_consts,
@@ -283,6 +300,7 @@ impl<'a> ProgramIndex<'a> {
         expansion: Expansion,
     ) {
         let Expansion {
+            contracts,
             drop_digests,
             template_digests,
             ref_consts,
@@ -297,7 +315,19 @@ impl<'a> ProgramIndex<'a> {
         };
         h.write_tag("CALLEES");
         h.write_u64(refs.callees.len() as u64);
-        for callee in &refs.callees {
+        let mut callees: Vec<_> = refs
+            .callees
+            .iter()
+            .map(|key| {
+                let name = refs
+                    .names
+                    .as_ref()
+                    .map_or_else(|| key.as_str().into(), |n| n.get(key));
+                (name, key)
+            })
+            .collect();
+        callees.sort_unstable();
+        for (name, callee) in callees {
             if let Some(externs) = self.extern_by_name.get(callee) {
                 h.write_tag("callee_extern");
                 h.write_str(callee);
@@ -309,15 +339,19 @@ impl<'a> ProgramIndex<'a> {
             }
             if let Some(matches) = self.fn_by_name.get(callee) {
                 edge(h, DependencyKind::Contract, "callee_contract");
-                h.write_str(callee);
+                h.write_str(&name);
                 h.write_u64(matches.len() as u64);
                 for (cf, ch) in matches {
-                    h.write_str(ch);
+                    let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
+                    h.write_str(contracts.get(&key).unwrap_or(ch));
                     if closure != Closure::Abi {
-                        let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
                         if let Some(sum) = self.summaries.by_key.get(&key) {
                             edge(h, DependencyKind::Summary, "callee_summary");
-                            h.write_bytes(&sum.canonical_bytes());
+                            if refs.names.is_some() {
+                                h.write_bytes(&crate::proof_summary(sum));
+                            } else {
+                                h.write_bytes(&sum.canonical_bytes());
+                            }
                         }
                     }
                 }
@@ -382,7 +416,16 @@ impl<'a> ProgramIndex<'a> {
             edge(h, kind, tag);
             h.write_u64(digests.len() as u64);
             for (name, digest) in digests {
-                h.write_str(name);
+                if kind == DependencyKind::TemplateBody {
+                    h.write_str(
+                        &refs
+                            .names
+                            .as_ref()
+                            .map_or_else(|| name.as_str().into(), |n| n.get(name)),
+                    );
+                } else {
+                    h.write_str(name);
+                }
                 h.write_str(digest);
             }
         }

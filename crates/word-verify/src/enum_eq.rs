@@ -351,6 +351,77 @@ impl<'a> UnitCx<'_, 'a> {
         }))
     }
 
+    fn tuple_bindings(
+        &self,
+        mut prefix: &[Stmt],
+        inner: &mut VerifyState,
+        scoped: &mut HashMap<String, LinExpr>,
+    ) -> Option<()> {
+        let literal = match &prefix.first()?.kind {
+            StmtKind::Let {
+                name,
+                value,
+                ownership: Ownership::Copy,
+                refinement: None,
+                ..
+            } if name.starts_with("__pattern_subject_") => {
+                let ExprKind::StructLit {
+                    name: ty, fields, ..
+                } = &value.kind
+                else {
+                    return None;
+                };
+                if tuple_arity(ty)? != fields.len() {
+                    return None;
+                }
+                self.checked_proof_arguments(value, inner, scoped)?;
+                prefix = &prefix[1..];
+                Some((name, fields))
+            }
+            _ => None,
+        };
+        let mut bindings = Vec::new();
+        for stmt in prefix {
+            let StmtKind::Let {
+                name,
+                value,
+                ownership: Ownership::Copy,
+                refinement: None,
+                ..
+            } = &stmt.kind
+            else {
+                return None;
+            };
+            let ExprKind::FieldAccess(base, field) = &value.kind else {
+                return None;
+            };
+            let arg = if let Some((root, fields)) = literal {
+                if !matches!(&base.kind,ExprKind::Var(n) if n==root) {
+                    return None;
+                }
+                &fields.iter().find(|(k, _)| k == field)?.1
+            } else {
+                let ty = self.static_type_of(base, inner)?;
+                let (Type::Struct(root) | Type::Generic { name: root, .. }) = ty else {
+                    return None;
+                };
+                tuple_arity(&root)?;
+                value
+            };
+            let ty = if self.is_bool_expr(arg, inner, scoped) {
+                Type::Bool
+            } else {
+                self.contract_integer_ty(arg, inner, scoped)?
+            };
+            let payload = self.pattern_value(inner, scoped, &ty, None, Some(arg))?;
+            bindings.push((name, ty, payload));
+        }
+        for (name, ty, payload) in bindings {
+            self.bind_predicate_payload(inner, scoped, name, ty, payload)?;
+        }
+        Some(())
+    }
+
     fn scalar_cases<T>(
         &self,
         scrutinee: &Expr,
@@ -360,6 +431,25 @@ impl<'a> UnitCx<'_, 'a> {
         translate: impl Fn(&Expr, &mut VerifyState, &HashMap<String, LinExpr>) -> Option<T>,
     ) -> Option<Vec<(Formula, T)>> {
         self.proof_arithmetic(scrutinee, st, subst)?;
+        if let [arm] = arms {
+            let (tail, prefix) = arm.body.split_last()?;
+            if !prefix.is_empty()
+                && matches!(scrutinee.kind, ExprKind::Bool(true))
+                && arm.pattern.is_none()
+                && arm.binding.is_none()
+                && !arm.inout
+            {
+                let StmtKind::Expr(body) = &tail.kind else {
+                    return None;
+                };
+                let mut inner = st.clone();
+                let mut scoped = subst.clone();
+                self.tuple_bindings(prefix, &mut inner, &mut scoped)?;
+                let holds = translate(body, &mut inner, &scoped)?;
+                self.request_payload_terms(st, &inner);
+                return Some(vec![(Formula::True, holds)]);
+            }
+        }
         let boolean = self.is_bool_expr(scrutinee, st, subst);
         let tag = if boolean {
             None

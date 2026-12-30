@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use word_ast::ast::{Bound, DropDecl, Expr, ExternFnDecl, FnDecl, Param, Subject};
 
 use crate::canon::{hash_effects, hash_opt_str, hash_ownership, hash_strs, hash_type, hash_types};
-use crate::expr::{hash_expr, walk_refinement};
+use crate::expr::{walk_expr, walk_refinement};
 use crate::hasher::DomainHasher;
 use crate::refs::SymbolRefs;
 use crate::stmt::hash_stmt;
@@ -55,6 +55,24 @@ pub fn contract_hash(f: &FnDecl) -> String {
 }
 
 pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -> String {
+    hash_contract(f, &f.name, mono_origin, &mut SymbolRefs::default())
+}
+
+pub(crate) fn proof_contract(f: &FnDecl, origin: Option<&str>, refs: &mut SymbolRefs) -> String {
+    hash_contract(
+        f,
+        &crate::proof_name(&f.name),
+        origin.map(crate::proof_name).as_deref(),
+        refs,
+    )
+}
+
+fn hash_contract(
+    f: &FnDecl,
+    name: &str,
+    mono_origin: Option<&str>,
+    refs: &mut SymbolRefs,
+) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2);
     h.write_tag(if f.is_lemma {
         "LEMMA_CONTRACT"
@@ -65,7 +83,7 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
     });
     h.write_str(&f.crate_name);
     h.write_bool(f.is_pub);
-    h.write_str(&f.name);
+    h.write_str(name);
     hash_strs(&mut h, &f.type_params);
     hash_type_bounds(&mut h, &f.type_bounds);
     hash_opt_str(&mut h, mono_origin);
@@ -73,41 +91,43 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
     hash_opt_str(&mut h, f.method_name.as_deref());
     h.write_bool(f.is_extern_c);
 
-    let env = hash_params(&mut h, &f.params);
+    let env = params_with_refs(&mut h, &f.params, refs);
 
     hash_type(&mut h, &f.ret_ty);
     hash_ownership(&mut h, f.ret_ownership);
     if let Some(r) = &f.ret_refinement {
         h.write_bool(true);
-        walk_refinement(
-            &mut h,
-            r,
-            &env,
-            Subject::Return(()),
-            &mut SymbolRefs::default(),
-        );
+        walk_refinement(&mut h, r, &env, Subject::Return(()), refs);
     } else {
         h.write_bool(false);
     }
 
     hash_effects(&mut h, &f.effects);
 
-    hash_clauses(&mut h, &env, &f.requires, &f.ensures);
+    hash_clauses(&mut h, &env, &f.requires, &f.ensures, refs);
 
     if let Some(dec) = &f.decreases {
         h.write_bool(true);
-        hash_expr(&mut h, dec, &env);
+        walk_expr(&mut h, dec, &env, refs);
     } else {
         h.write_bool(false);
     }
 
     if f.is_ghost {
-        h.write_str(&fn_body_hash(f, &mut SymbolRefs::default()));
+        h.write_str(&fn_body_hash(f, refs));
     }
     h.finish_hex()
 }
 
 pub(crate) fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<String, String> {
+    params_with_refs(h, params, &mut SymbolRefs::default())
+}
+
+fn params_with_refs(
+    h: &mut DomainHasher,
+    params: &[Param],
+    refs: &mut SymbolRefs,
+) -> HashMap<String, String> {
     let mut env = HashMap::new();
     h.write_u64(params.len() as u64);
     for (idx, p) in params.iter().enumerate() {
@@ -116,13 +136,7 @@ pub(crate) fn hash_params(h: &mut DomainHasher, params: &[Param]) -> HashMap<Str
         hash_type(h, &p.ty);
         if let Some(r) = &p.refinement {
             h.write_bool(true);
-            walk_refinement(
-                h,
-                r,
-                &env,
-                Subject::Param((&p.name, &sym)),
-                &mut SymbolRefs::default(),
-            );
+            walk_refinement(h, r, &env, Subject::Param((&p.name, &sym)), refs);
         } else {
             h.write_bool(false);
         }
@@ -136,17 +150,18 @@ fn hash_clauses(
     env: &HashMap<String, String>,
     requires: &[Expr],
     ensures: &[Expr],
+    refs: &mut SymbolRefs,
 ) {
     h.write_u64(requires.len() as u64);
     for req in requires {
-        hash_expr(h, req, env);
+        walk_expr(h, req, env, refs);
     }
 
     let mut ens_env = env.clone();
     ens_env.insert("ret".to_string(), "$ret".to_string());
     h.write_u64(ensures.len() as u64);
     for ens in ensures {
-        hash_expr(h, ens, &ens_env);
+        walk_expr(h, ens, &ens_env, refs);
     }
 }
 
@@ -160,7 +175,13 @@ pub fn extern_contract_hash(f: &ExternFnDecl) -> String {
     hash_type(&mut h, &f.ret_ty);
     hash_effects(&mut h, &f.effects);
     if !f.requires.is_empty() || !f.ensures.is_empty() {
-        hash_clauses(&mut h, &env, &f.requires, &f.ensures);
+        hash_clauses(
+            &mut h,
+            &env,
+            &f.requires,
+            &f.ensures,
+            &mut SymbolRefs::default(),
+        );
     }
     h.finish_hex()
 }

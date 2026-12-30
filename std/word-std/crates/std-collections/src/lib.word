@@ -2072,6 +2072,14 @@ impl Vec<u64> {
     }
 }
 
+pub fn sort_i64_desc(inout v: Vec<i64>)
+    ens v.len == old(v.len) && v.cap >= old(v.cap)
+    ens perm(v, old(v))
+    eff { mem }
+{
+    v.sort_by(|a, b| cmp_i64(b, a));
+}
+
 pub iface Ord {
     fn compare(view self, view other: Self) -> Ordering eff { mem };
 }
@@ -2096,7 +2104,7 @@ impl Vec<String> {
         ens perm(self, old(self))
         eff { mem }
     {
-        sort_ordered(self);
+        self.sort_by(|a, b| a.cmp(b));
     }
 }
 
@@ -2770,6 +2778,7 @@ fn verify_instances() eff { mem } {
     let words: Vec<String> = vec_new();
     let word: String = string_new();
     vec_push(words, word);
+    sort_ordered(words);
     if vec_len(words) > 0 {
         let size: i64 = string_len(vec_at(words, 0));
         string_clear(vec_at_mut(words, 0));

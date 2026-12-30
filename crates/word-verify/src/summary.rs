@@ -6,6 +6,29 @@ use word_ast::ast::*;
 
 pub(crate) type PayloadBounds = BTreeMap<i64, (i128, i128)>;
 
+pub(crate) fn forwarded_callback(f: &FnDecl) -> Option<&str> {
+    if !is_static_instance_name(&f.name) || !f.ensures.is_empty() || f.ret_refinement.is_some() {
+        return None;
+    }
+    let [stmt] = f.body.as_slice() else {
+        return None;
+    };
+    let (StmtKind::Return(expr) | StmtKind::Expr(expr)) = &stmt.kind else {
+        return None;
+    };
+    let ExprKind::Call { callee, .. } = &expr.kind else {
+        return None;
+    };
+    is_closure_body_name(callee).then_some(callee)
+}
+
+pub(crate) fn wrapping_callback(f: &FnDecl) -> bool {
+    is_closure_body_name(&f.name)
+        && matches!(f.body.as_slice(),
+        [Stmt {kind:StmtKind::Return(Expr {kind: ExprKind::Call{callee,..}, ..}),..}]
+        if word_hir::IntrinsicKind::from_name(callee) == word_hir::IntrinsicKind::Wrapping)
+}
+
 pub(crate) fn returned_expression(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
     if !f.ensures.is_empty() {
         return None;
@@ -26,6 +49,39 @@ pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
         return None;
     }
     let (tail, prefix) = f.body.split_last()?;
+    if let StmtKind::If {
+        cond,
+        then_body,
+        else_body,
+    } = &f.body[0].kind
+    {
+        let otherwise = match (prefix, else_body.is_empty()) {
+            ([], false) => else_body.as_slice(),
+            ([_], true) => std::slice::from_ref(tail),
+            _ => return None,
+        };
+        let branch = |stmts: &[Stmt]| {
+            let [Stmt {
+                kind: StmtKind::Return(e),
+                span,
+            }] = stmts
+            else {
+                return None;
+            };
+            Some(vec![Stmt {
+                kind: StmtKind::Expr(e.clone()),
+                span: *span,
+            }])
+        };
+        return Some(Cow::Owned(Expr {
+            span: f.body[0].span,
+            kind: ExprKind::IfExpr {
+                cond: Box::new(cond.clone()),
+                then_body: branch(then_body)?,
+                else_body: branch(otherwise)?,
+            },
+        }));
+    }
     let (scrutinee, arms, span) = match (&tail.kind, prefix) {
         (StmtKind::Return(expr), []) => return Some(Cow::Borrowed(expr)),
         (StmtKind::Match { scrutinee, arms }, []) => (scrutinee, arms, tail.span),

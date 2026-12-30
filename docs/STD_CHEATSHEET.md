@@ -1,10 +1,10 @@
 # WORD standard library and syntax
 
-See [docs/STD_API.md](STD_API.md) for the generated catalog of all 425 public functions across 11 std crates.
+See [docs/STD_API.md](STD_API.md) for the generated catalog of all 426 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace.
 Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
-For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`.
-Use hyphens in package names and underscores in WORD imports.
+`wordc ws parallel-merge base/ a/ b/ -o out/` defaults to the host target. Use `--target=<t>` to override it and `--std=DIR` to select the std workspace.
+For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`. Use hyphens in package names and underscores in WORD imports.
 
 ```toml
 [package]
@@ -26,10 +26,9 @@ Use the imports you need. Signatures below omit contracts and visibility. Declar
 in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes.
 Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
 
-The pure built-in `slice.from_array(arr, off, len)` returns a `Slice<T>` over an `[T; N]` array.
-Use nonnegative offsets and lengths with `off + len <= N`. The third argument counts elements.
-An `extern "C"` slice parameter uses the two-argument ABI `(ptr, usize)`.
-For `view bytes: Slice<u8>`, the C parameters are `const uint8_t *ptr, size_t len`. Pass the element count.
+`slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
+The pure `slice.from_array` returns a `Slice<T>` over `[T; N]`. Require `off >= 0`, `len >= 0` and `off + len <= N`.
+An `extern "C"` slice parameter uses the two-argument ABI `(ptr, usize)`. For `view bytes: Slice<u8>`, the C parameters are `const uint8_t *ptr, size_t len`. Pass the element count.
 
 ### `use std_alloc::*;`
 
@@ -71,7 +70,8 @@ Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("
 | String | `fn split(view self, view delimiter: Slice<u8>) -> Result<Vec<String>, i64>` | mem |
 | String | `fn trim(view self) -> Result<String, i64>` | mem |
 
-For `Vec::sort_by`, call `xs.sort_by(compare);`. Use `xs.len()` in code and `xs.len` in contracts.
+Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
+Use `xs.len()` in code and `xs.len` in contracts.
 Use `for x in vec { ... }` to visit each element. The loop borrows the vector. Mutate it after the loop.
 For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
@@ -108,9 +108,11 @@ It supplies only a synthetic argv[0] and rejects unsupported OS operations such 
 
 ## Language and verification tips
 
+- For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
-- Scalars and fixed arrays snapshot even without `move`. Use `move` to transfer owned collections.
-  Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
+- Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
+- `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
+- Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
 - Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`.
   With `F: Fn(i64{0..=100}) -> i64{0..=1005}`, callers prove the input is in 0–100.
   The callback must return a value in 0–1005 for every such input. An inline `|x| x * 10 + 5` fits this bound.

@@ -18,8 +18,7 @@ wordc ws audit <dir> --format=agent
 Save the baseline. Verify each repair with the same target and imports. Require exit 0 and `"ok": true`.
 
 - 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
-- 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure,
-  merge conflicts, failed tests and changes needed by `fmt --check`.
+- 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure, merge conflicts, failed tests and changes needed by `fmt --check`.
 - 2 covers CLI usage, parsing, package resolution and target errors. `fmt` also uses 2 for I/O failures.
 - 3 means a capability budget was exceeded. 4 covers direct I/O, codegen, linking, launch and interpreter errors.
 - `test` reports input and harness failures as 1. `fix` reports repairable parse errors as 1.
@@ -32,8 +31,8 @@ On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
 In strict CI, use `--deny-warnings` to reject warnings including `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
-`wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing a file.
-`wordc parallel-merge base.word a.word b.word -o out.word` verifies the merged program before writing it. Both accept `--std=DIR` or `WORD_STD`.
+`wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing. Replace `parallel-check` with `parallel-merge` and append `-o out.word` to verify before writing. Both accept `--std=DIR` or `WORD_STD`.
+`wordc ws parallel-merge base/ a/ b/ -o out/` defaults to the host target. Use `--target=<t>` to override it and `--std=DIR` to select the std workspace.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
@@ -42,6 +41,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`.
 - Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
+- `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality.
@@ -64,8 +64,8 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
   Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
   `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`.
   For `String::as_slice()`, write `s.as_slice()` to borrow a `Slice<u8>`.
-- `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. Return `Ordering::Less`,
-  `Ordering::Equal` or `Ordering::Greater`. An `i64` comparator is invalid.
+- `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. An `i64` comparator is invalid.
+  Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
 - With `use std_fs::*;`, `read_to_string(path)` gives `Result<String, i64>` (`fs, mem`).
   Use `write_all(path, s.as_slice())` to write text and handle its `Result<i64, i64>` (`fs` plus `mem` for the slice).
   Paths are `Slice<u8>`. With `use std_os::*;`, `args()` returns `Vec<String>` and needs `os, mem`.
@@ -74,9 +74,10 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 
 | Closure capture | Behavior |
 | --- | --- |
-| Scalars and fixed-size arrays | Snapshot by value at closure creation, even without `move`. |
+| Read-only scalars and fixed arrays | Snapshot by value at closure creation. |
+| Writes to outer scalars and fixed arrays without `move` | The `FnMut` closure mutates the outer variable through an `inout` reference. |
 | `view` references | Stay read-only. |
-| `move` with owned `Vec`, `String` or `Box` | Transfers ownership into the closure. |
+| `move` | Copies scalars and fixed arrays so writes leave outer values unchanged. Transfers owned `Vec`, `String` and `Box` values into the closure. |
 
 - `own t: Ticket` takes ownership. Passing a non-Copy value consumes it. Scalars copy.
 - `view xs: [i64; 4]` shares read access. `inout n: i64` grants exclusive read/write access.
@@ -99,7 +100,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
 - Contracts unfold pure single-return helpers, including `ret match`. For multiple statements or loops, supply `ens` or a proof-only `ghost fn`.
-- `ens match ret` supports scalar matches and enum patterns, including variants with multiple fields.
+- `ens match ret` supports scalar matches and enum patterns, including variants with multiple fields. For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
 - A nonlinear `extern "C"` postcondition (`ens`) triggers `W_EXTERN_ENS_UNKNOWN` if realizability is undecided.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
@@ -246,5 +247,4 @@ fn main() -> i64 eff { io } { close(Ticket { id: 9 }); ret 0; }
 3. Construct with `vec_new::<T>()`. Avoid Rust's `Vec::new()`.
 4. Prove ordinary integer arithmetic cannot overflow. Choose `+%` only for intentional wrapping.
 5. For `u64` division `a / b`, establish `req b > 0` or guard the operation.
-6. Under `--spec-lock`, preserve baseline guarantees. Never remove `ens` or add caller obligations
-   to hide a failure. Restore the contract and repair the implementation or proof.
+6. Under `--spec-lock`, preserve baseline guarantees. Never remove `ens` or add caller obligations to hide a failure. Restore the contract and repair the implementation or proof.

@@ -21,7 +21,7 @@ use crate::single;
 use crate::source;
 use crate::trust::Trust;
 use crate::units::{declarations, three_way_merge_word_source};
-use crate::ws::{default_jobs, target_list, try_verify_workspace_crates};
+use crate::ws::{default_jobs, target_list, try_verify_workspace_crates, ProofLayers};
 use crate::LoadError;
 
 mod publication;
@@ -541,6 +541,12 @@ fn read_opt_file(root: &Path, rel: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("failed to read {}: {}", full.display(), e))
 }
 
+pub(crate) struct MergeOptions<'a> {
+    pub std_dir: Option<&'a Path>,
+    pub targets: Option<&'a [&'static str]>,
+    pub use_cache: bool,
+}
+
 /// Workspace-wide 3-way parallel merge (`wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir>`).
 pub fn run_ws_parallel_merge(
     base_dir: &Path,
@@ -548,7 +554,7 @@ pub fn run_ws_parallel_merge(
     b_dir: &Path,
     out_dir: &Path,
     agent_fmt: bool,
-    std_dir: Option<&Path>,
+    options: MergeOptions,
 ) {
     let t0 = Instant::now();
 
@@ -760,7 +766,7 @@ pub fn run_ws_parallel_merge(
         skipped_targets,
         trust,
         uninstantiated,
-    } = match verify_and_publish([base_dir, a_dir, b_dir], out_dir, &merged_files, std_dir) {
+    } = match verify_and_publish([base_dir, a_dir, b_dir], out_dir, &merged_files, options) {
         Ok(proof) => proof,
         Err(error) => process::exit(error.emit(out_dir, agent_fmt)),
     };
@@ -871,11 +877,67 @@ impl MergeFailure {
     }
 }
 
+fn limit_seeded_dependencies(
+    ws: &mut ResolvedWorkspace,
+    selected: &[String],
+    layers: &mut ProofLayers,
+) {
+    let seeded: BTreeSet<_> = selected
+        .iter()
+        .filter(|name| {
+            layers.fallback(name).is_some_and(|source| {
+                single::dependencies::seeded(ws, name, &ws.graph.target, source).is_some()
+            })
+        })
+        .collect();
+    if seeded.is_empty() {
+        return;
+    }
+    for name in selected {
+        if layers.is_library(name) {
+            continue;
+        }
+        let program = &mut ws.crates.get_mut(name).unwrap().verify_program;
+        if !program
+            .functions
+            .iter()
+            .any(|f| seeded.contains(&f.crate_name))
+        {
+            continue;
+        }
+        let mut roots: Vec<_> = program
+            .functions
+            .iter()
+            .filter(|f| !seeded.contains(&f.crate_name))
+            .map(|f| f.name.clone())
+            .collect();
+        macro_rules! keep {
+            ($($items:ident),*) => {
+                $(roots.extend(program.$items.iter().map(|item| item.name.clone()));)*
+            };
+        }
+        keep!(
+            structs,
+            enums,
+            consts,
+            type_aliases,
+            resources,
+            ifaces,
+            extern_fns
+        );
+        roots.extend(program.iface_impls.iter().map(|imp| imp.iface_name.clone()));
+        roots.extend(program.drops.iter().map(|drop| drop.type_name.clone()));
+        let roots: Vec<_> = roots.iter().map(String::as_str).collect();
+        word_pkg::eliminate_dead_code(program, &roots);
+        layers.exclude(name);
+    }
+}
+
 fn verify_and_publish(
     inputs: [&Path; 3],
     out_dir: &Path,
     files: &BTreeMap<PathBuf, String>,
-    std_dir: Option<&Path>,
+    options: MergeOptions,
 ) -> Result<MergeProof, MergeFailure> {
     let output = out_dir.display().to_string();
     let staged = StagedMerge::create(out_dir, inputs, files)
@@ -891,14 +953,16 @@ fn verify_and_publish(
         e.fix_hint = e.fix_hint.as_deref().map(display);
         MergeFailure::Package(e)
     };
-    let std_root = load::std_root(staged.path(), std_dir).map_err(package_error)?;
+    let std_root = load::std_root(staged.path(), options.std_dir).map_err(package_error)?;
     if let Some(root) = &std_root {
         staged
             .check_standard_library(root)
             .map_err(|e| MergeFailure::Io(e.to_string()))?;
     }
-    let graph = load::workspace_graph(staged.path(), "linux-x64", std_root.as_deref())
-        .map_err(package_error)?;
+    let host = link::default_target();
+    let first = options.targets.map_or(host, |targets| targets[0]);
+    let graph =
+        load::workspace_graph(staged.path(), first, std_root.as_deref()).map_err(package_error)?;
     let scheduler = crate::scheduler::Scheduler::new(default_jobs());
     let mut verified_crates: BTreeSet<String> = BTreeSet::new();
     let mut all_diagnostics: Vec<word_verify::Diagnostic> = Vec::new();
@@ -908,7 +972,13 @@ fn verify_and_publish(
     let mut trust = Trust::default();
     let mut uninstantiated: BTreeSet<String> = BTreeSet::new();
 
-    for target in TARGET_NAMES {
+    let fallback = std::iter::once(host)
+        .chain(TARGET_NAMES.into_iter().filter(|&t| t != host))
+        .collect::<Vec<_>>();
+    for &target in options.targets.unwrap_or(&fallback) {
+        if options.targets.is_none() && verified_crates.len() == graph.topo_order.len() {
+            break;
+        }
         let mut to_verify = Vec::new();
         for cname in &graph.topo_order {
             let spec = &graph.crates[cname];
@@ -952,18 +1022,27 @@ fn verify_and_publish(
             skipped_targets.push(target);
             continue;
         }
-        let ws = load::workspace_graph(staged.path(), target, std_root.as_deref())
-            .and_then(ResolvedWorkspace::from_graph)
-            .map_err(package_error)?;
-        let scratch = link::TempDir::create().map_err(MergeFailure::Io)?;
-        let summary =
-            try_verify_workspace_crates(&ws, &to_verify, target, &scheduler, Some(&scratch.path))
-                .map_err(MergeFailure::Io)?;
-        total_verify_us += summary.total_verify_us;
-        trust = trust.union(Trust::of_crates(
+        if options.targets.is_none() && to_verify.iter().all(|c| verified_crates.contains(c)) {
+            continue;
+        }
+        let selected = if target == graph.target {
+            graph.clone()
+        } else {
+            load::workspace_graph(staged.path(), target, std_root.as_deref())
+                .map_err(package_error)?
+        };
+        let mut ws = ResolvedWorkspace::from_graph(selected).map_err(package_error)?;
+        crate::ws::prepare_verification(&mut ws);
+        let mut layers = ProofLayers::new(
             &ws,
-            summary.results.iter().map(|r| &r.crate_name),
-        ));
+            options.use_cache,
+            std_root.as_deref().and_then(Path::to_str),
+        );
+        limit_seeded_dependencies(&mut ws, &to_verify, &mut layers);
+        let summary = try_verify_workspace_crates(&ws, &to_verify, target, &scheduler, &layers)
+            .map_err(MergeFailure::Io)?;
+        total_verify_us += summary.total_verify_us;
+        trust = trust.union(Trust::of_workspace(&ws, &to_verify, std_root.as_deref()));
         uninstantiated.extend(summary.unverified_generics());
         for r in summary.results {
             verified_crates.insert(r.crate_name);
@@ -1010,6 +1089,7 @@ fn verify_and_publish(
         ));
     }
 
+    skipped_targets.sort_by_key(|target| TARGET_NAMES.iter().position(|t| t == target));
     let uninstantiated: Vec<String> = uninstantiated.into_iter().collect();
     let trust = trust.with_unverified(&uninstantiated);
     staged

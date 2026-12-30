@@ -190,11 +190,17 @@ pub fn collect_closure_plan(
     };
     for f in targets {
         let mut snapshots = Vec::new();
-        lengths::walk_sites(program, &cx.table, f, |e, state| {
-            if let ExprKind::Closure(c) = &e.kind {
-                snapshots.push((c.as_ref(), state.clone()));
-            }
-        });
+        lengths::walk_sites(
+            program,
+            &cx.table,
+            f,
+            |_, _, _| {},
+            |e, state| {
+                if let ExprKind::Closure(c) = &e.kind {
+                    snapshots.push((c.as_ref(), state.clone()));
+                }
+            },
+        );
         let mut check = Check {
             snapshots,
             cx: &mut cx,

@@ -103,6 +103,15 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             .then(|| sig.ensures.iter().find_map(returned_definition))
             .flatten();
         let inline = defined && contract.is_none();
+        if inline
+            && !sig.is_ghost
+            && self
+                .cx
+                .call_graph
+                .is_recursive(&crate::fn_canonical_key(&sig))
+        {
+            return None;
+        }
         if matches!(self.purpose, Purpose::Totality(_)) && !mathematical_signature(&sig) {
             return None;
         }
@@ -283,6 +292,37 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                     ConstVal::Float(_) => return None,
                 }
             }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let scrutinee = Box::new(self.expr(cond, owner, scope, depth)?);
+                let mut arms = Vec::with_capacity(2);
+                for (test, branch) in [(true, then_body), (false, else_body)] {
+                    let [Stmt {
+                        kind: StmtKind::Expr(value),
+                        span,
+                    }] = branch.as_slice()
+                    else {
+                        return None;
+                    };
+                    arms.push(MatchArm {
+                        origin: Default::default(),
+                        pattern: Some(Expr {
+                            kind: ExprKind::Bool(test),
+                            span: cond.span,
+                        }),
+                        binding: None,
+                        inout: false,
+                        body: vec![Stmt {
+                            kind: StmtKind::Expr(self.expr(value, owner, scope, depth)?),
+                            span: *span,
+                        }],
+                    });
+                }
+                ExprKind::MatchExpr { scrutinee, arms }
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrutinee = Box::new(self.expr(scrutinee, owner, scope, depth)?);
                 let mut arms = arms.clone();
@@ -328,7 +368,15 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 callee,
                 args,
                 type_args,
-            } if matches!(self.purpose, Purpose::Invariant) && is_spec_collection_call(callee) => {
+            } if matches!(self.purpose, Purpose::Invariant) && is_spec_collection_call(callee)
+                || matches!(
+                    word_hir::IntrinsicKind::from_name(callee),
+                    word_hir::IntrinsicKind::Min | word_hir::IntrinsicKind::Max
+                ) && self.cx.view.sig_named(owner, callee).is_none()
+                    && self.inputs.is_none_or(|(st, _)| {
+                        self.cx.view.sig_named(&st.crate_name, callee).is_none()
+                    }) =>
+            {
                 ExprKind::Call {
                     callee: callee.clone(),
                     args: args

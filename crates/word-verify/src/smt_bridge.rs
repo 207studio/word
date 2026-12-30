@@ -551,6 +551,13 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn inconsistent_entry(&self, f: &FnDecl, st: &VerifyState) -> bool {
+        if st.mul_terms.iter().any(|(a, b, product)| {
+            a == b
+                && crate::numeric::fixed_int(st, &LinExpr::var(product))
+                    .is_some_and(|n| n < 0 || n.isqrt().pow(2) != n)
+        }) {
+            return true;
+        }
         let goal = Formula::False;
         match self.prove(&st.path_conds, &goal) {
             Ok(()) => true,

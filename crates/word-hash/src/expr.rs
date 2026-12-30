@@ -173,7 +173,7 @@ fn walk_scoped(
                     h.write_str(local);
                 } else {
                     h.write_tag("expr:call");
-                    h.write_str(callee);
+                    refs.write_callee(h, callee);
                     refs.callees.insert(callee.clone());
                     refs.callees.extend(
                         spawn_target(callee, args)
@@ -268,7 +268,7 @@ fn walk_scoped(
                 type_args,
             } => {
                 h.write_tag("expr:method_call");
-                h.write_str(method);
+                refs.write_callee(h, method);
                 hash_types(h, type_args);
                 h.write_u64(args.len() as u64);
                 refs.callees.insert(method.clone());

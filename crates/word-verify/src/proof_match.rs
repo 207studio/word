@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use word_ast::{unpack_arity, Program, UnOp};
+use word_ast::{tuple_arity, unpack_arity, Program, UnOp};
 use word_hir::{
     HirCallTarget, HirError, HirExprKind as E, HirMatchArm, HirProgram, HirStmtKind as S, HirTy,
 };
@@ -55,6 +55,69 @@ fn tuple_arm(arm: &HirMatchArm) -> bool {
     })
 }
 
+fn tuple_case(arms: &[HirMatchArm], hir: &HirProgram) -> bool {
+    let [arm] = arms else { return false };
+    let Some((tail, mut prefix)) = arm.body.split_last() else {
+        return false;
+    };
+    if arm.pattern.is_some()
+        || arm.binding.is_some()
+        || arm.inout
+        || !matches!(&tail.kind,S::Expr(e) if e.ty == HirTy::Bool)
+    {
+        return false;
+    }
+    let mut source = None;
+    if let Some((first, rest)) = prefix.split_first() {
+        if let S::Let {
+            local,
+            name,
+            value,
+            refinement: None,
+            ownership: word_ast::Ownership::Copy,
+            ..
+        } = &first.kind
+        {
+            if name.starts_with("__pattern_subject_")
+                && matches!(&value.kind,E::StructLit {name,fields,..} if tuple_arity(name)==Some(fields.len()))
+            {
+                source = Some(*local);
+                prefix = rest;
+            }
+        }
+    }
+    !prefix.is_empty()
+        && prefix.iter().all(|stmt| {
+            let S::Let {
+                value,
+                refinement: None,
+                ownership: word_ast::Ownership::Copy,
+                ..
+            } = &stmt.kind
+            else {
+                return false;
+            };
+            let E::FieldAccess(base, field) = &value.kind else {
+                return false;
+            };
+            let HirTy::Struct(id, _) = base.ty else {
+                return false;
+            };
+            let Some(arity) = tuple_arity(&hir.defs.get(id).name) else {
+                return false;
+            };
+            let E::Var {
+                res: word_hir::HirVarRef::Local(local),
+                ..
+            } = base.kind
+            else {
+                return matches!(&base.kind,E::Var{name,..} if name=="ret" && source.is_none())
+                    && field.parse::<usize>().is_ok_and(|i| i < arity);
+            };
+            *source.get_or_insert(local) == local && field.parse::<usize>().is_ok_and(|i| i < arity)
+        })
+}
+
 pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError) -> bool {
     if !matches!(error.code, "E_PROOF_TYPE" | "E_PROOF_PURITY") {
         return false;
@@ -71,6 +134,7 @@ pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError)
                 "a proof match requires an enum" => scalar_patterns(&scrutinee.ty, arms, hir),
                 "proof match arms require one boolean expression" => {
                     matches!(scrutinee.ty, HirTy::Enum(..)) && arms.iter().all(tuple_arm)
+                        || matches!(scrutinee.kind, E::Bool(true)) && tuple_case(arms, hir)
                 }
                 _ => false,
             };

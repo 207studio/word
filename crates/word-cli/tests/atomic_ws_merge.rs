@@ -46,6 +46,7 @@ impl Sandbox {
             "b",
             "-o",
             dest,
+            "--target=all",
             "--format=agent",
         ]);
         command
@@ -137,22 +138,27 @@ fn conflicts_and_load_errors_do_not_publish() {
 
 #[cfg(unix)]
 #[test]
-fn verifier_io_failure_cleans_staging_before_exit() {
+fn verifier_failure_cleans_staging_without_a_temporary_cache() {
     let sandbox = Sandbox::new();
     sandbox.write(
         "a/Word.toml",
         format!("[workspace]\nmembers = [\"other\"]\n{MANIFEST}"),
     );
     sandbox.write("a/other/Word.toml", MANIFEST.replace("sample", "other"));
-    sandbox.write("a/other/src/lib.word", SOURCE);
+    sandbox.write(
+        "a/other/src/lib.word",
+        "pub fn bad() -> i64 ens ret == 1 { ret 0 }",
+    );
     let before = tree(&sandbox.0);
     let output = sandbox
         .command("old")
         .env("TMPDIR", sandbox.0.join("old/stale/data.bin"))
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(4), "{output:?}");
-    assert!(String::from_utf8(output.stdout).unwrap().contains("E_IO"));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("E_POSTCOND_FAIL"));
     assert_eq!(tree(&sandbox.0), before);
 }
 

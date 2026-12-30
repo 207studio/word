@@ -2,7 +2,7 @@ mod candidates;
 mod plan;
 mod replay;
 mod snapshot;
-pub(crate) use plan::syntax_edits;
+pub(crate) use plan::{missing_effect_edit, syntax_edits};
 #[path = "spec_lock.rs"]
 pub mod spec_lock;
 
@@ -19,7 +19,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_BUDGET_MS: u64 = 12_000;
-pub const USAGE: &str = "<file.word> [--check] [--budget-ms=N] [--no-cache] [--spec-lock=<baseline.word> [--allow-safe-effects]] [--format=agent|human] [--target=<t>] [--std=DIR]";
+const SAFE_EFFECTS_BUDGET_MS: u64 = 120_000;
+pub const USAGE: &str = "<file.word> [--check] [--budget-ms=N] [--no-cache] [--spec-lock=<baseline.word>] [--allow-safe-effects] [--format=agent|human] [--target=<t>] [--std=DIR]";
 
 struct Options<'a> {
     req: single::Request<'a>,
@@ -89,7 +90,11 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     let flags = Flags {
         use_cache,
         check,
-        budget: Duration::from_millis(budget_ms.unwrap_or(DEFAULT_BUDGET_MS)),
+        budget: Duration::from_millis(budget_ms.unwrap_or(if allow_safe_effects {
+            SAFE_EFFECTS_BUDGET_MS
+        } else {
+            DEFAULT_BUDGET_MS
+        })),
         allow_safe_effects,
     };
     Some(flags.bind(file?, target, std_dir.map(Path::new)))
@@ -125,8 +130,7 @@ pub fn command(args: &[String]) -> i32 {
             )
         }
     };
-    let Some(opts) = options(&args).filter(|o| !o.flags.allow_safe_effects || lock.is_some())
-    else {
+    let Some(opts) = options(&args) else {
         return report_error(
             agent,
             2,
@@ -291,7 +295,12 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     let mut current = &original;
     let mut verified = None;
     let mut next;
-    'round: for round in 0..3 {
+    let rounds = if opts.flags.allow_safe_effects {
+        plan::LIMIT
+    } else {
+        3
+    };
+    'round: for round in 0..rounds {
         if progress.send(current.summary()).is_err() {
             break;
         }
@@ -318,10 +327,14 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             let repaired_syntax = keyword_repair
                 && review.exit <= 1
                 && (lock.is_none() || review.parsed() || spec_lock::parse(&candidate).is_ok());
-            if !repaired_syntax && !review.reduces(current, &insertions) {
+            let propagating = opts.flags.allow_safe_effects && review.propagates_effects(current);
+            if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
-            if review.exit == 0 || repaired_syntax || round == 0 && current.has_certain_edits() {
+            if review.exit == 0
+                || repaired_syntax
+                || !propagating && round == 0 && current.has_certain_edits()
+            {
                 let replay = verify()?;
                 if replay.weakened() {
                     return Ok(Plan::unchanged("rejected", replay));

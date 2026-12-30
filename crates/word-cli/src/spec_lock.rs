@@ -431,12 +431,64 @@ fn flatten_conjuncts(exprs: &[Expr]) -> Vec<&Expr> {
     out
 }
 
+#[derive(Default)]
+struct OpaqueFields {
+    receivers: BTreeSet<String>,
+    paths: BTreeMap<(String, Vec<String>), String>,
+}
+
+impl OpaqueFields {
+    fn project(
+        &mut self,
+        expr: &Expr,
+        ret_var: Option<&str>,
+        exits: &BTreeMap<&str, String>,
+    ) -> Option<Expr> {
+        let mut base = expr;
+        let mut path = Vec::new();
+        while let ExprKind::FieldAccess(receiver, field) = &base.kind {
+            path.push(field.clone());
+            base = receiver;
+        }
+        let ExprKind::Var(name) = &base.kind else {
+            return None;
+        };
+        let root = if name == "ret" {
+            ret_var?
+        } else {
+            exits.get(name.as_str()).unwrap_or(name)
+        };
+        if !self.receivers.contains(root) {
+            return None;
+        }
+        let index = self.paths.len();
+        let field = self
+            .paths
+            .entry((root.to_owned(), path))
+            .or_insert_with(|| format!("$spec_lock_field_{index}"));
+        Some(Expr {
+            kind: ExprKind::Var(field.clone()),
+            span: expr.span,
+        })
+    }
+}
+
 fn rewrite_contract(
     expr: &Expr,
     ret_var: Option<&str>,
     exits: &BTreeMap<&str, String>,
+    opaque: &mut OpaqueFields,
 ) -> Option<Expr> {
-    let rewrite = |e: &Expr| rewrite_contract(e, ret_var, exits);
+    if matches!(expr.kind, ExprKind::FieldAccess(..)) {
+        if let Some(field) = opaque.project(expr, ret_var, exits) {
+            return Some(field);
+        }
+    }
+    if matches!(&expr.kind, ExprKind::Quantifier { binder, .. } if opaque.receivers.contains(binder))
+    {
+        return None;
+    }
+    let mut rewrite = |e: &Expr| rewrite_contract(e, ret_var, exits, opaque);
     use ExprKind::*;
     let kind = match &expr.kind {
         Int(n) => Int(*n),
@@ -446,11 +498,15 @@ fn rewrite_contract(
         Float(f) => Float(*f),
         Unit => Unit,
         Var(name) => {
-            if name == "ret" {
-                Var(ret_var?.to_owned())
+            let root = if name == "ret" {
+                ret_var?
             } else {
-                Var(exits.get(name.as_str()).unwrap_or(name).clone())
+                exits.get(name.as_str()).unwrap_or(name)
+            };
+            if opaque.receivers.contains(root) {
+                return None;
             }
+            Var(root.to_owned())
         }
         BinOp(op, a, b) => BinOp(*op, Box::new(rewrite(a)?), Box::new(rewrite(b)?)),
         UnOp(op, x) => UnOp(*op, Box::new(rewrite(x)?)),
@@ -466,7 +522,7 @@ fn rewrite_contract(
                 let [entry] = args.as_slice() else {
                     return None;
                 };
-                return rewrite_contract(entry, None, &BTreeMap::new());
+                return rewrite_contract(entry, None, &BTreeMap::new(), opaque);
             }
             let args = args.iter().map(rewrite).collect::<Option<Vec<_>>>()?;
             Call {
@@ -547,8 +603,23 @@ fn proves_implication(
     goal: &Expr,
 ) -> bool {
     let include_ret = new_ensures.is_some() && old_fn.ret_ty != ast::Type::Unit;
+    let unknown = |ty: &ast::Type| {
+        let (ast::Type::Struct(name) | ast::Type::Enum(name) | ast::Type::Generic { name, .. }) =
+            ty
+        else {
+            return false;
+        };
+        !old_prog.program.structs.iter().any(|s| s.name == *name)
+            && !old_prog.program.enums.iter().any(|e| e.name == *name)
+            && !old_prog
+                .program
+                .type_aliases
+                .iter()
+                .any(|a| a.name == *name)
+    };
+    let opaque_ret = include_ret && unknown(&old_fn.ret_ty);
     if !old_fn.type_params.is_empty()
-        || (include_ret && old_fn.ret_ownership != ast::Ownership::Copy)
+        || (include_ret && !opaque_ret && old_fn.ret_ownership != ast::Ownership::Copy)
     {
         return false;
     }
@@ -582,11 +653,24 @@ fn proves_implication(
             }
         }
     }
-    let Some(goal) = rewrite_contract(goal, include_ret.then_some("ret"), &exits) else {
+    let ret_var = "$spec_lock_ret";
+    let mut opaque = OpaqueFields::default();
+    params.retain(|p| {
+        if unknown(&p.ty) {
+            opaque.receivers.insert(p.name.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if opaque_ret {
+        opaque.receivers.insert(ret_var.to_owned());
+    }
+    let goal_ret = include_ret.then_some(if opaque_ret { ret_var } else { "ret" });
+    let Some(goal) = rewrite_contract(goal, goal_ret, &exits, &mut opaque) else {
         return false;
     };
-    let ret_var = "$spec_lock_ret";
-    let (ret_ty, body) = if include_ret {
+    let (ret_ty, body) = if include_ret && !opaque_ret {
         params.push(ast::Param {
             name: ret_var.into(),
             ty: old_fn.ret_ty.clone(),
@@ -612,22 +696,65 @@ fn proves_implication(
         (ast::Type::Unit, Vec::new())
     };
     let mut requires = old_fn.requires.clone();
+    if !opaque.receivers.is_empty() {
+        for req in &mut requires {
+            let Some(rewritten) = rewrite_contract(req, None, &BTreeMap::new(), &mut opaque) else {
+                return false;
+            };
+            *req = rewritten;
+        }
+    }
     if let Some(ensures) = new_ensures {
         for clause in ensures {
-            let Some(expr) = rewrite_contract(clause, include_ret.then_some(ret_var), &exits)
+            let Some(expr) =
+                rewrite_contract(clause, include_ret.then_some(ret_var), &exits, &mut opaque)
             else {
                 return false;
             };
             requires.push(expr);
         }
     }
-    verify_implication(old_prog, params, ret_ty, body, requires, &goal)
+    if opaque.paths.is_empty() {
+        return verify_implication(old_prog, params, ret_ty, body, requires, &goal);
+    }
+    let opaque_names: Vec<String> = opaque.paths.into_values().collect();
+    if opaque_names.len() > 3 {
+        return false;
+    }
+    let types = [
+        ast::Type::I64,
+        ast::Type::U64,
+        ast::Type::F64,
+        ast::Type::F32,
+    ];
+    let combinations = types.len().pow(opaque_names.len() as u32);
+    (0..combinations).all(|mut index| {
+        let mut params = params.clone();
+        for name in &opaque_names {
+            params.push(ast::Param {
+                name: name.clone(),
+                ty: types[index % types.len()].clone(),
+                ownership: ast::Ownership::Copy,
+                refinement: None,
+                span,
+            });
+            index /= types.len();
+        }
+        verify_implication(
+            old_prog,
+            params,
+            ret_ty.clone(),
+            body.clone(),
+            requires.clone(),
+            &goal,
+        )
+    })
 }
 
 fn implies_invariant(program: &Baseline, item: &ast::StructDecl, goal: &Expr) -> bool {
     if item.invariants.is_empty()
         || !item.type_params.is_empty()
-        || rewrite_contract(goal, None, &BTreeMap::new()).is_none()
+        || rewrite_contract(goal, None, &BTreeMap::new(), &mut OpaqueFields::default()).is_none()
     {
         return false;
     }

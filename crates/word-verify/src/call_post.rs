@@ -498,6 +498,11 @@ impl<'a> UnitCx<'_, 'a> {
         ret: &CallResult,
     ) {
         let sig = call.sig;
+        if crate::summary::forwarded_callback(call.cx.f) == Some(&sig.name)
+            && crate::summary::wrapping_callback(sig)
+        {
+            return;
+        }
         let Some(body) = crate::summary::returned_expression(sig) else {
             return;
         };

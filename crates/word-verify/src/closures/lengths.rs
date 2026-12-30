@@ -530,12 +530,7 @@ fn writes_in<'a>(
     writes
 }
 
-pub(super) fn walk_sites<'a>(
-    program: &Program,
-    types: &word_own::TypeTable,
-    f: &'a FnDecl,
-    mut visit: impl FnMut(&'a Expr, &Snapshot),
-) {
+fn entry_snapshot(program: &Program, f: &FnDecl) -> Snapshot {
     let mut entry = Snapshot::default();
     for req in &f.requires {
         entry
@@ -555,7 +550,21 @@ pub(super) fn walk_sites<'a>(
             }
         }
     }
-    let mut blocks = vec![(f.body.as_slice(), entry, Callbacks::new())];
+    entry
+}
+
+pub(super) fn walk_sites<'a>(
+    program: &Program,
+    types: &word_own::TypeTable,
+    f: &'a FnDecl,
+    mut binding: impl FnMut(&'a str, &Type, &Snapshot),
+    mut visit: impl FnMut(&'a Expr, &Snapshot),
+) {
+    let mut blocks = vec![(
+        f.body.as_slice(),
+        entry_snapshot(program, f),
+        Callbacks::new(),
+    )];
     while let Some((block, mut state, mut callbacks)) = blocks.pop() {
         for stmt in block {
             let children = word_cap::items::child_blocks(stmt);
@@ -715,6 +724,10 @@ pub(super) fn walk_sites<'a>(
                 }
                 _ => {}
             }
+            if let StmtKind::Let { name, ty, .. } | StmtKind::GhostLet { name, ty, .. } = &stmt.kind
+            {
+                binding(name, ty, &state);
+            }
         }
     }
 }
@@ -732,44 +745,96 @@ pub(crate) fn collect(
         return Bounds::new();
     }
     let mut incoming = BTreeMap::<String, Vec<Site>>::new();
+    let mut created = BTreeMap::<String, Vec<Site>>::new();
     for f in &program.functions {
-        walk_sites(program, types, f, |e, state| {
-            let ExprKind::Call { callee, args, .. } = &e.kind else {
-                return;
-            };
-            if !state.unchanged(callee) || f.params.iter().any(|p| p.name == *callee) {
-                return;
-            }
-            let Some(sig) = view.sig_named(&f.crate_name, callee) else {
-                return;
-            };
-            if !is_closure_body_name(&sig.name) && !is_static_instance_name(&sig.name) {
-                return;
-            }
-            let mut site = Site {
-                caller: fn_canonical_key(f),
-                ..Site::default()
-            };
-            for (param, arg) in sig.params.iter().zip(args) {
-                let length = captured(&sig, param);
-                if !length && !scalar_capture(&sig, param) {
-                    continue;
-                }
-                let key = if length {
-                    format!("{}.len", param.name)
-                } else {
-                    param.name.clone()
+        let mut previous = None;
+        walk_sites(
+            program,
+            types,
+            f,
+            |slot, ty, state| {
+                let Some((name, index)) = slot.rsplit_once("_slot_") else {
+                    return;
                 };
-                if let Some(value) = state.locals.value(arg, length) {
+                if !is_closure_body_name(name) {
+                    return;
+                }
+                let Some(sig) = view.sig_named(&f.crate_name, name) else {
+                    return;
+                };
+                let Ok(index) = index.parse::<usize>() else {
+                    return;
+                };
+                let Some(p) = sig.params.get(index) else {
+                    return;
+                };
+                let key = if captured(&sig, p) {
+                    format!("{}.len", p.name)
+                } else if scalar_capture(&sig, p) {
+                    p.name.clone()
+                } else {
+                    return;
+                };
+                let sites = created.entry(fn_canonical_key(&sig)).or_default();
+                if previous.is_none_or(|(target, last)| name != target || index <= last) {
+                    sites.push(Site {
+                        caller: fn_canonical_key(f),
+                        ..Site::default()
+                    });
+                }
+                previous = Some((name, index));
+                let site = sites.last_mut().unwrap();
+                let suffix = if matches!(ty, Type::Slice(_)) {
+                    ".len"
+                } else {
+                    ""
+                };
+                if let Some(value) = state.locals.path(&format!("{slot}{suffix}")) {
                     site.bind(key, value);
                 }
-            }
-            state.guards.translate(&site.names, &mut site.facts);
-            incoming
-                .entry(fn_canonical_key(&sig))
-                .or_default()
-                .push(site);
-        });
+                state.guards.translate(&site.names, &mut site.facts);
+            },
+            |e, state| {
+                let ExprKind::Call { callee, args, .. } = &e.kind else {
+                    return;
+                };
+                if !state.unchanged(callee) || f.params.iter().any(|p| p.name == *callee) {
+                    return;
+                }
+                let Some(sig) = view.sig_named(&f.crate_name, callee) else {
+                    return;
+                };
+                if !is_closure_body_name(&sig.name) && !is_static_instance_name(&sig.name) {
+                    return;
+                }
+                let mut site = Site {
+                    caller: fn_canonical_key(f),
+                    ..Site::default()
+                };
+                for (param, arg) in sig.params.iter().zip(args) {
+                    let length = captured(&sig, param);
+                    if !length && !scalar_capture(&sig, param) {
+                        continue;
+                    }
+                    let key = if length {
+                        format!("{}.len", param.name)
+                    } else {
+                        param.name.clone()
+                    };
+                    if let Some(value) = state.locals.value(arg, length) {
+                        site.bind(key, value);
+                    }
+                }
+                state.guards.translate(&site.names, &mut site.facts);
+                incoming
+                    .entry(fn_canonical_key(&sig))
+                    .or_default()
+                    .push(site);
+            },
+        );
+    }
+    for (key, sites) in created {
+        incoming.entry(key).or_insert(sites);
     }
     let mut known = Bounds::new();
     loop {

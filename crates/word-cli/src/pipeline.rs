@@ -14,6 +14,10 @@ pub const UNVERIFIED_GENERIC_CODE: &str = "W_UNVERIFIED_GENERIC";
 const UNVERIFIED_GENERIC_MESSAGE: &str =
     "generic template(s) are never instantiated and therefore NOT verified";
 
+const PROOF_CALL: &str = "proof calls require a statically known pure function";
+const PROOF_CALL_HINT: &str =
+    "bind the closure call result to a local variable first: let r = f(...); assert(r == ...);";
+
 const LOOP_OLD_CONTEXT: &str = "before the loop to reference pre-loop values in `inv`";
 const LOOP_OLD_HINT: &str =
     "capture the initial value before the loop (e.g. `let x0 = x;`) and reference `x0` in `inv`";
@@ -120,8 +124,29 @@ pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) 
         .unwrap_or(("E_MONO", "fix the generic declaration or instantiation"))
 }
 
-pub fn order_diagnostics(diagnostics: &mut [Diagnostic]) {
+pub fn order_diagnostics(
+    diagnostics: &mut Vec<Diagnostic>,
+    program: &ast::Program,
+    sources: &word_ast::SourceMap,
+) {
+    if diagnostics.iter().any(|d| {
+        !d.owner_crate.starts_with("std-")
+            && (d.code.starts_with("E_IFACE_SIG")
+                || d.code == "E_TYPE_MISMATCH"
+                    && d.message.contains("impl ")
+                    && d.message.contains("iface "))
+    }) {
+        diagnostics.retain(|d| {
+            !d.owner_crate.starts_with("std-")
+                || !program.functions.iter().any(|f| {
+                    f.mono_origin.is_some() && f.name == d.function && f.crate_name == d.owner_crate
+                })
+        });
+    }
     for d in diagnostics.iter_mut() {
+        if let Some(edit) = crate::fix::missing_effect_edit(d, program, sources) {
+            d.edits.push(edit);
+        }
         if d.code == "E_OLD_POSITION" && d.message.contains(LOOP_OLD_CONTEXT) {
             d.code = "E_LOOP_OLD";
             d.repair_hint = LOOP_OLD_HINT.into();
@@ -462,7 +487,7 @@ impl CheckedUnit {
         let enabled = cache.is_some();
         let mut report = verifier.verify_scheduled(cache, scheduler);
         if !report.diagnostics.is_empty() {
-            order_diagnostics(&mut report.diagnostics);
+            order_diagnostics(&mut report.diagnostics, &program, sources);
             return Err(report.diagnostics);
         }
         let hir_fallbacks = verifier.hir_fallbacks();
@@ -778,6 +803,11 @@ pub(crate) fn mono_diagnostic(
             }
         };
     let (function, message) = mono_context(program, span, code, &message);
+    let (message, hint) = if code == "E_MONO" && message.contains(PROOF_CALL) {
+        (PROOF_CALL, PROOF_CALL_HINT.to_owned())
+    } else {
+        (message, hint)
+    };
     Diagnostic {
         code,
         cause: word_verify::DiagCause::Semantic,
@@ -828,7 +858,7 @@ pub fn monomorphize(
             ))
         })
         .collect();
-    order_diagnostics(&mut diagnostics);
+    order_diagnostics(&mut diagnostics, program, sources);
     Err(diagnostics)
 }
 

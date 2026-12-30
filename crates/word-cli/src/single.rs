@@ -164,7 +164,11 @@ pub fn check_plain(
             };
             modular_queries = mod_report.fresh_queries;
             if !mod_report.diagnostics.is_empty() {
-                pipeline::order_diagnostics(&mut mod_report.diagnostics);
+                pipeline::order_diagnostics(
+                    &mut mod_report.diagnostics,
+                    &raw_resolved,
+                    &source_map,
+                );
                 return Err(rejected(mod_report.diagnostics, Vec::new()));
             }
             modular_verified = pipeline::modular_templates(&program, verified_fns, "");

@@ -6,7 +6,7 @@ use word_parse::lexer::{tokenize, TokenKind};
 use super::replay::{Problem, Review};
 use crate::scan::Scan;
 
-const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = 8;
 
 pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     use TokenKind::*;
@@ -204,7 +204,7 @@ impl History {
         selected.sort_by_key(|(_, e)| (e.start_byte, &e.replacement));
         selected.dedup_by(|(a, x), (b, y)| {
             *x == *y
-                && (a.code == "E_EFFECT_DENIED" && b.code == a.code
+                && (effect_code(&a.code) && effect_code(&b.code) && a.function == b.function
                     || invariant_code(&a.code) && invariant_code(&b.code))
         });
         self.remaining = self.remaining.checked_sub(selected.len())?;
@@ -243,6 +243,105 @@ fn proof_position(tokens: &[word_parse::lexer::Token], at: usize) -> bool {
             Ident(name) => matches!(name.as_str(), "forall" | "exists" | "ghost" | "assert"),
             _ => false,
         })
+}
+
+pub(super) fn effect_code(code: &str) -> bool {
+    matches!(
+        code,
+        "E_EFFECT_DENIED" | "E_CAPABILITY_MISSING" | "E_EFFECT_MISSING"
+    )
+}
+
+pub(crate) fn missing_effect_edit(
+    d: &word_verify::Diagnostic,
+    program: &word_ast::Program,
+    sources: &word_ast::SourceMap,
+) -> Option<EditCandidate> {
+    use TokenKind::*;
+    if !effect_code(d.code) || !d.edits.is_empty() {
+        return None;
+    }
+    let contract = d.violated_contract.as_deref()?;
+    let effect = contract.strip_prefix("eff { ")?.strip_suffix(" }")?;
+    if !safe_effect(effect) {
+        return None;
+    }
+    let f = program.functions.iter().find(|f| {
+        f.name == d.function
+            && f.span.file_id == d.span.file_id
+            && !f.is_proof()
+            && f.mono_origin.is_none()
+            && !f.is_extern_c
+    })?;
+    let snapshot = sources.snapshot(f.span.file_id)?;
+    let text = snapshot.text();
+    let scan = Scan::new(text).ok()?;
+    let pos = |span: word_ast::Span| {
+        scan.tokens
+            .iter()
+            .position(|t| (t.span.line, t.span.col) == (span.line, span.col))
+    };
+    let start = pos(f.span)?;
+    let name = crate::ws::demangle_local(&word_pkg::normalize_crate_ident(&f.crate_name), &f.name);
+    let name = f.method_name.as_deref().unwrap_or(name);
+    if scan.tokens[start].kind != Fn
+        || !matches!(&scan.tokens.get(start+1)?.kind, Ident(s) if s == name)
+    {
+        return None;
+    }
+    let first = pos(f.body.first()?.span)?;
+    let body = first.checked_sub(1)?;
+    if body <= start || scan.tokens[body].kind != LBrace {
+        return None;
+    }
+    let (at, replacement) =
+        if let Some(offset) = scan.tokens[start..body].iter().rposition(|t| t.kind == Eff) {
+            let open = start + offset + 1;
+            if scan.tokens[open].kind != LBrace {
+                return None;
+            }
+            let close = open
+                + 1
+                + scan.tokens[open + 1..body]
+                    .iter()
+                    .position(|t| t.kind == RBrace)?;
+            if !(open + 1..close)
+                .filter(|&i| scan.tokens[i].kind != Comma)
+                .map(|i| &text[scan.spans[i].clone()])
+                .eq(f.effects.iter().map(String::as_str))
+            {
+                return None;
+            }
+            if close == open + 1 {
+                (scan.spans[open].end, effect.to_owned())
+            } else {
+                let last = close - 1 - usize::from(scan.tokens[close - 1].kind == Comma);
+                (scan.spans[last].end, format!(", {effect}"))
+            }
+        } else {
+            if !f.effects.is_empty() {
+                return None;
+            }
+            let at = scan.spans[body].start;
+            let gap = if text[..at].ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            (at, format!("{gap}{contract} "))
+        };
+    EditCandidate::new(
+        snapshot,
+        &d.file,
+        &sha256_hex(text.as_bytes()),
+        word_ast::ByteRange {
+            file_id: f.span.file_id,
+            start: at,
+            end: at,
+        },
+        replacement,
+        Applicability::Certain,
+    )
 }
 
 pub(super) fn safe_effect(name: &str) -> bool {
@@ -296,7 +395,7 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<(String, I
     } else {
         let mut effects = Vec::new();
         for (p, e) in group {
-            if p.code != "E_EFFECT_DENIED" || p.function != problem.function {
+            if !effect_code(&p.code) || p.function != problem.function {
                 return None;
             }
             effects.push(effect(e)?);
@@ -312,10 +411,12 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<(String, I
             if matches!(edit.replacement.as_str(), ")" | "}" | "]")
                 && before.spans[pos - 1].end == at
                 && !proof_position(&before.tokens, pos) => {}
-        ("E_EFFECT_DENIED", [Eff, LBrace, .., RBrace, Eof])
-            if effect(edit).is_some() && before.tokens[pos].kind == LBrace => {}
-        ("E_EFFECT_DENIED", [Comma | Ident(_), .., Eof])
-            if effect(edit).is_some()
+        (code, [Eff, LBrace, .., RBrace, Eof])
+            if effect_code(code) && effect(edit).is_some() && before.tokens[pos].kind == LBrace => {
+        }
+        (code, [Comma | Ident(_), .., Eof])
+            if effect_code(code)
+                && effect(edit).is_some()
                 && matches!(before.tokens[pos].kind, RBrace | Comma)
                 && before.tokens[..pos]
                     .iter()

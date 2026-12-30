@@ -71,6 +71,30 @@ struct Field {
     materialize: bool,
 }
 
+impl Field {
+    fn ghost_value(&self) -> Option<(Type, Expr)> {
+        match &self.param.ty {
+            Type::Slice(_) => Some((
+                Type::I64,
+                Expr {
+                    span: self.value.span,
+                    kind: ExprKind::Call {
+                        callee: "slice.len".into(),
+                        args: vec![self.value.clone()],
+                        type_args: Vec::new(),
+                    },
+                },
+            )),
+            ty if self.param.ownership != Ownership::Inout
+                && (ty.is_integer() || *ty == Type::Bool) =>
+            {
+                Some((ty.clone(), self.value.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Callback {
     pub argument: StaticArg,
@@ -545,6 +569,19 @@ impl Mono<'_> {
                 });
                 var(&slot, c.origin)
             } else {
+                if let Some(out) = local.as_deref_mut() {
+                    if let Some((ty, value)) = field.ghost_value() {
+                        out.push(Stmt {
+                            span: c.origin,
+                            kind: StmtKind::GhostLet {
+                                name: format!("{target}_slot_{i}"),
+                                ty,
+                                value,
+                                update: false,
+                            },
+                        });
+                    }
+                }
                 field.value
             };
             values.push(value);
