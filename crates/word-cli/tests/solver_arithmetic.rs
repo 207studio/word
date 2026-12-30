@@ -85,7 +85,7 @@ fn z3_rechecks_symbolic_arithmetic_without_replacing_real_witnesses() {
         let proof = verify(source, true, 0);
         assert!(proof.contains(r#""unsat": 1"#) && proof.contains(r#""trust_assumptions": ["z3"]"#), "{proof}");
     }
-    let failed = verify("fn bad(x:i64,y:i64) -> i64 req x >= 1 && x <= 1000 && y >= 1 && y <= 1000 ens ret <= 1000 { ret x*y; }", true, 1);
+    let failed = verify("fn bad(x:i64,y:i64) -> i64 req x >= 0 && x <= 100 && y >= 0 && y <= 100 ens ret != 35 { ret x*y; }", true, 1);
     assert!(
         failed.contains(r#""sat": 1"#) && failed.contains("real_counterexample"),
         "{failed}"
@@ -103,7 +103,7 @@ fn z3_rechecks_symbolic_arithmetic_without_replacing_real_witnesses() {
     };
     let (x, y) = (value("x"), value("y"));
     assert!(
-        (1..=1000).contains(&x) && (1..=1000).contains(&y) && x * y > 1000,
+        (0..=100).contains(&x) && (0..=100).contains(&y) && x * y == 35,
         "{failed}"
     );
 }
