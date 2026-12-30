@@ -6,6 +6,7 @@ pub(super) struct Origin {
     pub fields: Vec<String>,
     pub exclusive: bool,
     pub holder: Vec<String>,
+    pub symbolic: bool,
 }
 
 pub(super) type Loans = BTreeSet<Origin>;
@@ -17,6 +18,10 @@ pub(super) fn project(loans: Loans, fields: &[String]) -> Loans {
             if !overlaps(&loan.holder, fields) {
                 return None;
             }
+            if loan.symbolic && fields.len() > loan.holder.len() {
+                loan.fields.extend_from_slice(&fields[loan.holder.len()..]);
+                loan.fields.truncate(DEPTH_LIMIT);
+            }
             loan.holder.drain(..fields.len().min(loan.holder.len()));
             Some(loan)
         })
@@ -26,6 +31,7 @@ pub(super) fn project(loans: Loans, fields: &[String]) -> Loans {
 pub(super) fn embed(loans: &mut Loans, fields: &[String], src: Loans) {
     loans.extend(src.into_iter().map(|mut loan| {
         loan.holder.splice(..0, fields.iter().cloned());
+        loan.holder.truncate(DEPTH_LIMIT);
         loan
     }));
 }
@@ -139,19 +145,12 @@ impl Pass<'_, '_> {
             .filter(|p| *p != Ownership::Copy)
     }
 
-    pub(super) fn incoming_slice(&self, e: &Expr) -> bool {
-        self.table
-            .slice_sources
-            .all_sources(&self.crate_name, e, &mut |name| {
-                self.var(name).is_some_and(|v| v.incoming_slice)
-            })
-    }
-
     pub(super) fn origins(&self, e: &Expr, exclusive: bool, out: &mut Loans) {
         if let Some(path) = place_path(e) {
             if let Some(root) = self.binding_id(&path[0]) {
                 out.insert(Origin {
                     holder: Vec::new(),
+                    symbolic: false,
                     root,
                     fields: path[1..].to_vec(),
                     exclusive,
@@ -161,13 +160,15 @@ impl Pass<'_, '_> {
         }
         match &e.kind {
             ExprKind::Call { callee, args, .. } => {
-                if let Some(inputs) = self.table.slice_sources.inputs(&self.crate_name, callee) {
-                    for &i in inputs {
-                        if let Some(arg) = args.get(i) {
-                            self.origins(arg, exclusive, out);
+                if let Some(sig) = self.table.sig(&self.crate_name, callee) {
+                    if let Some(inputs) = self.table.slice_sources(sig) {
+                        for source in inputs {
+                            if let Some(arg) = args.get(source.param) {
+                                self.origins(arg, exclusive, out);
+                            }
                         }
+                        return;
                     }
-                } else if let Some(sig) = self.table.sig(&self.crate_name, callee) {
                     for (p, a) in sig.params.iter().zip(args) {
                         if matches!(p.ownership, Ownership::View | Ownership::Inout)
                             || self.contains_slice(Some(&p.ty))
@@ -177,7 +178,13 @@ impl Pass<'_, '_> {
                     }
                 } else if matches!(
                     callee.as_str(),
-                    "slice.from_array" | "slice.from_buf" | "mem.slice" | "slice.get" | PLACE
+                    "slice.from_array"
+                        | "slice.from_buf"
+                        | "mem.slice"
+                        | "slice.get"
+                        | "slice.sub"
+                        | "slice.subslice"
+                        | PLACE
                 ) {
                     if let Some(a) = args.first() {
                         self.origins(a, exclusive, out)
@@ -233,6 +240,7 @@ impl Pass<'_, '_> {
                     fields.extend(loan.fields.iter().cloned());
                     work.push(Origin {
                         holder: loan.holder.clone(),
+                        symbolic: parent.symbolic,
                         root: parent.root,
                         fields,
                         exclusive: loan.exclusive || parent.exclusive,
@@ -291,16 +299,16 @@ impl Pass<'_, '_> {
         if !matches!(sig.ret_ty, Type::Slice(_)) {
             return None;
         }
-        if self
-            .table
-            .slice_sources
-            .inputs(&self.crate_name, callee)
-            .is_some()
-        {
-            Some(Ownership::View)
-        } else if sig.params.iter().any(|p| p.ownership == Ownership::Inout) {
+        let inputs = self.table.slice_sources(sig);
+        let has = |kind| {
+            sig.params.iter().enumerate().any(|(i, p)| {
+                p.ownership == kind
+                    && inputs.is_none_or(|sources| sources.iter().any(|s| s.param == i))
+            })
+        };
+        if has(Ownership::Inout) {
             Some(Ownership::Inout)
-        } else if sig.params.iter().any(|p| p.ownership == Ownership::View) {
+        } else if has(Ownership::View) || inputs.is_some_and(|sources| !sources.is_empty()) {
             Some(Ownership::View)
         } else {
             None

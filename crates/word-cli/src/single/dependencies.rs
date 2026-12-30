@@ -204,22 +204,17 @@ fn bundle_key(target: &str, name: &str) -> String {
     )
 }
 
-pub(super) fn with_libraries(
+pub(crate) fn with_libraries(
     ws: &ResolvedWorkspace,
     closure: &[String],
     target: &str,
     layers: &ProofLayers,
     proof: &ProofOptions,
 ) -> ProofOptions {
-    let Some((_, deps)) = closure.split_last() else {
-        return proof.clone();
-    };
-    let Some(source) = layers.fallback(deps) else {
-        return proof.clone();
-    };
-    let bundles = deps
+    let bundles = closure
         .iter()
         .filter_map(|name| {
+            let source = layers.fallback(name)?;
             let (_, summary) = Dependencies::library(ws, name, target)?;
             let bundle = record::ProofBundle::load(
                 source,
@@ -311,23 +306,35 @@ pub(super) fn verify(
     if root_results.iter().any(|r| !r.diagnostics.is_empty()) || deps.is_empty() {
         return Ok(root_results);
     }
-    let check_all = |root_results: Vec<CrateVerifyResult>| {
-        let mut results = check(deps)?;
-        results.extend(root_results);
-        Ok(results)
-    };
+    let mut results = verify_selected(ws, deps, target, scheduler, cache)?;
+    results.extend(root_results);
+    Ok(results)
+}
+
+pub(crate) fn verify_selected(
+    ws: &ResolvedWorkspace,
+    selected: &[String],
+    target: &str,
+    scheduler: &Scheduler,
+    cache: &ProofLayers,
+) -> Result<Vec<CrateVerifyResult>, String> {
+    let check = |names| verify_with_layers(ws, names, target, scheduler, cache).map(|s| s.results);
     let Some(dir) = cache.dir.as_deref() else {
-        return check_all(root_results);
+        return check(selected);
     };
-    let fallback = cache.fallback(deps);
     let proof = &scheduler.proof;
     let strict = ProofOptions::default();
     let mut cached = BTreeMap::new();
     let mut missing = Vec::new();
     let mut pending = BTreeMap::new();
-    for name in deps {
-        let Some((library, summary)) = Dependencies::library(ws, name, target) else {
-            return check_all(root_results);
+    for name in selected {
+        let Some((library, summary)) = cache
+            .is_library(name)
+            .then(|| Dependencies::library(ws, name, target))
+            .flatten()
+        else {
+            missing.push(name.clone());
+            continue;
         };
         let key = |options: &ProofOptions| {
             Some(record::digest(
@@ -345,12 +352,15 @@ pub(super) fn verify(
                 record::read(dir, DOMAIN_PROOF, &key(options)?, summary.inputs.as_bytes())?;
             Dependencies::decode(record, ws, name, options)
         };
-        let hit = if proof.is_default() {
-            load(proof)
-        } else {
-            load(&strict).or_else(|| load(proof))
-        }
-        .or_else(|| summary.seeded(ws, name, &library, fallback?));
+        let hit = load(&strict)
+            .or_else(|| summary.seeded(ws, name, &library, cache.fallback(name)?))
+            .or_else(|| {
+                if proof.is_default() {
+                    None
+                } else {
+                    load(proof)
+                }
+            });
         if let Some(result) = hit {
             cached.insert(name.clone(), result);
         } else {
@@ -380,14 +390,12 @@ pub(super) fn verify(
         }
         cached.insert(result.crate_name.clone(), result);
     }
-    let mut results = deps
+    selected
         .iter()
         .map(|name| {
             cached
                 .remove(name)
                 .ok_or_else(|| format!("missing verification result for '{name}'"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    results.extend(root_results);
-    Ok(results)
+        .collect()
 }

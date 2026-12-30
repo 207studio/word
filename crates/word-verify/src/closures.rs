@@ -81,6 +81,7 @@ struct Context<'a> {
     functions: HashMap<String, &'a FnDecl>,
     table: TypeTable<'a>,
     effects: BTreeMap<String, word_cap::FnEffects>,
+    drop_keys: BTreeMap<String, String>,
     obligations: Obligations,
     proofs: proof::Proofs,
 }
@@ -144,11 +145,14 @@ pub fn collect_closure_plan(
         })
         .collect::<Vec<_>>();
     if targets.is_empty() {
-        return word_hir::Elaboration::default();
+        return word_hir::Elaboration {
+            sealed_effects: policy.sealed.clone(),
+            ..word_hir::Elaboration::default()
+        };
     }
     let (items, _) = word_cap::items::build(program);
     let effects = items.analyze_effects(policy).transitive;
-    let elaboration = word_hir::collect_closure_plans(
+    let mut elaboration = word_hir::collect_closure_plans(
         program,
         &|caller, decl| {
             effects
@@ -157,6 +161,7 @@ pub fn collect_closure_plan(
         },
         issues,
     );
+    elaboration.sealed_effects = policy.sealed.clone();
     let mut plans = HashMap::<&str, Vec<&ClosurePlan>>::new();
     for plan in elaboration.closures.values() {
         plans
@@ -173,6 +178,11 @@ pub fn collect_closure_plan(
             .map(|f| (fn_canonical_key(f), f))
             .collect(),
         table: TypeTable::new(program),
+        drop_keys: items
+            .units
+            .iter()
+            .map(|u| (u.key.clone(), fn_canonical_key(&u.function)))
+            .collect(),
         effects,
         obligations: Obligations::default(),
         proofs: proof::Proofs::default(),
@@ -280,10 +290,35 @@ impl Check<'_, '_> {
     }
 
     fn drop_effects(&self, ty: &Type) -> Effects {
-        let mut effects = self.cx.table.info.effects(ty);
-        if let Type::Struct(n) | Type::Enum(n) | Type::Generic { name: n, .. } = ty {
-            let key = self.cx.table.type_key(&self.owner.crate_name, n);
-            effects.extend(self.callee_effects(&word_own::drop_node_name(&key)));
+        let caller = &self.owner.crate_name;
+        let mut effects = self
+            .cx
+            .table
+            .info
+            .visible_effects(ty, caller, &self.cx.policy.sealed);
+        let mut pending = vec![ty];
+        while let Some(current) = pending.pop() {
+            let name = match current {
+                Type::Array(elem, _) | Type::NamedArray(elem, _) => {
+                    pending.push(elem);
+                    continue;
+                }
+                Type::Struct(name) | Type::Enum(name) => name,
+                Type::Generic { name, args } => {
+                    pending.extend(args);
+                    name
+                }
+                _ => continue,
+            };
+            let key = self.cx.table.type_key(caller, name);
+            if let Some(sources) = self
+                .cx
+                .drop_keys
+                .get(&key)
+                .and_then(|k| self.cx.effects.get(k))
+            {
+                effects.extend(visible_effects(self.cx.policy, caller, sources));
+            }
         }
         effects
     }

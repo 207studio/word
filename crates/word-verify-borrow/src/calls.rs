@@ -1,4 +1,7 @@
-use super::{content, expr_alias_path, holds_pointer, root_var, single_slot, AliasEdge, Flow, Val};
+use super::{
+    content, expr_alias_path, holds_pointer, root_var, single_slot, slice_path, AliasEdge, Flow,
+    Val,
+};
 use crate::counts::Counter;
 use crate::prov::{
     embed, flatten, is_exact, is_zero, join_slot, portable, reindexed, single, write, Mask, Origin,
@@ -350,10 +353,38 @@ impl<'t, 'a> Flow<'t, 'a> {
             out.temp = !matches!(sig.projection, Ownership::View | Ownership::Inout);
             if self.contains_slice(sig.ret_ty) {
                 out.borrow = all.borrow;
-                for val in vals {
+                for val in &vals {
                     join_slot(&mut out.borrow, &flatten(&val.prov));
                 }
-            } else if sig.projection != Ownership::Copy {
+            }
+            if let Some(sources) = table.slice_sources(sig) {
+                for source in sources {
+                    let Some(val) = vals.get(source.param) else {
+                        continue;
+                    };
+                    out.borrows(val);
+                    let input = slice_path(&source.projection);
+                    let output = slice_path(&source.holder);
+                    let projected = self.project(&val.prov, &input, val.sweep);
+                    join_slot(&mut out.borrow, &flatten(&projected));
+                    let mut roots = val.project_roots(&input);
+                    if matches!(val.ty, Some(Type::Array(..) | Type::NamedArray(..))) {
+                        if let Some((peer, dst_prefix)) =
+                            args.get(source.param).and_then(expr_alias_path)
+                        {
+                            roots.insert(AliasEdge {
+                                peer,
+                                dst_prefix,
+                                src_prefix: String::new(),
+                            });
+                        }
+                    }
+                    out.roots.extend(roots.into_iter().map(|mut edge| {
+                        edge.src_prefix.insert_str(0, &output);
+                        edge
+                    }));
+                }
+            } else if !self.contains_slice(sig.ret_ty) && sig.projection != Ownership::Copy {
                 out.borrow = flatten(&out.prov);
             }
             if !holds_pointer(out.ty.as_ref()) {

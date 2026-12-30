@@ -1,6 +1,6 @@
 mod usage;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use word_ast::{
@@ -23,6 +23,7 @@ pub(crate) struct Closures {
     pub owners: BTreeMap<String, (String, Vec<usize>)>,
     pub pending: VecDeque<Rc<Body>>,
     pub context: Context,
+    sealed_effects: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Closures {
@@ -31,7 +32,10 @@ impl Closures {
     }
 
     pub fn new(plans: Elaboration) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            sealed_effects: plans.sealed_effects,
+            ..Self::default()
+        };
         for (key, plan) in plans.closures {
             result
                 .plans
@@ -382,10 +386,12 @@ impl Mono<'_> {
             };
             if capture.mode == CaptureMode::Move && !copy {
                 let info = self.drop_info();
+                let caller = &self.crate_name;
+                let sealed = &self.closures.sealed_effects;
                 let needed = info
-                    .effects(&raw_ty)
+                    .visible_effects(&raw_ty, caller, sealed)
                     .into_iter()
-                    .chain(info.effects(&capture.ty));
+                    .chain(info.visible_effects(&capture.ty, caller, sealed));
                 if access == Ownership::Own {
                     effects.extend(needed);
                 } else {

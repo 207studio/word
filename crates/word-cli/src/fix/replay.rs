@@ -59,8 +59,20 @@ impl Problem {
             })
     }
 
-    fn key(&self) -> (&str, &str, usize, usize, &str) {
-        (&self.file, &self.code, self.line, self.col, &self.message)
+    fn key(&self, insertions: &[plan::Insertion]) -> (&str, &str, &str, usize, usize, &str) {
+        let shift = insertions
+            .iter()
+            .filter(|i| i.file == self.file && i.line == self.line && i.col <= self.col)
+            .map(|i| i.width)
+            .sum::<usize>();
+        (
+            &self.file,
+            &self.function,
+            &self.code,
+            self.line,
+            self.col + shift,
+            &self.message,
+        )
     }
 }
 
@@ -285,15 +297,15 @@ impl Review {
         true
     }
 
-    pub fn reduces(&self, old: &Self) -> bool {
-        let previous: BTreeSet<_> = old.problems.iter().map(Problem::key).collect();
-        let next: BTreeSet<_> = self.problems.iter().map(Problem::key).collect();
+    pub fn reduces(&self, old: &Self, insertions: &[plan::Insertion]) -> bool {
+        let previous: BTreeSet<_> = old.problems.iter().map(|p| p.key(insertions)).collect();
+        let next: BTreeSet<_> = self.problems.iter().map(|p| p.key(&[])).collect();
         self.exit <= 1
             && self.problems.len() < old.problems.len()
             && next.len() < previous.len()
             && next.is_subset(&previous)
             && old.problems.iter().all(|problem| {
-                !next.contains(&problem.key())
+                !next.contains(&problem.key(insertions))
                     || !problem
                         .edits
                         .iter()

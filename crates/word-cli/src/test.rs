@@ -8,7 +8,7 @@ use std::process;
 use std::time::{Duration, Instant};
 
 use word_ir_lower::OptLevel;
-use word_pkg::{ManifestFile, ResolvedWorkspace};
+use word_pkg::ManifestFile;
 use word_verify::{Diagnostic, ProofOptions};
 
 use crate::json::{
@@ -180,7 +180,7 @@ impl Options<'_> {
     fn project(&self, root: &Path, path: &Path, report: &mut Report) -> Result<()> {
         let loaded =
             load::workspace(root, self.target, self.std).map_err(|e| report.package(&e))?;
-        self.workspace(loaded.ws, path, report)
+        self.workspace(loaded, path, report)
     }
 
     fn file(&self, path: &Path, report: &mut Report) -> Result<()> {
@@ -189,7 +189,7 @@ impl Options<'_> {
         if let Some(loaded) =
             load::single_file(file, self.target, self.std).map_err(|e| report.package(&e))?
         {
-            return self.workspace(loaded.ws, path, report);
+            return self.workspace(loaded, path, report);
         }
         let (mut program, map) =
             load_program_with_imports(file).map_err(|e| report.load_error(e))?;
@@ -204,7 +204,7 @@ impl Options<'_> {
             file,
             target: self.target,
             std_dir: self.std,
-            use_cache: false,
+            use_cache: true,
             jobs: crate::ws::default_jobs(),
             artifact: if suite.is_some() {
                 crate::pipeline::ArtifactKind::TestHarness
@@ -227,6 +227,8 @@ impl Options<'_> {
                 return Ok(());
             }
         };
+        report.cache_hits += checked.report.cached_hits;
+        report.fresh_queries += checked.report.fresh_queries;
         report.trust = report.trust.union(checked.trust);
         report.runtime_checks += checked.unit.runtime_checks.len();
         report.unverified.extend(checked.unverified);
@@ -238,10 +240,14 @@ impl Options<'_> {
 
     fn workspace(
         &self,
-        mut workspace: ResolvedWorkspace,
+        loaded: load::LoadedWorkspace,
         path: &Path,
         report: &mut Report,
     ) -> Result<()> {
+        let load::LoadedWorkspace {
+            ws: mut workspace,
+            std_used,
+        } = loaded;
         let mut suites = Vec::new();
         let mut selected = BTreeSet::new();
         for (name, krate) in &mut workspace.crates {
@@ -288,10 +294,25 @@ impl Options<'_> {
             .filter(|k| selected.contains(*k))
             .cloned()
             .collect();
-        let scheduler =
-            crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&self.proof);
-        let mut summary =
-            ws::verify_workspace_crates(&workspace, &order, self.target, &scheduler, false, None);
+        let mut layers = ws::ProofLayers::new(&workspace, true, std_used.as_deref());
+        for (name, _, _) in &suites {
+            layers.exclude(name);
+        }
+        let proof = single::dependencies::with_libraries(
+            &workspace,
+            &order,
+            self.target,
+            &layers,
+            &self.proof,
+        );
+        let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&proof);
+        let mut summary = layers.verify(&workspace, &order, self.target, &scheduler)?;
+        report.cache_hits += summary.total_cache_hits();
+        report.fresh_queries += summary
+            .results
+            .iter()
+            .map(|r| r.fresh_queries)
+            .sum::<usize>();
         let mut rejected = BTreeSet::new();
         summary.results.retain_mut(|result| {
             if result.diagnostics.is_empty() {
@@ -304,7 +325,7 @@ impl Options<'_> {
         let verified = summary.results.iter().map(|result| &result.crate_name);
         let unverified = summary.unverified_generics();
         report.trust = report.trust.union(
-            Trust::of_crates(&workspace, verified)
+            Trust::of_workspace(&workspace, verified, std_used.as_deref().map(Path::new))
                 .with_unverified(&unverified)
                 .with_check_origins(&summary.results)
                 .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum()),
@@ -319,8 +340,9 @@ impl Options<'_> {
                 .map_err(|e| report.package(&e))?;
             linked.functions.push(suite.dispatch.clone());
             word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
-            let unit = match check_linked(&workspace, linked, &name, self.target, &scheduler, false)
-                .and_then(|(unit, _)| {
+            let unit = match check_linked(&workspace, linked, &name, self.target, &scheduler, true)
+                .and_then(|(unit, fresh_queries)| {
+                    report.fresh_queries += fresh_queries;
                     unit.select(
                         crate::pipeline::ArtifactKind::TestHarness,
                         &workspace.source_map,
@@ -368,6 +390,8 @@ struct Outcome {
 
 #[derive(Default)]
 struct Report {
+    cache_hits: usize,
+    fresh_queries: usize,
     trust: Trust,
     runtime_checks: usize,
     unverified: Vec<String>,
@@ -439,7 +463,9 @@ impl Report {
                 );
             }
             println!(
-                r#"], "diagnostics": [{}], "errors": {}, {}{}}}"#,
+                r#"], "cache_hits": {}, "fresh_queries": {}, "diagnostics": [{}], "errors": {}, {}{}}}"#,
+                self.cache_hits,
+                self.fresh_queries,
                 diagnostics.join(", "),
                 json_str_array(self.errors.iter().map(String::as_str)),
                 crate::trust::solver_stats_field(proof),

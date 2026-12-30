@@ -43,9 +43,9 @@ fn counted_bounds(cond: &Expr) -> Option<(&Expr, &Expr)> {
     }
 }
 
-fn counted_step<'a>(cond: &'a Expr, body: &[Stmt]) -> Option<(&'a str, &'a str)> {
+fn counted_step<'a>(cond: &'a Expr, body: &[Stmt]) -> Option<(&'a str, &'a Expr)> {
     let (lhs, rhs) = counted_bounds(cond)?;
-    let (ExprKind::Var(counter), ExprKind::Var(bound)) = (&lhs.kind, &rhs.kind) else {
+    let ExprKind::Var(counter) = &lhs.kind else {
         return None;
     };
     let StmtKind::Assign { name, value } = &body.last()?.kind else {
@@ -60,7 +60,7 @@ fn counted_step<'a>(cond: &'a Expr, body: &[Stmt]) -> Option<(&'a str, &'a str)>
     {
         return None;
     }
-    Some((counter, bound))
+    Some((counter, rhs))
 }
 
 fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<String> {
@@ -68,11 +68,15 @@ fn exact_for_range_counter(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> 
         return None;
     }
     let (counter, hi) = counted_step(cond, body)?;
-    hi.starts_with("__for_hi_").then(|| counter.to_owned())
+    matches!(&hi.kind, ExprKind::Var(name) if name.starts_with("__for_hi_"))
+        .then(|| counter.to_owned())
 }
 
 fn counted_return(test_prefix: &[Stmt], cond: &Expr, body: &[Stmt]) -> Option<(String, i128)> {
     let (counter, bound) = counted_step(cond, body)?;
+    let ExprKind::Var(bound) = &bound.kind else {
+        return None;
+    };
     if !test_prefix.is_empty() || counter == bound || body.len() != 2 {
         return None;
     }
@@ -115,7 +119,7 @@ fn starts_at_zero(prefix: &[Stmt], var: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn counted_loop<'a>(prefix: &'a [Stmt], stmt: &'a Stmt) -> Option<(&'a Stmt, Option<&'a str>)> {
+fn counted_loop<'a>(prefix: &'a [Stmt], stmt: &'a Stmt) -> Option<(&'a Stmt, Option<String>)> {
     if matches!(stmt.kind, StmtKind::While { .. }) {
         return Some((stmt, None));
     }
@@ -153,16 +157,16 @@ fn counted_loop<'a>(prefix: &'a [Stmt], stmt: &'a Stmt) -> Option<(&'a Stmt, Opt
     let StmtKind::While { cond, body, .. } = &inner.kind else {
         return None;
     };
-    let ExprKind::Var(bound) = &end.kind else {
-        return None;
-    };
+    let (counter, bound) = counted_step(cond, body)?;
     (else_body.is_empty()
         && lower.starts_with("__for_lo_")
         && upper.starts_with("__for_hi_")
         && start.pattern_integer() == Some(0)
         && matches!(&value.kind, ExprKind::Var(v) if v == lower)
-        && counted_step(cond, body)? == (name.as_str(), upper.as_str()))
-        .then_some((inner, Some(bound)))
+        && matches!(end.kind, ExprKind::Var(_) | ExprKind::Int(_))
+        && counter == name
+        && matches!(&bound.kind, ExprKind::Var(v) if v == upper))
+    .then(|| (inner, Some(end.to_source())))
 }
 
 fn counted_invariants(
@@ -183,7 +187,11 @@ fn counted_invariants(
         return None;
     };
     let (counter, bound) = counted_step(cond, body)?;
-    let bound = range_bound.unwrap_or(bound);
+    if !matches!(bound.kind, ExprKind::Var(_) | ExprKind::Int(_)) {
+        return None;
+    }
+    let text = bound.to_source();
+    let bound = range_bound.unwrap_or(&text);
     if !test_prefix.is_empty()
         || counter == bound
         || counter.starts_with("__")
@@ -278,11 +286,13 @@ fn counted_invariants(
             }
             ExprKind::Var(v) => {
                 let key = if v == counter { bound } else { v.as_str() };
-                crate::interval::extract_lin_bounds(
-                    &st.path_conds,
-                    &LinExpr::var(st.current_ssa(key)),
-                )
-                .and_then(|(_, hi)| i64::try_from(hi).ok())
+                key.parse::<i64>().ok().or_else(|| {
+                    crate::interval::extract_lin_bounds(
+                        &st.path_conds,
+                        &LinExpr::var(st.current_ssa(key)),
+                    )
+                    .and_then(|(_, hi)| i64::try_from(hi).ok())
+                })
             }
             _ => None,
         };
@@ -300,6 +310,13 @@ fn counted_invariants(
                 ),
             );
             add(binary(BinOp::And, low, high));
+        }
+        if step.pattern_integer().is_some() {
+            add(binary(
+                BinOp::Eq,
+                acc.as_ref().clone(),
+                binary(BinOp::Mul, lhs.clone(), step.as_ref().clone()),
+            ));
         }
         break;
     }
@@ -368,10 +385,11 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let prefix = &f.body[..i];
                 let (inner, bound) = counted_loop(prefix, stmt)?;
-                counted_invariants(f, st, prefix, inner, bound).map(|inv| (i, inner, bound, inv))
+                counted_invariants(f, st, prefix, inner, bound.as_deref())
+                    .map(|inv| (i, inner, bound, inv))
             })?;
         candidates.into_iter().find_map(|(inv, text)| {
-            let edit = crate::edits::Written::invariant(map, stmt, bound, &text)?;
+            let edit = crate::edits::Written::invariant(map, stmt, bound.as_deref(), &text)?;
             self.replay_edit(f, |decl| {
                 let target = match &mut decl.body[i].kind {
                     StmtKind::If { then_body, .. } => &mut then_body[1].kind,

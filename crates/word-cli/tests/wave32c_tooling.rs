@@ -111,7 +111,8 @@ fn both_parallel_commands_classify_each_contract_by_agent() {
         if command == "parallel-merge" {
             args.extend(["-o", "out.word", "--allow-contract-weakening"]);
         }
-        let human = run(&dir, &args, 0);
+        let exit = i32::from(command == "parallel-check");
+        let human = run(&dir, &args, exit);
         assert!(
             human.contains(r#"contract_strengthened=["agent_a:f"]"#),
             "{human}"
@@ -122,7 +123,7 @@ fn both_parallel_commands_classify_each_contract_by_agent() {
         );
         args.push("--format=agent");
         check_json(
-            &run(&dir, &args, 0),
+            &run(&dir, &args, exit),
             r#"
 assert report["contract_strengthenings"] == ["agent_a:f"]
 assert report["contract_weakenings"] == ["agent_b:g"]
@@ -181,7 +182,7 @@ extern "C" fn probe(n: i64) -> i64 ens ret >= 5;
                 "b.word",
                 "--format=agent",
             ],
-            0,
+            1,
         ),
         r#"
 assert report["contract_strengthenings"] == []

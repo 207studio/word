@@ -34,10 +34,19 @@ pub(crate) fn in_source_terms(text: String) -> String {
 }
 
 pub(crate) fn in_source_witness(witness: BTreeMap<String, i128>) -> BTreeMap<String, i128> {
-    witness
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with(RESERVED) && !name.contains(PAYLOAD))
-        .collect()
+    let mut values = witness;
+    values.retain(|name, _| !name.starts_with(RESERVED) && !name.contains(PAYLOAD));
+    let visible = |name: &str| {
+        !name.contains('#')
+            && !name.ends_with(".buf.cap")
+            && !name.ends_with(".buf.ptr")
+            && !name.contains(".table.")
+            && !name.starts_with("old(__")
+    };
+    if values.keys().any(|name| visible(name)) {
+        values.retain(|name, _| visible(name));
+    }
+    values
 }
 
 fn distance(a: &str, b: &str) -> usize {

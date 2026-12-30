@@ -331,7 +331,18 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
             vec![var(name), Int(0), Int(1)],
         )))]
     };
-    let check = |use_match, name: &str| {
+    let mut second = function("second", None, expr(var("q")));
+    second.ret_ty = Type::Slice(Box::new(Type::I64));
+    second.params[0].ty = second.ret_ty.clone();
+    let mut q = second.params[0].clone();
+    q.name = "q".into();
+    second.params.push(q);
+    let program = Program {
+        functions: vec![second],
+        ..Program::default()
+    };
+    let table = TypeTable::new(&program);
+    let check = |use_match, forward, name: &str| {
         let read = ExprKind::Index(Box::new(expr(var(name))), Box::new(expr(Int(0))));
         let mut f = function("f", None, call(6, "mem.load_i64", vec![read, Int(0)]));
         let cond = expr(ExprKind::BinOp(
@@ -368,6 +379,14 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
             )
         };
         let array = || expr(ExprKind::ArrayLit(vec![expr(Int(0))]));
+        let result = if forward {
+            bind(
+                "result",
+                call(3, "second", vec![slice("z").kind, var("out")]),
+            )
+        } else {
+            bind("result", expr(var("out")))
+        };
         f.body.splice(
             ..0,
             [
@@ -377,6 +396,7 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
                 bind("s", slice("x")),
                 bind("t", slice("y")),
                 choice,
+                result,
                 stmt(StmtKind::Assign {
                     name: "s".into(),
                     value: slice("z"),
@@ -384,16 +404,15 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
                 stmt(StmtKind::Expr(call(
                     4,
                     "slice.set",
-                    vec![var("out"), Int(0), var("p")],
+                    vec![var("result"), Int(0), var("p")],
                 ))),
                 stmt(StmtKind::Expr(call(5, "mem.free", vec![var("p"), Int(8)]))),
             ],
         );
         let empty = BTreeMap::new();
-        let program = Program::default();
         analyze(
             Context {
-                table: &TypeTable::new(&program),
+                table: &table,
                 callee_keys: &BTreeMap::new(),
                 derefs: &BTreeMap::new(),
                 frees: &empty,
@@ -411,16 +430,16 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
         .0
         .diags
     };
-    for use_match in [false, true] {
+    for (use_match, forward) in [(false, false), (true, false), (false, true), (true, true)] {
         for name in ["x", "y"] {
-            let errors = check(use_match, name);
+            let errors = check(use_match, forward, name);
             assert!(
                 errors
                     .iter()
                     .any(|(at, msg)| at.line == 6 && msg.contains("use-after-free")),
-                "{use_match} {name} {errors:?}"
+                "{use_match} {forward} {name} {errors:?}"
             );
         }
-        assert!(check(use_match, "z").is_empty());
+        assert!(check(use_match, forward, "z").is_empty());
     }
 }

@@ -103,9 +103,13 @@ impl Scheduler {
         }
     }
 
-    pub fn with_proof(mut self, proof: &word_verify::ProofOptions) -> Self {
-        self.proof = proof.clone();
-        self
+    pub fn with_proof(&self, proof: &word_verify::ProofOptions) -> Self {
+        Self {
+            proof: proof.clone(),
+            jobs: self.jobs,
+            budget: self.budget,
+            samples: Mutex::default(),
+        }
     }
 
     pub fn batch<T: Send>(

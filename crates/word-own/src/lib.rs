@@ -15,6 +15,7 @@ mod loans;
 use loans::Loans;
 mod slices;
 pub use exits::{BodyPlan, DropAction, ExitIndex, ExitKind, ExitPlan, ExitPlans, HirPath};
+pub use slices::SliceSource;
 
 const DEPTH_LIMIT: usize = 24;
 const TYPE_NODE_LIMIT: usize = 4096;
@@ -102,7 +103,10 @@ impl OwnReport {
     }
 }
 
+#[derive(Clone)]
 pub struct Sig<'a> {
+    index: usize,
+    owner: &'a str,
     pub params: &'a [Param],
     pub ret_ty: &'a Type,
     pub projection: Ownership,
@@ -173,7 +177,7 @@ pub struct TypeTable<'a> {
     structs: HashMap<String, &'a StructDecl>,
     enums: HashMap<String, &'a EnumDecl>,
     sigs: HashMap<String, Sig<'a>>,
-    slice_sources: slices::SliceSources,
+    summaries: HashMap<usize, slices::Summary>,
     iface_tps: HashMap<String, Vec<String>>,
     consts: HashMap<String, Type>,
     memo: [Mutex<HashMap<String, HashMap<Type, Memo>>>; 4],
@@ -187,7 +191,7 @@ impl<'a> TypeTable<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             sigs: HashMap::new(),
-            slice_sources: slices::SliceSources::new(p),
+            summaries: HashMap::new(),
             iface_tps: HashMap::new(),
             consts: HashMap::new(),
             memo: Default::default(),
@@ -200,39 +204,31 @@ impl<'a> TypeTable<'a> {
             t.enums.insert(e.name.clone(), e);
             t.enums.insert(qualified(&e.crate_name, &e.name), e);
         }
+        let mut index = p.functions.len();
         for f in &p.extern_fns {
-            let projection = Ownership::Copy;
             let sig = Sig {
+                index,
+                owner: &f.crate_name,
                 params: &f.params,
                 ret_ty: &f.ret_ty,
-                projection,
+                projection: Ownership::Copy,
             };
-            t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(
-                f.name.clone(),
-                Sig {
-                    params: &f.params,
-                    ret_ty: &f.ret_ty,
-                    projection,
-                },
-            );
+            t.sigs
+                .insert(qualified(&f.crate_name, &f.name), sig.clone());
+            t.sigs.insert(f.name.clone(), sig);
+            index += 1;
         }
-        for f in &p.functions {
-            let projection = f.ret_ownership;
+        for (index, f) in p.functions.iter().enumerate() {
             let sig = Sig {
+                index,
+                owner: &f.crate_name,
                 params: &f.params,
                 ret_ty: &f.ret_ty,
-                projection,
+                projection: f.ret_ownership,
             };
-            t.sigs.insert(qualified(&f.crate_name, &f.name), sig);
-            t.sigs.insert(
-                f.name.clone(),
-                Sig {
-                    params: &f.params,
-                    ret_ty: &f.ret_ty,
-                    projection,
-                },
-            );
+            t.sigs
+                .insert(qualified(&f.crate_name, &f.name), sig.clone());
+            t.sigs.insert(f.name.clone(), sig);
         }
         for iface in &p.ifaces {
             for m in &iface.methods {
@@ -240,17 +236,21 @@ impl<'a> TypeTable<'a> {
                 t.sigs.insert(
                     key.clone(),
                     Sig {
+                        index,
+                        owner: &iface.crate_name,
                         params: &m.params,
                         ret_ty: &m.ret_ty,
                         projection: m.ret_ownership,
                     },
                 );
+                index += 1;
                 t.iface_tps.insert(key, iface.type_params.clone());
             }
         }
         for c in &p.consts {
             t.consts.insert(c.name.clone(), c.ty.clone());
         }
+        t.summarize_slices(p);
         t
     }
 
@@ -497,6 +497,7 @@ struct LoopCtx {
 
 struct Pass<'t, 'a> {
     table: &'t TypeTable<'a>,
+    summary: Option<&'t mut slices::Summary>,
     excluded_instance: Option<&'t Type>,
     crate_name: String,
     copy_params: BTreeSet<String>,
@@ -743,7 +744,9 @@ impl<'t, 'a> Pass<'t, 'a> {
             loans: Loans::new(),
             binding: (live && self.needs_drop(ty.as_ref())).then_some(key),
             name: name.to_string(),
-            incoming_slice: is_param && view && matches!(ty, Some(Type::Slice(_))),
+            incoming_slice: is_param
+                && (view || ownership == Ownership::Copy)
+                && matches!(ty, Some(Type::Slice(_))),
             ty,
             view,
             inout,
@@ -766,8 +769,12 @@ impl<'t, 'a> Pass<'t, 'a> {
                 v.outlives || !v.derived && v.loans.is_empty() && !self.needs_drop(v.ty.as_ref())
             }),
             ExprKind::Call { callee, args, .. } => match self.table.sig(&self.crate_name, callee) {
-                Some(sig) => sig.params.iter().zip(args).all(|(p, a)| {
-                    let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout);
+                Some(sig) => sig.params.iter().zip(args).enumerate().all(|(i, (p, a))| {
+                    let borrowed = matches!(p.ownership, Ownership::View | Ownership::Inout)
+                        || self
+                            .table
+                            .slice_sources(sig)
+                            .is_some_and(|sources| sources.iter().any(|src| src.param == i));
                     let temporary = self.needs_drop(Some(&p.ty))
                         && place_path(a).is_none()
                         && !self.is_borrow_call(a);
@@ -1119,6 +1126,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             ExprKind::EnumVariant {
                 enum_name,
+                variant,
                 payload,
                 type_args,
                 ..
@@ -1134,7 +1142,7 @@ impl<'t, 'a> Pass<'t, 'a> {
                 if let Some(p) = payload {
                     let v = self.value(p, Use::Move);
                     self.no_escape(&v, &p.span);
-                    out.loans = v.loans;
+                    loans::embed(&mut out.loans, &[format!("?{variant}")], v.loans);
                 }
                 out
             }
@@ -1282,8 +1290,9 @@ impl<'t, 'a> Pass<'t, 'a> {
         let mut places: Vec<(Vec<String>, bool, Span)> = Vec::new();
         let mut any_from_drop = false;
         let mut any_derived = false;
+        let mut borrowed_input = false;
         let mut loans = Loans::new();
-        let sources = table.slice_sources.inputs(&self.crate_name, callee);
+        let sources = table.slice_sources(sig);
         let mut lent = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             let Some(p) = sig.params.get(i) else {
@@ -1334,6 +1343,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             };
             let temporary =
                 p.ownership == Ownership::View && !is_place(arg) && !self.is_borrow_call(arg);
+            let returned = sources.is_none_or(|inputs| inputs.iter().any(|src| src.param == i));
             let mut v = self.value(arg, if temporary { Use::Move } else { mode });
             if temporary && self.needs_drop(v.ty.as_ref()) {
                 self.record_drop(v.ty.as_ref(), &arg.span);
@@ -1380,6 +1390,18 @@ impl<'t, 'a> Pass<'t, 'a> {
                 self.value(arg, Use::Move);
             }
             self.check_lent(&lent);
+            if let Some(inputs) = sources.filter(|_| returned) {
+                borrowed_input |= matches!(p.ownership, Ownership::View | Ownership::Inout);
+                for src in inputs.iter().filter(|src| src.param == i) {
+                    let mut held = loans::project(v.loans.clone(), &src.projection);
+                    if held.is_empty()
+                        || matches!(eff_param_ty, Type::Array(..) | Type::NamedArray(..))
+                    {
+                        self.origins(arg, p.ownership == Ownership::Inout, &mut held);
+                    }
+                    loans::embed(&mut loans, &src.holder, held);
+                }
+            }
             if self.independent_copy(sig, p, &eff_param_ty)
                 && !move_only
                 && !v.derived
@@ -1449,13 +1471,6 @@ impl<'t, 'a> Pass<'t, 'a> {
                     }
                 }
             }
-            if sources.is_some_and(|inputs| inputs.contains(&i)) {
-                if v.loans.is_empty() {
-                    self.origins(arg, false, &mut loans);
-                } else {
-                    loans.extend(v.loans);
-                }
-            }
         }
         for i in 0..places.len() {
             for j in 0..i {
@@ -1491,9 +1506,7 @@ impl<'t, 'a> Pass<'t, 'a> {
             None => sig.ret_ty.clone(),
         };
         let derived = match &ret {
-            Type::Slice(_) => {
-                (any_from_drop || self.slice_loan(e).is_some()) && !self.incoming_slice(e)
-            }
+            Type::Slice(_) => (any_from_drop || borrowed_input) && !self.incoming_slice(e),
             _ => {
                 (any_from_drop && !matches!(ret, Type::Unit) && self.contains_slice(Some(&ret)))
                     || self.view_struct(Some(&ret))
@@ -2009,7 +2022,13 @@ impl<'t, 'a> Pass<'t, 'a> {
                         .is_some_and(|t| self.contains_slice(Some(t)));
                 self.check_unpack(b, payload.as_ref(), &scrutinee.span);
                 let mut loans = if self.contains_slice(payload.as_ref()) {
-                    peek.loans.clone()
+                    if let Some(ExprKind::EnumVariant { variant, .. }) =
+                        arm.pattern.as_ref().map(|p| &p.kind)
+                    {
+                        loans::project(peek.loans.clone(), &[format!("?{variant}")])
+                    } else {
+                        peek.loans.clone()
+                    }
                 } else {
                     Loans::new()
                 };
@@ -2643,15 +2662,17 @@ impl<'t, 'a> Pass<'t, 'a> {
             }
             StmtKind::Return(e) => {
                 self.check_inout_position(e, false);
-                if self.projection {
-                    self.value(e, Use::Read);
+                let v = if self.projection {
+                    self.value(e, Use::Read)
                 } else {
                     self.transfer = Some(Vec::new());
                     let v = self.value(e, Use::Move);
                     self.returning_borrow = self.borrows_from_params(e);
                     self.no_escape(&v, &s.span);
                     self.returning_borrow = false;
-                }
+                    v
+                };
+                self.record_return(e, v);
                 self.exit(self.index.at(path), ExitKind::Return, 0, s.span);
                 true
             }
@@ -2666,7 +2687,7 @@ impl<'t, 'a> Pass<'t, 'a> {
 }
 
 pub fn analyze<'a>(table: &TypeTable<'a>, f: &FnDecl, self_name: Option<&str>) -> OwnReport {
-    analyze_bindings(table, f, self_name, None)
+    analyze_bindings(table, f, self_name, None, None)
 }
 
 pub fn analyze_without_instance(
@@ -2675,7 +2696,7 @@ pub fn analyze_without_instance(
     self_name: Option<&str>,
     instance: &Type,
 ) -> OwnReport {
-    analyze_bindings(table, f, self_name, Some(instance))
+    analyze_bindings(table, f, self_name, Some(instance), None)
 }
 
 fn analyze_bindings(
@@ -2683,6 +2704,7 @@ fn analyze_bindings(
     f: &FnDecl,
     self_name: Option<&str>,
     excluded_instance: Option<&Type>,
+    summary: Option<&mut slices::Summary>,
 ) -> OwnReport {
     if f.is_proof() {
         return OwnReport::default();
@@ -2699,6 +2721,7 @@ fn analyze_bindings(
         .collect();
     let mut pass = Pass {
         table,
+        summary,
         excluded_instance,
         crate_name: f.crate_name.clone(),
         copy_params,
@@ -2732,6 +2755,15 @@ fn analyze_bindings(
             true,
             false,
         );
+        if pass.summary.is_some() && table.contains_slice_or_tp(&f.crate_name, &p.ty, 0) {
+            pass.scopes[0][i].loans.insert(loans::Origin {
+                root: i,
+                fields: Vec::new(),
+                exclusive: false,
+                holder: Vec::new(),
+                symbolic: true,
+            });
+        }
         if self_name == Some(p.name.as_str()) {
             if let Some(v) = pass.scopes[0].last_mut() {
                 v.live = false;

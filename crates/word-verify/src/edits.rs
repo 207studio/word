@@ -656,4 +656,51 @@ mod tests {
             .iter()
             .all(|d| d.edits.is_empty()));
     }
+
+    #[test]
+    fn wave36_constant_range_repairs() {
+        let nested: String = (0..8)
+            .map(|k| format!("let d{k} = 0; while d{k} < i dec i - d{k} {{ d{k} += 1; }} "))
+            .collect();
+        for n in [4, 8] {
+            for body in [
+                format!("for i in 0..{n} {{{nested} total = total + 3;}}"),
+                format!(
+                    "let i=0; while i < {n} dec {n} - i {{{nested} total = total + 3; i = i + 1;}}"
+                ),
+            ] {
+                let src = format!(
+                    "fn sum()->i64 ens ret == {} {{let total=0; {body} ret total;}}",
+                    n * 3
+                );
+                let errors = diagnose(&src, "sum.word", true);
+                let d = errors
+                    .iter()
+                    .find(|d| !d.edits.is_empty())
+                    .unwrap_or_else(|| panic!("{src} {errors:?}"));
+                let repaired = apply(&src, d);
+                assert!(
+                    repaired.contains("inv ") && repaired.contains("i * 3"),
+                    "{repaired}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave36_literal_prefix_sum_repair() {
+        let src = "fn total(view xs:Slice<i64>) -> i64 req 4 <= xs.len
+            req forall j in 0..4 => 0 <= xs[j] && xs[j] <= 7
+            ens 0 <= ret && ret <= 28 {
+                let acc = 0;
+                for i in 0..4 { acc += xs[i]; }
+                ret acc;
+            }";
+        let errors = diagnose(src, "sum.word", true);
+        let d = errors
+            .iter()
+            .find(|d| !d.edits.is_empty())
+            .unwrap_or_else(|| panic!("{errors:?}"));
+        assert!(apply(src, d).contains("i * 7"));
+    }
 }

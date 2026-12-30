@@ -8,8 +8,7 @@ See the [standard library and syntax cheatsheet](STD_CHEATSHEET.md) for signatur
 wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
 wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-cache]
 wordc test <file> [--solver=z3] [--runtime-checks]
-wordc run <file>
-wordc run --interp <file>
+wordc run [--interp] <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
 wordc ws verify <dir> --format=agent
 wordc ws build <dir> --crate=<name>
@@ -20,24 +19,26 @@ wordc ws audit <dir> --format=agent
 2. Verify. Require exit 0 and top-level `"ok": true`. Review warnings and trust (§5–6).
 3. Preview repairs with `wordc fix <file> --check --format=agent`. Omit `--check` to write.
 4. Reverify with the same baseline, target and imports. Run representative inputs, then build.
-5. For a `Word.toml` workspace, verify members, build the selected crate and audit capability budgets.
+5. Verify workspace members, build the selected crate and audit capability budgets.
 
-Use `--std=std/word-std` from the repository root for std imports. Keep it on run, fix and build.
+Exit codes are 0 for success, 1 for proof, merge or lock failure, 2 for parse, CLI or semantic errors,
+3 for audit or policy violations and 4 for I/O or interpreter errors. Use `--std=std/word-std` for std imports.
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-`wordc fix` uses the proof cache by default. Budget expiry (default 12 seconds) gives `unresolved`,
-exit 1 and no source change. A `planned` preview also exits 1. Check the status before retrying.
+`fix` uses cached proofs. Preview (`planned`) and timeout (12 s default, `unresolved`) exit 1 without writing.
+`partial` exits 1 after applying verified `certain` edits. Review the remaining diagnostics.
 `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
 
-- Declare `fn id(x: i64) -> i64 { ret x; }`. Omit the result for unit. Use braces for bodies.
+- `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
+- `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`.
 - Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. `.Value(x) if x > 0 => x` binds a payload and tests a guard.
   Cover guard failure too. Use `_` for fallback. A bare in-scope local matches by value equality.
-  Choose a fresh name for a binding. End a returned match expression with `};`.
+  Use fresh bindings and end a returned match with `};`.
 - Write `|x| expr` where a callable bound supplies the type, or `|x: i64| x` for a local.
   Use `move |x: i64| x +% offset` for capture by value. This copies scalars and moves owned non-Copy values.
 - `for i in 0..n` excludes n. `for (k, v) in map` borrows key/value pairs from a HashMap.
@@ -83,8 +84,7 @@ exit 1 and no source change. A `planned` preview also exits 1. Check the status 
   Add `inv` after the range or condition for other facts. Prove it initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
-- Define pure helpers with `ghost fn valid(x: i64) -> bool { ret x >= 0; }` or pure single-expression
-  `fn` helpers for contracts (`req valid(x)`). Keep `ghost fn` calls out of runtime expressions.
+- Use pure single-expression helpers or proof-only `ghost fn valid(x: i64) -> bool { ret x >= 0; }`.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
   including floating-point NaNs. `assert(...);` introduces a proof obligation.

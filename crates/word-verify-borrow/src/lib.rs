@@ -409,6 +409,21 @@ fn generalize_indices(segs: &[&str]) -> String {
     out
 }
 
+fn slice_path(fields: &[String]) -> String {
+    let mut path = String::new();
+    for field in fields {
+        if field == "[]" {
+            path.push_str(ANY_INDEX);
+        } else {
+            if !field.starts_with('?') {
+                path.push('.');
+            }
+            path.push_str(field);
+        }
+    }
+    path
+}
+
 fn expr_alias_path(e: &Expr) -> Option<(String, String)> {
     match &e.kind {
         ExprKind::Var(n) => Some((n.clone(), String::new())),

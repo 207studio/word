@@ -153,6 +153,7 @@ state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
 pub(crate) enum WitnessBinding<'a> {
     Arguments(&'a crate::call_user::UserCall<'a>),
+    Precondition(&'a crate::call_user::UserCall<'a>, &'a Expr),
     Predicate(&'a Expr),
     Operand(&'a str, &'a LinExpr),
 }
@@ -168,7 +169,7 @@ impl WitnessBinding<'_> {
         };
         match self {
             Self::Predicate(_) => {}
-            Self::Arguments(call) => {
+            Self::Arguments(call) | Self::Precondition(call, _) => {
                 for (param, arg) in call.sig.params.iter().zip(call.cx.arg_lins) {
                     let Some(v) = arg.as_ref().and_then(value) else {
                         continue;
@@ -188,6 +189,26 @@ impl WitnessBinding<'_> {
             }
         }
     }
+}
+
+fn constant_violation(
+    call: &crate::call_user::UserCall<'_>,
+    req: &Expr,
+    st: &VerifyState,
+) -> Option<Model> {
+    let mut values = Model::new();
+    let mut pending = vec![req];
+    while let Some(expr) = pending.pop() {
+        if let ExprKind::Var(name) = &expr.kind {
+            let pos = call.sig.params.iter().position(|p| p.name == *name)?;
+            let arg = call.cx.arg_lins.get(pos)?.as_ref()?;
+            let value = crate::numeric::fixed_int(st, arg)?;
+            values.insert(name.clone(), value);
+        } else {
+            pending.extend(crate::own::children(expr));
+        }
+    }
+    (!values.is_empty() && crate::concrete::eval(req, &values)? == 0).then_some(values)
 }
 
 fn source_model(
@@ -559,17 +580,27 @@ impl<'a> UnitCx<'_, 'a> {
         self.check_with_fallback(f, st, goal, obligation, Some(site), None)
     }
 
-    fn suggest_nonlinear_solver(&mut self, st: &VerifyState, goal: &Formula) {
-        if self.options.z3_enabled() || !self.nonlinear_goal(st, goal) {
+    pub(crate) fn suggest_nonlinear_solver(&mut self, st: &VerifyState, goal: &Formula) {
+        if self.options.z3_enabled()
+            || self
+                .diagnostics
+                .last()
+                .is_none_or(|d| d.classification() != "solver_incomplete")
+            || !(self.nonlinear_goal(st, goal)
+                || st
+                    .path_conds
+                    .cone(goal, &self.definitions)
+                    .facts
+                    .iter()
+                    .any(|fact| self.nonlinear_goal(st, fact)))
+        {
             return;
         }
         let diagnostic = self.diagnostics.last_mut().unwrap();
-        if diagnostic.classification() == "solver_incomplete" {
-            let hint = diagnostic
-                .fix_hint
-                .get_or_insert_with(|| diagnostic.repair_hint.clone());
-            hint.push_str("; retry with `--solver=z3` for nonlinear arithmetic");
-        }
+        let hint = diagnostic
+            .fix_hint
+            .get_or_insert_with(|| diagnostic.repair_hint.clone());
+        hint.push_str("; retry with `--solver=z3` for nonlinear arithmetic");
     }
 
     pub(crate) fn check_with_fallback(
@@ -626,32 +657,50 @@ impl<'a> UnitCx<'_, 'a> {
             other => other,
         };
         let concrete = match (&outcome, &binding) {
-            (Err(_), Some(args @ WitnessBinding::Arguments(_)))
-                if code == "E_PRECOND_FAIL"
-                    && st.witness_guards.is_empty()
-                    && st.active_loop_invs.is_empty()
-                    && st.loop_entries.is_empty()
-                    && goal.vars().is_empty()
-                    && goal.eval(&Model::new()) == Some(false) =>
+            (Err(error), Some(WitnessBinding::Precondition(call, req)))
+                if st.active_loop_invs.is_empty() =>
             {
-                let mut values = Model::new();
-                args.project(&Model::new(), &mut values);
-                (!values.is_empty()).then_some(values)
+                constant_violation(call, req, st).filter(|_| {
+                    goal.vars().is_empty()
+                        || !matches!(error, ProveErr::Counterexample(model)
+                        if matches!(self.classify_model(f, st, goal, model),
+                            (crate::DiagCause::RealCounterexample, Some(_))))
+                })
             }
-            (Err(error), Some(WitnessBinding::Predicate(predicate)))
+            (Err(error), binding)
                 if !self.discovery.in_trial()
-                    && (!st.loop_entries.is_empty() || !st.active_loop_invs.is_empty()) =>
+                    && (!st.loop_entries.is_empty() || !st.active_loop_invs.is_empty())
+                    && (matches!(binding, Some(WitnessBinding::Predicate(_)))
+                        || matches!(site, Some(crate::hir_view::CheckAt::Index))
+                            && !exact_range_witness(st, goal)) =>
             {
                 let empty = Model::new();
                 let proposal = match error {
                     ProveErr::Counterexample(model) => model,
                     ProveErr::Unknown(_) => &empty,
                 };
-                crate::concrete::replay(f, &self.entry_facts, proposal, span, code, predicate)
+                let predicate = match binding {
+                    Some(WitnessBinding::Predicate(e)) => Some(*e),
+                    _ => None,
+                };
+                crate::concrete::replay(
+                    f,
+                    &self.entry_facts,
+                    proposal,
+                    span,
+                    code,
+                    predicate,
+                    &|name| self.view.sig_named(&f.crate_name, name).is_none(),
+                )
             }
             _ => None,
         };
-        let outcome = if concrete.is_some() {
+        let outcome = if concrete.is_some()
+            && code == "E_PRECOND_FAIL"
+            && self.prove(&st.path_conds, &Formula::False).is_ok()
+        {
+            Ok(())
+        } else if concrete.is_some() {
             Err(ProveErr::Counterexample(Model::new()))
         } else {
             outcome
@@ -669,7 +718,7 @@ impl<'a> UnitCx<'_, 'a> {
                 };
                 if code == "E_PRECOND_FAIL"
                     && model.is_none()
-                    && matches!(binding, Some(WitnessBinding::Arguments(_)))
+                    && matches!(binding, Some(WitnessBinding::Precondition(..)))
                     && !self.unmodeled_assumption
                     && st.active_loop_invs.is_empty()
                     && st.witness_guards.is_empty()

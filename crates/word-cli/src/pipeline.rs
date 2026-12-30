@@ -14,7 +14,14 @@ pub const UNVERIFIED_GENERIC_CODE: &str = "W_UNVERIFIED_GENERIC";
 const UNVERIFIED_GENERIC_MESSAGE: &str =
     "generic template(s) are never instantiated and therefore NOT verified";
 
+const LOOP_OLD_CONTEXT: &str = "before the loop to reference pre-loop values in `inv`";
+const LOOP_OLD_HINT: &str =
+    "capture the initial value before the loop (e.g. `let x0 = x;`) and reference `x0` in `inv`";
+
 pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) {
+    if message.contains(LOOP_OLD_CONTEXT) {
+        return ("E_LOOP_OLD", LOOP_OLD_HINT);
+    }
     const CODES: &[(&str, &str)] = &[
         (
             "E_CLOSURE_INFER",
@@ -114,6 +121,13 @@ pub(crate) fn mono_code_and_hint(message: &str) -> (&'static str, &'static str) 
 }
 
 pub fn order_diagnostics(diagnostics: &mut [Diagnostic]) {
+    for d in diagnostics.iter_mut() {
+        if d.code == "E_OLD_POSITION" && d.message.contains(LOOP_OLD_CONTEXT) {
+            d.code = "E_LOOP_OLD";
+            d.repair_hint = LOOP_OLD_HINT.into();
+            d.fix_hint = Some(LOOP_OLD_HINT.into());
+        }
+    }
     diagnostics.sort_by(|a, b| {
         fn key(d: &Diagnostic) -> (&str, &str, usize, usize, &str, &str, &str) {
             (

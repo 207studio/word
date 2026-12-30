@@ -535,8 +535,7 @@ impl<'a> UnitCx<'_, 'a> {
                     expr.to_source()
                 ),
                 Some(range),
-                "add range preconditions or use `wrapping_add`/`wrapping_sub`/`wrapping_mul`"
-                    .to_string(),
+                "add range preconditions or use `+%`/`-%`/`*%`".to_string(),
             );
             return None;
         };
@@ -558,7 +557,7 @@ impl<'a> UnitCx<'_, 'a> {
                 msg: &format!("{} overflow possible in `{}`", label, expr.to_source()),
                 violated: Some(range),
                 span: &expr.span,
-                hint: "constrain operands via `req`/`inv` or use explicit `wrapping_add`/`wrapping_sub`/`wrapping_mul`",
+                hint: "constrain operands via `req`/`inv` or use explicit `+%`/`-%`/`*%`",
             },
         );
         st.ranges.push((e.clone(), lo, hi));

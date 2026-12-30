@@ -91,9 +91,12 @@ pub fn quantified_upper_bound(clauses: &[Expr], base: &Expr, bound: &str) -> Opt
             else {
                 return None;
             };
-            if lower.pattern_integer() != Some(0)
-                || !matches!(&upper.kind, ExprKind::Var(v) if v == bound)
-            {
+            let same_bound = match &upper.kind {
+                ExprKind::Var(v) => v == bound,
+                ExprKind::Int(n) => bound.parse::<i64>() == Ok(*n),
+                _ => false,
+            };
+            if lower.pattern_integer() != Some(0) || !same_bound {
                 return None;
             }
             requirements(std::slice::from_ref(body.as_ref()))

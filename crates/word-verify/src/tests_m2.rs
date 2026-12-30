@@ -858,6 +858,10 @@ fn m2b_audit_liskov_inout_old_undecidable_refinements_and_generic_impl() {
     assert_rejects(oracle, "E_IFACE_LISKOV_ENS");
     assert_rejects(
         &oracle.replace("-> i64 { ret x; }", "-> i64 req x >= 0 { ret x; }"),
+        "E_IFACE_LISKOV_ENS",
+    );
+    assert_rejects(
+        &oracle.replace("-> i64 { ret x; }", "-> i64 req x >= 10 { ret x; }"),
         "E_CONTRACT_UNDECIDABLE",
     );
 

@@ -261,7 +261,13 @@ impl<'a> UnitCx<'_, 'a> {
                         fn_ret_ty.display()
                     ),
                     None,
-                    "add an explicit `ret <expr>` along every control-flow path".to_string(),
+                    match f.body.last().map(|stmt| &stmt.kind) {
+                        Some(StmtKind::Match { .. } | StmtKind::If { .. }) => {
+                            "for a tail expression, prefix with `ret match ...` or `ret if ...`"
+                        }
+                        _ => "add an explicit `ret <expr>` along every control-flow path",
+                    }
+                    .to_string(),
                 );
             } else {
                 self.check_no_leaks(f, &st, None, &f.span);
@@ -701,20 +707,31 @@ impl<'a> UnitCx<'_, 'a> {
         let mut hint =
             "express contract using linear arithmetic, comparisons, and boolean logic".to_string();
         let mut pending = vec![e];
+        let mut nonlinear = false;
+        let mut helper = false;
         while let Some(node) = pending.pop() {
+            if let ExprKind::BinOp(op, a, b) = &node.kind {
+                nonlinear |= b.pattern_integer().is_none()
+                    && (matches!(op, BinOp::Div | BinOp::Mod)
+                        || *op == BinOp::Mul && a.pattern_integer().is_none());
+            }
             if let ExprKind::Call { callee, .. } = &node.kind {
-                if self
-                    .view
-                    .sig_named(&f.crate_name, callee)
-                    .is_some_and(|sig| !sig.is_proof() && !sig.is_extern_c)
+                if !helper
+                    && self
+                        .view
+                        .sig_named(&f.crate_name, callee)
+                        .is_some_and(|sig| !sig.is_proof() && !sig.is_extern_c)
                 {
                     hint.push_str(&format!(
                         "; for a pure specification-only `{callee}`, mark helper as `ghost fn`"
                     ));
-                    break;
+                    helper = true;
                 }
             }
             pending.extend(crate::own::children(node));
+        }
+        if nonlinear && !self.options.z3_enabled() {
+            hint.push_str("; retry with `--solver=z3` for nonlinear arithmetic");
         }
         self.emit_fn_diag(
             f,

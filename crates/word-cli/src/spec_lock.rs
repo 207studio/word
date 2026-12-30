@@ -352,7 +352,12 @@ fn flatten_conjuncts(exprs: &[Expr]) -> Vec<&Expr> {
     out
 }
 
-fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
+fn rewrite_contract(
+    expr: &Expr,
+    ret_var: Option<&str>,
+    exits: &BTreeMap<&str, String>,
+) -> Option<Expr> {
+    let rewrite = |e: &Expr| rewrite_contract(e, ret_var, exits);
     use ExprKind::*;
     let kind = match &expr.kind {
         Int(n) => Int(*n),
@@ -365,33 +370,26 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
             if name == "ret" {
                 Var(ret_var?.to_owned())
             } else {
-                Var(name.clone())
+                Var(exits.get(name.as_str()).unwrap_or(name).clone())
             }
         }
-        BinOp(op, a, b) => BinOp(
-            *op,
-            Box::new(rewrite_ret(a, ret_var)?),
-            Box::new(rewrite_ret(b, ret_var)?),
-        ),
-        UnOp(op, x) => UnOp(*op, Box::new(rewrite_ret(x, ret_var)?)),
-        Cast(x, ty) => Cast(Box::new(rewrite_ret(x, ret_var)?), ty.clone()),
-        Index(a, b) => Index(
-            Box::new(rewrite_ret(a, ret_var)?),
-            Box::new(rewrite_ret(b, ret_var)?),
-        ),
-        FieldAccess(x, field) => FieldAccess(Box::new(rewrite_ret(x, ret_var)?), field.clone()),
+        BinOp(op, a, b) => BinOp(*op, Box::new(rewrite(a)?), Box::new(rewrite(b)?)),
+        UnOp(op, x) => UnOp(*op, Box::new(rewrite(x)?)),
+        Cast(x, ty) => Cast(Box::new(rewrite(x)?), ty.clone()),
+        Index(a, b) => Index(Box::new(rewrite(a)?), Box::new(rewrite(b)?)),
+        FieldAccess(x, field) => FieldAccess(Box::new(rewrite(x)?), field.clone()),
         Call {
             callee,
             args,
             type_args,
         } => {
             if callee == "old" {
-                return None;
+                let [entry] = args.as_slice() else {
+                    return None;
+                };
+                return rewrite_contract(entry, None, &BTreeMap::new());
             }
-            let args = args
-                .iter()
-                .map(|a| rewrite_ret(a, ret_var))
-                .collect::<Option<Vec<_>>>()?;
+            let args = args.iter().map(rewrite).collect::<Option<Vec<_>>>()?;
             Call {
                 callee: callee.clone(),
                 args,
@@ -404,11 +402,8 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
             args,
             type_args,
         } => {
-            let receiver = Box::new(rewrite_ret(receiver, ret_var)?);
-            let args = args
-                .iter()
-                .map(|a| rewrite_ret(a, ret_var))
-                .collect::<Option<Vec<_>>>()?;
+            let receiver = Box::new(rewrite(receiver)?);
+            let args = args.iter().map(rewrite).collect::<Option<Vec<_>>>()?;
             MethodCall {
                 receiver,
                 method: method.clone(),
@@ -423,20 +418,15 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
             upper,
             inclusive,
             body,
-        } => Quantifier {
+        } if !exits.contains_key(binder.as_str()) => Quantifier {
             forall: *forall,
             binder: binder.clone(),
-            lower: Box::new(rewrite_ret(lower, ret_var)?),
-            upper: Box::new(rewrite_ret(upper, ret_var)?),
+            lower: Box::new(rewrite(lower)?),
+            upper: Box::new(rewrite(upper)?),
             inclusive: *inclusive,
-            body: Box::new(rewrite_ret(body, ret_var)?),
+            body: Box::new(rewrite(body)?),
         },
-        ArrayLit(items) => ArrayLit(
-            items
-                .iter()
-                .map(|x| rewrite_ret(x, ret_var))
-                .collect::<Option<Vec<_>>>()?,
-        ),
+        ArrayLit(items) => ArrayLit(items.iter().map(rewrite).collect::<Option<Vec<_>>>()?),
         StructLit {
             name,
             fields,
@@ -445,7 +435,7 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
             name: name.clone(),
             fields: fields
                 .iter()
-                .map(|(k, v)| Some((k.clone(), rewrite_ret(v, ret_var)?)))
+                .map(|(k, v)| Some((k.clone(), rewrite(v)?)))
                 .collect::<Option<Vec<_>>>()?,
             type_args: type_args.clone(),
         },
@@ -458,7 +448,7 @@ fn rewrite_ret(expr: &Expr, ret_var: Option<&str>) -> Option<Expr> {
             enum_name: enum_name.clone(),
             variant: variant.clone(),
             payload: match payload {
-                Some(p) => Some(Box::new(rewrite_ret(p, ret_var)?)),
+                Some(p) => Some(Box::new(rewrite(p)?)),
                 None => None,
             },
             type_args: type_args.clone(),
@@ -477,14 +467,10 @@ fn proves_implication(
     new_ensures: Option<&[Expr]>,
     goal: &Expr,
 ) -> bool {
-    let include_ret = new_ensures.is_some();
+    let include_ret = new_ensures.is_some() && old_fn.ret_ty != ast::Type::Unit;
     if !old_fn.type_params.is_empty()
-        || (include_ret
-            && (old_fn.ret_ownership != ast::Ownership::Copy || old_fn.ret_ty == ast::Type::Unit))
+        || (include_ret && old_fn.ret_ownership != ast::Ownership::Copy)
     {
-        return false;
-    }
-    if rewrite_ret(goal, if include_ret { Some("ret") } else { None }).is_none() {
         return false;
     }
     let span = old_fn.span;
@@ -503,7 +489,24 @@ fn proves_implication(
             span: p.span,
         })
         .collect();
-    let ret_var = "__spec_lock_ret";
+    let mut exits = BTreeMap::new();
+    if new_ensures.is_some() {
+        for (i, param) in old_fn.params.iter().enumerate() {
+            if param.ownership == ast::Ownership::Inout {
+                let name = format!("{}$exit", param.name);
+                exits.insert(param.name.as_str(), name.clone());
+                params.push(ast::Param {
+                    name,
+                    refinement: None,
+                    ..params[i].clone()
+                });
+            }
+        }
+    }
+    let Some(goal) = rewrite_contract(goal, include_ret.then_some("ret"), &exits) else {
+        return false;
+    };
+    let ret_var = "$spec_lock_ret";
     let (ret_ty, body) = if include_ret {
         params.push(ast::Param {
             name: ret_var.into(),
@@ -531,15 +534,21 @@ fn proves_implication(
     };
     let mut requires = old_fn.requires.clone();
     if let Some(ensures) = new_ensures {
-        requires.extend(ensures.iter().filter_map(|e| rewrite_ret(e, Some(ret_var))));
+        for clause in ensures {
+            let Some(expr) = rewrite_contract(clause, include_ret.then_some(ret_var), &exits)
+            else {
+                return false;
+            };
+            requires.push(expr);
+        }
     }
-    verify_implication(old_prog, params, ret_ty, body, requires, goal)
+    verify_implication(old_prog, params, ret_ty, body, requires, &goal)
 }
 
 fn implies_invariant(program: &Baseline, item: &ast::StructDecl, goal: &Expr) -> bool {
     if item.invariants.is_empty()
         || !item.type_params.is_empty()
-        || rewrite_ret(goal, None).is_none()
+        || rewrite_contract(goal, None, &BTreeMap::new()).is_none()
     {
         return false;
     }

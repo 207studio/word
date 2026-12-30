@@ -279,6 +279,7 @@ impl<'a> UnitCx<'_, 'a> {
                     fits
                 ),
             });
+            self.suggest_nonlinear_solver(st, &Formula::Le(tv.clone()));
         }
         self.assume_range_for_type(st, ty, &tmp);
         tv

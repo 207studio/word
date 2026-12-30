@@ -857,3 +857,65 @@ fn wave35_match_guard() {
         "{bad:?}"
     );
 }
+
+#[test]
+fn wave36_guarded_helper_in_match() {
+    let src = "enum Reply { Ok(i64), Err(i64) }
+        fn cost(x:i64)->i64 req 0 <= x && x <= 100 { ret x * 2; }
+        fn quote(n:i64)->Reply req -10 <= n && n <= 100
+        ens match ret { Reply::Ok(v) => 0 <= n && v == cost(n), Reply::Err(_) => n < 0 } {
+            if n < 0 { ret Reply::Err(n); } ret Reply::Ok(n * 2);
+        }";
+    let errors = lowered_errors(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let bad = lowered_errors(&src.replace("Ok(n * 2)", "Ok(n * 3)"));
+    assert!(bad.iter().any(|d| d.code == "E_POSTCOND_FAIL"), "{bad:?}");
+    let unsafe_call = lowered_errors(&src.replace("n < 0 }", "cost(n) < 0 }"));
+    assert!(!unsafe_call.is_empty());
+}
+
+#[test]
+fn wave36_local_slice_capture() {
+    for binding in [
+        "let s = slice.from_array(a, 0, 4);",
+        "let u = slice.from_array(a, 0, 4); let s = slice.sub(u, 1, 3);",
+        "let u = slice.from_array(a, 0, 4); let s = slice.subslice(u, 1, 3);",
+        "let u = slice.from_array(a, 0, 4); let s = u;",
+    ] {
+        let src = format!("fn f()->i64 {{let a=[10,20,30,40]; {binding} let g = |i:i64| -> i64 {{ret s[1] +% i;}}; ret g(1);}}");
+        let errors = lowered_errors(&src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+        let bad = lowered_errors(&src.replace("s[1]", "s[4]"));
+        assert!(bad.iter().any(|d| d.code == "E_SLICE_BOUNDS"), "{bad:?}");
+    }
+    let literal = r#"fn f()->u8 {let s:Slice<u8> = "ab"; let g = || -> u8 {ret s[1];}; ret g();}"#;
+    let errors = lowered_errors(literal);
+    assert!(errors.is_empty(), "{errors:?}");
+    let reassigned = literal.replace("let g", r#"s=""; let g"#);
+    let bad = lowered_errors(&reassigned);
+    assert!(bad.iter().any(|d| d.code == "E_SLICE_BOUNDS"), "{bad:?}");
+}
+
+#[test]
+fn wave36_shared_capture_uses_weakest_caller() {
+    let src = "fn strong(view s:Slice<i64>)->i64 req s.len >= 2 {
+        let g = || -> i64 {ret s[1];}; ret g();
+    }";
+    let mut program = word_mono::elaborate_program(&parse(src)).unwrap();
+    let mut weak = program
+        .functions
+        .iter()
+        .find(|f| f.name == "strong")
+        .unwrap()
+        .clone();
+    weak.name = "weak".into();
+    weak.requires.clear();
+    program.functions.push(weak);
+    let mut verifier = Verifier::new(&program);
+    assert!(verifier.frozen.capture_lengths.is_empty());
+    let errors = verifier.verify_uncached().diagnostics;
+    assert!(
+        errors.iter().any(|d| d.code == "E_SLICE_BOUNDS"),
+        "{errors:?}"
+    );
+}

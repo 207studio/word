@@ -501,7 +501,7 @@ fn verify_single_crate(
 ) -> Result<CrateVerifyResult, String> {
     let t0 = Instant::now();
     let rc = &ws.crates[cname];
-    let fallback = layers.fallback(std::slice::from_ref(&rc.name));
+    let fallback = layers.fallback(&rc.name);
     if let Some(source) = fallback {
         if let Some(hit) = dependencies::seeded(ws, &rc.name, target, source) {
             return Ok(hit);
@@ -748,18 +748,49 @@ impl ProofLayers {
             dir: crate::single::cache_root(enabled),
             ..Self::default()
         };
-        let Some(root) = std_used
-            .filter(|_| layers.dir.is_some())
+        if layers.dir.is_none() {
+            return layers;
+        }
+        let root = std_used
             .and_then(|path| fs::canonicalize(path).ok())
-        else {
-            return layers;
-        };
-        let Some(source) = ProofSource::open(&root) else {
-            return layers;
-        };
-        layers.eligible = Self::libraries(ws, &root);
-        layers.source = Some(source);
+            .or_else(|| {
+                ws.graph.crates.values().find_map(|spec| {
+                    let dir = fs::canonicalize(&spec.root_dir).ok()?;
+                    let crates = dir.parent()?;
+                    let root = crates.parent()?;
+                    (crates.ends_with("word-std/crates") && root.join("Word.toml").is_file())
+                        .then(|| root.to_owned())
+                })
+            });
+        if let Some(root) = root {
+            layers.eligible = Self::libraries(ws, &root);
+            layers.source = ProofSource::open(&root);
+        }
         layers
+    }
+
+    pub fn is_library(&self, name: &str) -> bool {
+        self.eligible.contains(name)
+    }
+
+    #[cfg(unix)]
+    pub fn exclude(&mut self, name: &str) {
+        self.eligible.remove(name);
+    }
+
+    pub fn verify(
+        &self,
+        ws: &ResolvedWorkspace,
+        selected: &[String],
+        target: &str,
+        scheduler: &Scheduler,
+    ) -> Result<WorkspaceVerifySummary, String> {
+        let start = Instant::now();
+        let results = dependencies::verify_selected(ws, selected, target, scheduler, self)?;
+        Ok(WorkspaceVerifySummary {
+            results,
+            total_verify_us: start.elapsed().as_micros(),
+        })
     }
 
     fn libraries(ws: &ResolvedWorkspace, root: &Path) -> BTreeSet<String> {
@@ -786,10 +817,8 @@ impl ProofLayers {
         eligible
     }
 
-    pub fn fallback(&self, names: &[String]) -> Option<&ProofSource> {
-        self.source
-            .as_ref()
-            .filter(|_| names.iter().all(|n| self.eligible.contains(n)))
+    pub fn fallback(&self, name: &str) -> Option<&ProofSource> {
+        self.source.as_ref().filter(|_| self.is_library(name))
     }
 }
 
@@ -802,7 +831,9 @@ pub fn verify_workspace_crates(
     std_used: Option<&str>,
 ) -> WorkspaceVerifySummary {
     let layers = ProofLayers::new(ws, use_cache, std_used);
-    verify_with_layers(ws, selected, target, scheduler, &layers)
+    let proof = dependencies::with_libraries(ws, selected, target, &layers, &scheduler.proof);
+    layers
+        .verify(ws, selected, target, &scheduler.with_proof(&proof))
         .unwrap_or_else(verification_io_error)
 }
 
@@ -1721,6 +1752,7 @@ fn cmd_ws_build(args: &[String]) {
 
     // Verify all crates required for each target first (reusing CrateProofCache).
     let mut target_summaries: BTreeMap<String, WorkspaceVerifySummary> = BTreeMap::new();
+    let mut target_proofs = BTreeMap::new();
     for target in &targets {
         let ws = &loads[target].ws;
         let mut needed_set: BTreeSet<String> = BTreeSet::new();
@@ -1742,14 +1774,12 @@ fn cmd_ws_build(args: &[String]) {
             .filter(|c| needed_set.contains(*c))
             .cloned()
             .collect();
-        let summary = verify_workspace_crates(
-            ws,
-            &ordered_needed,
-            target,
-            &scheduler,
-            use_cache,
-            loads[target].std_used.as_deref(),
-        );
+        let layers = ProofLayers::new(ws, use_cache, loads[target].std_used.as_deref());
+        let proof = dependencies::with_libraries(ws, &ordered_needed, target, &layers, &proof);
+        let summary = layers
+            .verify(ws, &ordered_needed, target, &scheduler.with_proof(&proof))
+            .unwrap_or_else(verification_io_error);
+        target_proofs.insert(target.clone(), proof.clone());
         if !summary.is_ok() {
             if agent_fmt {
                 let crates_json: Vec<String> = summary
@@ -1845,8 +1875,9 @@ fn cmd_ws_build(args: &[String]) {
             } else {
                 ArtifactKind::build(target, is_apple_object_target(target) && !system)
             };
+            let worker = worker.with_proof(&target_proofs[target]);
             let (mut linked, link_stats) =
-                linked_target_program(ws, bin_crate, target, kind, worker, use_cache)
+                linked_target_program(ws, bin_crate, target, kind, &worker, use_cache)
                     .map_err(AssemblyError::Link)?;
             let pal_fields = audit::checked_pal(ws, bin_crate, linked.program())
                 .map_err(AssemblyError::Codegen)?;

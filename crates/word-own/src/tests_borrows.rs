@@ -17,6 +17,121 @@ fn slice_program(body: &str) -> OwnReport {
 }
 
 #[test]
+fn returned_slice_keeps_the_callers_array_live() {
+    let source = "fn identity(s: Slice<i64>) -> Slice<i64> ens ret.len == s.len { ret s; }
+        fn main() -> i64 {
+            let a = [1, 2];
+            let s = identity(slice.from_array(a, 0, 2));
+            let before = s[0];
+            a[0] = 4;
+            let after = s[0];
+            if before == 1 && after == 4 { ret 0; }
+            ret 1;
+        }";
+    expect(
+        &run_as(source, "main", None),
+        &[("E_ALIAS_CONFLICT", 7, "a.[]")],
+        &[],
+    );
+}
+
+fn forwarded(body: &str) -> OwnReport {
+    run(&format!(
+        r#"
+        struct Packet {{ data: Slice<i64> }}
+        enum Maybe {{ S(Slice<i64>), Empty }}
+        fn id1(s: Slice<i64>) -> Slice<i64> {{ ret id2(s); }}
+        fn id2(s: Slice<i64>) -> Slice<i64> {{ ret s; }}
+        fn project(view s: Slice<i64>) -> view Slice<i64> {{ ret s; }}
+        fn either(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            if flag {{ ret x; }} ret y;
+        }}
+        fn second(x: Slice<i64>, y: Slice<i64>) -> Slice<i64> {{ ret y; }}
+        fn prefix(s: Slice<i64>) -> Slice<i64> {{ let t = s; ret slice.sub(t, 0, 1); }}
+        fn packet(s: Slice<i64>) -> Packet {{ ret Packet {{ data: s }}; }}
+        fn wrap(s: Slice<i64>) -> Maybe {{ ret Maybe::S(s); }}
+        fn pair(x: Slice<i64>, y: Slice<i64>) -> (Slice<i64>, Slice<i64>) {{ ret (x, y); }}
+        fn unpack(p: Packet) -> Slice<i64> {{ ret p.data; }}
+        fn unwrap(m: Maybe, fallback: Slice<i64>) -> Slice<i64> {{
+            ret match m {{ Maybe::S(t) => t, Maybe::Empty => fallback }};
+        }}
+        fn again(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            if flag {{ ret x; }}
+            ret again(y, x, true);
+        }}
+        fn looped(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            let t = y;
+            let u = y;
+            while flag {{ u = t; t = x; }}
+            ret u;
+        }}
+        fn through(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            let t = y;
+            while flag {{ t = x; break; }}
+            ret match flag {{ true => t, false => y }};
+        }}
+        fn first(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            if flag {{ ret x; }} ret next(y, x, flag);
+        }}
+        fn next(x: Slice<i64>, y: Slice<i64>, flag: bool) -> Slice<i64> {{
+            ret first(x, y, flag);
+        }}
+        extern "C" fn opaque_slice(s: Slice<i64>) -> Slice<i64>;
+        extern "C" fn opaque_array(a: [i64; 2]) -> Slice<i64>;
+        fn f(flag: bool) -> i64 {{
+            let a = [1, 2];
+            let b = [3, 4];
+            {body}
+        }}"#
+    ))
+}
+
+#[test]
+fn returned_slice_sources_survive_forwarding_and_control_flow() {
+    for body in [
+        "let s = id1(id2(slice.from_array(a, 0, 2))); a[0] = 4; ret s[0];",
+        "let s = prefix(x); a[0] = 4; ret s[0];",
+        "let s = project(x); a[0] = 4; ret s[0];",
+        "let s = either(x, y, flag); a[0] = 4; ret s[0];",
+        "let s = either(y, x, flag); a[0] = 4; ret s[0];",
+        "let s = through(x, y, flag); a[0] = 4; ret s[0];",
+        "let s = looped(x, y, flag); a[0] = 4; ret s[0];",
+        "let s = again(y, x, flag); a[0] = 4; ret s[0];",
+        "let s = first(y, x, flag); a[0] = 4; ret s[0];",
+        "let p = packet(x); a[0] = 4; ret p.data[0];",
+        "let s = unpack(packet(x)); a[0] = 4; ret s[0];",
+        "let s = unwrap(wrap(x), y); a[0] = 4; ret s[0];",
+        "let e = wrap(x); a[0] = 4; ret match e { Maybe::S(s) => s[0], Maybe::Empty => 0 };",
+        "let s = pair(y, x).1; a[0] = 4; ret s[0];",
+        "let s = opaque_slice(x); a[0] = 4; ret s[0];",
+        "let s = opaque_array(a); a[0] = 4; ret s[0];",
+    ] {
+        let report = forwarded(&format!(
+            "let x = slice.from_array(a, 0, 2); let y = slice.from_array(b, 0, 2); {body}"
+        ));
+        assert!(
+            diags(&report)
+                .iter()
+                .any(|(code, _, root)| *code == "E_ALIAS_CONFLICT" && root == "a.[]"),
+            "{body} {:?}",
+            diags(&report)
+        );
+    }
+}
+
+#[test]
+fn forwarded_loans_end_at_last_use_and_skip_unreturned_inputs() {
+    for body in [
+        "let s = id1(slice.from_array(a, 0, 2)); let n = s[0]; a[0] = 4; ret n;",
+        "let s = id1(slice.from_array(a, 0, 2)); s = id2(slice.from_array(b, 0, 2)); a[0] = 4; ret s[0];",
+        "let s = second(slice.from_array(a, 0, 2), slice.from_array(b, 0, 2)); a[0] = 4; ret s[0];",
+        "let s = pair(slice.from_array(a, 0, 2), slice.from_array(b, 0, 2)).1; a[0] = 4; ret s[0];",
+    ] {
+        expect(&forwarded(body), &[], &[]);
+    }
+}
+
+#[test]
 fn live_slice_excludes_owner_mutation() {
     for body in [
         "let s = slice.from_array(x, 0, 2); let r = m(x, s); ret r;",

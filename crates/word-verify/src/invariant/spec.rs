@@ -22,7 +22,7 @@ struct Bindings<'a> {
 }
 
 pub(crate) fn has_definition(f: &FnDecl) -> bool {
-    f.is_ghost || (f.requires.is_empty() && crate::summary::returned_expression(f).is_some())
+    f.is_ghost || crate::summary::returned_expression(f).is_some()
 }
 
 fn mathematical_signature(f: &FnDecl) -> bool {
@@ -97,6 +97,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             || sig.is_lemma
             || !sig.effects.is_empty()
             || !sig.requires.is_empty()
+                && (!inline || sig.is_ghost || !matches!(self.purpose, Purpose::Definition))
             || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
             || sig.params.len() != args.len()
             || sig.params.iter().any(|p| {
@@ -130,6 +131,15 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         }
         self.active.push(key);
         let mut bindings = Bindings { sig: &sig, values };
+        if !sig.requires.is_empty() {
+            let (st, subst) = self.inputs?;
+            for req in &sig.requires {
+                let predicate = self.expr(req, &sig.crate_name, Some(&bindings), depth + 1)?;
+                self.cx.proof_arithmetic(&predicate, st, subst)?;
+                let goal = self.cx.expr_to_formula(&predicate, st, subst)?;
+                self.cx.prove(&st.path_conds, &goal).ok()?;
+            }
+        }
         let body = if inline {
             let (tail, lets) = sig.body.split_last()?;
             for stmt in lets {

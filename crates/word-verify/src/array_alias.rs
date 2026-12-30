@@ -474,7 +474,10 @@ impl<'a> UnitCx<'_, 'a> {
                         continue;
                     }
                     let t = scan.of(&p.name);
-                    if t.written || t.bare || (!flat_array(&p.ty) && (t.copied || t.part)) {
+                    if t.written
+                        || t.bare
+                        || (!flat_array(&p.ty) && (t.copied || (t.part && !scalar_slice(&p.ty))))
+                    {
                         *bit = true;
                         changed = true;
                     }

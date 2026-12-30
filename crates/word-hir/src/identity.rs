@@ -1,5 +1,5 @@
 use crate::LocalId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use word_ast::{CallableBound, CallableKind, Span, Type};
 
@@ -105,4 +105,5 @@ pub struct Elaboration {
     pub closures: BTreeMap<ClosureKey, ClosurePlan>,
     pub locals: BTreeMap<(String, LocalId), ClosureKey>,
     pub applies: Vec<StaticApply>,
+    pub sealed_effects: BTreeMap<String, BTreeSet<String>>,
 }

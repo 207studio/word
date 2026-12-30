@@ -1258,3 +1258,103 @@ fn wave35_array_witness_omits_abstract_locals() {
     assert_eq!((witness["n"], witness["i"]), (5, 4));
     assert!(!witness.contains_key("t"), "{witness:?}");
 }
+
+#[test]
+fn wave36_ffi_after_early_return() {
+    let src = r#"extern "C" fn open(view text:[u8;4])->i32 eff {ffi};
+        extern "C" fn close(db:i64)->i64 req db != 0 eff {ffi};
+        fn make()->[u8;4] {ret [0;4];}
+        fn main()->i64 eff {ffi} {let a=make(); let rc=open(a); if rc!=0 {ret 1;} ret close(0);}"#;
+    for arg in ["0", "2 - 2", "z"] {
+        let case = src.replace("ret close(0)", &format!("let z=0; ret close({arg})"));
+        assert_real(&case, "E_PRECOND_FAIL", |w| {
+            w == &Witness::from([("db".into(), 0)])
+        });
+    }
+    for guard in ["false", "x > 0 && x < 0"] {
+        let case =
+            format!("fn check(db:i64) req db != 0 {{}} fn f(x:i64) {{if {guard} {{check(0);}}}}");
+        let errors = verify(&case);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[test]
+fn wave36_bounds_replay() {
+    for header in ["for i in 0..=5", "let i=0; while i<=5"] {
+        let step = if header.starts_with("for") {
+            ""
+        } else {
+            "i=i+1;"
+        };
+        for (init, read, code) in [
+            ("", "a[i]", "E_BOUNDS_UNPROVEN"),
+            ("let s=slice.from_array(a,0,5);", "s[i]", "E_SLICE_BOUNDS"),
+        ] {
+            let src = format!("fn f()->i64 {{let a:[i64;5]=[1,2,3,4,5]; {init} let acc=0; {header} {{acc=acc +% {read}; {step}}} ret acc;}}");
+            assert_real(&src, code, |w| w == &Witness::from([("i".into(), 5)]));
+            let early = src.replace("acc=acc", "if acc==15 {break;} acc=acc");
+            let errors = verify(&early);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|d| d.code == code && d.cause == DiagCause::RealCounterexample),
+                "{errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn wave36_source_witness() {
+    let values = [
+        "i",
+        "ret_x#1",
+        "__for_hi_0",
+        "__word_v",
+        "__try_tmp",
+        "x.buf.cap",
+        "x.buf.ptr",
+        "x.table.key",
+    ]
+    .into_iter()
+    .map(|key| (key.to_owned(), 5))
+    .collect();
+    assert_eq!(
+        crate::names::in_source_witness(values),
+        Witness::from([("i".into(), 5)])
+    );
+}
+
+#[test]
+fn wave36_tail_and_wrapping_hints() {
+    for tail in ["if x>0 {1} else {0}", "match x {0 => 1, _ => 2}"] {
+        let errors = verify(&format!("fn f(x:i64)->i64 {{ {tail} }}"));
+        assert!(
+            errors.iter().any(|d| d.code == "E_MISSING_RETURN"
+                && d.hint()
+                    .contains("prefix with `ret match ...` or `ret if ...`")),
+            "{errors:?}"
+        );
+    }
+    let errors = verify("fn f(x:i64)->i64 {ret x+1;}");
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.code == "E_INT_OVERFLOW" && d.hint().contains("`+%`/`-%`/`*%`")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn wave36_nonlinear_fact_hint() {
+    let errors = verify(
+        "fn f(n:i64,y:i64)->i64 req -100 <= n && n <= 100 req y == n*n ens ret >= n {ret y;}",
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.classification() == "solver_incomplete" && d.hint().contains("--solver=z3")),
+        "{errors:?}"
+    );
+}

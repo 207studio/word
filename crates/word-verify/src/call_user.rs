@@ -431,7 +431,7 @@ impl<'a> UnitCx<'_, 'a> {
                             ),
                         },
                         None,
-                        Some(WitnessBinding::Arguments(call)),
+                        Some(WitnessBinding::Precondition(call, req)),
                     ) {
                         st.path_conds.push(goal);
                         req_st_view.path_conds = st.path_conds.clone();

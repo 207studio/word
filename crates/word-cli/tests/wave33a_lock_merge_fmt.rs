@@ -116,7 +116,7 @@ fn parallel_operations_detect_body_only_weakening() {
     let check = run(
         &dir,
         &["parallel-check", "base.word", "a.word", "b.word"],
-        0,
+        1,
     );
     for report in [check, merge(&dir, false, 1)] {
         assert!(report.contains(r#""parallel_safe": false"#), "{report}");

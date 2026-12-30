@@ -320,8 +320,8 @@ pub fn run_parallel_op(
 
     let elapsed_us = t0.elapsed().as_micros();
     let mergeable = conflicts.is_empty() && contracts.weakened.is_empty();
-    let ok = conflicts.is_empty();
     let merged_written = merged_trust.is_some();
+    let ok = mergeable || merged_written;
     let status = if merged_written {
         "merged_and_proven"
     } else if !conflicts.is_empty() {
@@ -329,7 +329,7 @@ pub fn run_parallel_op(
     } else if mergeable {
         "auto_mergeable"
     } else {
-        "needs_reverify"
+        "contract_weakened"
     };
 
     if agent_fmt {
@@ -361,7 +361,7 @@ pub fn run_parallel_op(
             assumed
         );
     }
-    if !conflicts.is_empty() {
+    if !ok {
         process::exit(1);
     }
 }

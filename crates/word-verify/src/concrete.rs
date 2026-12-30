@@ -1,4 +1,5 @@
 use crate::{confirm::Model, facts::Facts};
+use std::collections::BTreeMap;
 use word_ast::*;
 use word_smt::LinExpr;
 
@@ -23,10 +24,31 @@ pub(crate) fn inputs(f: &FnDecl, facts: &Facts, proposal: &Model) -> Vec<Model> 
     values
 }
 
-fn eval(e: &Expr, vars: &Model) -> Option<i128> {
-    let get = |x| eval(x, vars);
+pub(crate) fn eval(e: &Expr, vars: &Model) -> Option<i128> {
+    eval_with(e, vars, &|_| false, &mut |_, _, _| None)
+}
+
+fn eval_with(
+    e: &Expr,
+    vars: &Model,
+    builtin: &dyn Fn(&str) -> bool,
+    read: &mut impl FnMut(&Expr, &str, i128) -> Option<i128>,
+) -> Option<i128> {
+    let mut get = |x| eval_with(x, vars, builtin, read);
     let value = match &e.kind {
         ExprKind::Var(v) => *vars.get(v)?,
+        ExprKind::Index(base, at) => {
+            let ExprKind::Var(name) = &base.kind else {
+                return None;
+            };
+            let index = get(at)?;
+            read(e, name, index)?
+        }
+        ExprKind::Call { callee, args, .. } if builtin(callee) => {
+            let [a, b] = args.as_slice() else { return None };
+            let op = crate::numeric::wrapping_op(callee)?;
+            crate::numeric::fixed_width(op, get(a)?, get(b)?, &Type::I64)?
+        }
         ExprKind::Int(n) => i128::from(*n),
         ExprKind::Bool(b) => i128::from(*b),
         ExprKind::UnOp(UnOp::Neg, x) => get(x)?.checked_neg()?,
@@ -64,9 +86,55 @@ struct Replay<'a> {
     remaining: usize,
     target: &'a Span,
     steps: usize,
+    sequences: BTreeMap<String, Vec<i128>>,
+    failed_read: Option<Model>,
+    builtin: &'a dyn Fn(&str) -> bool,
 }
 
 impl Replay<'_> {
+    fn value(&mut self, expr: &Expr) -> Option<i128> {
+        eval_with(expr, &self.vars, self.builtin, &mut |at, name, index| {
+            let seq = self.sequences.get(name)?;
+            let value = usize::try_from(index).ok().and_then(|i| seq.get(i));
+            if value.is_none() && at.span == *self.target {
+                let ExprKind::Index(_, idx) = &at.kind else {
+                    return None;
+                };
+                self.failed_read = Some(match &idx.kind {
+                    ExprKind::Var(key) => Model::from([(key.clone(), index)]),
+                    _ => self.vars.clone(),
+                });
+            }
+            value.copied()
+        })
+    }
+
+    fn sequence(&self, expr: &Expr) -> Option<Vec<i128>> {
+        match &expr.kind {
+            ExprKind::ArrayLit(items) if items.len() <= 512 => {
+                items.iter().map(|e| eval(e, &self.vars)).collect()
+            }
+            ExprKind::ArrayRepeat(item, n) if *n <= 512 => Some(vec![eval(item, &self.vars)?; *n]),
+            ExprKind::Call { callee, args, .. } if (self.builtin)(callee) => {
+                let [base, start, end] = args.as_slice() else {
+                    return None;
+                };
+                let ExprKind::Var(name) = &base.kind else {
+                    return None;
+                };
+                let lo = usize::try_from(eval(start, &self.vars)?).ok()?;
+                let bound = usize::try_from(eval(end, &self.vars)?).ok()?;
+                let hi = match callee.as_str() {
+                    "slice.from_array" => lo.checked_add(bound)?,
+                    "slice.sub" | "slice.subslice" => bound,
+                    _ => return None,
+                };
+                Some(self.sequences.get(name)?.get(lo..hi)?.to_vec())
+            }
+            _ => None,
+        }
+    }
+
     fn block(&mut self, stmts: &[Stmt]) -> Option<Flow> {
         let mut locals = Vec::new();
         for stmt in stmts {
@@ -75,15 +143,30 @@ impl Replay<'_> {
                 StmtKind::Let {
                     name,
                     value,
-                    ty: Type::I64 | Type::Bool | Type::Infer,
+                    ty,
                     refinement: None,
                     ..
-                } if !self.vars.contains_key(name) => {
-                    self.vars.insert(name.clone(), eval(value, &self.vars)?);
+                } if !self.vars.contains_key(name) && !self.sequences.contains_key(name) => {
+                    if let Some(seq) = self.sequence(value) {
+                        match ty {
+                            Type::Infer => {}
+                            Type::Array(elem, _) | Type::Slice(elem) if **elem == Type::I64 => {}
+                            _ => return None,
+                        }
+                        self.sequences.insert(name.clone(), seq);
+                    } else if matches!(ty, Type::I64 | Type::Bool | Type::Infer) {
+                        let n = self.value(value)?;
+                        self.vars.insert(name.clone(), n);
+                    } else {
+                        return None;
+                    }
                     locals.push(name);
                 }
+                StmtKind::Expr(e) => {
+                    self.value(e)?;
+                }
                 StmtKind::Assign { name, value } => {
-                    let n = eval(value, &self.vars)?;
+                    let n = self.value(value)?;
                     *self.vars.get_mut(name)? = n;
                 }
                 StmtKind::If {
@@ -91,7 +174,7 @@ impl Replay<'_> {
                     then_body,
                     else_body,
                 } => {
-                    let branch = if eval(cond, &self.vars)? != 0 {
+                    let branch = if self.value(cond)? != 0 {
                         then_body
                     } else {
                         else_body
@@ -109,7 +192,7 @@ impl Replay<'_> {
                     invariants,
                     ..
                 } if test_prefix.is_empty() => {
-                    while eval(cond, &self.vars)? != 0 {
+                    while self.value(cond)? != 0 {
                         self.remaining = self.remaining.checked_sub(1)?;
                         let inv = invariants.iter().find(|inv| inv.span == *self.target);
                         let before = inv.map(|_| self.vars.clone());
@@ -125,12 +208,13 @@ impl Replay<'_> {
                         }
                     }
                 }
-                StmtKind::Return(e) => return Some(Flow::Return(stmt.span, eval(e, &self.vars)?)),
+                StmtKind::Return(e) => return Some(Flow::Return(stmt.span, self.value(e)?)),
                 _ => return None,
             }
         }
         for name in locals {
             self.vars.remove(name);
+            self.sequences.remove(name);
         }
         Some(Flow::Next)
     }
@@ -142,9 +226,11 @@ pub(crate) fn replay(
     model: &Model,
     span: &Span,
     code: &str,
-    predicate: &Expr,
+    predicate: Option<&Expr>,
+    builtin: &dyn Fn(&str) -> bool,
 ) -> Option<Model> {
-    if !matches!(code, "E_POSTCOND_FAIL" | "E_LOOP_INV_PRESERVE")
+    let bounds = matches!(code, "E_BOUNDS_UNPROVEN" | "E_SLICE_BOUNDS");
+    if !bounds && !matches!(code, "E_POSTCOND_FAIL" | "E_LOOP_INV_PRESERVE")
         || f.params.iter().any(|p| {
             !matches!(p.ty, Type::I64 | Type::Bool)
                 || p.refinement.is_some()
@@ -159,20 +245,30 @@ pub(crate) fn replay(
         }
         let mut run = Replay {
             vars: entry.clone(),
-            remaining: 8,
+            remaining: if bounds { 16 } else { 8 },
+            sequences: BTreeMap::new(),
+            failed_read: None,
+            builtin,
             target: span,
             steps: 512,
         };
-        let mut values = match run.block(&f.body)? {
-            Flow::Return(at, v) if at == *span && code == "E_POSTCOND_FAIL" => {
+        let mut values = match run.block(&f.body) {
+            None if bounds => {
+                let mut witness = run.failed_read?;
+                for (key, n) in &entry {
+                    witness.entry(key.clone()).or_insert(*n);
+                }
+                witness
+            }
+            Some(Flow::Return(at, v)) if at == *span && code == "E_POSTCOND_FAIL" => {
                 let mut scope = entry.clone();
                 scope.insert("ret".into(), v);
-                if eval(predicate, &scope)? != 0 {
+                if eval(predicate?, &scope)? != 0 {
                     return None;
                 }
                 run.vars
             }
-            Flow::Failed(before) if code == "E_LOOP_INV_PRESERVE" => before,
+            Some(Flow::Failed(before)) if code == "E_LOOP_INV_PRESERVE" => before,
             _ => return None,
         };
         for (key, n) in entry {

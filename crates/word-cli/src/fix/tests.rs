@@ -34,7 +34,9 @@ fn problem(text: &str, pos: usize, replacement: &str) -> replay::Problem {
 }
 
 fn propose(text: &str, problems: &[replay::Problem]) -> Option<String> {
-    History::new(text).apply(text, problems, |file| file == "fix.word")
+    History::new(text)
+        .apply(text, problems, |file| file == "fix.word")
+        .map(|proposal| proposal.text)
 }
 
 #[test]
@@ -266,13 +268,13 @@ fn strict_reduction_rejects_new_and_persistent_failures() {
     old.problems = vec![problem(ORIGINAL, 22, ")"), unresolved];
     let mut next = Review::default();
     next.problems.push(problem(ORIGINAL, 22, ")"));
-    assert!(!next.reduces(&old));
+    assert!(!next.reduces(&old, &[]));
     next.problems[0].code = "E_POSTCOND_FAIL".into();
-    assert!(!next.reduces(&old));
+    assert!(!next.reduces(&old, &[]));
     next.problems[0].code = "E_RANGE_WRITE".into();
     next.problems[0].edits.clear();
-    assert!(next.reduces(&old));
-    assert!(!old.reduces(&old));
+    assert!(next.reduces(&old, &[]));
+    assert!(!old.reduces(&old, &[]));
 }
 
 #[test]
@@ -423,13 +425,13 @@ fn replay_accepts_only_the_diagnosed_effect_on_its_owner() {
             .unwrap()
             .weakened()
     );
-    assert!(review(&repaired).reduces(&old));
+    assert!(review(&repaired).reduces(&old, &[]));
     for change in [
         repaired.replace("{ io }", "{ io, mem }"),
         repaired.replace("g() {}", "g() eff { io } {}"),
     ] {
         let unauthorized = review(&change);
         assert_eq!(unauthorized.exit, 0);
-        assert!(!unauthorized.reduces(&old));
+        assert!(!unauthorized.reduces(&old, &[]));
     }
 }

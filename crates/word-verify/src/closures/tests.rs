@@ -339,3 +339,38 @@ fn equal_closure_origins_keep_independent_signatures() {
     check_closures(&program).unwrap();
     word_mono::elaborate_program_with(&program, checked_closure_plan).unwrap();
 }
+
+#[test]
+fn wave36_sealed_capture_drop() {
+    let src = "struct Storage { n:i64 }
+        drop Storage(self) eff {mem,raw_mem} {}
+        struct Owner { inner:Storage }
+        fn size(view t:Owner)->i64 {ret t.inner.n;}
+        fn run<F:Fn()->i64 eff {mem}>(cb:F)->i64 eff {mem} {ret cb();}
+        fn test()->i64 eff {mem} {let t=Owner{inner:Storage{n:4}}; ret run(move || size(t));}";
+    let mut program = parse(src);
+    program.structs[0].crate_name = "storage".into();
+    program.drops[0].crate_name = "storage".into();
+    let mut policy = CrateCapPolicy::unrestricted();
+    policy
+        .sealed
+        .insert("storage".into(), ["raw_mem".into()].into());
+    checked_closure_plan_with_policy(&program, &policy).unwrap();
+    let err = check_closures(&program).unwrap_err();
+    assert!(
+        err.contains("raw_mem") && err.matches("E_CLOSURE_EFFECT").count() == 1,
+        "{err}"
+    );
+    for effect in ["io", "fs"] {
+        program.drops[0].effects.push(effect.into());
+        let err = checked_closure_plan_with_policy(&program, &policy).unwrap_err();
+        assert!(
+            err.contains(effect) && err.matches("line ").count() == 1,
+            "{err}"
+        );
+        program.drops[0].effects.pop();
+    }
+    program.functions.last_mut().unwrap().effects.clear();
+    let err = checked_closure_plan_with_policy(&program, &policy).unwrap_err();
+    assert!(err.contains("`mem`"), "{err}");
+}

@@ -1793,6 +1793,8 @@ struct DropWalk<'a> {
     seen: HashSet<Type>,
     kind: DropKind,
     effects: Option<&'a mut BTreeSet<String>>,
+    caller_crate: Option<&'a str>,
+    sealed: Option<&'a BTreeMap<String, BTreeSet<String>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1887,6 +1889,26 @@ impl DropInfo {
         })
     }
 
+    pub fn visible_effects(
+        &self,
+        ty: &Type,
+        caller_crate: &str,
+        sealed: &BTreeMap<String, BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        if sealed.is_empty() {
+            return self.effects(ty);
+        }
+        let mut out = BTreeSet::new();
+        let mut walk = DropWalk {
+            effects: Some(&mut out),
+            caller_crate: Some(caller_crate),
+            sealed: Some(sealed),
+            ..DropWalk::default()
+        };
+        self.walk(ty, 0, &mut walk);
+        out
+    }
+
     pub fn needs_drop(&self, ty: &Type) -> bool {
         self.kind(ty) == DropKind::Drop
     }
@@ -1935,7 +1957,20 @@ impl DropInfo {
         };
         if let Some(decl) = self.drops.get(name) {
             if let Some(out) = &mut walk.effects {
-                out.extend(decl.effects.iter().cloned());
+                for eff in &decl.effects {
+                    let hidden =
+                        walk.caller_crate
+                            .zip(walk.sealed)
+                            .is_some_and(|(caller, sealed)| {
+                                caller != decl.crate_name
+                                    && sealed
+                                        .get(&decl.crate_name)
+                                        .is_some_and(|set| set.contains(eff))
+                            });
+                    if !hidden {
+                        out.insert(eff.clone());
+                    }
+                }
             } else {
                 walk.kind = DropKind::Drop;
                 return;

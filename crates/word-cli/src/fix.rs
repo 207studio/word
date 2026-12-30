@@ -295,7 +295,11 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             break;
         }
         let proposals = history.proposals(&text, current, |file| snapshot.matches(file));
-        for candidate in proposals {
+        for plan::Proposal {
+            text: candidate,
+            insertions,
+        } in proposals
+        {
             let verify = || {
                 review_text(
                     opts,
@@ -309,7 +313,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if review.exit >= 3 || review.weakened() {
                 return Ok(Plan::unchanged("rejected", review));
             }
-            if !review.reduces(current) {
+            if !review.reduces(current, &insertions) {
                 continue;
             }
             if review.exit == 0 || round == 0 && current.has_certain_edits() {

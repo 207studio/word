@@ -8,6 +8,18 @@ use crate::scan::Scan;
 
 const LIMIT: usize = 8;
 
+pub struct Insertion {
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub width: usize,
+}
+
+pub struct Proposal {
+    pub text: String,
+    pub insertions: Vec<Insertion>,
+}
+
 pub struct History {
     hashes: BTreeSet<String>,
     remaining: usize,
@@ -30,7 +42,7 @@ impl History {
         text: &str,
         review: &Review,
         matches: impl Fn(&str) -> bool,
-    ) -> Vec<String> {
+    ) -> Vec<Proposal> {
         if !review.parsed() || review.has_certain_edits() {
             return self
                 .apply(text, &review.problems, matches)
@@ -56,7 +68,10 @@ impl History {
                 let out = splice(text, &scan, pos, at, &replacement, &added)?;
                 self.visit(&out).then(|| {
                     self.remaining -= 1;
-                    out
+                    Proposal {
+                        text: out,
+                        insertions: Vec::new(),
+                    }
                 })
             })
             .collect()
@@ -67,7 +82,7 @@ impl History {
         text: &str,
         problems: &[Problem],
         matches: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+    ) -> Option<Proposal> {
         let snapshot = SourceSnapshot::new(0, text);
         let hash = sha256_hex(text.as_bytes());
         let mut selected = Vec::new();
@@ -115,13 +130,19 @@ impl History {
         });
         self.remaining = self.remaining.checked_sub(selected.len())?;
         let mut out = text.to_string();
+        let mut insertions = Vec::new();
         for group in selected
             .chunk_by(|(_, a), (_, b)| a.start_byte == b.start_byte)
             .rev()
         {
-            out = insert(&out, group)?;
+            let (next, insertion) = insert(&out, group)?;
+            insertions.push(insertion);
+            out = next;
         }
-        self.visit(&out).then_some(out)
+        self.visit(&out).then_some(Proposal {
+            text: out,
+            insertions,
+        })
     }
 }
 
@@ -182,7 +203,7 @@ fn is_blocked_measure_ident(name: &str) -> bool {
     )
 }
 
-fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
+fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<(String, Insertion)> {
     let (problem, edit) = group[0];
     let at = edit.start_byte;
     let before = Scan::new(text).ok()?;
@@ -261,7 +282,19 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<String> {
                 }) => {}
         _ => return None,
     }
-    splice(text, &before, pos, at, &replacement, &added)
+    if replacement.contains('\n') {
+        return None;
+    }
+    let insertion = Insertion {
+        file: edit.file.clone(),
+        line: edit.start_line,
+        col: edit.start_col,
+        width: replacement.chars().count(),
+    };
+    Some((
+        splice(text, &before, pos, at, &replacement, &added)?,
+        insertion,
+    ))
 }
 
 fn splice(

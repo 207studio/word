@@ -62,6 +62,23 @@ pub(super) struct Proofs {
     templates: std::collections::BTreeSet<String>,
 }
 
+fn forward(d: &crate::Diagnostic, code: &str) -> String {
+    let message = d
+        .message
+        .strip_prefix(&format!("line {}:{}: ", d.line, d.col))
+        .unwrap_or(&d.message);
+    let message = message
+        .strip_prefix(&format!("{}: ", d.code))
+        .unwrap_or(message);
+    let message = message
+        .strip_prefix(&format!("{code}: "))
+        .unwrap_or(message);
+    let message = message
+        .strip_suffix(&format!(" [file_id={}]", d.span.file_id))
+        .unwrap_or(message);
+    error(d.span, &format!("{code}: {message}"))
+}
+
 impl Proofs {
     pub(super) fn template(&mut self, f: &FnDecl) {
         if f.params.iter().any(|p| {
@@ -150,7 +167,7 @@ impl Proofs {
         verifier.prepare();
         for d in &verifier.preparation_diags {
             if d.code == "E_VERIFY_BUDGET" {
-                issues.push(error(d.span, &format!("{}: {}", d.code, d.message)));
+                issues.push(forward(d, d.code));
                 return;
             }
         }
@@ -166,7 +183,7 @@ impl Proofs {
             cx.verify_fn(unit);
             for d in cx.diagnostics {
                 if i >= start && d.code == "E_EFFECT_DENIED" {
-                    issues.push(error(d.span, &format!("E_CLOSURE_EFFECT: {}", d.message)));
+                    issues.push(forward(&d, "E_CLOSURE_EFFECT"));
                 }
                 if matches!(d.code, "E_PRECOND_FAIL" | "E_VERIFY_BUDGET")
                     || i >= start
@@ -182,7 +199,7 @@ impl Proofs {
                                 | "E_RANGE_BOUND"
                         )
                 {
-                    issues.push(error(d.span, &format!("{}: {}", d.code, d.message)));
+                    issues.push(forward(&d, d.code));
                 }
             }
         }
