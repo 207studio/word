@@ -1386,8 +1386,11 @@ fn single_file_merge_reports_trust_only_when_it_proves_the_result() {
             "--format=agent",
         ],
     );
-    check.assert(0);
-    assert!(!check.out.contains("trust_assumptions"), "{}", check.out);
+    check
+        .assert(0)
+        .has("\"merged_verified\": false")
+        .has("\"user_trust_assumptions\": [\"raw_mem\"]")
+        .has("\"trust_assumptions\": [\"raw_mem\"]");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
