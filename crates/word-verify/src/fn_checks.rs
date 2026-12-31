@@ -642,7 +642,10 @@ impl<'a> UnitCx<'_, 'a> {
                                 hint: "fix implementation logic or add missing precondition `req`",
                             },
                             None,
-                            Some(crate::smt_bridge::WitnessBinding::Predicate(ens)),
+                            Some(crate::smt_bridge::WitnessBinding::Postcondition(
+                                ens,
+                                ret_info.lin.as_ref().filter(|_| fn_ret_ty.is_integer()),
+                            )),
                         );
                         st.path_conds.truncate(mark);
                     }

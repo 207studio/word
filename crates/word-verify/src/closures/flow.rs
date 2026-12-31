@@ -212,25 +212,75 @@ pub(super) fn closure_site(stmts: &[Stmt], expr: Option<&Expr>) -> Option<Span> 
     visit(stmts, expr, |e| matches!(e.kind, ExprKind::Closure(_)))
 }
 
-fn last_uses(stmts: &[Stmt]) -> HashMap<&str, usize> {
-    let mut uses = HashMap::new();
-    for (i, stmt) in stmts.iter().enumerate() {
-        visit(std::slice::from_ref(stmt), None, |e| {
-            if let ExprKind::Var(n) | ExprKind::Call { callee: n, .. } = &e.kind {
-                uses.insert(n.as_str(), i);
+fn visit_uses<'a>(stmts: &'a [Stmt], expr: Option<&'a Expr>, mut use_name: impl FnMut(&'a str)) {
+    visit(stmts, expr, |e| {
+        if let ExprKind::Var(n) | ExprKind::Call { callee: n, .. } = &e.kind {
+            use_name(n);
+        }
+        false
+    });
+}
+
+struct Liveness<'a> {
+    mark: usize,
+    stmt: usize,
+    last: HashMap<&'a str, (usize, usize)>,
+}
+
+impl<'a> Liveness<'a> {
+    fn new(mark: usize, stmts: &'a [Stmt]) -> Self {
+        let mut last = HashMap::new();
+        for (i, stmt) in stmts.iter().enumerate().rev() {
+            visit_uses(std::slice::from_ref(stmt), None, |name| {
+                let (end, count) = last.entry(name).or_insert((i, 0));
+                if *end == i {
+                    *count += 1;
+                }
+            });
+        }
+        Self {
+            mark,
+            stmt: 0,
+            last,
+        }
+    }
+
+    fn finish_operand(&mut self, expr: &Expr) {
+        visit_uses(&[], Some(expr), |name| {
+            if let Some((end, count)) = self.last.get_mut(name) {
+                if *end == self.stmt {
+                    *count -= 1;
+                }
             }
-            false
         });
     }
-    uses
+
+    fn end_dead_loans(&self, state: &mut Flow) {
+        let mut borrowed = BTreeSet::new();
+        for (slot, local) in state.locals.iter_mut().enumerate().skip(self.mark).rev() {
+            let Some(cb) = &mut local.callback else {
+                continue;
+            };
+            if borrowed.contains(&slot)
+                || self
+                    .last
+                    .get(local.name.as_str())
+                    .is_some_and(|&(end, count)| end > self.stmt || (end == self.stmt && count > 0))
+            {
+                borrowed.extend(cb.env.borrowed_roots());
+            } else {
+                cb.env.end_loans();
+            }
+        }
+    }
 }
 
 impl Check<'_, '_> {
     pub(super) fn block(&mut self, state: &mut Flow, stmts: &[Stmt]) -> Result<bool, String> {
         let mark = state.locals.len();
-        let uses = last_uses(stmts);
+        let mut live = Liveness::new(mark, stmts);
         for (i, s) in stmts.iter().enumerate() {
-            if !self.stmt(state, s)? {
+            if !self.stmt(state, s, &mut live)? {
                 visit(&stmts[i + 1..], None, |e| {
                     if matches!(e.kind, ExprKind::Closure(_)) {
                         self.plans.next();
@@ -239,19 +289,8 @@ impl Check<'_, '_> {
                 });
                 return Ok(false);
             }
-            let mut borrowed = BTreeSet::new();
-            for (slot, local) in state.locals.iter_mut().enumerate().skip(mark).rev() {
-                let Some(cb) = &mut local.callback else {
-                    continue;
-                };
-                if borrowed.contains(&slot)
-                    || uses.get(local.name.as_str()).is_some_and(|last| *last > i)
-                {
-                    borrowed.extend(cb.env.borrowed_roots());
-                } else {
-                    cb.env.end_loans();
-                }
-            }
+            live.stmt += 1;
+            live.end_dead_loans(state);
         }
         state.truncate(mark, stmts.last().map_or(self.owner.span, |s| s.span))?;
         Ok(true)
@@ -287,7 +326,31 @@ impl Check<'_, '_> {
         }
     }
 
-    fn stmt(&mut self, state: &mut Flow, stmt: &Stmt) -> Result<bool, String> {
+    fn sequenced_expr(
+        &mut self,
+        state: &mut Flow,
+        expr: &Expr,
+        live: &mut Liveness<'_>,
+    ) -> Result<(), String> {
+        if let ExprKind::BinOp(BinOp::And | BinOp::Or, lhs, rhs) = &expr.kind {
+            self.sequenced_expr(state, lhs, live)?;
+            live.end_dead_loans(state);
+            let skipped = state.clone();
+            self.sequenced_expr(state, rhs, live)?;
+            state.join(&skipped);
+        } else {
+            self.expr(state, expr)?;
+            live.finish_operand(expr);
+        }
+        Ok(())
+    }
+
+    fn stmt(
+        &mut self,
+        state: &mut Flow,
+        stmt: &Stmt,
+        live: &mut Liveness<'_>,
+    ) -> Result<bool, String> {
         let span = stmt.span;
         match &stmt.kind {
             StmtKind::GhostLet {
@@ -312,12 +375,12 @@ impl Check<'_, '_> {
                     let cb = self.closure(state, c)?;
                     state.push_callback(name, cb);
                 } else {
-                    self.expr(state, value)?;
+                    self.sequenced_expr(state, value, live)?;
                     state.locals.push(Local::new(name, *ownership, ty));
                 }
             }
             StmtKind::Assign { name, value } => {
-                self.expr(state, value)?;
+                self.sequenced_expr(state, value, live)?;
                 if let Some(root) = state.find(name) {
                     state.locals[root].moved = false;
                 }
@@ -328,12 +391,12 @@ impl Check<'_, '_> {
                 fields,
                 value,
             } => {
-                self.expr(state, value)?;
+                self.sequenced_expr(state, value, live)?;
                 state.write_place(target, fields, span)?;
             }
             StmtKind::PlaceAssign { target, value } => {
                 self.expr(state, target)?;
-                self.expr(state, value)?;
+                self.sequenced_expr(state, value, live)?;
                 if let Some(root) = crate::summary::place_root_var(target) {
                     state.write_place(root, &[], span)?;
                 }
@@ -345,7 +408,7 @@ impl Check<'_, '_> {
                 ..
             } => {
                 self.expr(state, index)?;
-                self.expr(state, value)?;
+                self.sequenced_expr(state, value, live)?;
                 state.write_place(array, &[], span)?;
             }
             StmtKind::Transition { var, .. } | StmtKind::Consume { var } => {
@@ -356,7 +419,7 @@ impl Check<'_, '_> {
                 then_body,
                 else_body,
             } => {
-                self.expr(state, cond)?;
+                self.sequenced_expr(state, cond, live)?;
                 return self.branches(
                     state,
                     [(None, then_body.as_slice()), (None, else_body.as_slice())],
@@ -366,7 +429,7 @@ impl Check<'_, '_> {
                 scrutinee, arms, ..
             }
             | StmtKind::Match { scrutinee, arms } => {
-                self.expr(state, scrutinee)?;
+                self.sequenced_expr(state, scrutinee, live)?;
                 if !self.branches(
                     state,
                     arms.iter()
@@ -419,12 +482,12 @@ impl Check<'_, '_> {
                 return Ok(false);
             }
             StmtKind::Return(value) => {
-                self.expr(state, value)?;
+                self.sequenced_expr(state, value, live)?;
                 state.check_linear(0, span)?;
                 self.exits.push(state.clone());
                 return Ok(false);
             }
-            StmtKind::Expr(e) => self.expr(state, e)?,
+            StmtKind::Expr(e) => self.sequenced_expr(state, e, live)?,
         }
         Ok(true)
     }

@@ -72,6 +72,18 @@ pub fn declaration_counts(program: &ast::Program) -> String {
 }
 
 static SOLVER_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
+static SEED_MISSES: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+const SEED_CODE: &str = "W_TARGET_SEED_MISS";
+
+pub fn warn_seed_miss(target: &str) {
+    use std::io::Write;
+    let message = format!("seeded stdlib cache does not contain target '{target}'; missing proofs will be verified locally (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}')");
+    if SEED_MISSES.lock().unwrap().insert(message.clone()) {
+        eprintln!("warning[{SEED_CODE}]: {message}");
+        let _ = std::io::stderr().flush();
+    }
+}
+
 const SOLVER_CODE: &str = "W_SOLVER_UNAVAILABLE";
 const SOLVER_MESSAGE: &str = "--solver=z3 requested but the version of z3 could not be determined";
 const SOLVER_HINT: &str = "set WORD_Z3=/path/to/z3 or install z3 on PATH";
@@ -434,6 +446,17 @@ impl Trust {
         self
     }
 
+    pub fn relocate_calls(mut self, staging: &Path, output: &Path) -> Self {
+        let staging = staging.to_string_lossy();
+        let prefix = Path::new(relative_file(&staging));
+        for call in &mut self.ffi_calls {
+            if let Ok(file) = Path::new(&call.file).strip_prefix(prefix) {
+                call.file = relative_file(&output.join(file).to_string_lossy()).to_owned();
+            }
+        }
+        self
+    }
+
     pub fn of_crates<'a>(
         ws: &ResolvedWorkspace,
         crates: impl IntoIterator<Item = &'a String>,
@@ -674,6 +697,12 @@ impl Trust {
 
     fn warnings(&self, unverified: &[String]) -> Vec<String> {
         let mut warnings = Vec::new();
+        for message in SEED_MISSES.lock().unwrap().iter() {
+            warnings.push(format!(
+                r#"{{"code": "{SEED_CODE}", "message": {}}}"#,
+                json_str(message)
+            ));
+        }
         if let Some(warning) = pipeline::unverified_warning_json(unverified) {
             warnings.push(warning);
         }

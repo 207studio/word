@@ -79,10 +79,9 @@ fn captures(literal: &str) -> Option<Vec<&str>> {
             continue;
         }
         let (name, tail) = rest.strip_prefix('{')?.split_once('}')?;
-        if !matches!(tokenize(name).ok()?.as_slice(), [Token {kind: TokenKind::Ident(id), ..}, Token {kind: TokenKind::Eof, ..}] if id == name)
-        {
-            return None;
-        }
+        word_parse::Parser::new(tokenize(name).ok()?)
+            .parse_complete_expr()
+            .ok()?;
         names.push(name);
         rest = tail;
     }
@@ -165,13 +164,17 @@ fn vec_binding(text: &str, scan: &Scan, at: usize) -> Option<(usize, usize, Stri
             ty == "String",
         )
     };
+    let line = text[..scan.spans[binding].start].rsplit('\n').next()?;
+    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+    let extra = if line == indent { "" } else { "    " };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     for (start, end, value) in args {
         let value = if string && literal(start, end) == Some("String") {
             format!("string_from_str(slice.from_str({value}))")
         } else {
             value.to_owned()
         };
-        replacement.push_str(&format!("; {name}.push({value})"));
+        replacement.push_str(&format!(";{newline}{indent}{extra}{name}.push({value})"));
     }
     Some((first, end, replacement))
 }
@@ -214,12 +217,13 @@ fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
             && matches!(&scan.tokens[i-3].kind, Ident(name) if name == "println")
         {
             for name in captures(&text[scan.spans[i].clone()])? {
-                for kind in [Ident(name.into()), Comma] {
-                    tokens.push(Token {
-                        kind,
-                        span: token.span,
-                    });
-                }
+                let mut capture = tokenize(name).ok()?;
+                capture.pop();
+                tokens.extend(capture);
+                tokens.push(Token {
+                    kind: Comma,
+                    span: token.span,
+                });
             }
         }
         tokens.push(token.clone());
@@ -484,13 +488,20 @@ pub(crate) fn call_edits(
         let mut first = i;
         let (last, replacement) = match name.as_str() {
             "vec" if collections && vec_macro(&tokens[i..]) && !empty_vec(&tokens[i..]) => {
-                let (begin, last, replacement) = vec_binding(text, scan, i)?;
+                let Some((begin, last, replacement)) = vec_binding(text, scan, i) else {
+                    continue;
+                };
                 first = begin;
                 (last, replacement)
             }
             "println" if macros && tokens[i + 1].kind == Bang && tokens[i + 2].kind == LParen => {
                 let args = types().and_then(|t| t.get(&tokens[i].span));
-                println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))?
+                let Some(call) =
+                    println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))
+                else {
+                    continue;
+                };
+                call
             }
             "vec" | "Vec" | "String" if collections => {
                 let is_macro = empty_vec(&tokens[i..]);
@@ -508,7 +519,9 @@ pub(crate) fn call_edits(
                 } else if typed_vec(scan, i) {
                     "vec_new".to_string()
                 } else {
-                    let ty = pushed_type(scan, i, types()?)?;
+                    let Some(ty) = types().and_then(|types| pushed_type(scan, i, types)) else {
+                        continue;
+                    };
                     format!("vec_new::<{ty}>")
                 };
                 if is_macro {
@@ -522,7 +535,7 @@ pub(crate) fn call_edits(
         };
         let range = scan.spans[first].start..scan.spans[last].end;
         if last >= limit || scan.comments.iter().any(|c| range.contains(&c.start)) {
-            return None;
+            continue;
         }
         edits.push(EditCandidate::new(
             &snapshot,
@@ -692,7 +705,7 @@ pub struct Insertion {
 }
 
 pub struct Proposal {
-    pub changes: Vec<Change>,
+    pub changes: Vec<Vec<Change>>,
     pub text: String,
     pub insertions: Vec<Insertion>,
     pub repair: Repair,
@@ -732,46 +745,49 @@ impl History {
             .filter(|p| matches(&p.file) || p.file.is_empty() && p.code == "E_UNRESOLVED_SYMBOL")
             .collect();
         if !local.is_empty() {
+            let mut out = text.to_owned();
+            let mut changes = Vec::new();
+            let mut repair = Repair::Syntax;
             if let Some(replacement) = snapshot
                 .std_root
                 .as_deref()
                 .and_then(|root| missing_import(text, &scan, &local, root))
             {
                 let start = text.len() - text.trim_start_matches('\u{feff}').len();
-                let mut out = text.to_owned();
                 out.insert_str(start, &replacement);
-                if self.visit(&out) {
-                    return vec![Proposal {
-                        text: out,
-                        changes: vec![Change {
-                            start,
-                            end: start,
-                            inserted: replacement.len(),
-                        }],
-                        insertions: Vec::new(),
-                        repair: Repair::Import,
-                    }];
-                }
+                changes.push(vec![Change {
+                    start,
+                    end: start,
+                    inserted: replacement.len(),
+                }]);
+                repair = Repair::Import;
             }
-            let syntax = syntax_edits(file, text);
-            let edits = if syntax.is_empty() {
-                call_edits(file, text, &scan, true)
-            } else {
-                Some(syntax)
-            };
-            if let Some(edits) = edits {
-                let mut out = text.to_owned();
+            for _ in 0..LIMIT {
+                let mut edits = syntax_edits(file, &out);
+                if edits.is_empty() {
+                    let Some(calls) = Scan::new(&out)
+                        .ok()
+                        .and_then(|scan| call_edits(file, &out, &scan, true))
+                    else {
+                        break;
+                    };
+                    edits = calls;
+                }
                 for edit in edits.iter().rev() {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
                 }
-                if self.visit(&out) {
-                    return vec![Proposal {
-                        text: out,
-                        changes: edits.iter().map(Change::from).collect(),
-                        insertions: Vec::new(),
-                        repair: Repair::Syntax,
-                    }];
+                if !self.visit(&out) {
+                    return Vec::new();
                 }
+                changes.push(edits.iter().map(Change::from).collect());
+            }
+            if !changes.is_empty() {
+                return vec![Proposal {
+                    text: out,
+                    changes,
+                    insertions: Vec::new(),
+                    repair,
+                }];
             }
         }
         if !review.parsed() || review.has_certain_edits() {
@@ -797,11 +813,11 @@ impl History {
                 self.visit(&out).then(|| {
                     self.remaining -= 1;
                     Proposal {
-                        changes: vec![Change {
+                        changes: vec![vec![Change {
                             start: at,
                             end: at,
                             inserted: replacement.len(),
-                        }],
+                        }]],
                         text: out,
                         insertions: Vec::new(),
                         repair: Repair::Insertion,
@@ -828,7 +844,7 @@ impl History {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
                 }
                 return self.visit(&out).then_some(Proposal {
-                    changes: problem.edits.iter().map(Change::from).collect(),
+                    changes: vec![problem.edits.iter().map(Change::from).collect()],
                     text: out,
                     insertions: Vec::new(),
                     repair: Repair::Syntax,
@@ -900,7 +916,7 @@ impl History {
         }
         changes.reverse();
         self.visit(&out).then_some(Proposal {
-            changes,
+            changes: vec![changes],
             text: out,
             insertions,
             repair: Repair::Insertion,

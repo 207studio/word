@@ -1276,7 +1276,9 @@ fn verify_and_publish(
 
     skipped_targets.sort_by_key(|target| TARGET_NAMES.iter().position(|t| t == target));
     let uninstantiated: Vec<String> = uninstantiated.into_iter().collect();
-    let trust = trust.with_unverified(&uninstantiated);
+    let trust = trust
+        .with_unverified(&uninstantiated)
+        .relocate_calls(staged.path(), out_dir);
     staged
         .publish(files)
         .map_err(|e| MergeFailure::Io(format!("failed to publish merge to '{output}': {e}")))?;

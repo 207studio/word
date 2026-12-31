@@ -129,7 +129,9 @@ impl<'a> ProofBody<'a> {
             refs.names = Some(ProofNames(HashMap::new(), aliases.clone()));
         }
         collect_fn_sig_refs(f, &mut refs);
-        refs.owners.insert(f.crate_name.clone());
+        if aliases.owner(&f.crate_name, &f.name) == f.crate_name {
+            refs.owners.insert(f.crate_name.clone());
+        }
         if let Some(owner) = &f.method_of {
             refs.types.insert(owner.clone());
         }
@@ -141,7 +143,7 @@ impl<'a> ProofBody<'a> {
         let contract = proof_contract(f, origin, &mut refs);
         let mut body = DomainHasher::new("WORD_HIR_3").with_types(aliases);
         body.write_tag("InstanceKey");
-        body.write_str(&f.crate_name);
+        body.write_str(aliases.owner(&f.crate_name, &f.name));
         body.write_str(&aliases.function(&f.name));
         hash_opt_str(&mut body, f.method_of.as_deref().map(|s| aliases.ty(s)));
         hash_opt_str(

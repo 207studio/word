@@ -9,6 +9,18 @@ use word_verify::ProofOptions;
 
 use super::{dependencies, CrateVerifyResult, WorkspaceVerifySummary};
 
+pub(super) enum Mode<'a> {
+    Verify {
+        contracts: super::ContractPolicy,
+        deny_warnings: bool,
+        filter: Option<&'a str>,
+    },
+    Audit {
+        verify: bool,
+        agent_fmt: bool,
+    },
+}
+
 pub(super) struct Receipt {
     dir: PathBuf,
     key: String,
@@ -73,23 +85,46 @@ fn inventory(dir: &Path, files: &mut BTreeSet<PathBuf>, all: bool) -> Option<()>
 
 impl Receipt {
     pub fn new(
-        command: &str,
+        mode: Mode,
         candidate: &Input,
         baseline: Option<&Input>,
         proof: &ProofOptions,
-        args: &[String],
     ) -> Option<Self> {
         let dir = crate::single::cache_root(true)?;
-        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_3");
-        hash.write_str(command);
+        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_4");
+        match mode {
+            Mode::Verify {
+                contracts,
+                deny_warnings,
+                filter,
+            } => {
+                hash.write_str("verify");
+                hash.write_bool(contracts.allow_weakening);
+                hash.write_bool(contracts.lock.allow_safe_effects);
+                hash.write_bool(contracts.lock.tests);
+                hash.write_bool(contracts.lock.asserts);
+                hash.write_bool(deny_warnings);
+                hash.write_bool(filter.is_some());
+                if let Some(name) = filter {
+                    hash.write_str(name);
+                }
+            }
+            Mode::Audit { verify, agent_fmt } => {
+                hash.write_str("audit");
+                hash.write_bool(verify);
+                hash.write_bool(agent_fmt);
+            }
+        }
         hash.write_str(record::build_id());
         hash.write_str(proof.solver_identity()?);
         hash.write_bool(proof.runtime_checks);
         hash.write_str(std::env::current_dir().ok()?.to_str()?);
-        hash.write_u64(args.len() as u64);
-        for arg in args {
-            hash.write_str(arg);
-        }
+        let missing_target = candidate
+            .root
+            .as_deref()
+            .and_then(record::ProofSource::open)
+            .is_some_and(|source| dependencies::missing_target(&source, &candidate.graph.target));
+        hash.write_bool(missing_target);
         let mut files = BTreeSet::new();
         let mut roots = BTreeSet::new();
         let mut sources = BTreeMap::new();

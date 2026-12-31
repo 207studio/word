@@ -4,29 +4,29 @@ use word_ast::{is_closure_body_name, is_static_instance_name, Ownership};
 use word_hir::{HirNodeIndex, HirParam, HirStmtKind, HirVarRef};
 use word_smt::{Formula, LinExpr};
 
-fn capture_slots(f: &HirFn) -> Option<Range<usize>> {
+fn environment_param(name: &str) -> bool {
+    name.starts_with("__env_") || name.contains("$slice")
+}
+
+fn capture_slots(f: &HirFn, count: usize) -> Option<Range<usize>> {
     let callback = is_closure_body_name(&f.name);
     let slots = if callback {
-        0..f.params
-            .iter()
-            .take_while(|p| p.name.starts_with("__capture_"))
-            .count()
+        0..count
     } else if is_static_instance_name(&f.name) {
-        f.params.iter().position(|p| p.name.starts_with("__env_"))?..f.params.len()
+        f.params.len().checked_sub(count)?..f.params.len()
     } else {
         return None;
     };
-    if slots.is_empty() {
-        return None;
-    }
-    for (i, p) in f.params[slots.clone()].iter().enumerate() {
-        let name = if callback {
-            format!("__capture_{i}")
+    for (i, p) in f.params.get(slots.clone())?.iter().enumerate() {
+        let named = if matches!(p.ty, HirTy::Slice(_)) {
+            callback || p.name.ends_with(&format!("$slice{i}"))
+        } else if callback {
+            p.name == format!("__capture_{i}")
         } else {
-            format!("__env_{}_{i}", slots.start)
+            p.name == format!("__env_{}_{i}", slots.start)
         };
-        if p.name != name
-            || p.ownership != Ownership::Copy
+        if !named
+            || !matches!(p.ownership, Ownership::Copy | Ownership::View)
             || p.refinement.is_some()
             || f.locals.get(slots.start + i)?.id != p.local
         {
@@ -52,8 +52,17 @@ impl Frozen<'_> {
             return Some(Vec::new());
         };
         let formulas = facts.formulas(|name| {
-            let slot = params.iter().position(|p| p.name == name)?;
-            Some(LinExpr::var(slot.to_string()))
+            let (base, suffix) = match name.find('.') {
+                Some(dot) => (&name[..dot], &name[dot..]),
+                None => (name, ""),
+            };
+            let slot = params.iter().position(|p| p.name == base)?;
+            let expects_field = matches!(params[slot].ty, HirTy::Slice(_))
+                || params[slot].ownership == Ownership::View;
+            if expects_field == suffix.is_empty() {
+                return None;
+            }
+            Some(LinExpr::var(format!("{slot}{suffix}")))
         });
         (!formulas.contains(&Formula::False)).then_some(formulas)
     }
@@ -65,10 +74,15 @@ impl Frozen<'_> {
     ) -> Option<BTreeMap<String, Range<usize>>> {
         if self.options.runtime_checks
             || !is_static_instance_name(&root.name)
-            || !root.params.last()?.name.starts_with("__env_")
+            || !environment_param(&root.params.last()?.name)
         {
             return None;
         }
+        let start = root
+            .params
+            .iter()
+            .position(|p| environment_param(&p.name))?;
+        let count = root.params.len() - start;
         let hir = &self.view.program;
         let mut pending = vec![hir.fn_by_name(&root.crate_name, &root.name)?];
         let mut slots = BTreeMap::new();
@@ -78,7 +92,7 @@ impl Frozen<'_> {
                 continue;
             }
             let decl = self.view.contracts().function(&f.crate_name, &f.name)?;
-            let range = capture_slots(f)?;
+            let range = capture_slots(f, count)?;
             let params = &f.params[range.clone()];
             if specs.contains(&f.name)
                 || decl.mono_origin.is_none()
@@ -89,12 +103,25 @@ impl Frozen<'_> {
                     .bits
                     .get(range.clone())?
                     .contains(&true)
-                || decl.params.get(range.clone())?.iter().any(|p| {
-                    p.ownership != Ownership::Copy
-                        || p.refinement.is_some()
-                        || matches!(p.ty, Type::Slice(_))
-                        || self.drop_info.is_move_only(&p.ty)
-                })
+                || decl
+                    .params
+                    .get(range.clone())?
+                    .iter()
+                    .zip(params)
+                    .any(|(p, hir)| {
+                        p.ownership != hir.ownership
+                            || p.refinement.is_some()
+                            || match p.ownership {
+                                Ownership::Copy => {
+                                    matches!(p.ty, Type::Slice(_))
+                                        || self.drop_info.is_move_only(&p.ty)
+                                }
+                                Ownership::View => {
+                                    !matches!(p.ty, Type::Slice(_) | Type::Struct(_))
+                                }
+                                _ => true,
+                            }
+                    })
                 || f.is_proof()
             {
                 return None;
@@ -114,9 +141,24 @@ impl Frozen<'_> {
             if is_closure_body_name(&f.name) {
                 let mut summary = hir.summaries.by_key.get(&key)?.clone();
                 summary.canonical_key.clear();
+                let placement = self.placed.placements.get(&key)?;
+                if !decl.effects.is_empty() {
+                    let read = |i: usize| {
+                        params
+                            .get(i)
+                            .is_some_and(|p| p.ownership == Ownership::View)
+                    };
+                    if !placement.only_reads(read) {
+                        return None;
+                    }
+                    summary.derefs_params.retain(|&i| !read(i));
+                    summary.derefs_param_fields.retain(|&i, _| !read(i));
+                    summary.direct_effects.clear();
+                    summary.transitive_effects.clear();
+                } else if placement != &Default::default() {
+                    return None;
+                }
                 if summary != word_hir::FnSummary::default()
-                    || self.placed.placements.get(&key)? != &Default::default()
-                    || !decl.effects.is_empty()
                     || !f.requires.is_empty()
                     || !f.ensures.is_empty()
                     || f.decreases.is_some()
@@ -153,13 +195,14 @@ impl Frozen<'_> {
                 } else if !is_static_instance_name(&target.name) {
                     continue;
                 }
-                let dest = capture_slots(target)?;
+                let dest = capture_slots(target, count)?;
                 let inputs = &target.params[dest.clone()];
                 if args.len() != target.params.len() || inputs.len() != params.len() {
                     return None;
                 }
                 for ((arg, input), param) in args[dest].iter().zip(inputs).zip(params) {
                     if input.ty != param.ty
+                        || input.ownership != param.ownership
                         || !matches!(arg.kind, HirExprKind::Var { res, .. } if res == HirVarRef::Local(param.local))
                     {
                         return None;

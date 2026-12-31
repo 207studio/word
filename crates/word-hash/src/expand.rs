@@ -178,7 +178,9 @@ impl<'a> ProgramIndex<'a> {
                         }
                         let with_body = closure != Closure::Abi || !d.type_params.is_empty();
                         refs.types.insert(d.type_name.clone());
+                        let reads_layout = refs.reads_layout;
                         let digest = drop_decl_hash(d, with_body, refs);
+                        refs.reads_layout = reads_layout;
                         drop_digests.insert((d.type_name.clone(), digest));
                     }
                 }
@@ -387,7 +389,15 @@ impl<'a> ProgramIndex<'a> {
             h.write_type_name(tname);
             if refs.aliases.abstracted(tname) {
                 h.write_tag("Parametric");
-                continue;
+                if !refs.reads_layout {
+                    continue;
+                }
+                if let Some((size, align)) = refs.aliases.layout(tname) {
+                    h.write_tag("Layout");
+                    h.write_u64(size);
+                    h.write_u64(align);
+                    continue;
+                }
             }
             let structs = self
                 .struct_map

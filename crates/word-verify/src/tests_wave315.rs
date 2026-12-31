@@ -141,6 +141,20 @@ fn vector_length_witness() {
             let x = v.get(7);
             ret x;
         }";
+    let d = vectors(client, false);
+    assert_eq!(d.len(), 1, "{d:?}");
+    assert_eq!(d[0].function, "bad");
+    assert_eq!(d[0].code, "E_PRECOND_FAIL");
+    assert_eq!(d[0].cause, crate::DiagCause::RealCounterexample, "{d:?}");
+    let w = d[0].counterexample.as_ref().unwrap();
+    assert_eq!((w["index"], w["len"], w["v.len"]), (7, 1, 1));
+}
+
+const SWAPPED: &str = "enum Cmd {Add(i64,i64),Remove(i64)} fn make_bad(sku:i64,q:i64)->Cmd {ret Cmd::Add(q,sku);} fn swapped()->i64 ens ret==7 {let c=make_bad(7,3);match c {Cmd::Add(a,_)=>{ret a;}, _=>{ret 0;}}}";
+const BAD_SZ: &str =
+    "struct Pair {a:i64,b:i64} fn bad_sz()->i64 ens ret==8 {ret mem.size_of::<Pair>();}";
+
+fn vectors(client: &str, z3: bool) -> Vec<crate::Diagnostic> {
     let program = crate::tests_p3::workspace(&[
         (
             "std-core",
@@ -156,7 +170,6 @@ fn vector_length_witness() {
         ),
         ("client", client),
     ]);
-    let p = word_mono::elaborate_program(&program).unwrap();
     let mut policy = crate::CrateCapPolicy::unrestricted();
     policy
         .sealed
@@ -164,14 +177,188 @@ fn vector_length_witness() {
     policy
         .model_sources
         .insert("collections".into(), ["storage".into()].into());
-    let d = crate::Verifier::new(&p)
+
+    let mut options = crate::ProofOptions::default();
+    if z3 {
+        options.enable_z3();
+    }
+    let (p, issues, _) = word_mono::diagnose_program(&program, |resolved, issues| {
+        crate::collect_closure_plan(resolved, &policy, &options, issues)
+    });
+    assert!(issues.is_empty(), "{client} {issues:?}");
+    let p = p.unwrap();
+    let mut verifier = crate::Verifier::new(&p)
         .with_cap_policy(policy)
-        .verify_uncached()
-        .diagnostics;
-    assert_eq!(d.len(), 1, "{d:?}");
-    assert_eq!(d[0].function, "bad");
-    assert_eq!(d[0].code, "E_PRECOND_FAIL");
-    assert_eq!(d[0].cause, crate::DiagCause::RealCounterexample, "{d:?}");
-    let w = d[0].counterexample.as_ref().unwrap();
-    assert_eq!((w["index"], w["len"], w["v.len"]), (7, 1, 1));
+        .with_options(&options);
+    verifier.prepare();
+    let mut diagnostics = verifier.preparation_diags.clone();
+    for (i, _) in p
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.crate_name == "client")
+    {
+        let mut cx = crate::UnitCx::new(&verifier.frozen);
+        cx.verify_fn(crate::unit::UnitId::Function(i));
+        diagnostics.extend(cx.diagnostics);
+    }
+    diagnostics
+}
+
+#[test]
+fn view_vector_lengths() {
+    let src = "
+    fn required(inout xs:Vec<i64>,view ys:Vec<i64>) req ys.len>0 eff {mem} {
+        xs.sort_by(|a,b|cmp_i64(ys.get(0),b));
+    }
+    fn exact(inout xs:Vec<i64>,view ws:Vec<i64>) req ws.len==1 eff {mem} {
+        xs.sort_by(|a,b|cmp_i64(a,ws.get(0)));
+    }
+    fn guarded(inout xs:Vec<i64>,view ys:Vec<i64>) eff {mem} {
+        if ys.len()>0 { xs.sort_by(|a,b|cmp_i64(ys.get(0),b)); }
+    }
+    fn sequence(inout xs:Vec<i64>,view ys:Vec<i64>) req seq_len(ys.items)>0 eff {mem} {
+        xs.sort_by(|a,b|cmp_i64(ys.get(0),b));
+    }
+    fn local(inout xs:Vec<i64>) eff {mem} {
+        let ys:Vec<i64> = vec_new();
+        ys.push(2);
+        ys.push(4);
+        xs.sort_by(|a,b|cmp_i64(ys.get(1),b));
+    }";
+    let d = vectors(src, false);
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn view_vector_bounds_and_mutation() {
+    for (params, setup, idx) in [
+        (",view ys:Vec<i64>)", "", "0"),
+        (",view ys:Vec<i64>) req ys.len==1", "", "7"),
+        (")", "let ys:Vec<i64> = vec_new();ys.push(2);ys.pop();", "0"),
+        (",inout ys:Vec<i64>) req ys.len==1", "ys.pop();", "0"),
+        (",inout ys:Vec<i64>) req ys.len==1", "discard(ys);", "0"),
+    ] {
+        let src=format!("fn discard(inout ys:Vec<i64>) eff {{mem}} {{ys.pop();}}
+        fn driver(inout xs:Vec<i64>{params} eff {{mem}} {{ {setup} xs.sort_by(|a,b|cmp_i64(ys.get({idx}),b)); }}");
+        let d = vectors(&src, false);
+        assert!(
+            !d.is_empty() && d.iter().all(|e| e.code == "E_PRECOND_FAIL"),
+            "{src} {d:?}"
+        );
+    }
+}
+
+#[test]
+fn comparator_witnesses() {
+    let src = "
+    struct Record {score:i64,id:i64}
+    fn joined(inout xs:Vec<i64>,c:bool) eff {mem} {
+        let k:i64=0;
+        if c {k=3;} else {k=0;}
+        xs.sort_by(|a,b|cmp_i64(100/k,b));
+    }
+    fn reset(inout xs:Vec<i64>,k:i64) eff {mem} {
+        if k==0 {rt.trap();}
+        k=0;
+        xs.sort_by(|a,b|cmp_i64(100/k,b));
+    }
+    fn literal(inout xs:Vec<Record>) eff {mem} {
+        let k:i64=0;
+        xs.sort_by(|a,b|cmp_i64(a.score/k,b.score));
+    }
+    fn bounded(inout xs:Vec<i64>,k:i64) req k>=0 eff {mem} {
+        xs.sort_by(|a,b|cmp_i64(100/k,b));
+    }
+    fn safe(inout xs:Vec<i64>,k:i64) eff {mem} {
+        if k==0 {rt.trap();}
+        xs.sort_by(|a,b|cmp_i64(100/k,b));
+    }";
+    for z3 in [false, true] {
+        let d = vectors(src, z3);
+        assert_eq!(d.len(), 4, "{d:?}");
+        for diag in &d {
+            assert_eq!(diag.code, "E_DIV_BY_ZERO", "{d:?}");
+            assert_eq!(diag.cause, crate::DiagCause::RealCounterexample, "{d:?}");
+            assert_eq!(diag.counterexample.as_ref().unwrap()["k"], 0);
+        }
+    }
+}
+
+#[test]
+fn scalar_capture_paths() {
+    for (params, body) in [
+        ("k:i64) req k>=0", ""),
+        ("c:bool)", "let k:i64=0; if c {k=3;} else {k=0;}"),
+        ("k:i64)", "if k==0 {rt.trap();} k=0;"),
+    ] {
+        let src = format!("fn f({params} {{ {body} {CB} let r=cb(1); }}");
+        let d = error(&src, "E_DIV_BY_ZERO");
+        assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{src} {d:?}");
+        assert_eq!(d.counterexample.unwrap()["k"], 0);
+    }
+    for guard in ["k!=0", "k%2==1", "false"] {
+        let src = format!("fn f(k:i64) req k>=0 {{ {CB} if {guard} {{let r=cb(1);}} }}");
+        let d = verify(&src).diagnostics;
+        assert!(
+            d.iter()
+                .all(|e| e.cause != crate::DiagCause::RealCounterexample
+                    && e.counterexample.is_none()),
+            "{src} {d:?}"
+        );
+    }
+    let src = format!(
+        "fn checked(k:i64)->i64 {{if k==0 {{rt.trap();}} ret k;}}
+        fn f(k:i64) req k>=0 {{ {CB} let r=cb(checked(k)); }}"
+    );
+    let d = verify(&src).diagnostics;
+    assert!(
+        d.iter()
+            .all(|e| e.cause != crate::DiagCause::RealCounterexample),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn concrete_returns() {
+    for (src, result) in [(SWAPPED, 3), (BAD_SZ, 16)] {
+        let d = error(src, "E_POSTCOND_FAIL");
+        assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{src} {d:?}");
+        assert_eq!(d.counterexample.unwrap()["ret"], result);
+    }
+    passes(&SWAPPED.replace("Add(q,sku)", "Add(sku,q)"));
+    passes(&SWAPPED.replace("(a,_)", "(_,a)"));
+    passes(&BAD_SZ.replace("==8", "==16"));
+}
+
+#[test]
+fn trapping_quotient_bounds() {
+    let src = "fn f(k:i64,y:i64)->i64 req -1000<=y && y<=1000 {ret (100/k)+y;}";
+    error(src, "E_DIV_BY_ZERO");
+    passes(&src.replace("req ", "req k!=0 && "));
+    let bad = src.replace("-1000<=y && y<=1000", "y==9223372036854775807");
+    let d = verify(&bad).diagnostics;
+    for code in ["E_DIV_BY_ZERO", "E_INT_OVERFLOW"] {
+        assert!(d.iter().any(|e| e.code == code), "{d:?}");
+    }
+    error("fn f(x:i64)->i64 {ret x/ -1;}", "E_DIV_BY_ZERO");
+}
+
+#[test]
+fn builtin_ordered_products() {
+    let square = "fn f(x:i64)->i64 req 0<=x && x<=1000000 ens ret>=x && ret>=0 {ret x*x;}";
+    passes(square);
+    for x in [0, 1] {
+        error(
+            &square
+                .replace("ret>=x", "ret>x")
+                .replace("0<=x", &format!("x=={x}")),
+            "E_POSTCOND_FAIL",
+        );
+    }
+    let mono="fn mono(a:i64,b:i64,c:i64)->i64 req 0<=a && a<=b && b<=1000 && 0<=c && c<=1000 ens ret<=b*c {ret a*c;}";
+    passes(mono);
+    passes(&mono.replace("a*c", "c*a").replace("b*c", "c*b"));
+    error(&mono.replace("0<=c", "-10<=c"), "E_POSTCOND_FAIL");
+    error(&mono.replace("ret<=", "ret<"), "E_POSTCOND_FAIL");
 }

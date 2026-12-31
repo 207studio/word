@@ -82,7 +82,7 @@ fn hash_contract(
     } else {
         "CONTRACT"
     });
-    h.write_str(&f.crate_name);
+    h.write_str(refs.aliases.owner(&f.crate_name, &f.name));
     h.write_bool(f.is_pub);
     h.write_str(name);
     hash_strs(&mut h, &f.type_params);

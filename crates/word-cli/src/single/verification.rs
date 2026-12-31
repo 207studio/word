@@ -89,6 +89,11 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     if !load::uses_std(&text, &root) {
         return None;
     }
+    if record::ProofSource::open(&root)
+        .is_some_and(|source| dependencies::missing_target(&source, req.target))
+    {
+        crate::trust::warn_seed_miss(req.target);
+    }
     let graph = single_file_graph(entry, req.target, &root, &text).ok()?;
     let mut hash = graph_inputs(&graph)?;
     let mut paths = selected_sources(&graph).ok()?;

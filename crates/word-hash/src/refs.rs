@@ -83,6 +83,7 @@ pub(crate) struct SymbolRefs {
     pub(crate) names: Option<crate::semantic::ProofNames>,
     pub(crate) owners: BTreeSet<String>,
     pub(crate) has_closure: bool,
+    pub(crate) reads_layout: bool,
     pub(crate) callees: BTreeSet<String>,
     pub(crate) types: BTreeSet<String>,
     pub(crate) resources: BTreeSet<String>,
@@ -93,6 +94,7 @@ pub(crate) struct SymbolRefs {
 
 impl SymbolRefs {
     pub(crate) fn write_callee(&mut self, h: &mut DomainHasher, key: &str) {
+        self.reads_layout |= crate::parametric::layout_operation(key);
         if let Some(names) = &mut self.names {
             names.register(key);
             h.write_str(&names.get(key));

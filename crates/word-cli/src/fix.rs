@@ -356,15 +356,17 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
-            steps.push(changes);
-            let partial = if repaired_syntax {
-                review.parsed() && review.proof_only
-            } else {
-                !propagating
-                    && current.has_certain_edits()
-                    && (round == 0 || review.parsed() && review.proof_only)
-            };
-            if review.exit == 0 || partial {
+            steps.extend(changes);
+            let partial = !propagating
+                && current.has_certain_edits()
+                && (round == 0 || review.parsed() && review.proof_only);
+            if repaired_syntax && lock.is_none() {
+                if review.exit == 0 {
+                    verified = Some((candidate, review, steps.len()));
+                    break 'round;
+                }
+                verified = Some((candidate.clone(), review.summary(), steps.len()));
+            } else if review.exit == 0 || partial || repaired_syntax {
                 let replay = verify()?;
                 if replay.weakened() {
                     return Ok(Plan::unchanged("rejected", replay));

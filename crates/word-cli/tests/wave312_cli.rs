@@ -293,13 +293,24 @@ fn formatted_prints_are_verified_and_failed_edits_are_atomic() {
     for broken in [
         r#"fn main() eff { io } { println!("{} {}", 1); }"#,
         r#"fn main() eff { io } { println!("x={}", missing); }"#,
-        r#"fn main() eff { io } { println!("ok"); let xs = Vec::new(); xs.push(1); }"#,
         "fn main() { let xs = Vec::new(); xs.push(1); }",
-        "fn bad() -> i64 { return true; }",
     ] {
         write(&dir, "a.word", broken);
         agent(&dir, &["fix", "a.word"], 1);
         assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+    }
+    for (broken, from, to) in [
+        (
+            r#"fn main() eff { io } { println!("ok"); let xs = Vec::new(); xs.push(1); }"#,
+            "println!",
+            "io.println",
+        ),
+        ("fn bad() -> i64 { return true; }", "return", "ret"),
+    ] {
+        write(&dir, "a.word", broken);
+        let json = agent(&dir, &["fix", "a.word"], 1);
+        assert!(json.contains(r#""status": "partial""#), "{json}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken.replace(from, to));
     }
 }
 

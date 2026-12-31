@@ -182,6 +182,78 @@ impl UnitCx<'_, '_> {
 }
 
 impl Frozen<'_> {
+    fn mem_effects(&self, decl: &FnDecl) -> Option<&word_cap::FnEffects> {
+        if decl.effects.is_empty() || decl.effects.iter().any(|e| e != "mem") {
+            return None;
+        }
+        let effects = self.fn_effects.get(&fn_canonical_key(decl))?;
+        let permits = |owner: &str| {
+            let owner = if owner.is_empty() {
+                &self.cap_policy.crate_name
+            } else {
+                owner
+            };
+            !self
+                .cap_policy
+                .sealed
+                .get(owner)
+                .is_some_and(|s| s.contains("mem"))
+                && self
+                    .cap_policy
+                    .budget_for_crate(owner)
+                    .is_none_or(|s| s.contains("mem"))
+        };
+        (!effects.is_empty()
+            && permits(&decl.crate_name)
+            && effects
+                .keys()
+                .all(|s| s.effect == "mem" && s.via_type.is_none() && permits(&s.origin)))
+        .then_some(effects)
+    }
+
+    fn callback_effects_fit(&self, root: &FnDecl, caller: &HirFn, callback: &FnDecl) -> bool {
+        if callback.effects.is_empty() {
+            return self
+                .fn_effects
+                .get(&fn_canonical_key(callback))
+                .is_some_and(BTreeMap::is_empty);
+        }
+        let Some(required) = self.mem_effects(callback) else {
+            return false;
+        };
+        let Some(summary) = self
+            .view
+            .program
+            .summaries
+            .by_key
+            .get(&fn_canonical_key(callback))
+        else {
+            return false;
+        };
+        if summary.direct_effects.iter().any(|e| e != "mem")
+            || summary.transitive_effects.iter().any(|e| {
+                e != "mem"
+                    && !(e == "raw_mem"
+                        && required
+                            .keys()
+                            .any(|s| self.cap_policy.hides(&callback.crate_name, &s.origin, e)))
+            })
+        {
+            return false;
+        }
+        let Some(caller) = self
+            .view
+            .contracts()
+            .function(&caller.crate_name, &caller.name)
+        else {
+            return false;
+        };
+        [caller, root].into_iter().all(|f| {
+            self.mem_effects(f)
+                .is_some_and(|effects| required.keys().all(|s| effects.contains_key(s)))
+        })
+    }
+
     fn erased_callback(
         &self,
         root: &FnDecl,
@@ -189,17 +261,18 @@ impl Frozen<'_> {
         callback: &HirFn,
         specs: &BTreeSet<String>,
     ) -> bool {
+        let Some(decl) = self
+            .view
+            .contracts()
+            .function(&callback.crate_name, &callback.name)
+        else {
+            return false;
+        };
         if !word_ast::is_static_instance_name(&caller.name)
             || specs.contains(&callback.name)
             || specs.contains(&caller.name)
             || callback.ret_ownership != word_ast::Ownership::Copy
-            || !self
-                .fn_effects
-                .get(&word_hir::canonical_key(
-                    &callback.crate_name,
-                    &callback.name,
-                ))
-                .is_some_and(BTreeMap::is_empty)
+            || !self.callback_effects_fit(root, caller, decl)
         {
             return false;
         }
@@ -211,11 +284,7 @@ impl Frozen<'_> {
         root.name == caller.name
             && root.crate_name == caller.crate_name
             && crate::summary::forwarded_callback(root) == Some(&callback.name)
-            && self
-                .view
-                .contracts()
-                .function(&callback.crate_name, &callback.name)
-                .is_some_and(crate::summary::wrapping_callback)
+            && crate::summary::wrapping_callback(decl)
     }
 
     pub(crate) fn environment(&self, options: &ProofOptions) -> String {
@@ -228,7 +297,8 @@ impl Frozen<'_> {
             options.solver_identity().unwrap_or("z3-unavailable"),
             "synthesis:cfg-v3",
             "intrinsics:checked-v4",
-            "captures:forwarding-v2",
+            "captures:forwarding-v4",
+            "layout:proof-reads-v1",
             "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
@@ -445,7 +515,11 @@ impl Frozen<'_> {
                         .is_some_and(|set| set.contains(&source.effect));
                     (
                         &source.effect,
-                        &source.origin,
+                        if source.origin == owner && via.is_none() {
+                            aliases.owner(owner, name)
+                        } else {
+                            source.origin.as_str()
+                        },
                         sealed,
                         source.via_type.as_deref().map(|ty| aliases.ty(ty)),
                         via.as_ref().map(|s| aliases.function(s)),
@@ -518,6 +592,28 @@ impl Frozen<'_> {
             },
             |caller, callback| self.erased_callback(f, caller, callback, &reads.spec_calls),
         );
+        let local = !f.crate_name.is_empty()
+            && f.crate_name == self.cap_policy.crate_name
+            && !f.is_extern_c
+            && !f.is_proof()
+            && !f.body.is_empty()
+            && f.effects.iter().all(|e| e == "mem")
+            && !self.cap_policy.sealed.contains_key(owner)
+            && !self.cap_policy.model_sources.contains_key(owner)
+            && self.cap_policy.pal_constructors.is_empty()
+            && !self.call_graph.is_recursive(&name)
+            && (word_ast::is_closure_body_name(&f.name)
+                || f.mono_origin.is_none()
+                    && self.call_graph.edges.get(&name).is_some_and(|edges| {
+                        edges
+                            .iter()
+                            .any(|key| word_ast::is_static_instance_name(key))
+                    }));
+        let aliases = if local {
+            aliases.with_local_owner(f)
+        } else {
+            aliases
+        };
         let aliases = aliases.with_forwarded_captures(
             self.forwarded_captures(f, &reads.spec_calls)
                 .unwrap_or_default(),
@@ -556,7 +652,11 @@ impl Frozen<'_> {
             || inputs.owners.contains("")
         {
             deps.write_tag("RootCrate");
-            deps.write_str(&self.cap_policy.crate_name);
+            deps.write_str(if local && !inputs.owners.contains(owner) {
+                aliases.owner(owner, &f.name)
+            } else {
+                &self.cap_policy.crate_name
+            });
         }
         deps.write_tag("Edges");
         deps.write_u64(direct.len() as u64);
@@ -650,6 +750,7 @@ impl Frozen<'_> {
             deps.write_str(&id);
             deps.write_str(&leaf(key));
         }
+        let proof_owner = aliases.owner(owner, &f.name);
         Member {
             unit,
             identity: if aliases.is_empty() {
@@ -666,7 +767,7 @@ impl Frozen<'_> {
             body: body.finish_hex(),
             interface,
             kind,
-            owner,
+            owner: proof_owner,
             budget,
             dependencies: deps.finish_hex(),
             calls: inputs.calls,

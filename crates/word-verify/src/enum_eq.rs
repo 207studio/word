@@ -875,6 +875,111 @@ impl<'a> UnitCx<'_, 'a> {
         Some(Formula::Or(active))
     }
 
+    pub(crate) fn inline_tuple_match(&self, f: &FnDecl) -> Option<FnDecl> {
+        let [bind, branch] = f.body.as_slice() else {
+            return None;
+        };
+        let StmtKind::Let {
+            name,
+            value,
+            refinement: None,
+            ..
+        } = &bind.kind
+        else {
+            return None;
+        };
+        let StmtKind::Match { scrutinee, arms } = &branch.kind else {
+            return None;
+        };
+        if !matches!(&scrutinee.kind,ExprKind::Var(v) if v==name) {
+            return None;
+        }
+        let ExprKind::Call { callee, args, .. } = &value.kind else {
+            return None;
+        };
+        let sig = self.view.contracts().function(&f.crate_name, callee)?;
+        if sig.crate_name != f.crate_name
+            || !sig.requires.is_empty()
+            || sig.params.len() != args.len()
+            || sig
+                .params
+                .iter()
+                .any(|p| p.refinement.is_some() || !p.ty.is_integer())
+            || args
+                .iter()
+                .any(|e| !matches!(e.kind, ExprKind::Var(_)) && e.pattern_integer().is_none())
+        {
+            return None;
+        }
+        let body = crate::summary::pure_return(sig)?;
+        let (en, variant, Some(payload), _) = self.payload_enum_ctor(&body)? else {
+            return None;
+        };
+        let ExprKind::StructLit {
+            name: tuple,
+            fields,
+            ..
+        } = &payload.kind
+        else {
+            return None;
+        };
+        if tuple_arity(tuple) != Some(fields.len()) {
+            return None;
+        }
+        for arm in arms {
+            let ExprKind::EnumVariant {
+                enum_name,
+                variant: tag,
+                payload: None,
+                ..
+            } = &arm.pattern.as_ref()?.kind
+            else {
+                return None;
+            };
+            if enum_name != en || arm.inout {
+                return None;
+            }
+            if tag != variant {
+                continue;
+            }
+            let binding = arm.binding.as_ref()?;
+            let mut replay = f.clone();
+            replay.body.clone_from(&arm.body);
+            let mut bound = BTreeSet::new();
+            for stmt in replay.body.get_mut(..fields.len())? {
+                let StmtKind::Let {
+                    name,
+                    value,
+                    refinement: None,
+                    ..
+                } = &mut stmt.kind
+                else {
+                    return None;
+                };
+                let ExprKind::FieldAccess(base, key) = &value.kind else {
+                    return None;
+                };
+                if !matches!(&base.kind,ExprKind::Var(root) if root==binding) {
+                    return None;
+                }
+                let (_, rhs) = fields.iter().find(|(k, _)| k == key)?;
+                *value = if let ExprKind::Var(param) = &rhs.kind {
+                    let i = sig.params.iter().position(|p| p.name == *param)?;
+                    if matches!(&args[i].kind,ExprKind::Var(v) if bound.contains(v)) {
+                        return None;
+                    }
+                    args[i].clone()
+                } else {
+                    rhs.pattern_integer()?;
+                    rhs.clone()
+                };
+                bound.insert(name.clone());
+            }
+            return Some(replay);
+        }
+        None
+    }
+
     fn tuple_relation(
         &self,
         l: &Expr,

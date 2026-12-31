@@ -283,7 +283,7 @@ fn vector_literals_fix_verify_and_run_in_order() {
     for item in [
         "use std_collections::*;",
         "mem",
-        "let xs: Vec<i64> = vec_new(); xs.push(1); xs.push(2); xs.push(3);",
+        "let xs: Vec<i64> = vec_new();\n    xs.push(1);\n    xs.push(2);\n    xs.push(3);",
         "ys.push((1 + 2))",
         "flags: Vec<bool>",
         "names: Vec<String>",

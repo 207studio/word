@@ -218,6 +218,7 @@ impl Review {
             exit: self.exit,
             problems: self.problems.clone(),
             trust: self.trust.clone(),
+            unverified: self.unverified.clone(),
             ..Self::default()
         }
     }

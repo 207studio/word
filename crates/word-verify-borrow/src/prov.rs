@@ -568,6 +568,15 @@ pub enum CountedOwner {
 }
 
 impl Placement {
+    pub fn only_reads(&self, permitted: impl Fn(usize) -> bool) -> bool {
+        self.uses.iter().all(|(i, _)| permitted(*i))
+            && *self
+                == Self {
+                    uses: self.uses.clone(),
+                    ..Self::default()
+                }
+    }
+
     pub fn counted_owner(&self, index: usize) -> Option<CountedOwner> {
         if self.counted.iter().any(|key| key.0 == index)
             || !self.balanced.iter().any(|key| key.0 == index)

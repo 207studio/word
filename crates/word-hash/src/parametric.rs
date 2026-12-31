@@ -5,7 +5,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use word_ast::{DropInfo, FnDecl, Type};
+use word_ast::{DropInfo, FnDecl, Ownership, Type};
 use word_hir::{
     canonical_key, DefId, HirCallTarget, HirDrop, HirExpr, HirExprKind as E, HirFn, HirLocal,
     HirParam, HirProgram, HirStmt, HirStmtKind as S, HirTy,
@@ -15,7 +15,9 @@ use word_hir::{
 struct Symbols {
     types: BTreeMap<String, String>,
     functions: BTreeMap<String, String>,
+    local: Option<(String, String)>,
     abstracted: BTreeSet<String>,
+    layouts: BTreeMap<String, (u64, u64)>,
     callbacks: BTreeSet<String>,
     forwarded: BTreeMap<String, Range<usize>>,
 }
@@ -24,6 +26,27 @@ struct Symbols {
 pub struct ProofTypes(Option<Arc<Symbols>>);
 
 impl ProofTypes {
+    pub fn with_local_owner(mut self, f: &FnDecl) -> Self {
+        let symbols = Arc::make_mut(self.0.get_or_insert_with(Arc::default));
+        symbols.local = Some((f.crate_name.clone(), f.name.clone()));
+        self
+    }
+
+    pub fn owner<'a>(&self, owner: &'a str, name: &str) -> &'a str {
+        if self.local(owner, name) {
+            "$local"
+        } else {
+            owner
+        }
+    }
+
+    fn local(&self, owner: &str, name: &str) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|s| s.local.as_ref())
+            .is_some_and(|(c, n)| c == owner && n == name)
+    }
+
     pub fn with_forwarded_captures(mut self, slots: BTreeMap<String, Range<usize>>) -> Self {
         if !slots.is_empty() {
             Arc::make_mut(self.0.get_or_insert_with(Arc::default)).forwarded = slots;
@@ -47,9 +70,10 @@ impl ProofTypes {
         if (slots.start == 0 && word_ast::is_closure_body_name(&f.name)
             || slots.end == f.params.len() && word_ast::is_static_instance_name(&f.name))
             && f.params.get(slots.clone()).is_some_and(|params| {
-                params
-                    .iter()
-                    .all(|p| p.ownership == word_ast::Ownership::Copy && p.refinement.is_none())
+                params.iter().all(|p| {
+                    matches!(p.ownership, Ownership::Copy | Ownership::View)
+                        && p.refinement.is_none()
+                })
             })
         {
             slots
@@ -82,12 +106,19 @@ impl ProofTypes {
         self.0.as_ref().is_some_and(|s| s.abstracted.contains(key))
     }
 
+    pub(crate) fn layout(&self, key: &str) -> Option<(u64, u64)> {
+        self.0.as_ref()?.layouts.get(self.ty(key)).copied()
+    }
+
     pub(crate) fn erased(&self, key: &str) -> bool {
         self.0.as_ref().is_some_and(|s| s.callbacks.contains(key))
     }
 
     pub fn function<'a>(&self, key: &'a str) -> Cow<'a, str> {
         if let Some((owner, name)) = key.rsplit_once("::") {
+            if self.local(owner, name) {
+                return format!("$local::{}", proof_name(name)).into();
+            }
             if word_ast::is_closure_body_name(name) && !self.erased(key) {
                 return format!("{owner}::$closure").into();
             }
@@ -205,7 +236,12 @@ enum Observation {
     Semantic,
 }
 
+pub(crate) fn layout_operation(name: &str) -> bool {
+    name.starts_with("mem.") || matches!(name, "slice.ptr" | "str.ptr" | "slice.as_bytes")
+}
+
 fn observation(
+    index: &ProgramIndex<'_>,
     hir: &HirProgram,
     roots: &[Observer<'_>],
     id: DefId,
@@ -226,6 +262,7 @@ fn observation(
             return Observation::Semantic;
         }
         let mut unsafe_use = false;
+        let mut layout_use = false;
         let mut visit = |e: &HirExpr| {
             let is = |t: &HirTy| nominal(t) == Some(id);
             unsafe_use |= match &e.kind {
@@ -240,12 +277,8 @@ fn observation(
                 E::Call { target, .. } | E::MethodCall { target, .. } => match target {
                     HirCallTarget::Direct(callee, _) => {
                         if let Some(next) = hir.fn_by_def(*callee) {
-                            if matches!(observer, Observer::Function(caller) if erased(caller, next))
+                            if !matches!(observer, Observer::Function(caller) if erased(caller, next))
                             {
-                                if next.params.iter().any(|p| is(&p.ty)) {
-                                    result = Observation::Layout;
-                                }
-                            } else {
                                 stack.push(Observer::Function(next));
                             }
                             false
@@ -254,9 +287,7 @@ fn observation(
                         }
                     }
                     HirCallTarget::Intrinsic(_, name, _) => {
-                        if matches!(name.as_str(), "mem.size_of" | "mem.align_of") {
-                            result = Observation::Layout;
-                        }
+                        layout_use |= layout_operation(name);
                         false
                     }
                     _ => true,
@@ -271,6 +302,19 @@ fn observation(
         }
         if unsafe_use {
             return Observation::Semantic;
+        }
+        if layout_use {
+            let modular = matches!(observer, Observer::Function(f)
+                if !roots.iter().any(|root| matches!(root, Observer::Function(r) if r.def_id == def))
+                && !f.is_proof()
+                && f.type_params.is_empty()
+                && f.ret_ownership != Ownership::Inout
+                && !matches!(f.ret_ty, HirTy::Slice(_))
+                && index.fn_by_name.get(&canonical_key(&f.crate_name, &f.name))
+                    .is_some_and(|decls| matches!(decls.as_slice(), [(decl, _)] if !decl.effects.is_empty())));
+            if !modular {
+                result = Observation::Layout;
+            }
         }
     }
     result
@@ -310,10 +354,12 @@ impl ProgramIndex<'_> {
                 && self
                     .fn_by_name
                     .get(&next.name)
-                    .is_some_and(|v| v.len() == 1 && v[0].0.effects.is_empty())
+                    .is_some_and(|v| v.len() == 1 && v[0].0.effects.iter().all(|e| e == "mem"))
                 && erased(caller, next)
         };
         let mut roots = Vec::new();
+        let mut client = word_ast::is_closure_body_name(&f.name);
+        let mut locals = Vec::new();
         if f.name.starts_with("drop$") {
             let Some(Type::Struct(name) | Type::Enum(name)) = f.params.first().map(|p| &p.ty)
             else {
@@ -346,12 +392,26 @@ impl ProgramIndex<'_> {
                 }
             }
         } else {
-            if f.mono_origin.is_none() || word_ast::is_closure_body_name(&f.name) {
-                return ProofTypes::default();
-            }
             let Some(root) = hir.fn_by_name(&f.crate_name, &f.name) else {
                 return ProofTypes::default();
             };
+            if f.mono_origin.is_none() {
+                root.visit_proof_expressions(|expr| {
+                    if let E::Call {
+                        target: HirCallTarget::Direct(id, _),
+                        ..
+                    } = &expr.kind
+                    {
+                        client |= word_ast::is_static_instance_name(&hir.defs.get(*id).name);
+                    }
+                });
+                if !client {
+                    return ProofTypes::default();
+                }
+            }
+            if client {
+                locals.extend(root.locals.iter().map(|l| l.ty.to_ast(&hir.defs)));
+            }
             roots.push(Observer::Function(root));
         }
         let mut pending: Vec<_> = f
@@ -359,6 +419,7 @@ impl ProgramIndex<'_> {
             .iter()
             .map(|p| &p.ty)
             .chain([&f.ret_ty])
+            .chain(&locals)
             .rev()
             .collect();
         let mut seen = BTreeSet::new();
@@ -428,19 +489,40 @@ impl ProgramIndex<'_> {
             {
                 continue;
             }
-            let slot = match observation(hir, &roots, id, &erasable) {
-                Observation::Semantic => continue,
-                Observation::None => format!("$T{}:true:{opaque}:{}", params.len(), ty.is_linear()),
-                Observation::Layout => {
-                    if !matches!(ty, Type::Struct(_)) {
-                        continue;
+            let concrete = layout(ty);
+            let slot = if client {
+                let Some([s]) = self.struct_map.get(short).map(Vec::as_slice) else {
+                    continue;
+                };
+                if opaque || s.crate_name != f.crate_name {
+                    continue;
+                }
+                let mut shape = (*s).clone();
+                shape.name.clear();
+                shape.crate_name.clear();
+                let mut hash = crate::DomainHasher::new("WORD_LOCAL_RECORD_1");
+                crate::decls::hash_struct_decl(&mut hash, &shape);
+                format!("$record{}_{}", params.len(), hash.finish_hex())
+            } else {
+                match observation(self, hir, &roots, id, &erasable) {
+                    Observation::Semantic => continue,
+                    Observation::None => {
+                        format!("$T{}:true:{opaque}:{}", params.len(), ty.is_linear())
                     }
-                    let Some((size @ 1.., align @ 1..)) = layout(ty) else {
-                        continue;
-                    };
-                    format!("$opaque_sz{size}_al{align}_{}:{opaque}", params.len())
+                    Observation::Layout => {
+                        if !matches!(ty, Type::Struct(_)) {
+                            continue;
+                        }
+                        let Some((size @ 1.., align @ 1..)) = concrete else {
+                            continue;
+                        };
+                        format!("$opaque_sz{size}_al{align}_{}:{opaque}", params.len())
+                    }
                 }
             };
+            if let Some(pair @ (1.., 1..)) = concrete {
+                symbols.layouts.insert(slot.clone(), pair);
+            }
             params.insert(short.as_str(), slot.clone());
             for original in [short.clone(), canonical_key(&def.crate_name, short)] {
                 symbols.abstracted.insert(original.clone());

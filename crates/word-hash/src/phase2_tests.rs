@@ -1273,7 +1273,7 @@ fn callback_layout_requires_an_erased_edge_and_an_opaque_contract() {
         );
         aliases.ty("Rec").to_owned()
     };
-    assert!(slot("", true).starts_with("$opaque_sz16_al8_"));
+    assert!(slot("", true).starts_with("$T0:"));
     assert_eq!(slot("", false), "Rec");
     assert_eq!(slot("req a.x >= 0", true), "Rec");
     assert_eq!(slot("ens ret == a.x", true), "Rec");

@@ -7,7 +7,7 @@ Use the [cheatsheet](STD_CHEATSHEET.md) for examples and [docs/STD_API.md](STD_A
 ```text
 wordc verify <file> --format=agent [--std=std/word-std] [--spec-lock=<base.word>]
 wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-cache]
-wordc test <file> [--solver=z3] [--runtime-checks]
+wordc test <file> [--solver=z3] [--runtime-checks] [--no-cache]
 wordc run <file> [-- args...]  |  wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
 wordc ws verify <dir> --format=agent
@@ -15,7 +15,7 @@ wordc ws build <dir> --crate=<name> [--linker=none]
 wordc ws audit <dir> --format=agent
 ```
 
-Save the baseline. Verify each repair with the same target and imports. Require exit 0 and `"ok": true`.
+Save the baseline. Keep the target and imports fixed. A `--target` that differs from the seeded stdlib target triggers `W_TARGET_SEED_MISS`. Require exit 0 and `"ok": true`.
 
 - 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
 - 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure, merge conflicts, failed tests and changes needed by `fmt --check`.
@@ -34,7 +34,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
-- `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
+- `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass. Use `wordc test --no-cache` to bypass the proof cache.
 
 ### `Word.toml` checks under `ws verify --spec-lock` and `ws parallel-merge`
 
@@ -83,7 +83,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 | --- | --- |
 | Read-only scalars and fixed arrays | Snapshot by value at closure creation. |
 | Writes to outer scalars and fixed arrays without `move` | The `FnMut` closure mutates the outer variable through an `inout` reference. |
-| `view` references | Stay read-only. |
+| `view` references | Stay read-only. Known `.len` bounds on immutable `view Vec` captures propagate into closures. |
 | `move` | Copies scalars and fixed arrays so writes leave outer values unchanged. Transfers owned `Vec`, `String` and `Box` values into the closure. |
 
 - `own t: Ticket` takes ownership. Passing a non-Copy value consumes it. Scalars copy.

@@ -161,6 +161,7 @@ pub(crate) enum WitnessBinding<'a> {
     ),
     Precondition(&'a crate::call_user::UserCall<'a>, &'a Expr),
     Predicate(&'a Expr),
+    Postcondition(&'a Expr, Option<&'a LinExpr>),
     Operand(&'a str, &'a LinExpr),
     Bounded(&'a str, &'a LinExpr, i128, i128),
     Index(i128, usize),
@@ -176,7 +177,10 @@ impl WitnessBinding<'_> {
             }
         };
         match self {
-            Self::Predicate(_) => {}
+            Self::Predicate(_) | Self::Postcondition(_, None) => {}
+            Self::Postcondition(_, Some(result)) => {
+                Self::Operand("ret", result).project(model, clean);
+            }
             Self::Index(index, len) => {
                 for (name, value) in crate::concrete::array_bounds(*index, *len) {
                     clean.entry(name).or_insert(value);
@@ -478,7 +482,7 @@ impl<'a> UnitCx<'_, 'a> {
         goal: &Formula,
         model: &Model,
     ) -> (crate::DiagCause, Option<Model>) {
-        if is_closure_body_name(&f.name)
+        let restricted = is_closure_body_name(&f.name)
             && f.params.iter().any(|p| {
                 p.name.contains("$slice")
                     || p.name.starts_with("__capture_")
@@ -489,9 +493,8 @@ impl<'a> UnitCx<'_, 'a> {
                                 p,
                                 &self.entry_facts,
                             ))
-            })
-            || is_static_instance_name(&f.name)
-                && f.params.iter().any(|p| p.name.starts_with("__env_"))
+            });
+        if is_static_instance_name(&f.name) && f.params.iter().any(|p| p.name.starts_with("__env_"))
         {
             return (crate::DiagCause::UnconfirmedCounterexample, None);
         }
@@ -505,6 +508,24 @@ impl<'a> UnitCx<'_, 'a> {
             guards: &st.witness_guards,
             goal,
         };
+        if restricted {
+            if !self.unmodeled_assumption
+                && st.active_loop_invs.is_empty()
+                && st.loop_entries.is_empty()
+                && st.witness_guards.is_empty()
+                && !f.params.iter().any(|p| p.name.contains("$slice"))
+                && self
+                    .capture_facts(&fn_canonical_key(f), &self.aliases)
+                    .is_some()
+            {
+                if let WitnessClass::Real(confirmed) = self.replay_fixed_width(st, candidate) {
+                    if self.reaches_capture(f, goal, &confirmed) {
+                        return (crate::DiagCause::RealCounterexample, Some(confirmed));
+                    }
+                }
+            }
+            return (crate::DiagCause::UnconfirmedCounterexample, None);
+        }
         if !self.unmodeled_assumption
             && !st.active_loop_invs.is_empty()
             && goal.vars().is_empty()
@@ -672,6 +693,11 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint,
         } = obligation;
+        let projection = binding;
+        let binding = match binding {
+            Some(WitnessBinding::Postcondition(ens, _)) => Some(WitnessBinding::Predicate(ens)),
+            other => other,
+        };
         let replay = |candidate: &Model| {
             matches!(
                 self.classify_model(f, st, goal, candidate),
@@ -818,8 +844,9 @@ impl<'a> UnitCx<'_, 'a> {
                     && !is_closure_body_name(&f.name)
                 {
                     if let Some(WitnessBinding::Predicate(predicate)) = binding {
+                        let expanded = self.inline_tuple_match(f);
                         concrete = crate::concrete::replay(
-                            f,
+                            expanded.as_ref().unwrap_or(f),
                             &self.entry_facts,
                             &raw_model,
                             span,
@@ -871,7 +898,7 @@ impl<'a> UnitCx<'_, 'a> {
                             f,
                             st,
                             m,
-                            binding,
+                            projection,
                             cause == crate::DiagCause::InsufficientInvariant
                                 || code == "E_TYPE_INV",
                             |p| {

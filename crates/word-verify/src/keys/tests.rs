@@ -389,8 +389,9 @@ fn layout_only_container_instances_reuse_all_proofs() {
     let (small, _) = run("Small", "x:i64");
     let (packed, _) = run("Packed", "a:i32,b:i32,c:i32,d:i32");
     for (key, digest) in &first {
-        assert_ne!(digest, &small[key], "{key}");
-        assert_ne!(digest, &packed[key], "{key}");
+        let reads_layout = key.starts_with("raw_") || key.starts_with("drop$");
+        assert_eq!(digest != &small[key], reads_layout, "{key}");
+        assert_eq!(digest != &packed[key], reads_layout, "{key}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -487,6 +488,10 @@ fn layout_keys_preserve_contracts_and_struct_obligations() {
 }
 
 fn sort_program(owner: &str, client: &str) -> (Program, CrateCapPolicy) {
+    try_sort_program(owner, client).unwrap()
+}
+
+fn try_sort_program(owner: &str, client: &str) -> Result<(Program, CrateCapPolicy), String> {
     let mut program = Program::default();
     for (i, (owner, source)) in [
         (
@@ -555,9 +560,8 @@ fn sort_program(owner: &str, client: &str) -> (Program, CrateCapPolicy) {
         .insert("std-collections".into(), ["mem".into()].into());
     let p = word_mono::elaborate_program_with(&program, |resolved| {
         crate::checked_closure_plan_with_policy(resolved, &policy)
-    })
-    .unwrap();
-    (p, policy)
+    })?;
+    Ok((p, policy))
 }
 
 fn sort_keys(name: &str, cmp: &str, init: &str) -> std::collections::BTreeMap<String, String> {
@@ -581,7 +585,7 @@ fn sort_proof_keys(
     name: &str,
     src: &str,
     effect: bool,
-) -> (std::collections::BTreeMap<String, String>, String) {
+) -> (std::collections::BTreeMap<String, String>, String, String) {
     let (p, policy) = sort_program(owner, src);
     let mut v = Verifier::new(&p).with_cap_policy(policy);
     v.prepare();
@@ -621,15 +625,40 @@ fn sort_proof_keys(
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| seen.contains(&crate::fn_canonical_key(f)) && f.mono_origin.is_some())
+        .filter(|(_, f)| {
+            seen.contains(&crate::fn_canonical_key(f))
+                && (f.name == "driver" || f.mono_origin.is_some())
+        })
         .map(|(i, _)| super::UnitId::Function(i))
         .collect();
     let mut keys = std::collections::BTreeMap::new();
     let env = frozen.environment(&frozen.options);
+    let view_capture = p.functions.iter().any(|f| {
+        f.crate_name == owner
+            && f.name == "driver"
+            && f.params
+                .iter()
+                .any(|p| p.ownership == word_ast::Ownership::View)
+    });
     for group in frozen.proof_groups(units) {
         assert!(group.reusable);
         for key in group.keys(&env) {
             let f = key.unit.declaration(frozen);
+            if view_capture {
+                let canonical = crate::fn_canonical_key(f);
+                if word_ast::is_static_instance_name(&f.name) {
+                    assert!(
+                        !key.aliases.forwarded_captures(&canonical).is_empty(),
+                        "{canonical}"
+                    );
+                    assert!(frozen.capture_facts(&canonical, &key.aliases).is_none());
+                } else if f.crate_name == owner {
+                    assert!(key.aliases.forwarded_captures(&canonical).is_empty());
+                    let mut cx = crate::UnitCx::new(frozen);
+                    cx.verify_with_aliases(key.unit, key.aliases.clone());
+                    assert!(cx.diagnostics.is_empty(), "{:?}", cx.diagnostics);
+                }
+            }
             let id = word_hash::proof_name(&f.name).replace(name, "T");
             assert!(keys.insert(id, key.digest).is_none());
         }
@@ -643,7 +672,8 @@ fn sort_proof_keys(
         assert!(keys.contains_key(helper), "{helper} {keys:?}");
     }
     let callback = keys.remove("$closure").unwrap();
-    (keys, callback)
+    let driver = keys.remove("driver").unwrap();
+    (keys, callback, driver)
 }
 
 #[test]
@@ -695,7 +725,7 @@ fn sort_capture_facts_belong_to_the_callback() {
     };
     let plain = sort_keys("i64", "cmp_i64(a,b)", "direction");
     assert!(plain.len() >= 16, "{plain:?}");
-    for [(left, a), (right, b)] in [
+    for [(left, a, _), (right, b, _)] in [
         [run("", "3"), run("", "4")],
         [run("req n >= 0", "n"), run("req n >= 1", "n")],
     ] {
@@ -721,7 +751,7 @@ fn sort_copy_captures_reuse_seed_layout() {
                 let reverse = true;
                 xs.sort_by(|a,b| if reverse {{cmp_i64(b.{field} +% k,a.{field})}} else {{cmp_i64(a.{field},b.{field})}});
             }}");
-        let (helpers, _) = sort_proof_keys("client", ty, &src, false);
+        let (helpers, _, _) = sort_proof_keys("client", ty, &src, false);
         assert_eq!(helpers, seed);
     }
 }
@@ -856,9 +886,10 @@ fn forwarded_capture_contradiction_cannot_prove_division() {
 }
 
 #[test]
-fn sort_chain_reuses_only_the_helpers() {
+fn sort_chain_reuses_helpers_across_callback_changes() {
     let dir = cache_dir("chain");
     let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let mut clients = std::collections::BTreeSet::new();
     let mut run = |src: &str| {
         let p = expand_sort(src);
         let mut verifier = Verifier::new(&p);
@@ -867,7 +898,9 @@ fn sort_chain_reuses_only_the_helpers() {
         let mut keys = std::collections::BTreeMap::new();
         let mut client_queries = 0;
         for (i, f) in p.functions.iter().enumerate() {
-            if f.name == "driver" || word_ast::is_closure_body_name(&f.name) {
+            if (f.name == "driver" || word_ast::is_closure_body_name(&f.name))
+                && clients.insert(report.proof_hashes[&f.name].clone())
+            {
                 let mut cx = crate::UnitCx::new(&verifier.frozen);
                 cx.verify_fn(super::UnitId::Function(i));
                 client_queries += cx.fresh_queries.get();
@@ -920,8 +953,13 @@ fn sort_chain_reuses_only_the_helpers() {
             assert_eq!(first[helper], next[helper], "{helper}");
         }
         assert_ne!(first["callback"], next["callback"]);
-        assert!(callbacks.insert(next["callback"].clone()), "{src}");
-        assert_eq!((hits, fresh), (3, 0));
+        let rename_only = src == &captured;
+        assert_eq!(
+            callbacks.insert(next["callback"].clone()),
+            !rename_only,
+            "{src}"
+        );
+        assert_eq!((hits, fresh), (if rename_only { 5 } else { 3 }, 0), "{src}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1003,13 +1041,13 @@ fn sort_slice_capture_preserves_bounds() {
         assert!(v
             .frozen
             .forwarded_captures(f, &Default::default())
-            .is_none());
+            .is_some());
         v.frozen.proof_groups(vec![super::UnitId::Function(i)])[0]
             .keys("test")
             .remove(0)
             .digest
     };
-    assert_ne!(key(1), key(2));
+    assert_eq!(key(1), key(2));
 }
 
 #[test]
@@ -1103,6 +1141,24 @@ fn sort_keys_retain_layout_and_drop_obligations() {
             .remove(0)
             .digest
     };
+    let independent = SORT_CHAIN.replace("mem.size_of::<T>()", "8");
+    let plain = key(&independent);
+    for (name, decl) in [
+        ("WithInv", "struct WithInv { a:i64, b:i64 } inv a>=0"),
+        ("Refined", "struct Refined { a:i64{0..100}, b:i64 }"),
+        (
+            "Noisy",
+            "struct Noisy { a:i64, b:i64 } drop Noisy(self) eff {io} { io.println(1); }",
+        ),
+    ] {
+        assert_ne!(
+            plain,
+            key(&independent
+                .replace("struct Rec { a:i64, b:i64 }", decl)
+                .replace("Vec<Rec>", &format!("Vec<{name}>"))),
+            "{name}"
+        );
+    }
     let original = key(SORT_CHAIN);
     for decl in [
         "struct Rec { a:i64 }",
@@ -1154,4 +1210,405 @@ fn forwarded_wrapping_callbacks_keep_specification_reads() {
         key("Rec", "wrapping_sub(b.a,a.a)", true)
     );
     assert_ne!(key("Rec", "a.a", false), key("Item", "a.a", false));
+}
+
+#[test]
+fn sort_callback_effects_must_fit_the_helper() {
+    for (effect, bound, helper) in [
+        ("mem", "", ""),
+        ("mem", "eff {mem}", ""),
+        ("io", "eff {mem}", "eff {mem}"),
+    ] {
+        let src = format!(
+            "enum Order {{ Less, Greater }}
+             fn read(x:i64)->i64 eff {{{effect}}} {{ret x;}}
+             fn apply<F:Fn(i64)->Order {bound}>(f:F)->Order {helper} {{ret f(1);}}
+             fn driver(n:i64)->Order eff {{mem,io}} {{
+                 ret apply(|x| if read(n) < x {{Order::Less}} else {{Order::Greater}});
+             }}"
+        );
+        let err = word_mono::elaborate_program_with(&parse(&src), crate::checked_closure_plan)
+            .unwrap_err();
+        assert!(err.contains("E_CLOSURE_EFFECT"), "{err}");
+    }
+}
+
+#[test]
+fn mem_callback_erasure_requires_matching_declared_and_transitive_effects() {
+    let src = "enum Order { Less, Greater }
+        fn read(x:i64)->i64 eff {mem} {ret x;}
+        fn apply<F:Fn(i64)->Order eff {mem}>(f:F)->Order eff {mem} {ret f(1);}
+        fn driver(n:i64)->Order eff {mem} {
+            ret apply(|x| if read(n) < x {Order::Less} else {Order::Greater});
+        }";
+    let mut p = expand_sort(src);
+    let helper = p
+        .functions
+        .iter()
+        .position(|f| word_ast::is_static_instance_name(&f.name))
+        .unwrap();
+    let callback = p
+        .functions
+        .iter()
+        .position(|f| word_ast::is_closure_body_name(&f.name))
+        .unwrap();
+    let check = |v: &mut Verifier<'_>, expected| {
+        v.prepare();
+        let frozen = &v.frozen;
+        let f = &frozen.program.functions[helper];
+        let hir = &frozen.view.program;
+        let specs = Default::default();
+        assert_eq!(
+            frozen.erased_callback(f, &hir.fns[helper], &hir.fns[callback], &specs),
+            expected
+        );
+        assert_eq!(frozen.forwarded_captures(f, &specs).is_some(), expected);
+    };
+    check(&mut Verifier::new(&p), true);
+    for index in [helper, callback] {
+        let key = crate::fn_canonical_key(&p.functions[index]);
+        let mut v = Verifier::new(&p);
+        let effects = v.frozen.fn_effects.get_mut(&key).unwrap();
+        effects.insert(
+            word_cap::EffectSource {
+                effect: "io".into(),
+                origin: String::new(),
+                via_type: None,
+            },
+            None,
+        );
+        check(&mut v, false);
+        v.frozen.fn_effects.remove(&key);
+        check(&mut v, false);
+    }
+    let mut policy = CrateCapPolicy::for_crate("app", Default::default());
+    check(
+        &mut Verifier::new(&p).with_cap_policy(policy.clone()),
+        false,
+    );
+    policy.allowed_effects = None;
+    policy.sealed.insert("app".into(), ["mem".into()].into());
+    check(&mut Verifier::new(&p).with_cap_policy(policy), false);
+    p.functions[helper].effects.clear();
+    check(&mut Verifier::new(&p), false);
+}
+
+#[test]
+fn sort_get_reuses_helpers_and_rechecks_capture_bounds() {
+    let dir = cache_dir("sort_get");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let source = |req: &str, index, guard: &str| {
+        let call = format!("xs.sort_by(|a,b| cmp_i64(a +% ys.get({index}),b));");
+        let body = guard.replace("CALL", &call);
+        format!("fn driver(inout xs:Vec<i64>, view ys:Vec<i64>) {req} eff {{mem}} {{ {body} }}")
+    };
+    let mut run = |src: String| {
+        let (p, policy) = sort_program("app", &src);
+        let mut v = Verifier::new(&p).with_cap_policy(policy);
+        let report = v.verify_program(&mut cache, true);
+        let callback = p
+            .functions
+            .iter()
+            .find(|f| f.crate_name == "app" && word_ast::is_closure_body_name(&f.name))
+            .unwrap();
+        (report.proof_hashes[&callback.name].clone(), report)
+    };
+    let (a, cold) = run(source("req ys.len > 0", 0, "CALL"));
+    let (b, warm) = run(source("req ys.len > 1", 0, "CALL"));
+    for report in [&cold, &warm] {
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    }
+    assert_ne!(a, b);
+    assert_ne!(cold.proof_hashes["driver"], warm.proof_hashes["driver"]);
+    assert_eq!(warm.total_functions - warm.cached_hits, 2);
+
+    let (c, strong) = run(source("req ys.len > 1", 1, "CALL"));
+    assert!(strong.diagnostics.is_empty(), "{:?}", strong.diagnostics);
+    let (d, weak) = run(source("req ys.len > 0", 1, "CALL"));
+    assert_ne!(c, d);
+    let guard = "if ys.len == 0 { if ys.len != 0 { CALL } }";
+    let err = try_sort_program("app", &source("", 0, guard)).unwrap_err();
+    assert!(err.contains("E_PROOF_ESCAPE"), "{err}");
+    let (guarded, dead) = run(source("", 0, &guard.replace("ys.len", "ys.len()")));
+    let (unguarded, live) = run(source("", 0, "CALL"));
+    assert_ne!(guarded, unguarded);
+    for (report, code) in [
+        (weak, "E_PRECOND_FAIL"),
+        (dead, "E_REQ_UNSAT"),
+        (live, "E_PRECOND_FAIL"),
+    ] {
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && word_ast::is_closure_body_name(&d.function)),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sort_view_capture_keys() {
+    for (ty, expr, lo, hi) in [
+        ("Slice<i64>", "ys[1]", 2, 1),
+        ("Vec<i64>", "ys.len()", 0, 2),
+        ("Vec<i64>", "ys.get(0)", 0, 1),
+    ] {
+        let run = |bound| {
+            let src = format!(
+                "fn driver(inout xs:Vec<i64>, view ys:{ty}) req ys.len > {bound} eff {{mem}} {{
+                xs.sort_by(|a,b| cmp_i64(a +% {expr},b));
+            }}"
+            );
+            sort_proof_keys("app", "i64", &src, false)
+        };
+        let (first, a, caller) = run(lo);
+        let (second, b, changed) = run(hi);
+        assert_ne!(caller, changed);
+        assert_eq!(first, second, "{ty}");
+        if ty == "Slice<i64>" {
+            assert_ne!(a, b);
+        }
+    }
+}
+
+#[test]
+fn sort_plain_layout_keys() {
+    let run = |name: &str, width: usize, owner: &str| {
+        let fields = (0..width)
+            .map(|i| format!("a{i}:i64"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(
+            "pub struct {name} {{ {fields} }}
+            fn driver(inout xs:Vec<{name}>, own x:{name}) eff {{mem}} {{
+                xs.push(x);
+                let n = xs.len();
+                let v = xs.get(0);
+                xs.set(0,v);
+                xs.swap(0,0);
+                xs.sort_by(|a,b| cmp_i64(a.a0,b.a0));
+            }}"
+        );
+        sort_proof_keys(owner, name, &src, false)
+    };
+    let (base, callback, driver) = run("Rec", 2, "app");
+    for (name, width, owner) in [
+        ("Item", 2, "app"),
+        ("Rec", 2, "zeta"),
+        ("S24", 3, "app"),
+        ("S32", 4, "app"),
+        ("S8", 1, "app"),
+        ("S48", 6, "app"),
+    ] {
+        let (next, other, wrapper) = run(name, width, owner);
+        let misses: Vec<_> = base
+            .iter()
+            .filter(|(key, value)| next.get(*key) != Some(*value))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        if width == 2 {
+            assert!(misses.is_empty(), "{name} {owner} {misses:?}");
+            assert_eq!(callback, other, "{name} {owner}");
+            assert_eq!(driver, wrapper, "{name} {owner}");
+        } else {
+            assert_ne!(callback, other);
+            assert_eq!(
+                misses,
+                [
+                    "rawbuf_at__T",
+                    "rawbuf_get__T",
+                    "rawbuf_push__T",
+                    "rawbuf_replace__T",
+                    "rawbuf_reserve__T",
+                    "rawbuf_swap__T"
+                ],
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slice_guard_cannot_seed_a_reachable_callback() {
+    let dir = cache_dir("slice_guard");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let source = SORT_CHAIN
+        .replace("dir:i64", "view sl:Slice<i64>")
+        .replace("a.a < b.a", "a.a +% sl[2] < b.a");
+    let mut run = |src: &str| {
+        let p = expand_sort(src);
+        let mut v = Verifier::new(&p);
+        let report = checked(&mut v, &mut cache);
+        let callback = p
+            .functions
+            .iter()
+            .find(|f| word_ast::is_closure_body_name(&f.name))
+            .unwrap();
+        assert!(v
+            .frozen
+            .forwarded_captures(callback, &Default::default())
+            .is_none());
+        (report.proof_hashes[&callback.name].clone(), report)
+    };
+    let bound = |n| {
+        source.replace(
+            ")->Order {\n        ret v.sort",
+            &format!(")->Order req sl.len > {n} {{\n        ret v.sort"),
+        )
+    };
+    let (strong, valid) = run(&bound(2));
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    let (weak, bad) = run(&bound(1));
+    assert_ne!(strong, weak);
+    assert_eq!(bad.cached_hits, 3);
+    let oob = |r: &VerifyReport| {
+        assert!(
+            r.diagnostics
+                .iter()
+                .any(|d| d.code == "E_SLICE_BOUNDS" && word_ast::is_closure_body_name(&d.function)),
+            "{:?}",
+            r.diagnostics
+        )
+    };
+    oob(&bad);
+    let (_, short) = run(&bound(0).replace("sl[2]", "sl[1]"));
+    oob(&short);
+    let dead = source
+        .replace("ret v.sort", "if sl.len > 2 && sl.len < 1 { ret v.sort")
+        .replace("Order::Greater});", "Order::Greater}); } ret Order::Less;");
+    let (guarded, _) = run(&dead);
+    let (live, bad) = run(&source);
+    assert_ne!(guarded, live);
+    oob(&bad);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn forwarding_stops_at_slice_reads() {
+    let src = SORT_CHAIN
+        .replace("dir:i64", "view sl:Slice<i64>")
+        .replace("a.a < b.a", "a.a +% sl.len < b.a");
+    let p = expand_sort(&src);
+    let i = p
+        .functions
+        .iter()
+        .position(|f| f.mono_origin.as_deref() == Some("sift_down"))
+        .unwrap();
+    let forwards = |p: &Program| {
+        let mut v = Verifier::new(p);
+        v.prepare();
+        v.frozen
+            .forwarded_captures(&p.functions[i], &Default::default())
+            .is_some()
+    };
+    assert!(forwards(&p));
+    for part in ["req", "ens", "body"] {
+        let mut p = p.clone();
+        let f = &mut p.functions[i];
+        let mut read = parse("fn read(view sl:Slice<i64>) req sl.len > 0 {}")
+            .functions
+            .remove(0)
+            .requires
+            .remove(0);
+        let word_ast::ExprKind::BinOp(_, lhs, _) = &mut read.kind else {
+            panic!()
+        };
+        let word_ast::ExprKind::FieldAccess(base, _) = &mut lhs.kind else {
+            panic!()
+        };
+        base.kind = word_ast::ExprKind::Var(f.params.last().unwrap().name.clone());
+        match part {
+            "req" => f.requires.push(read),
+            "ens" => f.ensures.push(read),
+            _ => f.body.insert(
+                0,
+                word_ast::Stmt {
+                    span: read.span,
+                    kind: word_ast::StmtKind::Expr(read),
+                },
+            ),
+        }
+        assert!(!forwards(&p), "{part}");
+    }
+}
+
+#[test]
+fn layout_contract_and_inline_dependencies() {
+    let run = |fields: &str, contract: &str, body: &str, effects: &str| {
+        let p = expand_sort(&format!(
+            "struct Rec {{ {fields} }}
+            fn inner<T>(view x:T)->i64 {contract} {effects} {{ {body} }}
+            fn outer<T>(view x:T)->i64 {effects} {{ ret inner(x); }}
+            fn driver(view x:Rec)->i64 {effects} {{ ret outer(x); }}"
+        ));
+        let mut v = Verifier::new(&p);
+        v.prepare();
+        let mut keys = std::collections::BTreeMap::new();
+        for (i, f) in p.functions.iter().enumerate() {
+            if let Some(origin) = &f.mono_origin {
+                let digest = v.frozen.proof_groups(vec![super::UnitId::Function(i)])[0]
+                    .keys("test")
+                    .remove(0)
+                    .digest;
+                keys.insert(origin.clone(), digest);
+            }
+        }
+        keys
+    };
+    for (contract, body, effects, outer) in [
+        ("", "ret mem.size_of::<T>();", "", true),
+        ("", "ret mem.size_of::<T>();", "eff {mem}", false),
+        (
+            "ens ret == mem.size_of::<T>()",
+            "ret mem.size_of::<T>();",
+            "eff {mem}",
+            true,
+        ),
+        ("req mem.size_of::<T>() == 16", "ret 0;", "eff {mem}", true),
+        (
+            "",
+            "assert(mem.size_of::<T>() == 16); ret 0;",
+            "eff {mem}",
+            false,
+        ),
+    ] {
+        let a = run("x:i64,y:i64", contract, body, effects);
+        let b = run("x:i64,y:i64,z:i64", contract, body, effects);
+        assert_ne!(a["inner"], b["inner"], "{contract} {body}");
+        assert_eq!(a["outer"] != b["outer"], outer, "{contract} {body}");
+    }
+}
+
+#[test]
+fn local_callback_retains_opaque_privacy_boundary() {
+    let key = |owner: &str| {
+        let mut p = expand_sort(&SORT_CHAIN.replace("struct Rec", "pub opaque struct Rec"));
+        p.structs
+            .iter_mut()
+            .find(|s| s.name == "Rec")
+            .unwrap()
+            .crate_name = "app".into();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| word_ast::is_closure_body_name(&f.name))
+            .unwrap();
+        p.functions[i].crate_name = owner.into();
+        let policy = CrateCapPolicy {
+            crate_name: owner.into(),
+            ..Default::default()
+        };
+        let mut v = Verifier::new(&p).with_cap_policy(policy);
+        v.prepare();
+        let group = v
+            .frozen
+            .proof_groups(vec![super::UnitId::Function(i)])
+            .remove(0);
+        assert!(group.reusable);
+        group.keys("test").remove(0).digest
+    };
+    assert_ne!(key("app"), key("zeta"));
 }

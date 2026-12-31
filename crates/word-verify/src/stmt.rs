@@ -257,6 +257,10 @@ impl<'a> UnitCx<'_, 'a> {
 
         let capture = self.capture_facts(&key, &self.aliases);
         let dead_capture = capture.is_some_and(|facts| facts.unreachable);
+        let capture_contract = capture.is_some()
+            && !dead_capture
+            && is_closure_body_name(&f.name)
+            && f.effects.iter().any(|effect| effect == "mem");
         if let Some(facts) = capture.filter(|facts| !facts.unreachable) {
             let forms = facts.formulas(|name| Some(LinExpr::var(st.current_ssa(name))));
             st.path_conds.extend(forms);
@@ -308,7 +312,7 @@ impl<'a> UnitCx<'_, 'a> {
             && !f.crate_name.is_empty()
             && !self.cap_policy.crate_name.is_empty()
             && f.crate_name != self.cap_policy.crate_name;
-        if has_entry_contracts && !is_external_stub {
+        if (has_entry_contracts || capture_contract) && !is_external_stub {
             self.check_entry_consistency(f, &st);
         }
         if dead_capture {

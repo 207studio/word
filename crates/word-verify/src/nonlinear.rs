@@ -110,6 +110,9 @@ impl<'a> UnitCx<'_, 'a> {
             st.assume_nonneg(tmp);
         }
         st.path_conds.extend(signs.facts);
+        if a == b && sa.is_some_and(|sign| sign.direction > 0) {
+            st.path_conds.push(Formula::ge(tv.clone(), a.clone()));
+        }
 
         let existing = st.mul_terms.clone();
         for (a2, b2, tmp2) in existing.into_inner() {
@@ -511,7 +514,7 @@ impl<'a> UnitCx<'_, 'a> {
         if let Some((lo, hi)) = extract_lin_bounds(&st.path_conds, &num) {
             let (min, max) = bounds_of(ty);
             let magnitude = lo.unsigned_abs().max(hi.unsigned_abs());
-            if magnitude <= max as u128 && self.division_defined(st, ty, &num, &denom, false) {
+            if magnitude <= max as u128 {
                 let limit = magnitude as i128;
                 if min < 0 {
                     st.path_conds

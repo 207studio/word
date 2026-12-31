@@ -1,3 +1,4 @@
+use crate::confirm::Model;
 use crate::{fn_canonical_key, hir_view::HirView, summary::field_path};
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::*;
@@ -132,6 +133,88 @@ pub(crate) fn captured(f: &FnDecl, p: &Param) -> bool {
                 && (p.name.starts_with("__env_") || p.name.contains("$slice")))
 }
 
+#[derive(Clone)]
+struct VectorLength {
+    storage: String,
+    sequence: String,
+}
+
+fn vector_length(types: &word_own::TypeTable, owner: &str, ty: &Type) -> Option<VectorLength> {
+    let decl = |owner: &str, ty: &Type| match ty {
+        Type::Struct(name) | Type::Generic { name, .. } => types.struct_decl(owner, name),
+        _ => None,
+    };
+    let mut current = decl(owner, ty)?;
+    let sequence = current
+        .models
+        .iter()
+        .find(|m| m.ty.collection_kind() == Some(CollectionKind::Vector))?
+        .name
+        .clone();
+    let mut path = String::new();
+    for _ in 0..8 {
+        if current.collection_kind() != Some(CollectionKind::Vector) {
+            return None;
+        }
+        let len = current
+            .models
+            .iter()
+            .find(|m| m.name == stringify!(len) && !m.is_ghost && m.ty == Type::I64)?;
+        let seq = current
+            .models
+            .iter()
+            .find(|m| !m.is_ghost && m.ty.collection_kind() == Some(CollectionKind::Vector))?;
+        let length = field_path(&len.expr)?;
+        if let Some(extent) = crate::content::trusted_clause(&seq.expr) {
+            return (field_path(extent)? == length
+                && current
+                    .fields
+                    .iter()
+                    .any(|(k, t)| *k == length && *t == Type::I64))
+            .then(|| VectorLength {
+                storage: format!("{path}{length}"),
+                sequence,
+            });
+        }
+        let prefix = length.strip_suffix(".len")?;
+        let sequence = field_path(&seq.expr)?;
+        let (base, field) = sequence.split_once('.')?;
+        if base != prefix {
+            return None;
+        }
+        let (_, inner) = current.fields.iter().find(|(k, _)| k == prefix)?;
+        current = decl(&current.crate_name, inner)?;
+        if !current
+            .models
+            .iter()
+            .any(|m| m.name == field && m.ty.collection_kind() == Some(CollectionKind::Vector))
+        {
+            return None;
+        }
+        path.push_str(prefix);
+        path.push('.');
+    }
+    None
+}
+
+fn capture_key(types: &word_own::TypeTable, f: &FnDecl, p: &Param) -> Option<(String, bool)> {
+    if captured(f, p) {
+        return Some((format!("{}.len", p.name), true));
+    }
+    if scalar_capture(f, p) {
+        return Some((p.name.clone(), false));
+    }
+    if f.mono_origin.is_none()
+        || p.ownership != Ownership::View
+        || !(is_closure_body_name(&f.name) && p.name.starts_with("__capture_")
+            || is_static_instance_name(&f.name) && p.name.starts_with("__env_"))
+    {
+        return None;
+    }
+    let path = vector_length(types, &f.crate_name, &p.ty)?;
+    Some((format!("{}.{}", p.name, path.storage), true))
+}
+
 pub(crate) fn scalar_capture(f: &FnDecl, p: &Param) -> bool {
     f.mono_origin.is_some()
         && (p.ty.is_integer() || p.ty == Type::Bool)
@@ -251,6 +334,207 @@ pub(crate) fn free_capture(
         })
 }
 
+impl crate::UnitCx<'_, '_> {
+    pub(crate) fn reaches_capture(&self, f: &FnDecl, goal: &Formula, model: &Model) -> bool {
+        let captures: Model = f
+            .params
+            .iter()
+            .filter(|p| scalar_capture(f, p))
+            .filter_map(|p| Some((p.name.clone(), *model.get(&p.name)?)))
+            .collect();
+        let fails = |part: &Formula| {
+            part.vars().iter().all(|v| captures.contains_key(v))
+                && part.eval(&captures) == Some(false)
+        };
+        if captures.is_empty()
+            || !(fails(goal) || matches!(goal, Formula::And(parts) if parts.iter().any(fails)))
+        {
+            return false;
+        }
+        let sources = crate::names::capture_names(self.program, &f.crate_name, &f.name);
+        let proposal = captures
+            .iter()
+            .filter_map(|(name, v)| Some((sources.get(name)?.clone(), *v)))
+            .collect();
+        self.program
+            .functions
+            .iter()
+            .filter(|owner| {
+                owner.crate_name == f.crate_name
+                    && !is_closure_body_name(&owner.name)
+                    && !is_static_instance_name(&owner.name)
+                    && !owner.is_proof()
+            })
+            .any(|owner| {
+                let mut bounds = crate::facts::Facts::default();
+                let entry = entry_snapshot(self.program, owner, Some(&self.types));
+                bounds.extend(entry.guards.formulas(|n| Some(LinExpr::var(n))));
+                let vectors = &entry.locals.vectors;
+                let sizes: &[i128] = if vectors.is_empty() {
+                    &[0]
+                } else {
+                    &[32, 2, 1, 0]
+                };
+                crate::concrete::inputs(owner, &bounds, &proposal)
+                    .into_iter()
+                    .any(|mut input| {
+                        sizes.iter().any(|&n| {
+                            for name in vectors.keys() {
+                                input.insert(name.clone(), n);
+                            }
+                            self.capture_path(owner, f, &captures, input.clone(), 0)
+                                .is_some()
+                        })
+                    })
+            })
+    }
+
+    fn capture_path(
+        &self,
+        owner: &FnDecl,
+        target: &FnDecl,
+        captures: &Model,
+        mut values: Model,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        for p in &owner.params {
+            if let Some(path) = vector_length(&self.types, &owner.crate_name, &p.ty) {
+                let n = values.remove(&p.name)?;
+                values.insert(format!("{}.len", p.name), n);
+                values.insert(format!("{}.{}", p.name, path.storage), n);
+            } else {
+                let v = *values.get(&p.name)?;
+                let (lo, hi) = if p.ty == Type::Bool {
+                    (0, 1)
+                } else {
+                    p.ty.int_bounds()?
+                };
+                if !(lo..=hi).contains(&v) {
+                    return None;
+                }
+                if let Some(pred) = &p.refinement {
+                    let (lo, hi) = literal_interval(pred)?;
+                    if !(lo..=hi).contains(&v) {
+                        return None;
+                    }
+                }
+            }
+        }
+        for c in &self.program.consts {
+            if c.crate_name == owner.crate_name {
+                if let Some(n) = c.value.pattern_integer() {
+                    values.entry(c.name.clone()).or_insert(n);
+                }
+            }
+        }
+        let eval = crate::concrete::eval;
+        if !owner
+            .requires
+            .iter()
+            .all(|req| eval(req, &values) == Some(1))
+        {
+            return None;
+        }
+        let mut pending: Vec<_> = owner.body.iter().rev().collect();
+        for _ in 0..128 {
+            let stmt = pending.pop()?;
+            let e = match &stmt.kind {
+                StmtKind::Let { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => value,
+                StmtKind::If { cond, .. } | StmtKind::While { cond, .. } => cond,
+                StmtKind::GhostLet { .. } => continue,
+                _ => return None,
+            };
+            if let ExprKind::Call { callee, args, .. } = &e.kind {
+                let next = self.view.contracts().function(&owner.crate_name, callee)?;
+                if next.params.len() != args.len() {
+                    return None;
+                }
+                if next.name == target.name && next.crate_name == target.crate_name {
+                    for (p, arg) in target.params.iter().zip(args) {
+                        if p.name.starts_with("__capture_") {
+                            if eval(arg, &values)? != *captures.get(&p.name)? {
+                                return None;
+                            }
+                        } else if let Some(v) = eval(arg, &values) {
+                            if let Some(pred) = &p.refinement {
+                                let (lo, hi) = literal_interval(pred)?;
+                                if !(lo..=hi).contains(&v) {
+                                    return None;
+                                }
+                            }
+                        } else if p.refinement.is_some()
+                            || p.ownership != Ownership::View
+                            || self.projection_kind(owner, arg) != Some(Ownership::View)
+                        {
+                            return None;
+                        }
+                    }
+                    return Some(());
+                }
+                if !is_static_instance_name(&next.name) {
+                    return None;
+                }
+                let mut inputs = Model::new();
+                for (p, arg) in next.params.iter().zip(args) {
+                    let v = if let Some(path) = vector_length(&self.types, &next.crate_name, &p.ty)
+                    {
+                        *values.get(&format!("{}.{}", field_path(arg)?, path.storage))?
+                    } else {
+                        eval(arg, &values)?
+                    };
+                    inputs.insert(p.name.clone(), v);
+                }
+                return self.capture_path(next, target, captures, inputs, depth + 1);
+            }
+            match &stmt.kind {
+                StmtKind::Let {
+                    name,
+                    refinement: None,
+                    ..
+                } => {
+                    if values.contains_key(name) {
+                        return None;
+                    }
+                    if let Some(v) = eval(e, &values) {
+                        values.insert(name.clone(), v);
+                    } else if field_path(e).is_none() {
+                        return None;
+                    }
+                }
+                StmtKind::Assign { name, .. } => *values.get_mut(name)? = eval(e, &values)?,
+                StmtKind::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    let branch = if eval(e, &values)? != 0 {
+                        then_body
+                    } else {
+                        else_body
+                    };
+                    pending.extend(branch.iter().rev());
+                }
+                StmtKind::While {
+                    test_prefix, body, ..
+                } if test_prefix.is_empty() => {
+                    if eval(e, &values)? != 0 {
+                        pending.push(stmt);
+                        pending.extend(body.iter().rev());
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
 fn literal_length(value: &Expr) -> Option<i128> {
     let n = match &value.kind {
         ExprKind::Str(text) => text.len() as i128,
@@ -270,10 +554,38 @@ fn literal_length(value: &Expr) -> Option<i128> {
     (n > 0).then_some(n)
 }
 
+fn length_update(sig: &FnDecl, path: &str, before: Option<i128>) -> Option<i128> {
+    word_verify_contracts::requirements(&sig.ensures).find_map(|ens| {
+        let ExprKind::BinOp(BinOp::Eq, l, r) = &ens.kind else {
+            return None;
+        };
+        if field_path(l)? != path {
+            return None;
+        }
+        let length = if let Some(n) = r.pattern_integer() {
+            n
+        } else {
+            let ExprKind::BinOp(BinOp::Add, old, delta) = &r.kind else {
+                return None;
+            };
+            let ExprKind::Call { callee, args, .. } = &old.kind else {
+                return None;
+            };
+            if callee != "old" || args.len() != 1 || field_path(&args[0])? != path {
+                return None;
+            }
+            before?.checked_add(delta.pattern_integer()?)?
+        };
+        Some(length)
+    })
+}
+
 #[derive(Clone, Default)]
 struct Locals {
     values: BTreeMap<String, LinExpr>,
     aliases: BTreeSet<String>,
+    length_reads: BTreeSet<String>,
+    vectors: BTreeMap<String, VectorLength>,
     version: usize,
 }
 
@@ -323,7 +635,18 @@ impl Locals {
         }
         match &e.kind {
             ExprKind::Bool(b) => Some(LinExpr::constant(i128::from(*b))),
-            ExprKind::Call { callee, args, .. } if callee == "slice.len" && args.len() == 1 => {
+            ExprKind::Call { callee, args, .. } if callee == "seq_len" && args.len() == 1 => {
+                let path = field_path(&args[0])?;
+                let (root, field) = path.split_once('.')?;
+                if self.vectors.get(root)?.sequence != field {
+                    return None;
+                }
+                self.path(&format!("{root}.len"))
+            }
+            ExprKind::Call { callee, args, .. }
+                if args.len() == 1
+                    && (callee == "slice.len" || self.length_reads.contains(callee)) =>
+            {
                 self.value(&args[0], true)
             }
             _ => self.path(&field_path(e)?),
@@ -474,6 +797,58 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn observe_length<'a>(
+        &mut self,
+        program: &Program,
+        types: &word_own::TypeTable,
+        owner: &FnDecl,
+        stmt: &'a Stmt,
+        e: &'a Expr,
+    ) -> Option<(&'a str, i128)> {
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return None;
+        };
+        if !self.unchanged(callee) || owner.params.iter().any(|p| p.name == *callee) {
+            return None;
+        }
+        let sig = types.sig(&owner.crate_name, callee)?;
+        let target = || {
+            program
+                .functions
+                .iter()
+                .find(|f| std::ptr::eq(&f.ret_ty, sig.ret_ty))
+        };
+        if let StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } = &stmt.kind {
+            if std::ptr::eq(value, e)
+                && matches!(sig.ret_ty, Type::Struct(_) | Type::Generic { .. })
+            {
+                let f = target()?;
+                vector_length(types, &f.crate_name, &f.ret_ty)?;
+                return Some((name, length_update(f, "ret.len", None)?));
+            }
+        }
+        let ExprKind::Var(name) = &args.first()?.kind else {
+            return None;
+        };
+        self.locals.vectors.get(name)?;
+        let p = sig.params.first()?;
+        let path = format!("{}.len", p.name);
+        if p.ownership == Ownership::View && args.len() == 1 && *sig.ret_ty == Type::I64 {
+            if word_verify_contracts::requirements(&target()?.ensures).any(|ens| {
+                matches!(&ens.kind,ExprKind::BinOp(BinOp::Eq,ret,rhs)
+                    if field_path(ret).as_deref()==Some("ret") && field_path(rhs).as_ref()==Some(&path))
+            }) {
+                self.locals.length_reads.insert(callee.clone());
+            }
+        } else if p.ownership == Ownership::Inout
+            && matches!(&stmt.kind,StmtKind::Expr(top) if std::ptr::eq(top,e))
+        {
+            let before = self.locals.path(&format!("{name}.len"))?.as_const();
+            return Some((name, length_update(target()?, &path, before)?));
+        }
+        None
+    }
+
     fn free_input(
         &self,
         owner: &FnDecl,
@@ -513,12 +888,16 @@ impl Snapshot {
             if p.ownership == Ownership::Inout {
                 continue;
             }
-            let key = match &p.ty {
-                Type::Slice(_) => format!("{}.len", p.name),
-                ty if ty.is_integer() || *ty == Type::Bool => p.name.clone(),
+            let (key, source) = match &p.ty {
+                Type::Slice(_) => (format!("{}.len", p.name), format!("{}.len", p.name)),
+                ty if ty.is_integer() || *ty == Type::Bool => (p.name.clone(), p.name.clone()),
+                _ if self.locals.vectors.contains_key(&p.name) => (
+                    format!("{}.{}", p.name, self.locals.vectors[&p.name].storage),
+                    format!("{}.len", p.name),
+                ),
                 _ => continue,
             };
-            if let Some(value) = self.locals.path(&key) {
+            if let Some(value) = self.locals.path(&source) {
                 site.bind(key, value);
             }
         }
@@ -784,7 +1163,7 @@ fn writes_in<'a>(
 }
 
 pub(crate) fn entry_bounds(program: &Program, f: &FnDecl, expr: &Expr) -> Option<(i128, i128)> {
-    let snapshot = entry_snapshot(program, f);
+    let snapshot = entry_snapshot(program, f, None);
     let measure = snapshot.locals.linear(expr)?;
     let mut facts = crate::facts::Facts::default();
     facts.extend(snapshot.guards.formulas(|name| Some(LinExpr::var(name))));
@@ -813,8 +1192,15 @@ pub(crate) fn entry_bounds(program: &Program, f: &FnDecl, expr: &Expr) -> Option
     crate::interval::extract_lin_bounds(&facts, &measure)
 }
 
-fn entry_snapshot(program: &Program, f: &FnDecl) -> Snapshot {
+fn entry_snapshot(program: &Program, f: &FnDecl, types: Option<&word_own::TypeTable>) -> Snapshot {
     let mut entry = Snapshot::default();
+    if let Some(types) = types {
+        for p in &f.params {
+            if let Some(path) = vector_length(types, &f.crate_name, &p.ty) {
+                entry.locals.vectors.insert(p.name.clone(), path);
+            }
+        }
+    }
     for req in &f.requires {
         entry
             .locals
@@ -865,12 +1251,8 @@ fn visit_sites<'a>(
         ),
     }
     use Work::*;
-    let mut blocks = vec![Block(
-        &f.body,
-        entry_snapshot(program, f),
-        Callbacks::new(),
-        None,
-    )];
+    let entry = entry_snapshot(program, f, Some(types));
+    let mut blocks = vec![Block(&f.body, entry, Callbacks::new(), None)];
     let mut exits = Vec::new();
     'work: while let Some(work) = blocks.pop() {
         let (block, mut state, mut callbacks, save) = match work {
@@ -929,6 +1311,7 @@ fn visit_sites<'a>(
             }
             use Step::*;
             let mut pending: Vec<_> = pending.into_iter().rev().map(Eval).collect();
+            let mut length = None;
             let version_before_exprs = state.locals.version;
             while let Some(step) = pending.pop() {
                 match step {
@@ -983,6 +1366,7 @@ fn visit_sites<'a>(
                         }
                     },
                     Call(e) => {
+                        length = state.observe_length(program, types, f, stmt, e).or(length);
                         call_writes(program, f, types, &callbacks, e, |name| {
                             state.locals.bind(name, None)
                         });
@@ -1103,8 +1487,18 @@ fn visit_sites<'a>(
                 }
                 _ => {}
             }
+            if let Some((name, n)) = length {
+                state
+                    .locals
+                    .values
+                    .insert(format!("{name}.len"), LinExpr::constant(n));
+            }
             if let StmtKind::Let { name, ty, .. } | StmtKind::GhostLet { name, ty, .. } = &stmt.kind
             {
+                state.locals.vectors.remove(name);
+                if let Some(path) = vector_length(types, &f.crate_name, ty) {
+                    state.locals.vectors.insert(name.clone(), path);
+                }
                 binding(name, ty, &state);
             }
             if straight_line && matches!(stmt.kind, StmtKind::Return(_)) {
@@ -1165,11 +1559,7 @@ pub(crate) fn collect(
                 let Some(p) = sig.params.get(index) else {
                     return;
                 };
-                let key = if captured(&sig, p) {
-                    format!("{}.len", p.name)
-                } else if scalar_capture(&sig, p) {
-                    p.name.clone()
-                } else {
+                let Some((key, length)) = capture_key(types, &sig, p) else {
                     return;
                 };
                 let sites = created.entry(fn_canonical_key(&sig)).or_default();
@@ -1181,7 +1571,7 @@ pub(crate) fn collect(
                 }
                 previous = Some((name, index));
                 let site = sites.last_mut().unwrap();
-                let suffix = if matches!(ty, Type::Slice(_)) {
+                let suffix = if length && !ty.is_integer() {
                     ".len"
                 } else {
                     ""
@@ -1209,16 +1599,18 @@ pub(crate) fn collect(
                     ..Site::default()
                 };
                 for (param, arg) in sig.params.iter().zip(args) {
-                    let length = captured(&sig, param);
-                    if !length && !scalar_capture(&sig, param) {
+                    let Some((key, length)) = capture_key(types, &sig, param) else {
                         continue;
-                    }
-                    let key = if length {
-                        format!("{}.len", param.name)
-                    } else {
-                        param.name.clone()
                     };
                     if let Some(value) = state.locals.value(arg, length) {
+                        if let Some(root) =
+                            crate::state::single_var(&value).and_then(|v| v.strip_suffix(".len"))
+                        {
+                            if let Some(path) = state.locals.vectors.get(root) {
+                                site.names
+                                    .insert(format!("{root}.{}", path.storage), key.clone());
+                            }
+                        }
                         site.bind(key, value);
                     }
                 }

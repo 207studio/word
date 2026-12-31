@@ -425,3 +425,77 @@ fn wave38_template_proofs_use_the_capture_site() {
         "E_INT_OVERFLOW",
     );
 }
+
+fn with_add(body: &str) -> String {
+    format!(
+        "fn foo(a:i64,b:i64)->i64 {{ret a;}}
+         fn main() -> i64 {{
+             let n: i64 = 5;
+             let add = |d: i64| -> i64 {{ n = n +% d; ret n; }};
+             {body}
+         }}"
+    )
+}
+
+#[test]
+fn short_circuit_releases_the_last_mutable_call_before_the_rhs() {
+    for cond in [
+        "add(4) != 9 || n != 9",
+        "add(4) == 9 && n == 9",
+        "add(4) == 9 && n == 9 && n > 0",
+        "false || (add(4) == 9 && n == 9)",
+        "add(1) == 6 && add(3) == 9 && n == 9",
+    ] {
+        let src = with_add(&format!("if {cond} {{ret 1;}} ret 0;"));
+        ok(&src);
+        let diags = verified(&src, CrateCapPolicy::unrestricted());
+        assert!(diags.is_empty(), "{cond}: {diags:?}");
+    }
+    ok(&with_add("let b = add(4) == 9 && n == 9; ret 0;"));
+    let checked = with_add("if add(4) != 9 || n != 9 {ret 1;} ret 0;").replace("+%", "+");
+    reject(&checked, "E_INT_OVERFLOW");
+}
+
+#[test]
+fn nested_mutable_calls_release_the_capture_before_the_rhs() {
+    for cond in [
+        "arr[add(4)] == 0 && n == 9",
+        "(Boxed { v: add(4) }).v == 9 && n == 9",
+    ] {
+        let src = format!(
+            "struct Boxed {{ v:i64 }}
+            fn main()->i64 {{
+                let arr: [i64; 10] = [0; 10];
+                let n = 5;
+                let add = |d:i64| -> i64{{0..10}} {{ n = n +% d; if n == 9 {{ret n;}} ret 0; }};
+                if {cond} {{ret 0;}} ret 1;
+            }}"
+        );
+        ok(&src);
+        let diags = verified(&src, CrateCapPolicy::unrestricted());
+        assert!(diags.is_empty(), "{cond}: {diags:?}");
+    }
+}
+
+#[test]
+fn simultaneous_access_and_live_mutable_captures_still_conflict() {
+    for body in [
+        "ret foo(add(4), n);",
+        "ret foo(n, add(4));",
+        "ret add(n);",
+        "ret add(add(1));",
+        "ret add(4) + n;",
+        "let arr: [i64; 10] = [0; 10]; ret arr[add(4)] + n;",
+        "let other = || {n = 1; ret n;}; ret foo(add(4), other());",
+        "if false || add(n) == 9 {ret 1;} ret 0;",
+        "if add(4) == 9 && add(n) == 18 {ret 1;} ret 0;",
+        "let next = || add(1); if true && n == 5 {ret next();} ret 0;",
+        "if add(4) == n || true {ret 1;} ret 0;",
+        "if add(4) == 9 && n == 9 {ret add(1);} ret 0;",
+        "if add(4) != 9 || n != 9 {ret 1;} ret add(1);",
+        "if add(4) == 9 && n == 9 && add(1) == 10 {ret 1;} ret 0;",
+        "if true || n == 9 {ret 1;} ret add(1);",
+    ] {
+        reject(&with_add(body), "E_CLOSURE_ALIAS");
+    }
+}

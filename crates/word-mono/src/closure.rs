@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 
 use word_ast::{
-    Bound, CallableBound, CallableKind, CallableRange, ClosureBody, ClosureExpr, Expr, ExprKind,
-    FnDecl, Ownership, Param, Span, Stmt, StmtKind, Subject, Type,
+    BinOp, Bound, CallableBound, CallableKind, CallableRange, ClosureBody, ClosureExpr, Expr,
+    ExprKind, FnDecl, Ownership, Param, Span, Stmt, StmtKind, Subject, Type,
 };
 use word_hir::{Capture, CaptureMode, ClosurePlan, Elaboration, StaticArg};
 
@@ -29,6 +29,198 @@ pub(crate) struct Closures {
 impl Closures {
     pub fn active(&self) -> bool {
         !self.context.forwarded.is_empty() || self.plans.contains_key(&self.context.owner)
+    }
+
+    fn mutates_capture(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, args, .. } => {
+                self.bodies.get(callee).is_some_and(|(arg, _)| {
+                    arg.captures
+                        .iter()
+                        .any(|(mode, _)| *mode == CaptureMode::Unique)
+                }) || args.iter().any(|arg| self.mutates_capture(arg))
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.mutates_capture(receiver) || args.iter().any(|arg| self.mutates_capture(arg))
+            }
+            ExprKind::BinOp(_, a, b) | ExprKind::Index(a, b) => {
+                self.mutates_capture(a) || self.mutates_capture(b)
+            }
+            ExprKind::UnOp(_, value)
+            | ExprKind::Cast(value, _)
+            | ExprKind::Try(value)
+            | ExprKind::FieldAccess(value, _)
+            | ExprKind::ArrayRepeat(value, _)
+            | ExprKind::ArrayRepeatConst(value, _) => self.mutates_capture(value),
+            ExprKind::ArrayLit(values) => values.iter().any(|e| self.mutates_capture(e)),
+            ExprKind::StructLit { fields, .. } => {
+                fields.iter().any(|(_, e)| self.mutates_capture(e))
+            }
+            ExprKind::EnumVariant { payload, .. } => {
+                payload.as_deref().is_some_and(|e| self.mutates_capture(e))
+            }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.mutates_capture(cond)
+                    || self.block_mutates_capture(then_body)
+                    || self.block_mutates_capture(else_body)
+            }
+            ExprKind::MatchExpr { scrutinee, arms } => {
+                self.mutates_capture(scrutinee) || self.arms_mutate_capture(arms)
+            }
+            ExprKind::Quantifier {
+                lower, upper, body, ..
+            } => {
+                self.mutates_capture(lower)
+                    || self.mutates_capture(upper)
+                    || self.mutates_capture(body)
+            }
+            ExprKind::Closure(c) => match &c.body {
+                ClosureBody::Expr(e) => self.mutates_capture(e),
+                ClosureBody::Block(body) => self.block_mutates_capture(body),
+            },
+            ExprKind::Int(_)
+            | ExprKind::SpecInt(_)
+            | ExprKind::RefSubject(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Float(_)
+            | ExprKind::Unit
+            | ExprKind::Var(_)
+            | ExprKind::NewResource { .. } => false,
+        }
+    }
+
+    fn arms_mutate_capture(&self, arms: &[word_ast::MatchArm]) -> bool {
+        arms.iter().any(|arm| {
+            arm.pattern
+                .as_ref()
+                .is_some_and(|e| self.mutates_capture(e))
+                || self.block_mutates_capture(&arm.body)
+        })
+    }
+
+    fn block_mutates_capture(&self, body: &[Stmt]) -> bool {
+        body.iter().any(|stmt| match &stmt.kind {
+            StmtKind::GhostLet { value, .. }
+            | StmtKind::Let { value, .. }
+            | StmtKind::Assign { value, .. }
+            | StmtKind::FieldAssign { value, .. }
+            | StmtKind::Return(value)
+            | StmtKind::Expr(value) => self.mutates_capture(value),
+            StmtKind::PlaceAssign { target, value }
+            | StmtKind::IndexAssign {
+                index: target,
+                value,
+                ..
+            } => self.mutates_capture(target) || self.mutates_capture(value),
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.mutates_capture(cond)
+                    || self.block_mutates_capture(then_body)
+                    || self.block_mutates_capture(else_body)
+            }
+            StmtKind::LetMatch {
+                scrutinee, arms, ..
+            }
+            | StmtKind::Match { scrutinee, arms } => {
+                self.mutates_capture(scrutinee) || self.arms_mutate_capture(arms)
+            }
+            StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } => {
+                self.block_mutates_capture(test_prefix)
+                    || self.mutates_capture(cond)
+                    || self.block_mutates_capture(body)
+            }
+            StmtKind::Break
+            | StmtKind::Continue
+            | StmtKind::Transition { .. }
+            | StmtKind::Consume { .. } => false,
+        })
+    }
+
+    fn sequence_condition(&self, expr: &mut Expr) -> bool {
+        let ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), lhs, rhs) = &mut expr.kind else {
+            return self.mutates_capture(expr);
+        };
+        let left = self.sequence_condition(lhs);
+        let right = self.sequence_condition(rhs);
+        if !left {
+            return right;
+        }
+        let short = *op == BinOp::Or;
+        let span = expr.span;
+        let literal = Expr {
+            kind: ExprKind::Bool(short),
+            span,
+        };
+        let value = |e: Expr| {
+            vec![Stmt {
+                span: e.span,
+                kind: StmtKind::Expr(e),
+            }]
+        };
+        let ExprKind::BinOp(_, cond, rhs) = std::mem::replace(&mut expr.kind, ExprKind::Unit)
+        else {
+            unreachable!()
+        };
+        let (then_body, else_body) = if short {
+            (value(literal), value(*rhs))
+        } else {
+            (value(*rhs), value(literal))
+        };
+        expr.kind = ExprKind::IfExpr {
+            cond,
+            then_body,
+            else_body,
+        };
+        true
+    }
+
+    fn sequence_block(&self, body: &mut [Stmt]) {
+        for stmt in body {
+            match &mut stmt.kind {
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    self.sequence_condition(cond);
+                    self.sequence_block(then_body);
+                    self.sequence_block(else_body);
+                }
+                StmtKind::While { body, .. } => self.sequence_block(body),
+                StmtKind::Match { scrutinee, arms }
+                | StmtKind::LetMatch {
+                    scrutinee, arms, ..
+                } => {
+                    self.sequence_condition(scrutinee);
+                    for arm in arms {
+                        self.sequence_block(&mut arm.body);
+                    }
+                }
+                StmtKind::Let { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::FieldAssign { value, .. }
+                | StmtKind::PlaceAssign { value, .. }
+                | StmtKind::IndexAssign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => {
+                    self.sequence_condition(value);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn new(plans: Elaboration) -> Self {
@@ -859,6 +1051,11 @@ impl Mono<'_> {
     }
 
     pub(crate) fn emit_owners(&self, functions: &mut Vec<FnDecl>) {
+        if !self.closures.bodies.is_empty() {
+            for f in functions.iter_mut() {
+                self.closures.sequence_block(&mut f.body);
+            }
+        }
         for (owner, (target, slots)) in &self.closures.owners {
             let Some(mut f) = functions.iter().find(|f| f.name == *target).cloned() else {
                 continue;
@@ -1197,4 +1394,41 @@ pub(crate) fn check_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use word_ast::{BinOp, ExprKind, StmtKind};
+    use word_parse::{lexer::tokenize, parser::Parser};
+
+    #[test]
+    fn mutable_capture_short_circuit_keeps_the_rhs_conditional() {
+        for (op, rhs) in [("||", 1), ("&&", 0)] {
+            let src = format!("fn main()->i64 {{let n = 5; let add = |d:i64| {{n = n +% d; ret n;}}; if add(4) == 9 {op} n == 9 {{ret 1;}} ret 0;}}");
+            let program = Parser::new(tokenize(&src).unwrap())
+                .parse_program_raw()
+                .unwrap();
+            let program = crate::elaborate_program(&program).unwrap();
+            let main = program.functions.iter().find(|f| f.name == "main").unwrap();
+            let arms = main
+                .body
+                .iter()
+                .find_map(|stmt| match &stmt.kind {
+                    StmtKind::LetMatch {
+                        scrutinee, arms, ..
+                    } if matches!(scrutinee.kind, ExprKind::BinOp(BinOp::Eq, ..)) => Some(arms),
+                    _ => None,
+                })
+                .unwrap();
+            let StmtKind::Expr(value) = &arms[rhs].body[0].kind else {
+                panic!()
+            };
+            assert!(
+                matches!(&value.kind, ExprKind::BinOp(BinOp::Eq, lhs, _) if matches!(&lhs.kind, ExprKind::Var(name) if name == "n"))
+            );
+            assert!(
+                matches!(&arms[1-rhs].body[0].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Bool(b) if b == (op == "||")))
+            );
+        }
+    }
 }

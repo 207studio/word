@@ -1,7 +1,7 @@
 # WORD standard library and syntax
 
 See [docs/STD_API.md](STD_API.md) for the generated catalog of all 428 public functions across 11 std crates.
-Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
+Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. `W_TARGET_SEED_MISS` means `--target` differs from the seeded stdlib target. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 - `ws audit` checks capabilities, PAL and the trust surface (`proofs_checked: false`). Use `ws verify --spec-lock` or `ws audit --verify` as the proof gate.
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
@@ -116,7 +116,7 @@ Use native `wordc run app.word -- arg1 arg2` for files, sockets or linked C call
 - `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. The cast never truncates.
 - `ens match ret` supports scalars, tuples, direct structs (`ens match ret { Pair { a, b } => a <= b }`) and nested payloads (`ens match ret { .Ok(Pair { a, b }) => a <= b, .Err(.Worse(p, q)) => p < q, _ => true }`). With a known concrete layout, `mem.size_of::<T>()` is a pure constant in contracts, e.g. `ens ret == mem.size_of::<i64>()`. An unresolved type parameter has no known layout.
 - Declare both operands explicitly, e.g. `let x: u8 = 255; let y: u8 = 1;`. Then `+`, `-` and `*` check that the result fits in `0..=255`. Use `+%`, `-%` and `*%` to wrap modulo 256, e.g. `x +% y` yields `0`.
-- Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
+- Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference. Closures inherit known `.len` bounds for immutable `view Vec` captures.
 - `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
 - Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
 - Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
@@ -155,7 +155,7 @@ fn main() -> i64 {
 
 **Ghost predicate and test discovery**
 
-Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
+Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test --no-cache demo.word` for top-level, non-generic `fn test_*()` cases without cached proofs.
 A normal unit return or `i64` zero passes. Implication `a ==> b` works in contracts (desugared to `!a || b`).
 
 ```word

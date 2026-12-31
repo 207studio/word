@@ -580,13 +580,11 @@ fn verify_single_crate(
             return Ok(hit);
         }
         static WARN: std::sync::Once = std::sync::Once::new();
-        WARN.call_once(|| {
-            if dependencies::missing_target(source, target) {
-                eprintln!("warning: seeded stdlib cache does not contain target '{target}'; verifying fresh (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}')");
-            } else {
+        if !layers.seed_miss {
+            WARN.call_once(|| {
                 eprintln!("warning: seeded stdlib cache did not match current compiler/sources for '{cname}'; verifying fresh (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}' to refresh)");
-            }
-        });
+            });
+        }
     }
     let use_cache = layers.dir.is_some();
     let cache = CrateProofCache::new(
@@ -834,6 +832,7 @@ fn target_source_hashes(
 
 #[derive(Default)]
 pub(crate) struct ProofLayers {
+    seed_miss: bool,
     pub dir: Option<PathBuf>,
     source: Option<ProofSource>,
     eligible: BTreeSet<String>,
@@ -889,6 +888,13 @@ impl ProofLayers {
         proof: &word_verify::ProofOptions,
     ) -> (Self, word_verify::ProofOptions) {
         let mut layers = Self::new(ws, enabled, std_used);
+        layers.seed_miss = selected
+            .iter()
+            .find_map(|name| layers.fallback(name))
+            .is_some_and(|source| dependencies::missing_target(source, &ws.graph.target));
+        if layers.seed_miss {
+            crate::trust::warn_seed_miss(&ws.graph.target);
+        }
         dependencies::limit_seeded_dependencies(ws, selected, &mut layers);
         let proof = dependencies::with_libraries(ws, selected, &ws.graph.target, &layers, proof);
         (layers, proof)
@@ -1050,10 +1056,27 @@ fn select_crates_for_verify(
     }
 }
 
-fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
-    let diags: Vec<String> = diagnostics_json(r.diagnostics.iter());
+fn workspace_json(summary: &WorkspaceVerifySummary) -> (Vec<String>, Vec<String>) {
+    let mut diagnostics = Vec::new();
+    let mut indices = BTreeMap::new();
+    let mut crates = Vec::new();
+    for result in &summary.results {
+        let mut local = Vec::new();
+        for diagnostic in diagnostics_json(&result.diagnostics) {
+            let index = indices.entry(diagnostic.clone()).or_insert_with(|| {
+                diagnostics.push(diagnostic);
+                diagnostics.len() - 1
+            });
+            local.push(*index);
+        }
+        crates.push(crate_verify_result_to_json(result, &local));
+    }
+    (crates, diagnostics)
+}
+
+fn crate_verify_result_to_json(r: &CrateVerifyResult, indices: &[usize]) -> String {
     format!(
-        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostic_indices\": {indices:?}}}",
         json_str(&r.crate_name),
         json_str(&r.abi_hash),
         r.functions_verified,
@@ -1064,7 +1087,6 @@ fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
         r.eliminated_bounds_checks,
         r.eliminated_div_checks,
         r.verify_us,
-        diags.join(", "),
     )
 }
 
@@ -1540,13 +1562,7 @@ fn cmd_ws_verify(original_args: &[String]) {
             eprint!("{}", result.human_warnings);
         }
         if agent_fmt {
-            let crates_json: Vec<String> = summary
-                .results
-                .iter()
-                .map(crate_verify_result_to_json)
-                .collect();
-            let mut all_diags =
-                diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
+            let (crates_json, mut all_diags) = workspace_json(summary);
             all_diags.extend(denial.iter().map(crate::json::Issue::json));
             println!(
             "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
@@ -1650,8 +1666,16 @@ fn cmd_ws_verify(original_args: &[String]) {
         }
     } else if use_cache {
         let candidate = input(Path::new(ws_dir));
-        receipt =
-            receipt::Receipt::new("verify", &candidate, baseline_input.as_ref(), &proof, args);
+        receipt = receipt::Receipt::new(
+            receipt::Mode::Verify {
+                contracts,
+                deny_warnings,
+                filter: crate_filter.as_deref(),
+            },
+            &candidate,
+            baseline_input.as_ref(),
+            &proof,
+        );
         if let Some((summary, result)) = receipt.as_ref().and_then(receipt::Receipt::read) {
             output(
                 &summary,
@@ -2280,13 +2304,7 @@ fn cmd_ws_build(args: &[String]) {
         );
         if !summary.is_ok() {
             if agent_fmt {
-                let crates_json: Vec<String> = summary
-                    .results
-                    .iter()
-                    .map(crate_verify_result_to_json)
-                    .collect();
-                let all_diags: Vec<String> =
-                    diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
+                let (crates_json, all_diags) = workspace_json(&summary);
                 println!(
                     "{{{}\"ok\": false, \"status\": \"rejected\", \"target\": {}, \"parse_us\": {}, \"verify_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
                     crate::trust::solver_stats_field(&proof),
@@ -3458,7 +3476,12 @@ fn cmd_ws_audit(args: &[String]) {
     let input = receipt::Input::load(Path::new(ws_dir), target, std_dir.as_deref())
         .unwrap_or_else(|e| fail(e));
     let receipt = if use_cache {
-        receipt::Receipt::new("audit", &input, None, &Default::default(), args)
+        receipt::Receipt::new(
+            receipt::Mode::Audit { verify, agent_fmt },
+            &input,
+            None,
+            &Default::default(),
+        )
     } else {
         None
     };
