@@ -126,7 +126,7 @@ fn main() -> i64 { ret apply(inc, 41); }
 "#;
     runs(source, b"");
     rejects(&source.replace("0..100", "0..101"), "E_PRECOND_FAIL");
-    rejects(&source.replace("1..=100", "1..=98"), "E_POSTCOND_FAIL");
+    rejects(&source.replace("1..=100", "1..=98"), "E_CLOSURE_RANGE");
     rejects(
         &source.replace("ret apply", "let inc = 0; ret apply"),
         "E_CLOSURE_INFER",

@@ -263,7 +263,10 @@ fn cached_solver_proofs_keep_their_assumptions_and_mode() {
     fs::write(&main, hard(10)).unwrap();
     let original = verify(&case, &[], 1);
     assert!(
-        original.contains("E_PROOF_UNKNOWN") && !original.contains("z3"),
+        original.contains(r#""code": "E_PROOF_UNKNOWN""#)
+            && original.contains(r#""cause": "solver_budget_exceeded""#)
+            && !original.contains(r#""solver_fallback":"#)
+            && !original.contains(r#""z3""#),
         "{original}"
     );
     let missing = result(

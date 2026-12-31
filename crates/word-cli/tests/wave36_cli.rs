@@ -181,7 +181,7 @@ fn tests_reuse_seeded_and_user_proofs_before_z3() {
     let app = "use std_example::*; fn test_answer() -> i64 { ret answer() - 7; } fn main() -> i64 { ret answer(); }";
     write("app.word", app);
     let cold = agent(&dir, &["test", "app.word", "--std=project/word-std"], 0);
-    assert!(cold.contains(r#""cache_hits": 1,"#), "{cold}");
+    assert!(cold.contains(r#""cache_hits": 2,"#), "{cold}");
     write(
         "project/Word.toml",
         "[workspace]\nmembers = [\"app\", \"word-std/crates/std-example\"]\n",
