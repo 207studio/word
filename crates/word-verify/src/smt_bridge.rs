@@ -150,6 +150,7 @@ const UNCONFIRMED_HINT: &str =
     "unproven, not refuted: the condition may be valid, so check it before changing code; \
 state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 
+#[derive(Clone, Copy)]
 pub(crate) enum WitnessBinding<'a> {
     Arguments(&'a crate::call_user::UserCall<'a>),
     Precondition(&'a crate::call_user::UserCall<'a>, &'a Expr),
@@ -787,7 +788,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if site.is_some_and(|at| self.defer_check(at, span)) {
                     return false;
                 }
-                let clean_ce = concrete.or_else(|| {
+                let mut clean_ce = concrete.or_else(|| {
                     model.map(|m| {
                         source_model(
                             f,
@@ -802,6 +803,29 @@ impl<'a> UnitCx<'_, 'a> {
                         )
                     })
                 });
+                if matches!(code, "E_ASSERT_FAIL" | "E_PRECOND_FAIL")
+                    && matches!(
+                        cause,
+                        crate::DiagCause::RealCounterexample
+                            | crate::DiagCause::ContractCounterexample
+                    )
+                    && st.loop_entries.is_empty()
+                    && st.active_loop_invs.is_empty()
+                {
+                    if let (Some(binding), Some(candidate)) = (&binding, &clean_ce) {
+                        match crate::concrete::check_call(&self.view, f, span, binding, candidate) {
+                            Some(Ok(witness)) => {
+                                cause = crate::DiagCause::RealCounterexample;
+                                clean_ce = Some(witness);
+                            }
+                            None if !crate::concrete::calls_closure(f) => {}
+                            Some(Err(())) | None => {
+                                cause = crate::DiagCause::UnconfirmedCounterexample;
+                                clean_ce = None;
+                            }
+                        }
+                    }
+                }
                 let (message, hint) = match cause {
                     crate::DiagCause::InsufficientInvariant if clean_ce.is_none() => (
                         format!("unconfirmed: {msg} ({UNCONFIRMED_REASON})"),

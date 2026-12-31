@@ -358,6 +358,239 @@ fn while_evaluates_hidden_control_in_test_prefix() {
     assert!(!crate::surface::expr_has_control(cond));
 }
 
+fn option(ty: Type) -> Type {
+    Type::Generic {
+        name: "Option".into(),
+        args: vec![ty],
+    }
+}
+
+fn some(arg: Expr) -> Expr {
+    expr(ExprKind::EnumVariant {
+        enum_name: String::new(),
+        variant: "Some".into(),
+        type_args: vec![],
+        payload: Some(Box::new(arg)),
+    })
+}
+
+fn option_decl() -> EnumDecl {
+    EnumDecl {
+        name: "Option".into(),
+        type_params: vec!["T".into()],
+        variants: vec![
+            EnumVariantDecl {
+                name: "Some".into(),
+                discriminant: 0,
+                payload: Some(Type::TypeParam("T".into())),
+            },
+            EnumVariantDecl {
+                name: "None".into(),
+                discriminant: 1,
+                payload: None,
+            },
+        ],
+        span: SPAN,
+        is_pub: false,
+        crate_name: String::new(),
+        mono_origin: None,
+    }
+}
+
+#[test]
+fn nested_payload_literals_share_a_single_typed_fallback() {
+    let arm = |pattern, value| MatchArm {
+        origin: Default::default(),
+        inout: false,
+        pattern,
+        binding: None,
+        body: vec![tail(value)],
+    };
+    let mut p = program(vec![stmt(StmtKind::Match {
+        scrutinee: var("o"),
+        arms: vec![
+            arm(Some(some(some(int(-1)))), int(1)),
+            arm(Some(some(some(int(56)))), int(2)),
+            arm(Some(some(some(var("x")))), var("x")),
+            arm(None, int(0)),
+        ],
+    })]);
+    p.enums.push(option_decl());
+    p.functions[0].params.push(Param {
+        name: "o".into(),
+        ty: option(option(Type::I64)),
+        ownership: Ownership::View,
+        refinement: None,
+        span: SPAN,
+    });
+    resolve_surface(&mut p).unwrap();
+    let mut block = &p.functions[0].body;
+    let mut source = "o";
+    for expected in [option(Type::I64), Type::I64] {
+        let StmtKind::Match { scrutinee, arms } = &block[0].kind else {
+            panic!()
+        };
+        assert_eq!(scrutinee.to_source(), source);
+        assert!(matches!(&arms[0].pattern.as_ref().unwrap().kind,
+            ExprKind::EnumVariant { enum_name, type_args, payload: None, .. }
+                if enum_name == "Option" && type_args == &[expected]));
+        source = arms[0].binding.as_deref().unwrap();
+        block = &arms[0].body;
+    }
+    let StmtKind::Match { scrutinee, arms } = &block[0].kind else {
+        panic!()
+    };
+    assert_eq!(scrutinee.to_source(), source);
+    assert_eq!(arms.len(), 3);
+    assert_eq!(
+        arms[0].pattern.as_ref().unwrap().pattern_integer(),
+        Some(-1)
+    );
+    assert_eq!(
+        arms[1].pattern.as_ref().unwrap().pattern_integer(),
+        Some(56)
+    );
+    assert!(arms[2].pattern.is_none());
+    assert!(matches!(&arms[2].body[0].kind,
+        StmtKind::Let { name, ownership: Ownership::Copy, value, .. }
+            if name == "x" && value.to_source() == source));
+}
+
+#[test]
+fn fallback_uses_whole_only_after_the_nested_guard_misses() {
+    check_guarded_fallback(2);
+}
+
+#[test]
+fn fallback_rebuilds_a_single_variant_after_the_guard_misses() {
+    check_guarded_fallback(1);
+}
+
+fn check_guarded_fallback(depth: usize) {
+    let subject = "word_local_subject_0";
+    let mut pattern = var("m");
+    let mut ty = BuiltinResource::File.ty();
+    for _ in 0..depth {
+        pattern = expr(ExprKind::EnumVariant {
+            enum_name: "Option".into(),
+            variant: "Some".into(),
+            payload: Some(Box::new(pattern)),
+            type_args: vec![],
+        });
+        ty = option(ty);
+    }
+    let guard = expr(ExprKind::Call {
+        callee: "inspect".into(),
+        args: vec![var("m")],
+        type_args: vec![],
+    });
+    let arm = |pattern, body| MatchArm {
+        origin: Default::default(),
+        inout: false,
+        pattern,
+        binding: None,
+        body,
+    };
+    let mut p = program(vec![stmt(StmtKind::Match {
+        scrutinee: var(subject),
+        arms: vec![
+            arm(
+                Some(pattern),
+                vec![bind(PATTERN_GUARD, guard), tail(var("m"))],
+            ),
+            arm(None, vec![bind("other", var(subject)), tail(var("other"))]),
+        ],
+    })]);
+    p.enums.push(option_decl());
+    p.functions[0].params.push(Param {
+        name: subject.into(),
+        ty,
+        ownership: Ownership::Own,
+        refinement: None,
+        span: SPAN,
+    });
+    assert!(crate::program_has_control_exprs(&p));
+    crate::resolve_names_and_defaults(&mut p).unwrap();
+    let mut block = &p.functions[0].body;
+    let mut source = subject;
+    let mut parents = Vec::new();
+    for _ in 0..depth {
+        let StmtKind::Match { scrutinee, arms } = &block[0].kind else {
+            panic!()
+        };
+        assert_eq!(scrutinee.to_source(), source);
+        let some = arms.iter().find(|a| a.binding.is_some()).unwrap();
+        parents.push(source);
+        source = some.binding.as_deref().unwrap();
+        block = &some.body;
+    }
+    let StmtKind::Match { scrutinee, arms } = &block[0].kind else {
+        panic!()
+    };
+    let ExprKind::MatchExpr { arms: guard, .. } = &scrutinee.kind else {
+        panic!()
+    };
+    let binds = |s: &Stmt, mode| {
+        matches!(&s.kind,
+        StmtKind::Let { name, ownership, value, .. }
+            if name == "m" && *ownership == mode && value.to_source() == source)
+    };
+    assert!(binds(&guard[0].body[0], Ownership::View));
+    assert!(binds(&arms[0].body[0], Ownership::Copy));
+    let fallback = &arms[1].body;
+    assert_eq!(fallback.len(), depth + 2);
+    for (s, parent) in fallback.iter().zip(parents.into_iter().rev()) {
+        let StmtKind::Let { name, value, .. } = &s.kind else {
+            panic!()
+        };
+        assert_eq!(name, parent);
+        assert!(
+            matches!(&value.kind, ExprKind::EnumVariant { variant, payload: Some(arg), .. }
+            if variant == "Some" && arg.to_source() == source)
+        );
+        source = parent;
+    }
+    assert!(
+        matches!(&fallback[depth].kind, StmtKind::Let { name, value, .. }
+        if name == "other" && value.to_source() == subject)
+    );
+}
+
+#[test]
+#[ignore = "requires WORDC pointing to a freshly built word-cli binary"]
+fn fallback_uses_whole_drops_each_string_once() {
+    let output = std::process::Command::new(std::env::var_os("WORDC").unwrap())
+        .env(
+            "WORD_STD",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../std/word-std"),
+        )
+        .args([
+            "run",
+            "--interp",
+            "--leak-check",
+            "--no-cache",
+            "--jobs=1",
+            "tests/fallback_uses_whole.word",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let expected = [
+        "6\n103\n42\n0\n4\n",
+        "3\n11\n-1\n",
+        "11\n107\n1005\n",
+        "4\n13\n22\n",
+        "3\n32\n-1\n",
+    ];
+    assert_eq!(output.stdout, expected.concat().as_bytes());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .lines()
+            .any(|line| line == "live_heap_blocks=0"),
+        "{output:?}"
+    );
+}
+
 #[test]
 fn match_pattern_control_runs_only_after_earlier_arms_miss() {
     let pattern = expr(ExprKind::BinOp(

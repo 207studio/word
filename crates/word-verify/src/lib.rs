@@ -795,6 +795,8 @@ mod tests_quantified;
 #[cfg(test)]
 mod tests_wave310;
 #[cfg(test)]
+mod tests_wave311;
+#[cfg(test)]
 mod tests_wave38;
 #[cfg(test)]
 mod tests_wave39;

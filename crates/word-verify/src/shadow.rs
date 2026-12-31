@@ -10,6 +10,18 @@ struct Renamer<'a> {
     replay: Option<(&'a HirPath, &'a mut [Expr])>,
 }
 
+pub(crate) fn resolve_alias(value: &mut Expr, name: String, source: String) {
+    Renamer {
+        scopes: vec![HashMap::from([
+            (source.clone(), source.clone()),
+            (name, source),
+        ])],
+        fresh: 0,
+        replay: None,
+    }
+    .expr(value);
+}
+
 impl Renamer<'_> {
     fn new(f: &FnDecl) -> Self {
         let params = f

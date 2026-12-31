@@ -68,6 +68,44 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     edits
 }
 
+fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
+    use TokenKind::*;
+    let mut out = text.to_owned();
+    let tokens = &scan.tokens;
+    for i in (0..tokens.len()).rev() {
+        if i > 0 && matches!(tokens[i - 1].kind, Dot | ColonColon | Fn) {
+            continue;
+        }
+        let Ident(name) = &tokens[i].kind else {
+            continue;
+        };
+        let (last, replacement) = match name.as_str() {
+            "println"
+                if problem.message.contains("Rust macros")
+                    && tokens[i + 1].kind == Bang
+                    && tokens[i + 2].kind == LParen =>
+            {
+                (i + 1, "io.println")
+            }
+            "Vec"
+                if problem.message.contains("Vec::new")
+                    && tokens[i + 1].kind == ColonColon
+                    && tokens[i + 2].kind == New
+                    && tokens[i + 3].kind == LParen
+                    && tokens[i + 4].kind == RParen =>
+            {
+                (i + 2, "vec_new")
+            }
+            _ => continue,
+        };
+        let range = scan.spans[i].start..scan.spans[last].end;
+        if !text[range.clone()].contains("//") {
+            out.replace_range(range, replacement);
+        }
+    }
+    (out != text).then_some(out)
+}
+
 pub struct Insertion {
     pub file: String,
     pub line: usize,
@@ -104,15 +142,28 @@ impl History {
         review: &Review,
         matches: impl Fn(&str) -> bool,
     ) -> Vec<Proposal> {
+        let Ok(scan) = Scan::new(text) else {
+            return Vec::new();
+        };
+        if let Some(out) = review
+            .problems
+            .iter()
+            .filter(|p| matches(&p.file))
+            .find_map(|p| rust_calls(text, &scan, p))
+            .filter(|out| self.visit(out))
+        {
+            return vec![Proposal {
+                text: out,
+                insertions: Vec::new(),
+                keyword_repair: true,
+            }];
+        }
         if !review.parsed() || review.has_certain_edits() {
             return self
                 .apply(text, &review.problems, matches)
                 .into_iter()
                 .collect();
         }
-        let Ok(scan) = Scan::new(text) else {
-            return Vec::new();
-        };
         super::candidates::clauses(&scan, &review.problems, matches)
             .into_iter()
             .take(self.remaining)

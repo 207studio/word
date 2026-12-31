@@ -135,6 +135,13 @@ struct ContractChanges {
 impl ContractChanges {
     fn record(&mut self, agent: &str, key: &str, weakened: bool) {
         let label = format!("{agent}:{key}");
+        if self.all.contains(&label) {
+            if weakened && !self.weakened.contains(&label) {
+                self.strengthened.retain(|item| item != &label);
+                self.weakened.push(label);
+            }
+            return;
+        }
         self.all.push(label.clone());
         if weakened {
             self.weakened.push(label);
@@ -545,6 +552,168 @@ pub(crate) struct MergeOptions<'a> {
     pub std_dir: Option<&'a Path>,
     pub targets: Option<&'a [&'static str]>,
     pub use_cache: bool,
+    pub contracts: crate::ws::ContractPolicy,
+}
+
+#[derive(Default)]
+struct WorkspaceChanges {
+    sources: BTreeMap<PathBuf, [Option<String>; 3]>,
+    manifests: BTreeMap<PathBuf, Vec<&'static str>>,
+    contracts: ContractChanges,
+    diagnostics: Vec<word_verify::Diagnostic>,
+}
+
+impl WorkspaceChanges {
+    fn check_removed(
+        &mut self,
+        baseline: &ResolvedWorkspace,
+        ws: &ResolvedWorkspace,
+        policy: crate::ws::ContractPolicy,
+    ) -> Result<(), PkgError> {
+        let issues = crate::ws::workspace_contracts(
+            baseline,
+            ws,
+            crate::ws::ContractScope::RemovedSources,
+            policy.lock,
+        )
+        .map_err(|message| PkgError::new(PkgErrorCode::ParseError, message))?;
+        for d in issues {
+            let owner = &d.crate_name;
+            let spec = &baseline.graph.crates[owner];
+            let local = spec
+                .manifest_path
+                .strip_prefix(&baseline.graph.root_dir)
+                .ok()
+                .and_then(|path| self.manifests.get(path));
+            let root = self.manifests.get(Path::new("Word.toml"));
+            let agents = if ws.crates.contains_key(owner) {
+                local.or(root)
+            } else {
+                root.or(local)
+            };
+            let key = format!("{owner}:{}", d.function.replace(' ', ":"));
+            for agent in agents.map_or(&["merged"][..], Vec::as_slice) {
+                self.contracts.record(agent, &key, true);
+            }
+            Self::push_diagnostic(&mut self.diagnostics, d);
+        }
+        Ok(())
+    }
+
+    fn push_diagnostic(diagnostics: &mut Vec<word_verify::Diagnostic>, d: word_verify::Diagnostic) {
+        if !diagnostics.iter().any(|prior| {
+            prior.crate_name == d.crate_name
+                && prior.file == d.file
+                && prior.span == d.span
+                && prior.function == d.function
+        }) {
+            diagnostics.push(d);
+        }
+    }
+
+    fn check(
+        &mut self,
+        baseline: Option<&ResolvedWorkspace>,
+        ws: &ResolvedWorkspace,
+        files: &BTreeMap<PathBuf, String>,
+        policy: crate::ws::ContractPolicy,
+    ) -> Result<(), PkgError> {
+        if let Some(base) = baseline {
+            self.check_removed(base, ws, policy)?;
+        }
+        for (rel, [base, a, b]) in &self.sources {
+            let path = ws.graph.root_dir.join(rel);
+            let unit = ws
+                .crates
+                .values()
+                .filter(|unit| path.starts_with(&ws.graph.crates[&unit.name].root_dir))
+                .max_by_key(|unit| ws.graph.crates[&unit.name].root_dir.components().count());
+            let owner = unit
+                .or_else(|| {
+                    let base = baseline?;
+                    let path = base.graph.root_dir.join(rel);
+                    base.crates
+                        .values()
+                        .find(|unit| unit.source_files.iter().any(|(_, p)| *p == path))
+                })
+                .map(|u| u.name.as_str())
+                .unwrap_or_else(|| {
+                    rel.iter()
+                        .next()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or("workspace")
+                });
+            let file = path.display().to_string();
+            let parse = |text: Option<&String>| {
+                spec_lock::parse(text.map_or("", String::as_str))
+                    .map_err(|e| PkgError::new(PkgErrorCode::ParseError, e).with_file(&file))
+            };
+            let old = parse(base.as_ref())?;
+            let (before, original) = declaration_hashes(&old);
+            let mut origins = BTreeMap::<String, Vec<&str>>::new();
+            let merged = files.get(rel);
+            let mut branch_issues = BTreeMap::new();
+            for (agent, source) in [("agent_a", a), ("agent_b", b)] {
+                if source == base {
+                    continue;
+                }
+                let program = parse(source.as_ref())?;
+                let (_, hashes) = declaration_hashes(&program);
+                for key in original
+                    .keys()
+                    .chain(hashes.keys())
+                    .collect::<BTreeSet<_>>()
+                {
+                    if hashes.get(key) != original.get(key) {
+                        origins.entry(key.clone()).or_default().push(agent);
+                    }
+                }
+                if source.as_ref() != merged {
+                    for d in spec_lock::compare_workspace(&old, &program, &file, policy.lock, unit)
+                    {
+                        self.contracts.record(
+                            agent,
+                            &format!("{owner}:{}", d.function.replace(' ', ":")),
+                            true,
+                        );
+                        branch_issues.insert(d.function.clone(), d);
+                    }
+                }
+            }
+            let new = parse(merged)?;
+            let (after, _) = declaration_hashes(&new);
+            let mut changes: BTreeMap<_, _> = before
+                .iter()
+                .filter(|(name, hash)| after.get(*name) != Some(*hash))
+                .map(|(name, _)| (name.clone(), false))
+                .collect();
+            for d in spec_lock::compare_workspace(&old, &new, &file, policy.lock, unit) {
+                changes.insert(d.function.clone(), true);
+                branch_issues.insert(d.function.clone(), d);
+            }
+            for mut d in branch_issues.into_values() {
+                d.crate_name = owner.into();
+                d.owner_crate = owner.into();
+                Self::push_diagnostic(&mut self.diagnostics, d);
+            }
+            for (name, rejected) in changes {
+                let agents = origins.remove(&name).unwrap_or_else(|| {
+                    [("agent_a", a), ("agent_b", b)]
+                        .into_iter()
+                        .filter_map(|(agent, source)| (source != base).then_some(agent))
+                        .collect()
+                });
+                for agent in agents {
+                    self.contracts.record(
+                        agent,
+                        &format!("{owner}:{}", name.replace(' ', ":")),
+                        rejected,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Workspace-wide 3-way parallel merge (`wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir>`).
@@ -623,6 +792,7 @@ pub fn run_ws_parallel_merge(
     let mut b_changed_files: Vec<String> = Vec::new();
     let mut conflicts: Vec<String> = Vec::new();
 
+    let mut changes = WorkspaceChanges::default();
     for rel in &rel_paths {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let base_c = match read_opt_file(base_dir, rel) {
@@ -677,6 +847,19 @@ pub fn run_ws_parallel_merge(
             }
         };
 
+        if a_c != base_c || b_c != base_c {
+            if rel.ends_with("Word.toml") {
+                let agents = [("agent_a", &a_c), ("agent_b", &b_c)]
+                    .into_iter()
+                    .filter_map(|(agent, source)| (source != &base_c).then_some(agent))
+                    .collect();
+                changes.manifests.insert(rel.clone(), agents);
+            } else {
+                changes
+                    .sources
+                    .insert(rel.clone(), [base_c.clone(), a_c.clone(), b_c.clone()]);
+            }
+        }
         if a_c == b_c {
             if a_c != base_c {
                 a_changed_files.push(rel_str.clone());
@@ -748,8 +931,9 @@ pub fn run_ws_parallel_merge(
         );
         if agent_fmt {
             println!(
-                "{{\"ok\": false, \"status\": \"conflict\", {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                "{{\"ok\": false, \"status\": \"conflict\", {}, {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
                 Trust::default().report_fields(&[]),
+                changes.contracts.fields(true),
                 json_str(&msg),
                 json_str_array(conflicts.iter().map(String::as_str)),
             );
@@ -766,14 +950,21 @@ pub fn run_ws_parallel_merge(
         skipped_targets,
         trust,
         uninstantiated,
-    } = match verify_and_publish([base_dir, a_dir, b_dir], out_dir, &merged_files, options) {
+    } = match verify_and_publish(
+        [base_dir, a_dir, b_dir],
+        out_dir,
+        &merged_files,
+        options,
+        &mut changes,
+    ) {
         Ok(proof) => proof,
-        Err(error) => process::exit(error.emit(out_dir, agent_fmt)),
+        Err(error) => process::exit(error.emit(out_dir, agent_fmt, &changes.contracts)),
     };
     let elapsed_us = t0.elapsed().as_micros();
+    let contract_fields = changes.contracts.fields(agent_fmt);
     if agent_fmt {
         println!(
-            "{{\"ok\": true, \"status\": \"merged_and_proven\", \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
+            "{{\"ok\": true, \"status\": \"merged_and_proven\", {contract_fields}, \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
             crates_verified,
@@ -825,7 +1016,7 @@ enum MergeFailure {
 }
 
 impl MergeFailure {
-    fn emit(self, out_dir: &Path, agent_fmt: bool) -> i32 {
+    fn emit(self, out_dir: &Path, agent_fmt: bool, contracts: &ContractChanges) -> i32 {
         let out = out_dir.display().to_string();
         match self {
             Self::Io(message) => {
@@ -847,10 +1038,22 @@ impl MergeFailure {
                 2
             }
             Self::Diagnostics(diagnostics) => {
+                let weakened = diagnostics.iter().all(|d| d.code == "E_SPEC_WEAKENED");
+                let status = if weakened {
+                    "contract_weakened"
+                } else {
+                    "merge_verify_failed"
+                };
+                let code = if weakened {
+                    r#""code": "E_SPEC_WEAKENED", "#
+                } else {
+                    ""
+                };
+                let fields = contracts.fields(agent_fmt);
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
-                        r#"{{"ok": false, "status": "merge_verify_failed", {}, "output_dir": {}, "diagnostics": [{}]}}"#,
+                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
                         Trust::default().report_fields(&[]),
                         json_str(&out),
                         diags.join(", "),
@@ -877,67 +1080,12 @@ impl MergeFailure {
     }
 }
 
-fn limit_seeded_dependencies(
-    ws: &mut ResolvedWorkspace,
-    selected: &[String],
-    layers: &mut ProofLayers,
-) {
-    let seeded: BTreeSet<_> = selected
-        .iter()
-        .filter(|name| {
-            layers.fallback(name).is_some_and(|source| {
-                single::dependencies::seeded(ws, name, &ws.graph.target, source).is_some()
-            })
-        })
-        .collect();
-    if seeded.is_empty() {
-        return;
-    }
-    for name in selected {
-        if layers.is_library(name) {
-            continue;
-        }
-        let program = &mut ws.crates.get_mut(name).unwrap().verify_program;
-        if !program
-            .functions
-            .iter()
-            .any(|f| seeded.contains(&f.crate_name))
-        {
-            continue;
-        }
-        let mut roots: Vec<_> = program
-            .functions
-            .iter()
-            .filter(|f| !seeded.contains(&f.crate_name))
-            .map(|f| f.name.clone())
-            .collect();
-        macro_rules! keep {
-            ($($items:ident),*) => {
-                $(roots.extend(program.$items.iter().map(|item| item.name.clone()));)*
-            };
-        }
-        keep!(
-            structs,
-            enums,
-            consts,
-            type_aliases,
-            resources,
-            ifaces,
-            extern_fns
-        );
-        roots.extend(program.iface_impls.iter().map(|imp| imp.iface_name.clone()));
-        roots.extend(program.drops.iter().map(|drop| drop.type_name.clone()));
-        let roots: Vec<_> = roots.iter().map(String::as_str).collect();
-        word_pkg::eliminate_dead_code(program, &roots);
-        layers.exclude(name);
-    }
-}
-
 fn verify_and_publish(
     inputs: [&Path; 3],
     out_dir: &Path,
     files: &BTreeMap<PathBuf, String>,
     options: MergeOptions,
+    changes: &mut WorkspaceChanges,
 ) -> Result<MergeProof, MergeFailure> {
     let output = out_dir.display().to_string();
     let staged = StagedMerge::create(out_dir, inputs, files)
@@ -975,10 +1123,54 @@ fn verify_and_publish(
     let fallback = std::iter::once(host)
         .chain(TARGET_NAMES.into_iter().filter(|&t| t != host))
         .collect::<Vec<_>>();
-    for &target in options.targets.unwrap_or(&fallback) {
-        if options.targets.is_none() && verified_crates.len() == graph.topo_order.len() {
+    let targets = options.targets.unwrap_or(&fallback);
+    let mut baseline_targets = BTreeSet::<&str>::new();
+    let base_graph = if changes.manifests.is_empty() {
+        None
+    } else {
+        let root = load::std_root(inputs[0], options.std_dir).map_err(package_error)?;
+        let base =
+            load::workspace_graph(inputs[0], first, root.as_deref()).map_err(package_error)?;
+        let mut issues = crate::ws::manifest_contracts(&base, &graph).map_err(package_error)?;
+        for d in &mut issues {
+            let agents = Path::new(&d.file)
+                .strip_prefix(&graph.root_dir)
+                .ok()
+                .and_then(|path| changes.manifests.get(path))
+                .or_else(|| changes.manifests.get(Path::new("Word.toml")));
+            let key = format!("{}:{}", d.crate_name, d.function);
+            for agent in agents.map_or(&["merged"][..], Vec::as_slice) {
+                changes.contracts.record(agent, &key, true);
+            }
+            d.file = display(&d.file);
+        }
+        if !options.contracts.allow_weakening && !issues.is_empty() {
+            return Err(MergeFailure::Diagnostics(issues));
+        }
+        if options.targets.is_some() {
+            baseline_targets.extend(targets.iter().copied().filter(|target| {
+                base.crates
+                    .values()
+                    .any(|spec| spec.supports_target(target))
+            }));
+        } else {
+            baseline_targets.extend(base.crates.values().filter_map(|spec| {
+                targets
+                    .iter()
+                    .copied()
+                    .find(|target| spec.supports_target(target))
+            }));
+        }
+        Some(base)
+    };
+    for &target in targets {
+        if options.targets.is_none()
+            && verified_crates.len() == graph.topo_order.len()
+            && baseline_targets.is_empty()
+        {
             break;
         }
+        let check_baseline = baseline_targets.remove(target);
         let mut to_verify = Vec::new();
         for cname in &graph.topo_order {
             let spec = &graph.crates[cname];
@@ -1020,9 +1212,11 @@ fn verify_and_publish(
         }
         if to_verify.is_empty() {
             skipped_targets.push(target);
-            continue;
         }
-        if options.targets.is_none() && to_verify.iter().all(|c| verified_crates.contains(c)) {
+        let verify = !to_verify.is_empty()
+            && (options.targets.is_some()
+                || to_verify.iter().any(|c| !verified_crates.contains(c)));
+        if !verify && !check_baseline {
             continue;
         }
         let selected = if target == graph.target {
@@ -1032,13 +1226,31 @@ fn verify_and_publish(
                 .map_err(package_error)?
         };
         let mut ws = ResolvedWorkspace::from_graph(selected).map_err(package_error)?;
+        let baseline = match &base_graph {
+            Some(base) if target == base.target => {
+                Some(ResolvedWorkspace::from_graph(base.clone()).map_err(package_error)?)
+            }
+            Some(_) => Some(
+                load::workspace(inputs[0], target, options.std_dir)
+                    .map_err(package_error)?
+                    .ws,
+            ),
+            None => None,
+        };
+        changes
+            .check(baseline.as_ref(), &ws, files, options.contracts)
+            .map_err(package_error)?;
+        drop(baseline);
+        if !verify {
+            continue;
+        }
         crate::ws::prepare_verification(&mut ws);
         let mut layers = ProofLayers::new(
             &ws,
             options.use_cache,
             std_root.as_deref().and_then(Path::to_str),
         );
-        limit_seeded_dependencies(&mut ws, &to_verify, &mut layers);
+        single::dependencies::limit_seeded_dependencies(&mut ws, &to_verify, &mut layers);
         let summary = try_verify_workspace_crates(&ws, &to_verify, target, &scheduler, &layers)
             .map_err(MergeFailure::Io)?;
         total_verify_us += summary.total_verify_us;
@@ -1051,6 +1263,9 @@ fn verify_and_publish(
         }
     }
 
+    if !options.contracts.allow_weakening && !changes.contracts.weakened.is_empty() {
+        all_diagnostics.append(&mut changes.diagnostics);
+    }
     if !all_diagnostics.is_empty() {
         for diag in &mut all_diagnostics {
             diag.file = display(&diag.file);

@@ -77,7 +77,23 @@ fn forward(d: &crate::Diagnostic, code: &str) -> String {
     let message = message
         .strip_suffix(&format!(" [file_id={}]", d.span.file_id))
         .unwrap_or(message);
-    error(d.span, &format!("{code}: {message}"))
+    let detail = if code == "E_POSTCOND_FAIL" {
+        let values = d
+            .counterexample
+            .iter()
+            .flatten()
+            .filter(|(name, _)| !name.starts_with('$'))
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect::<Vec<_>>();
+        if values.is_empty() {
+            format!(". {}", d.hint())
+        } else {
+            format!(" ({})", values.join(", "))
+        }
+    } else {
+        String::new()
+    };
+    error(d.span, &format!("{code}: {message}{detail}"))
 }
 
 impl Proofs {

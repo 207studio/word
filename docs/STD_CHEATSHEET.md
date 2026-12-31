@@ -1,9 +1,12 @@
 # WORD standard library and syntax
 
 See [docs/STD_API.md](STD_API.md) for the generated catalog of all 426 public functions across 11 std crates.
-Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace.
-Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
-`wordc ws parallel-merge base/ a/ b/ -o out/` defaults to the host target. Use `--target=<t>` to override it and `--std=DIR` to select the std workspace.
+Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
+
+- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
+- `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check.
+  Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
+
 For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`. Use hyphens in package names and underscores in WORD imports.
 
 ```toml
@@ -39,17 +42,16 @@ After the borrow ends, `box_into(b)` consumes the box and returns its value.
 ### `use std_core::*;`
 
 - `Option<T>` has `Option::Some(x)` and `Option::None`. `Result<T, E>` has `Result::Ok(x)` and `Result::Err(e)`.
-- `fn checked_add_i64(a: i64, b: i64) -> Option<i64>` and `fn min_i64(a: i64, b: i64) -> i64` are pure.
+- `fn checked_add_i64(a: i64, b: i64) -> Option<i64>` and `fn min_i64(a: i64, b: i64) -> i64` are pure. `min` and `max` are builtins. For `clamp_i64(x, lo, hi)`, import `use std_core::*;` and prove `lo <= hi`.
 - `fn parse_i64(view s: Slice<u8>) -> Option<i64>` is pure. For a `String`, call `parse_i64(s.as_slice())` with `eff { mem }`.
-- Use `let x = r?;` to propagate an error or missing value from a compatible function.
-- Use `if let .Some(x) = opt { ... }` to handle just the successful pattern. An `else` block is optional.
+- Use `let x = r?;` to propagate an error or missing value from a compatible function. Use `if let .Some(x) = opt { ... }` to handle just the successful pattern. An `else` block is optional.
+- Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Group two values with `let pair = (1, 2);` and unpack them with `let (a, b) = pair;`.
 - A comparator returns `Ordering::Less`, `Ordering::Equal` or `Ordering::Greater`. Returning `i64` fails.
 
 ### `use std_collections::*;`
 
-Call `vec_new::<T>()`, `map_new::<K, V>()` or `string_new()` with `eff { mem }`.
-Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("ok");`.
+Call `vec_new::<T>()`, `map_new::<K, V>()` or `string_new()` with `eff { mem }`. Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("ok");`.
 
 | Owner | Signature | Effects |
 | --- | --- | --- |
@@ -75,6 +77,7 @@ Use `xs.len()` in code and `xs.len` in contracts.
 Use `for x in vec { ... }` to visit each element. The loop borrows the vector. Mutate it after the loop.
 For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
+Print a `String` with `io.println(s.as_slice())` in `eff { mem, io }`. `io.println` accepts a `Slice<u8>` or scalar.
 
 ### Common calls by module
 
@@ -108,18 +111,15 @@ It supplies only a synthetic argv[0] and rejects unsupported OS operations such 
 
 ## Language and verification tips
 
-- For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
+- For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`. Contracts unfold pure single-return helpers using `ret match` or `ret if`.
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
 - Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
 - `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
 - Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.
-- Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`.
-  With `F: Fn(i64{0..=100}) -> i64{0..=1005}`, callers prove the input is in 0–100.
-  The callback must return a value in 0–1005 for every such input. An inline `|x| x * 10 + 5` fits this bound.
-- Range `for` loops infer index bounds. Simple `while` counters can infer bounds and progress.
-  Add an explicit `inv` for missing facts such as a relation between the accumulator and the processed prefix.
-  `inv` is a reserved keyword. Use another name for variables and functions.
-- With `--spec-lock`, `--allow-safe-effects` permits adding only `mem` and `io`.
+- Give local closures explicit parameter types, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
+  With `F: Fn(i64{0..=100}) -> i64{0..=1005}`, callers prove the input is in 0–100. The callback must return a value in 0–1005 for every such input. An inline `|x| x * 10 + 5` fits this bound.
+- Range `for` loops infer index bounds. Simple `while` counters can infer bounds and progress. Add an explicit `inv` for missing facts such as a relation between the accumulator and the processed prefix.
+- `consume` and `inv` are reserved keywords. Use other names for variables and functions.
 
 ## Standalone examples without std
 

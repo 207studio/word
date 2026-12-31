@@ -21,10 +21,8 @@ Save the baseline. Verify each repair with the same target and imports. Require 
 - 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure, merge conflicts, failed tests and changes needed by `fmt --check`.
 - 2 covers CLI usage, parsing, package resolution and target errors. `fmt` also uses 2 for I/O failures.
 - 3 means a capability budget was exceeded. 4 covers direct I/O, codegen, linking, launch and interpreter errors.
-- `test` reports input and harness failures as 1. `fix` reports repairable parse errors as 1.
-  `fix --check` with a plan and timeouts (12 s default) exit 1 without writing. `partial` writes and exits 1.
-- `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97.
-  It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
+- `test` reports input and harness failures as 1. `fix` reports repairable parse errors as 1. `fix --check` with a plan and timeouts (12 s default) exit 1 without writing. `partial` writes and exits 1.
+- `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97. It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
 On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*` bodies against edits or removal.
@@ -32,26 +30,28 @@ On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*
 In strict CI, use `--deny-warnings` to reject warnings including `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
 `wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing. Replace `parallel-check` with `parallel-merge` and append `-o out.word` to verify before writing. Both accept `--std=DIR` or `WORD_STD`.
-`wordc ws parallel-merge base/ a/ b/ -o out/` defaults to the host target. Use `--target=<t>` to override it and `--std=DIR` to select the std workspace.
-`wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
+
+- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
+- `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check.
+  Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
+- `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
 ## 2. Core syntax and types
 
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
-- `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`.
+- `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
 - Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
-- `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality.
+- `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality. Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
-- Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`.
+- Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
   `F: Fn(i64{0..=100}) -> i64{0..=1005}` bounds callback inputs and results. Put `eff` on the bound or function.
 - `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
-- With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type.
-  For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
+- With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type. For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
 - With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String.
   Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
 
@@ -63,7 +63,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - In a member's `Word.toml`, set `deps = ["std-core", "std-collections"]` under `[package]`.
   Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
   `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`.
-  For `String::as_slice()`, write `s.as_slice()` to borrow a `Slice<u8>`.
+  `String::as_slice()` borrows a `Slice<u8>`. Print a `String` with `io.println(s.as_slice())` in `eff { mem, io }`. `io.println` accepts a `Slice<u8>` or scalar.
 - `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. An `i64` comparator is invalid.
   Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
 - With `use std_fs::*;`, `read_to_string(path)` gives `Result<String, i64>` (`fs, mem`).
@@ -99,7 +99,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
   `inv` is a reserved keyword. Put it after the range or condition. Prove the invariant initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
-- Contracts unfold pure single-return helpers, including `ret match`. For multiple statements or loops, supply `ens` or a proof-only `ghost fn`.
+- Contracts unfold pure single-return helpers, including `ret match` and `ret if`. For multiple statements or loops, supply `ens` or a proof-only `ghost fn`.
 - `ens match ret` supports scalar matches and enum patterns, including variants with multiple fields. For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
 - A nonlinear `extern "C"` postcondition (`ens`) triggers `W_EXTERN_ENS_UNKNOWN` if realizability is undecided.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.

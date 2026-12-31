@@ -1,0 +1,73 @@
+use std_core::*;
+
+enum ErrKind { BadChar(i64), Overflow }
+
+fn number(r: Result<i64, ErrKind>) -> i64 {
+    match r {
+        .Ok(56) => ret 1,
+        .Ok(-1) => ret 2,
+        .Ok(v) => ret v,
+        .Err(.BadChar(i)) if i > 0 => ret i,
+        .Err(e) => ret match e { .BadChar(_) => 3, .Overflow => 4 }
+    }
+}
+
+fn flag(o: Option<bool>) -> i64 {
+    let x = match o {
+        Option::Some(true) => 1,
+        Option::Some(false) => 2,
+        Option::None => 0
+    };
+    ret x;
+}
+
+fn zero(o: Option<i64>) -> i64 {
+    ret match o { Option::Some(0) => 1, Option::Some(x) => x, Option::None => 0 };
+}
+
+fn nested(r: Result<Option<i64>, ErrKind>) -> i64 {
+    ret match r {
+        Result::Ok(Option::Some(v)) => v,
+        Result::Ok(Option::None) => 0,
+        Result::Err(ErrKind::BadChar(_)) => 1,
+        .Err(.Overflow) => 2
+    };
+}
+
+fn mixed(o: Option<i64>) -> i64 {
+    ret match o { .Some(-1) | .Some(0) => 1, .Some(1..=5) => 2, _ => 3 };
+}
+
+struct Item { id: i64 }
+
+drop Item(self) eff { mem } {}
+
+fn inspect(view r: Result<i64, Option<Item>>) -> i64 {
+    ret match r { .Ok(0) => 1, .Err(.Some(item)) => item.id, _ => 0 };
+}
+
+fn take(own item: Item) -> i64 eff { mem } { ret item.id; }
+
+fn consume_item(own r: Result<i64, Option<Item>>) -> i64 eff { mem } {
+    ret match r {
+        .Ok(_) => 0,
+        .Err(.Some(item)) if item.id > 0 => take(item),
+        .Err(e) => match e { .Some(other) => take(other), .None => 0 }
+    };
+}
+
+fn main() -> i64 eff { mem } {
+    if number(.Ok(56)) != 1 || number(.Ok(-1)) != 2 || number(.Ok(12)) != 12 { ret 1; }
+    if number(.Err(.BadChar(7))) != 7 || number(.Err(.BadChar(0))) != 3 { ret 2; }
+    if number(.Err(.Overflow)) != 4 { ret 3; }
+    if flag(.Some(true)) != 1 || flag(.Some(false)) != 2 || flag(.None) != 0 { ret 4; }
+    if zero(.Some(0)) != 1 || zero(.Some(9)) != 9 || zero(.None) != 0 { ret 5; }
+    if nested(.Ok(.Some(8))) != 8 || nested(.Ok(.None)) != 0 { ret 6; }
+    if nested(.Err(.BadChar(0))) != 1 || nested(.Err(.Overflow)) != 2 { ret 7; }
+    if mixed(.Some(-1)) != 1 || mixed(.Some(5)) != 2 || mixed(.Some(8)) != 3 { ret 8; }
+    let r: Result<i64, Option<Item>> = .Err(.Some(Item { id: -9 }));
+    if inspect(r) != -9 { ret 9; }
+    if consume_item(r) != -9 { ret 10; }
+    if consume_item(.Err(.Some(Item { id: 11 }))) != 11 { ret 11; }
+    ret 0;
+}

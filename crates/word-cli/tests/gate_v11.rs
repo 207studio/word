@@ -389,6 +389,7 @@ fn ws_merge_output_matches_the_merge_result() {
         "inpl",
         "without",
         "inpl",
+        "--allow-contract-weakening",
         "-o",
         "stale",
     ]);
@@ -400,6 +401,7 @@ fn ws_merge_output_matches_the_merge_result() {
         "inpl",
         "without",
         "inpl",
+        "--allow-contract-weakening",
         "-o",
         "inpl",
     ]);

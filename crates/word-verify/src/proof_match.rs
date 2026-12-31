@@ -118,6 +118,28 @@ fn tuple_case(arms: &[HirMatchArm], hir: &HirProgram) -> bool {
         })
 }
 
+pub(super) fn if_values(expr: &word_hir::HirExpr) -> Option<[&word_hir::HirExpr; 2]> {
+    let E::If {
+        cond,
+        then_body,
+        else_body,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if cond.ty != HirTy::Bool {
+        return None;
+    }
+    let [left, right] = [then_body, else_body].map(|body| match body.as_slice() {
+        [word_hir::HirStmt {
+            kind: S::Expr(value),
+            ..
+        }] if value.ty == expr.ty => Some(value),
+        _ => None,
+    });
+    Some([left?, right?])
+}
+
 pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError) -> bool {
     if !matches!(error.code, "E_PROOF_TYPE" | "E_PROOF_PURITY") {
         return false;
@@ -127,6 +149,14 @@ pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError)
     };
     let mut valid = false;
     owner.visit_proof_expressions(|expr| match &expr.kind {
+        E::If { .. }
+            if owner.is_proof()
+                && error.code == "E_PROOF_PURITY"
+                && error.span == expr.span
+                && error.message.starts_with("unsupported control flow") =>
+        {
+            valid = if_values(expr).is_some();
+        }
         E::Match { scrutinee, arms }
             if error.code == "E_PROOF_TYPE" && error.span == scrutinee.span =>
         {

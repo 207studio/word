@@ -585,7 +585,7 @@ impl UnitCx<'_, '_> {
             self.push_undecidable(f, arg);
             return;
         };
-        if self.check_obligation(
+        if self.check_with_fallback(
             f,
             st,
             &goal,
@@ -596,6 +596,8 @@ impl UnitCx<'_, '_> {
                 span,
                 hint: "prove the assertion on every incoming path",
             },
+            None,
+            Some(crate::smt_bridge::WitnessBinding::Predicate(arg)),
         ) {
             st.path_conds.push(goal);
         }

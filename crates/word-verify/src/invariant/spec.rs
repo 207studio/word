@@ -120,7 +120,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             || sig.is_lemma
             || !sig.effects.is_empty()
             || !sig.requires.is_empty()
-                && (!defined || sig.is_ghost || !matches!(self.purpose, Purpose::Definition))
+                && (!defined || !matches!(self.purpose, Purpose::Definition))
             || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
             || sig.params.len() != args.len()
             || sig.params.iter().any(|p| {

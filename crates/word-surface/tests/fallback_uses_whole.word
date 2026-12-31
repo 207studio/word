@@ -1,0 +1,77 @@
+use std_core::*;
+use std_alloc::*;
+use std_collections::*;
+enum MyErr { BadMsg(String), BadCode(i64), Empty }
+enum PairOrEmpty { Pair((String, String)), Empty }
+
+fn test_opt_vec(own o: Option<Vec<i64>>) -> i64 eff { mem } {
+    ret match o {
+        .Some(v) if v.len() > 2 => v.len(),
+        other => match other { .Some(v) => v.len() +% 10, .None => -1 },
+    };
+}
+
+fn box_gt10(view b: Box<i64>) -> bool eff { mem } {
+    let view n = box_at(b);
+    ret n > 10;
+}
+
+fn test_box_res(own r: Result<Box<i64>, Box<i64>>) -> i64 eff { mem } {
+    ret match r {
+        .Err(b) if box_gt10(b) => box_into(b),
+        other => match other { .Ok(b) => box_into(b) +% 1000, .Err(b) => box_into(b) +% 100 },
+    };
+}
+
+fn test_string_res(own r: Result<String, String>) -> i64 eff { mem } {
+    let n = match r {
+        .Ok(s) if s.len() > 3 => s.len(),
+        other => match other { .Ok(s) => s.len() +% 10, .Err(s) => s.len() +% 20 },
+    };
+    ret n;
+}
+
+fn test_pair(own p: PairOrEmpty) -> i64 eff { mem } {
+    ret match p {
+        .Pair((a, b)) if a.len() > b.len() => a.len(),
+        other => match other { .Pair((x, y)) => x.len() +% 10 *% y.len(), .Empty => -1 },
+    };
+}
+
+fn fallback_uses_whole(own r: Result<String, MyErr>) -> i64 eff { mem } {
+    ret match r {
+        .Err(.BadMsg(m)) if m.len() > 5 => m.len(),
+        other => match other {
+            .Ok(s) => s.len(),
+            .Err(.BadMsg(m)) => m.len() +% 100,
+            .Err(.BadCode(c)) => c,
+            .Err(.Empty) => 0,
+        },
+    };
+}
+fn main() -> i64 eff { mem, io } {
+    io.println(fallback_uses_whole(.Err(.BadMsg(string_from_str("abcdef")))));
+    io.println(fallback_uses_whole(.Err(.BadMsg(string_from_str("abc")))));
+    io.println(fallback_uses_whole(.Err(.BadCode(42))));
+    io.println(fallback_uses_whole(.Err(.Empty)));
+    io.println(fallback_uses_whole(.Ok(string_from_str("good"))));
+    let long: Vec<i64> = vec_new();
+    long.push(1);
+    long.push(2);
+    long.push(3);
+    let short: Vec<i64> = vec_new();
+    short.push(1);
+    io.println(test_opt_vec(.Some(long)));
+    io.println(test_opt_vec(.Some(short)));
+    io.println(test_opt_vec(.None));
+    io.println(test_box_res(.Err(box_new(11))));
+    io.println(test_box_res(.Err(box_new(7))));
+    io.println(test_box_res(.Ok(box_new(5))));
+    io.println(test_string_res(.Ok(string_from_str("abcd"))));
+    io.println(test_string_res(.Ok(string_from_str("abc"))));
+    io.println(test_string_res(.Err(string_from_str("ab"))));
+    io.println(test_pair(.Pair((string_from_str("abc"), string_from_str("a")))));
+    io.println(test_pair(.Pair((string_from_str("ab"), string_from_str("xyz")))));
+    io.println(test_pair(.Empty));
+    ret 0;
+}

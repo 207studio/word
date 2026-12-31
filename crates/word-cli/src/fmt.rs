@@ -409,7 +409,17 @@ fn spacing(src: &str, scan: &Scan, marks: &mut [Mark]) {
                 marks[i].end == 0
                     && matches!(
                         prev,
-                        Some(Ident(_) | RParen | RBracket | RBrace | Question | Int(_) | Ret)
+                        Some(
+                            Ident(_)
+                                | RParen
+                                | RBracket
+                                | RBrace
+                                | Question
+                                | Int(_)
+                                | Ret
+                                | Format(_)
+                                | Str(_)
+                        )
                     ),
                 true,
             ),

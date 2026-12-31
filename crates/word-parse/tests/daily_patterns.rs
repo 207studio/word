@@ -1,9 +1,135 @@
-use word_ast::{ExprKind, SourceSnapshot, StmtKind};
+use word_ast::{Expr, ExprKind, SourceSnapshot, StmtKind, PATTERN_GUARD};
 use word_parse::lexer::{tokenize, TokenKind};
 use word_parse::Parser;
 
 fn parser(text: &str) -> Parser {
     Parser::from_snapshot(&SourceSnapshot::new(3, text)).unwrap()
+}
+
+#[test]
+fn payload_literals_and_nested_guards_survive_parsing() {
+    let expr = parser(
+        "match r {
+            .Ok(56) => 1, .Ok(-1) => 2, .Ok(_) => 3,
+            .Err(.BadChar(i)) if i > 0 => i,
+            Result::Err(ErrKind::BadChar(_)) => 4, .Err(.Overflow) => 5
+        }",
+    )
+    .parse_complete_expr()
+    .unwrap();
+    let ExprKind::MatchExpr { arms, .. } = expr.kind else {
+        panic!()
+    };
+    fn payload(pattern: &Expr) -> &Expr {
+        let ExprKind::EnumVariant {
+            payload: Some(p), ..
+        } = &pattern.kind
+        else {
+            panic!()
+        };
+        p
+    }
+    let arg = |index: usize| payload(arms[index].pattern.as_ref().unwrap());
+    assert_eq!(arg(0).pattern_integer(), Some(56));
+    assert_eq!(arg(1).pattern_integer(), Some(-1));
+    assert!(matches!(&arg(2).kind, ExprKind::Var(n) if n == "_"));
+    assert!(matches!(&payload(arg(3)).kind, ExprKind::Var(n) if n == "i"));
+    assert!(matches!(&arms[3].body[0].kind, StmtKind::Let { name, .. } if name == PATTERN_GUARD));
+    assert!(
+        matches!(&arg(4).kind, ExprKind::EnumVariant { enum_name, variant, .. }
+        if enum_name == "ErrKind" && variant == "BadChar")
+    );
+    assert!(arg(4).pattern_bindings().is_empty());
+    assert!(
+        matches!(&arg(5).kind, ExprKind::EnumVariant { variant, payload: None, .. }
+        if variant == "Overflow")
+    );
+}
+
+const PAYLOAD_TYPES: &str = "
+    enum Result<T, E> { Ok(T), Err(E) }
+    enum Option<T> { Some(T), None }
+";
+
+#[test]
+fn guarded_enum_fallback_keeps_payload_patterns_until_surface_resolution() {
+    for (pattern, guard, names) in [
+        (".Some(v)", "v.len() > 2", &["v"][..]),
+        (".Err(b)", "box_gt10(b)", &["b"]),
+        (".Ok(s)", "s.len() > 3", &["s"]),
+        (".Pair((a, b))", "a.len() > b.len()", &["a", "b"]),
+    ] {
+        let source =
+            format!("match next() {{ {pattern} if {guard} => 1, other => use_it(other) }}");
+        let parsed = parser(&source).parse_complete_expr().unwrap();
+        let ExprKind::MatchExpr { arms, .. } = &parsed.kind else {
+            panic!()
+        };
+        let StmtKind::Let { name, value, .. } = &arms[0].body[0].kind else {
+            panic!()
+        };
+        assert_eq!(value.to_source(), "next()");
+        let StmtKind::Expr(Expr {
+            kind: ExprKind::MatchExpr { scrutinee, arms },
+            ..
+        }) = &arms[0].body[1].kind
+        else {
+            panic!()
+        };
+        assert_eq!(scrutinee.to_source(), *name);
+        let bindings = arms[0].pattern.as_ref().unwrap().pattern_bindings();
+        assert!(bindings.iter().map(|(n, _)| *n).eq(names.iter().copied()));
+        assert!(
+            matches!(&arms[0].body[0].kind, StmtKind::Let { name, .. } if name == PATTERN_GUARD)
+        );
+        assert!(
+            matches!(&arms[1].body[0].kind, StmtKind::Let { name: n, value, .. }
+            if n == "other" && value.to_source() == *name)
+        );
+    }
+}
+
+#[test]
+fn guarded_whole_enum_binding_does_not_complete_coverage() {
+    let source = "enum E { A(i64), B }
+        fn f(own e: E, ok: bool) {
+            match e { E::A(v) if v > 0 => {} other if ok => {} }
+        }";
+    let error = parser(source).parse_program().unwrap_err();
+    assert!(error.contains("E_NON_EXHAUSTIVE_MATCH"), "{error}");
+    assert!(!error.contains("word_local_subject_"), "{error}");
+}
+
+#[test]
+fn statements_and_values_share_payload_pattern_compilation() {
+    let src = include_str!("payload_patterns.word").replace("use std_core::*;", PAYLOAD_TYPES);
+    let program = parser(&src).parse_program().unwrap();
+    assert!(!word_surface::program_has_control_exprs(&program));
+}
+
+#[test]
+fn payload_errors_report_coverage_and_type_without_temporaries() {
+    for (arms, code) in [
+        (
+            ".Ok(_) => 0, .Err(.BadChar(i)) => i",
+            "E_NON_EXHAUSTIVE_MATCH: missing match case '.Overflow'",
+        ),
+        (
+            ".Ok(_) => 0, .Err(.BadChar(i)) if i > 0 => i, .Err(.Overflow) => 1",
+            "E_NON_EXHAUSTIVE_MATCH",
+        ),
+        (".Ok(56) => 0, .Err(_) => 1", "E_NON_EXHAUSTIVE_MATCH"),
+        (".Ok(56) => 0, .Ok(56) => 1, _ => 2", "E_DUPLICATE_PATTERN"),
+        (".Ok(true) => 0, _ => 1", "E_TYPE_MISMATCH"),
+        (".Err(.BadChar(false)) => 0, _ => 1", "E_TYPE_MISMATCH"),
+    ] {
+        let src = format!(
+            "{PAYLOAD_TYPES} enum ErrKind {{ BadChar(i64), Overflow }}
+             fn f(r: Result<i64, ErrKind>) -> i64 {{ ret match r {{ {arms} }}; }}"
+        );
+        let error = parser(&src).parse_program().unwrap_err();
+        assert!(error.contains(code) && !error.contains("__"), "{error}");
+    }
 }
 
 #[test]

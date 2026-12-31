@@ -1120,22 +1120,18 @@ fn check_single<T>(
 
 fn qualify_locked_hints(diagnostics: &mut [word_verify::Diagnostic]) {
     for diagnostic in diagnostics {
+        diagnostic
+            .edits
+            .retain(|edit| !edit.replacement.trim_start().starts_with("req "));
         for hint in diagnostic
             .fix_hint
             .iter_mut()
             .chain([&mut diagnostic.repair_hint])
         {
             let lower = hint.to_ascii_lowercase();
-            if [
-                "add precondition",
-                "add missing precondition",
-                "add range precondition",
-                "add `req",
-                "add a `req",
-                "add req",
-            ]
-            .iter()
-            .any(|s| lower.contains(s))
+            if ["precondition", "`req ", "add `req", "add a `req", "add req"]
+                .iter()
+                .any(|s| lower.contains(s))
             {
                 *hint = "under --spec-lock, preserve baseline preconditions and repair the implementation or loop invariant instead".into();
             }

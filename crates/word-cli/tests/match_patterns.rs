@@ -465,7 +465,7 @@ fn invalid_and_unreachable_rich_patterns_are_rejected() {
             "E_NON_EXHAUSTIVE_MATCH",
         ),
         (".C(.A(_)) => 1, .C(.A(5..7)) => 2, _ => 3", "unreachable"),
-        (".C(.A(7)) => 1, _ => 3", "E_TYPE_MISMATCH"),
+        (".C(.A(true)) => 1, _ => 3", "E_TYPE_MISMATCH"),
         (".C(.B(x)) => 1, _ => 3", "E_TYPE_MISMATCH"),
         (".C(.Missing) => 1, _ => 3", "E_UNKNOWN_VARIANT"),
         (

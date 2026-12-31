@@ -281,6 +281,16 @@ impl<'a> UnitCx<'_, 'a> {
                 );
                 ExprInfo::none()
             }
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } if f.is_proof() => self
+                .proof_if(f, st, cond, [then_body, else_body])
+                .unwrap_or_else(|| {
+                    self.push_undecidable(f, expr);
+                    ExprInfo::none()
+                }),
             ExprKind::Try(_) | ExprKind::IfExpr { .. } | ExprKind::MatchExpr { .. } => {
                 self.emit_fn_diag(
                     f,
@@ -293,6 +303,61 @@ impl<'a> UnitCx<'_, 'a> {
                 ExprInfo::none()
             }
         }
+    }
+
+    #[inline(never)]
+    fn proof_if(
+        &mut self,
+        f: &FnDecl,
+        st: &mut VerifyState,
+        cond: &Expr,
+        branches: [&[Stmt]; 2],
+    ) -> Option<ExprInfo> {
+        let typed = self.facts.expr?;
+        let [left, right] = crate::proof_match::if_values(typed)?;
+        let ty = typed.ty.to_ast_in(&self.view.program.defs, &f.crate_name);
+        let (yes, no) = self.with_child(0, |cx| cx.eval_condition(f, cond, st))?;
+        let mut paths = Vec::new();
+        let mut branch = |body: &[Stmt], node, guard: &Formula| {
+            let [Stmt {
+                kind: StmtKind::Expr(value),
+                ..
+            }] = body
+            else {
+                return None;
+            };
+            let mut arm = st.clone();
+            arm.assume_guard(guard.clone());
+            let start = arm.path_conds.len();
+            let info = self.with_expr(Some(node), |cx| cx.verify_value(f, value, &ty, &mut arm));
+            self.check_flow(f, &mut arm, &ty, &info, value, &value.span);
+            st.ssa_counter = arm.ssa_counter;
+            st.proven_obligations = arm.proven_obligations;
+            st.eliminated_bounds_checks = arm.eliminated_bounds_checks;
+            st.eliminated_div_checks = arm.eliminated_div_checks;
+            if arm.path_conds.len() > start {
+                let facts = arm.path_conds.iter().skip(start).cloned().collect();
+                paths.push(Formula::Or(vec![
+                    Formula::negation(guard.clone()),
+                    Formula::And(facts),
+                ]));
+            }
+            let value = info.lin?;
+            Some(if ty == Type::Bool {
+                self.choose_value(
+                    arm.bool_meaning(&value).0,
+                    LinExpr::constant(1),
+                    LinExpr::constant(0),
+                )
+            } else {
+                value
+            })
+        };
+        let a = branch(branches[0], left, &yes);
+        let b = branch(branches[1], right, &no);
+        st.path_conds.extend(paths);
+        let value = self.choose_value(yes, a?, b?);
+        Some(ExprInfo::with_lin(value, ty))
     }
 
     #[inline(never)]
@@ -960,10 +1025,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if let (Some(idx_e), Some(slen)) = (idx_info.lin, arr_info.slice_len.clone()) {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
-                        Formula::lt(idx_e, slen),
+                        Formula::lt(idx_e.clone(), slen),
                     ]);
-                    if self.check_executable(
-                        crate::hir_view::CheckAt::Index,
+                    if self.check_with_fallback(
                         f,
                         st,
                         &bounds_goal,
@@ -978,6 +1042,8 @@ impl<'a> UnitCx<'_, 'a> {
                                 format!("guard `if {0} >= 0 && {0} < {1}.len`", idx_expr.to_source(), arr_expr.to_source())
                             },
                         },
+                        Some(crate::hir_view::CheckAt::Index),
+                        Some(crate::smt_bridge::WitnessBinding::Operand(&idx_expr.to_source(), &idx_e)),
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }

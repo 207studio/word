@@ -2116,9 +2116,10 @@ mod tests {
             other => panic!("expected ret Match, got {:?}", other),
         }
 
-        // Invalid pattern payload (non-ident) should fail to parse
+        parse("enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(123) => ret 1, _ => ret 0 } }")
+            .unwrap();
         assert!(parse(
-            "enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(123) => ret 1, _ => ret 0 } }"
+            "enum E { A(i64) } fn f(e: E) -> i64 { match e { E::A(1 + 2) => ret 1, _ => ret 0 } }"
         )
         .is_err());
     }

@@ -405,11 +405,11 @@ impl Parser {
         }
         self.expect(TokenKind::RBrace)?;
         let Some(name) = subject else {
-            return self.lower_cases(scrutinee, cases, value);
+            return self.lower_cases(scrutinee, cases, value, false);
         };
         let span = scrutinee.span;
         let mut local = patterns::var(name.clone(), span);
-        let mut arms = self.lower_cases(&mut local, cases, value)?;
+        let mut arms = self.lower_cases(&mut local, cases, value, true)?;
         let body = if arms.len() == 1 && arms[0].pattern.is_none() {
             arms.pop().unwrap().body
         } else {
@@ -454,8 +454,17 @@ impl Parser {
         scrutinee: &mut Expr,
         mut cases: Vec<Case>,
         value: bool,
+        binds_subject: bool,
     ) -> Result<Vec<MatchArm>, String> {
-        if cases.iter().any(|c| c.arm.needs_pattern_compilation()) {
+        let guarded_subject = binds_subject && cases.iter().any(|c| c.guard.is_some());
+        if cases.iter().any(|c| {
+            c.arm.needs_pattern_compilation()
+                || guarded_subject
+                    && matches!(
+                        c.arm.pattern.as_ref().map(|p| &p.kind),
+                        Some(ExprKind::EnumVariant { .. })
+                    )
+        }) {
             return Ok(cases
                 .into_iter()
                 .map(|mut case| {

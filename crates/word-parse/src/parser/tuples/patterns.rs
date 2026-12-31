@@ -177,10 +177,14 @@ impl Parser {
                 let argument = self.pattern_list(true)?;
                 if !matches!(
                     argument.kind,
-                    ExprKind::Var(_) | ExprKind::EnumVariant { .. } | ExprKind::StructLit { .. }
-                ) && argument.range_spec().is_none()
+                    ExprKind::Var(_)
+                        | ExprKind::Bool(_)
+                        | ExprKind::EnumVariant { .. }
+                        | ExprKind::StructLit { .. }
+                ) && argument.pattern_integer().is_none()
+                    && argument.range_spec().is_none()
                 {
-                    return Err(self.pattern_error(argument.span, "E_TYPE_MISMATCH: expected a payload binding, range or destructuring pattern"));
+                    return Err(self.pattern_error(argument.span, "E_TYPE_MISMATCH: expected a payload binding, literal, range or destructuring pattern"));
                 }
                 *payload = Some(Box::new(argument));
             }

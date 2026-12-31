@@ -255,7 +255,14 @@ impl Review {
         }
     }
 
-    fn single(outcome: Result<single::Checked, single::Failure>) -> Self {
+    fn verification_issues(mut diagnostics: Vec<Diagnostic>, locked: bool) -> Self {
+        if locked {
+            crate::qualify_locked_hints(&mut diagnostics);
+        }
+        Self::rejected(diagnostics)
+    }
+
+    fn single(outcome: Result<single::Checked, single::Failure>, locked: bool) -> Self {
         match outcome {
             Ok(checked) => Self {
                 trust: checked.trust,
@@ -270,7 +277,7 @@ impl Review {
             }) => Self {
                 trust: *trust,
                 unverified,
-                ..Self::rejected(diagnostics)
+                ..Self::verification_issues(diagnostics, locked)
             },
             Err(single::Failure::Load(e)) => Self::load(e),
         }
@@ -363,6 +370,7 @@ fn workspace(
     snapshot: &Snapshot,
     ws: ResolvedWorkspace,
     text: &str,
+    locked: bool,
 ) -> io::Result<Review> {
     let paths = snapshot.sources_for(&ws.source_map, text)?;
     let order = match ws.graph.filter_for_target(req.target) {
@@ -396,12 +404,13 @@ fn workspace(
     let mut review = if summary.is_ok() {
         Review::default()
     } else {
-        Review::rejected(
+        Review::verification_issues(
             summary
                 .results
                 .into_iter()
                 .flat_map(|r| r.diagnostics)
                 .collect(),
+            locked,
         )
     };
     review.trust = match snapshot.std_root.as_deref() {
@@ -435,7 +444,7 @@ pub fn verify(
                 }
             }
             Err(e) => {
-                let review = verify_source(req, snapshot, text)?;
+                let review = verify_source(req, snapshot, text, lock.is_some())?;
                 if review.parsed() {
                     return Err(invalid(e));
                 }
@@ -449,15 +458,20 @@ pub fn verify(
             return Ok(Review::rejected(issues));
         }
     }
-    verify_source(req, snapshot, text)
+    verify_source(req, snapshot, text, lock.is_some())
 }
 
-fn verify_source(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::Result<Review> {
+pub(super) fn verify_source(
+    req: &single::Request,
+    snapshot: &Snapshot,
+    text: &str,
+    locked: bool,
+) -> io::Result<Review> {
     if let Some(root) = &snapshot.root {
         return match load::workspace_graph(root, req.target, snapshot.std_root.as_deref()).and_then(
             |graph| ResolvedWorkspace::from_graph_with_source(graph, Path::new(req.file), text),
         ) {
-            Ok(ws) => workspace(req, snapshot, ws, text),
+            Ok(ws) => workspace(req, snapshot, ws, text, locked),
             Err(error) => Ok(Review::package(error)),
         };
     }
@@ -474,7 +488,10 @@ fn verify_source(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::
                 );
                 (
                     shape,
-                    Review::single(single::check_std(req, loaded, start.elapsed().as_micros())),
+                    Review::single(
+                        single::check_std(req, loaded, start.elapsed().as_micros()),
+                        locked,
+                    ),
                 )
             }
             Ok(None) => {
@@ -486,7 +503,7 @@ fn verify_source(req: &single::Request, snapshot: &Snapshot, text: &str) -> io::
                 let shape = Semantics::of(&program, paths, &snapshot.entry);
                 (
                     shape,
-                    Review::single(single::check_plain(req, program, map, start)),
+                    Review::single(single::check_plain(req, program, map, start), locked),
                 )
             }
         };

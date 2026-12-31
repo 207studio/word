@@ -43,6 +43,7 @@ struct Callback {
     sig: CallableBound,
     env: Environment,
     effects: Effects,
+    planned_effects: Vec<String>,
     parameter: Option<Parameter>,
 }
 
@@ -95,6 +96,7 @@ struct Check<'s, 'a> {
     breaks: Vec<Flow>,
     continues: Vec<Flow>,
     nesting: usize,
+    defer_effects: bool,
     receivers: BTreeMap<usize, CallableKind>,
     snapshots: Vec<(&'a ClosureExpr, lengths::Snapshot)>,
 }
@@ -120,7 +122,7 @@ pub fn checked_closure_plan_with_options(
     options: &crate::ProofOptions,
 ) -> Result<word_hir::Elaboration, String> {
     let mut issues = Vec::new();
-    let plan = collect_closure_plan(program, policy, options, &mut issues);
+    let plan = collect(program, policy, options, &mut issues, false);
     issues.into_iter().next().map_or(Ok(plan), Err)
 }
 
@@ -129,6 +131,16 @@ pub fn collect_closure_plan(
     policy: &word_cap::CrateCapPolicy,
     options: &crate::ProofOptions,
     issues: &mut Vec<String>,
+) -> word_hir::Elaboration {
+    collect(program, policy, options, issues, true)
+}
+
+fn collect(
+    program: &Program,
+    policy: &word_cap::CrateCapPolicy,
+    options: &crate::ProofOptions,
+    issues: &mut Vec<String>,
+    diagnosing_mono: bool,
 ) -> word_hir::Elaboration {
     for c in &program.consts {
         if let Some(span) = flow::closure_site(&[], Some(&c.value)) {
@@ -214,6 +226,7 @@ pub fn collect_closure_plan(
             breaks: Vec::new(),
             continues: Vec::new(),
             nesting: 0,
+            defer_effects: diagnosing_mono && f.type_params.is_empty(),
             receivers: BTreeMap::new(),
         };
         if let Err(issue) = check.function() {
@@ -250,6 +263,7 @@ impl Check<'_, '_> {
                     sig: sig.clone(),
                     env: Environment::default(),
                     effects: sig.allowed_effects.iter().cloned().collect(),
+                    planned_effects: Vec::new(),
                     parameter: Some((fn_canonical_key(f), i)),
                 });
             }
@@ -497,6 +511,7 @@ impl Check<'_, '_> {
             sig,
             env,
             effects,
+            planned_effects: plan.effects.clone(),
             parameter: None,
         })
     }
@@ -631,6 +646,15 @@ impl Check<'_, '_> {
             .as_mut()
             .ok_or_else(|| escape(arg.span))?;
         contracts::compatible(&cb.sig, expected, cb.parameter.is_none(), arg.span)?;
+        if self.defer_effects
+            && cb
+                .planned_effects
+                .iter()
+                .any(|e| !expected.permits_effect(e))
+        {
+            self.reserve(state, index, expected.kind, arg.span)?;
+            return Ok(index);
+        }
         contracts::admit(&expected.allowed_effects, &cb.effects, arg.span)?;
         if cb.env.needs_consumption() {
             if expected.kind != CallableKind::FnOnce {

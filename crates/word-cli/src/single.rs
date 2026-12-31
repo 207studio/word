@@ -262,7 +262,8 @@ fn check_std_input(
         .with_crate(dep)
         .into());
     }
-    let cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
+    let mut cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
+    dependencies::limit_seeded_dependencies(&mut ws, &closure, &mut cache);
     let proof = dependencies::with_libraries(&ws, &closure, req.target, &cache, &req.proof);
     let scheduler = Scheduler::new(req.jobs).with_proof(&proof);
     let artifact = match req.artifact {

@@ -340,10 +340,23 @@ impl<'a> UnitCx<'_, 'a> {
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<LinExpr> {
+        self.typed_match_value(e, st, subst, &Type::Infer)
+    }
+
+    pub(crate) fn typed_match_value(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        ty: &Type,
+    ) -> Option<LinExpr> {
         let mut cases = self.match_cases(e, st, subst, |body, inner, scoped| {
+            if matches!(body.kind, ExprKind::MatchExpr { .. }) {
+                return self.typed_match_value(body, inner, scoped, ty);
+            }
             let value = self.contract_measure_on(body, inner, scoped)?;
             self.checked_proof_arguments(body, inner, scoped)?;
-            Some(value)
+            (*ty == Type::Infer || self.in_type_range(inner, &value, ty)).then_some(value)
         })?;
         let (_, last) = cases.pop()?;
         Some(cases.into_iter().rev().fold(last, |other, (guard, value)| {

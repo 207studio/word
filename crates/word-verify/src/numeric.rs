@@ -573,7 +573,11 @@ impl<'a> UnitCx<'_, 'a> {
             );
             return None;
         };
-        if e.as_const().is_some_and(|c| c >= lo && c <= hi) {
+        if e.as_const().is_some_and(|c| c >= lo && c <= hi)
+            || !st.slice_len_keys.is_empty()
+                && crate::interval::extract_lin_bounds(&st.path_conds, &e)
+                    .is_some_and(|(min, max)| lo <= min && max <= hi)
+        {
             st.proven_obligations += 1;
             return Some(e);
         }

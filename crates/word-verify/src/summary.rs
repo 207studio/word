@@ -106,17 +106,7 @@ pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
     };
     let mut arms = arms.clone();
     for arm in &mut arms {
-        let [stmt] = arm.body.as_mut_slice() else {
-            return None;
-        };
-        if arm.inout {
-            return None;
-        }
-        match (&stmt.kind, prefix.is_empty()) {
-            (StmtKind::Return(e), true) => stmt.kind = StmtKind::Expr(e.clone()),
-            (StmtKind::Expr(_), false) => {}
-            _ => return None,
-        }
+        fold_value_arm(arm, prefix.is_empty())?;
     }
     Some(Cow::Owned(Expr {
         kind: ExprKind::MatchExpr {
@@ -127,7 +117,62 @@ pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
     }))
 }
 
-fn fixed_range(refinement: Option<&Expr>) -> Option<(i128, i128)> {
+fn fold_value_arm(arm: &mut MatchArm, returns: bool) -> Option<()> {
+    if arm.inout {
+        return None;
+    }
+    let mut stmts = std::mem::take(&mut arm.body);
+    let tail = stmts.pop()?;
+    let mut value = match (tail.kind, returns) {
+        (StmtKind::Return(e), true) | (StmtKind::Expr(e), false) => e,
+        _ => return None,
+    };
+    while let Some(stmt) = stmts.pop() {
+        match stmt.kind {
+            StmtKind::LetMatch {
+                name,
+                ownership: Ownership::Copy,
+                refinement: None,
+                scrutinee,
+                mut arms,
+                ..
+            } if stmt.span == value.span
+                && matches!(&value.kind, ExprKind::Var(v) if v == &name) =>
+            {
+                for branch in &mut arms {
+                    fold_value_arm(branch, false)?;
+                }
+                value.kind = ExprKind::MatchExpr {
+                    scrutinee: Box::new(scrutinee),
+                    arms,
+                };
+            }
+            StmtKind::Let {
+                name,
+                ty: Type::Infer,
+                ownership: Ownership::Copy | Ownership::View,
+                refinement: None,
+                value:
+                    Expr {
+                        kind: ExprKind::Var(source),
+                        ..
+                    },
+            } if name.starts_with("__pattern_subject_")
+                || source.starts_with("__pattern_payload_") =>
+            {
+                crate::shadow::resolve_alias(&mut value, name, source);
+            }
+            _ => return None,
+        }
+    }
+    arm.body.push(Stmt {
+        kind: StmtKind::Expr(value),
+        span: tail.span,
+    });
+    Some(())
+}
+
+pub(crate) fn fixed_range(refinement: Option<&Expr>) -> Option<(i128, i128)> {
     let range = refinement?.range_spec()?;
     let lo = range.lower.pattern_integer()?;
     let hi = range

@@ -173,13 +173,13 @@ fn test_version_and_unknown_flag_fail_closed_exit_2() {
             .output()
             .expect("run version");
         assert_eq!(ver.status.code(), Some(0));
-        assert_eq!(ver.stdout, b"wordc 3.10.0 (WORD v3.10.0)\n");
+        assert_eq!(ver.stdout, b"wordc 3.11.0 (WORD v3.11.0)\n");
         assert!(ver.stderr.is_empty());
     }
     let help = Command::new(wordc_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stderr).unwrap();
-    assert!(help.contains("WORD v3.10.0 Workspace Commands"));
+    assert!(help.contains("WORD v3.11.0 Workspace Commands"));
     assert!(help.contains("--spec-lock=<baseline.word>"));
     assert!(help.contains("--link-lib=<name>"));
     assert!(help.contains("--link-search=<dir>"));
@@ -697,17 +697,23 @@ pub fn unused_dead_helper(z: i64) -> i64
 "#,
     );
 
-    let ok_merge = Command::new(wordc_bin())
-        .args([
-            "ws",
-            "parallel-merge",
-            base.to_str().unwrap(),
-            agent_a.to_str().unwrap(),
-            agent_b.to_str().unwrap(),
-            "-o",
-            merged.to_str().unwrap(),
-            "--format=agent",
-        ])
+    let mut merge = Command::new(wordc_bin());
+    merge.args([
+        "ws",
+        "parallel-merge",
+        base.to_str().unwrap(),
+        agent_a.to_str().unwrap(),
+        agent_b.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+        "--format=agent",
+    ]);
+    let denied = merge.output().unwrap();
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&denied.stdout).contains("E_SPEC_WEAKENED"));
+    assert!(!merged.exists());
+    let ok_merge = merge
+        .arg("--allow-contract-weakening")
         .output()
         .expect("run ws parallel-merge");
     assert_eq!(
@@ -718,6 +724,10 @@ pub fn unused_dead_helper(z: i64) -> i64
         String::from_utf8_lossy(&ok_merge.stderr)
     );
     let ok_out = String::from_utf8_lossy(&ok_merge.stdout);
+    assert!(
+        ok_out.contains("agent_b:math-lib:unused_dead_helper"),
+        "{ok_out}"
+    );
     assert!(
         ok_out.contains("\"status\": \"merged_and_proven\""),
         "got: {}",
@@ -1338,6 +1348,7 @@ pub fn f2(y: i64) -> i64
         .args([&base, &agent_a, &agent_b])
         .arg("-o")
         .arg(&linux_out)
+        .arg("--allow-contract-weakening")
         .output()
         .unwrap();
     assert!(linux.status.success(), "{linux:?}");
@@ -1389,6 +1400,7 @@ pub fn f2(y: i64) -> i64
             agent_b.to_str().unwrap(),
             "-o",
             merged_ok.to_str().unwrap(),
+            "--allow-contract-weakening",
             "--format=agent",
         ])
         .output()

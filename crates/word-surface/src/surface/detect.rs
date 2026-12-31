@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use word_ast::ast::*;
 
-use super::{expr_has_control, Expansions};
+use super::{expr_has_control, patterns::needs_pattern_compilation, Expansions};
 
 pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match &s.kind {
@@ -22,7 +22,7 @@ pub(super) fn stmts_have_control(stmts: &[Stmt]) -> bool {
         | StmtKind::Match { scrutinee, arms } => {
             expr_has_control(scrutinee)
                 || arms.iter().any(|a| {
-                    a.needs_pattern_compilation()
+                    needs_pattern_compilation(a)
                         || a.pattern.as_ref().is_some_and(expr_has_control)
                         || stmts_have_control(&a.body)
                 })
@@ -268,7 +268,7 @@ impl Sites {
 
     fn arms(&mut self, arms: &[MatchArm], ctx: Context<'_>) -> Result<(), String> {
         for arm in arms {
-            self.needs_surface |= arm.needs_pattern_compilation();
+            self.needs_surface |= needs_pattern_compilation(arm);
             if let Some(pattern) = &arm.pattern {
                 self.expr(pattern, ctx)?;
             }

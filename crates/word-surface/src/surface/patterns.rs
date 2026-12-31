@@ -11,6 +11,10 @@ struct Place {
 }
 
 impl Place {
+    fn is_match_subject(&self) -> bool {
+        self.fields.is_empty() && self.root.starts_with("word_local_subject_")
+    }
+
     fn beneath(&self, base: &Self) -> bool {
         self.root == base.root
             && self.fields.len() > base.fields.len()
@@ -251,7 +255,7 @@ impl SurfaceResolver {
         value: bool,
     ) -> Result<Option<Type>, String> {
         let ty = self.infer_expr_ty(subject, env);
-        if !arms.iter().any(MatchArm::needs_pattern_compilation) {
+        if !arms.iter().any(needs_pattern_compilation) {
             return Ok(ty);
         }
         let span = subject.span;
@@ -294,9 +298,6 @@ impl SurfaceResolver {
                 rewind: Vec::new(),
             };
             let at = arm.pattern.as_ref().map_or(span, |p| p.span);
-            if let Some(pat) = arm.pattern.take() {
-                compiler.check(&mut row, place.clone(), &ty, pat, false)?;
-            }
             let guard = if pattern_guard(&arm).is_some() {
                 let StmtKind::Let { value, .. } = arm.body.remove(0).kind else {
                     unreachable!()
@@ -305,6 +306,11 @@ impl SurfaceResolver {
             } else {
                 None
             };
+            if let Some(pat) = arm.pattern.take() {
+                compiler.check(&mut row, place.clone(), &ty, pat, false)?;
+            } else if let Some(binding) = take_subject_binding(&mut arm, &place) {
+                compiler.check(&mut row, place.clone(), &ty, binding, true)?;
+            }
             compiler.cases.push(Case {
                 span: at,
                 group,
@@ -709,8 +715,13 @@ impl Compiler<'_> {
             captures
                 .iter()
                 .map(|c| {
+                    let name = if guard && c.place.is_match_subject() {
+                        &c.place.root
+                    } else {
+                        &c.name
+                    };
                     local(
-                        c.name.clone(),
+                        name.clone(),
                         c.place.expr(c.span),
                         if guard { Ownership::View } else { c.ownership },
                     )
@@ -788,7 +799,8 @@ impl Compiler<'_> {
                 .iter()
                 .any(|row| row.retry.is_some() || row.needs_whole(place));
         let saved = restore.then(|| self.checkpoint(rows, place)).flatten();
-        if restore {
+        let uncovered = tags.len() < count && rows.iter().all(|row| row.tests.contains_key(place));
+        if restore || uncovered {
             if let Some((
                 Expr {
                     kind:
@@ -806,6 +818,19 @@ impl Compiler<'_> {
                     .types
                     .lookup_enum(&enum_name)
                     .ok_or_else(|| mismatch(span, "unknown enum type"))?;
+                if uncovered {
+                    if let Some(missing) =
+                        decl.variants.iter().find(|v| !tags.contains_key(&v.name))
+                    {
+                        return Err(diagnostic(
+                            span,
+                            &format!(
+                                "E_NON_EXHAUSTIVE_MATCH: missing match case '.{}'",
+                                missing.name
+                            ),
+                        ));
+                    }
+                }
                 for variant in &decl.variants {
                     let (_, binding) = tags.entry(variant.name.clone()).or_insert_with(|| {
                         (
@@ -881,6 +906,36 @@ impl Compiler<'_> {
         domain: (i128, i128),
         depth: usize,
     ) -> Result<Vec<Stmt>, String> {
+        if place.depth > 0 {
+            let literals: Option<BTreeMap<_, _>> = rows
+                .iter()
+                .filter_map(|row| row.tests.get(place))
+                .map(|test| match test {
+                    Test::Interval {
+                        low, high, span, ..
+                    } if low == high => Some((*low, *span)),
+                    _ => None,
+                })
+                .collect();
+            let domain_size = domain.1 - domain.0 + 1;
+            if let Some(literals) = literals.filter(|l| (l.len() as i128) < domain_size) {
+                let mut arms = Vec::with_capacity(literals.len() + 1);
+                for (n, span) in literals {
+                    let group = specialize(
+                        rows,
+                        place,
+                        |test| matches!(test, Test::Interval { low, .. } if *low == n),
+                    );
+                    arms.push(MatchArm {
+                        pattern: Some(integer(n, span)),
+                        ..fallback(self.compile(group, depth + 1)?, false)
+                    });
+                }
+                let others = specialize(rows, place, |_| false);
+                arms.push(fallback(self.compile(others, depth + 1)?, false));
+                return Ok(switch(place.expr(self.span), arms, self.value));
+            }
+        }
         let mut cuts = BTreeSet::from([domain.0, domain.1 + 1]);
         let mut span = self.span;
         for row in rows {
@@ -918,18 +973,21 @@ impl Compiler<'_> {
         let mid = cuts.len() / 2;
         let left = self.split(rows, place, &cuts[..=mid], span, depth + 1)?;
         let right = self.split(rows, place, &cuts[mid..], span, depth + 1)?;
-        let n = cuts[mid];
-        let kind = i64::try_from(n).map_or(ExprKind::SpecInt(BoundLit(n)), ExprKind::Int);
         let cond = Expr {
             span,
             kind: ExprKind::BinOp(
                 BinOp::Lt,
                 Box::new(place.expr(span)),
-                Box::new(Expr { span, kind }),
+                Box::new(integer(cuts[mid], span)),
             ),
         };
         Ok(switch(cond, bool_if_arms(left, right, span), self.value))
     }
+}
+
+fn integer(n: i128, span: Span) -> Expr {
+    let kind = i64::try_from(n).map_or(ExprKind::SpecInt(BoundLit(n)), ExprKind::Int);
+    Expr { span, kind }
 }
 
 fn args_match(ty: &Type, args: &[Type]) -> bool {
@@ -950,6 +1008,35 @@ fn specialize(rows: &[Row], place: &Place, accept: impl Fn(&Test) -> bool) -> Ve
             row
         })
         .collect()
+}
+
+fn take_subject_binding(arm: &mut MatchArm, place: &Place) -> Option<Expr> {
+    let StmtKind::Let {
+        name,
+        ty: Type::Infer,
+        refinement: None,
+        value: Expr {
+            kind: ExprKind::Var(source),
+            span,
+        },
+        ..
+    } = &arm.body.first()?.kind
+    else {
+        return None;
+    };
+    if !place.is_match_subject() || source != &place.root || *span != arm.body[0].span {
+        return None;
+    }
+    let binding = Expr {
+        kind: ExprKind::Var(name.clone()),
+        span: *span,
+    };
+    arm.body.remove(0);
+    Some(binding)
+}
+
+pub(super) fn needs_pattern_compilation(arm: &MatchArm) -> bool {
+    arm.needs_pattern_compilation() || pattern_guard(arm).is_some()
 }
 
 fn pattern_guard(arm: &MatchArm) -> Option<&Expr> {

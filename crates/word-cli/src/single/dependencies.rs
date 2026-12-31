@@ -271,6 +271,60 @@ fn bundle_key(target: &str, name: &str) -> String {
     )
 }
 
+pub(crate) fn limit_seeded_dependencies(
+    ws: &mut ResolvedWorkspace,
+    selected: &[String],
+    layers: &mut ProofLayers,
+) {
+    let seeded: BTreeSet<_> = selected
+        .iter()
+        .filter(|name| {
+            layers
+                .fallback(name)
+                .is_some_and(|source| seeded(ws, name, &ws.graph.target, source).is_some())
+        })
+        .collect();
+    if seeded.is_empty() {
+        return;
+    }
+    for name in selected {
+        if layers.is_library(name) {
+            continue;
+        }
+        let program = &mut ws.crates.get_mut(name).unwrap().verify_program;
+        if !program
+            .functions
+            .iter()
+            .any(|f| seeded.contains(&f.crate_name))
+        {
+            continue;
+        }
+        let mut roots = Vec::new();
+        macro_rules! keep {
+            ($($items:ident => $field:ident),*) => {
+                $(roots.extend(program.$items.iter()
+                    .filter(|item| !seeded.contains(&item.crate_name))
+                    .map(|item| item.$field.clone()));)*
+            };
+        }
+        keep!(
+            functions => name,
+            structs => name,
+            enums => name,
+            consts => name,
+            type_aliases => name,
+            resources => name,
+            ifaces => name,
+            extern_fns => name,
+            iface_impls => iface_name,
+            drops => type_name
+        );
+        let roots: Vec<_> = roots.iter().map(String::as_str).collect();
+        word_pkg::eliminate_dead_code(program, &roots);
+        layers.exclude(name);
+    }
+}
+
 pub(crate) fn with_libraries(
     ws: &ResolvedWorkspace,
     closure: &[String],

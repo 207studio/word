@@ -196,28 +196,47 @@ struct Guard<'a> {
     diagnostics: Vec<Diagnostic>,
 }
 
+pub(crate) fn weakened(file: &str, name: &str, span: Span, reason: String) -> Diagnostic {
+    let hint = format!("restore the baseline contract of `{name}`");
+    Diagnostic {
+        code: "E_SPEC_WEAKENED",
+        cause: DiagCause::Semantic,
+        crate_name: String::new(),
+        owner_crate: String::new(),
+        file: file.into(),
+        function: name.into(),
+        line: span.line,
+        col: span.col,
+        span,
+        message: format!("`{name}`: {reason}"),
+        violated_contract: Some(reason),
+        counterexample: None,
+        known: Vec::new(),
+        missing: None,
+        repair_hint: hint.clone(),
+        fix_hint: Some(hint),
+        edits: Vec::new(),
+    }
+}
+
 impl Guard<'_> {
     fn reject(&mut self, name: &str, span: Span, reason: String) {
-        let hint = format!("restore the baseline contract of `{name}`");
-        self.diagnostics.push(Diagnostic {
-            code: "E_SPEC_WEAKENED",
-            cause: DiagCause::Semantic,
-            crate_name: String::new(),
-            owner_crate: String::new(),
-            file: self.file.into(),
-            function: name.into(),
-            line: span.line,
-            col: span.col,
-            span,
-            message: format!("`{name}`: {reason}"),
-            violated_contract: Some(reason),
-            counterexample: None,
-            known: Vec::new(),
-            missing: None,
-            repair_hint: hint.clone(),
-            fix_hint: Some(hint),
-            edits: Vec::new(),
-        });
+        if let Some(issue) = self
+            .diagnostics
+            .iter_mut()
+            .find(|d| d.function == name && d.span == span)
+        {
+            if let Some(detail) = &mut issue.violated_contract {
+                if !detail.contains(&reason) {
+                    detail.push_str(", ");
+                    detail.push_str(&reason);
+                    issue.message = format!("`{name}`: {detail}");
+                }
+            }
+            return;
+        }
+        self.diagnostics
+            .push(weakened(self.file, name, span, reason));
     }
 
     fn declarations<'a, T>(
@@ -717,9 +736,28 @@ fn proves_implication(
     if opaque.paths.is_empty() {
         return verify_implication(old_prog, params, ret_ty, body, requires, &goal);
     }
-    let opaque_names: Vec<String> = opaque.paths.into_values().collect();
-    if opaque_names.len() > 3 {
+    if opaque.paths.len() > 3 || requires.is_empty() {
         return false;
+    }
+    let mut opaque_names = Vec::new();
+    for ((receiver, path), name) in opaque.paths {
+        let Some(ty) = (old_prog.resolve_field)(&old_fn.name, &receiver, &path) else {
+            opaque_names.push(name);
+            continue;
+        };
+        if !ty.is_numeric() && ty != ast::Type::Bool {
+            return false;
+        }
+        params.push(ast::Param {
+            name,
+            ty,
+            ownership: ast::Ownership::Copy,
+            refinement: None,
+            span,
+        });
+    }
+    if opaque_names.is_empty() {
+        return verify_implication(old_prog, params, ret_ty, body, requires, &goal);
     }
     let types = [
         ast::Type::I64,
@@ -838,7 +876,50 @@ fn verify_implication(
     report.diagnostics.is_empty()
 }
 
+type FieldResolver<'a> = dyn Fn(&str, &str, &[String]) -> Option<ast::Type> + 'a;
+
+fn field_type(
+    program: &ast::Program,
+    ident: &str,
+    function: &str,
+    receiver: &str,
+    path: &[String],
+) -> Option<ast::Type> {
+    use ast::Type;
+    let f = program.functions.iter().find(|f| {
+        crate::ws::demangle_local(ident, &f.name) == function
+            && (ident.is_empty() || word_pkg::normalize_crate_ident(&f.crate_name) == ident)
+    })?;
+    let mut ty = if receiver == "$spec_lock_ret" {
+        &f.ret_ty
+    } else {
+        &f.params
+            .iter()
+            .find(|p| p.name == receiver.trim_end_matches("$exit"))?
+            .ty
+    };
+    for field in path.iter().rev() {
+        let (name, args) = match ty {
+            Type::Struct(name) => (name, &[][..]),
+            Type::Generic { name, args } => (name, args.as_slice()),
+            _ => return None,
+        };
+        let item = program.structs.iter().find(|s| s.name == *name)?;
+        ty = item
+            .fields
+            .iter()
+            .find(|(n, _)| n == field)
+            .map(|(_, ty)| ty)
+            .or_else(|| item.models.iter().find(|m| m.name == *field).map(|m| &m.ty))?;
+        if let Type::TypeParam(param) = ty {
+            ty = args.get(item.type_params.iter().position(|p| p == param)?)?;
+        }
+    }
+    Some(ty.clone())
+}
+
 struct Baseline<'a> {
+    resolve_field: &'a FieldResolver<'a>,
     program: &'a ast::Program,
     helpers: BTreeMap<&'a str, &'a ast::FnDecl>,
     locks: BTreeMap<TrapNode<'a>, BodyLock<'a>>,
@@ -947,6 +1028,7 @@ impl<'a> Baseline<'a> {
         sites: &BTreeMap<String, Sites<'a>>,
         next: &TrapTargets,
         lock_asserts: bool,
+        resolve_field: &'a FieldResolver<'a>,
     ) -> Self {
         let prior = TrapTargets::new(program, sites);
         let mut roots = Sites::default();
@@ -957,7 +1039,7 @@ impl<'a> Baseline<'a> {
                 return;
             }
             let mut deps = Sites::default();
-            let trap = lock_traps.then(|| prior.projection(body, span, sites, &mut deps));
+            let trap = lock_traps.then(|| prior.projection(body, sites, &mut deps));
             let assertions = if lock_asserts {
                 prior.assertion_projections(body, span, sites, &mut deps)
             } else {
@@ -1011,6 +1093,7 @@ impl<'a> Baseline<'a> {
         }
         Self {
             program,
+            resolve_field,
             helpers: roots.reachable(program, &functions),
             locks,
         }
@@ -1331,7 +1414,6 @@ impl<'a> Sites<'a> {
                     ..
                 } => {
                     self.loops.push((stmt.span, decreases.is_some()));
-                    self.local_contracts.extend(decreases);
                     self.exprs(invariants.iter().chain(decreases));
                 }
                 StmtKind::GhostLet { value, .. } => self.expr(value),
@@ -1649,9 +1731,8 @@ enum TrapNode<'a> {
     Drop(&'a str),
 }
 
-#[derive(Default, PartialEq)]
 struct TrapProjection<'a> {
-    body: String,
+    body: Vec<Stmt>,
     implicit: BTreeSet<TrapNode<'a>>,
 }
 
@@ -1869,10 +1950,14 @@ impl<'a> TrapTargets<'a> {
     }
 
     fn passes_drop(&self, sites: &Sites<'a>, aliases: &Aliases) -> bool {
+        self.passes_mutable(sites, &aliases.trapping_drops)
+    }
+
+    fn passes_mutable(&self, sites: &Sites<'a>, names: &BTreeSet<&str>) -> bool {
         sites.arguments.iter().any(|arg| {
             sites.variables[arg.variables.clone()]
                 .iter()
-                .any(|v| aliases.trapping_drops.contains(v))
+                .any(|v| names.contains(v))
                 && self
                     .signatures_for(arg.target)
                     .is_none_or(|signatures| signatures.iter().any(|s| s.may_mutate(arg.index)))
@@ -1987,15 +2072,51 @@ impl<'a> TrapTargets<'a> {
         }
     }
 
+    fn direct_sinks(&self, expr: &'a Expr, calls: &mut Vec<&'a Expr>) -> bool {
+        use ExprKind::*;
+        match &expr.kind {
+            Call { callee, .. } if self.function(callee) || callee == "rt.trap" => {
+                calls.push(expr);
+                true
+            }
+            MethodCall { method, .. } if self.reached.contains(&TrapNode::Method(method)) => {
+                calls.push(expr);
+                true
+            }
+            BinOp(ast::BinOp::And | ast::BinOp::Or, ..) => false,
+            BinOp(_, a, b) => self.direct_sinks(a, calls) && self.direct_sinks(b, calls),
+            UnOp(_, a) | Cast(a, _) => self.direct_sinks(a, calls),
+            Call { callee, args, .. }
+                if matches!(
+                    callee.as_str(),
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                ) =>
+            {
+                args.iter().all(|arg| self.direct_sinks(arg, calls))
+            }
+            Call { callee, args, .. } => {
+                self.signatures_for(self.callee(callee))
+                    .is_some_and(|signatures| {
+                        signatures
+                            .iter()
+                            .all(|sig| sig.scalar && (0..args.len()).all(|i| !sig.may_mutate(i)))
+                    })
+                    && args.iter().all(|arg| self.direct_sinks(arg, calls))
+            }
+            _ => pure_operand(expr),
+        }
+    }
+
     fn projection(
         &self,
         body: &'a [Stmt],
-        span: Span,
         sites: &Sites<'a>,
         deps: &mut Sites<'a>,
     ) -> TrapProjection<'a> {
         let aliases = self.aliases(sites);
-        let slice = lock_slice(body, false, deps, self, &aliases, None);
+        let mut slice = lock_slice(body, false, deps, self, &aliases, None);
+        super::replay::strip_loop_proofs(&mut slice);
+        normalize_guards(&mut slice);
         let implicit = self
             .dependencies(sites)
             .filter(|node| {
@@ -2004,7 +2125,7 @@ impl<'a> TrapTargets<'a> {
             })
             .collect();
         TrapProjection {
-            body: projection_source(slice, span),
+            body: slice,
             implicit,
         }
     }
@@ -2134,6 +2255,95 @@ fn normalize_guards(body: &mut [Stmt]) {
     }
 }
 
+fn narrower_guard(old: &Expr, new: &Expr) -> bool {
+    use ast::BinOp::*;
+    use ExprKind::*;
+    if old.to_source() == new.to_source() {
+        return true;
+    }
+    if let BinOp(And, left, right) = &new.kind {
+        return (narrower_guard(old, left) && pure_guard(right))
+            || (narrower_guard(old, right) && pure_guard(left));
+    }
+    let (BinOp(op, a, b), BinOp(next, x, y)) = (&old.kind, &new.kind) else {
+        return false;
+    };
+    let integer = |expr: &Expr| match &expr.kind {
+        Int(n) => Some(*n),
+        UnOp(ast::UnOp::Neg, value) => match value.kind {
+            Int(n) => n.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let bound = |op, a: &Expr, b: &Expr| {
+        if let Some(n) = integer(a) {
+            return pure_operand(b).then(|| (op, n, b.to_source()));
+        }
+        let flipped = match op {
+            Lt => Gt,
+            Le => Ge,
+            Gt => Lt,
+            Ge => Le,
+            other => other,
+        };
+        let n = integer(b)?;
+        pure_operand(a).then(|| (flipped, n, a.to_source()))
+    };
+    let Some((op, n, variable)) = bound(*op, a, b) else {
+        return false;
+    };
+    let Some((next, m, other)) = bound(*next, x, y) else {
+        return false;
+    };
+    variable == other
+        && match (op, next) {
+            (Lt, Lt) | (Le, Lt | Le | Eq) => m >= n,
+            (Gt, Gt) | (Ge, Gt | Ge | Eq) => m <= n,
+            (Lt, Le | Eq) => m > n,
+            (Gt, Ge | Eq) => m < n,
+            _ => false,
+        }
+}
+
+fn pure_guard(expr: &Expr) -> bool {
+    use ast::BinOp::*;
+    match &expr.kind {
+        ExprKind::BinOp(And | Or | Eq | Ne | Lt | Le | Gt | Ge, a, b) => {
+            pure_guard(a) && pure_guard(b)
+        }
+        ExprKind::UnOp(ast::UnOp::Not, value) => pure_guard(value),
+        _ => pure_operand(expr),
+    }
+}
+
+fn normalize_narrower_guards(old: &[Stmt], new: &mut [Stmt]) {
+    for (a, b) in old.iter().zip(new) {
+        if let (
+            StmtKind::If {
+                cond,
+                then_body,
+                else_body,
+            },
+            StmtKind::If {
+                cond: next,
+                then_body: yes,
+                else_body: no,
+            },
+        ) = (&a.kind, &mut b.kind)
+        {
+            if matches!(then_body.as_slice(), [Stmt {kind: StmtKind::Expr(Expr {kind: ExprKind::Call {callee,..},..}),..}] if callee == "rt.trap")
+                && else_body.is_empty()
+                && narrower_guard(cond, next)
+            {
+                *next = cond.clone();
+            }
+            normalize_narrower_guards(then_body, yes);
+            normalize_narrower_guards(else_body, no);
+        }
+    }
+}
+
 fn lock_slice<'a>(
     body: &'a [Stmt],
     later: bool,
@@ -2174,11 +2384,16 @@ fn lock_slice<'a>(
         }
         let mutates = reaches && aliases.mutates(&exprs, &deps.names);
         let has_call = exprs.has_local_call || !exprs.calls.is_empty() || !exprs.methods.is_empty();
+        let affects_call = if assertion.is_some() {
+            has_call && !exprs.names.is_disjoint(&deps.names)
+        } else {
+            traps.passes_mutable(&exprs, &deps.names)
+        };
         let affects_later = mutates
             || reaches
                 && (exprs.may_exit
                     || assertion.is_some() && traps.reached_by(&exprs, aliases)
-                    || has_call && !exprs.names.is_disjoint(&deps.names));
+                    || affects_call);
         let kind = match &stmt.kind {
             _ if sink => stmt.kind.clone(),
             If {
@@ -2219,8 +2434,21 @@ fn lock_slice<'a>(
                 cond,
                 body,
                 ..
-            } if assertion.is_some() => {
-                if !reaches {
+            } => {
+                if assertion.is_none() {
+                    let mut nested = Sites::default();
+                    nested.body(test_prefix);
+                    nested.body(body);
+                    if !is_sink(&nested)
+                        && !affects_later
+                        && !(reaches
+                            && (nested.may_exit
+                                || aliases.mutates(&nested, &deps.names)
+                                || traps.passes_mutable(&nested, &deps.names)))
+                    {
+                        continue;
+                    }
+                } else if !reaches {
                     let mut nested = Sites::default();
                     nested.body(test_prefix);
                     nested.body(body);
@@ -2245,7 +2473,7 @@ fn lock_slice<'a>(
                     }
                 }
             }
-            While { .. } | LetMatch { .. } => {
+            LetMatch { .. } => {
                 let mut nested = Sites::default();
                 nested.body(std::slice::from_ref(stmt));
                 if !reaches && !is_sink(&nested) {
@@ -2264,43 +2492,61 @@ fn lock_slice<'a>(
             {
                 stmt.kind.clone()
             }
-            PlaceAssign { .. } if reaches => stmt.kind.clone(),
+            PlaceAssign { .. } if reaches && (assertion.is_some() || mutates) => stmt.kind.clone(),
             _ if affects_later => stmt.kind.clone(),
             _ => continue,
         };
         if sink || !matches!(kind, Return(_)) {
             let discarded = match &stmt.kind {
-                Return(e) | Expr(e) => Some(&e.kind),
+                Return(e) | Expr(e) => Some(e),
                 Let { name, value, .. } | Assign { name, value }
                     if !deps.names.contains(name.as_str()) =>
                 {
-                    Some(&value.kind)
+                    Some(value)
                 }
                 _ => None,
             };
-            match discarded.filter(|_| assertion.is_none() && !affects_later) {
-                Some(ExprKind::Call { callee, args, .. })
-                    if traps.function(callee) && !traps.passes_drop(&exprs, aliases) =>
-                {
-                    deps.exprs(args)
-                }
-                Some(ExprKind::MethodCall {
-                    receiver,
-                    method,
-                    args,
-                    ..
-                }) if traps.reached.contains(&TrapNode::Method(method))
-                    && !traps.passes_drop(&exprs, aliases) =>
-                {
-                    deps.expr(receiver);
-                    deps.exprs(args);
-                }
-                _ => {
-                    deps.calls.extend(exprs.calls);
-                    deps.methods.extend(exprs.methods);
-                    deps.calls.extend(exprs.values);
+            if let Some(value) = discarded.filter(|_| {
+                sink && assertion.is_none()
+                    && !affects_later
+                    && !traps.passes_drop(&exprs, aliases)
+                    && !exprs.may_exit
+                    && exprs.captured_writes.is_empty()
+            }) {
+                let mut calls = Vec::new();
+                if traps.direct_sinks(value, &mut calls) && !calls.is_empty() {
+                    if reaches && matches!(stmt.kind, Return(_)) {
+                        kept.push(Stmt {
+                            kind: Return(ast::Expr {
+                                kind: ExprKind::Unit,
+                                span: stmt.span,
+                            }),
+                            span: stmt.span,
+                        });
+                    }
+                    for call in calls.into_iter().rev() {
+                        match &call.kind {
+                            ExprKind::Call { callee, args, .. } => {
+                                deps.names.insert(callee);
+                                deps.exprs(args);
+                            }
+                            ExprKind::MethodCall { receiver, args, .. } => {
+                                deps.expr(receiver);
+                                deps.exprs(args);
+                            }
+                            _ => unreachable!(),
+                        }
+                        kept.push(Stmt {
+                            kind: Expr(call.clone()),
+                            span: stmt.span,
+                        });
+                    }
+                    continue;
                 }
             }
+            deps.calls.extend(exprs.calls);
+            deps.methods.extend(exprs.methods);
+            deps.calls.extend(exprs.values);
             deps.names.extend(exprs.names);
         }
         kept.push(Stmt {
@@ -2323,8 +2569,11 @@ impl BodyLock<'_> {
         traps: &TrapTargets,
     ) {
         if let Some(previous) = &self.trap {
-            let current = traps.projection(body, span, sites, &mut Sites::default());
-            if *previous != current {
+            let mut current = traps.projection(body, sites, &mut Sites::default());
+            normalize_narrower_guards(&previous.body, &mut current.body);
+            if previous.implicit != current.implicit
+                || block_source(&previous.body, span) != block_source(&current.body, span)
+            {
                 guard.reject(name, span, "changed reachability of `rt.trap`".into());
             }
         }
@@ -2475,10 +2724,60 @@ pub(crate) fn compare(
     options: LockOptions,
     req: Option<&Request>,
 ) -> Vec<Diagnostic> {
+    let loaded = std::cell::OnceCell::new();
+    compare_in(old, new, file, options, req, &|function, receiver, path| {
+        let (ident, program) = loaded
+            .get_or_init(|| {
+                let req = req?;
+                if let Ok(Some(mut loaded)) =
+                    crate::load::single_file(req.file, req.target, req.std_dir)
+                {
+                    let root = loaded.ws.crates.remove("root")?;
+                    Some((root.ident, root.verify_program))
+                } else {
+                    Some((
+                        String::new(),
+                        crate::load_program_with_imports(req.file).ok()?.0,
+                    ))
+                }
+            })
+            .as_ref()?;
+        field_type(program, ident, function, receiver, path)
+    })
+}
+
+pub(crate) fn compare_workspace(
+    old: &ast::Program,
+    new: &ast::Program,
+    file: &str,
+    options: LockOptions,
+    unit: Option<&word_pkg::resolve::ResolvedCrate>,
+) -> Vec<Diagnostic> {
+    compare_in(
+        old,
+        new,
+        file,
+        options,
+        None,
+        &|function, receiver, path| {
+            let unit = unit?;
+            field_type(&unit.verify_program, &unit.ident, function, receiver, path)
+        },
+    )
+}
+
+fn compare_in(
+    old: &ast::Program,
+    new: &ast::Program,
+    file: &str,
+    options: LockOptions,
+    req: Option<&Request>,
+    resolve_field: &FieldResolver,
+) -> Vec<Diagnostic> {
     let old_sites = sites(old);
     let next_sites = sites(new);
     let traps = TrapTargets::new(new, &next_sites);
-    let baseline = Baseline::new(old, &old_sites, &traps, options.asserts);
+    let baseline = Baseline::new(old, &old_sites, &traps, options.asserts, resolve_field);
     let mut guard = Guard {
         file,
         options,

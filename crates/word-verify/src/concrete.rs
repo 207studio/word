@@ -138,6 +138,7 @@ enum Flow {
     Break,
     Return(Span, i128),
     Failed(Model),
+    AtCall,
 }
 
 struct Replay<'a> {
@@ -150,6 +151,8 @@ struct Replay<'a> {
     failed_access: Option<Model>,
     has_views: bool,
     builtin: &'a dyn Fn(&str) -> bool,
+    calls: Option<&'a crate::hir_view::HirView<'a>>,
+    owner: &'a str,
 }
 
 fn index_witness(index: &Expr, value: i128, vars: &Model) -> Model {
@@ -160,6 +163,61 @@ fn index_witness(index: &Expr, value: i128, vars: &Model) -> Model {
 }
 
 impl Replay<'_> {
+    fn invoke(&mut self, callee: &str, args: &[Expr]) -> Option<()> {
+        let sig = self.calls?.sig_named(self.owner, callee)?;
+        if !is_closure_body_name(&sig.name)
+            || !sig.effects.is_empty()
+            || sig.ret_ty != Type::Unit
+            || !sig.requires.is_empty()
+            || sig.params.len() != args.len()
+        {
+            return None;
+        }
+        let mut inputs = Model::new();
+        let mut types = BTreeMap::new();
+        for (p, arg) in sig.params.iter().zip(args) {
+            let n = self.value(arg)?;
+            if !fits(n, &p.ty) {
+                return None;
+            }
+            if let Some(r) = &p.refinement {
+                let (lo, hi) = crate::summary::fixed_range(Some(r))?;
+                if !(lo..=hi).contains(&n) {
+                    return None;
+                }
+            }
+            inputs.insert(p.name.clone(), n);
+            types.insert(p.name.clone(), p.ty.clone());
+        }
+        let mut nested = Replay {
+            vars: inputs,
+            types,
+            remaining: self.remaining,
+            target: self.target,
+            steps: self.steps,
+            sequences: BTreeMap::new(),
+            failed_access: None,
+            has_views: false,
+            builtin: self.builtin,
+            calls: None,
+            owner: self.owner,
+        };
+        if !matches!(nested.block(&sig.body)?, Flow::Next) {
+            return None;
+        }
+        self.steps = nested.steps;
+        self.remaining = nested.remaining;
+        for (p, arg) in sig.params.iter().zip(args) {
+            if p.ownership == Ownership::Inout {
+                let ExprKind::Var(name) = &arg.kind else {
+                    return None;
+                };
+                *self.vars.get_mut(name)? = *nested.vars.get(&p.name)?;
+            }
+        }
+        Some(())
+    }
+
     fn value(&mut self, expr: &Expr) -> Option<i128> {
         eval_with(
             expr,
@@ -210,6 +268,30 @@ impl Replay<'_> {
         let mut locals = Vec::new();
         for stmt in stmts {
             self.steps = self.steps.checked_sub(1)?;
+            if self.calls.is_some() {
+                if let StmtKind::Expr(e) | StmtKind::Return(e) | StmtKind::Let { value: e, .. } =
+                    &stmt.kind
+                {
+                    if let ExprKind::Call { callee, args, .. } = &e.kind {
+                        if e.span == *self.target {
+                            return Some(Flow::AtCall);
+                        }
+                        if callee == "assert" && (self.builtin)(callee) {
+                            let [condition] = args.as_slice() else {
+                                return None;
+                            };
+                            if self.value(condition)? != 1 {
+                                return None;
+                            }
+                            continue;
+                        }
+                        if matches!(stmt.kind, StmtKind::Expr(_)) && is_closure_body_name(callee) {
+                            self.invoke(callee, args)?;
+                            continue;
+                        }
+                    }
+                }
+            }
             match &stmt.kind {
                 StmtKind::Let {
                     name,
@@ -350,6 +432,105 @@ impl Replay<'_> {
     }
 }
 
+pub(crate) fn calls_closure(f: &FnDecl) -> bool {
+    let mut blocks = vec![f.body.as_slice()];
+    let mut pending = Vec::new();
+    while let Some(block) = blocks.pop() {
+        for stmt in block {
+            blocks.extend(word_cap::items::child_blocks(stmt));
+            word_cap::items::for_each_stmt_expr(stmt, &mut |e| pending.push(e));
+            while let Some(e) = pending.pop() {
+                if matches!(&e.kind, ExprKind::Call { callee, .. } if is_closure_body_name(callee))
+                {
+                    return true;
+                }
+                pending.extend(crate::own::children(e));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn check_call(
+    view: &crate::hir_view::HirView<'_>,
+    f: &FnDecl,
+    span: &Span,
+    binding: &crate::smt_bridge::WitnessBinding<'_>,
+    candidate: &Model,
+) -> Option<Result<Model, ()>> {
+    use crate::smt_bridge::WitnessBinding;
+    let target = match binding {
+        WitnessBinding::Predicate(_) => span,
+        WitnessBinding::Precondition(call, _) | WitnessBinding::Arguments(call) => {
+            &call.cx.expr.span
+        }
+        _ => return None,
+    };
+    let mut run = Replay {
+        vars: Model::new(),
+        types: BTreeMap::new(),
+        remaining: 8,
+        target,
+        steps: 512,
+        sequences: BTreeMap::new(),
+        failed_access: None,
+        has_views: false,
+        builtin: &|name| view.sig_named(&f.crate_name, name).is_none(),
+        calls: Some(view),
+        owner: &f.crate_name,
+    };
+    for p in &f.params {
+        let n = *candidate.get(&p.name)?;
+        if let Some(range) = &p.refinement {
+            let (lo, hi) = crate::summary::fixed_range(Some(range))?;
+            if !(lo..=hi).contains(&n) {
+                return Some(Err(()));
+            }
+        }
+        if !fits(n, &p.ty) || p.ownership == Ownership::Inout {
+            return None;
+        }
+        run.vars.insert(p.name.clone(), n);
+        run.types.insert(p.name.clone(), p.ty.clone());
+    }
+    for req in &f.requires {
+        if run.value(req)? == 0 {
+            return Some(Err(()));
+        }
+    }
+    if !matches!(run.block(&f.body)?, Flow::AtCall) {
+        return Some(Err(()));
+    }
+    let failed = match binding {
+        WitnessBinding::Predicate(assertion) => run.value(assertion)? == 0,
+        WitnessBinding::Precondition(call, _) | WitnessBinding::Arguments(call) => {
+            let mut args = Model::new();
+            for (p, e) in call.sig.params.iter().zip(call.cx.args) {
+                args.insert(p.name.clone(), run.value(e)?);
+            }
+            let failed = if let WitnessBinding::Precondition(_, req) = binding {
+                eval(req, &args)? == 0
+            } else {
+                let index = call.cx.args.iter().position(|e| e.span == *span)?;
+                let param = &call.sig.params[index];
+                let (lo, hi) = crate::summary::fixed_range(param.refinement.as_ref())?;
+                !(lo..=hi).contains(args.get(&param.name)?)
+            };
+            for (name, value) in args {
+                let key = if run.vars.get(&name).is_some_and(|old| *old != value) {
+                    format!("{}::{name}", call.cx.callee)
+                } else {
+                    name
+                };
+                run.vars.insert(key, value);
+            }
+            failed
+        }
+        _ => return None,
+    };
+    Some(if failed { Ok(run.vars) } else { Err(()) })
+}
+
 pub(crate) fn replay(
     f: &FnDecl,
     facts: &Facts,
@@ -389,6 +570,8 @@ pub(crate) fn replay(
             has_views: false,
             failed_access: None,
             builtin,
+            calls: None,
+            owner: &f.crate_name,
             target: span,
             steps: 512,
         };

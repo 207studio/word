@@ -218,7 +218,7 @@ fn review_text(
     let issues = spec_lock::check_repair(lock, previous, &program, req)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if issues.is_empty() {
-        return replay::verify(req, snapshot, text, None, None);
+        return replay::verify_source(req, snapshot, text, lock.is_some());
     }
     Ok(Review::rejected(issues))
 }

@@ -18,10 +18,11 @@ use word_codegen::{
 use word_hash::{contract_hash, record::ProofSource, sha256_hex, CrateProofCache};
 use word_manifest::manifest::{CrateKind, TARGET_NAMES};
 use word_pkg::resolve::ResolvedWorkspace;
-use word_pkg::{PkgError, PkgErrorCode};
+use word_pkg::{ManifestFile, PkgError, PkgErrorCode, WorkspaceGraph};
 use word_verify::{CrateCapPolicy, Diagnostic, Verifier};
 
 use crate::audit;
+use crate::fix::spec_lock;
 use crate::json::{
     diagnostics_json, emit_error, emit_human_diag, emit_pkg_error, generic_suffix, json_opt_str,
     json_str, json_str_array, ownership_prefix, wants_agent_format,
@@ -340,7 +341,7 @@ pub fn dispatch_ws(args: &[String]) {
 
 pub fn ws_usage() {
     eprintln!("WORD v{} Workspace Commands", env!("CARGO_PKG_VERSION"));
-    eprintln!("  wordc ws verify         [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
+    eprintln!("  wordc ws verify         [dir] [--spec-lock=<base_dir>] [--allow-contract-weakening] [--allow-safe-effects] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]");
     eprintln!("  wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]");
     eprintln!("    Strictly verify a library workspace under <std_root>/crates and write proofs to <std_root>/.wordcache.");
     eprintln!(
@@ -1000,6 +1001,155 @@ fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
     )
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ContractPolicy {
+    pub allow_weakening: bool,
+    pub lock: spec_lock::LockOptions,
+}
+
+impl ContractPolicy {
+    fn take_flag(&mut self, arg: &str) -> bool {
+        match arg {
+            "--allow-contract-weakening" => self.allow_weakening = true,
+            "--allow-safe-effects" => self.lock.allow_safe_effects = true,
+            _ => return false,
+        }
+        true
+    }
+}
+
+pub(crate) enum ContractScope<'a> {
+    Verify {
+        selected: &'a [String],
+        filtered: bool,
+    },
+    RemovedSources,
+}
+
+fn trusted_seals(graph: &WorkspaceGraph) -> Result<BTreeSet<String>, PkgError> {
+    let manifest = ManifestFile::load(&graph.root_dir.join("Word.toml"))?;
+    Ok(manifest
+        .workspace
+        .into_iter()
+        .flat_map(|ws| ws.trusted_seals)
+        .map(|name| graph.resolve_crate_name(&name).unwrap_or(&name).to_owned())
+        .collect())
+}
+
+fn added_effects(old: &BTreeSet<String>, new: &BTreeSet<String>) -> Option<String> {
+    let added = new.difference(old).collect::<Vec<_>>();
+    (!added.is_empty()).then(|| format!("added effects {added:?}"))
+}
+
+pub(crate) fn manifest_contracts(
+    baseline: &WorkspaceGraph,
+    ws: &WorkspaceGraph,
+) -> Result<Vec<Diagnostic>, PkgError> {
+    let mut issues = Vec::new();
+    let mut reject = |name: &str, path: &Path, field: &str, reason: String| {
+        let mut d = spec_lock::weakened(
+            &path.display().to_string(),
+            field,
+            ast::Span::new(1, 1),
+            reason,
+        );
+        d.crate_name = name.into();
+        d.owner_crate = name.into();
+        issues.push(d);
+    };
+    let root = ws.root_dir.join("Word.toml");
+    for name in trusted_seals(ws)?.difference(&trusted_seals(baseline)?) {
+        reject(
+            name,
+            &root,
+            "trusted_seals",
+            format!("added trusted crate `{name}`"),
+        );
+    }
+    let empty = BTreeSet::new();
+    for (name, spec) in &ws.crates {
+        let old = baseline.crates.get(name);
+        let path = &spec.manifest_path;
+        if let Some(budget) = old.and_then(|c| c.allowed_effects.as_ref()) {
+            let reason = match &spec.allowed_effects {
+                None => Some(format!("removed explicit budget {budget:?}")),
+                Some(new) => added_effects(budget, new),
+            };
+            if let Some(reason) = reason {
+                reject(name, path, "allowed_effects", reason);
+            }
+        }
+        let seals = old.map_or(&empty, |c| &c.sealed_effects);
+        if let Some(reason) = added_effects(seals, &spec.sealed_effects) {
+            reject(name, path, "sealed_effects", reason);
+        }
+    }
+    Ok(issues)
+}
+
+pub(crate) fn workspace_contracts(
+    baseline: &ResolvedWorkspace,
+    ws: &ResolvedWorkspace,
+    scope: ContractScope<'_>,
+    options: spec_lock::LockOptions,
+) -> Result<Vec<Diagnostic>, String> {
+    let mut files = BTreeMap::new();
+    for (index, workspace) in [baseline, ws].into_iter().enumerate() {
+        for (name, unit) in &workspace.crates {
+            let supported = workspace
+                .graph
+                .crate_supports_target(name, &workspace.graph.target);
+            let included = match scope {
+                ContractScope::Verify { selected, filtered } => {
+                    selected.contains(name) || !filtered && supported
+                }
+                ContractScope::RemovedSources => supported,
+            };
+            if !included {
+                continue;
+            }
+            for (id, path) in &unit.source_files {
+                let Ok(relative) = path.strip_prefix(&workspace.graph.root_dir) else {
+                    continue;
+                };
+                let source = workspace
+                    .source_map
+                    .snapshot(*id)
+                    .ok_or_else(|| format!("missing source for {}", path.display()))?;
+                files.entry((name, relative)).or_insert([None, None])[index] =
+                    Some(source.text().as_ref());
+            }
+        }
+    }
+    let mut diagnostics = match scope {
+        ContractScope::Verify { .. } => {
+            manifest_contracts(&baseline.graph, &ws.graph).map_err(|error| error.to_string())?
+        }
+        ContractScope::RemovedSources => Vec::new(),
+    };
+    for ((name, relative), [before, after]) in files {
+        if matches!(scope, ContractScope::RemovedSources) && after.is_some() {
+            continue;
+        }
+        let (before, after) = (before.unwrap_or(""), after.unwrap_or(""));
+        if before == after {
+            continue;
+        }
+        let file = ws.graph.root_dir.join(relative).display().to_string();
+        let old = spec_lock::parse(before)
+            .map_err(|e| format!("{}: {e}", baseline.graph.root_dir.join(relative).display()))?;
+        let new = spec_lock::parse(after).map_err(|e| format!("{file}: {e}"))?;
+        let mut issues =
+            spec_lock::compare_workspace(&old, &new, &file, options, ws.crates.get(name));
+        for d in &mut issues {
+            d.crate_name.clone_from(name);
+            d.owner_crate.clone_from(name);
+        }
+        diagnostics.extend(issues);
+    }
+    Ok(diagnostics)
+}
+
 fn cmd_ws_verify(args: &[String]) {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         ws_usage();
@@ -1015,6 +1165,21 @@ fn cmd_ws_verify(args: &[String]) {
     let mut use_cache = true;
 
     let (args, std_dir) = take_std_flag(args);
+    let (args, baseline) = spec_lock::take_spec_lock_flag(&args).unwrap_or_else(|message| {
+        emit_error(
+            agent_fmt_early,
+            "E_CLI_USAGE",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &message,
+            Some("use --spec-lock=<base_dir>"),
+        );
+        process::exit(2);
+    });
+    let mut contracts = ContractPolicy::default();
     let args = args.as_slice();
     let mut deny_warnings = false;
     let seed = args.iter().any(|arg| arg == "--seed-std-cache");
@@ -1036,6 +1201,10 @@ fn cmd_ws_verify(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if contracts.take_flag(arg) {
+            i += 1;
+            continue;
+        }
         if arg == "--format=agent" || arg == "--json" {
             agent_fmt = true;
         } else if arg == "--format=human" {
@@ -1224,15 +1393,42 @@ fn cmd_ws_verify(args: &[String]) {
     if seed && ProofLayers::libraries(&ws, &ws.graph.root_dir).len() != ws.graph.crates.len() {
         seed_usage("--seed-std-cache requires a workspace containing only libraries under <std_root>/crates with local sources and dependencies");
     }
+    if let Some(path) = baseline.as_deref() {
+        let base = load_or_exit(path, &target, std_dir.as_deref(), agent_fmt);
+        require_crates(&base.ws, &path.display().to_string(), &target, agent_fmt);
+        let scope = ContractScope::Verify {
+            selected: &selected,
+            filtered: crate_filter.is_some(),
+        };
+        let issues =
+            workspace_contracts(&base.ws, &ws, scope, contracts.lock).unwrap_or_else(|message| {
+                emit_error(
+                    agent_fmt, "E_PARSE", None, None, None, None, None, &message, None,
+                );
+                process::exit(2);
+            });
+        if !contracts.allow_weakening && !issues.is_empty() {
+            if agent_fmt {
+                println!(
+                    r#"{{"ok": false, "status": "rejected", "code": "E_SPEC_WEAKENED", "diagnostics": [{}], {}}}"#,
+                    diagnostics_json(issues.iter()).join(", "),
+                    Trust::default().report_fields(&[])
+                );
+            } else {
+                for d in &issues {
+                    emit_human_diag(d);
+                }
+            }
+            process::exit(1);
+        }
+    }
+    let mut layers = ProofLayers::new(&ws, use_cache, std_used.as_deref());
+    dependencies::limit_seeded_dependencies(&mut ws, &selected, &mut layers);
+    let proof = dependencies::with_libraries(&ws, &selected, &target, &layers, &proof);
     let scheduler = Scheduler::new(jobs).with_proof(&proof);
-    let mut summary = verify_workspace_crates(
-        &ws,
-        &selected,
-        &target,
-        &scheduler,
-        use_cache,
-        std_used.as_deref(),
-    );
+    let mut summary = layers
+        .verify(&ws, &selected, &target, &scheduler)
+        .unwrap_or_else(verification_io_error);
     release_verification(&mut ws);
     let linked_sites = if summary.is_ok() {
         summary
@@ -1244,6 +1440,11 @@ fn cmd_ws_verify(args: &[String]) {
     } else {
         None
     };
+    if baseline.is_some() {
+        for result in &mut summary.results {
+            crate::qualify_locked_hints(&mut result.diagnostics);
+        }
+    }
     let unverified = summary.unverified_generics();
     let mut trust = summary
         .trust(&ws, std_used.as_deref())
@@ -3240,13 +3441,14 @@ fn cmd_ws_audit(args: &[String]) {
     }
 }
 
-const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
+const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--allow-contract-weakening] [--allow-safe-effects] [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
 
 fn cmd_ws_parallel_merge(args: &[String]) {
     if matches!(args, [arg] if arg == "--help" || arg == "-h") {
         ws_usage();
         return;
     }
+    let mut contracts = ContractPolicy::default();
     let mut targets = None;
     let mut use_cache = true;
     let agent_fmt_early = wants_agent_format(args, false);
@@ -3260,6 +3462,10 @@ fn cmd_ws_parallel_merge(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if contracts.take_flag(arg) {
+            i += 1;
+            continue;
+        }
         if arg == "--format=agent" || arg == "--json" {
             agent_fmt = true;
         } else if arg == "--format=human" {
@@ -3395,6 +3601,7 @@ fn cmd_ws_parallel_merge(args: &[String]) {
         Path::new(&out_dir),
         agent_fmt,
         merge::MergeOptions {
+            contracts,
             std_dir: std_dir.as_deref(),
             targets: targets.as_deref(),
             use_cache,

@@ -422,7 +422,11 @@ impl UnitCx<'_, '_> {
                 hint: "guard the value or supply a contract that preserves its range",
             },
             None,
-            call.map(WitnessBinding::Arguments),
+            if code == "E_POSTCOND_FAIL" {
+                Some(WitnessBinding::Operand("ret", value))
+            } else {
+                call.map(WitnessBinding::Arguments)
+            },
         )
     }
 
