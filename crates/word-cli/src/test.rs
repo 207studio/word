@@ -22,10 +22,10 @@ use harness::Suite;
 pub(crate) use harness::DISPATCH;
 
 pub const USAGE: &str =
-    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--no-cache] [--solver=z3] [--runtime-checks] [--format=agent|human]";
+    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--no-user-cache|--no-cache] [--solver=z3] [--runtime-checks] [--format=agent|human]";
 
 struct Options<'a> {
-    use_cache: bool,
+    cache_mode: single::CacheMode,
     proof: ProofOptions,
     target: &'static str,
     std: Option<&'a Path>,
@@ -101,14 +101,14 @@ pub fn command(args: &[String]) {
     let mut filter = None;
     let mut timeout = Duration::from_secs(60);
     let mut opt = OptLevel::Fast;
-    let mut use_cache = true;
+    let mut cache_mode = crate::single::CacheMode::All;
     let mut proof = ProofOptions::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             value if crate::trust::proof_flag(value, &mut proof) => (),
             "--release" => opt = OptLevel::Release,
-            "--no-cache" => use_cache = false,
+            value if cache_mode.flag(value) => (),
             "--format=agent" | "--json" | "--format=human" => (),
             "--format" if matches!(args.next().map(String::as_str), Some("agent" | "human")) => (),
             value if value.starts_with("--filter=") => filter = value.strip_prefix("--filter="),
@@ -130,7 +130,7 @@ pub fn command(args: &[String]) {
         usage("native tests are unsupported on this host")
     };
     let options = Options {
-        use_cache,
+        cache_mode,
         proof,
         target,
         filter,
@@ -254,7 +254,7 @@ impl Options<'_> {
             file,
             target: self.target,
             std_dir: self.std,
-            use_cache: self.use_cache,
+            cache_mode: self.cache_mode,
             jobs: crate::ws::default_jobs(),
             artifact: if suite.is_some() {
                 crate::pipeline::ArtifactKind::TestHarness
@@ -348,7 +348,7 @@ impl Options<'_> {
         let (layers, proof) = ws::ProofLayers::prepare(
             &mut workspace,
             &order,
-            self.use_cache,
+            self.cache_mode,
             std_used.as_deref(),
             &self.proof,
         );

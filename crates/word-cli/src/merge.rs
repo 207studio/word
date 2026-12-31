@@ -53,7 +53,7 @@ fn request<'a>(file: &'a str, target: &'a str, std_dir: Option<&'a Path>) -> sin
         file,
         target,
         std_dir,
-        use_cache: true,
+        cache_mode: single::CacheMode::All,
         jobs: default_jobs(),
         artifact: crate::pipeline::ArtifactKind::CheckOnly,
     }
@@ -1207,7 +1207,7 @@ fn verify_and_publish(
         let (layers, proof) = ProofLayers::prepare(
             &mut ws,
             &to_verify,
-            options.use_cache,
+            options.use_cache.into(),
             std_root.as_deref().and_then(Path::to_str),
             &scheduler.proof,
         );

@@ -7,12 +7,13 @@ use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
 
 use crate::enum_eq::PayloadValue;
-use crate::float_order::{arithmetic, compare};
+use crate::float_order::{arithmetic, compare, FloatValue};
 use crate::interval::extract_lin_bounds;
 use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
+use word_verify_logic::float::Width;
 
 pub(crate) fn is_comparison(op: BinOp) -> bool {
     matches!(
@@ -26,6 +27,23 @@ pub(crate) fn is_comparison(op: BinOp) -> bool {
             | BinOp::And
             | BinOp::Or
     )
+}
+
+pub(crate) fn checked_float_integer(value: f64, to: &Type) -> Option<i128> {
+    let (lo, hi) = to.int_bounds()?;
+    let n = value.trunc();
+    (value.is_finite() && n >= lo as f64 && n < (hi + 1) as f64).then_some(n as i128)
+}
+
+fn float_integer_range(value: &FloatValue, to: &Type) -> Option<Formula> {
+    let (lo, hi) = to.int_bounds()?;
+    let bound = |op, n: i128| compare(op, value, &FloatValue::Constant(n as f64, Width::Double));
+    let lower = if lo == i128::from(i64::MIN) {
+        bound(BinOp::Ge, lo)?
+    } else {
+        bound(BinOp::Gt, lo - 1)?
+    };
+    Some(Formula::And(vec![lower, bound(BinOp::Lt, hi + 1)?]))
 }
 
 fn is_arithmetic(op: BinOp) -> bool {
@@ -1044,6 +1062,30 @@ impl<'a> UnitCx<'_, 'a> {
         self.quotient_value(st, ty, op, num, denom)
     }
 
+    pub(crate) fn invalid_float_cast(
+        &mut self,
+        owner: crate::Owner<'_>,
+        expr: &Expr,
+        value: f64,
+        to: &Type,
+    ) {
+        self.emit_diag_structured(crate::Report {
+            code: "E_CAST_RANGE",
+            cause: crate::DiagCause::RealCounterexample,
+            owner,
+            span: &expr.span,
+            message: format!(
+                "float `{value}` cannot be converted to `{}` without saturation or NaN conversion",
+                to.display()
+            ),
+            violated_contract: Some(expr.to_source()),
+            counterexample: None,
+            known: Vec::new(),
+            missing: None,
+            hint: "use a finite value whose integer part fits the target type".into(),
+        });
+    }
+
     pub(crate) fn verify_cast(
         &mut self,
         f: &FnDecl,
@@ -1062,7 +1104,46 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if to.is_integer() && (from_int || from_float || from_bool) {
             let widens = from.as_ref().is_some_and(|s| s.can_widen_to(to));
-            let lin = if from_float || ((from_bool || widens) && info.lin.is_none()) {
+            let lin = if from_float {
+                let value = info.float_value.as_ref();
+                if let Some(FloatValue::Constant(v, _)) =
+                    value.and_then(|v| v.widen_to(Width::Double))
+                {
+                    if let Some(n) = checked_float_integer(v, to) {
+                        st.proven_obligations += 1;
+                        return ExprInfo::with_lin(LinExpr::constant(n), to.clone());
+                    }
+                    self.invalid_float_cast(
+                        crate::Owner {
+                            function: &f.name,
+                            crate_hint: &f.crate_name,
+                        },
+                        expr,
+                        v,
+                        to,
+                    );
+                } else {
+                    let goal = value.and_then(|v| float_integer_range(v, to));
+                    if goal.is_some_and(|g| {
+                        self.prove_at(&st.path_conds, &g, expr.span, "E_CAST_RANGE")
+                            .is_ok()
+                    }) {
+                        st.proven_obligations += 1;
+                    } else {
+                        self.emit_fn_diag(
+                            f,
+                            "E_CAST_RANGE",
+                            &expr.span,
+                            format!(
+                                "cannot prove `{}` is finite and its integer part fits `{}`",
+                                inner.to_source(),
+                                to.display()
+                            ),
+                            Some(expr.to_source()),
+                            "guard both bounds with ordered float comparisons".into(),
+                        );
+                    }
+                }
                 None
             } else {
                 if from_int && !widens {

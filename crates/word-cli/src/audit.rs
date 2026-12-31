@@ -381,6 +381,7 @@ pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
     cache: &crate::ws::ProofLayers,
+    verified: &BTreeSet<&str>,
 ) -> Result<(EffectAuditReport, usize, usize), String> {
     let mut declared = declarations(ws, &ws.graph.topo_order);
     for function in &mut declared.functions {
@@ -458,6 +459,9 @@ pub fn report(
     let hits = declarations
         .into_iter()
         .filter(|(owner, _, _)| {
+            if verified.contains(owner.as_str()) {
+                return true;
+            }
             if let Some(count) = remaining.get_mut(*owner).filter(|count| **count > 0) {
                 *count -= 1;
                 true

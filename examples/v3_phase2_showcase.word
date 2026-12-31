@@ -130,18 +130,26 @@ fn main() -> i64 eff {ffi} {
     let explicit: i32 = pick::<i32>(false, 100, 1);
     let wrapped: Maybe<u8> = Maybe::Just(inferred);
 
-    // f64, f32 and casts. float -> int truncates and saturates.
     let h: f64 = hypotenuse(3.0, 4.0);
     let scaled: f32 = typed.right * 2.0;
     let magnitude: i32 = abs(-5);
+    let h_i: i64 = if h >= -1000.0 && h <= 1000.0 {
+        h as i32 as i64
+    } else {
+        0
+    };
+    let scaled_i: i64 = if scaled >= -1000.0 && scaled <= 1000.0 {
+        scaled as i32 as i64
+    } else {
+        0
+    };
 
-    // 2 + 9 + 7 + 1 + 5 + 3 + 3 + 2 + 5 + 5 = 42
     let score: i64 = total
     + left
     + or_zero(wrapped)
     + (explicit as i64)
-    + (h as i32 as i64)
-    + (scaled as i32 as i64)
+    + h_i
+    + scaled_i
     + (typed.left as i64)
     + narrow_widths()
     + (magnitude as i64)

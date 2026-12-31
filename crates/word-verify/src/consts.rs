@@ -310,17 +310,24 @@ impl<'a> ConstEval<'_, 'a> {
                     ConstVal::Int(n) => n,
                     ConstVal::Bool(b) => i128::from(b),
                     ConstVal::Float(bits) => {
-                        let n = f64::from_bits(bits) as i128;
-                        to.int_bounds().map_or(n, |(lo, hi)| n.clamp(lo, hi))
+                        let value = f64::from_bits(bits);
+                        let Some(n) = crate::numeric::checked_float_integer(value, to) else {
+                            self.cx.invalid_float_cast(
+                                Owner {
+                                    function: &ctx_fn,
+                                    crate_hint: &owner.crate_name,
+                                },
+                                expr,
+                                value,
+                                to,
+                            );
+                            return None;
+                        };
+                        n
                     }
                 };
-                let from_float = matches!(v, ConstVal::Float(_));
                 match to.int_bounds() {
-                    Some((lo, hi))
-                        if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) =>
-                    {
-                        Some(ConstVal::Int(n))
-                    }
+                    Some((lo, hi)) if (lo..=hi).contains(&n) => Some(ConstVal::Int(n)),
                     _ => {
                         self.cx.emit_diag(
                             "E_CAST_RANGE",

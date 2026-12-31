@@ -344,7 +344,7 @@ fn safe_effects_repair_impl_method() {
     assert!(fixed.contains(r#""status": "fixed""#), "{fixed}");
     assert_eq!(
         fs::read_to_string(file).unwrap(),
-        source.replace("self) {", "self) eff { io } {")
+        "struct S { x: i64 }\n\nimpl S { fn show(view self) eff { io } { io.println(self.x); } }\n"
     );
     let verified = run(&dir, &["verify", "a.word", "--no-cache"], 0);
     assert!(verified.contains(r#""ok": true"#), "{verified}");

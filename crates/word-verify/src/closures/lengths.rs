@@ -335,12 +335,20 @@ pub(crate) fn free_capture(
 }
 
 impl crate::UnitCx<'_, '_> {
+    pub(crate) fn vector_capture(&self, f: &FnDecl, name: &str) -> Option<String> {
+        let param = f.params.iter().find(|p| p.name == name)?;
+        let (key, length) = capture_key(&self.types, f, param)?;
+        (length && !captured(f, param)).then_some(key)
+    }
+
     pub(crate) fn reaches_capture(&self, f: &FnDecl, goal: &Formula, model: &Model) -> bool {
         let captures: Model = f
             .params
             .iter()
-            .filter(|p| scalar_capture(f, p))
-            .filter_map(|p| Some((p.name.clone(), *model.get(&p.name)?)))
+            .filter_map(|p| {
+                let (key, _) = capture_key(&self.types, f, p)?;
+                Some((key.clone(), *model.get(&key)?))
+            })
             .collect();
         let fails = |part: &Formula| {
             part.vars().iter().all(|v| captures.contains_key(v))
@@ -352,9 +360,12 @@ impl crate::UnitCx<'_, '_> {
             return false;
         }
         let sources = crate::names::capture_names(self.program, &f.crate_name, &f.name);
-        let proposal = captures
+        let proposal: Model = captures
             .iter()
-            .filter_map(|(name, v)| Some((sources.get(name)?.clone(), *v)))
+            .filter_map(|(name, v)| {
+                let root = name.split('.').next()?;
+                Some((sources.get(root)?.clone(), *v))
+            })
             .collect();
         self.program
             .functions
@@ -380,7 +391,8 @@ impl crate::UnitCx<'_, '_> {
                     .any(|mut input| {
                         sizes.iter().any(|&n| {
                             for name in vectors.keys() {
-                                input.insert(name.clone(), n);
+                                input
+                                    .insert(name.clone(), proposal.get(name).copied().unwrap_or(n));
                             }
                             self.capture_path(owner, f, &captures, input.clone(), 0)
                                 .is_some()
@@ -458,7 +470,13 @@ impl crate::UnitCx<'_, '_> {
                 if next.name == target.name && next.crate_name == target.crate_name {
                     for (p, arg) in target.params.iter().zip(args) {
                         if p.name.starts_with("__capture_") {
-                            if eval(arg, &values)? != *captures.get(&p.name)? {
+                            let (key, length) = capture_key(&self.types, target, p)?;
+                            let value = if length {
+                                *values.get(&format!("{}.len", field_path(arg)?))?
+                            } else {
+                                eval(arg, &values)?
+                            };
+                            if value != *captures.get(&key)? {
                                 return None;
                             }
                         } else if let Some(v) = eval(arg, &values) {

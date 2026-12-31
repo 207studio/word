@@ -412,7 +412,7 @@ fn workspace(
     let (layers, proof) = ws::ProofLayers::prepare(
         &mut ws,
         &order,
-        req.use_cache,
+        req.cache_mode,
         snapshot.std_root.as_deref().and_then(Path::to_str),
         &req.proof,
     );

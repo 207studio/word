@@ -17,12 +17,47 @@ mod imports;
 mod verification;
 pub use verification::{verify, Verification};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheMode {
+    All,
+    SeedOnly,
+    Off,
+}
+
+impl CacheMode {
+    pub const HELP: &str = "--no-user-cache skips user cache reads and writes while retaining read-only seeded stdlib proofs.
+--no-cache disables both caches.";
+
+    pub fn flag(&mut self, arg: &str) -> bool {
+        match arg {
+            "--no-cache" => *self = Self::Off,
+            "--no-user-cache" => {
+                if *self == Self::All {
+                    *self = Self::SeedOnly;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl From<bool> for CacheMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::All
+        } else {
+            Self::Off
+        }
+    }
+}
+
 pub struct Request<'a> {
     pub proof: word_verify::ProofOptions,
     pub file: &'a str,
     pub target: &'a str,
     pub std_dir: Option<&'a Path>,
-    pub use_cache: bool,
+    pub cache_mode: CacheMode,
     pub jobs: usize,
     pub artifact: pipeline::ArtifactKind,
 }
@@ -134,7 +169,9 @@ pub fn check_plain(
     let parse_us = t_parse.elapsed().as_micros();
 
     let t_ver = Instant::now();
-    let trust = Trust::of_program(&program).with_calls(&program, &source_map);
+    let trust = Trust::of_program(&program)
+        .with_calls(&program, &source_map)
+        .with_input(req.file, &program);
     let rejected = |diagnostics: Vec<Diagnostic>,
                     unverified: Vec<String>,
                     report: Option<&word_verify::VerifyReport>,
@@ -162,7 +199,8 @@ pub fn check_plain(
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
-    let mut cache = cache_root(req.use_cache).and_then(|path| path.to_str().map(ProofCache::load));
+    let mut cache = cache_root(req.cache_mode == CacheMode::All)
+        .and_then(|path| path.to_str().map(ProofCache::load));
     let mut modular_queries = 0;
     let mut modular_verified = std::collections::BTreeSet::new();
     if program.functions.iter().any(|f| !f.type_params.is_empty())
@@ -302,7 +340,7 @@ fn check_std_input(
     let (cache, proof) = crate::ws::ProofLayers::prepare(
         &mut ws,
         &closure,
-        req.use_cache,
+        req.cache_mode,
         std_used.as_deref(),
         &req.proof,
     );

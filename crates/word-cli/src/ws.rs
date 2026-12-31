@@ -39,7 +39,7 @@ use crate::merge;
 use crate::pipeline::{self, ArtifactKind, CheckedUnit};
 use crate::run;
 use crate::scheduler::{Phase, Scheduler};
-use crate::single::dependencies;
+use crate::single::{dependencies, CacheMode};
 use crate::trust::{TrapSites, Trust};
 
 pub fn target_list() -> String {
@@ -328,6 +328,9 @@ pub fn dispatch_ws(args: &[String]) {
     if crate::wants_help(rest) {
         if let Some((_, usage)) = COMMANDS.iter().find(|(name, _)| *name == sub) {
             println!("Usage: {usage}");
+            if matches!(sub, "audit" | "verify" | "build" | "run") {
+                println!("{}", CacheMode::HELP);
+            }
             match sub {
                 "audit" => println!("{AUDIT_HELP}"),
                 "verify" => println!("Proof options: --solver=z3 --runtime-checks\nSeeding writes strict proofs to <std_root>/.wordcache and ignores WORD_CACHE_DIR."),
@@ -366,15 +369,14 @@ pub fn dispatch_ws(args: &[String]) {
 }
 
 pub const AUDIT_HELP: &str =
-    "--verify checks workspace proofs before auditing capabilities and trust.
---no-cache disables cache reads and writes.";
+    "--verify checks workspace proofs before auditing capabilities and trust.";
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("verify", "wordc ws verify [dir] [--spec-lock=<base_dir>] [--allow-contract-weakening] [--allow-safe-effects] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]\n       wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]"),
-    ("build", "wordc ws build [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--debug] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]"),
-    ("run", "wordc ws run [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]"),
+    ("verify", "wordc ws verify [dir] [--spec-lock=<base_dir>] [--allow-contract-weakening] [--allow-safe-effects] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-user-cache|--no-cache]\n       wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]"),
+    ("build", "wordc ws build [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--debug] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-user-cache|--no-cache]"),
+    ("run", "wordc ws run [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-user-cache|--no-cache] [-- args]"),
     ("inspect", "wordc ws inspect [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]"),
-    ("audit", "wordc ws audit [dir] [--verify] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]"),
+    ("audit", "wordc ws audit [dir] [--verify] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-user-cache|--no-cache]"),
     ("parallel-merge", MERGE_USAGE),
 ];
 
@@ -383,6 +385,8 @@ pub fn ws_usage() -> String {
     for (_, usage) in COMMANDS {
         text.push_str(&format!("  {usage}\n"));
     }
+    text.push_str(CacheMode::HELP);
+    text.push('\n');
     text.push_str(
         "  Kit directories: --std=DIR (WORD_STD), --pal=DIR (WORD_PAL), --ui=DIR (WORD_UI)\n",
     );
@@ -586,7 +590,7 @@ fn verify_single_crate(
             });
         }
     }
-    let use_cache = layers.dir.is_some();
+    let use_cache = layers.dir.is_some() || layers.source.is_some();
     let cache = CrateProofCache::new(
         layers.dir.as_deref().unwrap_or_else(|| Path::new("")),
         cname,
@@ -841,9 +845,9 @@ pub(crate) struct ProofLayers {
 }
 
 impl ProofLayers {
-    pub fn new(ws: &ResolvedWorkspace, enabled: bool, std_used: Option<&str>) -> Self {
+    pub fn new(ws: &ResolvedWorkspace, mode: CacheMode, std_used: Option<&str>) -> Self {
         let mut layers = Self {
-            dir: crate::single::cache_root(enabled),
+            dir: crate::single::cache_root(mode == CacheMode::All),
             ..Self::default()
         };
         let root = std_used
@@ -872,7 +876,7 @@ impl ProofLayers {
                         .cloned(),
                 );
             }
-            if layers.dir.is_some() {
+            if mode != CacheMode::Off {
                 layers.eligible = libraries;
                 layers.source = ProofSource::open(&root);
             }
@@ -883,11 +887,11 @@ impl ProofLayers {
     pub fn prepare(
         ws: &mut ResolvedWorkspace,
         selected: &[String],
-        enabled: bool,
+        mode: CacheMode,
         std_used: Option<&str>,
         proof: &word_verify::ProofOptions,
     ) -> (Self, word_verify::ProofOptions) {
-        let mut layers = Self::new(ws, enabled, std_used);
+        let mut layers = Self::new(ws, mode, std_used);
         layers.seed_miss = selected
             .iter()
             .find_map(|name| layers.fallback(name))
@@ -902,8 +906,9 @@ impl ProofLayers {
 
     pub fn flat_cache(&self) -> Option<word_hash::ProofCache> {
         self.dir
-            .as_deref()?
-            .to_str()
+            .as_deref()
+            .and_then(Path::to_str)
+            .or_else(|| self.source.as_ref().map(|_| ""))
             .map(word_hash::ProofCache::load)
     }
 
@@ -1358,7 +1363,7 @@ fn cmd_ws_verify(original_args: &[String]) {
     let mut target = crate::link::default_target().to_owned();
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
-    let mut use_cache = true;
+    let mut cache_mode = CacheMode::All;
 
     let (args, std_dir) = take_std_flag(args);
     let (args, baseline) = spec_lock::take_spec_lock_flag(&args).unwrap_or_else(|message| {
@@ -1442,14 +1447,13 @@ fn cmd_ws_verify(original_args: &[String]) {
         } else if arg == "--deny-warnings" {
             deny_warnings = true;
         } else if arg == "--seed-std-cache" {
-            use_cache = false;
+            cache_mode = CacheMode::Off;
         } else if seed
             && (matches!(arg, "--no-cache" | "--runtime-checks" | "--solver")
                 || arg.starts_with("--solver="))
         {
             seed_usage("--seed-std-cache requires strict verification and cannot be combined with --runtime-checks, --solver or --no-cache");
-        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache &= arg != "--no-cache";
+        } else if cache_mode.flag(arg) || crate::trust::proof_flag(arg, &mut proof) {
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
         } else if arg == "--crate" {
@@ -1520,7 +1524,7 @@ fn cmd_ws_verify(original_args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws verify`", arg),
-                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-cache, --deny-warnings, --seed-std-cache"),
+                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-user-cache, --no-cache, --deny-warnings, --seed-std-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -1535,7 +1539,7 @@ fn cmd_ws_verify(original_args: &[String]) {
                 None,
                 None,
                 &format!("unexpected positional argument '{}' for `ws verify`", arg),
-                Some("usage: wordc ws verify [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-cache]"),
+                Some("usage: wordc ws verify [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-user-cache|--no-cache]"),
             );
             process::exit(2);
         }
@@ -1664,7 +1668,7 @@ fn cmd_ws_verify(original_args: &[String]) {
             ws,
             std_used: Some(root.display().to_string()),
         }
-    } else if use_cache {
+    } else if cache_mode == CacheMode::All {
         let candidate = input(Path::new(ws_dir));
         receipt = receipt::Receipt::new(
             receipt::Mode::Verify {
@@ -1748,7 +1752,7 @@ fn cmd_ws_verify(original_args: &[String]) {
         reject_weakening(&issues);
     }
     let (layers, proof) =
-        ProofLayers::prepare(&mut ws, &selected, use_cache, std_used.as_deref(), &proof);
+        ProofLayers::prepare(&mut ws, &selected, cache_mode, std_used.as_deref(), &proof);
     let scheduler = Scheduler::new(jobs).with_proof(&proof);
     let (mut summary, linked_sites) = verify_full(
         &mut ws,
@@ -1943,7 +1947,7 @@ fn cmd_ws_build(args: &[String]) {
     let mut out_opt: Option<String> = None;
     let mut jobs = default_jobs();
     let mut agent_fmt = false;
-    let mut use_cache = true;
+    let mut cache_mode = CacheMode::All;
 
     let (args, std_dir) = take_std_flag(args);
     let (args, cli_flags) = take_link_flags(&args);
@@ -1998,8 +2002,7 @@ fn cmd_ws_build(args: &[String]) {
             debug = true;
         } else if arg == "--size-report" {
             size_report = true;
-        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache &= arg != "--no-cache";
+        } else if cache_mode.flag(arg) || crate::trust::proof_flag(arg, &mut proof) {
         } else if let Some(c) = arg.strip_prefix("--crate=") {
             crate_filter = Some(c.to_string());
         } else if arg == "--crate" {
@@ -2089,7 +2092,7 @@ fn cmd_ws_build(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws build`", arg),
-                Some("supported flags: --crate=<name>, --release, --target=<t1,t2>, -o <out>, --linker=system|none, --link-lib, --link-search, --debug, --jobs=N, --format=agent|human, --no-cache"),
+                Some("supported flags: --crate=<name>, --release, --target=<t1,t2>, -o <out>, --linker=system|none, --link-lib, --link-search, --debug, --jobs=N, --format=agent|human, --no-user-cache, --no-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -2104,7 +2107,7 @@ fn cmd_ws_build(args: &[String]) {
                 None,
                 None,
                 &format!("unexpected positional argument '{}' for `ws build`", arg),
-                Some("usage: wordc ws build [dir] [--crate=<name>] [--release] [--target=...] [-o <out>] [--jobs=N] [--format=agent] [--no-cache]"),
+                Some("usage: wordc ws build [dir] [--crate=<name>] [--release] [--target=...] [-o <out>] [--jobs=N] [--format=agent] [--no-user-cache|--no-cache]"),
             );
             process::exit(2);
         }
@@ -2291,7 +2294,7 @@ fn cmd_ws_build(args: &[String]) {
         let (layers, proof) = ProofLayers::prepare(
             ws,
             &ordered_needed,
-            use_cache,
+            cache_mode,
             load.std_used.as_deref(),
             &proof,
         );
@@ -3400,7 +3403,7 @@ fn cmd_ws_audit(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
     let mut agent_fmt = false;
-    let mut use_cache = true;
+    let mut cache_mode = CacheMode::All;
     let mut verify = false;
 
     let mut std_dir = None;
@@ -3430,7 +3433,7 @@ fn cmd_ws_audit(args: &[String]) {
             _ if arg.starts_with("--std=") => std_dir = Some(PathBuf::from(&arg[6..])),
             _ if arg.starts_with("--target=") => target = &arg[9..],
             "--verify" => verify = true,
-            "--no-cache" => use_cache = false,
+            value if cache_mode.flag(value) => (),
             "--format=agent" | "--json" => agent_fmt = true,
             "--format=human" => agent_fmt = false,
             "--format" => {
@@ -3444,12 +3447,12 @@ fn cmd_ws_audit(args: &[String]) {
             }
             _ if arg.starts_with('-') => usage(
                 &format!("unknown flag '{arg}' for `ws audit`"),
-                "supported flags: --verify, --target=<t>, --std=DIR, --format=agent|human, --no-cache",
+                "supported flags: --verify, --target=<t>, --std=DIR, --format=agent|human, --no-user-cache, --no-cache",
             ),
             _ if dir.is_none() => dir = Some(arg.to_owned()),
             _ => usage(
                 &format!("unexpected positional argument '{arg}' for `ws audit`"),
-                "usage: wordc ws audit [dir] [--verify] [--format=agent|human] [--no-cache]",
+                "usage: wordc ws audit [dir] [--verify] [--format=agent|human] [--no-user-cache|--no-cache]",
             ),
         }
     }
@@ -3475,7 +3478,7 @@ fn cmd_ws_audit(args: &[String]) {
     };
     let input = receipt::Input::load(Path::new(ws_dir), target, std_dir.as_deref())
         .unwrap_or_else(|e| fail(e));
-    let receipt = if use_cache {
+    let receipt = if cache_mode == CacheMode::All {
         receipt::Receipt::new(
             receipt::Mode::Audit { verify, agent_fmt },
             &input,
@@ -3525,54 +3528,74 @@ fn cmd_ws_audit(args: &[String]) {
     );
     let mut unverified = Vec::new();
     let mut warnings = String::new();
+    let verified = receipt.as_ref().and_then(|r| r.verified(&ws));
+    let covered = verified
+        .as_ref()
+        .map(|(summary, _)| {
+            summary
+                .results
+                .iter()
+                .map(|r| r.crate_name.as_str())
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
     if verify {
-        prepare_verification(&mut ws);
         let selected = select_crates_for_verify(&ws, None, target).unwrap_or_else(|e| fail(e));
-        let (layers, proof) = ProofLayers::prepare(
-            &mut ws,
-            &selected,
-            use_cache,
-            std_used.as_deref(),
-            &Default::default(),
-        );
-        let scheduler = Scheduler::new(default_jobs()).with_proof(&proof);
-        let (summary, _) = verify_full(&mut ws, &selected, &scheduler, &layers, None, agent_fmt);
-        fresh = summary.results.iter().map(|r| r.fresh_queries).sum();
-        unverified = summary.unverified_generics();
-        trust = summary.add_warnings(trust).with_unverified(&unverified);
+        if let Some((_, result)) = verified.as_ref().filter(|(_, result)| {
+            result.human_warnings.is_empty()
+                && selected.iter().all(|name| covered.contains(name.as_str()))
+        }) {
+            unverified = result.unverified.clone();
+            trust = trust.with_unverified(&unverified);
+        } else {
+            prepare_verification(&mut ws);
+            let (layers, proof) = ProofLayers::prepare(
+                &mut ws,
+                &selected,
+                cache_mode,
+                std_used.as_deref(),
+                &Default::default(),
+            );
+            let scheduler = Scheduler::new(default_jobs()).with_proof(&proof);
+            let (summary, _) =
+                verify_full(&mut ws, &selected, &scheduler, &layers, None, agent_fmt);
+            fresh = summary.results.iter().map(|r| r.fresh_queries).sum();
+            unverified = summary.unverified_generics();
+            trust = summary.add_warnings(trust).with_unverified(&unverified);
+            if !summary.is_ok() {
+                let diagnostics = summary.results.iter().flat_map(|r| &r.diagnostics);
+                if agent_fmt {
+                    let fields = format!(
+                        r#""ok": false, "status": "rejected", "target": {}, "diagnostics": [{}], {}"#,
+                        json_str(target),
+                        diagnostics_json(diagnostics).join(", "),
+                        summary.rejection_fields(&ws, std_used.as_deref(), &proof)
+                    );
+                    output(
+                        false,
+                        summary.results.len(),
+                        summary.total_functions(),
+                        summary.total_cache_hits(),
+                        fresh,
+                        &fields,
+                    );
+                } else {
+                    for diagnostic in diagnostics {
+                        emit_human_diag(diagnostic);
+                    }
+                }
+                process::exit(summary.failure_exit_code());
+            }
+        }
         if !agent_fmt {
             warnings = trust.human_warnings();
             warnings.push_str(&pipeline::unverified_warning(&unverified));
             eprint!("{warnings}");
         }
-        if !summary.is_ok() {
-            let diagnostics = summary.results.iter().flat_map(|r| &r.diagnostics);
-            if agent_fmt {
-                let fields = format!(
-                    r#""ok": false, "status": "rejected", "target": {}, "diagnostics": [{}], {}"#,
-                    json_str(target),
-                    diagnostics_json(diagnostics).join(", "),
-                    summary.rejection_fields(&ws, std_used.as_deref(), &proof)
-                );
-                output(
-                    false,
-                    summary.results.len(),
-                    summary.total_functions(),
-                    summary.total_cache_hits(),
-                    fresh,
-                    &fields,
-                );
-            } else {
-                for diagnostic in diagnostics {
-                    emit_human_diag(diagnostic);
-                }
-            }
-            process::exit(summary.failure_exit_code());
-        }
     }
     let budgets = collect_all_budgets(&ws);
-    let cache = ProofLayers::new(&ws, use_cache, std_used.as_deref());
-    let (report, functions, cache_hits) = match audit::report(&ws, &budgets, &cache) {
+    let cache = ProofLayers::new(&ws, cache_mode, std_used.as_deref());
+    let (report, functions, cache_hits) = match audit::report(&ws, &budgets, &cache, &covered) {
         Ok(report) => report,
         Err(e) => {
             let diagnostic = pipeline::mono_diagnostic(

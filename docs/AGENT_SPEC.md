@@ -27,14 +27,14 @@ Save the baseline. Keep the target and imports fixed. A `--target` that differs 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
 On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*` bodies against edits or removal.
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
-In strict CI, use `--deny-warnings` to reject warnings including `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
+Empty `.word` files emit `W_EMPTY_INPUT`. `--deny-warnings` rejects it along with `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
 `wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing. Replace `parallel-check` with `parallel-merge` and append `-o out.word` to verify before writing. Both accept `--std=DIR` or `WORD_STD`.
 - `ws audit` checks capabilities, PAL and the trust surface (`proofs_checked: false`). Use `ws verify --spec-lock` or `ws audit --verify` as the proof gate.
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
-- `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass. Use `wordc test --no-cache` to bypass the proof cache.
+- `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass. Use `wordc test --no-cache` to bypass the proof cache. `--no-user-cache` bypasses the user cache but keeps the seeded stdlib.
 
 ### `Word.toml` checks under `ws verify --spec-lock` and `ws parallel-merge`
 
@@ -48,7 +48,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
-- Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. The cast never truncates.
+- Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`).
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Enum constructors use `Reading::Value(7)`.

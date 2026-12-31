@@ -113,7 +113,7 @@ pub fn cmd_ws_run(args: &[String]) {
 
     let mut dir: Option<&str> = None;
     let mut crate_filter: Option<&str> = None;
-    let mut use_cache = true;
+    let mut cache_mode = crate::single::CacheMode::All;
     let mut jobs = default_jobs();
     let mut iter = own.iter().map(String::as_str);
     const USAGE: &str = "usage: wordc ws run [dir] --crate=<bin> [-- args]";
@@ -135,9 +135,10 @@ pub fn cmd_ws_run(args: &[String]) {
             jobs = crate::ws::parse_jobs(j, agent_fmt);
         } else if arg == "--jobs" {
             jobs = crate::ws::parse_jobs(iter.next().unwrap_or_default(), agent_fmt);
-        } else if arg == "--no-cache" || crate::trust::proof_flag(arg, &mut proof) {
-            use_cache &= arg != "--no-cache";
-        } else if arg == "--format=agent" || arg == "--json" || arg == "--format=human" {
+        } else if cache_mode.flag(arg)
+            || crate::trust::proof_flag(arg, &mut proof)
+            || matches!(arg, "--format=agent" | "--json" | "--format=human")
+        {
         } else if arg.starts_with('-') || dir.is_some() {
             fail(
                 agent_fmt,
@@ -222,7 +223,7 @@ pub fn cmd_ws_run(args: &[String]) {
     }
     crate::ws::prepare_verification(&mut ws);
     let (layers, proof) =
-        crate::ws::ProofLayers::prepare(&mut ws, &closure, use_cache, std_used.as_deref(), &proof);
+        crate::ws::ProofLayers::prepare(&mut ws, &closure, cache_mode, std_used.as_deref(), &proof);
     let scheduler = crate::scheduler::Scheduler::new(jobs).with_proof(&proof);
     let summary = verify_workspace_crates(&ws, &closure, target, &scheduler, &layers);
     if !summary.is_ok() {

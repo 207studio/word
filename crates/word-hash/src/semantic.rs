@@ -344,6 +344,9 @@ impl ProgramIndex<'_> {
         });
         for (id, f) in callbacks {
             let mut signature = f.clone();
+            if !refs.aliases.capture_slots(f).is_empty() {
+                signature.effects.clear();
+            }
             if !f.crate_name.is_empty() {
                 signature.params.drain(refs.aliases.capture_slots(f));
             }

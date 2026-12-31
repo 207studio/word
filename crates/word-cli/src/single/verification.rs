@@ -218,7 +218,7 @@ impl Verification {
 
 pub fn verify(req: &Request) -> Result<Verification, Failure> {
     let start = Instant::now();
-    let reusable = req.use_cache && req.proof.is_default();
+    let reusable = req.cache_mode == super::CacheMode::All && req.proof.is_default();
     if reusable {
         if let Some(hit) = lookup(req, start) {
             return Ok(hit);

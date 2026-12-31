@@ -492,6 +492,14 @@ fn sort_program(owner: &str, client: &str) -> (Program, CrateCapPolicy) {
 }
 
 fn try_sort_program(owner: &str, client: &str) -> Result<(Program, CrateCapPolicy), String> {
+    sort_with_dependencies(owner, client, &[])
+}
+
+fn sort_with_dependencies(
+    owner: &str,
+    client: &str,
+    dependencies: &[(&str, &str)],
+) -> Result<(Program, CrateCapPolicy), String> {
     let mut program = Program::default();
     for (i, (owner, source)) in [
         (
@@ -506,9 +514,10 @@ fn try_sort_program(owner: &str, client: &str) -> Result<(Program, CrateCapPolic
             "std-collections",
             include_str!("../../../../std/word-std/crates/std-collections/src/lib.word"),
         ),
-        (owner, client),
     ]
     .into_iter()
+    .chain(dependencies.iter().copied())
+    .chain([(owner, client)])
     .enumerate()
     {
         let mut part = Parser::with_known_types_and_file(
@@ -588,8 +597,18 @@ fn sort_proof_keys(
 ) -> (std::collections::BTreeMap<String, String>, String, String) {
     let (p, policy) = sort_program(owner, src);
     let mut v = Verifier::new(&p).with_cap_policy(policy);
+    prepared_sort_keys(&mut v, owner, name, effect)
+}
+
+fn prepared_sort_keys(
+    v: &mut Verifier<'_>,
+    owner: &str,
+    name: &str,
+    effect: bool,
+) -> (std::collections::BTreeMap<String, String>, String, String) {
     v.prepare();
     let frozen = &mut v.frozen;
+    let p = frozen.program;
     let mut seen = std::collections::BTreeSet::new();
     let mut pending = vec![format!("{owner}::driver")];
     while let Some(key) = pending.pop() {
@@ -668,12 +687,86 @@ fn sort_proof_keys(
         "sort_sift$mono",
         "sort_heap$mono",
         "sort_prefix$mono",
+        "try_insertion$mono",
     ] {
         assert!(keys.contains_key(helper), "{helper} {keys:?}");
     }
     let callback = keys.remove("$closure").unwrap();
     let driver = keys.remove("driver").unwrap();
     (keys, callback, driver)
+}
+
+#[test]
+fn sort_keys_ignore_unreferenced_target_sources() {
+    let src = "pub struct Rec { a:i64, b:i64 }
+        fn driver(inout xs:Vec<Rec>) eff {mem} { xs.sort_by(|a,b| cmp_i64(a.a,b.a)); }";
+    let baseline = sort_proof_keys("app", "Rec", src, false).0;
+    assert!(baseline.len() >= 16);
+    for (package, effect, library, target) in [
+        (
+            "std-os",
+            "os",
+            include_str!("../../../../std/word-std/crates/std-os/src/lib.word"),
+            include_str!("../../../../std/word-std/crates/std-os/src/exec_sh.word"),
+        ),
+        (
+            "std-fs",
+            "fs",
+            include_str!("../../../../std/word-std/crates/std-fs/src/lib.word"),
+            include_str!("../../../../std/word-std/crates/std-fs/src/sys_apple.word"),
+        ),
+    ] {
+        let client = format!("use {}::*; {src}", package.replace('-', "_"));
+        let (p, mut policy) =
+            sort_with_dependencies("app", &client, &[(package, library), (package, target)])
+                .unwrap();
+        policy
+            .crate_budgets
+            .insert(package.into(), ["mem".into(), effect.into()].into());
+        let context = [
+            (package.into(), word_hash::sha256_hex(library.as_bytes())),
+            (
+                format!("target-source:{package}"),
+                word_hash::sha256_hex(target.as_bytes()),
+            ),
+        ]
+        .into();
+        let mut v = Verifier::new(&p)
+            .with_cap_policy(policy)
+            .with_dep_abi_hashes(context);
+        assert_eq!(
+            baseline,
+            prepared_sort_keys(&mut v, "app", "Rec", false).0,
+            "{package}"
+        );
+    }
+}
+
+#[test]
+fn target_sources_and_budgets_follow_the_callee() {
+    for package in ["std-os", "std-fs"] {
+        let mut p = parse("pub fn read() -> i64 {ret 1;} fn caller() -> i64 {ret read();}");
+        p.functions[0].crate_name = package.into();
+        p.functions[1].crate_name = "app".into();
+        let key = |target: &str, allowed: &str| {
+            let mut policy = CrateCapPolicy::for_crate("app", Default::default());
+            policy
+                .crate_budgets
+                .insert(package.into(), [allowed.into()].into());
+            let mut v = Verifier::new(&p)
+                .with_cap_policy(policy)
+                .with_dep_abi_hashes([(format!("target-source:{package}"), target.into())].into());
+            v.prepare();
+            let group = v
+                .frozen
+                .proof_groups(vec![super::UnitId::Function(1)])
+                .remove(0);
+            assert!(group.reusable);
+            group.keys("test").remove(0).digest
+        };
+        assert_ne!(key("one", "mem"), key("two", "mem"));
+        assert_ne!(key("one", "mem"), key("one", "io"));
+    }
 }
 
 #[test]
@@ -1294,6 +1387,42 @@ fn mem_callback_erasure_requires_matching_declared_and_transitive_effects() {
 }
 
 #[test]
+fn sort_get_reuses_pure_seed_only_with_memory_budget() {
+    let src = "fn driver(inout xs:Vec<i64>, view ys:Vec<i64>) req ys.len > 0 eff {mem} {
+        xs.sort_by(|a,b| cmp_i64(a +% ys.get(0),b));
+    }";
+    let (p, mut policy) = sort_program("app", src);
+    policy.crate_budgets.remove("app");
+    let dir = cache_dir("sort_budget");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let (stdlib, seed_policy) = sort_program("app", "fn marker() {}");
+    let seed = Verifier::new(&stdlib)
+        .with_cap_policy(seed_policy)
+        .verify_program(&mut cache, true);
+    assert!(seed.diagnostics.is_empty(), "{:?}", seed.diagnostics);
+    let mut run = |allowed| {
+        policy.allowed_effects = Some(allowed);
+        Verifier::new(&p)
+            .with_cap_policy(policy.clone())
+            .verify_program(&mut cache, true)
+    };
+    let valid = run(["mem".into()].into());
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert_eq!(valid.total_functions - valid.cached_hits, 2);
+    let denied = run(Default::default());
+    assert_ne!(valid.proof_hashes["driver"], denied.proof_hashes["driver"]);
+    assert!(
+        denied
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_CAP_BUDGET_EXCEEDED" && d.function == "driver"),
+        "{:?}",
+        denied.diagnostics
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sort_get_reuses_helpers_and_rechecks_capture_bounds() {
     let dir = cache_dir("sort_get");
     let mut cache = ProofCache::load(dir.to_str().unwrap());
@@ -1347,6 +1476,19 @@ fn sort_get_reuses_helpers_and_rechecks_capture_bounds() {
         );
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sort_get_matches_pure_seed_keys() {
+    let seed = owned_sort_keys("std-collections", "i64", "cmp_i64(a,b)", "direction", false);
+    let src = "fn driver(inout xs:Vec<i64>, view ys:Vec<i64>) req ys.len > 0 eff {mem} {
+        xs.sort_by(|a,b| cmp_i64(a +% ys.get(0),b));
+    }";
+    let (keys, _, _) = sort_proof_keys("app", "i64", src, false);
+    assert!(seed.len() >= 16);
+    for (name, digest) in seed {
+        assert_eq!(digest, keys[&name], "{name}");
+    }
 }
 
 #[test]

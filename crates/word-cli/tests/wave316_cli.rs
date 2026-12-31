@@ -100,7 +100,9 @@ fn untyped_constructor_and_invalid_macro_do_not_cancel_independent_edits() {
         assert!(json.contains(r#""status": "partial""#), "{json}");
         let fixed = fs::read_to_string(dir.0.join("main.word")).unwrap();
         assert!(
-            fixed.contains(r#"io.println("hi");"#) && fixed.contains(tail),
+            fixed.contains(r#"io.println("hi");"#)
+                && fixed.contains("fn main() eff { io }")
+                && fixed.contains(tail),
             "{fixed}"
         );
     }
@@ -132,13 +134,13 @@ fn nested_mutable_calls_write_back_before_short_circuit_rhs() {
 }
 
 #[test]
-fn vector_pushes_preserve_indentation_and_expression_capture_runs() {
+fn vector_pushes_use_formatted_indentation_and_expression_capture_runs() {
     let dir = Scratch::new();
     let std = std_flag();
     write(&dir, "main.word", "fn main() eff { mem, io } {\r\n\tlet ys = vec![1, 2, 3];\r\n\tprintln!(\"n={ys.len()}\");\r\n}\r\n");
     agent(&dir, &["fix", "main.word", &std], 0);
     let fixed = fs::read_to_string(dir.0.join("main.word")).unwrap();
-    assert!(fixed.contains("\tlet ys: Vec<i64> = vec_new();\r\n\tys.push(1);\r\n\tys.push(2);\r\n\tys.push(3);\r\n\tio.println(f\"n={ys.len()}\");"), "{fixed}");
+    assert!(fixed.contains("    let ys: Vec<i64> = vec_new();\n    ys.push(1);\n    ys.push(2);\n    ys.push(3);\n    io.println(f\"n={ys.len()}\");"), "{fixed}");
     let out = command(&dir, &["run", "main.word", "--interp", &std])
         .output()
         .unwrap();

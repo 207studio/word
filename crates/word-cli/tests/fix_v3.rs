@@ -1,3 +1,6 @@
+#[path = "support/formatted.rs"]
+mod formatted;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -80,7 +83,10 @@ impl Case {
     #[cfg(any(unix, windows))]
     fn apply(&self, expected: &str) {
         self.agent(&["fix", "fix.word"], 0);
-        assert_eq!(self.source(), expected.as_bytes());
+        assert_eq!(
+            self.source(),
+            formatted::expected(&self.0, expected).as_bytes()
+        );
         self.unchanged(&["verify", "fix.word", "--no-cache"], 0);
         self.unchanged(&["fix", "fix.word"], 0);
         self.unchanged(&["fix", "fix.word", "--check"], 0);
@@ -147,7 +153,7 @@ fn range_requires_a_manual_choice() {
 
 #[cfg(any(unix, windows))]
 #[test]
-fn preserves_bom_unicode_crlf_and_eof() {
+fn formats_unicode_crlf_and_eof_after_repair() {
     let prefix = "\u{feff}fn f() -> i64 {\r\n\tlet s = \"한글e\u{301}🦀\"; ret (1";
     let case = Case::new(format!("{prefix} }}\r\n"));
     case.plan("E_PARSE", "certain");
@@ -218,7 +224,10 @@ fn explicit_std_and_target_survive_overlay() {
     let source = "use std_core::*;\nfn main() -> i64 { let x = min_i64(2, 3); ret (x }\n";
     let case = Case::new(source);
     case.agent(&["fix", "fix.word", &flag, target], 0);
-    assert_eq!(case.source(), source.replace("(x }", "(x) }").as_bytes());
+    assert_eq!(
+        case.source(),
+        formatted::expected(&case.0, &source.replace("(x }", "(x) }")).as_bytes()
+    );
     let proof = case.unchanged(&["verify", "fix.word", &flag, target, "--no-cache"], 0);
     assert!(proof.contains("macos-arm64"), "{proof}");
 }

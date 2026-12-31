@@ -607,40 +607,107 @@ impl<'a> UnitCx<'_, 'a> {
         st.path_conds.push(Formula::le(q.clone(), num.clone()));
     }
 
-    pub(crate) fn implication_quotients(&self, st: &mut VerifyState, goal: &Formula) {
-        let Formula::Or(parts) = goal else { return };
-        let [negated, _] = parts.as_slice() else {
-            return;
+    pub(crate) fn nonlinear_scope(
+        &self,
+        st: &VerifyState,
+        goal: &Formula,
+        implication: bool,
+    ) -> Option<VerifyState> {
+        let assumption = match goal {
+            Formula::Or(parts) if implication && parts.len() == 2 => {
+                Some(Formula::negation(parts[0].clone()).to_nnf())
+            }
+            _ => None,
         };
-        let terms = st.op_terms.clone();
-        let mut divisions = terms.iter().filter(|t| t.op == BinOp::Div).peekable();
-        if divisions.peek().is_none() {
-            return;
+        if (assumption.is_none() || st.mul_terms.is_empty())
+            && !st.op_terms.iter().any(|t| t.op == BinOp::Div)
+        {
+            return None;
         }
-        st.path_conds
-            .push(Formula::negation(negated.clone()).to_nnf());
-        for term in divisions {
+        let vars = goal.vars();
+        let relevant = |value: &LinExpr| value.coeffs.keys().any(|name| vars.contains(name));
+        let mut scoped = st.clone();
+        if let Some(guard) = assumption {
+            match guard {
+                Formula::And(parts) => scoped.path_conds.extend(parts),
+                other => scoped.path_conds.push(other),
+            }
+            for (a, b, name) in st
+                .mul_terms
+                .iter()
+                .filter(|(_, _, name)| vars.contains(name))
+            {
+                if let Some((BinOp::Mul, _, _, ty)) = st.terms.borrow().binary_of(name) {
+                    self.instantiate_product(&mut scoped, &ty, a, b, name);
+                }
+            }
+        }
+        let mut positive = Vec::new();
+        for term in st
+            .op_terms
+            .iter()
+            .filter(|t| t.op == BinOp::Div && (implication || relevant(&t.value)))
+        {
             let [num, denom] = term.operands.as_slice() else {
                 continue;
             };
+            let zero = LinExpr::constant(0);
+            if !self.is_nonneg(&mut scoped, num) {
+                continue;
+            }
+            let q = &term.value;
             if self
                 .prove(
-                    &st.path_conds,
-                    &Formula::And(vec![
-                        Formula::ge(num.clone(), LinExpr::constant(0)),
-                        Formula::gt(denom.clone(), LinExpr::constant(0)),
-                    ]),
+                    &scoped.path_conds,
+                    &Formula::gt(denom.clone(), zero.clone()),
                 )
                 .is_ok()
             {
-                st.path_conds
-                    .push(Formula::ge(term.value.clone(), LinExpr::constant(0)));
-                Self::quotient_bounds(st, num, denom, &term.value);
+                scoped.path_conds.push(Formula::ge(q.clone(), zero));
+                Self::quotient_bounds(&mut scoped, num, denom, q);
+                positive.push((num, denom, q));
+            } else if self
+                .prove(&scoped.path_conds, &Formula::ne(denom.clone(), zero))
+                .is_ok()
+            {
+                scoped.path_conds.push(Formula::le(q.clone(), num.clone()));
+                if let Some(lower) = num.checked_scale(-1) {
+                    scoped.path_conds.push(Formula::ge(q.clone(), lower));
+                }
             }
         }
+        for &(a, d, qa) in &positive {
+            for &(b, e, qb) in &positive {
+                if d == e
+                    && qa != qb
+                    && self
+                        .prove(&scoped.path_conds, &Formula::le(a.clone(), b.clone()))
+                        .is_ok()
+                {
+                    scoped.path_conds.push(Formula::le(qa.clone(), qb.clone()));
+                }
+            }
+        }
+        Some(scoped)
     }
 
     pub(crate) fn in_type_range(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
+        if let Some(name) = crate::state::single_var(value) {
+            if let Some((a, b, _)) = st.mul_terms.iter().find(|(_, _, n)| n == name) {
+                if Self::bounded_product(st, ty, a, b) {
+                    return true;
+                }
+            }
+            if let Some(term) = st
+                .op_terms
+                .iter()
+                .find(|t| t.op == BinOp::Div && &t.ty == ty && &t.value == value)
+            {
+                if let [num, denom] = term.operands.as_slice() {
+                    return self.division_defined(st, ty, num, denom, true);
+                }
+            }
+        }
         self.check_type_range(st, value, ty, true)
     }
 

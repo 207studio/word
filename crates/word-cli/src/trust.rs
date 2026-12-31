@@ -527,6 +527,34 @@ impl Trust {
         other
     }
 
+    pub fn with_input(mut self, file: &str, program: &ast::Program) -> Self {
+        if program.imports.is_empty()
+            && program.uses.is_empty()
+            && program.consts.is_empty()
+            && program.resources.is_empty()
+            && program.structs.is_empty()
+            && program.enums.is_empty()
+            && program.type_aliases.is_empty()
+            && program.ifaces.is_empty()
+            && program.iface_impls.is_empty()
+            && program.functions.is_empty()
+            && program.dispatch_tables.is_empty()
+            && program.drops.is_empty()
+            && program.extern_fns.is_empty()
+        {
+            self.extra_warnings.insert(Warning {
+                code: "W_EMPTY_INPUT",
+                file: file.to_owned(),
+                line: 1,
+                col: 1,
+                function: String::new(),
+                message: "input has no top-level items to verify".into(),
+                hint: Some("check the input path and file contents".into()),
+            });
+        }
+        self
+    }
+
     pub fn with_warnings(mut self, warnings: &[word_verify::Diagnostic]) -> Self {
         for w in warnings {
             self.extra_warnings.insert(Warning {
@@ -652,13 +680,17 @@ impl Trust {
         self.extra_warnings
             .iter()
             .map(|w| {
+                let context = if w.function.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in fn {}", w.function)
+                };
                 format!(
-                    "warning[{}] {}:{}:{} in fn {}: {}\n",
+                    "warning[{}] {}:{}:{}{context}: {}\n",
                     w.code,
                     relative_file(&w.file),
                     w.line,
                     w.col,
-                    w.function,
                     w.message
                 )
             })

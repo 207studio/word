@@ -553,7 +553,7 @@ mod tests {
         .unwrap();
         let target = "linux-x64";
         let mut ws = ResolvedWorkspace::load_for_target(root, target, None).unwrap();
-        let layers = ProofLayers::new(&ws, true, None);
+        let layers = ProofLayers::new(&ws, crate::single::CacheMode::All, None);
         let summary = crate::ws::verify_workspace_crates(
             &ws,
             &ws.graph.topo_order,

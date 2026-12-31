@@ -19,6 +19,7 @@ struct Interval {
 #[derive(Debug, Clone)]
 pub(crate) struct FrozenRange {
     intervals: Vec<Interval>,
+    field: Option<String>,
     source: String,
     ty: Type,
 }
@@ -121,7 +122,7 @@ impl<'p> UnitCx<'_, 'p> {
 
     fn declared_field_range(&self, decl: &StructDecl, index: usize) -> Option<FrozenRange> {
         let expr = decl.field_ranges.get(index)?.as_ref()?;
-        let (_, ty) = decl.fields.get(index)?;
+        let (field, ty) = decl.fields.get(index)?;
         if !ty.is_integer() {
             return None;
         }
@@ -148,6 +149,7 @@ impl<'p> UnitCx<'_, 'p> {
         }
         Some(FrozenRange {
             intervals,
+            field: Some(field.clone()),
             ty: ty.clone(),
             source: expr.to_source(),
         })
@@ -340,6 +342,7 @@ impl<'p> UnitCx<'_, 'p> {
         }
         let range = FrozenRange {
             intervals,
+            field: None,
             ty: ty.clone(),
             source: expr.to_source(),
         };
@@ -497,12 +500,18 @@ impl<'p> UnitCx<'_, 'p> {
             crate::edits::Written::at(self.sourcemap.as_ref()?, source.span)?
                 .literal(literal, proposed)
         };
-        if let Some(edit) = suggestion() {
-            if let Some(diagnostic) = self.diagnostics[first..]
-                .iter_mut()
-                .find(|d| d.code == "E_RANGE_WRITE" && d.span == *span)
-            {
-                diagnostic.edits.push(edit);
+        let edit = suggestion();
+        if let Some(diagnostic) = self.diagnostics[first..]
+            .iter_mut()
+            .find(|d| d.code == "E_RANGE_WRITE" && d.span == *span)
+        {
+            diagnostic.edits.extend(edit);
+            if let (Some(field), Some(literal), Some(model)) = (
+                &range.field,
+                value.and_then(LinExpr::as_const),
+                &mut diagnostic.counterexample,
+            ) {
+                model.entry(field.clone()).or_insert(literal);
             }
         }
         false

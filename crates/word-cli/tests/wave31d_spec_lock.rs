@@ -1,3 +1,6 @@
+#[path = "support/formatted.rs"]
+mod formatted;
+
 mod support;
 
 use std::fs;
@@ -147,7 +150,7 @@ fn repair(baseline: &str, original: &str, code: &str, expected: &str) {
     }
     assert_eq!(case.text(), original);
     assert!(case.run(&args, 0).contains("fixed"));
-    assert_eq!(case.text(), expected);
+    assert_eq!(case.text(), formatted::expected(&case.scratch.0, expected));
     assert!(case.run(&args, 0).contains("clean"));
     case.run(&["verify", "candidate.word", "--no-cache"], 0);
 }

@@ -866,19 +866,25 @@ impl ConstEval<'_, '_> {
                 to.display()
             ));
         };
-        let (n, from_float) = match v {
-            ConstVal::Float(f) => ((f.to_f64() as i128).clamp(lo, hi), true),
-            other => (other.as_int()?, false),
-        };
-        if (lo..=hi).contains(&n) && !(from_float && n > i128::from(i64::MAX)) {
-            Ok(ConstVal::Int(n))
-        } else {
-            Err(format!(
-                "codegen: const cast of {} to {} is out of range",
-                n,
+        let out_of_range = |value: &dyn std::fmt::Display| {
+            format!(
+                "codegen: const cast of {value} to {} is out of range",
                 to.display()
-            ))
+            )
+        };
+        if let ConstVal::Float(f) = v {
+            let value = f.to_f64();
+            let trunc = value.trunc();
+            if value.is_finite() && trunc >= lo as f64 && trunc < (hi + 1) as f64 {
+                return Ok(ConstVal::Int(trunc as i128));
+            }
+            return Err(out_of_range(&value));
         }
+        let n = v.as_int()?;
+        (lo..=hi)
+            .contains(&n)
+            .then_some(ConstVal::Int(n))
+            .ok_or_else(|| out_of_range(&n))
     }
 
     fn binop(&self, op: BinOp, lhs: &Expr, lv: ConstVal, rv: ConstVal) -> Result<ConstVal, String> {
@@ -1828,6 +1834,30 @@ mod tests {
 
     fn float(f: f64) -> Expr {
         expr(ExprKind::Float(f.to_bits()))
+    }
+
+    #[test]
+    fn float_const_casts_check_truncated_values_across_the_full_integer_range() {
+        let to_u64 = |x| one(Type::U64, cast(x, Type::U64));
+        let half = float(9223372036854775808.0);
+        assert_eq!(to_u64(half.clone()), Ok(i64::MIN));
+        assert_eq!(to_u64(cast(half, Type::F32)), Ok(i64::MIN));
+        assert_eq!(to_u64(float(18446744073709549568.0)), Ok(-2048));
+        assert_eq!(to_u64(float(-0.5)), Ok(0));
+        for value in [
+            -1.0,
+            18446744073709551616.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(to_u64(float(value)).is_err(), "{value}");
+        }
+        let to_i8 = |x| one(Type::I8, cast(float(x), Type::I8));
+        assert_eq!(to_i8(-128.5), Ok(-128));
+        assert_eq!(to_i8(127.5), Ok(127));
+        assert!(to_i8(-129.0).is_err());
+        assert!(to_i8(1000.0).is_err());
     }
 
     fn var(name: &str) -> Expr {

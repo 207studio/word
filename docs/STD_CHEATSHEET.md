@@ -113,7 +113,7 @@ Use native `wordc run app.word -- arg1 arg2` for files, sockets or linked C call
 - `HashMap::contains_key` aliases `contains`, e.g. `m.contains_key(k)`. `HashMap::contains_key_i64`, `HashMap::contains_key_u64` and `HashMap::contains_key_str` follow `contains_i64`, `contains_u64` and `contains_str`, e.g. `names.contains_key_str("key")`.
 
 ## Language and verification tips
-- `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. The cast never truncates.
+- `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`).
 - `ens match ret` supports scalars, tuples, direct structs (`ens match ret { Pair { a, b } => a <= b }`) and nested payloads (`ens match ret { .Ok(Pair { a, b }) => a <= b, .Err(.Worse(p, q)) => p < q, _ => true }`). With a known concrete layout, `mem.size_of::<T>()` is a pure constant in contracts, e.g. `ens ret == mem.size_of::<i64>()`. An unresolved type parameter has no known layout.
 - Declare both operands explicitly, e.g. `let x: u8 = 255; let y: u8 = 1;`. Then `+`, `-` and `*` check that the result fits in `0..=255`. Use `+%`, `-%` and `*%` to wrap modulo 256, e.g. `x +% y` yields `0`.
 - Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference. Closures inherit known `.len` bounds for immutable `view Vec` captures.
@@ -155,7 +155,7 @@ fn main() -> i64 {
 
 **Ghost predicate and test discovery**
 
-Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test --no-cache demo.word` for top-level, non-generic `fn test_*()` cases without cached proofs.
+Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test --no-cache demo.word` for top-level, non-generic `fn test_*()` cases without cached proofs. `--no-user-cache` keeps the seeded stdlib while bypassing the user cache. Empty `.word` files emit `W_EMPTY_INPUT`, rejected by `--deny-warnings`.
 A normal unit return or `i64` zero passes. Implication `a ==> b` works in contracts (desugared to `!a || b`).
 
 ```word

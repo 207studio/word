@@ -288,7 +288,7 @@ fn certain_rust_syntax_edits_are_replayed() {
     agent(&dir, &["fix", "a.word"], 0);
     assert_eq!(
         fs::read_to_string(dir.0.join("a.word")).unwrap(),
-        input.replace("mut ", "").replace("return", "ret")
+        "fn main() -> i64 {\n    let x = 1;\n    x = 2;\n    ret x;\n}\n"
     );
 }
 

@@ -362,3 +362,233 @@ fn builtin_ordered_products() {
     error(&mono.replace("0<=c", "-10<=c"), "E_POSTCOND_FAIL");
     error(&mono.replace("ret<=", "ret<"), "E_POSTCOND_FAIL");
 }
+
+#[test]
+fn wave317_float_cast_literals() {
+    for (ty, value, expected) in [
+        ("i8", "-128.99", "-128"),
+        ("u8", "255.99", "255"),
+        ("u8", "-0.99", "0"),
+        ("i16", "32767.9", "32767"),
+        ("u16", "65535.1", "65535"),
+        ("i32", "-2147483648.9", "-2147483648"),
+        ("u32", "4294967295.5", "4294967295"),
+        ("i64", "9223372036854774784.0", "9223372036854774784"),
+        ("i64", "-9223372036854775808.0", "-9223372036854775808"),
+    ] {
+        passes(&format!(
+            "fn f()->{ty} ens ret=={expected} {{ret ({value}) as {ty};}}"
+        ));
+        passes(&format!(
+            "const X:{ty}=({value}) as {ty}; fn f()->{ty} ens ret=={expected} {{ret X;}}"
+        ));
+    }
+    passes("fn f()->u64 ens ret>9223372036854775807 {ret 18446744073709549568.0 as u64;}");
+    assert_eq!(
+        crate::numeric::checked_float_integer(18446744073709549568.0, &word_ast::Type::U64),
+        Some(18446744073709549568)
+    );
+    for (ty, value) in [
+        ("i8", "-129.0"),
+        ("u8", "300.5"),
+        ("u8", "-1.0"),
+        ("i16", "32768.0"),
+        ("u16", "65536.0"),
+        ("i32", "2147483648.0"),
+        ("u32", "4294967295.0 as f32"),
+        ("i64", "9223372036854775807.0"),
+        ("i64", "1e300"),
+        ("u64", "18446744073709551616.0"),
+        ("i64", "0.0/0.0"),
+        ("u64", "1.0/0.0"),
+        ("i64", "-1.0/0.0"),
+    ] {
+        for src in [
+            format!("fn f()->{ty} {{ret ({value}) as {ty};}}"),
+            format!("const X:{ty}=({value}) as {ty};"),
+        ] {
+            let d = error(&src, "E_CAST_RANGE");
+            assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{src} {d:?}");
+        }
+    }
+}
+
+#[test]
+fn wave317_float_cast_guards() {
+    for ty in ["f32", "f64"] {
+        for guard in ["x>=0.0 && x<=255.0", "-1.0<x && x<256.0"] {
+            passes(&format!("fn f(x:{ty})->u8 req {guard} {{ret x as u8;}}"));
+            passes(&format!(
+                "fn f(x:{ty})->u8 {{if {guard} {{ret x as u8;}} ret 0;}}"
+            ));
+        }
+        for guard in [
+            "",
+            "req x>=0.0",
+            "req x<=255.0",
+            "req x>= -1.0 && x<=255.0",
+            "req x>=0.0 && x<=300.0",
+            "req !(x<0.0 || x>255.0)",
+        ] {
+            error(
+                &format!("fn f(x:{ty})->u8 {guard} {{ret x as u8;}}"),
+                "E_CAST_RANGE",
+            );
+        }
+        for int in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"] {
+            error(
+                &format!("fn f(x:{ty})->{int} {{ret x as {int};}}"),
+                "E_CAST_RANGE",
+            );
+        }
+    }
+}
+
+#[test]
+fn wave317_nonlinear_implications() {
+    for (params, proposition, false_claim) in [
+        (
+            "x:i64",
+            "(0<=x && x<=1000000) ==> x*x>=x",
+            "(0<=x && x<=1000000) ==> x*x>x",
+        ),
+        ("k:i64", "k!=0 ==> 100/k<=100", "k!=0 ==> 100/k>=0"),
+        (
+            "x:i64",
+            "(0<=x && x<=1000) ==> x*x<=1000000",
+            "(0<=x && x<=1000) ==> x*x<1000000",
+        ),
+        (
+            "a:i64,k:i64",
+            "(a>=0 && k!=0) ==> (a/k<=a && a/k>= -a)",
+            "(a>=0 && k!=0) ==> a/k>=0",
+        ),
+        (
+            "a:i64,b:i64,d:i64",
+            "(0<=a && a<=b && d>0) ==> a/d<=b/d",
+            "(0<=a && a<=b && d<0) ==> a/d<=b/d",
+        ),
+    ] {
+        for (test, code) in [
+            (
+                format!("fn f({params}) ens {proposition} {{}}"),
+                "E_POSTCOND_FAIL",
+            ),
+            (
+                format!("fn f({params}) {{assert({proposition});}}"),
+                "E_ASSERT_FAIL",
+            ),
+        ] {
+            passes(&test);
+            error(&test.replace(proposition, false_claim), code);
+        }
+    }
+    let src = "fn f(a:i64,b:i64,d:i64) req 0<=a && a<=b && d>0 ens a/d<=b/d {}";
+    passes(src);
+    error(&src.replace("d>0", "d<0"), "E_POSTCOND_FAIL");
+    error(&src.replace("a/d<=b/d", "a/d<b/d"), "E_POSTCOND_FAIL");
+    error(&src.replace("a<=b", "a>=b"), "E_POSTCOND_FAIL");
+    error(
+        "fn f(x:i64) ens (0<=x && x<=1000000) ==> x*x>=x ens x>=0 {}",
+        "E_POSTCOND_FAIL",
+    );
+    error(
+        "fn f(x:i64) {assert((0<=x && x<=1000000) ==> x*x>=x);assert(x>=0);}",
+        "E_ASSERT_FAIL",
+    );
+}
+
+#[test]
+fn wave317_enum_projections() {
+    let qty = "fn qty(c:Cmd)->i64 {match c {Cmd::Add(_,q)=>{ret q;}, _=>{ret 0;}}}";
+    let src = format!("{CMD} {qty} fn t() ens qty(make_add(3,7))==7 {{}}");
+    passes(&src);
+    passes(&src.replace("make_add(3,7)", "Cmd::Add(3,7)"));
+    passes(&src.replace("make_add(3,7))==7", "Cmd::Remove(7))==0"));
+    passes(&src.replace(
+        "ens qty(make_add(3,7))==7 {}",
+        "{assert(qty(make_add(3,7))==7);}",
+    ));
+    error(
+        &src.replace("make_add(3,7)", "make_add(7,3)"),
+        "E_POSTCOND_FAIL",
+    );
+    let nested = format!("{CMD} {qty} fn t()->i64 ens ret==7 {{ret qty(make_add(7,3));}}");
+    let direct = SWAPPED.replace("let c=make_bad(7,3);match c", "match make_bad(7,3)");
+    let branch = direct.replace(
+        "match make_bad(7,3) {Cmd::Add(a,_)=>{ret a;}, _=>{ret 0;}}",
+        "if let Cmd::Add(a,_)=make_bad(7,3) {ret a;} ret 0;",
+    );
+    for src in [direct, branch, nested] {
+        let d = error(&src, "E_POSTCOND_FAIL");
+        assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{src} {d:?}");
+        assert_eq!(d.counterexample.unwrap()["ret"], 3);
+        passes(&src.replace("ret==7", "ret==3"));
+    }
+}
+
+#[test]
+fn wave317_fields() {
+    let src = "struct Refined {key:i64{0..=100}} fn f(){let x=Refined{key:900};}";
+    for n in [0, 100] {
+        passes(&src.replace("900", &n.to_string()));
+    }
+    for n in [-1, 101, 900] {
+        let d = error(&src.replace("900", &n.to_string()), "E_RANGE_WRITE");
+        assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{d:?}");
+        assert_eq!(d.counterexample.unwrap()["key"], n);
+    }
+}
+
+#[test]
+fn wave317_empty_vector_capture() {
+    let check = |guard: &str| {
+        vectors(&format!(
+        "fn driver(inout xs:Vec<i64>,view ys:Vec<i64>) {guard} eff {{mem}} {{xs.sort_by(|a,b|cmp_i64(ys.get(0),b));}}"
+    ), false)
+    };
+    for guard in ["", "req ys.len>=0"] {
+        let d = check(guard);
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].code, "E_PRECOND_FAIL");
+        assert_eq!(d[0].cause, crate::DiagCause::RealCounterexample, "{d:?}");
+        let m = d[0].counterexample.as_ref().unwrap();
+        assert_eq!((m["ys.len"], m["len"], m["index"]), (0, 0, 0));
+    }
+    let safe = check("req ys.len>0");
+    assert!(safe.is_empty(), "{safe:?}");
+    let d = check("req xs.len==0");
+    assert!(
+        d.iter()
+            .all(|e| e.cause != crate::DiagCause::RealCounterexample),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn wave317_ordered_float_endpoints() {
+    for (ty, lo, end) in [
+        ("i64", "-9223372036854775808.0", "9223372036854775808.0"),
+        ("u64", "0.0", "18446744073709551616.0"),
+        ("i32", "-2147483648.0", "2147483648.0"),
+        ("u32", "0.0", "4294967296.0"),
+    ] {
+        for from in ["f32", "f64"] {
+            let src = format!("fn f(x:{from})->{ty} req {lo}<=x && x<{end} {{ret x as {ty};}}");
+            passes(&src);
+            error(&src.replace("x<", "x<="), "E_CAST_RANGE");
+        }
+    }
+    error("fn f(x:f64)->i64 req x>= -9223372036854775808.0 && x<=9223372036854775807.0 {ret x as i64;}","E_CAST_RANGE");
+    error(
+        "fn f(x:f32)->u32 req x>=0.0 && x<=4294967295.0 {ret x as u32;}",
+        "E_CAST_RANGE",
+    );
+    error(
+        "fn f(x:f64)->u8 req 0.0<=x && x<=255.0 {x=300.5;ret x as u8;}",
+        "E_CAST_RANGE",
+    );
+    passes("fn f(x:f64)->u8 req 0.0<=x && x<=255.0 {let y=x;ret y as u8;}");
+    passes("fn f()->u8 ens ret==2 {let x:f32=2.9;ret x as u8;}");
+    error("fn f()->u8 ens ret==3 {ret 2.9 as u8;}", "E_POSTCOND_FAIL");
+}

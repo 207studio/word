@@ -32,6 +32,7 @@ struct ProofReads {
     summaries: BTreeMap<(String, Option<String>), String>,
     spec_calls: BTreeSet<String>,
     projections: BTreeMap<DefId, Projection>,
+    projected: BTreeMap<String, (crate::prov::Placement, BTreeSet<String>)>,
 }
 
 enum Projection {
@@ -400,6 +401,7 @@ impl Frozen<'_> {
         spec_calls: &BTreeSet<String>,
         forwarded: Option<&str>,
         aliases: &ProofTypes,
+        projection: Option<&crate::prov::Placement>,
     ) -> String {
         let mut h = DomainHasher::new("WORD_SUMMARY_3");
         h.write_str(&aliases.function(key));
@@ -480,7 +482,14 @@ impl Frozen<'_> {
             h.write_tag("IndexedExtent");
             optional(&mut h, self.indexed_extent(getter.def_id).as_deref());
         }
-        let placement = self.placed.placements.get(key);
+        let skip = aliases.forwarded_captures(key);
+        let callback = !skip.is_empty() && word_ast::is_closure_body_name(name);
+        let empty = crate::prov::Placement::default();
+        let placement = if callback {
+            Some(&empty)
+        } else {
+            projection.or_else(|| self.placed.placements.get(key))
+        };
         h.write_bool(placement.is_some());
         if let Some(placement) = placement {
             h.write_bytes(&placement.canonical_bytes());
@@ -488,7 +497,6 @@ impl Frozen<'_> {
         let writes = self.param_writes.get(key);
         h.write_bool(writes.is_some());
         if let Some(writes) = writes {
-            let skip = aliases.forwarded_captures(key);
             h.write_u64((writes.bits.len() - skip.len()) as u64);
             for (i, &bit) in writes.bits.iter().enumerate() {
                 if !skip.contains(&i) {
@@ -499,9 +507,18 @@ impl Frozen<'_> {
         let effects = self.fn_effects.get(key);
         h.write_bool(effects.is_some());
         if let Some(effects) = effects {
-            h.write_u64(effects.len() as u64);
             let mut entries: Vec<_> = effects
                 .iter()
+                .filter(|(source, via)| {
+                    !callback
+                        && !(projection.is_some()
+                            && source.effect == "mem"
+                            && source.via_type.is_none()
+                            && via
+                                .as_ref()
+                                .is_some_and(|k| !aliases.forwarded_captures(k).is_empty())
+                            && aliases.forwarded_callback_owner(&source.origin))
+                })
                 .map(|(source, via)| {
                     let origin = if source.origin.is_empty() {
                         &self.cap_policy.crate_name
@@ -527,6 +544,7 @@ impl Frozen<'_> {
                 })
                 .collect();
             entries.sort_unstable();
+            h.write_u64(entries.len() as u64);
             for (effect, origin, sealed, ty, via) in entries {
                 h.write_str(effect);
                 h.write_str(origin);
@@ -614,10 +632,31 @@ impl Frozen<'_> {
         } else {
             aliases
         };
-        let aliases = aliases.with_forwarded_captures(
-            self.forwarded_captures(f, &reads.spec_calls)
-                .unwrap_or_default(),
-        );
+        let slots = self
+            .forwarded_captures(f, &reads.spec_calls)
+            .filter(|slots| {
+                let has_memory = slots.keys().any(|key| {
+                    word_ast::is_closure_body_name(key.rsplit("::").next().unwrap())
+                        && self
+                            .fn_effects
+                            .get(key)
+                            .is_some_and(|effects| !effects.is_empty())
+                });
+                !has_memory
+                    || slots.iter().all(|(key, range)| {
+                        if !word_ast::is_static_instance_name(key)
+                            || reads.projected.contains_key(key)
+                        {
+                            return true;
+                        }
+                        let Some(projected) = self.projected_borrows(key, range.clone()) else {
+                            return false;
+                        };
+                        reads.projected.insert(key.clone(), projected);
+                        true
+                    })
+            });
+        let aliases = aliases.with_forwarded_captures(slots.unwrap_or_default());
         let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
         let typed = self.typed_body(unit, &mut input).is_some();
         let mut edges = self
@@ -632,9 +671,17 @@ impl Frozen<'_> {
         deps.write_bool(recursive);
         let descent_complete =
             !recursive || UnitCx::new(self).descent_dependencies(unit, &name, &mut deps, reads);
+        let projection = |key: &str| {
+            reads
+                .projected
+                .get(key)
+                .filter(|_| !aliases.forwarded_captures(key).is_empty())
+        };
         let direct = edges.clone();
         let queries = [
-            self.placed.asked.get(&name),
+            projection(&name)
+                .map(|(_, asked)| asked)
+                .or_else(|| self.placed.asked.get(&name)),
             self.param_writes.get(&name).map(|w| &w.callees),
         ];
         for asked in queries.into_iter().flatten() {
@@ -673,11 +720,16 @@ impl Frozen<'_> {
             }
         }
         deps.write_dependency(DependencyKind::EffectPolicy);
-        let seals = self.cap_policy.sealed.iter().filter(|(key, _)| {
-            *key == owner
-                || inputs.owners.contains(*key)
-                || (inputs.owners.contains("") && *key == &self.cap_policy.crate_name)
-        });
+        let relevant = |key: &str| {
+            key == owner
+                || inputs.owners.contains(key)
+                || (inputs.owners.contains("") && key == self.cap_policy.crate_name)
+        };
+        let seals = self
+            .cap_policy
+            .sealed
+            .iter()
+            .filter(|(key, _)| relevant(key));
         deps.write_u64(seals.clone().count() as u64);
         for (key, effects) in seals {
             deps.write_str(key);
@@ -699,10 +751,9 @@ impl Frozen<'_> {
                 }
             }
         }
-        let selected = self
-            .dep_abi_hashes
-            .iter()
-            .filter(|(owner, _)| owner.starts_with("target-source:") || !inputs.complete);
+        let selected = self.dep_abi_hashes.iter().filter(|(key, _)| {
+            !inputs.complete || key.strip_prefix("target-source:").is_some_and(relevant)
+        });
         deps.write_u64(selected.clone().count() as u64);
         for (owner, hash) in selected {
             deps.write_dependency(if owner.starts_with("target-source:") {
@@ -731,12 +782,18 @@ impl Frozen<'_> {
         let forwarded = crate::summary::forwarded_callback(f);
         let mut leaf = |key: &str| {
             if !aliases.is_empty() {
-                return self.summary(key, &reads.spec_calls, forwarded, &aliases);
+                return self.summary(
+                    key,
+                    &reads.spec_calls,
+                    forwarded,
+                    &aliases,
+                    projection(key).map(|(p, _)| p),
+                );
             }
             reads
                 .summaries
                 .entry((key.to_owned(), forwarded.map(str::to_owned)))
-                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded, &aliases))
+                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded, &aliases, None))
                 .clone()
         };
         let interface = record::digest(

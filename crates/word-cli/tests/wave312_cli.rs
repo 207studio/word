@@ -1,3 +1,6 @@
+#[path = "support/formatted.rs"]
+mod formatted;
+
 mod support;
 
 use std::{fs, path::Path};
@@ -282,8 +285,8 @@ fn formatted_prints_are_verified_and_failed_edits_are_atomic() {
     assert!(json.contains(r#""ok": true"#), "{json}");
     let fixed = fs::read_to_string(&file).unwrap();
     for expected in [
-        r#"io.print("total="); io.println(x)"#,
-        r#"io.print(x); io.print(" and "); io.println(x + 1)"#,
+        "io.print(\"total=\");\n    io.println(x)",
+        "io.print(x);\n    io.print(\" and \");\n    io.println(x + 1)",
         r#"io.println("literal")"#,
     ] {
         assert!(fixed.contains(expected), "{fixed}");
@@ -368,7 +371,10 @@ fn check_println_repairs(dir: &Scratch) {
             let fixed = fs::read_to_string(dir.0.join(file)).unwrap();
             assert_eq!(
                 fixed,
-                source.replace(r#"println!("total={}", x)"#, expected)
+                formatted::expected(
+                    &dir.0,
+                    &source.replace(r#"println!("total={}", x)"#, expected)
+                )
             );
             agent(dir, &["verify", file, "--std=kit"], 0);
             assert_output(dir, file, "total=7\n");

@@ -68,9 +68,9 @@ impl LoadError {
 }
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("verify", "<file.word> [--deny-warnings] [--spec-lock=<baseline.word> [--allow-safe-effects] [--lock-tests] [--lock-asserts]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]"),
-    ("build", "<file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]"),
-    ("run", "<file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache] [-- args...]\n       wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"),
+    ("verify", "<file.word> [--deny-warnings] [--spec-lock=<baseline.word> [--allow-safe-effects] [--lock-tests] [--lock-asserts]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-user-cache|--no-cache]"),
+    ("build", "<file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-user-cache|--no-cache]"),
+    ("run", "<file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-user-cache|--no-cache] [-- args...]\n       wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-user-cache|--no-cache]"),
     #[cfg(unix)]
     ("test", test::USAGE),
     ("fix", fix::USAGE),
@@ -487,13 +487,16 @@ fn compiler_main() {
     if wants_help(&args[2..]) {
         if let Some((_, usage)) = COMMANDS.iter().find(|(name, _)| *name == cmd) {
             println!("Usage: wordc {cmd} {usage}");
+            if matches!(cmd, "verify" | "build" | "run" | "test") {
+                println!("{}", single::CacheMode::HELP);
+            }
             if matches!(cmd, "verify" | "build" | "run" | "ir") {
                 println!("Proof options: --solver=z3 --runtime-checks");
             }
             return;
         }
         if cmd == "audit" {
-            println!("Usage: wordc audit [dir] [--verify] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]\n{}", ws::AUDIT_HELP);
+            println!("Usage: wordc audit [dir] [--verify] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-user-cache|--no-cache]\n{}\n{}", ws::AUDIT_HELP, single::CacheMode::HELP);
             return;
         }
     }
@@ -600,7 +603,7 @@ fn cmd_ir(args: &[String]) {
             file: &file,
             target: &target,
             std_dir: std_dir.as_deref(),
-            use_cache: !proof.is_default(),
+            cache_mode: (!proof.is_default()).into(),
             jobs: crate::ws::default_jobs(),
             artifact: ArtifactKind::build(&target, false),
         }),
@@ -1180,7 +1183,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut file: Option<String> = None;
     let mut format_agent = false;
-    let mut use_cache = true;
+    let mut cache_mode = crate::single::CacheMode::All;
     let mut jobs = ws::default_jobs();
     let mut out_path = String::from("a.word.out");
     let mut out_explicit = false;
@@ -1296,8 +1299,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
                 );
             }
             *flag = true;
-        } else if arg == "--no-cache" || trust::proof_flag(arg, &mut proof) {
-            use_cache &= arg != "--no-cache";
+        } else if cache_mode.flag(arg) || trust::proof_flag(arg, &mut proof) {
         } else if cmd == "run" && arg == "--interp" {
             interp = true;
         } else if cmd == "run" && arg == "--leak-check" {
@@ -1562,7 +1564,7 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
         file: &file,
         target: &target,
         std_dir: std_dir.as_deref(),
-        use_cache,
+        cache_mode,
         jobs,
         artifact: match cmd {
             "verify" => ArtifactKind::CheckOnly,

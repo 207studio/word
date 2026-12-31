@@ -128,14 +128,19 @@ impl Dependencies {
         cache: &ProofLayers,
         options: &ProofOptions,
     ) -> Option<CrateVerifyResult> {
-        record::read(
-            cache.dir.as_deref()?,
-            DOMAIN_PROOF,
-            &self.key(library, options)?,
-            self.inputs.as_bytes(),
-        )
-        .and_then(|record| Self::decode(record, ws, name, options))
-        .or_else(|| self.seeded(ws, name, library, cache.fallback(name)?))
+        cache
+            .dir
+            .as_deref()
+            .and_then(|dir| {
+                record::read(
+                    dir,
+                    DOMAIN_PROOF,
+                    &self.key(library, options)?,
+                    self.inputs.as_bytes(),
+                )
+            })
+            .and_then(|record| Self::decode(record, ws, name, options))
+            .or_else(|| self.seeded(ws, name, library, cache.fallback(name)?))
     }
 
     fn seeded(

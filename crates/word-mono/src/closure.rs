@@ -199,7 +199,30 @@ impl Closures {
                     self.sequence_block(then_body);
                     self.sequence_block(else_body);
                 }
-                StmtKind::While { body, .. } => self.sequence_block(body),
+                StmtKind::While {
+                    test_prefix,
+                    cond,
+                    body,
+                    ..
+                } => {
+                    self.sequence_block(test_prefix);
+                    if self.sequence_condition(cond) {
+                        let span = cond.span;
+                        let name = format!("$closure_test_{}_{}", span.line, span.col);
+                        let value = std::mem::replace(cond, var(&name, span));
+                        test_prefix.push(Stmt {
+                            span,
+                            kind: StmtKind::Let {
+                                name,
+                                ownership: Ownership::Copy,
+                                ty: Type::Bool,
+                                refinement: None,
+                                value,
+                            },
+                        });
+                    }
+                    self.sequence_block(body);
+                }
                 StmtKind::Match { scrutinee, arms }
                 | StmtKind::LetMatch {
                     scrutinee, arms, ..
@@ -798,6 +821,138 @@ impl Mono<'_> {
         })
     }
 
+    fn scalar_expression(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Bool(_) => true,
+            ExprKind::BinOp(_, a, b) => Self::scalar_expression(a) && Self::scalar_expression(b),
+            ExprKind::UnOp(_, v) => Self::scalar_expression(v),
+            _ => false,
+        }
+    }
+
+    fn result_interval(
+        &self,
+        expr: &Expr,
+        known: &HashMap<&str, (i128, i128)>,
+    ) -> Option<(i128, i128)> {
+        match &expr.kind {
+            ExprKind::Int(n) => Some((*n as i128, *n as i128)),
+            ExprKind::Var(name) => known.get(name.as_str()).copied(),
+            ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), lhs, rhs) => {
+                if !Self::scalar_expression(expr) {
+                    return None;
+                }
+                let (a, b) = self.result_interval(lhs, known)?;
+                let (c, d) = self.result_interval(rhs, known)?;
+                if *op == BinOp::Add {
+                    Some((a.checked_add(c)?, b.checked_add(d)?))
+                } else {
+                    Some((a.checked_sub(d)?, b.checked_sub(c)?))
+                }
+            }
+            ExprKind::Call { callee, args, .. } if self.lookup_local(callee).is_none() => {
+                let index = self.fns.find(callee, &self.crate_name)?;
+                let FnRef::Fn(f) = self.fns.items[index].decl else {
+                    return None;
+                };
+                let endpoint = |e: &Expr| match &e.kind {
+                    ExprKind::Int(n) => Some((*n as i128, *n as i128)),
+                    ExprKind::Var(name) => {
+                        let i = f
+                            .params
+                            .iter()
+                            .position(|p| p.name == *name && p.ownership == Ownership::Copy)?;
+                        self.result_interval(args.get(i)?, known)
+                    }
+                    _ => None,
+                };
+                if let Some(r) = f.ret_refinement.as_ref().and_then(Expr::range_spec) {
+                    return Some((
+                        endpoint(r.lower)?.0,
+                        endpoint(r.upper)?
+                            .1
+                            .checked_sub(i128::from(!r.upper_closed))?,
+                    ));
+                }
+                let mut lower = None;
+                let mut upper = None;
+                let mut pending = f.ensures.iter().collect::<Vec<_>>();
+                while let Some(e) = pending.pop() {
+                    let ExprKind::BinOp(op, lhs, rhs) = &e.kind else {
+                        continue;
+                    };
+                    let ret = |v: &Expr| matches!(&v.kind, ExprKind::Var(n) if n == "ret");
+                    match op {
+                        BinOp::And => pending.extend([lhs.as_ref(), rhs.as_ref()]),
+                        BinOp::Le if ret(rhs) => lower = endpoint(lhs).map(|r| r.0),
+                        BinOp::Le if ret(lhs) => upper = endpoint(rhs).map(|r| r.1),
+                        BinOp::Ge if ret(lhs) => lower = endpoint(rhs).map(|r| r.0),
+                        BinOp::Ge if ret(rhs) => upper = endpoint(lhs).map(|r| r.1),
+                        BinOp::Eq if ret(lhs) => return endpoint(rhs),
+                        _ => {}
+                    }
+                }
+                Some((lower?, upper?))
+            }
+            _ => None,
+        }
+    }
+
+    fn inferred_result<'b>(
+        &self,
+        body: &'b [Stmt],
+        mut known: HashMap<&'b str, (i128, i128)>,
+    ) -> Option<CallableRange> {
+        let mut lower = i128::MAX;
+        let mut upper = i128::MIN;
+        for stmt in body {
+            match &stmt.kind {
+                StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } => {
+                    let interval = self.result_interval(value, &known);
+                    if !Self::scalar_expression(value) {
+                        known.clear();
+                    }
+                    known.remove(name.as_str());
+                    if let Some(r) = interval {
+                        known.insert(name, r);
+                    }
+                }
+                StmtKind::Return(expr) => {
+                    let (lo, hi) = self.result_interval(expr, &known)?;
+                    lower = lower.min(lo);
+                    upper = upper.max(hi);
+                }
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } if Self::scalar_expression(cond) => {
+                    for branch in [then_body, else_body] {
+                        if !branch.is_empty() {
+                            let r = self.inferred_result(branch, known.clone())?;
+                            lower = lower.min(r.lower);
+                            upper = upper.max(r.upper);
+                        }
+                    }
+                    if [then_body, else_body].iter().any(|branch| {
+                        !branch.is_empty()
+                            && !matches!(branch.last().map(|s| &s.kind), Some(StmtKind::Return(_)))
+                    }) {
+                        known.clear();
+                    }
+                }
+                _ => return None,
+            }
+        }
+        (lower <= upper && i64::try_from(lower).is_ok() && i64::try_from(upper).is_ok()).then_some(
+            CallableRange {
+                lower,
+                upper,
+                upper_closed: true,
+            },
+        )
+    }
+
     fn closure_decl(
         &self,
         c: &ClosureExpr,
@@ -834,6 +989,27 @@ impl Mono<'_> {
                 body
             }
         };
+        let result = sig.result.refinement.or_else(|| {
+            if callback.kind != CallableKind::FnMut || sig.result.ty != Type::I64 {
+                return None;
+            }
+            let known = c
+                .params
+                .iter()
+                .zip(&sig.inputs)
+                .filter_map(|(p, input)| {
+                    let range = input.refinement?;
+                    Some((
+                        p.name.as_str(),
+                        (
+                            range.lower,
+                            range.upper.checked_sub(i128::from(!range.upper_closed))?,
+                        ),
+                    ))
+                })
+                .collect();
+            self.inferred_result(&body, known)
+        });
         FnDecl {
             is_pub: false,
             crate_name: self.crate_name.clone(),
@@ -841,10 +1017,7 @@ impl Mono<'_> {
             params,
             ret_ty: sig.result.ty.clone(),
             ret_ownership: Ownership::Copy,
-            ret_refinement: sig
-                .result
-                .refinement
-                .map(|r| r.predicate(Subject::Return(()), c.origin)),
+            ret_refinement: result.map(|r| r.predicate(Subject::Return(()), c.origin)),
             effects,
             requires: Vec::new(),
             ensures: Vec::new(),

@@ -55,6 +55,7 @@ struct Expansion<'s, 'v, 'p> {
     active: Vec<(String, String)>,
     remaining: usize,
     in_definition: bool,
+    replay: bool,
     purpose: Purpose<'s>,
 }
 
@@ -66,6 +67,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             active: Vec::new(),
             remaining: EXPANSION_BUDGET,
             in_definition: false,
+            replay: false,
             purpose: Purpose::Definition,
         }
     }
@@ -98,8 +100,11 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             return None;
         }
         let sig = self.cx.view.sig_named(owner, callee)?;
+        if self.replay && (sig.is_ghost || !sig.requires.is_empty() || sig.crate_name != owner) {
+            return None;
+        }
         let defined = has_definition(&sig);
-        let contract = (!sig.is_ghost)
+        let contract = (!sig.is_ghost && !self.replay)
             .then(|| sig.ensures.iter().find_map(returned_definition))
             .flatten();
         let inline = defined && contract.is_none();
@@ -383,6 +388,28 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 let scrutinee = Box::new(self.expr(scrutinee, owner, scope, depth)?);
+                if let (Some(outer), Some((en, tag, payload, args))) =
+                    (scope, self.cx.payload_enum_ctor(&scrutinee))
+                {
+                    let (st, subst) = self.inputs?;
+                    self.cx.proof_arithmetic(&scrutinee, st, subst)?;
+                    let arm = crate::enum_eq::selected_arm(arms, en, tag, args)?;
+                    let [Stmt {
+                        kind: StmtKind::Expr(body),
+                        ..
+                    }] = arm.body.as_slice()
+                    else {
+                        return None;
+                    };
+                    let mut nested = Bindings {
+                        sig: outer.sig,
+                        values: outer.values.clone(),
+                    };
+                    if let Some(binding) = &arm.binding {
+                        nested.values.insert(binding, payload?.clone());
+                    }
+                    return self.expr(body, owner, Some(&nested), depth);
+                }
                 let mut arms = arms.clone();
                 for arm in &mut arms {
                     let [Stmt {
@@ -419,6 +446,12 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             }
             ExprKind::FieldAccess(base, field) => {
                 let base = self.expr(base, owner, scope, depth)?;
+                if let ExprKind::StructLit { fields, .. } = base.kind {
+                    return fields
+                        .into_iter()
+                        .find(|(name, _)| name == field)
+                        .map(|(_, value)| value);
+                }
                 field_path(&base)?;
                 ExprKind::FieldAccess(Box::new(base), field.clone())
             }
@@ -562,6 +595,36 @@ impl UnitCx<'_, '_> {
         expansion
             .call(&f.crate_name, &f.name, &args, None, 0)
             .is_some()
+    }
+
+    pub(crate) fn inline_return_call(&self, f: &FnDecl) -> Option<FnDecl> {
+        let [Stmt {
+            kind: StmtKind::Return(expr),
+            ..
+        }] = f.body.as_slice()
+        else {
+            return None;
+        };
+        let ExprKind::Call { callee, args, .. } = &expr.kind else {
+            return None;
+        };
+        if !f.ret_ty.is_integer()
+            || !args
+                .iter()
+                .any(|e| matches!(e.kind, ExprKind::Call { .. } | ExprKind::EnumVariant { .. }))
+        {
+            return None;
+        }
+        let mut entry = VerifyState::new();
+        entry.crate_name.clone_from(&f.crate_name);
+        let subst = HashMap::new();
+        let mut expansion = Expansion::new(self);
+        expansion.inputs = Some((&entry, &subst));
+        expansion.replay = true;
+        let value = expansion.call(&f.crate_name, callee, args, None, 0)?;
+        let mut replay = f.clone();
+        replay.body[0].kind = StmtKind::Return(value);
+        Some(replay)
     }
 
     pub(crate) fn definition_of(

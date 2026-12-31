@@ -62,6 +62,15 @@ impl ProofTypes {
             .unwrap_or_default()
     }
 
+    pub fn forwarded_callback_owner(&self, owner: &str) -> bool {
+        self.0.as_ref().is_some_and(|symbols| {
+            symbols.forwarded.keys().any(|key| {
+                let (origin, name) = key.split_once("::").unwrap_or(("", key));
+                origin == owner && word_ast::is_closure_body_name(name)
+            })
+        })
+    }
+
     pub(crate) fn capture_slots(&self, f: &FnDecl) -> Range<usize> {
         if self.0.as_ref().is_none_or(|s| s.forwarded.is_empty()) {
             return 0..0;
@@ -137,6 +146,17 @@ impl ProofTypes {
             return summary.canonical_bytes();
         }
         let mut normalized = summary.clone();
+        let slots = self.forwarded_captures(&summary.canonical_key);
+        if !slots.is_empty() {
+            normalized.derefs_params.retain(|i| !slots.contains(i));
+            normalized
+                .derefs_param_fields
+                .retain(|i, _| !slots.contains(i));
+            if self.erased(&summary.canonical_key) {
+                normalized.direct_effects.clear();
+                normalized.transitive_effects.clear();
+            }
+        }
         normalized.canonical_key = name.into_owned();
         normalized.scc_members = summary
             .scc_members

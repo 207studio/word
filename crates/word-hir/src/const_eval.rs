@@ -504,13 +504,19 @@ impl<'a> EvalCtx<'a> {
                     });
                 }
                 let (lo, hi) = to.int_bounds()?;
-                let from_float = matches!(v, ConstVal::Float(_));
                 let n = match v {
                     ConstVal::Int(n) => n,
                     ConstVal::Bool(b) => i128::from(b),
-                    ConstVal::Float(bits) => (f64::from_bits(bits) as i128).clamp(lo, hi),
+                    ConstVal::Float(bits) => {
+                        let value = f64::from_bits(bits);
+                        let trunc = value.trunc();
+                        if !value.is_finite() || trunc < lo as f64 || trunc >= (hi + 1) as f64 {
+                            return None;
+                        }
+                        trunc as i128
+                    }
                 };
-                if (lo..=hi).contains(&n) && !(from_float && n > i64::MAX as i128) {
+                if (lo..=hi).contains(&n) {
                     Some(Folded::exact(ConstVal::Int(n)))
                 } else {
                     None

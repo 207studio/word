@@ -21,9 +21,41 @@ pub(super) enum Mode<'a> {
     },
 }
 
+impl Mode<'_> {
+    fn key(self, inputs: &str) -> String {
+        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_5");
+        hash.write_str(inputs);
+        match self {
+            Mode::Verify {
+                contracts,
+                deny_warnings,
+                filter,
+            } => {
+                hash.write_str("verify");
+                hash.write_bool(contracts.allow_weakening);
+                hash.write_bool(contracts.lock.allow_safe_effects);
+                hash.write_bool(contracts.lock.tests);
+                hash.write_bool(contracts.lock.asserts);
+                hash.write_bool(deny_warnings);
+                hash.write_bool(filter.is_some());
+                if let Some(name) = filter {
+                    hash.write_str(name);
+                }
+            }
+            Mode::Audit { verify, agent_fmt } => {
+                hash.write_str("audit");
+                hash.write_bool(verify);
+                hash.write_bool(agent_fmt);
+            }
+        }
+        hash.finish_hex()
+    }
+}
+
 pub(super) struct Receipt {
     dir: PathBuf,
     key: String,
+    inputs: String,
     sources: BTreeMap<PathBuf, String>,
     selections: Vec<Vec<PathBuf>>,
 }
@@ -91,30 +123,7 @@ impl Receipt {
         proof: &ProofOptions,
     ) -> Option<Self> {
         let dir = crate::single::cache_root(true)?;
-        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_4");
-        match mode {
-            Mode::Verify {
-                contracts,
-                deny_warnings,
-                filter,
-            } => {
-                hash.write_str("verify");
-                hash.write_bool(contracts.allow_weakening);
-                hash.write_bool(contracts.lock.allow_safe_effects);
-                hash.write_bool(contracts.lock.tests);
-                hash.write_bool(contracts.lock.asserts);
-                hash.write_bool(deny_warnings);
-                hash.write_bool(filter.is_some());
-                if let Some(name) = filter {
-                    hash.write_str(name);
-                }
-            }
-            Mode::Audit { verify, agent_fmt } => {
-                hash.write_str("audit");
-                hash.write_bool(verify);
-                hash.write_bool(agent_fmt);
-            }
-        }
+        let mut hash = DomainHasher::new("WORD_WS_INPUTS_5");
         hash.write_str(record::build_id());
         hash.write_str(proof.solver_identity()?);
         hash.write_bool(proof.runtime_checks);
@@ -173,9 +182,11 @@ impl Receipt {
             hash.write_str(path.to_str()?);
             hash.write_bytes(&fs::read(path).ok()?);
         }
+        let inputs = hash.finish_hex();
         Some(Self {
             dir,
-            key: hash.finish_hex(),
+            key: mode.key(&inputs),
+            inputs,
             sources,
             selections,
         })
@@ -278,7 +289,26 @@ impl Receipt {
     }
 
     pub fn read(&self) -> Option<(WorkspaceVerifySummary, Conclusion)> {
-        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"workspace")?;
+        self.read_verification(&self.key)
+    }
+
+    pub fn verified(&self, ws: &ResolvedWorkspace) -> Option<(WorkspaceVerifySummary, Conclusion)> {
+        if !self.matches(ws, &self.selections[0]) {
+            return None;
+        }
+        [false, true].into_iter().find_map(|deny_warnings| {
+            let key = Mode::Verify {
+                contracts: Default::default(),
+                deny_warnings,
+                filter: None,
+            }
+            .key(&self.inputs);
+            self.read_verification(&key)
+        })
+    }
+
+    fn read_verification(&self, key: &str) -> Option<(WorkspaceVerifySummary, Conclusion)> {
+        let record = record::read(&self.dir, DOMAIN_PROOF, key, b"workspace")?;
         let [crates, functions, warnings] = record.counts;
         let mut fields = std::str::from_utf8(&record.payload).ok()?.split('\0');
         let result = Conclusion {

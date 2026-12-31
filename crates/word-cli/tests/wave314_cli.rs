@@ -326,7 +326,7 @@ fn missing_imports_are_verified_before_publication() {
         agent(&dir, &["fix", "app.word", &std], 0);
         assert_eq!(
             fs::read_to_string(&file).unwrap(),
-            format!("use {import}::*;\n{source}")
+            format!("use {import}::*;\n\n{source}\n")
         );
         assert!(agent(&dir, &["fix", "app.word", &std], 0).contains(r#""status": "clean""#));
     }
@@ -360,6 +360,6 @@ fn empty_vector_plan_includes_import_effect_and_both_constructors() {
     }
     agent(&dir, args, 0);
     let fixed = fs::read_to_string(&file).unwrap();
-    assert_eq!(fixed, "use std_collections::*;\nfn main() eff { mem } { let xs: Vec<i64> = vec_new(); let ys = vec_new::<i64>(); let x = 1; ys.push(x + 1); }");
+    assert_eq!(fixed, "use std_collections::*;\n\nfn main() eff { mem } {\n    let xs: Vec<i64> = vec_new();\n    let ys = vec_new::<i64>();\n    let x = 1;\n    ys.push(x + 1);\n}\n");
     agent(&dir, &["verify", "app.word", &std], 0);
 }

@@ -17,6 +17,33 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     let snapshot = SourceSnapshot::new(0, text);
     let hash = sha256_hex(text.as_bytes());
     let mut edits = Vec::new();
+    let certain = |range, replacement: &str| {
+        EditCandidate::new(
+            &snapshot,
+            file,
+            &hash,
+            range,
+            replacement,
+            Applicability::Certain,
+        )
+    };
+    for i in (1..tokens.len().saturating_sub(1)).rev() {
+        if tokens[i - 1].kind == Let
+            && matches!(&tokens[i].kind, Ident(name) if name == "mut")
+            && matches!(tokens[i + 1].kind, Ident(_) | LParen)
+        {
+            let mut range = ranges.remove(i);
+            tokens.remove(i);
+            let next = ranges[i].start;
+            if text[range.end..next]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t'))
+            {
+                range.end = next;
+            }
+            edits.extend(certain(range, ""));
+        }
+    }
     while let Err(message) = word_parse::Parser::new(tokens.clone()).parse_program_syntax() {
         let (Some(line), Some(col)) = crate::json::extract_line_col(&message) else {
             break;
@@ -27,46 +54,84 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
         else {
             break;
         };
-        let mut range = ranges[i];
-        let replacement = match &tokens[i].kind {
+        match &tokens[i].kind {
             Ident(name)
                 if name == "return" && message.contains("use `ret` instead of `return`") =>
             {
                 tokens[i].kind = Ret;
-                "ret"
+                edits.extend(certain(ranges[i], "ret"));
             }
-            Ident(name)
-                if name == "mut"
-                    && i > 0
-                    && tokens[i - 1].kind == Let
-                    && message.contains("bindings are reassignable by default") =>
-            {
-                let next = ranges[i + 1].start;
-                if text[range.end..next]
-                    .bytes()
-                    .all(|b| matches!(b, b' ' | b'\t'))
-                {
-                    range.end = next;
-                }
-                tokens.remove(i);
-                ranges.remove(i);
-                ""
+            Amp if message.contains("read-only borrow") => {
+                let Some((start, end, replacement)) = slice_type(text, &tokens, &ranges, i) else {
+                    break;
+                };
+                let range = word_ast::ByteRange {
+                    end: ranges[end].end,
+                    ..ranges[start]
+                };
+                edits.extend(certain(range, &replacement));
+                break;
             }
             _ => break,
-        };
-        let Some(edit) = EditCandidate::new(
-            &snapshot,
-            file,
-            &hash,
-            range,
-            replacement,
-            Applicability::Certain,
-        ) else {
-            break;
-        };
-        edits.push(edit);
+        }
     }
+    edits.sort_by_key(|edit| edit.start_byte);
     edits
+}
+
+fn slice_type(
+    text: &str,
+    tokens: &[Token],
+    ranges: &[word_ast::ByteRange],
+    amp: usize,
+) -> Option<(usize, usize, String)> {
+    use TokenKind::*;
+    if tokens.get(amp + 1)?.kind != LBracket {
+        return None;
+    }
+    let mut depth = 0usize;
+    let end = (amp + 2..tokens.len()).find(|&i| {
+        match tokens[i].kind {
+            LBracket => depth += 1,
+            RBracket if depth == 0 => return true,
+            RBracket => depth -= 1,
+            _ => (),
+        }
+        false
+    })?;
+    let element = text[ranges[amp + 1].end..ranges[end].start].trim();
+    let ty = format!("Slice<{element}>");
+    word_parse::Parser::new(tokenize(&format!("fn f(view x: {ty}) {{}}")).ok()?)
+        .parse_program_syntax()
+        .ok()?;
+    let start = match tokens[amp.checked_sub(1)?].kind {
+        Arrow => amp,
+        Colon if amp >= 3 && matches!(tokens[amp - 2].kind, Ident(_)) => {
+            match tokens[amp - 3].kind {
+                Let | LParen => amp - 2,
+                Comma => {
+                    let delimiter = tokens[..amp - 3]
+                        .iter()
+                        .rev()
+                        .find(|t| matches!(t.kind, LParen | LBrace))?;
+                    if delimiter.kind == LParen {
+                        amp - 2
+                    } else {
+                        amp
+                    }
+                }
+                LBrace => amp,
+                View => return Some((amp, end, ty)),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    if text[ranges[start].start..ranges[end].end].contains("//") {
+        return None;
+    }
+    let prefix = &text[ranges[start].start..ranges[amp].start];
+    Some((start, end, format!("view {prefix}{ty}")))
 }
 
 fn captures(literal: &str) -> Option<Vec<&str>> {
@@ -461,6 +526,27 @@ fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Opt
     Some(ty.to_ast(&Default::default()).display())
 }
 
+fn has_io_edit(body: &[word_ast::Stmt], calls: &BTreeSet<(usize, usize)>) -> bool {
+    use word_ast::StmtKind::*;
+    body.iter().any(|stmt| {
+        calls.contains(&(stmt.span.line, stmt.span.col))
+            || match &stmt.kind {
+                If {
+                    then_body,
+                    else_body,
+                    ..
+                } => has_io_edit(then_body, calls) || has_io_edit(else_body, calls),
+                While {
+                    test_prefix, body, ..
+                } => has_io_edit(test_prefix, calls) || has_io_edit(body, calls),
+                Match { arms, .. } | LetMatch { arms, .. } => {
+                    arms.iter().any(|arm| has_io_edit(&arm.body, calls))
+                }
+                _ => false,
+            }
+    })
+}
+
 pub(crate) fn call_edits(
     file: &str,
     text: &str,
@@ -551,7 +637,32 @@ pub(crate) fn call_edits(
         )?);
         limit = first;
     }
-    edits.reverse();
+    let io_calls: BTreeSet<_> = edits
+        .iter()
+        .filter(|e| e.replacement.starts_with("io."))
+        .map(|e| (e.start_line, e.start_col))
+        .collect();
+    if macros && !io_calls.is_empty() {
+        let mut parsed = tokens.clone();
+        for i in (1..parsed.len()).rev() {
+            if parsed[i].kind == Bang
+                && matches!(&parsed[i - 1].kind, Ident(name) if name == "println")
+            {
+                parsed.remove(i);
+            }
+        }
+        if let Ok(program) = word_parse::Parser::new(parsed).parse_program_syntax() {
+            for f in &program.functions {
+                if f.is_proof() || f.is_extern_c || f.effects.iter().any(|e| e == "io") {
+                    continue;
+                }
+                if has_io_edit(&f.body, &io_calls) {
+                    edits.extend(effect_edit(file, &snapshot, scan, f, "io"));
+                }
+            }
+        }
+    }
+    edits.sort_by_key(|e| e.start_byte);
     (!edits.is_empty()).then_some(edits)
 }
 
@@ -640,6 +751,34 @@ impl From<&EditCandidate> for Change {
             inserted: edit.replacement.len(),
         }
     }
+}
+
+pub fn format_changes(before: &str, after: &str) -> Result<Vec<Change>, String> {
+    let old = Scan::new(before)?;
+    let new = Scan::new(after)?;
+    let mut changes = Vec::new();
+    let (mut start, mut from) = (0, 0);
+    let spans = old
+        .pieces()
+        .into_iter()
+        .zip(new.pieces())
+        .map(|(left, right)| (left.span().clone(), right.span().clone()))
+        .chain(std::iter::once((
+            before.len()..before.len(),
+            after.len()..after.len(),
+        )));
+    for (left, right) in spans {
+        if before[start..left.start] != after[from..right.start] {
+            changes.push(Change {
+                start,
+                end: left.start,
+                inserted: right.start - from,
+            });
+        }
+        start = left.end;
+        from = right.end;
+    }
+    Ok(changes)
 }
 
 pub fn planned_edits(
@@ -955,7 +1094,6 @@ pub(crate) fn missing_effect_edit(
     program: &word_ast::Program,
     sources: &word_ast::SourceMap,
 ) -> Option<EditCandidate> {
-    use TokenKind::*;
     if !effect_code(d.code) || !d.edits.is_empty() {
         return None;
     }
@@ -974,6 +1112,18 @@ pub(crate) fn missing_effect_edit(
     let snapshot = sources.snapshot(f.span.file_id)?;
     let text = snapshot.text();
     let scan = Scan::new(text).ok()?;
+    effect_edit(&d.file, snapshot, &scan, f, effect)
+}
+
+fn effect_edit(
+    file: &str,
+    snapshot: &SourceSnapshot,
+    scan: &Scan,
+    f: &word_ast::FnDecl,
+    effect: &str,
+) -> Option<EditCandidate> {
+    use TokenKind::*;
+    let text = snapshot.text();
     let pos = |span: word_ast::Span| {
         scan.tokens
             .iter()
@@ -1026,11 +1176,11 @@ pub(crate) fn missing_effect_edit(
             } else {
                 " "
             };
-            (at, format!("{gap}{contract} "))
+            (at, format!("{gap}eff {{ {effect} }} "))
         };
     EditCandidate::new(
         snapshot,
-        &d.file,
+        file,
         &sha256_hex(text.as_bytes()),
         word_ast::ByteRange {
             file_id: f.span.file_id,

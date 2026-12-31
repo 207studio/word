@@ -149,7 +149,8 @@ fn casts_must_preserve_the_value() {
     rejects("fn f(a: i32) -> u32 { ret a as u32 }", "E_CAST_RANGE");
     rejects("fn f(a: u64) -> i64 { ret a as i64 }", "E_CAST_RANGE");
     ok("fn f(a: i64) -> u8 req a >= 0 && a <= 255 { ret a as u8 }");
-    ok("fn f(a: f64) -> u8 { ret a as u8 }");
+    rejects("fn f(a: f64) -> u8 { ret a as u8 }", "E_CAST_RANGE");
+    ok("fn f(a: f64) -> u8 req a >= 0.0 && a <= 255.0 { ret a as u8 }");
     rejects("fn f(a: bool) -> f64 { ret a as f64 }", "E_TYPE_MISMATCH");
 }
 
@@ -806,7 +807,11 @@ fn invalid_float_const_initialisers_are_rejected() {
     }
     rejects("const A: f64 = B const B: f64 = A * 2.0", "E_CONST_CYCLE");
     rejects("const A: f64 = NOPE + 1.0", "E_UNRESOLVED_CONST");
-    ok("const A: i8 = 1000.0 as i8 fn f() -> i8 { ret A }");
+    rejects(
+        "const A: i8 = 1000.0 as i8 fn f() -> i8 { ret A }",
+        "E_CAST_RANGE",
+    );
+    ok("const A: i8 = 100.0 as i8 fn f() -> i8 { ret A }");
     ok("const A: i64 = 2.9 as i64 fn f() -> [i64; 2] { let x: [i64; A] = [0; 2] ret x }");
 }
 

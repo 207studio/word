@@ -475,6 +475,29 @@ impl<'a> UnitCx<'_, 'a> {
         )
     }
 
+    fn capture_index_witness(
+        &self,
+        f: &FnDecl,
+        binding: WitnessBinding<'_>,
+        model: &Model,
+    ) -> Option<Model> {
+        let WitnessBinding::SequenceIndex(call, index, len, _) = binding else {
+            return None;
+        };
+        let name = field_path(call.cx.args.first()?)?;
+        let key = self.vector_capture(f, &name)?;
+        if single_var(len)? != key {
+            return None;
+        }
+        let n = *model.get(&key)?;
+        let mut witness = crate::concrete::array_bounds(index.as_const()?, n.try_into().ok()?);
+        let sources = crate::names::capture_names(self.program, &f.crate_name, &f.name);
+        if let Some(source) = sources.get(&name) {
+            witness.insert(format!("{source}.len"), n);
+        }
+        Some(witness)
+    }
+
     fn classify_model(
         &self,
         f: &FnDecl,
@@ -514,9 +537,12 @@ impl<'a> UnitCx<'_, 'a> {
                 && st.loop_entries.is_empty()
                 && st.witness_guards.is_empty()
                 && !f.params.iter().any(|p| p.name.contains("$slice"))
-                && self
+                && (self
                     .capture_facts(&fn_canonical_key(f), &self.aliases)
                     .is_some()
+                    || f.params
+                        .iter()
+                        .any(|p| self.vector_capture(f, &p.name).is_some()))
             {
                 if let WitnessClass::Real(confirmed) = self.replay_fixed_width(st, candidate) {
                     if self.reaches_capture(f, goal, &confirmed) {
@@ -680,7 +706,7 @@ impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn check_with_fallback(
         &mut self,
         f: &FnDecl,
-        st: &mut VerifyState,
+        target: &mut VerifyState,
         goal: &Formula,
         obligation: Obligation<'_>,
         site: Option<crate::hir_view::CheckAt>,
@@ -693,6 +719,16 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint,
         } = obligation;
+        let scoped = match (code, binding) {
+            ("E_ASSERT_FAIL", Some(WitnessBinding::Predicate(e)))
+            | ("E_POSTCOND_FAIL", Some(WitnessBinding::Postcondition(e, _))) => {
+                let implication = matches!(&e.kind, ExprKind::BinOp(BinOp::Or, left, _)
+                    if matches!(left.kind, ExprKind::UnOp(UnOp::Not, _)));
+                self.nonlinear_scope(target, goal, implication)
+            }
+            _ => None,
+        };
+        let st = scoped.as_ref().unwrap_or(target);
         let projection = binding;
         let binding = match binding {
             Some(WitnessBinding::Postcondition(ens, _)) => Some(WitnessBinding::Predicate(ens)),
@@ -825,7 +861,7 @@ impl<'a> UnitCx<'_, 'a> {
         };
         match outcome {
             Ok(()) => {
-                st.proven_obligations += 1;
+                target.proven_obligations += 1;
                 true
             }
             Err(ProveErr::Counterexample(raw_model)) => {
@@ -844,7 +880,9 @@ impl<'a> UnitCx<'_, 'a> {
                     && !is_closure_body_name(&f.name)
                 {
                     if let Some(WitnessBinding::Predicate(predicate)) = binding {
-                        let expanded = self.inline_tuple_match(f);
+                        let expanded = self
+                            .inline_tuple_match(f)
+                            .or_else(|| self.inline_return_call(f));
                         concrete = crate::concrete::replay(
                             expanded.as_ref().unwrap_or(f),
                             &self.entry_facts,
@@ -880,7 +918,7 @@ impl<'a> UnitCx<'_, 'a> {
                 if model.is_none() && self.options.z3_enabled() {
                     match solve(UNCONFIRMED_REASON.into()) {
                         Ok(()) => {
-                            st.proven_obligations += 1;
+                            target.proven_obligations += 1;
                             return true;
                         }
                         Err(ProveErr::Counterexample(witness)) => {
@@ -894,7 +932,8 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 let mut clean_ce = concrete.or_else(|| {
                     model.map(|m| {
-                        source_model(
+                        let capture = binding.and_then(|b| self.capture_index_witness(f, b, &m));
+                        let mut visible = source_model(
                             f,
                             st,
                             m,
@@ -905,7 +944,11 @@ impl<'a> UnitCx<'_, 'a> {
                                 code == "E_POSTCOND_FAIL"
                                     && self.copies_aggregate(p.ownership, &p.ty)
                             },
-                        )
+                        );
+                        if let Some(witness) = capture {
+                            visible.extend(witness);
+                        }
+                        visible
                     })
                 });
                 if code == "E_IFACE_LISKOV_ENS" {

@@ -323,6 +323,7 @@ impl<'a> Issue<'a> {
         }
         if self.edits.is_empty()
             && (self.message.contains("use `ret` instead of `return`")
+                || self.message.contains("read-only borrow")
                 || self
                     .message
                     .contains("bindings are reassignable by default"))

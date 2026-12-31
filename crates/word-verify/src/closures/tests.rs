@@ -499,3 +499,95 @@ fn simultaneous_access_and_live_mutable_captures_still_conflict() {
         reject(&with_add(body), "E_CLOSURE_ALIAS");
     }
 }
+
+#[test]
+fn condition_loans_end_before_either_successor() {
+    for body in [
+        "if add(4) == 9 {ret n -% 9;} ret 1;",
+        "while add(4) == 9 {ret n -% 9;} ret 1;",
+        "if add(4) != 9 {ret 1;} else {ret n -% 9;}",
+        "if add(4) == 9 {n = 0;} else {n = 1;} ret n;",
+        "if add(1) == 6 && add(3) == 9 {ret n -% 9;} ret 1;",
+    ] {
+        let src = with_add(body);
+        ok(&src);
+        let diags = verified(&src, CrateCapPolicy::unrestricted());
+        assert!(diags.is_empty(), "{body}: {diags:?}");
+    }
+    for body in [
+        "if add(n) == 9 {ret n;} ret 1;",
+        "if add(4) == 9 {ret n;} ret add(1);",
+        "let arr: [i64; 10] = [0; 10]; ret arr[add(4)] +% n;",
+        "while add(n) == 9 {ret n;} ret 1;",
+        "while add(4) == 9 {n = 5;} ret n;",
+    ] {
+        reject(&with_add(body), "E_CLOSURE_ALIAS");
+    }
+}
+
+#[test]
+fn conflicting_write_is_reported_at_the_assignment() {
+    let src = with_add("if add(4) != 9 || n != 9 {ret 1;}\nn = 5;\nlet _ = add(1); ret 0;");
+    let err = check_closures(&parse(&src)).unwrap_err();
+    assert!(err.starts_with("line 6:1: E_CLOSURE_ALIAS"), "{err}");
+}
+
+fn indexed_callback(helper: &str, body: &str, len: usize, prefix: &str) -> Vec<Diagnostic> {
+    let src = format!(
+        "{helper}
+        fn main()->i64 {{
+            let n:i64 = 5;
+            let add = |x:i64{{0..=4}}| -> i64 {{ {body} }};
+            let arr: [i64; {len}] = [0; {len}];
+            {prefix}
+            if arr[add(4)] == 0 && n == 9 {{ret 0;}}
+            ret 1;
+        }}"
+    );
+    ok(&src);
+    verified(&src, CrateCapPolicy::unrestricted())
+}
+
+#[test]
+fn local_mutable_results_use_only_bounds_valid_on_every_call() {
+    let clamp = "fn clamp_i64(v:i64,lo:i64,hi:i64)->i64{lo..=hi} req lo<=hi {
+        if v<lo {ret lo;} if v>hi {ret hi;} ret v;
+    }";
+    let bounded = "fn bounded(v:i64)->i64 ens 0<=ret && ret<=9 {
+        if v<0 {ret 0;} if v>9 {ret 9;} ret v;
+    }";
+    for (helper, body) in [
+        ("", "n = 5 + x; ret n;"),
+        ("", "n = x; ret 5 + x;"),
+        ("", "n = x; if x == 0 {ret 0;} ret 5 + 4;"),
+        (clamp, "n = clamp_i64(n +% x, 0, 9); ret n;"),
+        (clamp, "n = n +% x; ret clamp_i64(n, 0, 9);"),
+        (bounded, "n = bounded(n +% x); ret n;"),
+    ] {
+        for prefix in ["", "let prior = add(4);"] {
+            let diags = indexed_callback(helper, body, 10, prefix);
+            assert!(diags.is_empty(), "{body}: {diags:?}");
+        }
+        let diags = indexed_callback(helper, body, 5, "");
+        assert!(
+            diags.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"),
+            "{body}: {diags:?}"
+        );
+    }
+    for (helper, body) in [
+        ("", "n = n +% x; ret n;"),
+        ("", "n = x; if x == 4 {ret 10;} ret 0;"),
+        ("", "n = 5 + x; n = n +% x; ret n;"),
+        ("", "n = x; ret x - 1;"),
+        (
+            "fn clamp_i64(v:i64,lo:i64,hi:i64)->i64 {ret 13;}",
+            "n = clamp_i64(n +% x, 0, 9); ret n;",
+        ),
+    ] {
+        let diags = indexed_callback(helper, body, 10, "let prior = add(4);");
+        assert!(
+            diags.iter().any(|d| d.code == "E_BOUNDS_UNPROVEN"),
+            "{body}: {diags:?}"
+        );
+    }
+}

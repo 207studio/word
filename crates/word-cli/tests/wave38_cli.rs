@@ -1,3 +1,6 @@
+#[path = "support/formatted.rs"]
+mod formatted;
+
 mod support;
 
 use std::fs;
@@ -1427,10 +1430,13 @@ fn keyword_repairs_apply_together_even_when_proof_errors_remain() {
         let report = agent(&dir, &["fix", "app.word"], exit);
         assert!(report.contains(status), "{report}");
         assert_eq!(report.contains("E_POSTCOND_FAIL"), exit == 1, "{report}");
-        assert_eq!(
-            fs::read_to_string(&file).unwrap(),
-            input.replace("mut ", "").replace("return", "ret")
-        );
+        let expected = input.replace("mut ", "").replace("return", "ret");
+        let expected = if exit == 0 {
+            formatted::expected(&dir.0, &expected)
+        } else {
+            expected
+        };
+        assert_eq!(fs::read_to_string(&file).unwrap(), expected);
     }
 }
 

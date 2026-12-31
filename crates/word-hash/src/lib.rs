@@ -14,7 +14,7 @@ mod hasher;
 mod index;
 mod parametric;
 pub use parametric::ProofTypes;
-pub const RULES_VERSION: &str = "word-spec-v26";
+pub const RULES_VERSION: &str = "word-spec-v27";
 mod proof;
 mod refs;
 mod sealed;

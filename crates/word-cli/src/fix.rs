@@ -43,7 +43,7 @@ impl Flags {
                 file,
                 target,
                 std_dir,
-                use_cache: self.use_cache,
+                cache_mode: self.use_cache.into(),
                 jobs: crate::ws::default_jobs(),
                 artifact: crate::pipeline::ArtifactKind::CheckOnly,
             },
@@ -386,9 +386,21 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
         }
         break;
     }
-    if let Some((candidate, review, count)) = verified {
+    if let Some((mut candidate, mut review, count)) = verified {
+        steps.truncate(count);
+        if review.exit == 0 {
+            let formatted = crate::fmt::format_source(&candidate).map_err(io::Error::other)?;
+            if formatted != candidate {
+                review = review_text(opts, &snapshot, &formatted, lock, Some(&candidate))?;
+                if review.exit != 0 {
+                    return Ok(Plan::unchanged("rejected", review));
+                }
+                steps.push(plan::format_changes(&candidate, &formatted).map_err(io::Error::other)?);
+                candidate = formatted;
+            }
+        }
         snapshot.validate(req, &candidate)?;
-        let edits = plan::planned_edits(req.file, &snapshot.text, &candidate, &steps[..count])
+        let edits = plan::planned_edits(req.file, &snapshot.text, &candidate, &steps)
             .ok_or_else(|| io::Error::other("cannot map repair to original source"))?;
         if opts.flags.check || !cfg!(any(unix, windows)) {
             original.trust = review.trust;

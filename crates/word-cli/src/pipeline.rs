@@ -484,7 +484,9 @@ impl CheckedUnit {
             .with_options(&scheduler.proof)
             .with_sourcemap(sources)
             .with_cap_policy(policy);
-        let enabled = cache.is_some();
+        let enabled = cache
+            .as_ref()
+            .is_some_and(|c| c.record_root().is_absolute());
         let mut report = verifier.verify_scheduled(cache, scheduler);
         if !report.diagnostics.is_empty() {
             order_diagnostics(&mut report.diagnostics, &program, sources);

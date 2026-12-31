@@ -29,6 +29,7 @@ impl Local {
 pub(super) struct Flow {
     pub(super) locals: Vec<Local>,
     pub(super) arguments: Vec<Loan>,
+    conflicting_read: Option<usize>,
 }
 
 impl Flow {
@@ -71,7 +72,7 @@ impl Flow {
     }
 
     pub(super) fn read_place(
-        &self,
+        &mut self,
         name: &str,
         fields: &[String],
         first_loan: usize,
@@ -85,7 +86,8 @@ impl Flow {
                 span,
                 &BTreeMap::new(),
                 &self.arguments[first_loan..],
-            )?;
+            )
+            .inspect_err(|_| self.conflicting_read = Some(root))?;
         }
         Ok(())
     }
@@ -222,6 +224,7 @@ fn visit_uses<'a>(stmts: &'a [Stmt], expr: Option<&'a Expr>, mut use_name: impl 
 }
 
 struct Liveness<'a> {
+    stmts: &'a [Stmt],
     mark: usize,
     stmt: usize,
     last: HashMap<&'a str, (usize, usize)>,
@@ -239,10 +242,38 @@ impl<'a> Liveness<'a> {
             });
         }
         Self {
+            stmts,
             mark,
             stmt: 0,
             last,
         }
+    }
+
+    fn conflicting_write(&self, state: &Flow) -> Option<String> {
+        let root = state.conflicting_read?;
+        let name = &state.locals[root].name;
+        for local in &state.locals[self.mark..] {
+            let Some(cb) = &local.callback else { continue };
+            let Err(msg) = cb.env.access(root, &[], false) else {
+                continue;
+            };
+            let &(end, _) = self.last.get(local.name.as_str())?;
+            for stmt in self.stmts.get(self.stmt + 1..end)? {
+                match &stmt.kind {
+                    StmtKind::Let { name: binding, .. }
+                        if binding == name || binding == &local.name =>
+                    {
+                        break
+                    }
+                    StmtKind::Assign { name: target, .. } if target == name => {
+                        return Some(error(stmt.span, msg))
+                    }
+                    StmtKind::Return(_) | StmtKind::Continue | StmtKind::Break => break,
+                    _ => {}
+                }
+            }
+        }
+        None
     }
 
     fn finish_operand(&mut self, expr: &Expr) {
@@ -336,7 +367,8 @@ impl Check<'_, '_> {
             self.sequenced_expr(state, lhs, live)?;
             live.end_dead_loans(state);
             let skipped = state.clone();
-            self.sequenced_expr(state, rhs, live)?;
+            self.sequenced_expr(state, rhs, live)
+                .map_err(|err| live.conflicting_write(state).unwrap_or(err))?;
             state.join(&skipped);
         } else {
             self.expr(state, expr)?;
@@ -420,6 +452,7 @@ impl Check<'_, '_> {
                 else_body,
             } => {
                 self.sequenced_expr(state, cond, live)?;
+                live.end_dead_loans(state);
                 return self.branches(
                     state,
                     [(None, then_body.as_slice()), (None, else_body.as_slice())],
@@ -457,7 +490,18 @@ impl Check<'_, '_> {
                 let outer_continues = std::mem::take(&mut self.continues);
                 let before = state.clone();
                 self.block(state, test_prefix)?;
-                self.expr(state, cond)?;
+                if body
+                    .last()
+                    .is_some_and(|s| matches!(s.kind, StmtKind::Return(_) | StmtKind::Break))
+                    && body.iter().all(|s| {
+                        child_blocks(s).is_empty() && !matches!(s.kind, StmtKind::Continue)
+                    })
+                {
+                    self.sequenced_expr(state, cond, live)?;
+                    live.end_dead_loans(state);
+                } else {
+                    self.expr(state, cond)?;
+                }
                 let mut iteration = state.clone();
                 if self.block(&mut iteration, body)? {
                     iteration.back_edge(&before, span)?;

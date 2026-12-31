@@ -29,6 +29,36 @@ fn enum_name_of(ty: &Type) -> Option<(&str, &[Type])> {
     }
 }
 
+pub(crate) fn selected_arm<'a>(
+    arms: &'a [MatchArm],
+    en: &str,
+    tag: &str,
+    args: &[Type],
+) -> Option<&'a MatchArm> {
+    for arm in arms {
+        if arm.inout {
+            return None;
+        }
+        match arm.pattern.as_ref().map(|p| &p.kind) {
+            Some(ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                type_args,
+                payload: None,
+            }) if (enum_name.is_empty() || enum_name == en)
+                && (type_args.is_empty() || type_args == args) =>
+            {
+                if variant == tag {
+                    return Some(arm);
+                }
+            }
+            None => return Some(arm),
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn is_payload_enum(&self, name: &str) -> bool {
         self.enums
@@ -876,24 +906,28 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn inline_tuple_match(&self, f: &FnDecl) -> Option<FnDecl> {
-        let [bind, branch] = f.body.as_slice() else {
-            return None;
-        };
-        let StmtKind::Let {
-            name,
-            value,
-            refinement: None,
-            ..
-        } = &bind.kind
-        else {
-            return None;
+        let (binding, branch) = match f.body.as_slice() {
+            [Stmt {
+                kind:
+                    StmtKind::Let {
+                        name,
+                        value,
+                        refinement: None,
+                        ..
+                    },
+                ..
+            }, branch, ..] => (Some((name, value)), branch),
+            [branch, ..] => (None, branch),
+            _ => return None,
         };
         let StmtKind::Match { scrutinee, arms } = &branch.kind else {
             return None;
         };
-        if !matches!(&scrutinee.kind,ExprKind::Var(v) if v==name) {
-            return None;
-        }
+        let value = match binding {
+            Some((name, value)) if matches!(&scrutinee.kind,ExprKind::Var(v) if v==name) => value,
+            Some(_) => return None,
+            None => scrutinee,
+        };
         let ExprKind::Call { callee, args, .. } = &value.kind else {
             return None;
         };
@@ -912,7 +946,7 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         }
         let body = crate::summary::pure_return(sig)?;
-        let (en, variant, Some(payload), _) = self.payload_enum_ctor(&body)? else {
+        let (en, variant, Some(payload), type_args) = self.payload_enum_ctor(&body)? else {
             return None;
         };
         let ExprKind::StructLit {
@@ -926,58 +960,43 @@ impl<'a> UnitCx<'_, 'a> {
         if tuple_arity(tuple) != Some(fields.len()) {
             return None;
         }
-        for arm in arms {
-            let ExprKind::EnumVariant {
-                enum_name,
-                variant: tag,
-                payload: None,
+        let arm = selected_arm(arms, en, variant, type_args)?;
+        let mut replay = f.clone();
+        replay.body.clone_from(&arm.body);
+        let Some(binding) = &arm.binding else {
+            return Some(replay);
+        };
+        let mut bound = BTreeSet::new();
+        for stmt in replay.body.get_mut(..fields.len())? {
+            let StmtKind::Let {
+                name,
+                value,
+                refinement: None,
                 ..
-            } = &arm.pattern.as_ref()?.kind
+            } = &mut stmt.kind
             else {
                 return None;
             };
-            if enum_name != en || arm.inout {
+            let ExprKind::FieldAccess(base, key) = &value.kind else {
+                return None;
+            };
+            if !matches!(&base.kind,ExprKind::Var(root) if root==binding) {
                 return None;
             }
-            if tag != variant {
-                continue;
-            }
-            let binding = arm.binding.as_ref()?;
-            let mut replay = f.clone();
-            replay.body.clone_from(&arm.body);
-            let mut bound = BTreeSet::new();
-            for stmt in replay.body.get_mut(..fields.len())? {
-                let StmtKind::Let {
-                    name,
-                    value,
-                    refinement: None,
-                    ..
-                } = &mut stmt.kind
-                else {
-                    return None;
-                };
-                let ExprKind::FieldAccess(base, key) = &value.kind else {
-                    return None;
-                };
-                if !matches!(&base.kind,ExprKind::Var(root) if root==binding) {
+            let (_, rhs) = fields.iter().find(|(k, _)| k == key)?;
+            *value = if let ExprKind::Var(param) = &rhs.kind {
+                let i = sig.params.iter().position(|p| p.name == *param)?;
+                if matches!(&args[i].kind,ExprKind::Var(v) if bound.contains(v)) {
                     return None;
                 }
-                let (_, rhs) = fields.iter().find(|(k, _)| k == key)?;
-                *value = if let ExprKind::Var(param) = &rhs.kind {
-                    let i = sig.params.iter().position(|p| p.name == *param)?;
-                    if matches!(&args[i].kind,ExprKind::Var(v) if bound.contains(v)) {
-                        return None;
-                    }
-                    args[i].clone()
-                } else {
-                    rhs.pattern_integer()?;
-                    rhs.clone()
-                };
-                bound.insert(name.clone());
-            }
-            return Some(replay);
+                args[i].clone()
+            } else {
+                rhs.pattern_integer()?;
+                rhs.clone()
+            };
+            bound.insert(name.clone());
         }
-        None
+        Some(replay)
     }
 
     fn tuple_relation(

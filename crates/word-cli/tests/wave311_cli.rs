@@ -545,7 +545,7 @@ fn fmt_and_locked_fix_preserve_contracts() {
     run(&dir, &["fix", "a.word", LOCK, SAFE], 0);
     assert_eq!(
         fs::read_to_string(dir.0.join("a.word")).unwrap(),
-        "fn main() eff { io } { io.println(1); }"
+        "fn main() eff { io } { io.println(1); }\n"
     );
     let source = "fn divide(x: i64) -> i64 { ret 5 / x; }";
     for name in ["base.word", "a.word"] {
