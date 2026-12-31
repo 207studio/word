@@ -212,7 +212,7 @@ pub(super) fn validate(
             target: HirCallTarget::Direct(id, _),
             ..
         } if error.code == "E_PROOF_PURITY" && error.span == expr.span => {
-            let Some((_, f)) = hir
+            let Some((decl, f)) = hir
                 .fns
                 .iter()
                 .zip(&source.functions)
@@ -220,6 +220,14 @@ pub(super) fn validate(
             else {
                 return;
             };
+            if let [word_hir::HirStmt {kind:S::Return(expr),..}] = decl.body.as_slice() {
+                valid = error.message.starts_with("proof depends on impure function ")
+                    && !f.is_proof() && f.ret_ty == Type::I64
+                    && f.params.iter().all(|p| p.ty.is_integer() || p.ty == Type::Bool)
+                    && crate::summary::pure_return(f).is_some()
+                    && layout_call(expr,hir,layouts);
+                return;
+            }
             if f.is_proof()
                 || f.is_extern_c
                 || !f.effects.is_empty()

@@ -7,7 +7,7 @@ fn parse(src: &str) -> word_ast::Program {
         .unwrap()
 }
 
-fn verify(src: &str) -> crate::VerifyReport {
+pub(super) fn verify(src: &str) -> crate::VerifyReport {
     let ast = parse(src);
     let (program, issues, _) = word_mono::diagnose_program(&ast, |resolved, issues| {
         crate::collect_closure_plan(
@@ -26,12 +26,12 @@ fn verify(src: &str) -> crate::VerifyReport {
         .verify_uncached()
 }
 
-fn passes(src: &str) {
+pub(super) fn passes(src: &str) {
     let d = verify(src).diagnostics;
     assert!(d.is_empty(), "{src} {d:?}");
 }
 
-fn error(src: &str, code: &str) -> Diagnostic {
+pub(super) fn error(src: &str, code: &str) -> Diagnostic {
     let d = verify(src).diagnostics;
     assert!(d.iter().all(|v| v.code == code), "{src} {d:?}");
     d.into_iter()
@@ -353,12 +353,14 @@ fn conditional_captures_are_not_confirmed() {
 fn bounded_captures_require_unconditional_calls() {
     let cb = "let cb=|y:i64| -> i64 {ret 100/k;};";
     let bounded = "fn f(k:i64,x:i64)->i64 req k>=0";
+    passes(&format!(
+        "{bounded} {{ {cb} if k<0 || k>0 {{ret cb(x);}} ret 0; }}"
+    ));
+    passes(&format!(
+        "fn maybe_apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{if false {{ret f(x);}} ret 0;}}
+        fn f(k:i64{{0..=10}},x:i64)->i64 {{ {cb} ret maybe_apply(cb,x); }}"
+    ));
     for (signature, body) in [
-        (bounded, format!("{cb} if k<0 || k>0 {{ret cb(x);}} ret 0;")),
-        (
-            "fn f(k:i64{0..=10},x:i64)->i64",
-            format!("{cb} ret maybe_apply(cb,x);"),
-        ),
         (
             bounded,
             "guard_nz(k); ret apply(|y:i64| -> i64 {ret 100/k;},x);".into(),

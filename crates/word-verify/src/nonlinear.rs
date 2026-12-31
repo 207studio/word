@@ -508,6 +508,19 @@ impl<'a> UnitCx<'_, 'a> {
             }
             return;
         }
+        if let Some((lo, hi)) = extract_lin_bounds(&st.path_conds, &num) {
+            let (min, max) = bounds_of(ty);
+            let magnitude = lo.unsigned_abs().max(hi.unsigned_abs());
+            if magnitude <= max as u128 && self.division_defined(st, ty, &num, &denom, false) {
+                let limit = magnitude as i128;
+                if min < 0 {
+                    st.path_conds
+                        .push(Formula::ge(q.clone(), LinExpr::constant(-limit)));
+                }
+                st.path_conds
+                    .push(Formula::le(q.clone(), LinExpr::constant(limit)));
+            }
+        }
         if let Some(c) = denom.as_const() {
             if c > 0 && c <= MAX_MODELLED_DIVISOR {
                 if let (Some(cq), Some(cq_plus), Some(cq_minus)) = (
@@ -546,44 +559,81 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
             assume_sign(st);
-            if let Some(name) = crate::state::single_var(&denom) {
-                let mut pending: Vec<_> = st.path_conds.iter().collect();
-                let mut lower = 0;
-                let mut upper = None;
-                while let Some(fact) = pending.pop() {
-                    match fact {
-                        Formula::And(parts) => pending.extend(parts),
-                        Formula::Le(diff) => {
-                            if let Some(bound) = num
-                                .checked_sub(diff)
-                                .filter(|b| b.constant <= 0 && b.coeffs.len() == 1)
-                            {
-                                if let Some(&k) = bound.coeffs.get(name).filter(|&&k| k >= 0) {
-                                    upper = Some(upper.unwrap_or(k).min(k));
-                                }
-                            }
-                            if let Some(bound) = num
-                                .checked_add(diff)
-                                .filter(|b| b.constant >= 0 && b.coeffs.len() == 1)
-                            {
-                                if let Some(&k) = bound.coeffs.get(name) {
-                                    lower = lower.max(k);
-                                }
+            Self::quotient_bounds(st, &num, &denom, &q);
+        }
+    }
+
+    fn quotient_bounds(st: &mut VerifyState, num: &LinExpr, denom: &LinExpr, q: &LinExpr) {
+        if let Some(name) = crate::state::single_var(denom) {
+            let mut pending: Vec<_> = st.path_conds.iter().collect();
+            let mut lower = 0;
+            let mut upper = None;
+            while let Some(fact) = pending.pop() {
+                match fact {
+                    Formula::And(parts) => pending.extend(parts),
+                    Formula::Le(diff) => {
+                        if let Some(bound) = num
+                            .checked_sub(diff)
+                            .filter(|b| b.constant <= 0 && b.coeffs.len() == 1)
+                        {
+                            if let Some(&k) = bound.coeffs.get(name).filter(|&&k| k >= 0) {
+                                upper = Some(upper.unwrap_or(k).min(k));
                             }
                         }
-                        _ => {}
+                        if let Some(bound) = num
+                            .checked_add(diff)
+                            .filter(|b| b.constant >= 0 && b.coeffs.len() == 1)
+                        {
+                            if let Some(&k) = bound.coeffs.get(name) {
+                                lower = lower.max(k);
+                            }
+                        }
                     }
-                }
-                if lower > 0 {
-                    st.path_conds
-                        .push(Formula::ge(q.clone(), LinExpr::constant(lower)));
-                }
-                if let Some(upper) = upper {
-                    st.path_conds
-                        .push(Formula::le(q.clone(), LinExpr::constant(upper)));
+                    _ => {}
                 }
             }
-            st.path_conds.push(Formula::le(q.clone(), num));
+            if lower > 0 {
+                st.path_conds
+                    .push(Formula::ge(q.clone(), LinExpr::constant(lower)));
+            }
+            if let Some(upper) = upper {
+                st.path_conds
+                    .push(Formula::le(q.clone(), LinExpr::constant(upper)));
+            }
+        }
+        st.path_conds.push(Formula::le(q.clone(), num.clone()));
+    }
+
+    pub(crate) fn implication_quotients(&self, st: &mut VerifyState, goal: &Formula) {
+        let Formula::Or(parts) = goal else { return };
+        let [negated, _] = parts.as_slice() else {
+            return;
+        };
+        let terms = st.op_terms.clone();
+        let mut divisions = terms.iter().filter(|t| t.op == BinOp::Div).peekable();
+        if divisions.peek().is_none() {
+            return;
+        }
+        st.path_conds
+            .push(Formula::negation(negated.clone()).to_nnf());
+        for term in divisions {
+            let [num, denom] = term.operands.as_slice() else {
+                continue;
+            };
+            if self
+                .prove(
+                    &st.path_conds,
+                    &Formula::And(vec![
+                        Formula::ge(num.clone(), LinExpr::constant(0)),
+                        Formula::gt(denom.clone(), LinExpr::constant(0)),
+                    ]),
+                )
+                .is_ok()
+            {
+                st.path_conds
+                    .push(Formula::ge(term.value.clone(), LinExpr::constant(0)));
+                Self::quotient_bounds(st, num, denom, &term.value);
+            }
         }
     }
 

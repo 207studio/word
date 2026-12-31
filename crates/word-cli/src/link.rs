@@ -365,7 +365,7 @@ pub fn check_linked(
         cache.as_mut(),
         scheduler,
     )
-    .map_err(LinkError::Rejected)
+    .map_err(|report| LinkError::Rejected(report.diagnostics))
 }
 
 pub fn reject_link(

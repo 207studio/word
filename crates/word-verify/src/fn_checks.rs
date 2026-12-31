@@ -621,6 +621,11 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 match self.contract_formula_in(&rewritten, st, &mut post_st, &ens_subst) {
                     Some(goal) => {
+                        let mark = st.path_conds.len();
+                        if matches!(&rewritten.kind, ExprKind::BinOp(BinOp::Or, left, _) if matches!(left.kind,ExprKind::UnOp(UnOp::Not,_)))
+                        {
+                            self.implication_quotients(st, &goal);
+                        }
                         self.check_with_fallback(
                             f,
                             st,
@@ -639,6 +644,7 @@ impl<'a> UnitCx<'_, 'a> {
                             None,
                             Some(crate::smt_bridge::WitnessBinding::Predicate(ens)),
                         );
+                        st.path_conds.truncate(mark);
                     }
                     None => self.push_undecidable(f, ens),
                 }

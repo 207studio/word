@@ -49,14 +49,19 @@ pub struct Checked {
     pub trust: Trust,
 }
 
+pub struct RejectionStats {
+    pub parse_us: u128,
+    pub verify_us: u128,
+    pub counts: Option<[usize; 3]>,
+}
+
 pub enum Failure {
     Load(LoadError),
     Rejected {
         trust: Box<Trust>,
+        stats: Box<RejectionStats>,
         diagnostics: Vec<Diagnostic>,
         unverified: Vec<String>,
-        parse_us: u128,
-        verify_us: u128,
         std_used: Option<String>,
     },
 }
@@ -130,17 +135,30 @@ pub fn check_plain(
 
     let t_ver = Instant::now();
     let trust = Trust::of_program(&program).with_calls(&program, &source_map);
-    let rejected = |diagnostics: Vec<Diagnostic>, unverified: Vec<String>| Failure::Rejected {
+    let rejected = |diagnostics: Vec<Diagnostic>,
+                    unverified: Vec<String>,
+                    report: Option<&word_verify::VerifyReport>,
+                    prior_queries: usize| Failure::Rejected {
+        stats: Box::new(RejectionStats {
+            parse_us,
+            verify_us: t_ver.elapsed().as_micros(),
+            counts: report.map(|r| {
+                [
+                    r.total_functions,
+                    r.cached_hits,
+                    r.fresh_queries + prior_queries,
+                ]
+            }),
+        }),
         trust: Box::new(
             trust
                 .clone()
+                .with_warnings(report.map_or(&[], |r| r.warnings.as_slice()))
                 .with_unverified(&unverified)
                 .with_proof(&req.proof, 0),
         ),
         diagnostics,
         unverified,
-        parse_us,
-        verify_us: t_ver.elapsed().as_micros(),
         std_used: None,
     };
     let templates = pipeline::generic_templates(&program);
@@ -169,7 +187,12 @@ pub fn check_plain(
                     &raw_resolved,
                     &source_map,
                 );
-                return Err(rejected(mod_report.diagnostics, Vec::new()));
+                return Err(rejected(
+                    std::mem::take(&mut mod_report.diagnostics),
+                    Vec::new(),
+                    Some(&mod_report),
+                    0,
+                ));
             }
             modular_verified = pipeline::modular_templates(&program, verified_fns, "");
         }
@@ -184,7 +207,7 @@ pub fn check_plain(
         &policy,
         &req.proof,
     )
-    .map_err(|d| rejected(d, Vec::new()))?;
+    .map_err(|d| rejected(d, Vec::new(), None, 0))?;
     let mut covered = pipeline::instantiated_templates(&program.program);
     covered.extend(modular_verified.iter().cloned());
     let unverified: Vec<String> = templates.difference(&covered).cloned().collect();
@@ -196,10 +219,24 @@ pub fn check_plain(
         cache.as_mut(),
         &Scheduler::new(req.jobs).with_proof(&req.proof),
     )
-    .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
+    .map_err(|mut report| {
+        rejected(
+            std::mem::take(&mut report.diagnostics),
+            unverified.clone(),
+            Some(&report),
+            modular_queries,
+        )
+    })?;
     let mut unit = unit
         .select(req.artifact, &source_map)
-        .map_err(|diagnostics| rejected(diagnostics, unverified.clone()))?;
+        .map_err(|diagnostics| {
+            rejected(
+                diagnostics,
+                unverified.clone(),
+                Some(&report),
+                modular_queries,
+            )
+        })?;
     unit.roots.record_declarations(&declared);
     unit.roots.check.extend(modular_verified);
     let trust = trust
@@ -332,12 +369,22 @@ fn check_std_input(
     let trust = results
         .iter()
         .fold(trust, |t, r| t.with_warnings(&r.warnings));
+    let counts = (!results.is_empty()).then(|| {
+        [
+            results.iter().map(|r| r.functions_verified).sum(),
+            results.iter().map(|r| r.cache_hits).sum(),
+            results.iter().map(|r| r.fresh_queries).sum(),
+        ]
+    });
     let rejected = |diagnostics| Failure::Rejected {
+        stats: Box::new(RejectionStats {
+            counts,
+            parse_us,
+            verify_us: t_ver.elapsed().as_micros(),
+        }),
         trust: Box::new(trust.clone().with_proof(&proof, 0)),
         diagnostics,
         unverified: unverified.clone(),
-        parse_us,
-        verify_us: t_ver.elapsed().as_micros(),
         std_used: std_used.clone(),
     };
     if results.iter().any(|result| !result.diagnostics.is_empty()) {

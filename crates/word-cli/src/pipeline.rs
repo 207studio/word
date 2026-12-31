@@ -478,7 +478,7 @@ impl CheckedUnit {
         policy: CrateCapPolicy,
         cache: Option<&mut ProofCache>,
         scheduler: &crate::scheduler::Scheduler,
-    ) -> Result<(Self, VerifyReport), Vec<Diagnostic>> {
+    ) -> Result<(Self, VerifyReport), Box<VerifyReport>> {
         let Expansion { program } = expanded.into();
         let mut verifier = Verifier::new_for_target(&program, target)
             .with_options(&scheduler.proof)
@@ -488,13 +488,16 @@ impl CheckedUnit {
         let mut report = verifier.verify_scheduled(cache, scheduler);
         if !report.diagnostics.is_empty() {
             order_diagnostics(&mut report.diagnostics, &program, sources);
-            return Err(report.diagnostics);
+            return Err(Box::new(report));
         }
         let hir_fallbacks = verifier.hir_fallbacks();
         let (hir, exits) = verifier.into_checked_parts();
-        validate_hir(&program, &hir, hir_fallbacks)
+        if let Err(error) = validate_hir(&program, &hir, hir_fallbacks)
             .and_then(|()| check_coverage(&program, &report, &exits))
-            .map_err(|error| vec![hir_diagnostic(error, sources)])?;
+        {
+            report.diagnostics.push(hir_diagnostic(error, sources));
+            return Err(Box::new(report));
+        }
         Ok((
             Self {
                 runtime_checks: report.runtime_checks.clone(),
@@ -948,15 +951,20 @@ pub fn unverified_warning_json(unverified: &[String]) -> Option<String> {
     ))
 }
 
-pub fn print_unverified_warning(unverified: &[String]) {
-    if !unverified.is_empty() {
-        eprintln!(
-            "warning[{}]: {}: {}",
-            UNVERIFIED_GENERIC_CODE,
-            UNVERIFIED_GENERIC_MESSAGE,
-            unverified.join(", ")
-        );
+pub fn unverified_warning(unverified: &[String]) -> String {
+    if unverified.is_empty() {
+        return String::new();
     }
+    format!(
+        "warning[{}]: {}: {}\n",
+        UNVERIFIED_GENERIC_CODE,
+        UNVERIFIED_GENERIC_MESSAGE,
+        unverified.join(", ")
+    )
+}
+
+pub fn print_unverified_warning(unverified: &[String]) {
+    eprint!("{}", unverified_warning(unverified));
 }
 
 #[cfg(test)]
@@ -1172,7 +1180,10 @@ mod tests {
             let invalid = case.replace("ret 0", "ret mem.load_i64(p, 0)");
             let errors = check(&invalid).err().unwrap();
             assert!(
-                errors.iter().any(|d| d.code == "E_USE_AFTER_FREE"),
+                errors
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "E_USE_AFTER_FREE"),
                 "{errors:?}"
             );
         }

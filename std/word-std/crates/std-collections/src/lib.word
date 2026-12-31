@@ -2169,11 +2169,15 @@ impl<T> Vec<T> {
     }
 
     pub fn swap(inout self, i: i64, j: i64)
-        req i >= 0 && i < j && j < self.len
+        req i >= 0 && i < self.len && j >= 0 && j < self.len
         ens self.len == old(self.len) && self.cap == old(self.cap)
+        ens i == j ==> self.items == old(self.items)
+        ens i < j ==> self.items == seq_swap(old(self.items), i, j)
+        ens j < i ==> self.items == seq_swap(old(self.items), j, i)
         eff { mem }
     {
-        vec_swap(self, i, j);
+        if i == j { ret; }
+        if i < j { rawbuf_swap(self.buf, i, j); } else { rawbuf_swap(self.buf, j, i); }
     }
 
     pub fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)
@@ -2851,7 +2855,11 @@ fn verify_instances() eff { mem } {
     filtered.retain(|x| x != 0);
     let sum: i64 = filtered.fold(0, |a, x| wrapping_add(a, x));
     numbers.insert(0, 2);
-    if numbers.len() >= 2 { numbers.swap(0, 1); }
+    if numbers.len() >= 2 {
+        numbers.swap(0, 1);
+        numbers.swap(1, 0);
+        numbers.swap(0, 0);
+    }
     let has_number: bool = numbers.contains(1);
     numbers.sort();
     sort_i64_desc(numbers);

@@ -625,13 +625,47 @@ impl Trust {
         )
     }
 
+    pub fn human_warnings(&self) -> String {
+        self.extra_warnings
+            .iter()
+            .map(|w| {
+                format!(
+                    "warning[{}] {}:{}:{} in fn {}: {}\n",
+                    w.code,
+                    relative_file(&w.file),
+                    w.line,
+                    w.col,
+                    w.function,
+                    w.message
+                )
+            })
+            .collect()
+    }
+
     pub fn warning_denial(
         &self,
         deny: bool,
         unverified: &[String],
-    ) -> Option<crate::json::Issue<'static>> {
-        (deny && !self.warnings(unverified).is_empty()).then(|| crate::json::Issue {
+    ) -> Option<crate::json::Issue<'_>> {
+        if !deny
+            || (self.extra_warnings.is_empty()
+                && unverified.is_empty()
+                && !SOLVER_UNAVAILABLE.is_completed())
+        {
+            return None;
+        }
+        let warning = self
+            .extra_warnings
+            .iter()
+            .find(|w| !w.file.is_empty() && w.line > 0);
+        Some(crate::json::Issue {
             code: "E_WARNINGS_DENIED",
+            file: warning.map(|w| w.file.as_str()),
+            line: warning.map(|w| w.line),
+            col: warning.map(|w| w.col),
+            fn_name: warning
+                .map(|w| w.function.as_str())
+                .filter(|name| !name.is_empty()),
             message: "verification warnings are errors under --deny-warnings",
             fix_hint: Some("resolve the reported warnings or omit --deny-warnings"),
             ..Default::default()

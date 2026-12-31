@@ -2,6 +2,7 @@ use super::*;
 use std::ops::Deref;
 
 pub(crate) struct UnitCx<'s, 'p> {
+    pub(crate) aliases: word_hash::ProofTypes,
     pub(crate) runtime_checks: word_hir::RuntimeChecks,
     pub(crate) frozen: &'s Frozen<'p>,
     pub(crate) fresh_queries: std::rc::Rc<std::cell::Cell<usize>>,
@@ -44,6 +45,7 @@ impl<'p> Deref for UnitCx<'_, 'p> {
 impl<'s, 'p> UnitCx<'s, 'p> {
     pub(crate) fn new(frozen: &'s Frozen<'p>) -> Self {
         Self {
+            aliases: Default::default(),
             frozen,
             runtime_checks: Default::default(),
             fresh_queries: Default::default(),

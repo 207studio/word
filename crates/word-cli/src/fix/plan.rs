@@ -89,9 +89,95 @@ fn captures(literal: &str) -> Option<Vec<&str>> {
     Some(names)
 }
 
-fn empty_vec(tokens: &[Token]) -> bool {
+fn vec_macro(tokens: &[Token]) -> bool {
     use TokenKind::*;
-    matches!(tokens, [Token { kind: Ident(name), .. }, Token { kind: Bang, .. }, Token { kind: LBracket, .. }, Token { kind: RBracket, .. }, ..] if name == "vec")
+    matches!(tokens, [Token { kind: Ident(name), .. }, Token { kind: Bang, .. }, Token { kind: LBracket, .. }, ..] if name == "vec")
+}
+
+fn vec_binding(text: &str, scan: &Scan, at: usize) -> Option<(usize, usize, String)> {
+    use TokenKind::*;
+    let tokens = &scan.tokens;
+    let binding = tokens[..at]
+        .iter()
+        .rposition(|t| matches!(t.kind, Let | Semi | LBrace | RBrace))?;
+    let Ident(name) = &tokens[binding + 1].kind else {
+        return None;
+    };
+    if tokens[binding].kind != Let || tokens[at - 1].kind != Eq {
+        return None;
+    }
+    let typed = typed_vec(scan, at);
+    if !typed && binding + 3 != at {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut start = at + 3;
+    let mut end = start;
+    loop {
+        match &tokens.get(end)?.kind {
+            Comma | RBracket if depth == 0 => {
+                if start < end {
+                    let value = &text[scan.spans[start].start..scan.spans[end - 1].end];
+                    word_parse::Parser::new(tokenize(value).ok()?)
+                        .parse_complete_expr()
+                        .ok()?;
+                    args.push((start, end, value));
+                } else if tokens[end].kind == Comma {
+                    return None;
+                }
+                if tokens[end].kind == RBracket {
+                    break;
+                }
+                start = end + 1;
+            }
+            LParen | LBracket | LBrace => depth += 1,
+            RParen | RBracket | RBrace => depth = depth.checked_sub(1)?,
+            Ident(id) if id == name => return None,
+            Semi | Eof => return None,
+            _ => (),
+        }
+        end += 1;
+    }
+    if tokens.get(end + 1)?.kind != Semi || args.is_empty() {
+        return None;
+    }
+    let literal = |start: usize, end: usize| match (&tokens[start].kind, end - start) {
+        (Int(_), 1) => Some("i64"),
+        (Minus, 2) if matches!(tokens[start + 1].kind, Int(_) | IntMinMag) => Some("i64"),
+        (True | False, 1) => Some("bool"),
+        (Str(_), 1) => Some("String"),
+        _ => None,
+    };
+    let (first, mut replacement, string) = if typed {
+        (
+            at,
+            String::from("vec_new()"),
+            matches!(&tokens[binding+5].kind, Ident(id) if id == "String"),
+        )
+    } else {
+        let ty = args
+            .iter()
+            .find_map(|&(start, end, _)| literal(start, end))?;
+        (
+            binding + 1,
+            format!("{name}: Vec<{ty}> = vec_new()"),
+            ty == "String",
+        )
+    };
+    for (start, end, value) in args {
+        let value = if string && literal(start, end) == Some("String") {
+            format!("string_from_str(slice.from_str({value}))")
+        } else {
+            value.to_owned()
+        };
+        replacement.push_str(&format!("; {name}.push({value})"));
+    }
+    Some((first, end, replacement))
+}
+
+fn empty_vec(tokens: &[Token]) -> bool {
+    vec_macro(tokens) && tokens.get(3).is_some_and(|t| t.kind == TokenKind::RBracket)
 }
 
 fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
@@ -102,12 +188,16 @@ fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
         if i < skip {
             continue;
         }
-        if empty_vec(&scan.tokens[i..]) {
+        if vec_macro(&scan.tokens[i..]) {
+            skip = if empty_vec(&scan.tokens[i..]) {
+                i + 4
+            } else {
+                vec_binding(text, scan, i)?.1 + 1
+            };
             tokens.extend([Ident("vec_new".into()), LParen, RParen].map(|kind| Token {
                 kind,
                 span: token.span,
             }));
-            skip = i + 4;
             continue;
         }
         if token.kind == Bang
@@ -391,7 +481,13 @@ pub(crate) fn call_edits(
         let Ident(name) = &tokens[i].kind else {
             continue;
         };
+        let mut first = i;
         let (last, replacement) = match name.as_str() {
+            "vec" if collections && vec_macro(&tokens[i..]) && !empty_vec(&tokens[i..]) => {
+                let (begin, last, replacement) = vec_binding(text, scan, i)?;
+                first = begin;
+                (last, replacement)
+            }
             "println" if macros && tokens[i + 1].kind == Bang && tokens[i + 2].kind == LParen => {
                 let args = types().and_then(|t| t.get(&tokens[i].span));
                 println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))?
@@ -424,7 +520,7 @@ pub(crate) fn call_edits(
             }
             _ => continue,
         };
-        let range = scan.spans[i].start..scan.spans[last].end;
+        let range = scan.spans[first].start..scan.spans[last].end;
         if last >= limit || scan.comments.iter().any(|c| range.contains(&c.start)) {
             return None;
         }
@@ -440,7 +536,7 @@ pub(crate) fn call_edits(
             replacement,
             Applicability::Certain,
         )?);
-        limit = i;
+        limit = first;
     }
     edits.reverse();
     (!edits.is_empty()).then_some(edits)
@@ -485,7 +581,10 @@ fn missing_import(
         if i > 0 && matches!(scan.tokens[i - 1].kind, Dot | ColonColon | Fn) {
             continue;
         }
-        if empty_vec(&scan.tokens[i..])
+        if vec_macro(&scan.tokens[i..])
+            || matches!(&token.kind, Ident(name) if name == "Vec" || name == "String")
+                && scan.tokens[i + 1].kind == ColonColon
+                && scan.tokens[i + 2].kind == New
             || unknown_receiver
                 && matches!(&token.kind, Ident(name) if matches!(name.as_str(), "vec_new" | "map_new" | "string_new" | "string_from_str"))
         {
@@ -654,8 +753,13 @@ impl History {
                     }];
                 }
             }
-            let macros = local.iter().any(|p| p.message.contains("Rust macros"));
-            if let Some(edits) = call_edits(file, text, &scan, macros) {
+            let syntax = syntax_edits(file, text);
+            let edits = if syntax.is_empty() {
+                call_edits(file, text, &scan, true)
+            } else {
+                Some(syntax)
+            };
+            if let Some(edits) = edits {
                 let mut out = text.to_owned();
                 for edit in edits.iter().rev() {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);

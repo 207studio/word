@@ -337,24 +337,36 @@ fn codegen_hint(program: &ast::Program) -> &'static str {
 fn report_rejection(
     diagnostics: &[word_verify::Diagnostic],
     format_agent: bool,
-    parse_us: u128,
-    verify_us: u128,
+    single::RejectionStats {
+        parse_us,
+        verify_us,
+        counts,
+    }: single::RejectionStats,
+    unverified: &[String],
     std_used: Option<&str>,
     proof: &word_verify::ProofOptions,
     trust: &trust::Trust,
 ) {
     if format_agent {
         let diags: Vec<String> = diagnostics_json(diagnostics.iter());
+        let stats = counts
+            .map(|[functions, hits, fresh]| {
+                format!(
+                    r#""functions": {functions}, "cache_hits": {hits}, "fresh_queries": {fresh}, "#
+                )
+            })
+            .unwrap_or_default();
         println!(
-            "{{{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}], {}}}",
+            "{{{stats}{}{}\"ok\": false, \"status\": \"rejected\", \"parse_us\": {}, \"verify_us\": {}, \"diagnostics\": [{}], {}}}",
             trust::solver_stats_field(proof),
             ws::std_root_field(std_used),
             parse_us,
             verify_us,
             diags.join(", "),
-            trust.report_fields(&[]),
+            trust.report_fields(unverified),
         );
     } else {
+        eprint!("{}", trust.human_warnings());
         if let Some(p) = std_used {
             eprintln!("std_root: {}", p);
         }
@@ -481,7 +493,7 @@ fn compiler_main() {
             return;
         }
         if cmd == "audit" {
-            println!("Usage: wordc audit [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
+            println!("Usage: wordc audit [dir] [--verify] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]\n{}", ws::AUDIT_HELP);
             return;
         }
     }
@@ -1112,10 +1124,9 @@ fn check_single<T>(
         Err(single::Failure::Rejected {
             mut diagnostics,
             trust,
-            parse_us,
-            verify_us,
+            stats,
             std_used,
-            ..
+            unverified,
         }) => {
             for diagnostic in &mut diagnostics {
                 if diagnostic.file.is_empty() {
@@ -1128,8 +1139,8 @@ fn check_single<T>(
             report_rejection(
                 &diagnostics,
                 format_agent,
-                parse_us,
-                verify_us,
+                *stats,
+                &unverified,
                 std_used.as_deref(),
                 proof,
                 &trust,
@@ -1665,6 +1676,9 @@ fn cmd_single_file(cmd: &str, args: &[String]) {
             verify_us,
             trust,
         } = check_single(verification, format_agent, &request.proof, request.file);
+        if !format_agent {
+            eprint!("{}", trust.human_warnings());
+        }
         let denial = trust.warning_denial(deny_warnings, &unverified);
         let solver_field = trust::solver_stats_field(&request.proof);
         let total_us = t0.elapsed().as_micros();

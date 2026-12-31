@@ -293,7 +293,16 @@ fn semantic_rejections() {
         let output = verify(&source);
         assert!(matches!(output.status.code(), Some(1 | 2)), "{case}: {output:?}");
         let json = String::from_utf8(output.stdout).unwrap();
-        let codes: Vec<_> = json.split("\"code\": \"").skip(1).map(|part| part.split('"').next().unwrap()).collect();
+        let diags = json
+            .split("\"diagnostics\": [")
+            .nth(1)
+            .and_then(|part| part.split("], \"warnings\":").next())
+            .unwrap_or(&json);
+        let codes: Vec<_> = diags
+            .split("\"code\": \"")
+            .skip(1)
+            .map(|part| part.split('"').next().unwrap())
+            .collect();
         assert!(!codes.is_empty() && codes.iter().all(|&c| c == code), "{case}: {json}");
         if code == "E_TYPE_MISMATCH" {
             let (prefix, _) = source.split_once('?').unwrap();

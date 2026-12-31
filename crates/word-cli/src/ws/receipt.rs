@@ -22,34 +22,27 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub fn load(path: &Path, target: &str, std_dir: Option<&Path>, agent: bool) -> Self {
-        let fail = |e: PkgError| -> ! {
-            super::emit_pkg_error(&e, agent);
-            std::process::exit(2);
-        };
-        let root = load::std_root(path, std_dir).unwrap_or_else(|e| fail(e));
-        let graph =
-            load::workspace_graph(path, target, root.as_deref()).unwrap_or_else(|e| fail(e));
-        Self { graph, root }
+    pub fn load(path: &Path, target: &str, std_dir: Option<&Path>) -> Result<Self, PkgError> {
+        let root = load::std_root(path, std_dir)?;
+        let graph = load::workspace_graph(path, target, root.as_deref())?;
+        Ok(Self { graph, root })
     }
 
     pub fn std_used(&self) -> Option<String> {
         load::std_used(&self.graph, self.root.as_deref())
     }
 
-    pub fn resolve(self, agent: bool) -> LoadedWorkspace {
+    pub fn resolve(self) -> Result<LoadedWorkspace, PkgError> {
         let std_used = self.std_used();
-        let ws = ResolvedWorkspace::from_graph(self.graph).unwrap_or_else(|e| {
-            super::emit_pkg_error(&e, agent);
-            std::process::exit(2);
-        });
-        LoadedWorkspace { ws, std_used }
+        let ws = ResolvedWorkspace::from_graph(self.graph)?;
+        Ok(LoadedWorkspace { ws, std_used })
     }
 }
 
 pub(super) struct Conclusion {
     pub status: String,
     pub verdict: String,
+    pub human_warnings: String,
     pub fields: String,
     pub unverified: Vec<String>,
 }
@@ -87,7 +80,7 @@ impl Receipt {
         args: &[String],
     ) -> Option<Self> {
         let dir = crate::single::cache_root(true)?;
-        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_2");
+        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_3");
         hash.write_str(command);
         hash.write_str(record::build_id());
         hash.write_str(proof.solver_identity()?);
@@ -177,23 +170,32 @@ impl Receipt {
         expected.next().is_none()
     }
 
-    pub fn save_audit(&self, ws: &ResolvedWorkspace, functions: usize, fields: &str) {
+    pub fn save_audit(
+        &self,
+        ws: &ResolvedWorkspace,
+        functions: usize,
+        fields: &str,
+        warnings: &str,
+    ) {
         if self.matches(ws, &self.selections[0]) {
             let _ = record::write(
                 &self.dir,
                 DOMAIN_PROOF,
                 &self.key,
-                b"audit",
-                [ws.crates.len(), functions, 0],
-                fields.as_bytes(),
+                b"audit-v2",
+                [ws.crates.len(), functions, fields.len()],
+                [fields, warnings].concat().as_bytes(),
             );
         }
     }
 
-    pub fn read_audit(&self) -> Option<(usize, usize, String)> {
-        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"audit")?;
-        let [crates, functions, _] = record.counts;
-        Some((crates, functions, String::from_utf8(record.payload).ok()?))
+    pub fn read_audit(&self) -> Option<(usize, usize, String, String)> {
+        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"audit-v2")?;
+        let [crates, functions, len] = record.counts;
+        let (fields, warnings) = std::str::from_utf8(&record.payload)
+            .ok()?
+            .split_at_checked(len)?;
+        Some((crates, functions, fields.into(), warnings.into()))
     }
 
     pub fn save(
@@ -208,6 +210,7 @@ impl Receipt {
         let mut values = vec![
             result.status.clone(),
             result.verdict.clone(),
+            result.human_warnings.clone(),
             result.fields.clone(),
         ];
         values.extend_from_slice(&result.unverified);
@@ -246,6 +249,7 @@ impl Receipt {
         let result = Conclusion {
             status: fields.next()?.into(),
             verdict: fields.next()?.into(),
+            human_warnings: fields.next()?.into(),
             fields: fields.next()?.into(),
             unverified: fields.by_ref().take(warnings).map(String::from).collect(),
         };

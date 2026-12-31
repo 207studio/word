@@ -30,7 +30,7 @@ On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*
 In strict CI, use `--deny-warnings` to reject warnings including `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
 `wordc parallel-check base.word a.word b.word` checks conflicts and contracts without writing. Replace `parallel-check` with `parallel-merge` and append `-o out.word` to verify before writing. Both accept `--std=DIR` or `WORD_STD`.
-
+- `ws audit` checks capabilities, PAL and the trust surface (`proofs_checked: false`). Use `ws verify --spec-lock` or `ws audit --verify` as the proof gate.
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
@@ -48,7 +48,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
-- Scalars include `i64`, `u64`, `bool` and `f64`. Cast numbers with `x as i64` or `x as u8`.
+- Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. The cast never truncates.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Enum constructors use `Reading::Value(7)`.
@@ -243,7 +243,7 @@ fn main() -> i64 eff { io } { close(Ticket { id: 9 }); ret 0; }
 ## 9. Top six pitfalls
 
 1. Return values with `ret`. An expression statement alone does not return a function result.
-2. For Vec, call `ys.len()` at runtime and use `ys.len` in contracts.
+2. For Vec, call `ys.len()` at runtime and use `ys.len` in contracts. `Vec::swap(i, j)` accepts any `0 <= i, j < len`. It exchanges the elements even when `i > j` and does nothing when `i == j`.
 3. Construct with `vec_new::<T>()`. Avoid Rust's `Vec::new()`.
 4. Prove ordinary integer arithmetic cannot overflow. Choose `+%` only for intentional wrapping.
 5. For `u64` division `a / b`, establish `req b > 0` or guard the operation.

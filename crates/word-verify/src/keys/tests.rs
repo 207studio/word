@@ -573,7 +573,16 @@ fn owned_sort_keys(
 ) -> std::collections::BTreeMap<String, String> {
     let src = format!("pub struct Rec {{ a:i64, b:i64 }} pub struct Item {{ id:i64, score:i64 }}
         fn driver(inout xs:Vec<{name}>, direction:i64) eff {{mem}} {{ let dir:i64 = {init}; xs.sort_by(|a,b| {cmp}); }}");
-    let (p, policy) = sort_program(owner, &src);
+    sort_proof_keys(owner, name, &src, effect).0
+}
+
+fn sort_proof_keys(
+    owner: &str,
+    name: &str,
+    src: &str,
+    effect: bool,
+) -> (std::collections::BTreeMap<String, String>, String) {
+    let (p, policy) = sort_program(owner, src);
     let mut v = Verifier::new(&p).with_cap_policy(policy);
     v.prepare();
     let frozen = &mut v.frozen;
@@ -612,11 +621,7 @@ fn owned_sort_keys(
         .functions
         .iter()
         .enumerate()
-        .filter(|(_, f)| {
-            seen.contains(&crate::fn_canonical_key(f))
-                && f.mono_origin.is_some()
-                && !word_ast::is_closure_body_name(&f.name)
-        })
+        .filter(|(_, f)| seen.contains(&crate::fn_canonical_key(f)) && f.mono_origin.is_some())
         .map(|(i, _)| super::UnitId::Function(i))
         .collect();
     let mut keys = std::collections::BTreeMap::new();
@@ -637,7 +642,8 @@ fn owned_sort_keys(
     ] {
         assert!(keys.contains_key(helper), "{helper} {keys:?}");
     }
-    keys
+    let callback = keys.remove("$closure").unwrap();
+    (keys, callback)
 }
 
 #[test]
@@ -672,8 +678,95 @@ fn sort_proofs() {
         }
         let fixed = sort_keys(name, &cmp, "1");
         assert_eq!(fixed, sort_keys(name, &reverse, "1"));
-        assert_ne!(fixed["sort_sift$mono"], opaque["sort_sift$mono"]);
+        assert_eq!(fixed, opaque);
     }
+}
+
+#[test]
+fn sort_capture_facts_belong_to_the_callback() {
+    let run = |req: &str, init: &str| {
+        let src = format!(
+            "fn driver(inout xs:Vec<i64>, n:i64) {req} eff {{mem}} {{
+            let k:i64 = {init};
+            xs.sort_by(|a,b| cmp_i64(a +% k,b));
+        }}"
+        );
+        sort_proof_keys("client", "i64", &src, false)
+    };
+    let plain = sort_keys("i64", "cmp_i64(a,b)", "direction");
+    assert!(plain.len() >= 16, "{plain:?}");
+    for [(left, a), (right, b)] in [
+        [run("", "3"), run("", "4")],
+        [run("req n >= 0", "n"), run("req n >= 1", "n")],
+    ] {
+        assert_eq!(left, plain);
+        assert_eq!(right, plain);
+        assert_ne!(a, b);
+    }
+}
+
+#[test]
+fn sort_copy_captures_reuse_seed_layout() {
+    let seed = owned_sort_keys(
+        "std-collections",
+        "Seed16",
+        "cmp_i64(a.a,b.a)",
+        "direction",
+        false,
+    );
+    for (ty, field) in [("Rec", "a"), ("Item", "id")] {
+        let src = format!("pub struct Rec {{ a:i64, b:i64 }} pub struct Item {{ id:i64, score:i64 }}
+            fn driver(inout xs:Vec<{ty}>) eff {{mem}} {{
+                let k:i64 = 1;
+                let reverse = true;
+                xs.sort_by(|a,b| if reverse {{cmp_i64(b.{field} +% k,a.{field})}} else {{cmp_i64(a.{field},b.{field})}});
+            }}");
+        let (helpers, _) = sort_proof_keys("client", ty, &src, false);
+        assert_eq!(helpers, seed);
+    }
+}
+
+#[test]
+fn sort_literal_edit_rechecks_only_client_code() {
+    let dir = cache_dir("sort_edit");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    for k in [3, 4] {
+        let src = format!(
+            "fn driver(inout xs:Vec<i64>) eff {{mem}} {{
+            let k = {k};
+            xs.sort_by(|a,b| cmp_i64(a +% k,b));
+        }}"
+        );
+        let (p, policy) = sort_program("client", &src);
+        let mut v = Verifier::new(&p).with_cap_policy(policy);
+        let report = v.verify_program(&mut cache, true);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        if k == 3 {
+            assert!(report.fresh_queries > 0);
+            continue;
+        }
+        let mut declarations = crate::UnitCx::new(&v.frozen);
+        declarations.verify_iface_decls_and_bounds("");
+        declarations.verify_iface_impls_inner("", false);
+        declarations.verify_extern_contracts("");
+        let mut client_queries = 0;
+        let mut clients = 0;
+        for (i, f) in p.functions.iter().enumerate() {
+            if f.crate_name == "client" {
+                let mut cx = crate::UnitCx::new(&v.frozen);
+                cx.verify_fn(super::UnitId::Function(i));
+                client_queries += cx.fresh_queries.get();
+                clients += 1;
+            }
+        }
+        assert_eq!(clients, 2);
+        assert_eq!(report.total_functions - report.cached_hits, clients);
+        assert_eq!(
+            report.fresh_queries,
+            declarations.fresh_queries.get() + client_queries
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const SORT_CHAIN: &str = "
@@ -700,6 +793,66 @@ const SORT_CHAIN: &str = "
 
 fn expand_sort(src: &str) -> Program {
     word_mono::elaborate_program_with(&parse(src), crate::checked_closure_plan).unwrap()
+}
+
+fn check_bad_sort(guard: &str, contract: &str, result: &str, code: &str) {
+    let dir = cache_dir("bad_sort");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let call = "ret w.bad_sort(|a,b| if a +% k < b {Order::Less} else {Order::Greater});";
+    for body in [guard.replace("CALL", call), call.to_owned()] {
+        let p = expand_sort(&format!(
+            "enum Order {{ Less, Greater }}
+            struct Wrap<T> {{ x:T, y:T }}
+            impl<T> Wrap<T> {{
+                fn bad_sort<F:Fn(view T,view T)->Order>(view self,cmp:F)->i64 {contract} {{
+                    let order = cmp(self.x,self.y);
+                    ret {result};
+                }}
+            }}
+            fn driver(view w:Wrap<i64>,k:i64)->i64 {{ {body} }}"
+        ));
+        let mut v = Verifier::new(&p);
+        v.prepare();
+        let helper = p
+            .functions
+            .iter()
+            .find(|f| f.mono_origin.as_deref() == Some("Wrap__m_bad_sort"))
+            .unwrap();
+        assert!(v
+            .frozen
+            .forwarded_captures(helper, &Default::default())
+            .is_some());
+        let report = checked(&mut v, &mut cache);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == code && d.function == helper.name),
+            "{body}: {:?}",
+            report.diagnostics
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn forwarded_capture_contradiction_cannot_prove_postcondition() {
+    check_bad_sort(
+        "if k == 0 { if k != 0 { CALL } } ret 0;",
+        "ens ret == 999",
+        "0",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn forwarded_capture_contradiction_cannot_prove_division() {
+    check_bad_sort(
+        "if k > 0 && k < 0 { CALL } ret 0;",
+        "",
+        "1 / 0",
+        "E_DIV_BY_ZERO",
+    );
 }
 
 #[test]
@@ -738,15 +891,170 @@ fn sort_chain_reuses_only_the_helpers() {
         .replace("a:i64, b:i64", "id:i64, score:i64")
         .replace(".a ", ".id ");
     let captured = renamed.replace("a.id < b.id", "b.id +% dir < a.id");
-    for src in [&renamed, &captured] {
+    let fixed = captured
+        .replace("ret v.sort_by", "let k = 3; ret v.sort_by")
+        .replace("+% dir", "+% k");
+    let bounded = captured.replace("dir:i64)->Order", "dir:i64)->Order req dir >= 0");
+    let aggregate = captured
+        .replace("fn driver", "struct Offset { value:i64 } fn driver")
+        .replace("dir:i64", "offset:Offset, small:u8, large:u64")
+        .replace(
+            "|a,b| if",
+            "|a,b| { let saved = offset; ret if small > 0 && large > 0 &&",
+        )
+        .replace("+% dir", "+% saved.value")
+        .replace("Order::Greater});", "Order::Greater}; });");
+    let mut callbacks = std::collections::BTreeSet::new();
+    for src in [
+        &renamed,
+        &captured.replace("Item", "Rec"),
+        &captured,
+        &fixed,
+        &fixed.replace("k = 3", "k = 4"),
+        &bounded,
+        &bounded.replace("dir >= 0", "dir >= 1"),
+        &aggregate,
+    ] {
         let (next, hits, fresh) = run(src);
         for helper in ["sift_down", "heap_sort", "Vec__m_sort_by"] {
             assert_eq!(first[helper], next[helper], "{helper}");
         }
         assert_ne!(first["callback"], next["callback"]);
+        assert!(callbacks.insert(next["callback"].clone()), "{src}");
         assert_eq!((hits, fresh), (3, 0));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sort_capture_constraints_stay_at_the_boundary_and_callback() {
+    let dir = cache_dir("sort_guard");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let source = SORT_CHAIN.replace("a.a < b.a", "a.a +% (1 / dir) < b.a");
+    let guarded = source.replace("dir:i64)->Order", "dir:i64)->Order req dir > 0");
+    let p = expand_sort(&guarded);
+    let mut v = Verifier::new(&p);
+    let report = checked(&mut v, &mut cache);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    let helper = p
+        .functions
+        .iter()
+        .find(|f| f.mono_origin.as_deref() == Some("sift_down"))
+        .unwrap();
+    let callback = p
+        .functions
+        .iter()
+        .find(|f| word_ast::is_closure_body_name(&f.name))
+        .unwrap();
+    let helper_key = crate::fn_canonical_key(helper);
+    let callback_key = crate::fn_canonical_key(callback);
+    let forwards = |v: &Verifier<'_>| {
+        v.frozen
+            .forwarded_captures(helper, &Default::default())
+            .is_some()
+    };
+    assert!(forwards(&v));
+    let facts = v.frozen.capture_lengths.remove(&callback_key).unwrap();
+    assert!(!forwards(&v));
+    v.frozen.capture_lengths.insert(callback_key, facts.clone());
+    v.frozen.capture_lengths.insert(helper_key, facts);
+    assert!(!forwards(&v));
+
+    let p = expand_sort(&source);
+    let rejected = checked(&mut Verifier::new(&p), &mut cache);
+    assert_eq!(rejected.cached_hits, 3);
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_DIV_BY_ZERO" && word_ast::is_closure_body_name(&d.function)),
+        "{:?}",
+        rejected.diagnostics
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sort_slice_capture_preserves_bounds() {
+    let key = |len: usize| {
+        let src = SORT_CHAIN
+            .replace(
+                "dir:i64)->Order",
+                &format!("view s:Slice<i64>)->Order req s.len == {len}"),
+            )
+            .replace("a.a < b.a", "a.a +% s[0] < b.a");
+        let p = expand_sort(&src);
+        let mut v = Verifier::new(&p);
+        v.prepare();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| f.mono_origin.as_deref() == Some("sift_down"))
+            .unwrap();
+        let f = &p.functions[i];
+        assert_eq!(
+            f.params.last().unwrap().ownership,
+            word_ast::Ownership::View
+        );
+        assert!(v
+            .frozen
+            .capture_lengths
+            .contains_key(&crate::fn_canonical_key(f)));
+        assert!(v
+            .frozen
+            .forwarded_captures(f, &Default::default())
+            .is_none());
+        v.frozen.proof_groups(vec![super::UnitId::Function(i)])[0]
+            .keys("test")
+            .remove(0)
+            .digest
+    };
+    assert_ne!(key(1), key(2));
+}
+
+#[test]
+fn sort_capture_erasure_requires_an_empty_contract() {
+    let src = SORT_CHAIN.replace("a.a < b.a", "a.a +% dir < b.a");
+    let original = expand_sort(&src);
+    let contract = parse("fn f(k:i64{0..=10}) req true ens true {}")
+        .functions
+        .remove(0);
+    let key = |p: &Program, erased| {
+        let mut v = Verifier::new(p);
+        v.prepare();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| f.mono_origin.as_deref() == Some("sift_down"))
+            .unwrap();
+        assert_eq!(
+            v.frozen
+                .forwarded_captures(&p.functions[i], &Default::default())
+                .is_some(),
+            erased
+        );
+        v.frozen.proof_groups(vec![super::UnitId::Function(i)])[0]
+            .keys("test")
+            .remove(0)
+            .digest
+    };
+    let plain = key(&original, true);
+    for field in ["req", "ens", "refinement"] {
+        let mut p = original.clone();
+        let callback = p
+            .functions
+            .iter_mut()
+            .find(|f| word_ast::is_closure_body_name(&f.name))
+            .unwrap();
+        match field {
+            "req" => callback.requires.clone_from(&contract.requires),
+            "ens" => callback.ensures.clone_from(&contract.ensures),
+            _ => callback.params[0]
+                .refinement
+                .clone_from(&contract.params[0].refinement),
+        }
+        assert_ne!(plain, key(&p, false), "{field}");
+    }
 }
 
 #[test]
@@ -757,7 +1065,7 @@ fn sort_callback_obligations_remain_separate() {
     assert!(checked(&mut Verifier::new(&valid), &mut cache)
         .diagnostics
         .is_empty());
-    let overflow = expand_sort(&SORT_CHAIN.replace("a.a < b.a", "a.a + b.a < 0"));
+    let overflow = expand_sort(&SORT_CHAIN.replace("a.a < b.a", "a.a + dir < b.a"));
     let rejected = checked(&mut Verifier::new(&overflow), &mut cache);
     assert!(
         rejected
@@ -773,7 +1081,7 @@ fn sort_callback_obligations_remain_separate() {
             "fn driver",
             "fn noisy()->i64 eff {io} { io.println(1); ret 0; } fn driver",
         )
-        .replace("a.a < b.a", "a.a < noisy()");
+        .replace("a.a < b.a", "a.a +% dir < noisy()");
     let err =
         word_mono::elaborate_program_with(&parse(&noisy), crate::checked_closure_plan).unwrap_err();
     assert!(err.contains("E_CLOSURE_EFFECT"), "{err}");

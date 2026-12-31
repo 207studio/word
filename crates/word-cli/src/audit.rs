@@ -442,14 +442,22 @@ pub fn report(
             true
         });
     }
-    let mut remaining = cached;
-    let functions = program.functions.len() + program.drops.len();
-    let hits = program
+    let declarations: BTreeSet<_> = declared
         .functions
         .iter()
-        .map(|f| &f.crate_name)
-        .chain(program.drops.iter().map(|d| &d.crate_name))
-        .filter(|owner| {
+        .map(|f| (&f.crate_name, false, &f.name))
+        .chain(
+            declared
+                .drops
+                .iter()
+                .map(|d| (&d.crate_name, true, &d.type_name)),
+        )
+        .collect();
+    let functions = declarations.len();
+    let mut remaining = cached;
+    let hits = declarations
+        .into_iter()
+        .filter(|(owner, _, _)| {
             if let Some(count) = remaining.get_mut(*owner).filter(|count| **count > 0) {
                 *count -= 1;
                 true

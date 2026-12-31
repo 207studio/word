@@ -187,7 +187,7 @@ pub fn Vec::map<U, F: Fn(view T) -> U eff { mem }>(view self, f: F) -> Vec<U> en
 pub fn Vec::fold<A, F: Fn(own A, view T) -> A eff { mem }>(view self, own seed: A, f: F) -> A eff { mem }
 pub fn Vec::retain<F: Fn(view T) -> bool eff { mem }>(inout self, f: F) ens self.len >= 0 && self.len <= old(self.len) && self.cap >= old(self.cap) eff { mem }
 pub fn Vec::clone(view self) -> Vec<T> ens ret.len == self.len eff { mem }
-pub fn Vec::swap(inout self, i: i64, j: i64) req i >= 0 && i < j && j < self.len ens self.len == old(self.len) && self.cap == old(self.cap) eff { mem }
+pub fn Vec::swap(inout self, i: i64, j: i64) req i >= 0 && i < self.len && j >= 0 && j < self.len ens self.len == old(self.len) && self.cap == old(self.cap) ens i == j ==> self.items == old(self.items) ens i < j ==> self.items == seq_swap(old(self.items), i, j) ens j < i ==> self.items == seq_swap(old(self.items), j, i) eff { mem }
 pub fn Vec::sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F) ens self.len == old(self.len) && self.cap >= old(self.cap) ens perm(self, old(self)) eff { mem }
 pub fn Vec::len(view self) -> i64 ens ret == self.len && ret >= 0 && ret <= 268435456
 pub fn Vec::is_empty(view self) -> bool ens (ret == true && self.len == 0) || (ret == false && self.len > 0)

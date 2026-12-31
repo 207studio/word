@@ -406,10 +406,14 @@ impl<'a> Issue<'a> {
     }
 
     pub fn emit(&self, agent: bool) {
+        self.emit_with_fields(agent, "");
+    }
+
+    pub fn emit_with_fields(&self, agent: bool, extra: &str) {
         if agent {
             let fields = self.fields_with_trust(&crate::trust::Trust::default().report_fields(&[]));
             println!(
-                r#"{{"ok": false, "status": "rejected", {fields}, "diagnostics": [{}]}}"#,
+                r#"{{"ok": false, "status": "rejected", {extra}{fields}, "diagnostics": [{}]}}"#,
                 self.json()
             );
             return;

@@ -302,7 +302,7 @@ impl Frozen<'_> {
                     hits[i].0
                 } else {
                     cx.written_first = !crate::loop_replay::enabled();
-                    let mut result = cx.verify_fn(key.unit);
+                    let mut result = cx.verify_with_aliases(key.unit, key.aliases.clone());
                     if cx.work.exhausted().is_none()
                         && cx.deferred_discovery
                         && (!cx.diagnostics.is_empty()
@@ -316,7 +316,7 @@ impl Frozen<'_> {
                             instance_drop: cx.instance_drop,
                             ..UnitCx::new(self)
                         };
-                        result = cx.verify_fn(key.unit);
+                        result = cx.verify_with_aliases(key.unit, key.aliases.clone());
                     }
                     let (obligations, bounds, divisions) = result;
                     [obligations, bounds, divisions]

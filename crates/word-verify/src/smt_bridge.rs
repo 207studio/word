@@ -153,6 +153,12 @@ state the missing fact as a `req`, an invariant, or a helper function's `ens`";
 #[derive(Clone, Copy)]
 pub(crate) enum WitnessBinding<'a> {
     Arguments(&'a crate::call_user::UserCall<'a>),
+    SequenceIndex(
+        &'a crate::call_user::UserCall<'a>,
+        &'a LinExpr,
+        &'a LinExpr,
+        &'a Expr,
+    ),
     Precondition(&'a crate::call_user::UserCall<'a>, &'a Expr),
     Predicate(&'a Expr),
     Operand(&'a str, &'a LinExpr),
@@ -176,7 +182,7 @@ impl WitnessBinding<'_> {
                     clean.entry(name).or_insert(value);
                 }
             }
-            Self::Arguments(call) | Self::Precondition(call, _) => {
+            Self::Arguments(call) | Self::SequenceIndex(call, ..) | Self::Precondition(call, _) => {
                 for (i, param) in call.sig.params.iter().enumerate() {
                     let (name, v) = if matches!(param.ty, Type::Slice(_)) {
                         let len = match &call.cx.args[i].kind {
@@ -718,6 +724,25 @@ impl<'a> UnitCx<'_, 'a> {
                     .find_map(|candidate| {
                         crate::concrete::check_call(&self.view, f, span, binding, &candidate)?.ok()
                     })
+            }
+            (Err(_), Some(WitnessBinding::SequenceIndex(call, index, len, bound)))
+                if st.active_loop_invs.is_empty()
+                    && st.loop_entries.is_empty()
+                    && st.witness_guards.is_empty() =>
+            {
+                let fixed = |v| crate::numeric::fixed_int(st, v);
+                fixed(index).zip(fixed(len)).and_then(|(i, n)| {
+                    let path = field_path(call.cx.args.first()?)?;
+                    if n < 0 || (0..n).contains(&i) {
+                        return None;
+                    }
+                    let mut witness = crate::concrete::array_bounds(i, usize::try_from(n).ok()?);
+                    let key = field_path(bound)?;
+                    let (_, suffix) = key.split_once('.')?;
+                    witness.insert(format!("{path}.{suffix}"), n);
+                    witness.insert(call.sig.params[1].name.clone(), i);
+                    Some(witness)
+                })
             }
             (Err(error), Some(WitnessBinding::Precondition(call, req)))
                 if st.active_loop_invs.is_empty() =>
@@ -1391,6 +1416,15 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<(Formula, Formula)> {
         let negated = |f: Formula| (f.clone(), Formula::negation(f));
+        if let Some((x, _)) = crate::invariant::nonzero_guard(e) {
+            if self.contract_integer_ty(x, st, subst).is_some() {
+                let v = self.expr_to_lin(x, st, subst)?;
+                return Some((
+                    Formula::ne(v.clone(), LinExpr::constant(0)),
+                    Formula::eq(v, LinExpr::constant(0)),
+                ));
+            }
+        }
         if let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), l, r) = &e.kind {
             if let Some(pair) = self.spec_congruence(e, st, subst) {
                 return Some(pair);
@@ -1455,6 +1489,9 @@ impl<'a> UnitCx<'_, 'a> {
                 let mut cur = e;
                 let mut steps = Vec::new();
                 while let ExprKind::BinOp(op @ (BinOp::And | BinOp::Or), l, r) = &cur.kind {
+                    if !steps.is_empty() && crate::invariant::nonzero_guard(cur).is_some() {
+                        break;
+                    }
                     steps.push((*op, r.as_ref()));
                     cur = l;
                 }

@@ -185,6 +185,7 @@ pub struct Review {
     pub problems: Vec<Problem>,
     pub trust: Trust,
     pub exit: i32,
+    pub proof_only: bool,
     pub(super) unverified: Vec<String>,
     semantics: Option<Semantics>,
     declarations: Vec<Declaration>,
@@ -234,9 +235,28 @@ impl Review {
         } else {
             1
         };
+        let proof_only = !diagnostics.is_empty()
+            && diagnostics.iter().all(|d| {
+                matches!(d.classification(), "counterexample" | "solver_incomplete")
+                    || matches!(
+                        d.code,
+                        "E_POSTCOND_FAIL"
+                            | "E_POSTCOND_UNPROVEN"
+                            | "E_PRECOND_FAIL"
+                            | "E_ASSERT_FAIL"
+                            | "E_RANGE_WRITE"
+                            | "E_INT_OVERFLOW"
+                            | "E_DIV_BY_ZERO"
+                            | "E_SLICE_BOUNDS"
+                            | "E_SHIFT_OVERFLOW"
+                            | "E_NARROW_OVERFLOW"
+                            | "E_REFINEMENT_FAIL"
+                    )
+            });
         let mut seen = BTreeSet::new();
         Self {
             exit,
+            proof_only,
             problems: diagnostics
                 .into_iter()
                 .filter(|d| {

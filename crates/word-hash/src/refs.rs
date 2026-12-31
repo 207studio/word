@@ -145,7 +145,12 @@ pub(crate) fn collect_expr_refs(e: &Expr, env: &HashMap<String, String>, refs: &
 
 pub(crate) fn collect_fn_sig_refs(f: &FnDecl, refs: &mut SymbolRefs) {
     collect_type_bound_refs(&f.type_bounds, refs);
-    let env = collect_signature(&f.params, &f.ret_ty, f.ret_refinement.as_ref(), refs);
+    let env = collect_signature(
+        refs.aliases.proof_params(f),
+        &f.ret_ty,
+        f.ret_refinement.as_ref(),
+        refs,
+    );
     collect_clauses(env, &f.requires, &f.ensures, f.decreases.as_ref(), refs);
 }
 

@@ -89,7 +89,13 @@ impl<'a> ProgramIndex<'a> {
                                 crate::contract::proof_contract(cf, cf.mono_origin.as_deref(), refs)
                             });
                             crate::refs::collect_type_bound_refs(&cf.type_bounds, refs);
-                            for ty in cf.params.iter().map(|p| &p.ty).chain([&cf.ret_ty]) {
+                            for ty in refs
+                                .aliases
+                                .proof_params(cf)
+                                .iter()
+                                .map(|p| &p.ty)
+                                .chain([&cf.ret_ty])
+                            {
                                 collect_type_refs(ty, refs);
                             }
                         } else {

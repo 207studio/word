@@ -460,7 +460,7 @@ fn target_table() {
     }
 }
 
-fn workspace(crates: &[(&str, &str)]) -> Program {
+pub(super) fn workspace(crates: &[(&str, &str)]) -> Program {
     let mut program = Program::default();
     for (i, &(owner, source)) in crates.iter().enumerate() {
         let mut part = Parser::with_known_types_and_file(

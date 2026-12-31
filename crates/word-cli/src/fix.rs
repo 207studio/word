@@ -319,12 +319,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     let mut current = &original;
     let mut verified = None;
     let mut next;
-    let rounds = if opts.flags.allow_safe_effects {
-        plan::LIMIT
-    } else {
-        3
-    };
-    'round: for round in 0..rounds {
+    'round: for round in 0..plan::LIMIT {
         if progress.send(current.summary()).is_err() {
             break;
         }
@@ -353,30 +348,22 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if review.exit >= 3 || review.weakened() {
                 return Ok(Plan::unchanged("rejected", review));
             }
-            let repaired_syntax = repair != plan::Repair::Insertion
-                && review.exit <= 1
-                && (lock.is_none() || review.parsed() || spec_lock::parse(&candidate).is_ok());
+            if lock.is_some() && !review.parsed() && spec_lock::parse(&candidate).is_err() {
+                return Ok(Plan::unchanged("unresolved", original));
+            }
+            let repaired_syntax = repair != plan::Repair::Insertion && review.exit <= 1;
             let propagating = opts.flags.allow_safe_effects && review.propagates_effects(current);
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
             steps.push(changes);
-            let partial = !importing
-                && round == 0
-                && !propagating
-                && current.has_certain_edits()
-                && (!repaired_syntax
-                    || review.parsed()
-                        && review.problems.iter().all(|p| {
-                            matches!(
-                                p.code.as_str(),
-                                "E_POSTCOND_FAIL"
-                                    | "E_POSTCOND_UNPROVEN"
-                                    | "E_PRECOND_FAIL"
-                                    | "E_RANGE_WRITE"
-                                    | "E_INT_OVERFLOW"
-                            )
-                        }));
+            let partial = if repaired_syntax {
+                review.parsed() && review.proof_only
+            } else {
+                !propagating
+                    && current.has_certain_edits()
+                    && (round == 0 || review.parsed() && review.proof_only)
+            };
             if review.exit == 0 || partial {
                 let replay = verify()?;
                 if replay.weakened() {

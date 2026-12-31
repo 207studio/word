@@ -512,13 +512,29 @@ impl<'a> UnitCx<'_, 'a> {
             || sig.ret_refinement.is_some()
             || sig.crate_name != call.cx.f.crate_name
             || self.call_graph.is_recursive(call.callee_key)
-            || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
+            || !(sig.ret_ty.is_integer()
+                || sig.ret_ty == Type::Bool
+                || self.payload_enum_ctor(body).is_some())
             || self
                 .materialise(st, Some(view), |scope| {
                     self.proof_arithmetic(body, scope, subst)
                 })
                 .is_none()
         {
+            return;
+        }
+        if self.payload_enum_ctor(body).is_some() {
+            let result = Expr {
+                kind: ExprKind::Var("ret".into()),
+                span: body.span,
+            };
+            let mut bindings = subst.clone();
+            bindings.insert("ret".into(), LinExpr::var(&ret.ret_var));
+            if let Some(Some((fact, _))) =
+                self.enum_comparison_meaning(BinOp::Eq, &result, body, view, &bindings)
+            {
+                st.path_conds.push(fact);
+            }
             return;
         }
         let value = if sig.ret_ty == Type::Bool {

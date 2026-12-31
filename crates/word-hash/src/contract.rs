@@ -92,11 +92,7 @@ fn hash_contract(
     hash_opt_str(&mut h, f.method_name.as_deref());
     h.write_bool(f.is_extern_c);
 
-    let params = match refs.aliases.scalar_slot(f) {
-        Some(0) => &f.params[1..],
-        Some(last) => &f.params[..last],
-        None => &f.params[..],
-    };
+    let params = refs.aliases.proof_params(f);
     let env = params_with_refs(&mut h, params, refs);
 
     hash_type(&mut h, &f.ret_ty);
@@ -196,9 +192,9 @@ pub(crate) fn fn_body_hash(f: &FnDecl, refs: &mut SymbolRefs) -> String {
     let mut h = DomainHasher::new(DOMAIN_ABI_V2).with_types(&refs.aliases);
     h.write_tag("TEMPLATE_BODY");
     let mut env = HashMap::new();
-    let forwarded = refs.aliases.scalar_slot(f);
+    let forwarded = refs.aliases.capture_slots(f);
     for (idx, p) in f.params.iter().enumerate() {
-        let symbol = if forwarded == Some(idx) {
+        let symbol = if forwarded.contains(&idx) {
             "$forwarded".to_owned()
         } else {
             format!("$p{}", idx)

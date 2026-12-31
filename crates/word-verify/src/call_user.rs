@@ -394,7 +394,7 @@ impl<'a> UnitCx<'_, 'a> {
                 )
             })
             .collect();
-        if let Some(facts) = self.capture_lengths.get(callee_key) {
+        if let Some(facts) = self.capture_facts(callee_key, &self.aliases) {
             for goal in facts.formulas(|name| subst.get(name).cloned()) {
                 self.check_obligation(
                     f,

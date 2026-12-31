@@ -48,6 +48,23 @@ fn has_output_arithmetic(f: &FnDecl, expr: &Expr) -> bool {
 impl<'a> UnitCx<'_, 'a> {
     pub(crate) fn verify_fn(&mut self, unit: crate::unit::UnitId) -> (usize, usize, usize) {
         let f = unit.declaration(self.frozen);
+        let mut aliases = word_hash::ProofTypes::default();
+        if is_static_instance_name(&f.name) {
+            let specs = word_verify_contracts::specification_callees(self.program);
+            if let Some(slots) = self.forwarded_captures(f, &specs) {
+                aliases = aliases.with_forwarded_captures(slots);
+            }
+        }
+        self.verify_with_aliases(unit, aliases)
+    }
+
+    pub(crate) fn verify_with_aliases(
+        &mut self,
+        unit: crate::unit::UnitId,
+        aliases: word_hash::ProofTypes,
+    ) -> (usize, usize, usize) {
+        self.aliases = aliases;
+        let f = unit.declaration(self.frozen);
         self.work_span = f.span;
         let before = self.diagnostics.len();
         let result = self.verify_body(unit);
@@ -146,17 +163,22 @@ impl<'a> UnitCx<'_, 'a> {
         self.report_undefined_names(f);
         self.lemma = f.is_proof();
         self.report_seal_purity(f);
-        let needs_measure = self.needs_recursion_measure(f, &fn_canonical_key(f));
+        let key = fn_canonical_key(f);
+        let needs_measure = self.needs_recursion_measure(f, &key);
         self.report_ownership(f, needs_measure);
         self.report_borrows(f);
         self.report_projections(f);
         self.seed_drop_fields(f, &mut st);
 
-        for p in &f.params {
+        let forwarded = self.aliases.forwarded_captures(&key);
+        for (index, p) in f.params.iter().enumerate() {
             let p_ty = self.resolve_type(&p.ty, &f.name, &f.crate_name, &p.span);
             st.var_types.insert(p.name.clone(), p_ty.clone());
             st.var_ownership.insert(p.name.clone(), p.ownership);
             st.bind_ssa(p.name.clone(), p.name.clone());
+            if forwarded.contains(&index) {
+                continue;
+            }
             match &p_ty {
                 t if t.is_numeric() || *t == Type::Bool => {
                     self.assume_range_for_type(&mut st, t, &p.name);
@@ -233,7 +255,9 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
-        if let Some(facts) = self.capture_lengths.get(&fn_canonical_key(f)) {
+        let capture = self.capture_facts(&key, &self.aliases);
+        let dead_capture = capture.is_some_and(|facts| facts.unreachable);
+        if let Some(facts) = capture.filter(|facts| !facts.unreachable) {
             let forms = facts.formulas(|name| Some(LinExpr::var(st.current_ssa(name))));
             st.path_conds.extend(forms);
         }
@@ -286,6 +310,9 @@ impl<'a> UnitCx<'_, 'a> {
             && f.crate_name != self.cap_policy.crate_name;
         if has_entry_contracts && !is_external_stub {
             self.check_entry_consistency(f, &st);
+        }
+        if dead_capture {
+            st.path_conds.push(Formula::False);
         }
 
         self.entry_ssa = st

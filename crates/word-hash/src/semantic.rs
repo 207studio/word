@@ -79,8 +79,8 @@ impl ProofNames {
 pub struct ProofBody<'a> {
     defs: &'a DefTable,
     locals: HashMap<LocalId, usize>,
-    forwarded: Option<usize>,
-    skipped: Option<LocalId>,
+    forwarded: std::ops::Range<usize>,
+    skipped: BTreeSet<LocalId>,
     body: DomainHasher,
     refs: SymbolRefs,
     signature_types: BTreeSet<String>,
@@ -153,8 +153,8 @@ impl<'a> ProofBody<'a> {
         Self {
             defs,
             locals: HashMap::new(),
-            forwarded: aliases.scalar_slot(f),
-            skipped: None,
+            forwarded: aliases.capture_slots(f),
+            skipped: BTreeSet::new(),
             body,
             refs,
             signature_types,
@@ -164,12 +164,16 @@ impl<'a> ProofBody<'a> {
     }
 
     pub fn locals(&mut self, locals: &[HirLocal]) {
-        self.skipped = self.forwarded.and_then(|i| locals.get(i)).map(|l| l.id);
+        let Some(skipped) = locals.get(self.forwarded.clone()) else {
+            self.complete = false;
+            return;
+        };
+        self.skipped.extend(skipped.iter().map(|l| l.id));
         self.body
-            .write_u64((locals.len() - usize::from(self.skipped.is_some())) as u64);
+            .write_u64((locals.len() - self.skipped.len()) as u64);
         let mut names = HashMap::new();
         for local in locals {
-            if Some(local.id) == self.skipped {
+            if self.skipped.contains(&local.id) {
                 continue;
             }
             let i = self.locals.len();
@@ -247,7 +251,7 @@ impl<'a> ProofBody<'a> {
     }
 
     pub fn expression(&mut self, expr: &HirExpr) {
-        if matches!(expr.kind, HirExprKind::Var { res: HirVarRef::Local(id), .. } if Some(id) == self.skipped)
+        if matches!(expr.kind, HirExprKind::Var { res: HirVarRef::Local(id), .. } if self.skipped.contains(&id))
         {
             return;
         }
@@ -338,8 +342,8 @@ impl ProgramIndex<'_> {
         });
         for (id, f) in callbacks {
             let mut signature = f.clone();
-            if !f.crate_name.is_empty() && refs.aliases.scalar_slot(f) == Some(0) {
-                signature.params.remove(0);
+            if !f.crate_name.is_empty() {
+                signature.params.drain(refs.aliases.capture_slots(f));
             }
             signature.crate_name.clear();
             collect_fn_sig_refs(&signature, refs);

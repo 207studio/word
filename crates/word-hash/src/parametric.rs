@@ -2,6 +2,7 @@ use crate::{proof_name, ProgramIndex};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 use word_ast::{DropInfo, FnDecl, Type};
@@ -16,36 +17,54 @@ struct Symbols {
     functions: BTreeMap<String, String>,
     abstracted: BTreeSet<String>,
     callbacks: BTreeSet<String>,
-    forwarded: BTreeMap<String, usize>,
+    forwarded: BTreeMap<String, Range<usize>>,
 }
 
 #[derive(Clone, Default)]
 pub struct ProofTypes(Option<Arc<Symbols>>);
 
 impl ProofTypes {
-    pub fn with_forwarded_scalars(mut self, slots: BTreeMap<String, usize>) -> Self {
+    pub fn with_forwarded_captures(mut self, slots: BTreeMap<String, Range<usize>>) -> Self {
         if !slots.is_empty() {
             Arc::make_mut(self.0.get_or_insert_with(Arc::default)).forwarded = slots;
         }
         self
     }
 
-    pub fn forwarded_scalar(&self, key: &str) -> Option<usize> {
-        self.0.as_ref()?.forwarded.get(key).copied()
+    pub fn forwarded_captures(&self, key: &str) -> Range<usize> {
+        self.0
+            .as_ref()
+            .and_then(|s| s.forwarded.get(key))
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub(crate) fn scalar_slot(&self, f: &FnDecl) -> Option<usize> {
-        if self.0.as_ref()?.forwarded.is_empty() {
-            return None;
+    pub(crate) fn capture_slots(&self, f: &FnDecl) -> Range<usize> {
+        if self.0.as_ref().is_none_or(|s| s.forwarded.is_empty()) {
+            return 0..0;
         }
-        let slot = self.forwarded_scalar(&canonical_key(&f.crate_name, &f.name))?;
-        let param = f.params.get(slot)?;
-        (param.ownership == word_ast::Ownership::Copy
-            && param.refinement.is_none()
-            && (param.ty.is_integer() || param.ty == Type::Bool)
-            && (slot == 0 && word_ast::is_closure_body_name(&f.name)
-                || slot + 1 == f.params.len() && word_ast::is_static_instance_name(&f.name)))
-        .then_some(slot)
+        let slots = self.forwarded_captures(&canonical_key(&f.crate_name, &f.name));
+        if (slots.start == 0 && word_ast::is_closure_body_name(&f.name)
+            || slots.end == f.params.len() && word_ast::is_static_instance_name(&f.name))
+            && f.params.get(slots.clone()).is_some_and(|params| {
+                params
+                    .iter()
+                    .all(|p| p.ownership == word_ast::Ownership::Copy && p.refinement.is_none())
+            })
+        {
+            slots
+        } else {
+            0..0
+        }
+    }
+
+    pub(crate) fn proof_params<'a>(&self, f: &'a FnDecl) -> &'a [word_ast::Param] {
+        let slots = self.capture_slots(f);
+        if slots.start == 0 {
+            &f.params[slots.end..]
+        } else {
+            &f.params[..slots.start]
+        }
     }
 
     pub fn is_empty(&self) -> bool {

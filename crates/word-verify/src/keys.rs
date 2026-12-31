@@ -15,6 +15,7 @@ mod captures;
 
 pub(crate) struct ProofKey {
     pub unit: UnitId,
+    pub aliases: ProofTypes,
     pub order: usize,
     pub digest: String,
     pub dependencies: String,
@@ -41,6 +42,7 @@ enum Projection {
 
 struct Member<'a> {
     unit: UnitId,
+    aliases: ProofTypes,
     name: String,
     identity: String,
     body: String,
@@ -226,6 +228,7 @@ impl Frozen<'_> {
             options.solver_identity().unwrap_or("z3-unavailable"),
             "synthesis:cfg-v3",
             "intrinsics:checked-v4",
+            "captures:forwarding-v2",
             "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
@@ -335,7 +338,7 @@ impl Frozen<'_> {
         if let Some(summary) = summary {
             h.write_bytes(&aliases.summary(summary));
         }
-        if let Some(facts) = self.capture_lengths.get(key) {
+        if let Some(facts) = self.capture_facts(key, aliases) {
             facts.hash(&mut h);
         }
         if let Some(bounds) = self.payload_bounds.get(key) {
@@ -415,10 +418,10 @@ impl Frozen<'_> {
         let writes = self.param_writes.get(key);
         h.write_bool(writes.is_some());
         if let Some(writes) = writes {
-            let skip = aliases.forwarded_scalar(key);
-            h.write_u64((writes.bits.len() - usize::from(skip.is_some())) as u64);
+            let skip = aliases.forwarded_captures(key);
+            h.write_u64((writes.bits.len() - skip.len()) as u64);
             for (i, &bit) in writes.bits.iter().enumerate() {
-                if skip != Some(i) {
+                if !skip.contains(&i) {
                     h.write_bool(bit);
                 }
             }
@@ -515,8 +518,8 @@ impl Frozen<'_> {
             },
             |caller, callback| self.erased_callback(f, caller, callback, &reads.spec_calls),
         );
-        let aliases = aliases.with_forwarded_scalars(
-            self.forwarded_scalars(f, &reads.spec_calls)
+        let aliases = aliases.with_forwarded_captures(
+            self.forwarded_captures(f, &reads.spec_calls)
                 .unwrap_or_default(),
         );
         let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
@@ -654,6 +657,11 @@ impl Frozen<'_> {
             } else {
                 aliases.function(&name).into_owned()
             },
+            aliases: if aliases.forwarded_captures(&name).is_empty() {
+                ProofTypes::default()
+            } else {
+                aliases
+            },
             name,
             body: body.finish_hex(),
             interface,
@@ -743,6 +751,7 @@ impl ProofGroup<'_> {
             .map(|((order, m), (env, identity))| ProofKey {
                 order: *order,
                 unit: m.unit,
+                aliases: m.aliases.clone(),
                 digest: record::digest(
                     DOMAIN_PROOF,
                     &[

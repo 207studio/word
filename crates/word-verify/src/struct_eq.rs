@@ -208,6 +208,12 @@ impl UnitCx<'_, '_> {
                 {
                     return Some(Value::Scalar(LinExpr::constant(i128::from(*b))));
                 }
+                ExprKind::Call { callee, .. }
+                    if *ty == Type::I64
+                        && matches!(callee.as_str(), "mem.size_of" | "mem.align_of") =>
+                {
+                    return Some(Value::Scalar(self.expr_to_lin(expr, st, subst)?));
+                }
                 ExprKind::Int(_) if ty.is_integer() => {
                     let (lo, hi) = ty.int_bounds()?;
                     let n = self.expr_to_lin(expr, st, subst)?.as_const()?;

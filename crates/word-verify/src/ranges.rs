@@ -60,7 +60,7 @@ impl FrozenRange {
     }
 }
 
-impl UnitCx<'_, '_> {
+impl<'p> UnitCx<'_, 'p> {
     fn range_endpoint(
         &self,
         view: &VerifyState,
@@ -392,6 +392,32 @@ impl UnitCx<'_, '_> {
         self.check_range_at(f, st, range, value, (span, code), None)
     }
 
+    fn range_witness<'b>(
+        &self,
+        call: &'b UserCall<'b>,
+        range: &'b FrozenRange,
+        value: &'b LinExpr,
+    ) -> WitnessBinding<'b>
+    where
+        'p: 'b,
+    {
+        if let [Interval {
+            lower,
+            upper,
+            closed: false,
+        }] = range.intervals.as_slice()
+        {
+            if lower.as_const() == Some(0) {
+                if let Some(guard) = word_ast::index_guard::resolve(call.sig, |owner, name| {
+                    self.types.struct_decl(owner, name)
+                }) {
+                    return WitnessBinding::SequenceIndex(call, value, upper, guard.upper);
+                }
+            }
+        }
+        WitnessBinding::Arguments(call)
+    }
+
     fn check_range_at(
         &mut self,
         f: &FnDecl,
@@ -438,7 +464,7 @@ impl UnitCx<'_, '_> {
                     None => WitnessBinding::Operand(name, value),
                 })
             } else {
-                call.map(WitnessBinding::Arguments)
+                call.map(|call| self.range_witness(call, range, value))
             },
         )
     }
@@ -616,7 +642,7 @@ impl UnitCx<'_, '_> {
                                 hint: "prove 0 <= index < sequence length",
                             },
                             Some(site),
-                            Some(WitnessBinding::Arguments(call)),
+                            Some(self.range_witness(call, &range, value)),
                         );
                         continue;
                     }

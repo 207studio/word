@@ -1278,3 +1278,57 @@ fn callback_layout_requires_an_erased_edge_and_an_opaque_contract() {
     assert_eq!(slot("req a.x >= 0", true), "Rec");
     assert_eq!(slot("ens ret == a.x", true), "Rec");
 }
+
+#[test]
+fn forwarded_copy_slots_leave_no_signature_or_body_dependencies() {
+    let inputs = |captures: bool, strip: bool, value: i64| {
+        let (prefix, suffix, args) = if captures {
+            (
+                "flag:bool, pair:Pair, ",
+                ", flag:bool, pair:Pair",
+                "flag,pair,",
+            )
+        } else {
+            ("", "", "")
+        };
+        let mut p = parse(&format!(
+            "struct Pair {{ x:i64, y:i64 }}
+             fn callback({prefix}x:i64)->i64 {{ ret x; }}
+             fn apply(x:i64{suffix})->i64 {{ let y = {value}; ret callback({args}y); }}"
+        ));
+        let callback = "__closure_1234567890abcdef";
+        let apply = "apply__g_1234567890abcdef";
+        p.functions[0].name = callback.into();
+        p.functions[1].name = apply.into();
+        p.functions[1].mono_origin = Some("apply".into());
+        let StmtKind::Return(Expr {
+            kind: ExprKind::Call { callee, .. },
+            ..
+        }) = &mut p.functions[1].body[1].kind
+        else {
+            panic!()
+        };
+        *callee = callback.into();
+        let hir = word_hir::build_hir(&p);
+        assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+        let index = ProgramIndex::with_hir(&p, &hir);
+        let f = &p.functions[1];
+        let mut aliases =
+            index.proof_types_with_callbacks(&hir, &DropInfo::new(&p), f, |_| None, |_, _| true);
+        if strip {
+            aliases = aliases
+                .with_forwarded_captures([(callback.into(), 0..2), (apply.into(), 1..3)].into());
+        }
+        let mut body = ProofBody::with_types(f, Some("apply"), &hir.defs, &aliases);
+        let typed = hir.fn_by_name("", apply).unwrap();
+        body.locals(&typed.locals);
+        typed.visit_proof_expressions(|e| body.expression(e));
+        let inputs = index.proof_inputs(body, &BTreeSet::new());
+        assert!(inputs.complete);
+        (inputs.contract, inputs.body, inputs.dependencies)
+    };
+    let plain = inputs(false, false, 1);
+    assert_eq!(plain, inputs(true, true, 1));
+    assert_ne!(plain, inputs(true, false, 1));
+    assert_ne!(plain, inputs(true, true, 2));
+}

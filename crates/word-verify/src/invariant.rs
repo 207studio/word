@@ -20,6 +20,26 @@ pub(crate) use spec::has_definition;
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn nonzero_guard(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let ExprKind::BinOp(BinOp::Or, a, b) = &e.kind else {
+        return None;
+    };
+    let ExprKind::BinOp(left @ (BinOp::Lt | BinOp::Gt), x, zero) = &a.kind else {
+        return None;
+    };
+    let ExprKind::BinOp(right @ (BinOp::Lt | BinOp::Gt), y, other) = &b.kind else {
+        return None;
+    };
+    if left == right
+        || zero.pattern_integer() != Some(0)
+        || other.pattern_integer() != Some(0)
+        || field_path(x)? != field_path(y)?
+    {
+        return None;
+    }
+    Some((x, zero))
+}
+
 fn join(prefix: &str, field: &str) -> String {
     if prefix.is_empty() {
         field.to_string()

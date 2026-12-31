@@ -289,6 +289,18 @@ pub(crate) fn seeded(
     summary.seeded(ws, name, &key, source)
 }
 
+fn target_key(target: &str) -> String {
+    record::digest("WORD_SEEDED_TARGET_1", &[target.as_bytes()])
+}
+
+pub(crate) fn missing_target(source: &record::ProofSource, target: &str) -> bool {
+    let present = |name: &str| source.read(&target_key(name), name.as_bytes()).is_some();
+    !present(target)
+        && word_manifest::manifest::TARGET_NAMES
+            .iter()
+            .any(|name| present(name))
+}
+
 fn bundle_key(target: &str, name: &str) -> String {
     record::digest(
         "WORD_LIBRARY_UNITS_3",
@@ -433,6 +445,7 @@ pub(crate) fn seed(
             )?;
         }
     }
+    record::seed_proof(root, &target_key(target), target.as_bytes(), &[])?;
     record::clear_legacy_markers(root)
 }
 

@@ -9,7 +9,8 @@ type Coefficients = BTreeMap<String, i128>;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     inequalities: BTreeMap<Coefficients, i128>,
-    nonzero: BTreeSet<String>,
+    excluded: BTreeSet<(String, i128)>,
+    pub(crate) unreachable: bool,
 }
 
 impl Facts {
@@ -17,7 +18,8 @@ impl Facts {
         match form {
             Formula::Le(lin) if !lin.coeffs.is_empty() => {
                 if lin.constant > 0 && lin.coeffs.len() == 1 {
-                    self.nonzero.extend(lin.coeffs.keys().cloned());
+                    self.excluded
+                        .extend(lin.coeffs.keys().map(|name| (name.clone(), 0)));
                 }
                 self.inequalities
                     .entry(lin.coeffs)
@@ -34,6 +36,13 @@ impl Facts {
     }
 
     fn intersect(&mut self, other: &Self) {
+        if other.unreachable {
+            return;
+        }
+        if self.unreachable {
+            *self = other.clone();
+            return;
+        }
         self.inequalities.retain(|terms, constant| {
             if let Some(c) = other.inequalities.get(terms) {
                 *constant = (*constant).min(*c);
@@ -42,10 +51,11 @@ impl Facts {
                 false
             }
         });
-        self.nonzero.retain(|name| other.nonzero.contains(name));
+        self.excluded.retain(|pair| other.excluded.contains(pair));
     }
 
     fn translate(&self, names: &BTreeMap<String, String>, out: &mut Self) {
+        out.unreachable |= self.unreachable;
         for (terms, &constant) in &self.inequalities {
             let coeffs = terms
                 .iter()
@@ -55,11 +65,17 @@ impl Facts {
                 out.add(Formula::Le(LinExpr { coeffs, constant }));
             }
         }
-        out.nonzero
-            .extend(self.nonzero.iter().filter_map(|n| names.get(n)).cloned());
+        out.excluded.extend(
+            self.excluded
+                .iter()
+                .filter_map(|(n, v)| Some((names.get(n)?.clone(), *v))),
+        );
     }
 
     pub(crate) fn formulas(&self, lookup: impl Fn(&str) -> Option<LinExpr>) -> Vec<Formula> {
+        if self.unreachable {
+            return vec![Formula::False];
+        }
         let mut forms = Vec::new();
         for (terms, &constant) in &self.inequalities {
             let lin = terms
@@ -69,23 +85,28 @@ impl Facts {
                 });
             forms.push(lin.map_or(Formula::False, Formula::Le));
         }
-        for name in &self.nonzero {
-            if self
-                .inequalities
-                .iter()
-                .any(|(terms, c)| *c > 0 && terms.len() == 1 && terms.contains_key(name))
+        for (name, value) in &self.excluded {
+            if *value == 0
+                && self
+                    .inequalities
+                    .iter()
+                    .any(|(terms, c)| *c > 0 && terms.len() == 1 && terms.contains_key(name))
             {
                 continue;
             }
-            forms.push(
-                lookup(name).map_or(Formula::False, |x| Formula::ne(x, LinExpr::constant(0))),
-            );
+            forms.push(lookup(name).map_or(Formula::False, |x| {
+                Formula::ne(x, LinExpr::constant(*value))
+            }));
         }
         forms
     }
 
     pub(crate) fn hash(&self, h: &mut word_hash::DomainHasher) {
-        h.write_tag("CaptureFacts");
+        h.write_tag(if self.unreachable {
+            "UnreachableCapture"
+        } else {
+            "CaptureFacts"
+        });
         h.write_u64(self.inequalities.len() as u64);
         for (terms, c) in &self.inequalities {
             h.write_u64(terms.len() as u64);
@@ -95,9 +116,10 @@ impl Facts {
             }
             h.write_bytes(&c.to_le_bytes());
         }
-        h.write_u64(self.nonzero.len() as u64);
-        for name in &self.nonzero {
+        h.write_u64(self.excluded.len() as u64);
+        for (name, value) in &self.excluded {
             h.write_str(name);
+            h.write_bytes(&value.to_le_bytes());
         }
     }
 }
@@ -333,6 +355,10 @@ impl Locals {
     ) {
         let mut pending: Vec<(Expr, bool, usize)> = vec![(e.clone(), positive, 0)];
         while let Some((e, positive, depth)) = pending.pop() {
+            if let Some((x, zero)) = crate::invariant::nonzero_guard(&e) {
+                self.compare(facts, BinOp::Ne, x, zero, positive);
+                continue;
+            }
             match &e.kind {
                 ExprKind::UnOp(UnOp::Not, inner) => {
                     pending.push(((**inner).clone(), !positive, depth))
@@ -403,10 +429,8 @@ impl Locals {
         };
         if op == BinOp::Ne {
             for (x, y) in [(&a, &b), (&b, &a)] {
-                if y.as_const() == Some(0) {
-                    if let Some(name) = crate::state::single_var(x) {
-                        facts.nonzero.insert(name.to_owned());
-                    }
+                if let (Some(value), Some(name)) = (y.as_const(), crate::state::single_var(x)) {
+                    facts.excluded.insert((name.to_owned(), value));
                 }
             }
         } else if let Some(form) = crate::smt_bridge::comparison(op, a, b) {
@@ -500,6 +524,89 @@ impl Snapshot {
         }
         self.guards.translate(&site.names, &mut site.facts);
         site.facts
+    }
+
+    fn assume_post(
+        &mut self,
+        program: &Program,
+        owner: &FnDecl,
+        types: &word_own::TypeTable,
+        e: &Expr,
+    ) {
+        let ExprKind::Call { callee, args, .. } = &e.kind else {
+            return;
+        };
+        if !self.unchanged(callee)
+            || owner.params.iter().any(|p| p.name == *callee)
+            || args
+                .iter()
+                .any(|a| !matches!(a.kind, ExprKind::Var(_)) && a.pattern_integer().is_none())
+        {
+            return;
+        }
+        let Some(sig) = types.sig(&owner.crate_name, callee) else {
+            return;
+        };
+        if sig.params.len() != args.len()
+            || sig.params.is_empty()
+            || sig
+                .params
+                .iter()
+                .any(|p| p.ownership == Ownership::Inout || !p.ty.is_integer())
+        {
+            return;
+        }
+        let Some(target) = program
+            .functions
+            .iter()
+            .find(|f| std::ptr::eq(f.params.as_slice(), sig.params))
+        else {
+            return;
+        };
+        if target.ensures.is_empty() {
+            return;
+        }
+        let map = sig
+            .params
+            .iter()
+            .zip(args)
+            .map(|(p, a)| (p.name.as_str(), a))
+            .collect();
+        for ens in word_verify_contracts::requirements(&target.ensures) {
+            if let Some(pred) = subst_expr(ens, Substitution::Helper(&map)) {
+                if let Some((x, zero)) = crate::invariant::nonzero_guard(&pred) {
+                    self.locals
+                        .compare(&mut self.guards, BinOp::Ne, x, zero, true);
+                } else if let ExprKind::BinOp(op, l, r) = &pred.kind {
+                    self.locals.compare(&mut self.guards, *op, l, r, true);
+                }
+            }
+        }
+    }
+
+    fn merge_writes(&mut self, names: &BTreeSet<&str>, branches: [&Snapshot; 2]) {
+        self.invalidate(names);
+        for name in names {
+            let Some(dest) = self
+                .locals
+                .values
+                .get(*name)
+                .and_then(crate::state::single_var)
+            else {
+                continue;
+            };
+            let [mut left, right] = branches.map(|branch| {
+                let mut site = Site::default();
+                if let Some(value) = branch.locals.path(name) {
+                    site.bind(dest.to_owned(), value);
+                    branch.guards.translate(&site.names, &mut site.facts);
+                }
+                site.facts
+            });
+            left.intersect(&right);
+            self.guards.inequalities.extend(left.inequalities);
+            self.guards.excluded.extend(left.excluded);
+        }
     }
 
     fn invalidate(&mut self, names: &BTreeSet<&str>) {
@@ -747,13 +854,35 @@ fn visit_sites<'a>(
     mut binding: impl FnMut(&'a str, &Type, &Snapshot),
     mut visit: impl FnMut(&'a Expr, &Snapshot),
 ) {
-    let mut blocks = vec![(
-        f.body.as_slice(),
+    enum Work<'a> {
+        Block(&'a [Stmt], Snapshot, Callbacks<'a>, Option<&'a [Stmt]>),
+        Join(
+            &'a [Stmt],
+            Snapshot,
+            Callbacks<'a>,
+            Option<&'a [Stmt]>,
+            BTreeSet<&'a str>,
+        ),
+    }
+    use Work::*;
+    let mut blocks = vec![Block(
+        &f.body,
         entry_snapshot(program, f),
         Callbacks::new(),
+        None,
     )];
-    while let Some((block, mut state, mut callbacks)) = blocks.pop() {
-        for stmt in block {
+    let mut exits = Vec::new();
+    'work: while let Some(work) = blocks.pop() {
+        let (block, mut state, mut callbacks, save) = match work {
+            Block(block, state, callbacks, save) => (block, state, callbacks, save),
+            Join(rest, mut state, callbacks, save, writes) => {
+                let right = exits.pop().unwrap();
+                let left = exits.pop().unwrap();
+                state.merge_writes(&writes, [&left, &right]);
+                (rest, state, callbacks, save)
+            }
+        };
+        for (position, stmt) in block.iter().enumerate() {
             if straight_line
                 && matches!(
                     stmt.kind,
@@ -869,7 +998,7 @@ fn visit_sites<'a>(
                             if let Some(name) = binding {
                                 branch.locals.bind(name, None);
                             }
-                            blocks.push((body, branch, callbacks.clone()));
+                            blocks.push(Block(body, branch, callbacks.clone(), None));
                             roots.push(WriteNode::Block(binding, body));
                         }
                         state.invalidate(&writes_in(program, f, types, &callbacks, roots));
@@ -887,23 +1016,38 @@ fn visit_sites<'a>(
                     then_body,
                     else_body,
                 } if state.locals.version == version_before_exprs => {
-                    for (body, positive) in [(then_body, true), (else_body, false)] {
-                        let mut branch = state.clone();
-                        branch
-                            .locals
-                            .assume(program, f, &mut branch.guards, cond, positive);
-                        blocks.push((body, branch, callbacks.clone()));
-                    }
+                    let branches =
+                        [(then_body, true), (else_body, false)].map(|(body, positive)| {
+                            let mut branch = state.clone();
+                            branch.guards.unreachable |=
+                                matches!(cond.kind, ExprKind::Bool(b) if b != positive);
+                            branch
+                                .locals
+                                .assume(program, f, &mut branch.guards, cond, positive);
+                            Block(
+                                body,
+                                branch,
+                                callbacks.clone(),
+                                (!writes.is_empty()).then_some(body.as_slice()),
+                            )
+                        });
                     for (body, positive) in [(then_body, false), (else_body, true)] {
-                        if body
-                            .last()
-                            .is_some_and(|s| matches!(s.kind, StmtKind::Return(_)))
-                        {
+                        if body.last().is_some_and(|s| match &s.kind {
+                            StmtKind::Return(_) => true,
+                            StmtKind::Expr(e) => crate::borrow::diverges(e),
+                            _ => false,
+                        }) {
                             state
                                 .locals
                                 .assume(program, f, &mut state.guards, cond, positive);
                         }
                     }
+                    if !writes.is_empty() {
+                        blocks.push(Join(&block[position + 1..], state, callbacks, save, writes));
+                        blocks.extend(branches);
+                        continue 'work;
+                    }
+                    blocks.extend(branches);
                 }
                 StmtKind::Match { arms, .. } | StmtKind::LetMatch { arms, .. } => {
                     for arm in arms {
@@ -911,16 +1055,24 @@ fn visit_sites<'a>(
                         if let Some(name) = &arm.binding {
                             branch.locals.bind(name, None);
                         }
-                        blocks.push((&arm.body, branch, callbacks.clone()));
+                        blocks.push(Block(&arm.body, branch, callbacks.clone(), None));
                     }
                 }
                 _ => blocks.extend(
                     children
                         .into_iter()
-                        .map(|b| (b, state.clone(), callbacks.clone())),
+                        .map(|b| Block(b, state.clone(), callbacks.clone(), None)),
                 ),
             }
             state.invalidate(&writes);
+            if state.locals.version == version_before_exprs {
+                if let StmtKind::Expr(e)
+                | StmtKind::Let { value: e, .. }
+                | StmtKind::Assign { value: e, .. } = &stmt.kind
+                {
+                    state.assume_post(program, f, types, e);
+                }
+            }
             match &stmt.kind {
                 StmtKind::Let {
                     name,
@@ -958,6 +1110,21 @@ fn visit_sites<'a>(
             if straight_line && matches!(stmt.kind, StmtKind::Return(_)) {
                 return;
             }
+        }
+        if let Some(scope) = save {
+            for stmt in scope {
+                if let StmtKind::Let { name, .. }
+                | StmtKind::LetMatch { name, .. }
+                | StmtKind::GhostLet {
+                    name,
+                    update: false,
+                    ..
+                } = &stmt.kind
+                {
+                    state.locals.bind(name, None);
+                }
+            }
+            exits.push(state);
         }
     }
 }

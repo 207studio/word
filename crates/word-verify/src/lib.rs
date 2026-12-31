@@ -828,3 +828,6 @@ mod tests_wave313;
 
 #[cfg(test)]
 mod tests_wave314;
+
+#[cfg(test)]
+mod tests_wave315;

@@ -702,7 +702,26 @@ impl<'a> UnitCx<'_, 'a> {
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Option<(Formula, Formula)>> {
-        self.enum_relation(op, l, r, st, subst, false)
+        let constructor = |e: &Expr| {
+            let ExprKind::Call { callee, args, .. } = &e.kind else {
+                return None;
+            };
+            let sig = self.view.sig_named(&st.crate_name, callee)?;
+            if !self.is_payload_enum_ty(&sig.ret_ty) {
+                return None;
+            }
+            self.definition_of(st, subst, callee, args, 0)
+                .filter(|x| self.payload_enum_ctor(x).is_some())
+        };
+        let (left, right) = (constructor(l), constructor(r));
+        self.enum_relation(
+            op,
+            left.as_ref().unwrap_or(l),
+            right.as_ref().unwrap_or(r),
+            st,
+            subst,
+            false,
+        )
     }
 
     pub(crate) fn enum_identity(

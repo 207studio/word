@@ -183,11 +183,13 @@ fn walk_scoped(
                 }
                 hash_types(h, type_args);
                 let forwarded = |arg: &Expr| matches!(&arg.kind, ExprKind::Var(v) if env.get(v).is_some_and(|s| s == "$forwarded"));
-                let args = match args.as_slice() {
-                    [first, tail @ ..] if forwarded(first) => tail,
-                    [head @ .., last] if forwarded(last) => head,
-                    args => args,
-                };
+                let mut args = args.as_slice();
+                while args.first().is_some_and(forwarded) {
+                    args = &args[1..];
+                }
+                while args.last().is_some_and(forwarded) {
+                    args = &args[..args.len() - 1];
+                }
                 h.write_u64(args.len() as u64);
                 if let Some((iname, _)) = callee
                     .strip_prefix("__iface::")

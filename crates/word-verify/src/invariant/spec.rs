@@ -121,7 +121,22 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             || !sig.effects.is_empty()
             || !sig.requires.is_empty()
                 && (!defined || !matches!(self.purpose, Purpose::Definition))
-            || !(sig.ret_ty.is_integer() || sig.ret_ty == Type::Bool)
+            || !(sig.ret_ty.is_integer()
+                || sig.ret_ty == Type::Bool
+                || inline
+                    && !sig.is_ghost
+                    && matches!(self.purpose, Purpose::Definition)
+                    && matches!(sig.ret_ty, Type::Enum(_))
+                    && matches!(
+                        sig.body.as_slice(),
+                        [Stmt {
+                            kind: StmtKind::Return(Expr {
+                                kind: ExprKind::EnumVariant { .. },
+                                ..
+                            }),
+                            ..
+                        }]
+                    ))
             || sig.params.len() != args.len()
             || sig.params.iter().any(|p| {
                 p.refinement.is_some()
@@ -487,6 +502,20 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                     inclusive: *inclusive,
                     body: Box::new(self.expr(body, owner, scope, depth)?),
                 }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } if args.is_empty()
+                && matches!(callee.as_str(), "mem.size_of" | "mem.align_of")
+                && self.cx.view.sig_named(owner, callee).is_none() =>
+            {
+                let [ty] = type_args.as_slice() else {
+                    return None;
+                };
+                let value = crate::intrinsics::layout_value(self.cx.layouts.as_ref()?, callee, ty)?;
+                ExprKind::Int(i64::try_from(value).ok()?)
             }
             ExprKind::Call { callee, args, .. }
                 if scope.is_some() || !matches!(callee.as_str(), "slice.len" | "str.len") =>
