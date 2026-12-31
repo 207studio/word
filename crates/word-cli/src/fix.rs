@@ -331,10 +331,22 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
-            if review.exit == 0
-                || repaired_syntax
-                || !propagating && round == 0 && current.has_certain_edits()
-            {
+            let partial = round == 0
+                && !propagating
+                && current.has_certain_edits()
+                && (!repaired_syntax
+                    || review.parsed()
+                        && review.problems.iter().all(|p| {
+                            matches!(
+                                p.code.as_str(),
+                                "E_POSTCOND_FAIL"
+                                    | "E_POSTCOND_UNPROVEN"
+                                    | "E_PRECOND_FAIL"
+                                    | "E_RANGE_WRITE"
+                                    | "E_INT_OVERFLOW"
+                            )
+                        }));
+            if review.exit == 0 || partial {
                 let replay = verify()?;
                 if replay.weakened() {
                     return Ok(Plan::unchanged("rejected", replay));

@@ -180,13 +180,10 @@ fn callback_effect() {
 #[test]
 fn callback_range() {
     let src = "fn main(){let cb=|x:i64{0..=10}| -> i64{0..=20} {ret x*3;};}";
-    let (issues, _) = check(&parse(src));
-    assert!(
-        issues
-            .iter()
-            .any(|m| m.contains("E_POSTCOND_FAIL") && m.contains("x = ") && m.contains("ret = ")),
-        "{issues:?}"
-    );
+    let d = expect(src, &["E_CLOSURE_RANGE"]);
+    let w = d[0].counterexample.as_ref().unwrap();
+    assert_eq!(w["x"] * 3, w["ret"]);
+    assert!(w["ret"] > 20);
     expect(&src.replace("x*3", "x*2"), &[]);
 }
 

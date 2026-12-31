@@ -368,7 +368,7 @@ impl Review {
 fn workspace(
     req: &single::Request,
     snapshot: &Snapshot,
-    ws: ResolvedWorkspace,
+    mut ws: ResolvedWorkspace,
     text: &str,
     locked: bool,
 ) -> io::Result<Review> {
@@ -388,18 +388,17 @@ fn workspace(
             "source is not selected for this target",
         )));
     };
-    let summary = ws::try_verify_workspace_crates(
-        &ws,
+    let (layers, proof) = ws::ProofLayers::prepare(
+        &mut ws,
         &order,
-        req.target,
-        &crate::scheduler::Scheduler::new(req.jobs),
-        &ws::ProofLayers::new(
-            &ws,
-            req.use_cache,
-            snapshot.std_root.as_deref().and_then(Path::to_str),
-        ),
-    )
-    .map_err(io::Error::other)?;
+        req.use_cache,
+        snapshot.std_root.as_deref().and_then(Path::to_str),
+        &req.proof,
+    );
+    let scheduler = crate::scheduler::Scheduler::new(req.jobs).with_proof(&proof);
+    let summary = layers
+        .verify(&ws, &order, req.target, &scheduler)
+        .map_err(io::Error::other)?;
     let unverified = summary.unverified_generics();
     let mut review = if summary.is_ok() {
         Review::default()

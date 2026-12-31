@@ -61,7 +61,7 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
 pub(crate) fn proof_contract(f: &FnDecl, origin: Option<&str>, refs: &mut SymbolRefs) -> String {
     hash_contract(
         f,
-        &crate::proof_name(&f.name),
+        &refs.aliases.function(&f.name),
         origin.map(crate::proof_name).as_deref(),
         refs,
     )
@@ -73,7 +73,7 @@ fn hash_contract(
     mono_origin: Option<&str>,
     refs: &mut SymbolRefs,
 ) -> String {
-    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2).with_types(&refs.aliases);
     h.write_tag(if f.is_lemma {
         "LEMMA_CONTRACT"
     } else if f.is_ghost {
@@ -187,7 +187,7 @@ pub fn extern_contract_hash(f: &ExternFnDecl) -> String {
 }
 
 pub(crate) fn fn_body_hash(f: &FnDecl, refs: &mut SymbolRefs) -> String {
-    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2).with_types(&refs.aliases);
     h.write_tag("TEMPLATE_BODY");
     let mut env = HashMap::new();
     for (idx, p) in f.params.iter().enumerate() {
@@ -202,10 +202,10 @@ pub(crate) fn fn_body_hash(f: &FnDecl, refs: &mut SymbolRefs) -> String {
 }
 
 pub(crate) fn drop_decl_hash(d: &DropDecl, with_body: bool, refs: &mut SymbolRefs) -> String {
-    let mut h = DomainHasher::new(DOMAIN_ABI_V2);
+    let mut h = DomainHasher::new(DOMAIN_ABI_V2).with_types(&refs.aliases);
     h.write_tag("DROP");
     h.write_str(&d.crate_name);
-    h.write_str(&d.type_name);
+    h.write_type_name(&d.type_name);
     hash_strs(&mut h, &d.type_params);
     hash_opt_str(&mut h, d.mono_origin.as_deref());
     hash_effects(&mut h, &d.effects);

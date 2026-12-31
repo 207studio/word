@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
-use word_ast::{Applicability, EditCandidate, SourceSnapshot};
+use std::collections::{BTreeSet, HashMap};
+use word_ast::{Applicability, EditCandidate, SourceSnapshot, Span};
 use word_hash::sha256_hex;
+use word_hir::{HirExprKind, HirNodeIndex, HirTy};
 use word_parse::lexer::{tokenize, TokenKind};
 
 use super::replay::{Problem, Review};
@@ -68,10 +69,211 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     edits
 }
 
+fn println_types(scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
+    use TokenKind::*;
+    let mut tokens = Vec::new();
+    for (i, token) in scan.tokens.iter().enumerate() {
+        if token.kind == Bang
+            && i > 0
+            && matches!(&scan.tokens[i - 1].kind, Ident(name) if name == "println")
+            && scan.tokens[i + 1].kind == LParen
+        {
+            continue;
+        }
+        tokens.push(token.clone());
+    }
+    let program = word_parse::Parser::new(tokens).parse_program_raw().ok()?;
+    let hir = word_hir::build_hir(&program);
+    let functions = program
+        .functions
+        .iter()
+        .zip(&hir.fns)
+        .map(|(f, h)| HirNodeIndex::for_fn(f, h));
+    let drops = program
+        .drops
+        .iter()
+        .zip(&hir.drops)
+        .map(|(d, h)| HirNodeIndex::for_drop(d, h));
+    let mut types = HashMap::new();
+    for index in functions.chain(drops).flatten() {
+        for (expr, typed) in index.expressions() {
+            if matches!(&expr.kind, word_ast::ExprKind::Call { callee, .. } if callee == "println")
+            {
+                let HirExprKind::Call { args, .. } = &typed.kind else {
+                    return None;
+                };
+                types.insert(expr.span, args.iter().map(|arg| arg.ty.clone()).collect());
+            }
+        }
+    }
+    Some(types)
+}
+
+fn print_value(arg: &str, ty: &HirTy) -> Option<String> {
+    match ty {
+        HirTy::Bool if matches!(arg, "true" | "false") => Some(format!(r#""{arg}""#)),
+        HirTy::Bool => Some(format!(r#"if {arg} {{ "true" }} else {{ "false" }}"#)),
+        HirTy::Unknown(_) | HirTy::TypeParam(_) => None,
+        _ => Some(arg.to_owned()),
+    }
+}
+
+fn println_call(
+    text: &str,
+    scan: &Scan,
+    open: usize,
+    collections: bool,
+    types: Option<&[HirTy]>,
+) -> Option<(usize, String)> {
+    use TokenKind::*;
+    let mut args = Vec::new();
+    let mut start = open + 1;
+    let mut depth = 0usize;
+    let mut end = start;
+    loop {
+        match scan.tokens.get(end)?.kind {
+            RParen | Comma if depth == 0 => {
+                if start < end {
+                    args.push(&text[scan.spans[start].start..scan.spans[end - 1].end]);
+                } else if scan.tokens[end].kind == Comma {
+                    return None;
+                }
+                if scan.tokens[end].kind == RParen {
+                    break;
+                }
+                start = end + 1;
+            }
+            LParen | LBracket => depth += 1,
+            RParen | RBracket => depth = depth.checked_sub(1)?,
+            LBrace | RBrace | Semi | Eof => return None,
+            _ => (),
+        }
+        end += 1;
+    }
+    let Some((&literal, values)) = args.split_first() else {
+        return Some((end, "io.println()".into()));
+    };
+    if !matches!(scan.tokens[open + 1].kind, Str(_)) {
+        return values
+            .is_empty()
+            .then(|| (end, format!("io.println({literal})")));
+    }
+    if scan.spans[open + 1].len() != literal.len() {
+        return None;
+    }
+    let mut chars = literal
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .chars()
+        .peekable();
+    let formatted = collections && !values.is_empty();
+    let mut parts = String::new();
+    let mut outputs = Vec::new();
+    let mut captures = values.iter().enumerate();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' | '}' if chars.next_if_eq(&c).is_some() => {
+                parts.push(c);
+                if formatted {
+                    parts.push(c);
+                }
+            }
+            '{' if chars.next_if_eq(&'}').is_some() => {
+                let (index, arg) = captures.next()?;
+                if arg.contains(['\r', '\n']) {
+                    return None;
+                }
+                word_parse::Parser::new(tokenize(arg).ok()?)
+                    .parse_complete_expr()
+                    .ok()?;
+                if formatted {
+                    parts.push('{');
+                    for ch in arg.chars() {
+                        if matches!(ch, '"' | '\\') {
+                            parts.push('\\');
+                        }
+                        parts.push(ch);
+                    }
+                    parts.push('}');
+                } else {
+                    if !parts.is_empty() {
+                        outputs.push(format!(r#""{parts}""#));
+                        parts.clear();
+                    }
+                    outputs.push(print_value(arg, types?.get(index + 1)?)?);
+                }
+            }
+            '{' | '}' => return None,
+            _ => parts.push(c),
+        }
+    }
+    if captures.next().is_some() {
+        return None;
+    }
+    if formatted {
+        return Some((end, format!(r#"io.println(f"{parts}")"#)));
+    }
+    if !parts.is_empty() || outputs.is_empty() {
+        outputs.push(format!(r#""{parts}""#));
+    }
+    let last = outputs.pop()?;
+    let mut calls = String::new();
+    for value in outputs {
+        calls.push_str(&format!("io.print({value}); "));
+    }
+    calls.push_str(&format!("io.println({last})"));
+    Some((end, calls))
+}
+
+fn typed_vec(scan: &Scan, at: usize) -> bool {
+    use TokenKind::*;
+    let prefix = &scan.tokens[..at];
+    let Some(last) = prefix.last() else {
+        return false;
+    };
+    let annotation = match last.kind {
+        Eq => {
+            let Some(binding) = prefix
+                .iter()
+                .rposition(|t| matches!(t.kind, Let | Semi | LBrace | RBrace))
+            else {
+                return false;
+            };
+            if prefix[binding].kind != Let
+                || !matches!(prefix.get(binding + 1).map(|t| &t.kind), Some(Ident(_)))
+                || !prefix.get(binding + 2).is_some_and(|t| t.kind == Colon)
+            {
+                return false;
+            }
+            binding + 3
+        }
+        Ret => {
+            let Some(function) = prefix.iter().rposition(|t| t.kind == Fn) else {
+                return false;
+            };
+            let Some(arrow) = prefix[function..].iter().position(|t| t.kind == Arrow) else {
+                return false;
+            };
+            function + arrow + 1
+        }
+        _ => return false,
+    };
+    matches!(prefix.get(annotation).map(|t| &t.kind), Some(Ident(name)) if name == "Vec")
+        && prefix.get(annotation + 1).is_some_and(|t| t.kind == Lt)
+        && (last.kind == Ret || matches!(prefix[at - 2].kind, Gt | Shr))
+}
+
 fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
     use TokenKind::*;
     let mut out = text.to_owned();
     let tokens = &scan.tokens;
+    let collections = tokens.windows(2).any(|pair| {
+        pair[0].kind == Use && matches!(&pair[1].kind, Ident(name) if name == "std_collections")
+    });
+    let types = (!collections && problem.message.contains("Rust macros"))
+        .then(|| println_types(scan))
+        .flatten();
+    let mut limit = tokens.len();
     for i in (0..tokens.len()).rev() {
         if i > 0 && matches!(tokens[i - 1].kind, Dot | ColonColon | Fn) {
             continue;
@@ -85,23 +287,27 @@ fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
                     && tokens[i + 1].kind == Bang
                     && tokens[i + 2].kind == LParen =>
             {
-                (i + 1, "io.println")
+                let args = types.as_ref().and_then(|t| t.get(&tokens[i].span));
+                println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))?
             }
             "Vec"
                 if problem.message.contains("Vec::new")
                     && tokens[i + 1].kind == ColonColon
                     && tokens[i + 2].kind == New
                     && tokens[i + 3].kind == LParen
-                    && tokens[i + 4].kind == RParen =>
+                    && tokens[i + 4].kind == RParen
+                    && typed_vec(scan, i) =>
             {
-                (i + 2, "vec_new")
+                (i + 2, "vec_new".to_string())
             }
             _ => continue,
         };
         let range = scan.spans[i].start..scan.spans[last].end;
-        if !text[range.clone()].contains("//") {
-            out.replace_range(range, replacement);
+        if last >= limit || scan.comments.iter().any(|c| range.contains(&c.start)) {
+            return None;
         }
+        out.replace_range(range, &replacement);
+        limit = i;
     }
     (out != text).then_some(out)
 }

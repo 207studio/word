@@ -33,6 +33,32 @@ struct Options<'a> {
     opt: OptLevel,
 }
 
+pub(crate) fn verify_roots(
+    workspace: &word_pkg::ResolvedWorkspace,
+    name: &str,
+    scheduler: &crate::scheduler::Scheduler,
+    layers: &ws::ProofLayers,
+) -> std::result::Result<usize, LinkError> {
+    let target = &workspace.graph.target;
+    let unit = &workspace.crates[name];
+    let prefix = format!("{}__", unit.ident);
+    let roots: BTreeSet<_> = unit
+        .resolved_program
+        .functions
+        .iter()
+        .filter(|f| harness::test_name(f, &prefix).is_some())
+        .map(|f| f.name.clone())
+        .collect();
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let (linked, _) = workspace
+        .linked_program_for(name, target, |_| roots)
+        .map_err(LinkError::Pkg)?;
+    let (_, report) = check_linked(workspace, linked, name, target, scheduler, layers)?;
+    Ok(report.fresh_queries)
+}
+
 pub fn command(args: &[String]) {
     let agent = wants_agent_format(args, false);
     let usage = |message: &str| -> ! {
@@ -250,7 +276,7 @@ impl Options<'_> {
         } = loaded;
         let mut suites = Vec::new();
         let mut selected = BTreeSet::new();
-        for (name, krate) in &mut workspace.crates {
+        for (name, krate) in &workspace.crates {
             let mut files = BTreeSet::new();
             for (id, file) in &krate.source_files {
                 let file = file.canonicalize().map_err(|e| e.to_string())?;
@@ -280,7 +306,6 @@ impl Options<'_> {
                 self.filter.unwrap_or_default(),
                 |id| files.contains(&id),
             )? {
-                krate.verify_program.functions.push(suite.dispatch.clone());
                 suites.push((name.clone(), deps, suite));
             }
         }
@@ -294,19 +319,17 @@ impl Options<'_> {
             .filter(|k| selected.contains(*k))
             .cloned()
             .collect();
-        let mut layers = ws::ProofLayers::new(&workspace, true, std_used.as_deref());
-        for (name, _, _) in &suites {
-            layers.exclude(name);
-        }
-        let proof = single::dependencies::with_libraries(
-            &workspace,
+        ws::prepare_verification(&mut workspace);
+        let (layers, proof) = ws::ProofLayers::prepare(
+            &mut workspace,
             &order,
-            self.target,
-            &layers,
+            true,
+            std_used.as_deref(),
             &self.proof,
         );
         let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&proof);
         let mut summary = layers.verify(&workspace, &order, self.target, &scheduler)?;
+        ws::release_verification(&mut workspace);
         report.cache_hits += summary.total_cache_hits();
         report.fresh_queries += summary
             .results
@@ -340,22 +363,24 @@ impl Options<'_> {
                 .map_err(|e| report.package(&e))?;
             linked.functions.push(suite.dispatch.clone());
             word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
-            let unit = match check_linked(&workspace, linked, &name, self.target, &scheduler, true)
-                .and_then(|(unit, fresh_queries)| {
-                    report.fresh_queries += fresh_queries;
-                    unit.select(
-                        crate::pipeline::ArtifactKind::TestHarness,
-                        &workspace.source_map,
-                    )
-                    .map_err(LinkError::Rejected)
-                }) {
-                Ok(unit) => unit,
-                Err(LinkError::Rejected(diagnostics)) => {
-                    report.diagnostics.extend(diagnostics);
-                    continue;
-                }
-                Err(LinkError::Pkg(e)) => return Err(report.package(&e)),
-            };
+            let unit =
+                match check_linked(&workspace, linked, &name, self.target, &scheduler, &layers)
+                    .and_then(|(unit, linked_report)| {
+                        report.cache_hits += linked_report.cached_hits;
+                        report.fresh_queries += linked_report.fresh_queries;
+                        unit.select(
+                            crate::pipeline::ArtifactKind::TestHarness,
+                            &workspace.source_map,
+                        )
+                        .map_err(LinkError::Rejected)
+                    }) {
+                    Ok(unit) => unit,
+                    Err(LinkError::Rejected(diagnostics)) => {
+                        report.diagnostics.extend(diagnostics);
+                        continue;
+                    }
+                    Err(LinkError::Pkg(e)) => return Err(report.package(&e)),
+                };
             report.runtime_checks += unit.runtime_checks.len();
             if let Err(e) = suite.run(&unit, self, report) {
                 report

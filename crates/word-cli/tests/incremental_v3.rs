@@ -102,6 +102,7 @@ fn semantic(json: &str) -> String {
         "total_us",
         "jobs",
         "cache_hits",
+        "linked_cache_hits",
         "fresh_queries",
         "lower_runs",
         "lower_hits",
@@ -368,6 +369,11 @@ fn workspace_linked_and_crate_results_match_under_pressure() {
         0,
     );
     assert_eq!(semantic(&bypassed), semantic(&pressured));
+    assert_eq!(count(&bypassed, "linked_cache_hits"), 0);
+    assert_eq!(
+        count(&pressured, "linked_cache_hits"),
+        count(&pressured, "linked_functions")
+    );
     let verify = ["ws", "verify", ".", "--target=wasm32"];
     let warm = case.run(&verify, &["--jobs=2"], 0);
     assert_eq!(count(&warm, "fresh_queries"), 0);

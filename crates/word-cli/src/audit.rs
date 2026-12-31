@@ -380,7 +380,7 @@ pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
     cache: &crate::ws::ProofLayers,
-) -> Result<EffectAuditReport, String> {
+) -> Result<(EffectAuditReport, usize), String> {
     let mut declared = declarations(ws, &ws.graph.topo_order);
     for function in &mut declared.functions {
         if ws
@@ -399,7 +399,7 @@ pub fn report(
         }
     }
     let policy = workspace_policy(ws, budgets.clone());
-    let covered = crate::single::dependencies::audited_templates(ws, cache);
+    let (covered, cache_hits) = crate::single::dependencies::audited_templates(ws, cache);
     let proof = crate::single::dependencies::with_libraries(
         ws,
         &ws.graph.topo_order,
@@ -441,5 +441,5 @@ pub fn report(
             true
         });
     }
-    Ok(report)
+    Ok((report, cache_hits))
 }

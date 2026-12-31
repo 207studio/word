@@ -427,6 +427,12 @@ fn main() {
     }
 }
 
+fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+}
+
 fn compiler_main() {
     let args: Vec<String> = env::args().collect();
     let agent_fmt_any = wants_agent_format(&args, false);
@@ -466,6 +472,12 @@ fn compiler_main() {
 
     let cmd = args[1].as_str();
     match cmd {
+        "run" | "verify" | "build" | "test" | "fix" | "inspect" | "ir" | "parallel-check"
+        | "parallel-merge"
+            if wants_help(&args[2..]) =>
+        {
+            usage()
+        }
         "-h" | "--help" => {
             usage();
             process::exit(0);
@@ -1140,10 +1152,6 @@ fn qualify_locked_hints(diagnostics: &mut [word_verify::Diagnostic]) {
 }
 
 fn cmd_single_file(cmd: &str, args: &[String]) {
-    if cmd == "verify" && matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        usage();
-        return;
-    }
     let (args, program_args) = match args.iter().position(|a| a == "--") {
         Some(i) if cmd == "run" => (&args[..i], &args[i + 1..]),
         _ => (args, &[][..]),

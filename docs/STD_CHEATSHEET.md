@@ -7,7 +7,14 @@ Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std 
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
 
-For workspace members, list direct dependencies under `[package]` in the member's `Word.toml`. Use hyphens in package names and underscores in WORD imports.
+## `Word.toml` checks under `ws verify --spec-lock` and `ws parallel-merge`
+
+- Root `[workspace]` lists member paths in `members` and trusted crate names in `trusted_seals`. The lock rejects member removals and new trusted crates.
+- Crate `[package]` sets `name`, `kind` (`"bin"` or `"lib"`), entry path `entry`, direct dependencies `deps` and supported `targets`. The lock rejects kind changes, entry changes that drop exports and target removals.
+- In `[package]`, `sealed_effects` must be a subset of `allowed_effects`. Only crates listed in the root `trusted_seals` can seal effects. The lock rejects widening or removing `allowed_effects` and adding sealed effects.
+- Native FFI `[link]` lists library names in `libs` and package-relative directories in `search`. Any change to either list requires `--allow-contract-weakening`.
+
+Use hyphens in package names and underscores in imports. For example, put these lines in the member manifest.
 
 ```toml
 [package]
@@ -17,27 +24,20 @@ entry = "main.word"
 deps = ["std-core", "std-collections"]
 ```
 
-In `main.word`, write `use std_core::*;` and `use std_collections::*;`.
-Add any other packages used directly, such as `"std-alloc"`, to the same `deps` array.
+In `main.word`, write `use std_core::*;` and `use std_collections::*;`. Add other direct dependencies such as `"std-alloc"` to `deps`.
 
-`wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`.
-Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
+`wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`. Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
 
 ## Imports and signatures
 
-Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects
-in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes.
-Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
+Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes. Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
 
-`slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
-The pure `slice.from_array` returns a `Slice<T>` over `[T; N]`. Require `off >= 0`, `len >= 0` and `off + len <= N`.
+`slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`. The pure `slice.from_array` returns a `Slice<T>` over `[T; N]`. Require `off >= 0`, `len >= 0` and `off + len <= N`.
 An `extern "C"` slice parameter uses the two-argument ABI `(ptr, usize)`. For `view bytes: Slice<u8>`, the C parameters are `const uint8_t *ptr, size_t len`. Pass the element count.
 
 ### `use std_alloc::*;`
 
-With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap.
-Write `let view x = box_at(b);` to borrow the value. Use `box_at_mut(b)` for exclusive access.
-After the borrow ends, `box_into(b)` consumes the box and returns its value.
+With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap. Write `let view x = box_at(b);` to borrow the value. Use `box_at_mut(b)` for exclusive access. After the borrow ends, `box_into(b)` consumes the box and returns its value.
 
 ### `use std_core::*;`
 
@@ -111,7 +111,7 @@ It supplies only a synthetic argv[0] and rejects unsupported OS operations such 
 
 ## Language and verification tips
 
-- For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`. Contracts unfold pure single-return helpers using `ret match` or `ret if`.
+- `ens match ret` supports scalar, tuple, struct-field and nested payload bindings, including multi-field enum variants. For tuples, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
 - Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
 - `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
@@ -152,7 +152,7 @@ fn main() -> i64 {
 
 **Ghost predicate and test discovery**
 
-Use `ghost fn` or pure single-expression `fn` helpers in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
+Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test demo.word` for top-level, non-generic `fn test_*()` cases.
 A normal unit return or `i64` zero passes. Implication `a ==> b` works in contracts (desugared to `!a || b`).
 
 ```word

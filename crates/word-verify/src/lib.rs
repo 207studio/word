@@ -102,8 +102,7 @@ use word_ir::layout::TypeLayouts;
 /// Maximum statically allowed slice/allocation length (256 MiB).
 pub const MAX_SLICE_LEN: i128 = 268_435_456;
 
-/// Part of every proof cache key; bump when a change makes earlier proofs untrustworthy.
-const RULES_VERSION: &str = "word-spec-v24";
+use word_hash::RULES_VERSION;
 
 pub(crate) struct Owner<'a> {
     pub(crate) function: &'a str,
@@ -495,6 +494,11 @@ impl<'a> UnitCx<'_, 'a> {
         let captures = names::capture_names(self.program, crate_hint, fn_name);
         let in_source_terms = |text| in_source_terms(text, &captures);
         let mut hint = in_source_terms(hint);
+        let code = if code == "E_POSTCOND_FAIL" && word_ast::is_closure_body_name(fn_name) {
+            "E_CLOSURE_RANGE"
+        } else {
+            code
+        };
         if matches!(
             code,
             "E_INT_OVERFLOW" | "E_NARROW_OVERFLOW" | "E_CAST_RANGE"
@@ -796,6 +800,8 @@ mod tests_quantified;
 mod tests_wave310;
 #[cfg(test)]
 mod tests_wave311;
+#[cfg(test)]
+mod tests_wave312;
 #[cfg(test)]
 mod tests_wave38;
 #[cfg(test)]

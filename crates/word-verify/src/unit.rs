@@ -495,6 +495,20 @@ impl Verifier<'_> {
             (Cache::Capture(_), _) if root.is_empty() => UnitSelection::File(root),
             (Cache::Capture(_), _) => UnitSelection::Crate(root),
         };
+        let frozen = &self.frozen;
+        let reusable = use_cache
+            && matches!(frozen.view.program, Cow::Owned(_))
+            && !crate::loop_replay::enabled();
+        let mut declarations = (reusable
+            && (!frozen.program.ifaces.is_empty()
+                || !frozen.program.iface_impls.is_empty()
+                || !frozen.program.extern_fns.is_empty()))
+        .then(|| cache.store(frozen, &frozen.options, modular, 1))
+        .flatten()
+        .map(|store| {
+            let (key, context) = frozen.declaration_key(filter, modular);
+            (store, key, context)
+        });
         let mut cx = UnitCx::new(&self.frozen);
         cx.diagnostics = self.preparation_diags.clone();
         cx.emit_item_diags(filter);
@@ -506,9 +520,29 @@ impl Verifier<'_> {
         }) {
             Vec::new()
         } else {
-            cx.verify_iface_decls_and_bounds(filter);
-            cx.verify_iface_impls_inner(filter, modular);
-            cx.verify_extern_contracts(filter);
+            let hit = declarations.as_ref().is_some_and(|(store, key, context)| {
+                store
+                    .get(key, context.as_bytes())
+                    .is_some_and(|entry| entry.payload == b"checked")
+            });
+            if modular {
+                cx.check_callback_effects(filter);
+            }
+            if !hit {
+                cx.verify_iface_decls_and_bounds(filter);
+                cx.verify_iface_impls_inner(filter, modular);
+                cx.verify_extern_contracts(filter);
+                if cx.diagnostics.is_empty()
+                    && cx.warnings.is_empty()
+                    && !frozen.options.used_z3()
+                    && cx.fresh_queries.get() > 0
+                {
+                    if let Some((store, key, context)) = &mut declarations {
+                        store.put(key, context.as_bytes(), [0; 3], b"checked");
+                        store.commit();
+                    }
+                }
+            }
             selection.select(&mut cx)
         };
         let mut names = Vec::new();
@@ -519,10 +553,6 @@ impl Verifier<'_> {
             warnings: cx.warnings,
             ..VerifyReport::default()
         };
-        let frozen = &self.frozen;
-        let reusable = use_cache
-            && matches!(frozen.view.program, Cow::Owned(_))
-            && !crate::loop_replay::enabled();
         let mode = |options: ProofOptions| ProofMode {
             store: reusable
                 .then(|| cache.store(frozen, &options, modular, units.len()))
@@ -591,6 +621,19 @@ impl Verifier<'_> {
                 let _ = file.save();
             }
         }
+        let mut seen = BTreeSet::new();
+        report.diagnostics.retain(|d| {
+            !matches!(d.code, "E_PRECOND_FAIL" | "E_CAP_BUDGET_EXCEEDED")
+                || seen.insert((
+                    d.code,
+                    d.owner_crate.clone(),
+                    d.function.clone(),
+                    d.span.file_id,
+                    d.line,
+                    d.col,
+                    d.message.clone(),
+                ))
+        });
         (names, report)
     }
 }

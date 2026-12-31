@@ -12,7 +12,7 @@ pub(crate) fn hash_struct_decl(h: &mut DomainHasher, s: &StructDecl) {
     h.write_tag("decl:struct");
     h.write_bool(s.is_pub);
     h.write_str(&s.crate_name);
-    h.write_str(&s.name);
+    h.write_type_name(&s.name);
     hash_strs(h, &s.type_params);
     hash_opt_str(h, s.mono_origin.as_deref());
     hash_types(h, &s.instance_args);
@@ -80,7 +80,7 @@ pub(crate) fn hash_enum_decl(h: &mut DomainHasher, e: &EnumDecl) {
     h.write_tag("decl:enum");
     h.write_bool(e.is_pub);
     h.write_str(&e.crate_name);
-    h.write_str(&e.name);
+    h.write_type_name(&e.name);
     hash_strs(h, &e.type_params);
     hash_opt_str(h, e.mono_origin.as_deref());
     h.write_u64(e.variants.len() as u64);

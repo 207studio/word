@@ -49,25 +49,11 @@ pub fn proof_name(key: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub fn proof_summary(summary: &word_hir::FnSummary) -> Vec<u8> {
-    let name = proof_name(&summary.canonical_key);
-    if name == summary.canonical_key && summary.scc_members.iter().all(|k| proof_name(k) == *k) {
-        return summary.canonical_bytes();
-    }
-    let mut normalized = summary.clone();
-    normalized.canonical_key = name.into_owned();
-    normalized.scc_members = summary
-        .scc_members
-        .iter()
-        .map(|s| proof_name(s).into_owned())
-        .collect();
-    if normalized.scc_members.len() != summary.scc_members.len() {
-        return summary.canonical_bytes();
-    }
-    normalized.canonical_bytes()
+    crate::ProofTypes::default().summary(summary)
 }
 
 #[derive(Default)]
-pub(crate) struct ProofNames(HashMap<String, usize>);
+pub(crate) struct ProofNames(HashMap<String, usize>, crate::ProofTypes);
 
 impl ProofNames {
     pub(crate) fn register(&mut self, key: &str) {
@@ -81,7 +67,8 @@ impl ProofNames {
     pub(crate) fn get<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
         match self.0.get(crate::index::last_segment(key)) {
             Some(slot) => format!("{}_{slot}", proof_name(key)).into(),
-            None => key.into(),
+            None if self.1.is_empty() => key.into(),
+            None => self.1.function(key),
         }
     }
 }
@@ -118,10 +105,22 @@ impl ProofInputs {
 
 impl<'a> ProofBody<'a> {
     pub fn new(f: &FnDecl, origin: Option<&str>, defs: &'a DefTable) -> Self {
-        let mut refs = SymbolRefs::default();
+        Self::with_types(f, origin, defs, &crate::ProofTypes::default())
+    }
+
+    pub fn with_types(
+        f: &FnDecl,
+        origin: Option<&str>,
+        defs: &'a DefTable,
+        aliases: &crate::ProofTypes,
+    ) -> Self {
+        let mut refs = SymbolRefs {
+            aliases: aliases.clone(),
+            ..Default::default()
+        };
         let closure = is_closure_body_name(&f.name);
         if !closure {
-            refs.names = Some(ProofNames::default());
+            refs.names = Some(ProofNames(HashMap::new(), aliases.clone()));
         }
         collect_fn_sig_refs(f, &mut refs);
         refs.owners.insert(f.crate_name.clone());
@@ -129,10 +128,10 @@ impl<'a> ProofBody<'a> {
             refs.types.insert(owner.clone());
         }
         let contract = proof_contract(f, origin, &mut refs);
-        let mut body = DomainHasher::new("WORD_HIR_3");
+        let mut body = DomainHasher::new("WORD_HIR_3").with_types(aliases);
         body.write_tag("InstanceKey");
         body.write_str(&f.crate_name);
-        body.write_str(&proof_name(&f.name));
+        body.write_str(&aliases.function(&f.name));
         hash_opt_str(&mut body, f.method_of.as_deref());
         hash_opt_str(&mut body, origin.map(proof_name).as_deref());
         body.write_str(&contract);
@@ -166,6 +165,8 @@ impl<'a> ProofBody<'a> {
         self.body.write_str(&d.crate_name);
         if callable {
             self.refs.write_callee(&mut self.body, &d.name);
+        } else if matches!(d.kind, word_hir::DefKind::Struct | word_hir::DefKind::Enum) {
+            self.body.write_type_name(&d.name);
         } else {
             self.body.write_str(&d.name);
         }
@@ -291,7 +292,8 @@ impl ProgramIndex<'_> {
                 names.register(key);
             }
         }
-        let mut dependencies = DomainHasher::new("WORD_DEPENDENCIES_3");
+        let mut dependencies =
+            DomainHasher::new("WORD_DEPENDENCIES_3").with_types(&unit.refs.aliases);
         self.expand_and_hash(&mut dependencies, &mut unit.refs, Closure::Verified);
         let mut calls = edges.clone();
         for callee in &unit.refs.callees {
@@ -312,5 +314,57 @@ impl ProgramIndex<'_> {
             owners: unit.refs.owners,
             complete: unit.complete,
         }
+    }
+}
+
+impl ProgramIndex<'_> {
+    pub fn declaration_context(&self) -> String {
+        use crate::decls::*;
+        let mut h = DomainHasher::new("WORD_DECLARATIONS_1");
+        let p = self.program;
+        for s in &p.structs {
+            hash_struct_decl(&mut h, s);
+        }
+        for e in &p.enums {
+            hash_enum_decl(&mut h, e);
+        }
+        for r in &p.resources {
+            hash_resource_decl(&mut h, r);
+        }
+        for a in &p.type_aliases {
+            hash_type_alias(&mut h, a);
+        }
+        for c in &p.consts {
+            hash_const_decl(&mut h, c);
+        }
+        for i in &p.ifaces {
+            hash_iface_decl(&mut h, i);
+        }
+        for i in &p.iface_impls {
+            hash_iface_impl_decl(&mut h, i);
+        }
+        for d in &p.drops {
+            h.write_tag("drop");
+            h.write_str(&crate::contract::drop_decl_hash(
+                d,
+                true,
+                &mut SymbolRefs::default(),
+            ));
+        }
+        for e in &p.extern_fns {
+            h.write_tag("extern");
+            h.write_str(&crate::extern_contract_hash(e));
+        }
+        for (name, targets) in &p.dispatch_tables {
+            h.write_tag("dispatch");
+            h.write_str(name);
+            crate::canon::hash_strs(&mut h, targets);
+        }
+        for f in &p.functions {
+            h.write_tag("function");
+            h.write_str(&crate::contract_hash(f));
+            h.write_str(&fn_body_hash(f, &mut SymbolRefs::default()));
+        }
+        h.finish_hex()
     }
 }

@@ -37,7 +37,6 @@ pub(crate) fn returned_expression(f: &FnDecl) -> Option<std::borrow::Cow<'_, Exp
 }
 
 pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
-    use std::borrow::Cow;
     if f.is_lemma
         || f.is_extern_c
         || !f.effects.is_empty()
@@ -48,12 +47,17 @@ pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
     {
         return None;
     }
-    let (tail, prefix) = f.body.split_last()?;
+    pure_return_body(&f.body)
+}
+
+pub(crate) fn pure_return_body(body: &[Stmt]) -> Option<std::borrow::Cow<'_, Expr>> {
+    use std::borrow::Cow;
+    let (tail, prefix) = body.split_last()?;
     if let StmtKind::If {
         cond,
         then_body,
         else_body,
-    } = &f.body[0].kind
+    } = &body[0].kind
     {
         let otherwise = match (prefix, else_body.is_empty()) {
             ([], false) => else_body.as_slice(),
@@ -74,7 +78,7 @@ pub(crate) fn pure_return(f: &FnDecl) -> Option<std::borrow::Cow<'_, Expr>> {
             }])
         };
         return Some(Cow::Owned(Expr {
-            span: f.body[0].span,
+            span: body[0].span,
             kind: ExprKind::IfExpr {
                 cond: Box::new(cond.clone()),
                 then_body: branch(then_body)?,
@@ -158,9 +162,29 @@ fn fold_value_arm(arm: &mut MatchArm, returns: bool) -> Option<()> {
                         ..
                     },
             } if name.starts_with("__pattern_subject_")
-                || source.starts_with("__pattern_payload_") =>
+                || source.starts_with("__pattern_payload_")
+                || source.starts_with("__pattern_item_") =>
             {
-                crate::shadow::resolve_alias(&mut value, name, source);
+                crate::shadow::resolve_alias(&mut value, name, source, None);
+            }
+            StmtKind::Let {
+                name,
+                ty: Type::Infer,
+                ownership: Ownership::Copy | Ownership::View,
+                refinement: None,
+                value:
+                    Expr {
+                        kind: ExprKind::FieldAccess(base, field),
+                        ..
+                    },
+            } => {
+                let ExprKind::Var(source) = base.kind else {
+                    return None;
+                };
+                if !source.starts_with("__pattern_payload_") && unpack_arity(&source).is_none() {
+                    return None;
+                }
+                crate::shadow::resolve_alias(&mut value, name, source, Some(field));
             }
             _ => return None,
         }

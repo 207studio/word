@@ -2759,6 +2759,9 @@ fn verify_instances() eff { mem } {
     filtered.retain(|x| x != 0);
     let sum: i64 = filtered.fold(0, |a, x| wrapping_add(a, x));
     numbers.insert(0, 2);
+    let has_number: bool = numbers.contains(1);
+    numbers.sort();
+    sort_i64_desc(numbers);
     numbers.sort_by(|a, b| cmp_i64(a, b));
     let length: i64 = numbers.len();
     let maybe_first: Option<i64> = numbers.try_get(0);
@@ -2795,12 +2798,21 @@ fn verify_instances() eff { mem } {
     let same_bytes: bool = text.eq_bytes(other.as_slice());
     words.push(text);
     let has_word: bool = words.contains(other);
+    words.sort();
     if words.len() > 0 {
         let word_len: i64 = string_len(words.at(0));
         string_clear(words.at_mut(0));
+        let first_word: String = words.get(0);
     }
+    let last_word: Option<String> = words.pop();
     other.clear();
     let copy: String = other.clone();
+
+    let octets: Vec<u8> = vec_new();
+    octets.push(1);
+    let octet_count: i64 = octets.len();
+    let has_octet: bool = octets.contains_u8(1);
+    let last_octet: Option<u8> = octets.pop();
 
     let rows: Vec<Vec<i64>> = vec_new();
     let row: Vec<i64> = vec_new();
@@ -2835,6 +2847,10 @@ fn verify_instances() eff { mem } {
     let found: Option<i64> = ints.get_i64(1);
     let present: bool = ints.contains_key_i64(1);
     let taken: Option<i64> = ints.remove_i64(1);
+    let old_int = ints.insert(1, 2);
+    let int_value = ints.get(1);
+    let has_int = ints.contains_key(1);
+    let removed_int = ints.remove(1);
     let remaining: i64 = ints.len();
     ints.clear();
 
@@ -2872,6 +2888,19 @@ fn verify_instances() eff { mem } {
     let count_a: Option<i64> = counts.get_str(slice.from_str("a"));
     let has_a: bool = counts.contains_key_str(slice.from_str("a"));
     let removed_count: Option<i64> = counts.remove_str(slice.from_str("a"));
+    let count_key = string_new();
+    let prior_count = counts.insert(string_new(), 1);
+    let current_count = counts.get(count_key);
+    let has_count = counts.contains_key(count_key);
+    let count_size = counts.len();
+    let taken_count = counts.remove(count_key);
+    counts.clear();
+
+    let labels: HashMap<String, String> = map_new::<String, String>();
+    let old_label = labels.insert(string_new(), string_new());
+    let label = labels.get(count_key);
+    let has_label = labels.contains_key(count_key);
+    let removed_label = labels.remove(count_key);
 }
 
 fn verify_len(view s: Slice<i64>) -> i64

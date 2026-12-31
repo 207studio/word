@@ -30,16 +30,24 @@ pub(super) fn validate(bound: &CallableBound) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn admit(allowed: &[String], effects: &Effects, span: Span) -> Result<(), String> {
-    let allowed = allowed.iter().cloned().collect();
-    if let Some(effect) = effects
+pub(super) fn excess(allowed: &[String], effects: &Effects) -> Option<String> {
+    let budget = allowed.iter().cloned().collect();
+    let effect = effects
         .iter()
-        .find(|eff| !word_cap::effect_permitted_by_budget(&allowed, eff))
-    {
-        return Err(error(
-            span,
-            &format!("E_CLOSURE_EFFECT: effect `{effect}` exceeds the allowed effects"),
-        ));
+        .find(|e| !word_cap::effect_permitted_by_budget(&budget, e))?;
+    let bound = if allowed.is_empty() {
+        "eff {}".into()
+    } else {
+        format!("eff {{ {} }}", allowed.join(", "))
+    };
+    Some(format!(
+        "callback requires effect `{effect}`, exceeding bound `{bound}`"
+    ))
+}
+
+pub(super) fn admit(allowed: &[String], effects: &Effects, span: Span) -> Result<(), String> {
+    if let Some(detail) = excess(allowed, effects) {
+        return Err(error(span, &format!("E_CLOSURE_EFFECT: {detail}")));
     }
     Ok(())
 }

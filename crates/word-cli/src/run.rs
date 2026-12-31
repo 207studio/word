@@ -221,15 +221,10 @@ pub fn cmd_ws_run(args: &[String]) {
         );
     }
     crate::ws::prepare_verification(&mut ws);
+    let (layers, proof) =
+        crate::ws::ProofLayers::prepare(&mut ws, &closure, use_cache, std_used.as_deref(), &proof);
     let scheduler = crate::scheduler::Scheduler::new(jobs).with_proof(&proof);
-    let summary = verify_workspace_crates(
-        &ws,
-        &closure,
-        target,
-        &scheduler,
-        use_cache,
-        std_used.as_deref(),
-    );
+    let summary = verify_workspace_crates(&ws, &closure, target, &scheduler, &layers);
     if !summary.is_ok() {
         let diags = summary.results.iter().flat_map(|r| &r.diagnostics);
         if agent_fmt {
@@ -253,7 +248,7 @@ pub fn cmd_ws_run(args: &[String]) {
         target,
         crate::pipeline::ArtifactKind::Executable,
         &scheduler,
-        use_cache,
+        &layers,
     ) {
         Ok((p, _)) => p,
         Err(LinkError::Pkg(e)) => {

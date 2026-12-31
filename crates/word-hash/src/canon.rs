@@ -36,11 +36,11 @@ pub(crate) fn hash_type(h: &mut DomainHasher, ty: &Type) {
         }
         Type::Struct(name) => {
             h.write_tag("ty:struct");
-            h.write_str(name);
+            h.write_type_name(name);
         }
         Type::Enum(name) => {
             h.write_tag("ty:enum");
-            h.write_str(name);
+            h.write_type_name(name);
         }
         Type::Resource { name, state } => {
             h.write_tag("ty:resource");

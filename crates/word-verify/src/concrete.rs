@@ -28,6 +28,25 @@ pub(crate) fn eval(e: &Expr, vars: &Model) -> Option<i128> {
     eval_with(e, vars, &BTreeMap::new(), &|_| false, &mut |_, _, _| None)
 }
 
+pub(crate) fn replays_return(f: &FnDecl, model: &Model) -> bool {
+    let [Stmt {
+        kind: StmtKind::Return(value),
+        ..
+    }] = f.body.as_slice()
+    else {
+        return false;
+    };
+    let Some(&expected) = model.get("ret") else {
+        return false;
+    };
+    if f.params.iter().any(|p| p.ownership == Ownership::Inout) || !fits(expected, &f.ret_ty) {
+        return false;
+    }
+    let mut inputs = model.clone();
+    inputs.remove("ret");
+    eval(value, &inputs) == Some(expected)
+}
+
 fn replay_type(e: &Expr, types: &BTreeMap<String, Type>) -> Option<Type> {
     let ty = |x| replay_type(x, types);
     match &e.kind {
@@ -81,6 +100,9 @@ fn eval_with(
     let mut get = |x| eval_with(x, vars, types, builtin, read);
     let value = match &e.kind {
         ExprKind::Var(v) => *vars.get(v)?,
+        ExprKind::FieldAccess(..) if types.is_empty() => {
+            *vars.get(&crate::summary::field_path(e)?)?
+        }
         ExprKind::Index(base, at) => {
             let ExprKind::Var(name) = &base.kind else {
                 return None;

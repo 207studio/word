@@ -7,16 +7,26 @@ use word_own::HirPath;
 struct Renamer<'a> {
     scopes: Vec<HashMap<String, String>>,
     fresh: usize,
+    projection: Option<(String, String)>,
     replay: Option<(&'a HirPath, &'a mut [Expr])>,
 }
 
-pub(crate) fn resolve_alias(value: &mut Expr, name: String, source: String) {
+pub(crate) fn resolve_alias(value: &mut Expr, name: String, source: String, field: Option<String>) {
+    let projection = field.map(|field| (source.clone(), field));
     Renamer {
         scopes: vec![HashMap::from([
             (source.clone(), source.clone()),
-            (name, source),
+            (
+                name,
+                if projection.is_some() {
+                    "$projection".into()
+                } else {
+                    source
+                },
+            ),
         ])],
         fresh: 0,
+        projection,
         replay: None,
     }
     .expr(value);
@@ -32,6 +42,7 @@ impl Renamer<'_> {
         Self {
             scopes: vec![params],
             fresh: 0,
+            projection: None,
             replay: None,
         }
     }
@@ -74,7 +85,20 @@ impl Renamer<'_> {
                 self.expr(body);
                 self.scopes.pop();
             }
-            ExprKind::Var(n) => self.resolve(n),
+            ExprKind::Var(n) => {
+                self.resolve(n);
+                if n == "$projection" {
+                    if let Some((base, field)) = &self.projection {
+                        e.kind = ExprKind::FieldAccess(
+                            Box::new(Expr {
+                                kind: ExprKind::Var(base.clone()),
+                                span: e.span,
+                            }),
+                            field.clone(),
+                        );
+                    }
+                }
+            }
             ExprKind::BinOp(_, l, r) | ExprKind::Index(l, r) => {
                 self.expr(l);
                 self.expr(r);
@@ -106,7 +130,15 @@ impl Renamer<'_> {
                 args.iter_mut().for_each(|a| self.expr(a));
             }
             ExprKind::Try(x) => self.expr(x),
-            ExprKind::IfExpr { cond, .. } => self.expr(cond),
+            ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(cond);
+                self.block(then_body, None);
+                self.block(else_body, None);
+            }
             ExprKind::MatchExpr { scrutinee, arms } => {
                 self.expr(scrutinee);
                 self.arms(arms, None);

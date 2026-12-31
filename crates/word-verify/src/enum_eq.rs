@@ -265,10 +265,74 @@ impl<'a> UnitCx<'_, 'a> {
         scoped: &mut HashMap<String, LinExpr>,
         (binding, prefix): (&str, &[Stmt]),
         ty: Type,
-        tag: &LinExpr,
+        token: Option<LinExpr>,
         literal: Option<&Expr>,
     ) -> Option<()> {
-        let token = payload_var(tag);
+        let (binding, prefix) = match prefix {
+            [Stmt {
+                kind:
+                    StmtKind::Let {
+                        name,
+                        ownership: Ownership::Copy | Ownership::View,
+                        refinement: None,
+                        value:
+                            Expr {
+                                kind: ExprKind::Var(source),
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            }] if binding.starts_with("__pattern_payload_") && source == binding => {
+                (name.as_str(), &[][..])
+            }
+            _ => (binding, prefix),
+        };
+        if prefix.is_empty() && self.record_type(&ty) {
+            let (root, args) = match &ty {
+                Type::Struct(n) => (n, &[][..]),
+                Type::Generic { name, args } => (name, args.as_slice()),
+                _ => return None,
+            };
+            let mut fields = Vec::new();
+            for (field, field_ty, _) in self.struct_fields_substituted(root, args)? {
+                if !field_ty.is_integer() && field_ty != Type::Bool {
+                    return None;
+                }
+                let value = match literal {
+                    Some(Expr {
+                        kind: ExprKind::StructLit { fields, .. },
+                        ..
+                    }) => Some(&fields.iter().find(|(key, _)| key == &field)?.1),
+                    Some(_) => return None,
+                    None => None,
+                };
+                let projection = token.as_ref().map(|t| self.projection(t, &field));
+                let v = self.pattern_value(inner, scoped, &field_ty, projection, value)?;
+                fields.push((format!("{binding}.{field}"), field_ty, v));
+            }
+            inner.var_types.insert(binding.to_owned(), ty);
+            scoped.insert(format!("$binder:{binding}"), LinExpr::constant(1));
+            for (name, ty, v) in fields {
+                self.bind_predicate_payload(inner, scoped, &name, ty, v)?;
+            }
+            return Some(());
+        }
+        if prefix.is_empty() && self.is_payload_enum_ty(&ty) {
+            let token = match literal {
+                Some(arg) => self.stored_enum(arg, inner, scoped)?,
+                None => token.unwrap_or_else(|| self.opaque_value()),
+            };
+            let (tag, payload) = self.token_parts(&token)?;
+            scoped.insert(format!("$payload:{binding}"), payload);
+            return self.bind_predicate_payload(
+                inner,
+                scoped,
+                binding,
+                ty,
+                PatternValue::Linear(tag),
+            );
+        }
         if prefix.is_empty() {
             let value = self.pattern_value(inner, scoped, &ty, token, literal)?;
             return self.bind_predicate_payload(inner, scoped, binding, ty, value);
@@ -355,6 +419,22 @@ impl<'a> UnitCx<'_, 'a> {
                 return self.typed_match_value(body, inner, scoped, ty);
             }
             let value = self.contract_measure_on(body, inner, scoped)?;
+            if let Some(id) = single_var(&value) {
+                if let Some((a, b, _)) = inner.mul_terms.iter().find(|(_, _, name)| name == id) {
+                    let bounds = |x| crate::interval::extract_lin_bounds(&inner.path_conds, x);
+                    if let Some((lo, hi)) = bounds(a)
+                        .zip(bounds(b))
+                        .and_then(|(a, b)| word_verify_logic::integer::product_range(a, b))
+                    {
+                        inner
+                            .path_conds
+                            .push(Formula::ge(value.clone(), LinExpr::constant(lo)));
+                        inner
+                            .path_conds
+                            .push(Formula::le(value.clone(), LinExpr::constant(hi)));
+                    }
+                }
+            }
             self.checked_proof_arguments(body, inner, scoped)?;
             (*ty == Type::Infer || self.in_type_range(inner, &value, ty)).then_some(value)
         })?;
@@ -556,6 +636,7 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         }
         let tag = self.expr_to_lin(scrutinee, st, subst)?;
+        let constant_tag = tag.as_const();
         let selected = |disc: i64| Formula::eq(tag.clone(), LinExpr::constant(disc.into()));
         let mut cases = Vec::with_capacity(arms.len());
         for arm in arms {
@@ -579,7 +660,14 @@ impl<'a> UnitCx<'_, 'a> {
                     if !remaining.remove(&decl.discriminant) {
                         return None;
                     }
+                    if constant_tag.is_some_and(|disc| disc != i128::from(decl.discriminant)) {
+                        continue;
+                    }
                     (selected(decl.discriminant), Some(decl))
+                }
+                None if constant_tag.is_some() && !cases.is_empty() => {
+                    remaining.clear();
+                    continue;
                 }
                 None => (
                     Formula::Or(
@@ -599,11 +687,17 @@ impl<'a> UnitCx<'_, 'a> {
                 let variant = variant?;
                 let ty =
                     self.subst_enum_payload(&st.crate_name, name, args, variant.payload.as_ref()?);
-                let arg = match tag.as_const() {
-                    Some(disc) if disc == i128::from(variant.discriminant) => Some(literal?),
-                    _ => None,
-                };
-                self.bind_pattern(&mut inner, &mut scoped, (binding, prefix), ty, &tag, arg)?;
+                let token = field_path(scrutinee)
+                    .and_then(|key| subst.get(&format!("$payload:{key}")).cloned())
+                    .or_else(|| payload_var(&tag));
+                self.bind_pattern(
+                    &mut inner,
+                    &mut scoped,
+                    (binding, prefix),
+                    ty,
+                    token,
+                    literal,
+                )?;
             } else if !prefix.is_empty() {
                 return None;
             }

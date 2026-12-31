@@ -534,7 +534,9 @@ impl<'a> UnitCx<'_, 'a> {
                 .and_then(|key| subst.get(&key).cloned());
             projection.or_else(|| {
                 if matches!(body.kind, ExprKind::MatchExpr { .. }) {
-                    self.typed_match_value(body, view, subst, &sig.ret_ty)
+                    self.materialise(st, Some(view), |scope| {
+                        self.typed_match_value(body, scope, subst, &sig.ret_ty)
+                    })
                 } else {
                     self.expr_to_lin(body, view, subst)
                         .filter(|v| self.in_type_range(st, v, &sig.ret_ty))

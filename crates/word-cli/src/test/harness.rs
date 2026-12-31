@@ -55,6 +55,22 @@ struct Case {
     source: String,
 }
 
+pub(super) fn test_name<'a>(f: &'a FnDecl, prefix: &str) -> Option<&'a str> {
+    let name = if f.is_extern_c {
+        &f.name
+    } else {
+        f.name.strip_prefix(prefix)?
+    };
+    (name.starts_with("test_")
+        && f.params.is_empty()
+        && f.type_params.is_empty()
+        && f.mono_origin.is_none()
+        && f.method_of.is_none()
+        && f.method_name.is_none()
+        && matches!(f.ret_ty, Type::I64 | Type::Unit))
+    .then_some(name)
+}
+
 impl Suite {
     pub fn discover(
         program: &Program,
@@ -65,25 +81,10 @@ impl Suite {
     ) -> Result<Option<Self>, String> {
         let mut cases = Vec::new();
         for f in &program.functions {
-            let name = if f.is_extern_c {
-                &f.name
-            } else {
-                let Some(name) = f.name.strip_prefix(prefix) else {
-                    continue;
-                };
-                name
-            };
-            if name.starts_with("test_")
-                && name.contains(filter)
-                && f.params.is_empty()
-                && f.type_params.is_empty()
-                && f.mono_origin.is_none()
-                && f.method_of.is_none()
-                && f.method_name.is_none()
-                && matches!(f.ret_ty, Type::I64 | Type::Unit)
-                && selected(f.span.file_id)
-            {
-                cases.push((name, f));
+            if let Some(name) = test_name(f, prefix) {
+                if name.contains(filter) && selected(f.span.file_id) {
+                    cases.push((name, f));
+                }
             }
         }
         cases.sort_by_key(|&(name, _)| name);

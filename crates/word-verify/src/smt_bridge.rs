@@ -450,6 +450,9 @@ impl<'a> UnitCx<'_, 'a> {
         model: &Model,
     ) -> (crate::DiagCause, Option<Model>) {
         if is_closure_body_name(&f.name)
+            && f.params
+                .iter()
+                .any(|p| p.name.starts_with("__capture_") || p.name.contains("$slice"))
             || is_static_instance_name(&f.name)
                 && f.params.iter().any(|p| p.name.starts_with("__env_"))
         {
@@ -803,6 +806,14 @@ impl<'a> UnitCx<'_, 'a> {
                         )
                     })
                 });
+                if code == "E_IFACE_LISKOV_ENS"
+                    && clean_ce
+                        .as_ref()
+                        .is_some_and(|candidate| !crate::concrete::replays_return(f, candidate))
+                {
+                    cause = crate::DiagCause::UnconfirmedCounterexample;
+                    clean_ce = None;
+                }
                 if matches!(code, "E_ASSERT_FAIL" | "E_PRECOND_FAIL")
                     && matches!(
                         cause,
@@ -922,6 +933,17 @@ impl<'a> UnitCx<'_, 'a> {
                         .to_string(),
                 });
                 self.suggest_nonlinear_solver(st, goal);
+                if code != "E_RANGE_WRITE" && !self.options.z3_enabled() {
+                    if let Some(hint) = self
+                        .diagnostics
+                        .last_mut()
+                        .and_then(|d| d.fix_hint.as_mut())
+                    {
+                        if !hint.contains("--solver=z3") {
+                            hint.push_str(". Retry with `--solver=z3`.");
+                        }
+                    }
+                }
                 false
             }
         }

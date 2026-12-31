@@ -36,6 +36,13 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
 - `wordc test` discovers top-level, non-generic `fn test_*()` functions. Return unit or `i64` zero to pass.
 
+### `Word.toml` checks under `ws verify --spec-lock` and `ws parallel-merge`
+
+- Root `[workspace]` lists member paths in `members` and trusted crate names in `trusted_seals`. The lock rejects member removals and new trusted crates.
+- Crate `[package]` sets `name`, `kind` (`"bin"` or `"lib"`), entry path `entry`, direct dependencies `deps` and supported `targets`. The lock rejects kind changes, entry changes that drop exports and target removals.
+- In `[package]`, `sealed_effects` must be a subset of `allowed_effects`. Only crates listed in the root `trusted_seals` can seal effects. The lock rejects widening or removing `allowed_effects` and adding sealed effects.
+- Native FFI `[link]` lists library names in `libs` and package-relative directories in `search`. Any change to either list requires `--allow-contract-weakening`.
+
 ## 2. Core syntax and types
 
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
@@ -99,8 +106,8 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
   `inv` is a reserved keyword. Put it after the range or condition. Prove the invariant initially and after each iteration.
   Pick a nonnegative `dec` that strictly decreases on each back edge or recursive call.
 - Write implication as `a ==> b` (right-associative, lower precedence than `||`, equivalent to `!a || b`).
-- Contracts unfold pure single-return helpers, including `ret match` and `ret if`. For multiple statements or loops, supply `ens` or a proof-only `ghost fn`.
-- `ens match ret` supports scalar matches and enum patterns, including variants with multiple fields. For tuple results, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
+- Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. For loops or multiple statements, supply `ens`.
+- `ens match ret` supports scalar, tuple, struct-field and nested payload bindings, including multi-field enum variants. For tuples, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
 - A nonlinear `extern "C"` postcondition (`ens`) triggers `W_EXTERN_ENS_UNKNOWN` if realizability is undecided.
 - `ghost let before: Seq<i64> = seq_view(xs);` snapshots contents for proofs only.
   `seq_get(before, i)` requires a valid index. Use `same_value(a, b)` for identical stored values,
@@ -153,16 +160,9 @@ fn main() -> i64 eff { ffi } {
 }
 ```
 
-Prove `req` at each call. WORD assumes `ens` for the foreign result. Audit that promise and the ABI
-against the C implementation using `ffi_calls`. The interpreter cannot validate the linked C body.
+Prove `req` at each call. WORD assumes `ens` for the foreign result. Audit that promise and the ABI against the C implementation using `ffi_calls`. The interpreter cannot validate the linked C body.
 On a supported native host, use `wordc build app.word --linker=system --link-lib=steps --link-search=lib`.
-For workspace builds put library names and package-relative search directories in the package's `Word.toml`.
-
-```toml
-[link]
-libs = ["steps"]
-search = ["lib"]
-```
+In the package manifest, use `[link]` with `libs = ["steps"]` and `search = ["lib"]` on separate lines.
 
 ## 8. Working verified examples
 

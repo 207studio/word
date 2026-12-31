@@ -221,7 +221,7 @@ fn walk_scoped(
                 type_args,
             } => {
                 h.write_tag("expr:struct_lit");
-                h.write_str(name);
+                h.write_type_name(name);
                 hash_types(h, type_args);
                 h.write_u64(fields.len() as u64);
                 refs.types.insert(name.clone());
@@ -245,7 +245,7 @@ fn walk_scoped(
                 type_args,
             } => {
                 h.write_tag("expr:enum_variant");
-                h.write_str(enum_name);
+                h.write_type_name(enum_name);
                 hash_types(h, type_args);
                 h.write_str(variant);
                 h.write_bool(payload.is_some());

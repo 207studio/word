@@ -241,8 +241,13 @@ impl Dependencies {
     }
 }
 
-pub(crate) fn audited_templates(ws: &ResolvedWorkspace, cache: &ProofLayers) -> BTreeSet<String> {
-    ws.graph
+pub(crate) fn audited_templates(
+    ws: &ResolvedWorkspace,
+    cache: &ProofLayers,
+) -> (BTreeSet<String>, usize) {
+    let mut hits = 0;
+    let templates = ws
+        .graph
         .topo_order
         .iter()
         .filter(|name| cache.is_library(name))
@@ -250,8 +255,12 @@ pub(crate) fn audited_templates(ws: &ResolvedWorkspace, cache: &ProofLayers) -> 
             let (key, summary) = Dependencies::library(ws, name, &ws.graph.target)?;
             summary.load(ws, name, &key, cache, &ProofOptions::default())
         })
-        .flat_map(|result| result.instantiated)
-        .collect()
+        .flat_map(|result| {
+            hits += result.cache_hits;
+            result.instantiated
+        })
+        .collect();
+    (templates, hits)
 }
 
 pub(crate) fn seeded(

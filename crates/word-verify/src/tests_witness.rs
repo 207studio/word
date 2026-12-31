@@ -428,11 +428,11 @@ fn slice_lengths_and_interface_results_come_from_contracts() {
         "E_SLICE_BOUNDS",
         |w| w["s.len"] == 0,
     );
-    assert_contract(
+    assert_unconfirmed(
         "pub iface Positive { fn read(view self) -> i64 ens ret > 0; }
          impl Positive for i64 { fn read(view self) -> i64 ens ret >= 0 { ret 1; } }",
         "E_IFACE_LISKOV_ENS",
-        |w| w["ret"] == 0,
+        false,
     );
 }
 

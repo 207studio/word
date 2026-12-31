@@ -96,9 +96,44 @@ struct Check<'s, 'a> {
     breaks: Vec<Flow>,
     continues: Vec<Flow>,
     nesting: usize,
-    defer_effects: bool,
+    defer_to_mono: bool,
     receivers: BTreeMap<usize, CallableKind>,
     snapshots: Vec<(&'a ClosureExpr, lengths::Snapshot)>,
+}
+
+impl crate::UnitCx<'_, '_> {
+    pub(crate) fn check_callback_effects(&mut self, filter: &str) {
+        let plans = word_hir::collect_closure_plans(
+            self.program,
+            &|caller, decl| {
+                self.fn_effects
+                    .get(&fn_canonical_key(decl))
+                    .map(|sources| visible_effects(&self.cap_policy, caller, sources))
+            },
+            &mut Vec::new(),
+        );
+        for plan in plans.closures.values() {
+            let Some(detail) = contracts::excess(
+                &plan.signature.allowed_effects,
+                &plan.effects.iter().cloned().collect(),
+            ) else {
+                continue;
+            };
+            if let Some(f) = self.frozen.program.functions.iter().find(|f| {
+                fn_canonical_key(f) == plan.key.owner_template
+                    && (filter.is_empty() || f.crate_name.is_empty() || f.crate_name == filter)
+            }) {
+                self.emit_fn_diag(
+                    f,
+                    "E_CLOSURE_EFFECT",
+                    &plan.origin,
+                    detail,
+                    None,
+                    "use a callback within the declared effect bound".into(),
+                );
+            }
+        }
+    }
 }
 
 pub fn check_closures(program: &Program) -> Result<(), String> {
@@ -226,7 +261,7 @@ fn collect(
             breaks: Vec::new(),
             continues: Vec::new(),
             nesting: 0,
-            defer_effects: diagnosing_mono && f.type_params.is_empty(),
+            defer_to_mono: diagnosing_mono && f.type_params.is_empty(),
             receivers: BTreeMap::new(),
         };
         if let Err(issue) = check.function() {
@@ -504,9 +539,11 @@ impl Check<'_, '_> {
             .snapshots
             .iter()
             .find_map(|(c, s)| std::ptr::eq(*c, closure).then_some(s));
-        self.cx
-            .proofs
-            .body(self.owner, plan, closure, &effects, snapshot);
+        if !self.defer_to_mono {
+            self.cx
+                .proofs
+                .body(self.owner, plan, closure, &effects, snapshot);
+        }
         Ok(Callback {
             sig,
             env,
@@ -646,7 +683,7 @@ impl Check<'_, '_> {
             .as_mut()
             .ok_or_else(|| escape(arg.span))?;
         contracts::compatible(&cb.sig, expected, cb.parameter.is_none(), arg.span)?;
-        if self.defer_effects
+        if self.defer_to_mono
             && cb
                 .planned_effects
                 .iter()

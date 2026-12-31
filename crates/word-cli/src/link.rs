@@ -9,7 +9,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use word_ast::ast;
 use word_codegen::macho64::MachODebugObject;
-use word_hash::ProofCache;
 use word_manifest::manifest::{valid_link_lib, valid_link_search};
 use word_pkg::resolve::ResolvedWorkspace;
 use word_pkg::PkgError;
@@ -18,7 +17,7 @@ use word_verify::Diagnostic;
 use crate::json::{diagnostics_json, emit_error, emit_human_diag};
 use crate::pipeline::{self, ArtifactKind};
 use crate::scheduler::Scheduler;
-use crate::ws::{is_elf_exec_target, is_valid_target, target_list};
+use crate::ws::{is_elf_exec_target, is_valid_target, target_list, ProofLayers};
 
 pub const OBJ_WORKFLOW_HINT: &str =
     "use `--emit=obj` (or `--linker=none`) and link the object with your own toolchain";
@@ -291,6 +290,8 @@ pub enum LinkError {
 }
 
 pub struct LinkStats {
+    pub functions: usize,
+    pub cache_hits: usize,
     pub fresh_queries: usize,
     pub functions_removed: usize,
     pub verify_us: u128,
@@ -311,7 +312,7 @@ pub fn linked_target_program(
     target: &str,
     kind: ArtifactKind,
     scheduler: &Scheduler,
-    use_cache: bool,
+    layers: &ProofLayers,
 ) -> Result<(pipeline::CheckedUnit, LinkStats), LinkError> {
     let (linked, dce) = ws
         .linked_program_for(bin_crate, target, |program| {
@@ -319,7 +320,7 @@ pub fn linked_target_program(
         })
         .map_err(LinkError::Pkg)?;
     let start = Instant::now();
-    let (unit, fresh_queries) = check_linked(ws, linked, bin_crate, target, scheduler, use_cache)?;
+    let (unit, report) = check_linked(ws, linked, bin_crate, target, scheduler, layers)?;
     let unit = unit
         .select(kind, &ws.source_map)
         .map_err(LinkError::Rejected)?;
@@ -327,7 +328,9 @@ pub fn linked_target_program(
     Ok((
         unit,
         LinkStats {
-            fresh_queries,
+            functions: report.total_functions,
+            cache_hits: report.cached_hits,
+            fresh_queries: report.fresh_queries,
             functions_removed: dce.functions_removed,
             verify_us,
         },
@@ -340,8 +343,8 @@ pub fn check_linked(
     bin_crate: &str,
     target: &str,
     scheduler: &Scheduler,
-    use_cache: bool,
-) -> Result<(pipeline::CheckedUnit, usize), LinkError> {
+    layers: &ProofLayers,
+) -> Result<(pipeline::CheckedUnit, word_verify::VerifyReport), LinkError> {
     let policy = crate::audit::workspace_policy(ws, crate::ws::collect_all_budgets(ws));
     let program = pipeline::monomorphize(
         &linked,
@@ -353,9 +356,8 @@ pub fn check_linked(
     )
     .map_err(LinkError::Rejected)?;
     drop(linked);
-    let mut cache =
-        crate::single::cache_root(use_cache).and_then(|path| path.to_str().map(ProofCache::load));
-    let (unit, report) = pipeline::CheckedUnit::verify(
+    let mut cache = layers.flat_cache();
+    pipeline::CheckedUnit::verify(
         program,
         target,
         &ws.source_map,
@@ -363,8 +365,7 @@ pub fn check_linked(
         cache.as_mut(),
         scheduler,
     )
-    .map_err(LinkError::Rejected)?;
-    Ok((unit, report.fresh_queries))
+    .map_err(LinkError::Rejected)
 }
 
 pub fn reject_link(
@@ -552,13 +553,13 @@ mod tests {
         .unwrap();
         let target = "linux-x64";
         let mut ws = ResolvedWorkspace::load_for_target(root, target, None).unwrap();
+        let layers = ProofLayers::new(&ws, true, None);
         let summary = crate::ws::verify_workspace_crates(
             &ws,
             &ws.graph.topo_order,
             target,
             &Scheduler::new(1),
-            true,
-            None,
+            &layers,
         );
         assert!(summary.is_ok());
         let Ok((_, stats)) = linked_target_program(
@@ -567,7 +568,7 @@ mod tests {
             target,
             ArtifactKind::Executable,
             &Scheduler::new(2),
-            true,
+            &layers,
         ) else {
             panic!("valid linked program rejected");
         };
@@ -587,7 +588,7 @@ mod tests {
             target,
             ArtifactKind::Executable,
             &Scheduler::new(2),
-            true,
+            &layers,
         ) else {
             panic!("changed body accepted after linking");
         };

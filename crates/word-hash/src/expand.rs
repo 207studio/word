@@ -80,7 +80,8 @@ impl<'a> ProgramIndex<'a> {
                         }
                         let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
                         if refs.names.is_some()
-                            && (word_ast::is_static_instance_name(&cf.name)
+                            && (!refs.aliases.is_empty()
+                                || word_ast::is_static_instance_name(&cf.name)
                                 || word_ast::is_closure_body_name(&cf.name))
                         {
                             contracts.entry(key).or_insert_with(|| {
@@ -348,7 +349,7 @@ impl<'a> ProgramIndex<'a> {
                         if let Some(sum) = self.summaries.by_key.get(&key) {
                             edge(h, DependencyKind::Summary, "callee_summary");
                             if refs.names.is_some() {
-                                h.write_bytes(&crate::proof_summary(sum));
+                                h.write_bytes(&refs.aliases.summary(sum));
                             } else {
                                 h.write_bytes(&sum.canonical_bytes());
                             }
@@ -368,8 +369,14 @@ impl<'a> ProgramIndex<'a> {
 
         edge(h, DependencyKind::TypeLayout, "REF_TYPES");
         h.write_u64(refs.types.len() as u64);
-        for tname in &refs.types {
-            h.write_str(tname);
+        let mut ordered_types: Vec<_> = refs.types.iter().collect();
+        ordered_types.sort_by_key(|k| refs.aliases.ty(k));
+        for tname in ordered_types {
+            h.write_type_name(tname);
+            if refs.aliases.abstracted(tname) {
+                h.write_tag("Parametric");
+                continue;
+            }
             let structs = self
                 .struct_map
                 .get(tname.as_str())
@@ -424,7 +431,7 @@ impl<'a> ProgramIndex<'a> {
                             .map_or_else(|| name.as_str().into(), |n| n.get(name)),
                     );
                 } else {
-                    h.write_str(name);
+                    h.write_type_name(name);
                 }
                 h.write_str(digest);
             }

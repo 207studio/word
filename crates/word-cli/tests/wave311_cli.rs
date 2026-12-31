@@ -266,15 +266,21 @@ fn workspace_merge_locks_replaced_entry() {
 
 #[test]
 fn workspace_merge_locks_dropped_host_target() {
-    let dir = manifest_merge(
-        &format!("{MANIFEST}{WASM}"),
-        LEAF,
-        "a",
-        LEAF_PATH,
-        &format!("{LEAF}{WASM}"),
-    );
-    let json = run(&dir, &[MERGE, &["--target=wasm32"]].concat(), 0);
-    assert!(json.contains(r#""contract_weakenings": []"#), "{json}");
+    let dir = workspace_fixture(&format!("{MANIFEST}{WASM}"), LEAF);
+    write(&dir, &format!("a/{LEAF_PATH}"), &format!("{LEAF}{WASM}"));
+    for flags in [
+        &[][..],
+        &["--target=linux-x64,wasm32"],
+        &["--target=wasm32"],
+    ] {
+        let json = run(&dir, &[MERGE, flags].concat(), 1);
+        assert!(json.contains("E_SPEC_WEAKENED"), "{json}");
+        assert!(json.contains("agent_a:leaf:targets"), "{json}");
+        assert!(!dir.0.join("out").exists());
+    }
+    let json = run(&dir, &[MERGE, &[ALLOW]].concat(), 0);
+    assert!(json.contains("agent_a:leaf:targets"), "{json}");
+    assert!(json.contains("agent_a:leaf:value"), "{json}");
 }
 
 #[test]

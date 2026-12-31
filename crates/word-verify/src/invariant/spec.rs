@@ -174,8 +174,8 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
             returned = crate::summary::pure_return(&sig)?;
             returned.as_ref()
         } else if inline {
-            let (tail, lets) = sig.body.split_last()?;
-            for stmt in lets {
+            let mut tail = sig.body.as_slice();
+            while let Some((stmt, rest)) = tail.split_first() {
                 let (name, ty, value) = match &stmt.kind {
                     StmtKind::Let {
                         name,
@@ -190,6 +190,12 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                         value,
                         update: false,
                     } => (name, ty, value),
+                    StmtKind::Return(_) => break,
+                    StmtKind::Match { .. } | StmtKind::LetMatch { .. }
+                        if !matches!(self.purpose, Purpose::Totality(_)) =>
+                    {
+                        break
+                    }
                     _ => return None,
                 };
                 if matches!(self.purpose, Purpose::Totality(_))
@@ -199,11 +205,10 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 }
                 let value = self.expr(value, &sig.crate_name, Some(&bindings), depth + 1)?;
                 bindings.values.insert(name, value);
+                tail = rest;
             }
-            let StmtKind::Return(value) = &tail.kind else {
-                return None;
-            };
-            value
+            returned = crate::summary::pure_return_body(tail)?;
+            returned.as_ref()
         } else {
             return None;
         };
@@ -234,6 +239,44 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         }
         let kind = match &e.kind {
             ExprKind::Int(_) | ExprKind::SpecInt(_) | ExprKind::Bool(_) => e.kind.clone(),
+            ExprKind::StructLit {
+                name,
+                fields,
+                type_args,
+            } if matches!(self.purpose, Purpose::Definition)
+                && word_ast::tuple_arity(name) == Some(fields.len()) =>
+            {
+                ExprKind::StructLit {
+                    name: name.clone(),
+                    type_args: type_args.clone(),
+                    fields: fields
+                        .iter()
+                        .map(|(key, value)| {
+                            Some((key.clone(), self.expr(value, owner, scope, depth)?))
+                        })
+                        .collect::<Option<_>>()?,
+                }
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                type_args,
+            } if matches!(self.purpose, Purpose::Definition) => {
+                let decl = self.cx.enums.get(enum_name)?.get(variant)?;
+                if decl.payload.is_some() != payload.is_some() {
+                    return None;
+                }
+                ExprKind::EnumVariant {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    type_args: type_args.clone(),
+                    payload: match payload {
+                        Some(value) => Some(Box::new(self.expr(value, owner, scope, depth)?)),
+                        None => None,
+                    },
+                }
+            }
             ExprKind::UnOp(op, x) => {
                 ExprKind::UnOp(*op, Box::new(self.expr(x, owner, scope, depth)?))
             }

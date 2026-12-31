@@ -178,7 +178,7 @@ impl WorkspaceVerifySummary {
         ws: &ResolvedWorkspace,
         target: &str,
         scheduler: &Scheduler,
-        use_cache: bool,
+        layers: &ProofLayers,
         filter: Option<&str>,
     ) -> Result<Option<TrapSites>, PkgError> {
         let start = Instant::now();
@@ -189,12 +189,20 @@ impl WorkspaceVerifySummary {
             if requested.is_some_and(|bin| bin != name) {
                 continue;
             }
+            #[cfg(unix)]
+            if !layers.is_library(name) {
+                match crate::test::verify_roots(ws, name, scheduler, layers) {
+                    Ok(fresh) => result.fresh_queries += fresh,
+                    Err(LinkError::Rejected(diagnostics)) => result.diagnostics.extend(diagnostics),
+                    Err(LinkError::Pkg(e)) => return Err(e),
+                }
+            }
             if ws.crates[name].kind != CrateKind::Bin {
                 sites.push(None);
                 continue;
             }
             let kind = ArtifactKind::build(target, false);
-            match linked_target_program(ws, name, target, kind, scheduler, use_cache) {
+            match linked_target_program(ws, name, target, kind, scheduler, layers) {
                 Ok((unit, stats)) => {
                     result.fresh_queries += stats.fresh_queries;
                     sites.push(TrapSites::for_unit(&unit));
@@ -311,6 +319,14 @@ pub fn dispatch_ws(args: &[String]) {
         process::exit(2);
     });
     let rest = rest.as_slice();
+    if matches!(
+        sub,
+        "verify" | "build" | "run" | "inspect" | "audit" | "parallel-merge"
+    ) && crate::wants_help(rest)
+    {
+        ws_usage();
+        return;
+    }
     match sub {
         "verify" => cmd_ws_verify(rest),
         "run" => run::cmd_ws_run(rest),
@@ -828,6 +844,26 @@ impl ProofLayers {
         layers
     }
 
+    pub fn prepare(
+        ws: &mut ResolvedWorkspace,
+        selected: &[String],
+        enabled: bool,
+        std_used: Option<&str>,
+        proof: &word_verify::ProofOptions,
+    ) -> (Self, word_verify::ProofOptions) {
+        let mut layers = Self::new(ws, enabled, std_used);
+        dependencies::limit_seeded_dependencies(ws, selected, &mut layers);
+        let proof = dependencies::with_libraries(ws, selected, &ws.graph.target, &layers, proof);
+        (layers, proof)
+    }
+
+    pub fn flat_cache(&self) -> Option<word_hash::ProofCache> {
+        self.dir
+            .as_deref()?
+            .to_str()
+            .map(word_hash::ProofCache::load)
+    }
+
     pub fn excluded(&self, name: &str) -> bool {
         self.excluded.contains(name)
     }
@@ -890,11 +926,10 @@ pub fn verify_workspace_crates(
     selected: &[String],
     target: &str,
     scheduler: &Scheduler,
-    use_cache: bool,
-    std_used: Option<&str>,
+    layers: &ProofLayers,
 ) -> WorkspaceVerifySummary {
-    let layers = ProofLayers::new(ws, use_cache, std_used);
-    try_verify_workspace_crates(ws, selected, target, scheduler, &layers)
+    layers
+        .verify(ws, selected, target, scheduler)
         .unwrap_or_else(verification_io_error)
 }
 
@@ -1041,6 +1076,25 @@ fn added_effects(old: &BTreeSet<String>, new: &BTreeSet<String>) -> Option<Strin
     (!added.is_empty()).then(|| format!("added effects {added:?}"))
 }
 
+fn link_entries(
+    spec: Option<&word_pkg::CrateSpec>,
+) -> Result<(Vec<String>, Vec<PathBuf>), PkgError> {
+    let Some(spec) = spec.filter(|spec| spec.link.is_some()) else {
+        return Ok(Default::default());
+    };
+    let path = &spec.manifest_path;
+    let source = fs::read_to_string(path).map_err(|error| {
+        PkgError::new(PkgErrorCode::ManifestIo, error.to_string())
+            .with_file(path.display().to_string())
+    })?;
+    let manifest = word_manifest::manifest::parse_manifest(&source, None, Some(path))?;
+    Ok(manifest
+        .package
+        .and_then(|pkg| pkg.link)
+        .map(|link| (link.libs, link.search))
+        .unwrap_or_default())
+}
+
 pub(crate) fn manifest_contracts(
     baseline: &WorkspaceGraph,
     ws: &WorkspaceGraph,
@@ -1070,6 +1124,46 @@ pub(crate) fn manifest_contracts(
     for (name, spec) in &ws.crates {
         let old = baseline.crates.get(name);
         let path = &spec.manifest_path;
+        let (libs, search) = link_entries(Some(spec))?;
+        let (old_libs, old_search) = link_entries(old)?;
+        if old_libs != libs {
+            reject(
+                name,
+                path,
+                "link.libs",
+                format!("changed from {old_libs:?} to {libs:?}"),
+            );
+        }
+        if old_search != search {
+            reject(
+                name,
+                path,
+                "link.search",
+                format!("changed from {old_search:?} to {search:?}"),
+            );
+        }
+        if let Some(old) = old {
+            if old.kind != spec.kind {
+                reject(
+                    name,
+                    path,
+                    "kind",
+                    format!("changed from {:?} to {:?}", old.kind, spec.kind),
+                );
+            }
+            let removed: Vec<_> = TARGET_NAMES
+                .into_iter()
+                .filter(|target| old.supports_target(target) && !spec.supports_target(target))
+                .collect();
+            if !removed.is_empty() {
+                reject(
+                    name,
+                    path,
+                    "targets",
+                    format!("removed targets {removed:?}"),
+                );
+            }
+        }
         if let Some(budget) = old.and_then(|c| c.allowed_effects.as_ref()) {
             let reason = match &spec.allowed_effects {
                 None => Some(format!("removed explicit budget {budget:?}")),
@@ -1121,12 +1215,7 @@ pub(crate) fn workspace_contracts(
             }
         }
     }
-    let mut diagnostics = match scope {
-        ContractScope::Verify { .. } => {
-            manifest_contracts(&baseline.graph, &ws.graph).map_err(|error| error.to_string())?
-        }
-        ContractScope::RemovedSources => Vec::new(),
-    };
+    let mut diagnostics = Vec::new();
     for ((name, relative), [before, after]) in files {
         if matches!(scope, ContractScope::RemovedSources) && after.is_some() {
             continue;
@@ -1151,10 +1240,6 @@ pub(crate) fn workspace_contracts(
 }
 
 fn cmd_ws_verify(args: &[String]) {
-    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        ws_usage();
-        return;
-    }
     let mut proof = word_verify::ProofOptions::default();
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
@@ -1381,6 +1466,31 @@ fn cmd_ws_verify(args: &[String]) {
     let std_used = loaded.std_used;
     let parse_us = t_parse.elapsed().as_micros();
 
+    let reject_weakening = |issues: &[Diagnostic]| {
+        if !contracts.allow_weakening && !issues.is_empty() {
+            if agent_fmt {
+                println!(
+                    r#"{{"ok": false, "status": "rejected", "code": "E_SPEC_WEAKENED", "diagnostics": [{}], {}}}"#,
+                    diagnostics_json(issues.iter()).join(", "),
+                    Trust::default().report_fields(&[])
+                );
+            } else {
+                for d in issues {
+                    emit_human_diag(d);
+                }
+            }
+            process::exit(1);
+        }
+    };
+    let base = baseline.as_deref().map(|path| {
+        let base = load_or_exit(path, &target, std_dir.as_deref(), agent_fmt);
+        let issues = manifest_contracts(&base.ws.graph, &ws.graph).unwrap_or_else(|error| {
+            emit_pkg_error(&error, agent_fmt);
+            process::exit(2);
+        });
+        reject_weakening(&issues);
+        base
+    });
     require_crates(&ws, ws_dir, &target, agent_fmt);
     let selected = match select_crates_for_verify(&ws, crate_filter.as_deref(), &target) {
         Ok(list) => list,
@@ -1393,9 +1503,7 @@ fn cmd_ws_verify(args: &[String]) {
     if seed && ProofLayers::libraries(&ws, &ws.graph.root_dir).len() != ws.graph.crates.len() {
         seed_usage("--seed-std-cache requires a workspace containing only libraries under <std_root>/crates with local sources and dependencies");
     }
-    if let Some(path) = baseline.as_deref() {
-        let base = load_or_exit(path, &target, std_dir.as_deref(), agent_fmt);
-        require_crates(&base.ws, &path.display().to_string(), &target, agent_fmt);
+    if let Some(base) = base {
         let scope = ContractScope::Verify {
             selected: &selected,
             filtered: crate_filter.is_some(),
@@ -1407,32 +1515,16 @@ fn cmd_ws_verify(args: &[String]) {
                 );
                 process::exit(2);
             });
-        if !contracts.allow_weakening && !issues.is_empty() {
-            if agent_fmt {
-                println!(
-                    r#"{{"ok": false, "status": "rejected", "code": "E_SPEC_WEAKENED", "diagnostics": [{}], {}}}"#,
-                    diagnostics_json(issues.iter()).join(", "),
-                    Trust::default().report_fields(&[])
-                );
-            } else {
-                for d in &issues {
-                    emit_human_diag(d);
-                }
-            }
-            process::exit(1);
-        }
+        reject_weakening(&issues);
     }
-    let mut layers = ProofLayers::new(&ws, use_cache, std_used.as_deref());
-    dependencies::limit_seeded_dependencies(&mut ws, &selected, &mut layers);
-    let proof = dependencies::with_libraries(&ws, &selected, &target, &layers, &proof);
+    let (layers, proof) =
+        ProofLayers::prepare(&mut ws, &selected, use_cache, std_used.as_deref(), &proof);
     let scheduler = Scheduler::new(jobs).with_proof(&proof);
-    let mut summary = layers
-        .verify(&ws, &selected, &target, &scheduler)
-        .unwrap_or_else(verification_io_error);
+    let mut summary = verify_workspace_crates(&ws, &selected, &target, &scheduler, &layers);
     release_verification(&mut ws);
     let linked_sites = if summary.is_ok() {
         summary
-            .verify_binaries(&ws, &target, &scheduler, use_cache, crate_filter.as_deref())
+            .verify_binaries(&ws, &target, &scheduler, &layers, crate_filter.as_deref())
             .unwrap_or_else(|error| {
                 emit_pkg_error(&error, agent_fmt);
                 process::exit(2);
@@ -1629,6 +1721,9 @@ struct BuildArtifactTelemetry {
     sha256: String,
     dce_removed_fns: usize,
     eliminated_bounds_checks: usize,
+    functions: usize,
+    linked_functions: usize,
+    linked_cache_hits: usize,
     cache_hits: usize,
     fresh_queries: usize,
     ir: word_ir_lower::CacheStats,
@@ -2013,7 +2108,8 @@ fn cmd_ws_build(args: &[String]) {
     let mut target_summaries: BTreeMap<String, WorkspaceVerifySummary> = BTreeMap::new();
     let mut target_proofs = BTreeMap::new();
     for target in &targets {
-        let ws = &loads[target].ws;
+        let load = loads.get_mut(target).expect("loaded target");
+        let ws = &mut load.ws;
         let mut needed_set: BTreeSet<String> = BTreeSet::new();
         for (bin_crate, t) in &plan {
             if t == target {
@@ -2033,12 +2129,20 @@ fn cmd_ws_build(args: &[String]) {
             .filter(|c| needed_set.contains(*c))
             .cloned()
             .collect();
-        let layers = ProofLayers::new(ws, use_cache, loads[target].std_used.as_deref());
-        let proof = dependencies::with_libraries(ws, &ordered_needed, target, &layers, &proof);
-        let summary = layers
-            .verify(ws, &ordered_needed, target, &scheduler.with_proof(&proof))
-            .unwrap_or_else(verification_io_error);
-        target_proofs.insert(target.clone(), proof.clone());
+        let (layers, proof) = ProofLayers::prepare(
+            ws,
+            &ordered_needed,
+            use_cache,
+            load.std_used.as_deref(),
+            &proof,
+        );
+        let summary = verify_workspace_crates(
+            ws,
+            &ordered_needed,
+            target,
+            &scheduler.with_proof(&proof),
+            &layers,
+        );
         if !summary.is_ok() {
             if agent_fmt {
                 let crates_json: Vec<String> = summary
@@ -2056,7 +2160,7 @@ fn cmd_ws_build(args: &[String]) {
                     summary.total_verify_us,
                     crates_json.join(", "),
                     all_diags.join(", "),
-                    summary.rejection_fields(ws, loads[target].std_used.as_deref(), &proof),
+                    summary.rejection_fields(ws, load.std_used.as_deref(), &proof),
                 );
             } else {
                 eprintln!("WS BUILD ABORTED — VERIFICATION FAILED [{}]:", target);
@@ -2068,13 +2172,27 @@ fn cmd_ws_build(args: &[String]) {
             }
             process::exit(summary.failure_exit_code());
         }
-        release_verification(&mut loads.get_mut(target).expect("loaded target").ws);
+        release_verification(ws);
+        target_proofs.insert(target.clone(), (layers, proof));
         target_summaries.insert(target.clone(), summary);
     }
 
     // Link, DCE, codegen, write, and SHA-256 hash every `(bin_crate, target)` artifact.
     let mut artifacts: Vec<BuildArtifactTelemetry> = Vec::with_capacity(plan.len());
     let total_artifacts = plan.len();
+    let functions_total = target_summaries
+        .values()
+        .map(WorkspaceVerifySummary::total_functions)
+        .sum::<usize>();
+    let hits_total = target_summaries
+        .values()
+        .map(WorkspaceVerifySummary::total_cache_hits)
+        .sum::<usize>();
+    let mut fresh_total = target_summaries
+        .values()
+        .flat_map(|s| &s.results)
+        .map(|r| r.fresh_queries)
+        .sum::<usize>();
 
     let mut unverified: BTreeSet<String> = BTreeSet::new();
     for summary in target_summaries.values() {
@@ -2130,9 +2248,10 @@ fn cmd_ws_build(args: &[String]) {
             } else {
                 ArtifactKind::build(target, is_apple_object_target(target) && !system)
             };
-            let worker = worker.with_proof(&target_proofs[target]);
+            let (layers, proof) = &target_proofs[target];
+            let worker = worker.with_proof(proof);
             let (mut linked, link_stats) =
-                linked_target_program(ws, bin_crate, target, kind, &worker, use_cache)
+                linked_target_program(ws, bin_crate, target, kind, &worker, layers)
                     .map_err(AssemblyError::Link)?;
             let pal_fields = audit::checked_pal(ws, bin_crate, linked.program())
                 .map_err(AssemblyError::Codegen)?;
@@ -2368,27 +2487,30 @@ fn cmd_ws_build(args: &[String]) {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let (eliminated_bounds_checks, cache_hits, fresh_queries, crate_verify_us) =
+        let (eliminated_bounds_checks, functions, cache_hits, fresh_queries, crate_verify_us) =
             target_summaries
                 .get(target)
                 .map(|s| {
                     let mut b = 0usize;
+                    let mut f = 0usize;
                     let mut h = 0usize;
                     let mut v = 0u128;
                     let mut q = 0usize;
                     for r in &s.results {
                         if closure.contains(&r.crate_name) {
                             b += r.eliminated_bounds_checks;
+                            f += r.functions_verified;
                             h += r.cache_hits;
                             q += r.fresh_queries;
                             v += r.verify_us;
                         }
                     }
-                    (b, h, q, v)
+                    (b, f, h, q, v)
                 })
                 .unwrap_or_default();
 
         let (verify_us, codegen_us) = link_stats.timings(crate_verify_us, link_and_codegen_us);
+        fresh_total += link_stats.fresh_queries;
         artifacts.push(BuildArtifactTelemetry {
             pal_fields,
             size_fields,
@@ -2399,7 +2521,10 @@ fn cmd_ws_build(args: &[String]) {
             sha256,
             dce_removed_fns: link_stats.functions_removed,
             eliminated_bounds_checks,
+            functions,
             cache_hits,
+            linked_functions: link_stats.functions,
+            linked_cache_hits: link_stats.cache_hits,
             fresh_queries: fresh_queries + link_stats.fresh_queries,
             ir,
             parse_us,
@@ -2414,7 +2539,7 @@ fn cmd_ws_build(args: &[String]) {
             .iter()
             .map(|a| {
                 format!(
-                    "{{{}{}\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
+                    "{{{}{}\"crate\": {}, \"target\": {}, \"output\": {}, \"bytes\": {}, \"sha256\": {}, \"dce_removed_fns\": {}, \"eliminated_bounds_checks\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"linked_functions\": {}, \"linked_cache_hits\": {}, \"lower_hits\": {}, \"lower_runs\": {}, \"opt_hits\": {}, \"opt_runs\": {}, \"parse_us\": {}, \"verify_us\": {}, \"codegen_us\": {}}}",
                     a.pal_fields,
                     a.size_fields,
                     json_str(&a.crate_name),
@@ -2424,8 +2549,11 @@ fn cmd_ws_build(args: &[String]) {
                     json_str(&a.sha256),
                     a.dce_removed_fns,
                     a.eliminated_bounds_checks,
+                    a.functions,
                     a.cache_hits,
                     a.fresh_queries,
+                    a.linked_functions,
+                    a.linked_cache_hits,
                     a.ir.lower_hits, a.ir.lower_runs, a.ir.opt_hits, a.ir.opt_runs,
                     a.parse_us,
                     a.verify_us,
@@ -2434,7 +2562,7 @@ fn cmd_ws_build(args: &[String]) {
             })
             .collect();
         println!(
-            "{{{}{}\"ok\": true, \"status\": \"built\", \"diagnostics\": [], \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"artifacts\": [{}], {}}}",
+            "{{{}{}\"ok\": true, \"status\": \"built\", \"diagnostics\": [], \"release\": {}, \"parse_us\": {}, \"total_us\": {}, \"functions\": {functions_total}, \"cache_hits\": {hits_total}, \"fresh_queries\": {fresh_total}, \"artifacts\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
             std_root_field(std_used.as_deref()),
             release,
@@ -3213,7 +3341,7 @@ fn cmd_ws_audit(args: &[String]) {
         )
     };
     let cache = ProofLayers::new(&ws, true, std_used.as_deref());
-    let report = match audit::report(&ws, &budgets, &cache) {
+    let (report, cache_hits) = match audit::report(&ws, &budgets, &cache) {
         Ok(report) => report,
         Err(e) => {
             let diagnostic = pipeline::mono_diagnostic(
@@ -3225,7 +3353,7 @@ fn cmd_ws_audit(args: &[String]) {
             );
             if agent_fmt {
                 println!(
-                    r#"{{"command": "ws audit", "ok": false, "diagnostics": [{}], {}}}"#,
+                    r#"{{"command": "ws audit", "ok": false, "cache_hits": 0, "fresh_queries": 0, "diagnostics": [{}], {}}}"#,
                     crate::json::diag_to_json(&diagnostic),
                     trust().report_fields(&[]),
                 );
@@ -3327,7 +3455,7 @@ fn cmd_ws_audit(args: &[String]) {
         let all_viols: Vec<String> = report.violations.iter().map(violation).collect();
 
         println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], \"diagnostics\": [{}], {}}}",
+            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"cache_hits\": {cache_hits}, \"fresh_queries\": 0, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], \"diagnostics\": [{}], {}}}",
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
@@ -3444,10 +3572,6 @@ fn cmd_ws_audit(args: &[String]) {
 const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--allow-contract-weakening] [--allow-safe-effects] [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
 
 fn cmd_ws_parallel_merge(args: &[String]) {
-    if matches!(args, [arg] if arg == "--help" || arg == "-h") {
-        ws_usage();
-        return;
-    }
     let mut contracts = ContractPolicy::default();
     let mut targets = None;
     let mut use_cache = true;

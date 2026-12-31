@@ -6,7 +6,7 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use word_ast::{FnDecl, NodeKey};
 use word_hash::{
-    proof_name, proof_summary, record, target_data_model, DependencyKind, DomainHasher, ProofBody,
+    proof_name, record, target_data_model, DependencyKind, DomainHasher, ProofBody, ProofTypes,
     DOMAIN_PROOF, SCHEMA_VERSION,
 };
 use word_hir::{DefId, HirCallTarget, HirExprKind};
@@ -40,6 +40,7 @@ enum Projection {
 struct Member<'a> {
     unit: UnitId,
     name: String,
+    identity: String,
     body: String,
     interface: String,
     kind: &'static str,
@@ -59,7 +60,7 @@ fn node(h: &mut DomainHasher, node: &NodeKey) {
     }
 }
 
-fn exits(h: &mut DomainHasher, f: &FnDecl, plans: &word_own::BodyPlan) {
+fn exits(h: &mut DomainHasher, f: &FnDecl, plans: &word_own::BodyPlan, aliases: &ProofTypes) {
     h.write_tag("ExitPlan");
     h.write_u64(plans.len() as u64);
     for plan in plans.values() {
@@ -74,7 +75,7 @@ fn exits(h: &mut DomainHasher, f: &FnDecl, plans: &word_own::BodyPlan) {
         h.write_u64(plan.cleanup_lifo.len() as u64);
         for action in &plan.cleanup_lifo {
             node(h, &action.binding);
-            h.write_str(&action.type_key);
+            h.write_str(aliases.ty(&action.type_key));
         }
         h.write_u64(plan.writebacks.len() as u64);
         for name in &plan.writebacks {
@@ -255,13 +256,45 @@ impl Frozen<'_> {
         env.finish_hex()
     }
 
-    fn summary(&self, key: &str, spec_calls: &BTreeSet<String>, forwarded: Option<&str>) -> String {
+    pub(crate) fn declaration_key(&self, filter: &str, modular: bool) -> (String, String) {
+        let context = self.program_index.declaration_context();
+        let mut h = DomainHasher::new("WORD_DECLARATION_PROOFS_1");
+        h.write_str(&self.environment(&self.options));
+        h.write_str(filter);
+        h.write_bool(modular);
+        h.write_str(&context);
+        h.write_str(&cap_policy_hash(self.cap_policy.allowed_effects.as_ref()));
+        for policies in [
+            &self.cap_policy.crate_budgets,
+            &self.cap_policy.sealed,
+            &self.cap_policy.model_sources,
+        ] {
+            h.write_u64(policies.len() as u64);
+            for (name, budget) in policies {
+                h.write_str(name);
+                h.write_str(&cap_policy_hash(Some(budget)));
+            }
+        }
+        for (owner, abi) in &self.dep_abi_hashes {
+            h.write_str(owner);
+            h.write_str(abi);
+        }
+        (h.finish_hex(), context)
+    }
+
+    fn summary(
+        &self,
+        key: &str,
+        spec_calls: &BTreeSet<String>,
+        forwarded: Option<&str>,
+        aliases: &ProofTypes,
+    ) -> String {
         let mut h = DomainHasher::new("WORD_SUMMARY_3");
-        h.write_str(&proof_name(key));
+        h.write_str(&aliases.function(key));
         let summary = self.view.program.summaries.by_key.get(key);
         h.write_bool(summary.is_some());
         if let Some(summary) = summary {
-            h.write_bytes(&proof_summary(summary));
+            h.write_bytes(&aliases.summary(summary));
         }
         if let Some(facts) = self.capture_lengths.get(key) {
             facts.hash(&mut h);
@@ -306,7 +339,12 @@ impl Frozen<'_> {
             {
                 continue;
             }
-            let body = ProofBody::new(f, f.mono_origin.as_deref(), &self.view.program.defs);
+            let body = ProofBody::with_types(
+                f,
+                f.mono_origin.as_deref(),
+                &self.view.program.defs,
+                aliases,
+            );
             let inputs = self.program_index.proof_inputs(body, &BTreeSet::new());
             h.write_tag("InlineDefinition");
             h.write_str(&inputs.body);
@@ -359,7 +397,9 @@ impl Frozen<'_> {
                 optional(&mut h, source.via_type.as_ref());
                 optional(
                     &mut h,
-                    via.as_ref().map(|s| proof_name(s).into_owned()).as_ref(),
+                    via.as_ref()
+                        .map(|s| aliases.function(s).into_owned())
+                        .as_ref(),
                 );
             }
         }
@@ -369,7 +409,7 @@ impl Frozen<'_> {
                 .generics
                 .instances
                 .get(key)
-                .map(|s| proof_name(s).into_owned())
+                .map(|s| aliases.function(s).into_owned())
                 .as_ref(),
         );
         optional(&mut h, self.items.generics.drop_types.get(key));
@@ -397,7 +437,10 @@ impl Frozen<'_> {
             ),
             UnitId::Drop { .. } => ("drop", f.mono_origin.as_deref()),
         };
-        let mut input = ProofBody::new(f, origin, &self.view.program.defs);
+        let aliases = self
+            .program_index
+            .proof_types(&self.view.program, &self.drop_info, f);
+        let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
         let typed = self.typed_body(unit, &mut input).is_some();
         let mut edges = self
             .call_graph
@@ -483,14 +526,17 @@ impl Frozen<'_> {
         let mut body = DomainHasher::new("WORD_HIR_3");
         body.write_str(&inputs.body);
         if let Some(own) = self.items.own.get(&name) {
-            exits(&mut body, f, &own.exits);
+            exits(&mut body, f, &own.exits, &aliases);
         }
         let forwarded = crate::summary::forwarded_callback(f);
         let mut leaf = |key: &str| {
+            if !aliases.is_empty() {
+                return self.summary(key, &reads.spec_calls, forwarded, &aliases);
+            }
             reads
                 .summaries
                 .entry((key.to_owned(), forwarded.map(str::to_owned)))
-                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded))
+                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded, &aliases))
                 .clone()
         };
         let interface = record::digest(
@@ -506,6 +552,11 @@ impl Frozen<'_> {
         }
         Member {
             unit,
+            identity: if aliases.is_empty() {
+                name.clone()
+            } else {
+                aliases.function(&name).into_owned()
+            },
             name,
             body: body.finish_hex(),
             interface,
@@ -575,7 +626,7 @@ impl ProofGroup<'_> {
             {
                 proof_name(&m.name)
             } else {
-                m.name.as_str().into()
+                m.identity.as_str().into()
             };
             group.write_str(&identity);
             group.write_str(&m.body);

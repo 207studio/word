@@ -262,16 +262,19 @@ fn check_std_input(
         .with_crate(dep)
         .into());
     }
-    let mut cache = crate::ws::ProofLayers::new(&ws, req.use_cache, std_used.as_deref());
-    dependencies::limit_seeded_dependencies(&mut ws, &closure, &mut cache);
-    let proof = dependencies::with_libraries(&ws, &closure, req.target, &cache, &req.proof);
+    let (cache, proof) = crate::ws::ProofLayers::prepare(
+        &mut ws,
+        &closure,
+        req.use_cache,
+        std_used.as_deref(),
+        &req.proof,
+    );
     let scheduler = Scheduler::new(req.jobs).with_proof(&proof);
     let artifact = match req.artifact {
         pipeline::ArtifactKind::CheckOnly => pipeline::ArtifactKind::build(req.target, false),
         kind => kind,
     };
-    let linked =
-        linked_target_program(&ws, "root", req.target, artifact, &scheduler, req.use_cache);
+    let linked = linked_target_program(&ws, "root", req.target, artifact, &scheduler, &cache);
     let cached = cache
         .dir
         .as_deref()
@@ -343,20 +346,25 @@ fn check_std_input(
         ));
     }
     crate::ws::release_verification(&mut ws);
-    let (mut unit, stats) = linked.map_err(|error| match error {
+    let failure = |error| match error {
         LinkError::Pkg(e) => e.into(),
         LinkError::Rejected(diagnostics) => rejected(diagnostics),
-    })?;
+    };
+    let (mut unit, stats) = linked.map_err(failure)?;
     for r in &results {
         unit.roots
             .record_crate(&ws.crates[&r.crate_name].resolved_program, r);
     }
-    let verify_us = t_ver.elapsed().as_micros();
     let mut report = Stats {
         fresh_queries: stats.fresh_queries,
         hir_fallbacks: unit.hir_fallbacks(),
         ..Stats::default()
     };
+    #[cfg(unix)]
+    if req.artifact == pipeline::ArtifactKind::CheckOnly {
+        report.fresh_queries +=
+            crate::test::verify_roots(&ws, "root", &scheduler, &cache).map_err(failure)?;
+    }
     for r in &results {
         report.total_functions += r.functions_verified;
         report.cached_hits += r.cache_hits;
@@ -365,6 +373,7 @@ fn check_std_input(
         report.eliminated_bounds_checks += r.eliminated_bounds_checks;
         report.eliminated_div_checks += r.eliminated_div_checks;
     }
+    let verify_us = t_ver.elapsed().as_micros();
     let trust = trust.for_unit(&unit);
     Ok(Checked {
         trust,

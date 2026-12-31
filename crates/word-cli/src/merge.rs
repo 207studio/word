@@ -557,6 +557,8 @@ pub(crate) struct MergeOptions<'a> {
 
 #[derive(Default)]
 struct WorkspaceChanges {
+    cache_hits: usize,
+    fresh_queries: usize,
     sources: BTreeMap<PathBuf, [Option<String>; 3]>,
     manifests: BTreeMap<PathBuf, Vec<&'static str>>,
     contracts: ContractChanges,
@@ -931,7 +933,7 @@ pub fn run_ws_parallel_merge(
         );
         if agent_fmt {
             println!(
-                "{{\"ok\": false, \"status\": \"conflict\", {}, {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                "{{\"ok\": false, \"status\": \"conflict\", \"cache_hits\": 0, \"fresh_queries\": 0, {}, {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
                 Trust::default().report_fields(&[]),
                 changes.contracts.fields(true),
                 json_str(&msg),
@@ -958,17 +960,19 @@ pub fn run_ws_parallel_merge(
         &mut changes,
     ) {
         Ok(proof) => proof,
-        Err(error) => process::exit(error.emit(out_dir, agent_fmt, &changes.contracts)),
+        Err(error) => process::exit(error.emit(out_dir, agent_fmt, &changes)),
     };
     let elapsed_us = t0.elapsed().as_micros();
     let contract_fields = changes.contracts.fields(agent_fmt);
     if agent_fmt {
         println!(
-            "{{\"ok\": true, \"status\": \"merged_and_proven\", {contract_fields}, \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
+            "{{\"ok\": true, \"status\": \"merged_and_proven\", {contract_fields}, \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
             crates_verified,
             total_fns,
+            changes.cache_hits,
+            changes.fresh_queries,
             json_str_array(skipped_targets.iter().copied()),
             json_str_array(a_changed_files.iter().map(String::as_str)),
             json_str_array(b_changed_files.iter().map(String::as_str)),
@@ -1016,7 +1020,7 @@ enum MergeFailure {
 }
 
 impl MergeFailure {
-    fn emit(self, out_dir: &Path, agent_fmt: bool, contracts: &ContractChanges) -> i32 {
+    fn emit(self, out_dir: &Path, agent_fmt: bool, changes: &WorkspaceChanges) -> i32 {
         let out = out_dir.display().to_string();
         match self {
             Self::Io(message) => {
@@ -1049,11 +1053,13 @@ impl MergeFailure {
                 } else {
                     ""
                 };
-                let fields = contracts.fields(agent_fmt);
+                let fields = changes.contracts.fields(agent_fmt);
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
-                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
+                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, "cache_hits": {}, "fresh_queries": {}, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
+                        changes.cache_hits,
+                        changes.fresh_queries,
                         Trust::default().report_fields(&[]),
                         json_str(&out),
                         diags.join(", "),
@@ -1259,6 +1265,8 @@ fn verify_and_publish(
         for r in summary.results {
             verified_crates.insert(r.crate_name);
             total_fns += r.functions_verified;
+            changes.cache_hits += r.cache_hits;
+            changes.fresh_queries += r.fresh_queries;
             all_diagnostics.extend(r.diagnostics);
         }
     }

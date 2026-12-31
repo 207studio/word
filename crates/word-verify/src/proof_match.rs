@@ -45,6 +45,15 @@ fn tuple_arm(arm: &HirMatchArm) -> bool {
     if prefix.is_empty() {
         return true;
     }
+    if let (Some((name, id, ty)), [alias]) = (&arm.binding, prefix) {
+        if name.starts_with("__pattern_payload_")
+            && matches!(&alias.kind,
+            S::Let {value,refinement:None,ownership:word_ast::Ownership::Copy|word_ast::Ownership::View,..}
+            if &value.ty==ty && matches!(value.kind,E::Var{res:word_hir::HirVarRef::Local(local),..} if local==*id))
+        {
+            return true;
+        }
+    }
     let Some((name, id, HirTy::Struct(..))) = &arm.binding else {
         return false;
     };
@@ -147,6 +156,19 @@ pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError)
     let Some(owner) = hir.fn_by_name(&error.owner_crate, &error.function) else {
         return false;
     };
+    if owner.is_ghost
+        && error.code == "E_PROOF_TYPE"
+        && error.message == "a proof match requires an enum"
+        && owner.body.iter().any(|stmt| match &stmt.kind {
+            S::Match { scrutinee, arms }
+            | S::LetMatch {
+                scrutinee, arms, ..
+            } => scrutinee.span == error.span && scalar_patterns(&scrutinee.ty, arms, hir),
+            _ => false,
+        })
+    {
+        return true;
+    }
     let mut valid = false;
     owner.visit_proof_expressions(|expr| match &expr.kind {
         E::If { .. }
