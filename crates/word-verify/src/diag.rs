@@ -48,6 +48,13 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub fn effect(&self) -> Option<&str> {
+        if self.code != "E_CAP_BUDGET_EXCEEDED" {
+            return None;
+        }
+        self.missing.as_deref()
+    }
+
     pub fn classification(&self) -> &'static str {
         use DiagCause::*;
         match (self.cause, self.code) {
@@ -143,11 +150,15 @@ impl Diagnostic {
             None => "null".to_string(),
         };
         let message = json_escape(&self.message);
+        let effect = self
+            .effect()
+            .map(|v| format!(r#""effect": "{}", "#, json_escape(v)))
+            .unwrap_or_default();
         format!(
             concat!(
                 r#"{{"schema": "word.diagnostic.v3", "code": "{}", "cause": "{}", "classification": "{}", "#,
                 r#""crate": "{}", "file": "{}", "fn": "{}", "line": {}, "col": {}, "#,
-                r#""message": "{}", "msg": "{}", "violated": {}, "counterexample": {}, "#,
+                r#"{}"message": "{}", "msg": "{}", "violated": {}, "counterexample": {}, "#,
                 r#""known": [{}], "missing": {}, "repair_hint": "{}", "fix_hint": {}, "#,
                 r#""trust_assumptions": [], "edits": {}}}"#,
             ),
@@ -159,6 +170,7 @@ impl Diagnostic {
             json_escape(&self.function),
             self.line,
             self.col,
+            effect,
             message,
             message,
             vc,

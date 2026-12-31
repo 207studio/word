@@ -200,6 +200,7 @@ fn overlap_uses_hir_array_lengths() {
         iface_args: vec![],
         target_ty,
         target_base: "Array".into(),
+        target_move_only: false,
         method_fns: vec![],
         span: SPAN,
     };

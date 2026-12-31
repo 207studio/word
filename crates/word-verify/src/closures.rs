@@ -682,7 +682,13 @@ impl Check<'_, '_> {
             .callback
             .as_mut()
             .ok_or_else(|| escape(arg.span))?;
-        contracts::compatible(&cb.sig, expected, cb.parameter.is_none(), arg.span)?;
+        contracts::compatible(
+            &cb.sig,
+            expected,
+            cb.parameter.is_none(),
+            self.defer_to_mono,
+            arg.span,
+        )?;
         if self.defer_to_mono
             && cb
                 .planned_effects

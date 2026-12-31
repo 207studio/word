@@ -56,6 +56,7 @@ pub(super) fn compatible(
     actual: &CallableBound,
     expected: &CallableBound,
     concrete: bool,
+    defer_to_mono: bool,
     span: Span,
 ) -> Result<(), String> {
     if actual.inputs.len() != expected.inputs.len() {
@@ -70,6 +71,9 @@ pub(super) fn compatible(
                 span,
                 "E_CLOSURE_MODE: incompatible parameter ownership",
             ));
+        }
+        if concrete && defer_to_mono {
+            continue;
         }
         let given = interval(&a.ty, a.refinement, span)?;
         let required = interval(&a.ty, e.refinement, span)?;

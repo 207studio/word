@@ -173,6 +173,7 @@ fn instantiation(
             iface_args,
             target_base: target_ty.display(),
             target_ty,
+            target_move_only: false,
             method_fns,
             span: template.span,
         });
@@ -380,7 +381,7 @@ pub fn report(
     ws: &ResolvedWorkspace,
     budgets: &BTreeMap<String, BTreeSet<String>>,
     cache: &crate::ws::ProofLayers,
-) -> Result<(EffectAuditReport, usize), String> {
+) -> Result<(EffectAuditReport, usize, usize), String> {
     let mut declared = declarations(ws, &ws.graph.topo_order);
     for function in &mut declared.functions {
         if ws
@@ -399,7 +400,7 @@ pub fn report(
         }
     }
     let policy = workspace_policy(ws, budgets.clone());
-    let (covered, cache_hits) = crate::single::dependencies::audited_templates(ws, cache);
+    let (covered, cached) = crate::single::dependencies::audited_templates(ws, cache);
     let proof = crate::single::dependencies::with_libraries(
         ws,
         &ws.graph.topo_order,
@@ -441,5 +442,17 @@ pub fn report(
             true
         });
     }
-    Ok((report, cache_hits))
+    let hits = cached.values().sum::<usize>();
+    let functions = hits
+        + program
+            .functions
+            .iter()
+            .filter(|f| !cached.contains_key(&f.crate_name))
+            .count()
+        + program
+            .drops
+            .iter()
+            .filter(|d| !cached.contains_key(&d.crate_name))
+            .count();
+    Ok((report, functions, hits))
 }

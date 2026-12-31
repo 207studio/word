@@ -838,6 +838,7 @@ pub struct IfaceImplDecl {
     pub iface_args: Vec<Type>,
     pub target_ty: Type,
     pub target_base: String,
+    pub target_move_only: bool,
     pub method_fns: Vec<(String, String)>,
     pub span: Span,
 }

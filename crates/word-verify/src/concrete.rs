@@ -28,23 +28,40 @@ pub(crate) fn eval(e: &Expr, vars: &Model) -> Option<i128> {
     eval_with(e, vars, &BTreeMap::new(), &|_| false, &mut |_, _, _| None)
 }
 
-pub(crate) fn replays_return(f: &FnDecl, model: &Model) -> bool {
+pub(crate) fn return_value(f: &FnDecl, model: &Model) -> Option<i128> {
     let [Stmt {
         kind: StmtKind::Return(value),
         ..
     }] = f.body.as_slice()
     else {
-        return false;
+        return None;
     };
-    let Some(&expected) = model.get("ret") else {
-        return false;
-    };
-    if f.params.iter().any(|p| p.ownership == Ownership::Inout) || !fits(expected, &f.ret_ty) {
-        return false;
+    if f.params.iter().any(|p| p.ownership == Ownership::Inout) {
+        return None;
     }
     let mut inputs = model.clone();
     inputs.remove("ret");
-    eval(value, &inputs) == Some(expected)
+    eval(value, &inputs).filter(|v| fits(*v, &f.ret_ty))
+}
+
+pub(crate) fn violates_return_bound(f: &FnDecl, required: &Expr, model: &Model) -> bool {
+    fn bound(expr: &Expr) -> Option<BinOp> {
+        let ExprKind::BinOp(op, left, right) = &expr.kind else {
+            return None;
+        };
+        if !matches!(&left.kind, ExprKind::Var(name) if name == "ret") {
+            return None;
+        }
+        right.pattern_integer()?;
+        matches!(op, BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt).then_some(*op)
+    }
+    bound(required).is_some_and(|op| {
+        f.ret_ty.is_integer()
+            && eval(required, model) == Some(0)
+            && f.ensures
+                .iter()
+                .any(|e| bound(e) == Some(op) && eval(e, model) == Some(1))
+    })
 }
 
 fn replay_type(e: &Expr, types: &BTreeMap<String, Type>) -> Option<Type> {
@@ -177,9 +194,17 @@ struct Replay<'a> {
     owner: &'a str,
 }
 
-fn index_witness(index: &Expr, value: i128, vars: &Model) -> Model {
-    match &index.kind {
-        ExprKind::Var(key) => Model::from([(key.clone(), value)]),
+pub(crate) fn array_bounds(index: i128, len: usize) -> Model {
+    Model::from([
+        (stringify!(index).into(), index),
+        (stringify!(len).into(), len as i128),
+    ])
+}
+
+fn index_witness(expr: &Expr, index: i128, len: usize, vars: &Model) -> Model {
+    match &expr.kind {
+        ExprKind::Var(key) => Model::from([(key.clone(), index)]),
+        _ if expr.pattern_integer().is_some() => array_bounds(index, len),
         _ => vars.clone(),
     }
 }
@@ -253,7 +278,7 @@ impl Replay<'_> {
                     let ExprKind::Index(_, idx) = &at.kind else {
                         return None;
                     };
-                    self.failed_access = Some(index_witness(idx, index, &self.vars));
+                    self.failed_access = Some(index_witness(idx, index, seq.len(), &self.vars));
                 }
                 value.copied()
             },
@@ -388,9 +413,10 @@ impl Replay<'_> {
                     let at = self.value(index)?;
                     let rhs = self.value(value)?;
                     let seq = self.sequences.get_mut(array)?;
+                    let len = seq.len();
                     let Some(slot) = usize::try_from(at).ok().and_then(|i| seq.get_mut(i)) else {
                         if stmt.span == *self.target {
-                            self.failed_access = Some(index_witness(index, at, &self.vars));
+                            self.failed_access = Some(index_witness(index, at, len, &self.vars));
                         }
                         return None;
                     };
@@ -528,6 +554,12 @@ pub(crate) fn check_call(
         WitnessBinding::Precondition(call, _) | WitnessBinding::Arguments(call) => {
             let mut args = Model::new();
             for (p, e) in call.sig.params.iter().zip(call.cx.args) {
+                if let (Type::Slice(elem), ExprKind::Str(text)) = (&p.ty, &e.kind) {
+                    if **elem == Type::U8 {
+                        args.insert(format!("{}.len", p.name), text.len() as i128);
+                        continue;
+                    }
+                }
                 args.insert(p.name.clone(), run.value(e)?);
             }
             let failed = if let WitnessBinding::Precondition(_, req) = binding {

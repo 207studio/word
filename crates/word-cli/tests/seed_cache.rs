@@ -308,14 +308,17 @@ fn seeded_generic_instances_and_linked_proofs_stay_scoped_to_the_library() {
     case.run("user", SEED, &[], 0);
     let before = case.seed();
     let cold = case.run("cold", VERIFY, &[], 0);
-    hits(&cold, 4);
+    hits(&cold, 5);
     assert!(
-        cold.contains("\"functions\": 5,") && cold.contains("\"fresh_queries\": 0,"),
+        cold.contains("\"functions\": 6,") && cold.contains("\"fresh_queries\": 0,"),
         "{cold}"
     );
     let forced = case.run("forced", VERIFY, &["--no-cache"], 0);
     hits(&forced, 0);
-    assert!(forced.contains("\"fresh_queries\": 2,"), "{forced}");
+    assert!(
+        forced.contains("\"functions\": 6,") && forced.contains("\"fresh_queries\": 2,"),
+        "{forced}"
+    );
     case.library("std-right", "", &source.replace("ret 7;", "ret 8;"));
     assert!(case.run("cold", VERIFY, &[], 1).contains("E_POSTCOND_FAIL"));
     assert_eq!(case.seed(), before);

@@ -59,10 +59,11 @@ pub(crate) fn contract_hash_with_origin(f: &FnDecl, mono_origin: Option<&str>) -
 }
 
 pub(crate) fn proof_contract(f: &FnDecl, origin: Option<&str>, refs: &mut SymbolRefs) -> String {
+    let aliases = refs.aliases.clone();
     hash_contract(
         f,
-        &refs.aliases.function(&f.name),
-        origin.map(crate::proof_name).as_deref(),
+        &aliases.function(&f.name),
+        origin.map(|s| crate::proof_name(aliases.ty(s))).as_deref(),
         refs,
     )
 }
@@ -87,7 +88,7 @@ fn hash_contract(
     hash_strs(&mut h, &f.type_params);
     hash_type_bounds(&mut h, &f.type_bounds);
     hash_opt_str(&mut h, mono_origin);
-    hash_opt_str(&mut h, f.method_of.as_deref());
+    hash_opt_str(&mut h, f.method_of.as_deref().map(|s| refs.aliases.ty(s)));
     hash_opt_str(&mut h, f.method_name.as_deref());
     h.write_bool(f.is_extern_c);
 

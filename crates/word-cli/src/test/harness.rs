@@ -22,23 +22,12 @@ use super::{Captured, Options, Outcome, Report};
 
 pub const DISPATCH: &str = "__word_test_dispatch";
 const TEST_INDEX: &str = "WORD_TEST_INDEX";
+const SELECTOR: &str = "WORD_TEST_SELECTOR";
 const STREAM_LIMIT: usize = 1 << 20;
 const REPORT_LIMIT: usize = 32 << 20;
 const DISPATCH_BODY: &str = r#"
 pub fn dispatch(view index: Slice<u8>) -> i64 {
-    let n = slice.len(index);
-    if n > 18 { ret 2; }
-    let i = 0;
-    let selector = 0;
-    while i < n
-        inv i >= 0 && i <= n && n == slice.len(index)
-        dec n - i
-    {
-        let digit = slice.load_u8(index, i) as i64;
-        if digit < 48 || digit > 57 { ret 2; }
-        selector = wrapping_add(wrapping_mul(selector, 10), digit - 48);
-        i = i + 1;
-    }
+    let selector = slice.len(index);
     let status = 2;
     if status < 0 || status > 255 { ret 1; }
     ret status;
@@ -123,6 +112,11 @@ impl Suite {
         Ok(Some(Self { dispatch, cases }))
     }
 
+    pub fn attach(&self, program: &mut Program) {
+        program.functions.push(self.dispatch.clone());
+        word_pkg::eliminate_dead_code(program, &[DISPATCH]);
+    }
+
     pub fn run(
         self,
         unit: &CheckedUnit,
@@ -204,7 +198,7 @@ fn build_suite(mut module: IrModule, target: &str, temp: &TempDir) -> Result<Pat
     let size = ValueId(key.0 + 1);
     entry.value_types.extend([IrType::Ptr, IrType::I64]);
     let str_id = StrId(module.strings.len() as u32);
-    module.strings.push(TEST_INDEX.into());
+    module.strings.push(SELECTOR.into());
     module.used_intrinsics.insert(IntrinsicKind::OsEnv);
     entry.blocks[0].insts.splice(
         ..0,
@@ -212,7 +206,7 @@ fn build_suite(mut module: IrModule, target: &str, temp: &TempDir) -> Result<Pat
             Inst::StrPtr { dst: key, str_id },
             Inst::ConstInt {
                 dst: size,
-                val: TEST_INDEX.len() as i64,
+                val: SELECTOR.len() as i64,
                 ty: IrType::I64,
             },
             Inst::Intrinsic {
@@ -342,6 +336,7 @@ fn capture(
     let (mut err, stderr) = Capture::open()?;
     let mut child = Command::new(exe)
         .env(TEST_INDEX, index.to_string())
+        .env(SELECTOR, "x".repeat(index))
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(stdout)

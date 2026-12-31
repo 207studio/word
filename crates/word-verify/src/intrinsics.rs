@@ -10,6 +10,28 @@ use crate::{UnitCx, MAX_SLICE_LEN};
 const LINUX: [&str; 3] = ["linux-x64", "linux-arm64", "android-arm64"];
 const APPLE: [&str; 2] = ["macos-arm64", "ios-arm64"];
 
+pub(crate) fn layout_value(layouts: &crate::TypeLayouts, callee: &str, ty: &Type) -> Option<i128> {
+    if ty.contains_generic() {
+        return None;
+    }
+    match callee {
+        "mem.size_of" => layouts.size_of_type(ty).ok().map(i128::from),
+        "mem.align_of" => {
+            let mut element = ty;
+            while let Type::Array(inner, _) = element {
+                element = inner;
+            }
+            Some(i128::from(match element {
+                Type::Struct(name) => layouts.structs.get(name)?.align,
+                Type::Enum(name) => layouts.enums.get(name).map_or(8, |layout| layout.align),
+                Type::Slice(_) => 8,
+                _ => layouts.type_size(element).ok()?,
+            }))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn target_supports(callee: &str, target: &str) -> bool {
     let linux = LINUX.contains(&target);
     let apple = APPLE.contains(&target);

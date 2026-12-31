@@ -2,6 +2,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn verify(source: &str, status: i32) -> String {
+    invoke(&["verify"], source, status)
+}
+
+fn invoke(args: &[&str], source: &str, status: i32) -> String {
     let file = std::env::temp_dir().join(format!(
         "bounds_{}_{}.word",
         std::process::id(),
@@ -9,7 +13,7 @@ fn verify(source: &str, status: i32) -> String {
     ));
     std::fs::write(&file, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_wordc"))
-        .arg("verify")
+        .args(args)
         .arg(&file)
         .args(["--no-cache", "--target=macos-arm64", "--std"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std/word-std"))
@@ -80,14 +84,50 @@ fn main() -> i64 eff { mem } {
 #[test]
 fn map_value_copy_is_required_only_for_read_by_value() {
     let source = r#"use std_collections::*;
+struct Owned { n: i64 }
+drop Owned(self) {}
 fn main() -> i64 eff { mem } {
-    let m: HashMap<i64, Vec<i64>> = map_new();
-    m.insert_i64(1, vec_new::<i64>());
+    let m: HashMap<i64, Owned> = map_new();
+    m.insert_i64(1, Owned { n: 3 });
     let value = m.get_i64(1);
     ret 0;
 }"#;
-    rejects(source, 5, &["Clone", "Vec"]);
+    rejects(source, 7, &["Clone", "Owned"]);
     verify(&source.replace("get_i64", "remove_i64"), 0);
+}
+
+#[test]
+fn map_reads_clone_vectors_and_copy_user_values() {
+    let source = r#"use std_core::*;
+use std_collections::*;
+struct Pair { a: i64, b: i64 }
+fn main() -> i64 eff { mem } {
+    let xs: Vec<i64> = vec_new();
+    xs.push(7);
+    let ints: HashMap<i64, Vec<i64>> = map_new();
+    ints.insert_i64(1, xs.clone());
+    if let .Some(first) = ints.get_i64(1) {
+        if first.len() != 1 { ret 1; }
+        if first.get(0) != 7 { ret 2; }
+    } else { ret 3; }
+    let groups: HashMap<String, Vec<i64>> = map_new();
+    groups.insert(string_new(), xs);
+    if let .Some(group) = groups.get_str("") {
+        if group.len() != 1 { ret 4; }
+        group.set(0, 99);
+    } else { ret 5; }
+    if let .Some(group) = groups.get_str("") {
+        if group.len() != 1 { ret 6; }
+        if group.get(0) != 7 { ret 7; }
+    } else { ret 8; }
+    let pairs: HashMap<String, Pair> = map_new();
+    pairs.insert(string_new(), Pair { a: 1, b: 2 });
+    if let .Some(pair) = pairs.get_str("") {
+        if pair.a != 1 || pair.b != 2 { ret 9; }
+    } else { ret 10; }
+    ret 0;
+}"#;
+    invoke(&["run", "--interp"], source, 0);
 }
 
 #[test]

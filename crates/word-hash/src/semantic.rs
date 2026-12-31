@@ -78,6 +78,7 @@ pub struct ProofBody<'a> {
     locals: HashMap<LocalId, usize>,
     body: DomainHasher,
     refs: SymbolRefs,
+    signature_types: BTreeSet<String>,
     contract: String,
     complete: bool,
 }
@@ -90,6 +91,7 @@ pub struct ProofInputs {
     pub calls: BTreeSet<String>,
     pub owners: BTreeSet<String>,
     pub complete: bool,
+    pub resolved: bool,
 }
 
 impl ProofInputs {
@@ -118,8 +120,7 @@ impl<'a> ProofBody<'a> {
             aliases: aliases.clone(),
             ..Default::default()
         };
-        let closure = is_closure_body_name(&f.name);
-        if !closure {
+        if !is_closure_body_name(&f.name) || !aliases.is_empty() {
             refs.names = Some(ProofNames(HashMap::new(), aliases.clone()));
         }
         collect_fn_sig_refs(f, &mut refs);
@@ -127,13 +128,21 @@ impl<'a> ProofBody<'a> {
         if let Some(owner) = &f.method_of {
             refs.types.insert(owner.clone());
         }
+        let signature_types = refs
+            .types
+            .iter()
+            .map(|name| crate::index::last_segment(name).to_owned())
+            .collect();
         let contract = proof_contract(f, origin, &mut refs);
         let mut body = DomainHasher::new("WORD_HIR_3").with_types(aliases);
         body.write_tag("InstanceKey");
         body.write_str(&f.crate_name);
         body.write_str(&aliases.function(&f.name));
-        hash_opt_str(&mut body, f.method_of.as_deref());
-        hash_opt_str(&mut body, origin.map(proof_name).as_deref());
+        hash_opt_str(&mut body, f.method_of.as_deref().map(|s| aliases.ty(s)));
+        hash_opt_str(
+            &mut body,
+            origin.map(|s| proof_name(aliases.ty(s))).as_deref(),
+        );
         body.write_str(&contract);
         body.write_str(&fn_body_hash(f, &mut refs));
         Self {
@@ -141,6 +150,7 @@ impl<'a> ProofBody<'a> {
             locals: HashMap::new(),
             body,
             refs,
+            signature_types,
             contract,
             complete: true,
         }
@@ -286,6 +296,14 @@ impl<'a> ProofBody<'a> {
 
 impl ProgramIndex<'_> {
     pub fn proof_inputs(&self, mut unit: ProofBody<'_>, edges: &BTreeSet<String>) -> ProofInputs {
+        for imp in &self.iface_impls {
+            if unit
+                .signature_types
+                .contains(crate::index::last_segment(&imp.target_base))
+            {
+                unit.refs.ifaces.insert(imp.iface_name.clone());
+            }
+        }
         unit.refs.callees.extend(edges.iter().cloned());
         if let Some(names) = &mut unit.refs.names {
             for key in edges {
@@ -296,13 +314,19 @@ impl ProgramIndex<'_> {
             DomainHasher::new("WORD_DEPENDENCIES_3").with_types(&unit.refs.aliases);
         self.expand_and_hash(&mut dependencies, &mut unit.refs, Closure::Verified);
         let mut calls = edges.clone();
+        let mut complete = unit.complete;
         for callee in &unit.refs.callees {
             if let Some(matches) = self.fn_by_name.get(callee) {
-                calls.extend(
-                    matches
-                        .iter()
-                        .map(|(f, _)| canonical_key(&f.crate_name, &f.name)),
-                );
+                for (f, _) in matches {
+                    if !f.crate_name.is_empty()
+                        && f.body.is_empty()
+                        && !f.is_extern_c
+                        && f.ret_ty != word_ast::Type::Unit
+                    {
+                        complete = false;
+                    }
+                    calls.insert(canonical_key(&f.crate_name, &f.name));
+                }
             }
         }
         ProofInputs {
@@ -312,7 +336,8 @@ impl ProgramIndex<'_> {
             dependencies: dependencies.finish_hex(),
             calls,
             owners: unit.refs.owners,
-            complete: unit.complete,
+            complete,
+            resolved: unit.complete,
         }
     }
 }
@@ -342,6 +367,7 @@ impl ProgramIndex<'_> {
         }
         for i in &p.iface_impls {
             hash_iface_impl_decl(&mut h, i);
+            h.write_bool(i.target_move_only);
         }
         for d in &p.drops {
             h.write_tag("drop");

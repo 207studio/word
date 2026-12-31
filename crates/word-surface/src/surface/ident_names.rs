@@ -553,6 +553,7 @@ pub(super) fn collect_ident_names_items(program: &Program) -> HashSet<String> {
         iface_args,
         target_ty,
         target_base,
+        target_move_only: _,
         method_fns,
         span: _,
     } in iface_impls

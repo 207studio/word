@@ -73,6 +73,7 @@ impl<'a> UnitCx<'_, 'a> {
         op: BinOp,
         (lty, l): (Option<&Type>, &Expr),
         (rty, r): (Option<&Type>, &Expr),
+        contract: bool,
     ) -> Option<(String, &'static str)> {
         let payload_side = |ty: Option<&Type>, e: &Expr| {
             ty.is_some_and(|t| self.is_payload_enum_ty(t)) || self.payload_enum_ctor(e).is_some()
@@ -115,6 +116,16 @@ impl<'a> UnitCx<'_, 'a> {
                 Type::TypeParam(_) if own_args.is_empty() && other_args.is_none() => Type::I64,
                 t => t,
             };
+            if contract
+                && matches!(&ty, Type::Struct(name) | Type::Generic {name,..} if tuple_arity(name).is_some())
+                && self.record_paths(&ty).is_some_and(|paths| {
+                    paths
+                        .iter()
+                        .all(|(_, ty)| ty.is_integer() || *ty == Type::Bool)
+                })
+            {
+                continue;
+            }
             if ty.is_float() || !self.is_comparable_payload(&ty) {
                 return Some((
                     format!("payload of type `{}` cannot be compared", ty.display()),
@@ -288,35 +299,30 @@ impl<'a> UnitCx<'_, 'a> {
             }
             _ => (binding, prefix),
         };
-        if prefix.is_empty() && self.record_type(&ty) {
-            let (root, args) = match &ty {
-                Type::Struct(n) => (n, &[][..]),
-                Type::Generic { name, args } => (name, args.as_slice()),
-                _ => return None,
-            };
+        if self.record_type(&ty) {
             let mut fields = Vec::new();
-            for (field, field_ty, _) in self.struct_fields_substituted(root, args)? {
+            for (path, field_ty) in self.record_paths(&ty)? {
                 if !field_ty.is_integer() && field_ty != Type::Bool {
                     return None;
                 }
-                let value = match literal {
-                    Some(Expr {
-                        kind: ExprKind::StructLit { fields, .. },
-                        ..
-                    }) => Some(&fields.iter().find(|(key, _)| key == &field)?.1),
-                    Some(_) => return None,
-                    None => None,
-                };
-                let projection = token.as_ref().map(|t| self.projection(t, &field));
+                let mut value = literal;
+                for part in path.split('.') {
+                    let Some(expr) = value else { break };
+                    let ExprKind::StructLit { fields, .. } = &expr.kind else {
+                        return None;
+                    };
+                    value = Some(&fields.iter().find(|(key, _)| key == part)?.1);
+                }
+                let projection = token.as_ref().map(|t| self.projection(t, &path));
                 let v = self.pattern_value(inner, scoped, &field_ty, projection, value)?;
-                fields.push((format!("{binding}.{field}"), field_ty, v));
+                fields.push((format!("{binding}.{path}"), field_ty, v));
             }
             inner.var_types.insert(binding.to_owned(), ty);
             scoped.insert(format!("$binder:{binding}"), LinExpr::constant(1));
             for (name, ty, v) in fields {
                 self.bind_predicate_payload(inner, scoped, &name, ty, v)?;
             }
-            return Some(());
+            return self.pattern_bindings(prefix, inner, scoped);
         }
         if prefix.is_empty() && self.is_payload_enum_ty(&ty) {
             let token = match literal {
@@ -337,47 +343,7 @@ impl<'a> UnitCx<'_, 'a> {
             let value = self.pattern_value(inner, scoped, &ty, token, literal)?;
             return self.bind_predicate_payload(inner, scoped, binding, ty, value);
         }
-        if unpack_arity(binding)? != prefix.len() {
-            return None;
-        }
-        let mut bindings = Vec::with_capacity(prefix.len());
-        for (i, stmt) in prefix.iter().enumerate() {
-            let StmtKind::Let {
-                name,
-                value,
-                ownership: Ownership::Copy,
-                refinement: None,
-                ..
-            } = &stmt.kind
-            else {
-                return None;
-            };
-            let ExprKind::FieldAccess(base, field) = &value.kind else {
-                return None;
-            };
-            if *field != i.to_string() || !matches!(&base.kind, ExprKind::Var(n) if n == binding) {
-                return None;
-            }
-            let field_ty = self.resolve_field_chain_type(&ty, std::slice::from_ref(field))?;
-            if !field_ty.is_integer() && field_ty != Type::Bool {
-                return None;
-            }
-            let arg = match literal {
-                Some(Expr {
-                    kind: ExprKind::StructLit { fields, .. },
-                    ..
-                }) => Some(&fields.iter().find(|(key, _)| key == field)?.1),
-                Some(_) => return None,
-                None => None,
-            };
-            let projected = token.as_ref().map(|t| self.projection(t, field));
-            let value = self.pattern_value(inner, scoped, &field_ty, projected, arg)?;
-            bindings.push((name, field_ty, value));
-        }
-        for (name, field_ty, value) in bindings {
-            self.bind_predicate_payload(inner, scoped, name, field_ty, value)?;
-        }
-        Some(())
+        None
     }
 
     pub(crate) fn payload_predicate(
@@ -444,73 +410,78 @@ impl<'a> UnitCx<'_, 'a> {
         }))
     }
 
-    fn tuple_bindings(
+    fn pattern_bindings(
         &self,
         mut prefix: &[Stmt],
         inner: &mut VerifyState,
         scoped: &mut HashMap<String, LinExpr>,
     ) -> Option<()> {
-        let literal = match &prefix.first()?.kind {
-            StmtKind::Let {
-                name,
-                value,
-                ownership: Ownership::Copy,
-                refinement: None,
-                ..
-            } if name.starts_with("__pattern_subject_") => {
+        if let Some(Stmt {
+            kind:
+                StmtKind::Let {
+                    name,
+                    value,
+                    refinement: None,
+                    ownership: Ownership::Copy,
+                    ..
+                },
+            ..
+        }) = prefix.first()
+        {
+            if name.starts_with("__pattern_subject_") {
                 let ExprKind::StructLit {
-                    name: ty, fields, ..
+                    name: root,
+                    type_args,
+                    ..
                 } = &value.kind
                 else {
                     return None;
                 };
-                if tuple_arity(ty)? != fields.len() {
-                    return None;
-                }
+                let ty = if type_args.is_empty() {
+                    Type::Struct(root.clone())
+                } else {
+                    Type::Generic {
+                        name: root.clone(),
+                        args: type_args.clone(),
+                    }
+                };
                 self.checked_proof_arguments(value, inner, scoped)?;
+                self.bind_pattern(inner, scoped, (name, &[]), ty, None, Some(value))?;
                 prefix = &prefix[1..];
-                Some((name, fields))
             }
-            _ => None,
-        };
-        let mut bindings = Vec::new();
+        }
         for stmt in prefix {
             let StmtKind::Let {
                 name,
                 value,
-                ownership: Ownership::Copy,
+                ownership: Ownership::Copy | Ownership::View,
                 refinement: None,
                 ..
             } = &stmt.kind
             else {
                 return None;
             };
-            let ExprKind::FieldAccess(base, field) = &value.kind else {
-                return None;
-            };
-            let arg = if let Some((root, fields)) = literal {
-                if !matches!(&base.kind,ExprKind::Var(n) if n==root) {
-                    return None;
+            let ty = self.static_type_of(value, inner)?;
+            if self.record_type(&ty) {
+                let source = field_path(value)?;
+                let mut fields = Vec::new();
+                for (path, field_ty) in self.record_paths(&ty)? {
+                    let key = format!("{source}.{path}");
+                    let v = scoped.get(&key).cloned().or_else(|| {
+                        (!scoped.contains_key(crate::content::ENTRY_ONLY))
+                            .then(|| LinExpr::var(inner.current_ssa(&key)))
+                    })?;
+                    fields.push((format!("{name}.{path}"), field_ty, v));
                 }
-                &fields.iter().find(|(k, _)| k == field)?.1
+                inner.var_types.insert(name.clone(), ty);
+                scoped.insert(format!("$binder:{name}"), LinExpr::constant(1));
+                for (key, ty, v) in fields {
+                    self.bind_predicate_payload(inner, scoped, &key, ty, PatternValue::Linear(v))?;
+                }
             } else {
-                let ty = self.static_type_of(base, inner)?;
-                let (Type::Struct(root) | Type::Generic { name: root, .. }) = ty else {
-                    return None;
-                };
-                tuple_arity(&root)?;
-                value
-            };
-            let ty = if self.is_bool_expr(arg, inner, scoped) {
-                Type::Bool
-            } else {
-                self.contract_integer_ty(arg, inner, scoped)?
-            };
-            let payload = self.pattern_value(inner, scoped, &ty, None, Some(arg))?;
-            bindings.push((name, ty, payload));
-        }
-        for (name, ty, payload) in bindings {
-            self.bind_predicate_payload(inner, scoped, name, ty, payload)?;
+                let payload = self.pattern_value(inner, scoped, &ty, None, Some(value))?;
+                self.bind_predicate_payload(inner, scoped, name, ty, payload)?;
+            }
         }
         Some(())
     }
@@ -537,7 +508,7 @@ impl<'a> UnitCx<'_, 'a> {
                 };
                 let mut inner = st.clone();
                 let mut scoped = subst.clone();
-                self.tuple_bindings(prefix, &mut inner, &mut scoped)?;
+                self.pattern_bindings(prefix, &mut inner, &mut scoped)?;
                 let holds = translate(body, &mut inner, &scoped)?;
                 self.request_payload_terms(st, &inner);
                 return Some(vec![(Formula::True, holds)]);
@@ -870,6 +841,44 @@ impl<'a> UnitCx<'_, 'a> {
         Some(Formula::Or(active))
     }
 
+    fn tuple_relation(
+        &self,
+        l: &Expr,
+        r: &Expr,
+        fields: &[(String, Expr)],
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> Option<Formula> {
+        let tag = self.expr_to_lin(l, st, subst)?;
+        let mut terms = vec![Formula::eq(tag.clone(), self.expr_to_lin(r, st, subst)?)];
+        let literal = match self.payload_enum_ctor(l) {
+            Some((
+                _,
+                _,
+                Some(Expr {
+                    kind: ExprKind::StructLit { fields, .. },
+                    ..
+                }),
+                _,
+            )) => Some(fields),
+            Some(_) => return Some(Formula::False),
+            None => None,
+        };
+        for (key, rhs) in fields {
+            let lhs = if let Some(values) = literal {
+                let (_, expr) = values.iter().find(|(k, _)| k == key)?;
+                self.expr_to_lin(expr, st, subst)?
+            } else {
+                let token = field_path(l)
+                    .and_then(|path| subst.get(&format!("$payload:{path}")).cloned())
+                    .or_else(|| payload_var(&tag))?;
+                self.projection(&token, key)
+            };
+            terms.push(Formula::eq(lhs, self.expr_to_lin(rhs, st, subst)?));
+        }
+        Some(Formula::And(terms))
+    }
+
     fn enum_relation(
         &self,
         op: BinOp,
@@ -908,6 +917,33 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if !matches!(op, BinOp::Eq | BinOp::Ne) {
             return Some(None);
+        }
+        if !storage {
+            for (other, ctor, payload) in [(l, r, rc), (r, l, lc)] {
+                if let Some((
+                    _,
+                    _,
+                    Some(Expr {
+                        kind: ExprKind::StructLit { name, fields, .. },
+                        ..
+                    }),
+                    _,
+                )) = payload
+                {
+                    if tuple_arity(name) == Some(fields.len()) {
+                        return Some(self.tuple_relation(other, ctor, fields, st, subst).map(
+                            |yes| {
+                                let no = Formula::negation(yes.clone());
+                                if op == BinOp::Eq {
+                                    (yes, no)
+                                } else {
+                                    (no, yes)
+                                }
+                            },
+                        ));
+                    }
+                }
+            }
         }
         let has_args = [lc, rc].iter().any(
             |c| matches!(c, Some((_, _, Some(arg), _)) if !matches!(arg.kind, ExprKind::Unit)),

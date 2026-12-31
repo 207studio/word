@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use super::FileSet;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -74,12 +74,7 @@ fn destination(path: &Path) -> io::Result<(PathBuf, bool)> {
     }
 }
 
-fn check_tree(
-    root: &Path,
-    dir: &Path,
-    files: &BTreeMap<PathBuf, String>,
-    in_place: bool,
-) -> io::Result<()> {
+fn check_tree(root: &Path, dir: &Path, files: &FileSet, in_place: bool) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -107,7 +102,10 @@ fn check_tree(
                     root.display(), rel.display()
                 )));
             }
-        } else if in_place && !rel.starts_with(".wordcache") {
+        } else if in_place
+            && !rel.starts_with(".wordcache")
+            && !files.get(rel).is_some_and(|file| file.in_base)
+        {
             return Err(io::Error::other(format!(
                 "refusing to remove unrelated input file '{}'",
                 path.display()
@@ -125,11 +123,7 @@ pub(super) struct StagedMerge {
 }
 
 impl StagedMerge {
-    pub(super) fn create(
-        out: &Path,
-        inputs: [&Path; 3],
-        files: &BTreeMap<PathBuf, String>,
-    ) -> io::Result<Self> {
+    pub(super) fn create(out: &Path, inputs: [&Path; 3], files: &FileSet) -> io::Result<Self> {
         let (output, existed) = destination(out)?;
         if std::env::current_dir()?
             .canonicalize()?
@@ -161,7 +155,9 @@ impl StagedMerge {
         for (rel, content) in files {
             let dst = staging.path.join(rel);
             fs::create_dir_all(dst.parent().unwrap())?;
-            fs::File::create_new(dst)?.write_all(content.as_bytes())?;
+            let mut file = fs::File::create_new(dst)?;
+            file.write_all(&content.bytes)?;
+            file.set_permissions(content.permissions.clone())?;
         }
         Ok(Self {
             output,
@@ -182,7 +178,7 @@ impl StagedMerge {
         Ok(())
     }
 
-    pub(super) fn publish(mut self, files: &BTreeMap<PathBuf, String>) -> io::Result<()> {
+    pub(super) fn publish(mut self, files: &FileSet) -> io::Result<()> {
         let out = &self.output;
         if destination(out)? != (out.clone(), self.existed) {
             return Err(io::Error::other("output changed during verification"));

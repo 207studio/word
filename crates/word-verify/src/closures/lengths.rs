@@ -110,7 +110,7 @@ pub(crate) fn captured(f: &FnDecl, p: &Param) -> bool {
                 && (p.name.starts_with("__env_") || p.name.contains("$slice")))
 }
 
-fn scalar_capture(f: &FnDecl, p: &Param) -> bool {
+pub(crate) fn scalar_capture(f: &FnDecl, p: &Param) -> bool {
     f.mono_origin.is_some()
         && (p.ty.is_integer() || p.ty == Type::Bool)
         && p.ownership != Ownership::Inout

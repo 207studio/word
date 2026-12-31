@@ -1145,3 +1145,94 @@ fn borrowed_fields_inout_patterns_and_nested_writes_change_identity() {
         unit(&src.replace("= 4", "= 5")),
     ]);
 }
+
+#[test]
+fn layout_slots_require_plain_unobserved_copy_structs() {
+    let slot = |decl: &str, body: &str, layout| {
+        let mut p = parse(&format!(
+            "{decl} fn stride__Rec(view x:Rec)->i64 {{ {body} }}
+             fn caller__Rec(view x:Rec)->i64 {{ ret stride__Rec(x); }}"
+        ));
+        for f in &mut p.functions {
+            f.mono_origin = Some(f.name.split_once("__").unwrap().0.into());
+        }
+        let hir = word_hir::build_hir(&p);
+        assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+        let index = ProgramIndex::with_hir(&p, &hir);
+        let info = DropInfo::new(&p);
+        let aliases = index.proof_types_with_layout(&hir, &info, &p.functions[1], |_| layout);
+        aliases.ty("Rec").to_owned()
+    };
+    let decl = "struct Rec { x:i64, y:i64 }";
+    let size = "ret mem.size_of::<Rec>();";
+    let valid = Some((16, 8));
+    let key = slot(decl, size, valid);
+    assert!(key.starts_with("$opaque_sz16_al8_0"));
+    assert_ne!(key, slot(decl, size, Some((8, 8))));
+    assert_ne!(key, slot(decl, size, Some((16, 4))));
+    for layout in [None, Some((0, 8)), Some((16, 0))] {
+        assert_eq!(slot(decl, size, layout), "Rec");
+    }
+    for guarded in [
+        "struct Rec { x:i64, y:i64 } inv x>=0",
+        "struct Rec { x:i64{0..100}, y:i64 }",
+        "struct Rec { x:i64, y:i64 = 1 }",
+        "struct Rec { x:i64, y:i64 } model count:i64 = x",
+        "struct Rec { x:i64, y:i64 } drop Rec(self) {}",
+        "struct Rec { x:i64, y:[i64;1] }",
+    ] {
+        assert_eq!(slot(guarded, size, valid), "Rec", "{guarded}");
+    }
+    for body in [
+        "ret x.x + mem.size_of::<Rec>();",
+        "let v = Rec { x:0,y:0 }; ret mem.size_of::<Rec>();",
+    ] {
+        assert_eq!(slot(decl, body, valid), "Rec");
+    }
+}
+
+#[test]
+fn verified_dependencies_include_impl_contracts_externs_and_constants() {
+    let source = r#"
+        pub const LIMIT:i64 = 1;
+        pub struct Data { n:i64 }
+        pub iface Read { fn read(view self)->i64 ens ret>=0; }
+        impl Read for Data { fn read(view self)->i64 ens ret>=LIMIT { ret self.n; } }
+        pub extern "C" fn check(n:i64);
+        fn caller(view d:Data) eff {ffi} { check(d.n); }"#;
+    let dependencies = |src: &str| {
+        let p = parse(src);
+        let hir = word_hir::build_hir(&p);
+        let f = p.functions.iter().find(|f| f.name == "caller").unwrap();
+        let body = ProofBody::new(f, None, &hir.defs);
+        let inputs = ProgramIndex::with_hir(&p, &hir).proof_inputs(body, &BTreeSet::new());
+        assert!(inputs.complete);
+        inputs.dependencies
+    };
+    let original = dependencies(source);
+    for change in [
+        source.replace("LIMIT:i64 = 1", "LIMIT:i64 = 2"),
+        source.replace("ret>=LIMIT", "ret>LIMIT"),
+        source.replace("ret>=0", "ret>0"),
+        source.replace("check(n:i64)", "check(n:i32)"),
+    ] {
+        assert_ne!(original, dependencies(&change), "{change}");
+    }
+    assert_eq!(
+        original,
+        dependencies(&format!("{source} pub fn other() {{}}"))
+    );
+    let nested = "struct Data { n:i64 }
+        struct Wrapper { data:Data }
+        fn caller(view d:Wrapper)->i64 { ret d.data.n; }";
+    let extra = "iface Read { fn read(view self)->i64; }
+        impl Read for Data { fn read(view self)->i64 { ret self.n; } }";
+    assert_eq!(
+        dependencies(nested),
+        dependencies(&format!("{nested} {extra}"))
+    );
+    assert_ne!(
+        dependencies(nested),
+        dependencies(&nested.replace("n:i64 }", "n:i64, flag:bool }"))
+    );
+}

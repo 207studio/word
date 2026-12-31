@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use word_ast::{tuple_arity, unpack_arity, Program, UnOp};
+use word_ast::{BinOp, Ownership, Program, Type, UnOp};
 use word_hir::{
     HirCallTarget, HirError, HirExprKind as E, HirMatchArm, HirProgram, HirStmtKind as S, HirTy,
 };
@@ -35,96 +35,68 @@ fn scalar_patterns(ty: &HirTy, arms: &[HirMatchArm], hir: &HirProgram) -> bool {
     complete && (boolean || bounds.is_some())
 }
 
-fn tuple_arm(arm: &HirMatchArm) -> bool {
+fn pattern_arm(arm: &HirMatchArm, hir: &HirProgram, literal: bool) -> bool {
+    use word_hir::HirVarRef;
     let Some((tail, prefix)) = arm.body.split_last() else {
         return false;
     };
-    if !matches!(&tail.kind, S::Expr(value) if value.ty == HirTy::Bool) {
+    if arm.inout || !matches!(&tail.kind, S::Expr(value) if value.ty == HirTy::Bool) {
         return false;
     }
-    if prefix.is_empty() {
-        return true;
+    let mut sources = HashSet::new();
+    if let Some((_, id, _)) = &arm.binding {
+        sources.insert(HirVarRef::Local(*id));
     }
-    if let (Some((name, id, ty)), [alias]) = (&arm.binding, prefix) {
-        if name.starts_with("__pattern_payload_")
-            && matches!(&alias.kind,
-            S::Let {value,refinement:None,ownership:word_ast::Ownership::Copy|word_ast::Ownership::View,..}
-            if &value.ty==ty && matches!(value.kind,E::Var{res:word_hir::HirVarRef::Local(local),..} if local==*id))
-        {
-            return true;
-        }
-    }
-    let Some((name, id, HirTy::Struct(..))) = &arm.binding else {
-        return false;
-    };
-    unpack_arity(name) == Some(prefix.len()) && prefix.iter().enumerate().all(|(i, stmt)| {
-        matches!(&stmt.kind, S::Let {value, refinement: None, ownership: word_ast::Ownership::Copy, ..}
-            if matches!(&value.kind, E::FieldAccess(base, field)
-                if *field == i.to_string() && matches!(base.kind, E::Var {res:word_hir::HirVarRef::Local(local), ..} if local == *id)))
-    })
-}
-
-fn tuple_case(arms: &[HirMatchArm], hir: &HirProgram) -> bool {
-    let [arm] = arms else { return false };
-    let Some((tail, mut prefix)) = arm.body.split_last() else {
-        return false;
-    };
-    if arm.pattern.is_some()
-        || arm.binding.is_some()
-        || arm.inout
-        || !matches!(&tail.kind,S::Expr(e) if e.ty == HirTy::Bool)
-    {
-        return false;
-    }
-    let mut source = None;
-    if let Some((first, rest)) = prefix.split_first() {
-        if let S::Let {
+    for (i, stmt) in prefix.iter().enumerate() {
+        let S::Let {
             local,
             name,
             value,
             refinement: None,
-            ownership: word_ast::Ownership::Copy,
+            ownership: Ownership::Copy | Ownership::View,
             ..
-        } = &first.kind
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        if literal
+            && matches!(&value.kind, E::FieldAccess(parent, _) if matches!(parent.kind, E::FieldAccess(..)))
         {
-            if name.starts_with("__pattern_subject_")
-                && matches!(&value.kind,E::StructLit {name,fields,..} if tuple_arity(name)==Some(fields.len()))
+            return false;
+        }
+        let mut base = value;
+        while let E::FieldAccess(parent, field) = &base.kind {
+            let HirTy::Struct(id, _) = parent.ty else {
+                return false;
+            };
+            if !hir
+                .struct_by_def(id)
+                .is_some_and(|s| s.fields.iter().any(|(n, _)| n == field))
             {
-                source = Some(*local);
-                prefix = rest;
+                return false;
             }
+            base = parent;
+        }
+        match &base.kind {
+            E::Var { res, .. } if sources.contains(res) => {}
+            E::Var {
+                res: res @ (HirVarRef::Local(_) | HirVarRef::Ret),
+                ..
+            } if arm.binding.is_none()
+                && matches!(value.kind, E::FieldAccess(..))
+                && sources.is_empty() =>
+            {
+                sources.insert(*res);
+            }
+            E::StructLit { .. }
+                if i == 0 && arm.binding.is_none() && name.starts_with("__pattern_subject_") => {}
+            _ => return false,
+        }
+        if name.starts_with("__pattern_") || word_ast::unpack_arity(name).is_some() {
+            sources.insert(HirVarRef::Local(*local));
         }
     }
-    !prefix.is_empty()
-        && prefix.iter().all(|stmt| {
-            let S::Let {
-                value,
-                refinement: None,
-                ownership: word_ast::Ownership::Copy,
-                ..
-            } = &stmt.kind
-            else {
-                return false;
-            };
-            let E::FieldAccess(base, field) = &value.kind else {
-                return false;
-            };
-            let HirTy::Struct(id, _) = base.ty else {
-                return false;
-            };
-            let Some(arity) = tuple_arity(&hir.defs.get(id).name) else {
-                return false;
-            };
-            let E::Var {
-                res: word_hir::HirVarRef::Local(local),
-                ..
-            } = base.kind
-            else {
-                return matches!(&base.kind,E::Var{name,..} if name=="ret" && source.is_none())
-                    && field.parse::<usize>().is_ok_and(|i| i < arity);
-            };
-            *source.get_or_insert(local) == local && field.parse::<usize>().is_ok_and(|i| i < arity)
-        })
+    true
 }
 
 pub(super) fn if_values(expr: &word_hir::HirExpr) -> Option<[&word_hir::HirExpr; 2]> {
@@ -149,7 +121,33 @@ pub(super) fn if_values(expr: &word_hir::HirExpr) -> Option<[&word_hir::HirExpr;
     Some([left?, right?])
 }
 
-pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError) -> bool {
+fn layout_call(
+    expr: &word_hir::HirExpr,
+    hir: &HirProgram,
+    layouts: Option<&crate::TypeLayouts>,
+) -> bool {
+    let E::Call { target, args } = &expr.kind else {
+        return false;
+    };
+    let (name, types) = match target {
+        HirCallTarget::Intrinsic(word_hir::IntrinsicKind::MemSizeOf, name, types)
+            if name == "mem.size_of" =>
+        {
+            (name, types)
+        }
+        HirCallTarget::Unresolved(name, types) if name == "mem.align_of" => (name, types),
+        _ => return false,
+    };
+    args.is_empty()
+        && matches!(types.as_slice(), [ty] if layouts.and_then(|l| crate::intrinsics::layout_value(l, name, &ty.to_ast(&hir.defs))).is_some())
+}
+
+pub(super) fn validate(
+    source: &Program,
+    hir: &HirProgram,
+    layouts: Option<&crate::TypeLayouts>,
+    error: &mut HirError,
+) -> bool {
     if !matches!(error.code, "E_PROOF_TYPE" | "E_PROOF_PURITY") {
         return false;
     }
@@ -171,6 +169,27 @@ pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError)
     }
     let mut valid = false;
     owner.visit_proof_expressions(|expr| match &expr.kind {
+        E::Call { .. }
+            if error.code == "E_PROOF_PURITY"
+                && error.span == expr.span
+                && error.message == "proof calls require a statically known pure function"
+                && layout_call(expr, hir, layouts) =>
+        {
+            valid = true;
+        }
+        E::BinOp(op, left, right)
+            if error.code == "E_PROOF_TYPE"
+                && error.span == expr.span
+                && error.message.starts_with("invalid proof operands")
+                && (crate::numeric::is_comparison(*op)
+                    || matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod)) =>
+        {
+            let layout = |e: &word_hir::HirExpr| layout_call(e, hir, layouts);
+            let compatible = |e: &word_hir::HirExpr| {
+                e.ty.to_ast(&hir.defs).can_widen_to(&Type::I64) || layout(e)
+            };
+            valid = layout(left) && compatible(right) || layout(right) && compatible(left);
+        }
         E::If { .. }
             if owner.is_proof()
                 && error.code == "E_PROOF_PURITY"
@@ -185,8 +204,10 @@ pub(super) fn validate(source: &Program, hir: &HirProgram, error: &mut HirError)
             valid = match error.message.as_str() {
                 "a proof match requires an enum" => scalar_patterns(&scrutinee.ty, arms, hir),
                 "proof match arms require one boolean expression" => {
-                    matches!(scrutinee.ty, HirTy::Enum(..)) && arms.iter().all(tuple_arm)
-                        || matches!(scrutinee.kind, E::Bool(true)) && tuple_case(arms, hir)
+                    let record = matches!(scrutinee.kind, E::Bool(true))
+                        && matches!(arms.as_slice(), [arm] if arm.pattern.is_none() && arm.binding.is_none());
+                    (record || matches!(scrutinee.ty, HirTy::Enum(..)))
+                        && arms.iter().all(|arm| pattern_arm(arm, hir, matches!(scrutinee.kind, E::EnumVariant { .. })))
                 }
                 _ => false,
             };

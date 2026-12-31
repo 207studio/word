@@ -908,10 +908,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
-                        Formula::lt(idx_e, LinExpr::constant(n as i128)),
+                        Formula::lt(idx_e.clone(), LinExpr::constant(n as i128)),
                     ]);
-                    if self.check_executable(
-                        crate::hir_view::CheckAt::Store,
+                    if self.check_with_fallback(
                         f,
                         st,
                         &bounds_goal,
@@ -932,6 +931,10 @@ impl<'a> UnitCx<'_, 'a> {
                                 n
                             ),
                         },
+                        Some(crate::hir_view::CheckAt::Store),
+                        idx_e
+                            .as_const()
+                            .map(|v| crate::smt_bridge::WitnessBinding::Index(v, n)),
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }

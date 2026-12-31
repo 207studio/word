@@ -306,6 +306,22 @@ pub struct Issue<'a> {
 impl<'a> Issue<'a> {
     fn with_syntax_edits(mut self) -> Self {
         if self.edits.is_empty()
+            && (self.message.contains("Vec::new")
+                || self.message.contains("String::new")
+                || self
+                    .fix_hint
+                    .is_some_and(|hint| hint.contains("vec_new::<")))
+        {
+            if let Some(file) = self.file {
+                if let Ok(text) = crate::source::read(std::path::Path::new(file)) {
+                    self.edits = crate::scan::Scan::new(&text)
+                        .ok()
+                        .and_then(|scan| crate::fix::call_edits(file, &text, &scan, false))
+                        .unwrap_or_default();
+                }
+            }
+        }
+        if self.edits.is_empty()
             && (self.message.contains("use `ret` instead of `return`")
                 || self
                     .message

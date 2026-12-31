@@ -681,7 +681,9 @@ impl<'a> UnitCx<'_, 'a> {
                         return self.joined_ty((l, r), st, subst, depth + 1);
                     }
                 }
-                if (callee == "slice.len" || callee == "str.len") && args.len() == 1 {
+                if (callee == "slice.len" || callee == "str.len") && args.len() == 1
+                    || matches!(callee.as_str(), "mem.size_of" | "mem.align_of") && args.is_empty()
+                {
                     return typed(Type::I64);
                 }
                 if let ("old", [inner]) = (callee.as_str(), args.as_slice()) {

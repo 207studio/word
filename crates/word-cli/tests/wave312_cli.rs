@@ -115,16 +115,18 @@ fn seeded_workspace_build_and_tests_reuse_verified_functions() {
             let tested = agent(&dir, &args, 0);
             assert_eq!(count(&tested, "passed"), 1, "{tested}");
             assert!(
-                count(&tested, "cache_hits") >= functions && count(&tested, "fresh_queries") < 100,
+                count(&tested, "cache_hits") >= functions && count(&tested, "fresh_queries") == 0,
                 "{tested}"
             );
             let warm = agent(&dir, &args, 0);
             assert_eq!(count(&warm, "fresh_queries"), 0, "{warm}");
-            assert_eq!(
-                count(&warm, "cache_hits"),
-                count(&tested, "cache_hits") + 1,
-                "{tested} {warm}"
-            );
+            for report in [&tested, &warm] {
+                assert_eq!(
+                    count(report, "cache_hits"),
+                    count(report, "functions"),
+                    "{report}"
+                );
+            }
         }
     }
     write(&dir, "app/Word.toml", &manifest.replace("[\"mem\"]", "[]"));
@@ -141,9 +143,13 @@ fn seeded_workspace_build_and_tests_reuse_verified_functions() {
         "fix.word",
         "use std_collections::*; fn main() eff { mem } { let xs = Vec::new(); xs.push(1); }",
     );
-    let original = fs::read(dir.0.join("fix.word")).unwrap();
-    agent(&dir, &["fix", "fix.word", "--std=kit"], 1);
-    assert_eq!(fs::read(dir.0.join("fix.word")).unwrap(), original);
+    agent(&dir, &["fix", "fix.word", "--std=kit"], 0);
+    let fixed = fs::read_to_string(dir.0.join("fix.word")).unwrap();
+    assert!(
+        fixed.contains("vec_new") && fixed.contains("xs.push(1)"),
+        "{fixed}"
+    );
+    agent(&dir, &["verify", "fix.word", "--std=kit"], 0);
     let typed = r#"use std_collections::*; fn values() -> Vec<i64> eff { mem } { ret Vec::new(); } fn main() eff { mem, io } { let x = 1; println!("{}", x); }"#;
     write(&dir, "fix.word", typed);
     agent(
@@ -403,7 +409,8 @@ fn help_is_accepted_before_argument_parsing() {
             let output = dir.wordc(&[name, flag]).output().unwrap();
             assert!(
                 output.status.success()
-                    && String::from_utf8_lossy(&output.stderr).contains(&format!("wordc {name}")),
+                    && output.stderr.is_empty()
+                    && String::from_utf8_lossy(&output.stdout).contains(&format!("wordc {name}")),
                 "{output:?}"
             );
         }
@@ -418,7 +425,8 @@ fn help_is_accepted_before_argument_parsing() {
             let output = dir.wordc(&["ws", name, flag]).output().unwrap();
             assert!(
                 output.status.success()
-                    && String::from_utf8_lossy(&output.stderr)
+                    && output.stderr.is_empty()
+                    && String::from_utf8_lossy(&output.stdout)
                         .contains(&format!("wordc ws {name}")),
                 "{output:?}"
             );

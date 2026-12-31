@@ -156,6 +156,8 @@ pub(crate) enum WitnessBinding<'a> {
     Precondition(&'a crate::call_user::UserCall<'a>, &'a Expr),
     Predicate(&'a Expr),
     Operand(&'a str, &'a LinExpr),
+    Bounded(&'a str, &'a LinExpr, i128, i128),
+    Index(i128, usize),
 }
 
 impl WitnessBinding<'_> {
@@ -169,22 +171,43 @@ impl WitnessBinding<'_> {
         };
         match self {
             Self::Predicate(_) => {}
+            Self::Index(index, len) => {
+                for (name, value) in crate::concrete::array_bounds(*index, *len) {
+                    clean.entry(name).or_insert(value);
+                }
+            }
             Self::Arguments(call) | Self::Precondition(call, _) => {
-                for (param, arg) in call.sig.params.iter().zip(call.cx.arg_lins) {
-                    let Some(v) = arg.as_ref().and_then(value) else {
+                for (i, param) in call.sig.params.iter().enumerate() {
+                    let (name, v) = if matches!(param.ty, Type::Slice(_)) {
+                        let len = match &call.cx.args[i].kind {
+                            ExprKind::Str(text) => Some(text.len() as i128),
+                            _ => call.cx.arg_infos[i].slice_len.as_ref().and_then(value),
+                        };
+                        (format!("{}.len", param.name), len)
+                    } else {
+                        (
+                            param.name.clone(),
+                            call.cx.arg_lins[i].as_ref().and_then(value),
+                        )
+                    };
+                    let Some(v) = v else {
                         continue;
                     };
-                    let key = if clean.get(&param.name).is_some_and(|old| *old != v) {
-                        format!("{}::{}", call.cx.callee, param.name)
+                    let key = if clean.get(&name).is_some_and(|old| *old != v) {
+                        format!("{}::{name}", call.cx.callee)
                     } else {
-                        param.name.clone()
+                        name
                     };
                     clean.insert(key, v);
                 }
             }
-            Self::Operand(name, lin) => {
+            Self::Operand(name, lin) | Self::Bounded(name, lin, ..) => {
                 if let Some(v) = value(lin) {
                     clean.entry((*name).to_owned()).or_insert(v);
+                    if let Self::Bounded(_, _, lower, upper) = self {
+                        clean.entry("lower_bound".into()).or_insert(*lower);
+                        clean.entry("upper_bound".into()).or_insert(*upper);
+                    }
                 }
             }
         }
@@ -450,9 +473,17 @@ impl<'a> UnitCx<'_, 'a> {
         model: &Model,
     ) -> (crate::DiagCause, Option<Model>) {
         if is_closure_body_name(&f.name)
-            && f.params
-                .iter()
-                .any(|p| p.name.starts_with("__capture_") || p.name.contains("$slice"))
+            && f.params.iter().any(|p| {
+                p.name.contains("$slice")
+                    || p.name.starts_with("__capture_")
+                        && !(crate::closures::lengths::scalar_capture(f, p)
+                            && crate::interval::extract_lin_bounds(
+                                &self.entry_facts,
+                                &LinExpr::var(&p.name),
+                            )
+                            .zip(p.ty.int_bounds())
+                            .is_some_and(|((lo, hi), (min, max))| lo > min || hi < max))
+            })
             || is_static_instance_name(&f.name)
                 && f.params.iter().any(|p| p.name.starts_with("__env_"))
         {
@@ -806,13 +837,26 @@ impl<'a> UnitCx<'_, 'a> {
                         )
                     })
                 });
-                if code == "E_IFACE_LISKOV_ENS"
-                    && clean_ce
-                        .as_ref()
-                        .is_some_and(|candidate| !crate::concrete::replays_return(f, candidate))
-                {
-                    cause = crate::DiagCause::UnconfirmedCounterexample;
-                    clean_ce = None;
+                if code == "E_IFACE_LISKOV_ENS" {
+                    let witness = clean_ce.as_ref().and_then(|candidate| {
+                        let result = crate::concrete::return_value(f, candidate)?;
+                        let mut inputs = raw_model.clone();
+                        inputs.insert("ret".into(), result);
+                        let (_, confirmed) = self.classify_model(f, st, goal, &inputs);
+                        let checked = confirmed?;
+                        (checked.get("ret") == Some(&result))
+                            .then(|| source_model(f, st, checked, binding, false, |_| false))
+                    });
+                    if let Some(witness) = witness {
+                        cause = crate::DiagCause::RealCounterexample;
+                        clean_ce = Some(witness);
+                    } else if !matches!((cause, binding, &clean_ce),
+                        (crate::DiagCause::ContractCounterexample, Some(WitnessBinding::Predicate(required)), Some(candidate))
+                        if crate::concrete::violates_return_bound(f, required, candidate))
+                    {
+                        cause = crate::DiagCause::UnconfirmedCounterexample;
+                        clean_ce = None;
+                    }
                 }
                 if matches!(code, "E_ASSERT_FAIL" | "E_PRECOND_FAIL")
                     && matches!(
@@ -853,6 +897,10 @@ impl<'a> UnitCx<'_, 'a> {
                     crate::DiagCause::UnconfirmedCounterexample => (
                         format!("unconfirmed: {} ({})", msg, UNCONFIRMED_REASON),
                         UNCONFIRMED_HINT.to_string(),
+                    ),
+                    crate::DiagCause::ContractCounterexample if code == "E_IFACE_LISKOV_ENS" => (
+                        format!("the implementation contract permits this result: {msg}"),
+                        hint.to_string(),
                     ),
                     crate::DiagCause::ContractCounterexample => (
                         format!("a callee contract permits this violation: {msg}"),
@@ -1042,6 +1090,20 @@ impl<'a> UnitCx<'_, 'a> {
                 } else {
                     None
                 }
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } if matches!(callee.as_str(), "mem.size_of" | "mem.align_of")
+                && args.is_empty()
+                && self.view.sig_named(&st.crate_name, callee).is_none() =>
+            {
+                let [ty] = type_args.as_slice() else {
+                    return None;
+                };
+                crate::intrinsics::layout_value(self.layouts.as_ref()?, callee, ty)
+                    .map(LinExpr::constant)
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ("min" | "max", [l, r]) = (callee.as_str(), args.as_slice()) {

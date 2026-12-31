@@ -42,19 +42,39 @@ pub(crate) fn verify_roots(
     let target = &workspace.graph.target;
     let unit = &workspace.crates[name];
     let prefix = format!("{}__", unit.ident);
-    let roots: BTreeSet<_> = unit
+    let tests: Vec<_> = unit
         .resolved_program
         .functions
         .iter()
         .filter(|f| harness::test_name(f, &prefix).is_some())
-        .map(|f| f.name.clone())
         .collect();
-    if roots.is_empty() {
+    if tests.is_empty() {
         return Ok(0);
     }
-    let (linked, _) = workspace
-        .linked_program_for(name, target, |_| roots)
+    let mut linked = workspace
+        .linked_program(name, target)
         .map_err(LinkError::Pkg)?;
+    if tests.iter().all(|f| f.requires.is_empty()) {
+        let suite = Suite::discover(
+            &unit.resolved_program,
+            &workspace.source_map,
+            &prefix,
+            "",
+            |_| true,
+        )
+        .map_err(|message| {
+            LinkError::Pkg(word_pkg::PkgError::new(
+                word_pkg::PkgErrorCode::ParseError,
+                message,
+            ))
+        })?;
+        if let Some(suite) = suite {
+            suite.attach(&mut linked);
+        }
+    } else {
+        let roots: Vec<_> = tests.iter().map(|f| f.name.as_str()).collect();
+        word_pkg::eliminate_dead_code(&mut linked, &roots);
+    }
     let (_, report) = check_linked(workspace, linked, name, target, scheduler, layers)?;
     Ok(report.fresh_queries)
 }
@@ -253,6 +273,7 @@ impl Options<'_> {
                 return Ok(());
             }
         };
+        report.functions += checked.report.total_functions;
         report.cache_hits += checked.report.cached_hits;
         report.fresh_queries += checked.report.fresh_queries;
         report.trust = report.trust.union(checked.trust);
@@ -330,6 +351,7 @@ impl Options<'_> {
         let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&proof);
         let mut summary = layers.verify(&workspace, &order, self.target, &scheduler)?;
         ws::release_verification(&mut workspace);
+        report.functions += summary.total_functions();
         report.cache_hits += summary.total_cache_hits();
         report.fresh_queries += summary
             .results
@@ -361,11 +383,11 @@ impl Options<'_> {
             let mut linked = workspace
                 .linked_program(&name, self.target)
                 .map_err(|e| report.package(&e))?;
-            linked.functions.push(suite.dispatch.clone());
-            word_pkg::eliminate_dead_code(&mut linked, &[DISPATCH]);
+            suite.attach(&mut linked);
             let unit =
                 match check_linked(&workspace, linked, &name, self.target, &scheduler, &layers)
                     .and_then(|(unit, linked_report)| {
+                        report.functions += linked_report.total_functions;
                         report.cache_hits += linked_report.cached_hits;
                         report.fresh_queries += linked_report.fresh_queries;
                         unit.select(
@@ -415,6 +437,7 @@ struct Outcome {
 
 #[derive(Default)]
 struct Report {
+    functions: usize,
     cache_hits: usize,
     fresh_queries: usize,
     trust: Trust,
@@ -486,7 +509,8 @@ impl Report {
                 );
             }
             println!(
-                r#"], "cache_hits": {}, "fresh_queries": {}, "diagnostics": [{}], "errors": {}, {}{}}}"#,
+                r#"], "functions": {}, "cache_hits": {}, "fresh_queries": {}, "diagnostics": [{}], "errors": {}, {}{}}}"#,
+                self.functions,
                 self.cache_hits,
                 self.fresh_queries,
                 diagnostics.join(", "),

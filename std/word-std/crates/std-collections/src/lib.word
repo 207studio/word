@@ -2161,6 +2161,13 @@ impl<T> Vec<T> {
         }
     }
 
+    pub fn clone(view self) -> Vec<T>
+        ens ret.len == self.len
+        eff { mem }
+    {
+        ret self.map(|x| value_copy(x));
+    }
+
     pub fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
         ens perm(self, old(self))
@@ -2732,7 +2739,65 @@ impl<V> HashMap<String, V> {
     }
 }
 
+impl<T: Clone<RawBuf<T>>> Clone<RawBuf<Vec<T>>> for Vec<T> {
+    fn value_copy(view self) -> Vec<T> eff { mem } {
+        ret self.clone();
+    }
+
+    fn copy_at(view self, view buf: RawBuf<Vec<T>>, i: i64) -> Vec<T>
+        ens i < 0 || i >= buf.len || same_value(ret, seq_get(buf.items, i))
+        eff { mem }
+    {
+        if i < 0 || i >= buf.init { rt.trap(); }
+        ret rawbuf_at(buf, i).clone();
+    }
+}
+
+struct Seed16 { a: i64, b: i64 }
+struct Seed24 { a: i64, b: i64, c: i64 }
+struct Seed32 { a: i64, b: i64, c: i64, d: i64 }
+
 fn verify_instances() eff { mem } {
+    let seed16 = Seed16 { a: 0, b: 1 };
+    let xs16: Vec<Seed16> = vec_new();
+    xs16.push(seed16);
+    xs16.push(seed16);
+    if xs16.len() >= 2 {
+        let item16 = xs16.get(0);
+        xs16.set(1, item16);
+        vec_swap(xs16, 0, 1);
+    }
+    xs16.sort_by(|a, b| cmp_i64(a.a, b.a));
+    let tail16 = xs16.pop();
+
+    let seed24 = Seed24 { a: 0, b: 1, c: 2 };
+    let xs24: Vec<Seed24> = vec_new();
+    xs24.push(seed24);
+    xs24.push(seed24);
+    if xs24.len() >= 2 {
+        let item24 = xs24.get(0);
+        xs24.set(1, item24);
+        vec_swap(xs24, 0, 1);
+    }
+    xs24.sort_by(|a, b| cmp_i64(a.a, b.a));
+    let tail24 = xs24.pop();
+
+    let seed32 = Seed32 { a: 0, b: 1, c: 2, d: 3 };
+    let xs32: Vec<Seed32> = vec_new();
+    xs32.push(seed32);
+    xs32.push(seed32);
+    if xs32.len() >= 2 {
+        let item32 = xs32.get(0);
+        xs32.set(1, item32);
+        vec_swap(xs32, 0, 1);
+    }
+    xs32.sort_by(|a, b| cmp_i64(a.a, b.a));
+    let tail32 = xs32.pop();
+
+    let pairs: HashMap<String, Seed16> = map_new();
+    let old_pair = pairs.insert(string_new(), seed16);
+    let pair = pairs.get_str(slice.from_str(""));
+
     let numbers: Vec<i64> = vec_with_capacity::<i64>(4);
     vec_push(numbers, 1);
     let count: i64 = vec_len(numbers);
@@ -2754,6 +2819,9 @@ fn verify_instances() eff { mem } {
 
     numbers.reserve(4);
     numbers.push(1);
+    let groups: HashMap<String, Vec<i64>> = map_new();
+    let old_group = groups.insert(string_new(), numbers.clone());
+    let group: Option<Vec<i64>> = groups.get_str(slice.from_str(""));
     let mapped: Vec<i64> = numbers.map(|x| wrapping_add(x, 1));
     let filtered: Vec<i64> = mapped.filter(|x| x > 0);
     filtered.retain(|x| x != 0);

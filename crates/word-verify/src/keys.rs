@@ -4,7 +4,7 @@ use crate::{
     RULES_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use word_ast::{FnDecl, NodeKey};
+use word_ast::{FnDecl, NodeKey, Type};
 use word_hash::{
     proof_name, record, target_data_model, DependencyKind, DomainHasher, ProofBody, ProofTypes,
     DOMAIN_PROOF, SCHEMA_VERSION,
@@ -85,7 +85,7 @@ fn exits(h: &mut DomainHasher, f: &FnDecl, plans: &word_own::BodyPlan, aliases: 
     }
 }
 
-fn optional(h: &mut DomainHasher, value: Option<&String>) {
+fn optional(h: &mut DomainHasher, value: Option<&str>) {
     h.write_bool(value.is_some());
     if let Some(s) = value {
         h.write_str(s);
@@ -361,7 +361,7 @@ impl Frozen<'_> {
             .filter(|f| f.ret_ownership != word_ast::Ownership::Copy)
         {
             h.write_tag("IndexedExtent");
-            optional(&mut h, self.indexed_extent(getter.def_id).as_ref());
+            optional(&mut h, self.indexed_extent(getter.def_id).as_deref());
         }
         let placement = self.placed.placements.get(key);
         h.write_bool(placement.is_some());
@@ -394,25 +394,21 @@ impl Frozen<'_> {
                         .get(origin)
                         .is_some_and(|set| set.contains(&source.effect)),
                 );
-                optional(&mut h, source.via_type.as_ref());
-                optional(
-                    &mut h,
-                    via.as_ref()
-                        .map(|s| aliases.function(s).into_owned())
-                        .as_ref(),
-                );
+                optional(&mut h, source.via_type.as_deref().map(|ty| aliases.ty(ty)));
+                optional(&mut h, via.as_ref().map(|s| aliases.function(s)).as_deref());
             }
         }
-        optional(
-            &mut h,
-            self.items
-                .generics
-                .instances
-                .get(key)
-                .map(|s| aliases.function(s).into_owned())
-                .as_ref(),
-        );
-        optional(&mut h, self.items.generics.drop_types.get(key));
+        let generics = &self.items.generics;
+        let drop = generics.drop_types.get(key);
+        let instance = generics.instances.get(key).map(|s| {
+            if drop.is_some() {
+                aliases.ty(s).into()
+            } else {
+                aliases.function(s)
+            }
+        });
+        optional(&mut h, instance.as_deref());
+        optional(&mut h, drop.map(|s| aliases.ty(s)));
         h.finish_hex()
     }
 
@@ -437,9 +433,27 @@ impl Frozen<'_> {
             ),
             UnitId::Drop { .. } => ("drop", f.mono_origin.as_deref()),
         };
-        let aliases = self
-            .program_index
-            .proof_types(&self.view.program, &self.drop_info, f);
+        let exposes_layout = f.mono_origin.is_some()
+            && crate::summary::returned_expression(f).is_some_and(|expr| {
+                matches!(
+                    &expr.kind,
+                    word_ast::ExprKind::Call { callee, .. }
+                        if matches!(callee.as_str(), "mem.size_of" | "mem.align_of")
+                )
+            });
+        let aliases = self.program_index.proof_types_with_layout(
+            &self.view.program,
+            &self.drop_info,
+            f,
+            |ty| {
+                if exposes_layout {
+                    return None;
+                }
+                let Type::Struct(name) = ty else { return None };
+                let layout = self.layouts.as_ref()?.structs.get(name)?;
+                Some((layout.size.try_into().ok()?, layout.align.try_into().ok()?))
+            },
+        );
         let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
         let typed = self.typed_body(unit, &mut input).is_some();
         let mut edges = self
@@ -498,11 +512,19 @@ impl Frozen<'_> {
                 deps.write_str(&cap_policy_hash(Some(sources)));
             }
         }
-        let selected = self.dep_abi_hashes.iter().filter(|(owner, _)| {
-            owner.starts_with("target-source:")
-                || inputs.owners.contains(*owner)
-                || !inputs.complete
-        });
+        for key in &inputs.owners {
+            if key != owner {
+                if let Some(budget) = self.cap_policy.crate_budgets.get(key) {
+                    deps.write_tag("DependencyBudget");
+                    deps.write_str(key);
+                    deps.write_str(&cap_policy_hash(Some(budget)));
+                }
+            }
+        }
+        let selected = self
+            .dep_abi_hashes
+            .iter()
+            .filter(|(owner, _)| owner.starts_with("target-source:") || !inputs.complete);
         deps.write_u64(selected.clone().count() as u64);
         for (owner, hash) in selected {
             deps.write_dependency(if owner.starts_with("target-source:") {
@@ -565,7 +587,7 @@ impl Frozen<'_> {
             budget,
             dependencies: deps.finish_hex(),
             calls: inputs.calls,
-            reusable: typed && descent_complete && inputs.complete && valid_ownership,
+            reusable: typed && descent_complete && inputs.resolved && valid_ownership,
         }
     }
 
@@ -593,7 +615,11 @@ impl Frozen<'_> {
         groups
             .into_values()
             .map(|mut members| {
-                members.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+                members.sort_by(|a, b| {
+                    a.1.identity
+                        .cmp(&b.1.identity)
+                        .then_with(|| a.1.name.cmp(&b.1.name))
+                });
                 ProofGroup {
                     weight: members
                         .iter()

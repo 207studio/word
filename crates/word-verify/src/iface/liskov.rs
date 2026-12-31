@@ -595,7 +595,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
             match self.contract_formula(&rewritten, st, &ens_subst) {
                 Some(goal) => {
-                    self.check_obligation(
+                    self.check_with_fallback(
                         impl_fn,
                         st,
                         &goal,
@@ -617,6 +617,8 @@ impl<'a> UnitCx<'_, 'a> {
                                 iface_ens.to_source()
                             ),
                         },
+                        None,
+                        Some(crate::smt_bridge::WitnessBinding::Predicate(&rewritten)),
                     );
                 }
                 None => self.push_undecidable(impl_fn, iface_ens),

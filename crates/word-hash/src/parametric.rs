@@ -6,8 +6,8 @@ use std::{
 };
 use word_ast::{DropInfo, FnDecl, Type};
 use word_hir::{
-    canonical_key, DefId, HirCallTarget, HirExprKind as E, HirFn, HirProgram, HirStmtKind as S,
-    HirTy,
+    canonical_key, DefId, HirCallTarget, HirDrop, HirExpr, HirExprKind as E, HirFn, HirLocal,
+    HirParam, HirProgram, HirStmt, HirStmtKind as S, HirTy,
 };
 
 #[derive(Default)]
@@ -71,8 +71,14 @@ fn nominal(ty: &HirTy) -> Option<DefId> {
     }
 }
 
-fn observes_statements(hir: &HirProgram, f: &HirFn, id: DefId) -> bool {
-    let mut stack = vec![f.body.as_slice()];
+fn observes_statements(
+    hir: &HirProgram,
+    body: &[HirStmt],
+    locals: &[HirLocal],
+    params: &[HirParam],
+    id: DefId,
+) -> bool {
+    let mut stack = vec![body];
     while let Some(block) = stack.pop() {
         for stmt in block {
             match &stmt.kind {
@@ -89,12 +95,11 @@ fn observes_statements(hir: &HirProgram, f: &HirFn, id: DefId) -> bool {
                     let word_hir::HirVarRef::Local(local) = root else {
                         return true;
                     };
-                    let Some(mut ty) = f
-                        .locals
+                    let Some(mut ty) = locals
                         .iter()
                         .find(|x| x.id == *local)
                         .map(|x| &x.ty)
-                        .or_else(|| f.params.iter().find(|x| x.local == *local).map(|x| &x.ty))
+                        .or_else(|| params.iter().find(|x| x.local == *local).map(|x| &x.ty))
                     else {
                         return true;
                     };
@@ -133,19 +138,35 @@ fn observes_statements(hir: &HirProgram, f: &HirFn, id: DefId) -> bool {
     false
 }
 
-fn observes(hir: &HirProgram, root: &HirFn, id: DefId) -> bool {
-    let mut stack = vec![root];
+#[derive(Clone, Copy)]
+enum Observer<'a> {
+    Function(&'a HirFn),
+    Drop(&'a HirDrop),
+}
+
+enum Observation {
+    None,
+    Layout,
+    Semantic,
+}
+
+fn observation(hir: &HirProgram, roots: &[Observer<'_>], id: DefId) -> Observation {
+    let mut stack = roots.to_vec();
     let mut seen = BTreeSet::new();
-    while let Some(f) = stack.pop() {
-        if !seen.insert(f.def_id) {
+    let mut result = Observation::None;
+    while let Some(observer) = stack.pop() {
+        let (def, body, locals, params) = match observer {
+            Observer::Function(f) => (f.def_id, &f.body, &f.locals, f.params.as_slice()),
+            Observer::Drop(d) => (d.def, &d.body, &d.locals, &[][..]),
+        };
+        if !seen.insert(def) {
             continue;
         }
-        if observes_statements(hir, f, id) {
-            return true;
+        if observes_statements(hir, body, locals, params, id) {
+            return Observation::Semantic;
         }
-        let mut layout = false;
         let mut unsafe_use = false;
-        f.visit_proof_expressions(|e| {
+        let mut visit = |e: &HirExpr| {
             let is = |t: &HirTy| nominal(t) == Some(id);
             unsafe_use |= match &e.kind {
                 E::FieldAccess(base, _)
@@ -159,14 +180,16 @@ fn observes(hir: &HirProgram, root: &HirFn, id: DefId) -> bool {
                 E::Call { target, .. } | E::MethodCall { target, .. } => match target {
                     HirCallTarget::Direct(callee, _) => {
                         if let Some(next) = hir.fn_by_def(*callee) {
-                            stack.push(next);
+                            stack.push(Observer::Function(next));
                             false
                         } else {
                             true
                         }
                     }
                     HirCallTarget::Intrinsic(_, name, _) => {
-                        layout |= matches!(name.as_str(), "mem.size_of" | "mem.align_of");
+                        if matches!(name.as_str(), "mem.size_of" | "mem.align_of") {
+                            result = Observation::Layout;
+                        }
                         false
                     }
                     _ => true,
@@ -174,39 +197,71 @@ fn observes(hir: &HirProgram, root: &HirFn, id: DefId) -> bool {
                 E::Closure { .. } => true,
                 _ => false,
             };
-        });
-        if layout {
-            if f.def_id == root.def_id
-                || f.is_proof()
-                || f.ensures.is_empty()
-                || hir
-                    .summaries
-                    .get_for_callee(&f.crate_name, &f.name)
-                    .is_none_or(|s| s.transitive_effects.is_empty())
-            {
-                return true;
-            }
-            let mut signature = f.clone();
-            signature.body.clear();
-            signature.visit_proof_expressions(|e|{
-                unsafe_use|=matches!(&e.kind,E::Call{target:HirCallTarget::Intrinsic(_,name,_),..} if matches!(name.as_str(),"mem.size_of"|"mem.align_of"));
-            });
+        };
+        match observer {
+            Observer::Function(f) => f.visit_proof_expressions(&mut visit),
+            Observer::Drop(d) => d.visit_proof_expressions(&mut visit),
         }
         if unsafe_use {
-            return true;
+            return Observation::Semantic;
         }
     }
-    false
+    result
 }
 
 impl ProgramIndex<'_> {
     pub fn proof_types(&self, hir: &HirProgram, drop_info: &DropInfo, f: &FnDecl) -> ProofTypes {
-        if f.mono_origin.is_none() || word_ast::is_closure_body_name(&f.name) {
-            return ProofTypes::default();
+        self.proof_types_with_layout(hir, drop_info, f, |_| None)
+    }
+
+    pub fn proof_types_with_layout(
+        &self,
+        hir: &HirProgram,
+        drop_info: &DropInfo,
+        f: &FnDecl,
+        layout: impl Fn(&Type) -> Option<(u64, u64)>,
+    ) -> ProofTypes {
+        let mut roots = Vec::new();
+        if f.name.starts_with("drop$") {
+            let Some(Type::Struct(name) | Type::Enum(name)) = f.params.first().map(|p| &p.ty)
+            else {
+                return ProofTypes::default();
+            };
+            let Some(id) = hir.defs.lookup_type(&f.crate_name, name) else {
+                return ProofTypes::default();
+            };
+            if !f.body.is_empty() && hir.drop_for_type(id).is_none() {
+                return ProofTypes::default();
+            }
+            let mut pending = vec![id];
+            let mut visited = BTreeSet::new();
+            while let Some(base) = pending.pop() {
+                if !visited.insert(base) {
+                    continue;
+                }
+                if let Some(drop) = hir.drop_for_type(base) {
+                    roots.push(Observer::Drop(drop));
+                }
+                if let Some(s) = hir.struct_by_def(base) {
+                    pending.extend(s.fields.iter().filter_map(|(_, ty)| nominal(ty)));
+                }
+                if let Some(e) = hir.enum_by_def(base) {
+                    pending.extend(
+                        e.variants
+                            .iter()
+                            .filter_map(|v| nominal(v.payload.as_ref()?)),
+                    );
+                }
+            }
+        } else {
+            if f.mono_origin.is_none() || word_ast::is_closure_body_name(&f.name) {
+                return ProofTypes::default();
+            }
+            let Some(root) = hir.fn_by_name(&f.crate_name, &f.name) else {
+                return ProofTypes::default();
+            };
+            roots.push(Observer::Function(root));
         }
-        let Some(root) = hir.fn_by_name(&f.crate_name, &f.name) else {
-            return ProofTypes::default();
-        };
         let mut pending: Vec<_> = f
             .params
             .iter()
@@ -277,12 +332,23 @@ impl ProgramIndex<'_> {
                     .iface_impls
                     .iter()
                     .any(|i| crate::index::last_segment(&i.target_base) == short)
-                || observes(hir, root, id)
+                || drop_info.is_move_only(ty)
             {
                 continue;
             }
-            let copy = !drop_info.is_move_only(ty);
-            let slot = format!("$T{}:{copy}:{opaque}:{}", params.len(), ty.is_linear());
+            let slot = match observation(hir, &roots, id) {
+                Observation::Semantic => continue,
+                Observation::None => format!("$T{}:true:{opaque}:{}", params.len(), ty.is_linear()),
+                Observation::Layout => {
+                    if !matches!(ty, Type::Struct(_)) {
+                        continue;
+                    }
+                    let Some((size @ 1.., align @ 1..)) = layout(ty) else {
+                        continue;
+                    };
+                    format!("$opaque_sz{size}_al{align}_{}:{opaque}", params.len())
+                }
+            };
             params.insert(short.as_str(), slot.clone());
             for original in [short.clone(), canonical_key(&def.crate_name, short)] {
                 symbols.abstracted.insert(original.clone());
@@ -335,6 +401,14 @@ impl ProgramIndex<'_> {
                 symbols
                     .types
                     .insert(canonical_key(owner, name), canonical_key(owner, &mapped));
+                let drop_name =
+                    |ty: &str| format!("drop${}", canonical_key(owner, ty).replace("::", "$"));
+                let drop = drop_name(name);
+                let alias = drop_name(&mapped);
+                symbols
+                    .functions
+                    .insert(canonical_key(owner, &drop), canonical_key(owner, &alias));
+                symbols.functions.insert(drop, alias);
                 symbols.types.insert(name.clone(), mapped);
             }
         }

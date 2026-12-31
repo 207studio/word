@@ -461,6 +461,7 @@ impl Parser {
                 iface_args,
                 target_ty,
                 target_base,
+                target_move_only: false,
                 method_fns,
                 span: impl_span,
             });

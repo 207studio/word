@@ -585,8 +585,7 @@ impl<'a> UnitCx<'_, 'a> {
             Formula::ge(e.clone(), LinExpr::constant(lo)),
             Formula::le(e.clone(), LinExpr::constant(hi)),
         ]);
-        self.check_executable(
-            crate::hir_view::CheckAt::Arithmetic,
+        self.check_with_fallback(
             f,
             st,
             &goal,
@@ -597,6 +596,10 @@ impl<'a> UnitCx<'_, 'a> {
                 span: &expr.span,
                 hint: "constrain operands via `req`/`inv` or use explicit `+%`/`-%`/`*%`",
             },
+            Some(crate::hir_view::CheckAt::Arithmetic),
+            Some(crate::smt_bridge::WitnessBinding::Bounded(
+                "result", &e, lo, hi,
+            )),
         );
         st.ranges.push((e.clone(), lo, hi));
         Some(e)

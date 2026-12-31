@@ -24,7 +24,7 @@ pub(crate) struct FrozenRange {
 }
 
 impl FrozenRange {
-    fn closest_literal(&self, value: i128) -> Option<i64> {
+    fn fixed_bounds(&self) -> Option<(i128, i128)> {
         let mut lower = i128::MIN;
         let mut upper = i128::MAX;
         for part in &self.intervals {
@@ -35,7 +35,12 @@ impl FrozenRange {
                     .checked_sub(i128::from(!part.closed))?,
             );
         }
-        if lower > upper || (lower..=upper).contains(&value) {
+        (lower <= upper && !self.intervals.is_empty()).then_some((lower, upper))
+    }
+
+    fn closest_literal(&self, value: i128) -> Option<i64> {
+        let (lower, upper) = self.fixed_bounds()?;
+        if (lower..=upper).contains(&value) {
             return None;
         }
         i64::try_from(value.clamp(lower, upper)).ok()
@@ -422,8 +427,16 @@ impl UnitCx<'_, '_> {
                 hint: "guard the value or supply a contract that preserves its range",
             },
             None,
-            if code == "E_POSTCOND_FAIL" {
-                Some(WitnessBinding::Operand("ret", value))
+            if matches!(code, "E_POSTCOND_FAIL" | "E_RANGE_WRITE") && call.is_none() {
+                let name = if code == "E_POSTCOND_FAIL" {
+                    "ret"
+                } else {
+                    "value"
+                };
+                Some(match range.fixed_bounds() {
+                    Some((lo, hi)) => WitnessBinding::Bounded(name, value, lo, hi),
+                    None => WitnessBinding::Operand(name, value),
+                })
             } else {
                 call.map(WitnessBinding::Arguments)
             },

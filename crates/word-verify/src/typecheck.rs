@@ -232,7 +232,7 @@ impl<'a> UnitCx<'_, 'a> {
             return;
         }
         if let Some((why, hint)) =
-            self.enum_comparison_error(&f.crate_name, op, (a.as_ref(), l), (b.as_ref(), r))
+            self.enum_comparison_error(&f.crate_name, op, (a.as_ref(), l), (b.as_ref(), r), false)
         {
             self.enum_comparison_mismatch(f, whole, &why, hint);
             return;

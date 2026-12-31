@@ -2,7 +2,7 @@ mod candidates;
 mod plan;
 mod replay;
 mod snapshot;
-pub(crate) use plan::{missing_effect_edit, syntax_edits};
+pub(crate) use plan::{call_edits, missing_effect_edit, syntax_edits};
 #[path = "spec_lock.rs"]
 pub mod spec_lock;
 
@@ -19,7 +19,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const DEFAULT_BUDGET_MS: u64 = 12_000;
-const SAFE_EFFECTS_BUDGET_MS: u64 = 120_000;
+const EXTENDED_BUDGET_MS: u64 = 120_000;
 pub const USAGE: &str = "<file.word> [--check] [--budget-ms=N] [--no-cache] [--spec-lock=<baseline.word>] [--allow-safe-effects] [--format=agent|human] [--target=<t>] [--std=DIR]";
 
 struct Options<'a> {
@@ -87,17 +87,25 @@ fn options(args: &[String]) -> Option<Options<'_>> {
     {
         return None;
     }
+    let file = file?;
+    let std_dir = std_dir.map(Path::new);
+    let budget_ms = budget_ms.unwrap_or_else(|| {
+        let parent = Path::new(file).parent().unwrap_or(Path::new("."));
+        if allow_safe_effects
+            || crate::load::std_root(parent, std_dir).is_ok_and(|root| root.is_some())
+        {
+            EXTENDED_BUDGET_MS
+        } else {
+            DEFAULT_BUDGET_MS
+        }
+    });
     let flags = Flags {
         use_cache,
         check,
-        budget: Duration::from_millis(budget_ms.unwrap_or(if allow_safe_effects {
-            SAFE_EFFECTS_BUDGET_MS
-        } else {
-            DEFAULT_BUDGET_MS
-        })),
+        budget: Duration::from_millis(budget_ms),
         allow_safe_effects,
     };
-    Some(flags.bind(file?, target, std_dir.map(Path::new)))
+    Some(flags.bind(file, target, std_dir))
 }
 
 fn report_error(agent: bool, exit: i32, issue: Issue) -> i32 {

@@ -63,12 +63,32 @@ impl<'a> UnitCx<'_, 'a> {
             let fatal = function_diags.iter().any(|d| d.fatal_semantic_error());
             let mut seen = std::collections::HashSet::new();
             let mut undecidable = None;
+            let moved: std::collections::HashSet<_> = function_diags
+                .iter()
+                .filter(|d| d.code == "E_USE_AFTER_MOVE")
+                .map(|d| d.span)
+                .collect();
+            let detailed_frees: std::collections::HashSet<_> = function_diags
+                .iter()
+                .filter(|d| {
+                    d.code == "E_USE_AFTER_FREE"
+                        && d.violated_contract.as_deref() != Some("backing buffer live")
+                })
+                .map(|d| d.span)
+                .collect();
             let detailed_views: std::collections::HashSet<_> = function_diags
                 .iter()
                 .filter(|d| d.code == "E_VIEW_MUTATE" && d.violated_contract.is_some())
                 .map(|d| d.span)
                 .collect();
             function_diags.retain(|d| {
+                if d.code == "E_USE_AFTER_FREE"
+                    && (moved.contains(&d.span)
+                        || d.violated_contract.as_deref() == Some("backing buffer live")
+                            && detailed_frees.contains(&d.span))
+                {
+                    return false;
+                }
                 if fatal && d.proof_failure() {
                     return false;
                 }

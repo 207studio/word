@@ -77,6 +77,7 @@ impl<'a> ProgramIndex<'a> {
                     for (cf, _) in matches {
                         if closure == Closure::Verified {
                             refs.owners.insert(cf.crate_name.clone());
+                            refs.types.extend(cf.method_of.iter().cloned());
                         }
                         let key = word_hir::canonical_key(&cf.crate_name, &cf.name);
                         if refs.names.is_some()
@@ -127,6 +128,9 @@ impl<'a> ProgramIndex<'a> {
                     for s in decls {
                         if closure == Closure::Verified {
                             refs.owners.insert(s.crate_name.clone());
+                            for ty in &s.instance_args {
+                                collect_type_refs(ty, refs);
+                            }
                         }
                         for (_, fty) in &s.fields {
                             collect_type_refs(fty, refs);
@@ -255,10 +259,12 @@ impl<'a> ProgramIndex<'a> {
                         .ifaces
                         .iter()
                         .any(|name| last_segment(name) == last_segment(&imp.iface_name))
-                        && !imp
-                            .method_fns
-                            .iter()
-                            .any(|(_, name)| refs.callees.contains(name))
+                        && !imp.method_fns.iter().any(|(_, name)| {
+                            refs.callees.contains(name)
+                                || refs
+                                    .callees
+                                    .contains(&word_hir::canonical_key(&imp.crate_name, name))
+                        })
                     {
                         continue;
                     }
@@ -363,7 +369,7 @@ impl<'a> ProgramIndex<'a> {
                 h.write_str(callee);
             } else {
                 h.write_tag("callee_unresolved");
-                h.write_str(&format!("UNRESOLVED:{}", callee));
+                h.write_str(&format!("UNRESOLVED:{}", name));
             }
         }
 

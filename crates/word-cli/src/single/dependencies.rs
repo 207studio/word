@@ -15,7 +15,7 @@ pub(super) fn hash_path(inputs: &mut DomainHasher, path: &Path) {
     inputs.write_str(&path.to_string_lossy().replace('\\', "/"));
 }
 
-pub(super) fn hash_spec(inputs: &mut DomainHasher, graph: &word_pkg::WorkspaceGraph, name: &str) {
+pub(crate) fn hash_spec(inputs: &mut DomainHasher, graph: &word_pkg::WorkspaceGraph, name: &str) {
     let spec = &graph.crates[name];
     inputs.write_str(name);
     inputs.write_str(&cap_policy_hash(graph.model_sources.get(name)));
@@ -244,8 +244,8 @@ impl Dependencies {
 pub(crate) fn audited_templates(
     ws: &ResolvedWorkspace,
     cache: &ProofLayers,
-) -> (BTreeSet<String>, usize) {
-    let mut hits = 0;
+) -> (BTreeSet<String>, BTreeMap<String, usize>) {
+    let mut hits = BTreeMap::new();
     let templates = ws
         .graph
         .topo_order
@@ -256,7 +256,7 @@ pub(crate) fn audited_templates(
             summary.load(ws, name, &key, cache, &ProofOptions::default())
         })
         .flat_map(|result| {
-            hits += result.cache_hits;
+            hits.insert(result.crate_name, result.cache_hits);
             result.instantiated
         })
         .collect();

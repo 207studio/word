@@ -151,7 +151,7 @@ impl UnitCx<'_, '_> {
         matches!(ty, Type::Struct(name) | Type::Generic {name,..} if self.structs.contains_key(name))
     }
 
-    fn record_paths(&self, ty: &Type) -> Option<Vec<(String, Type)>> {
+    pub(crate) fn record_paths(&self, ty: &Type) -> Option<Vec<(String, Type)>> {
         let mut pending = vec![(String::new(), ty.clone())];
         let mut paths = Vec::new();
         while let Some((prefix, ty)) = pending.pop() {

@@ -121,8 +121,9 @@ fn build_reuses_workspace_proofs_and_invalidates_private_bodies() {
     assert_eq!(count(&built, "fresh_queries"), 0, "{built}");
     assert!(count(&built, "bytes") > 0);
     let warm = run("verify", 0);
+    let (_, crates) = warm.split_once(r#""crates": ["#).unwrap();
     assert_eq!(
-        warm.matches(r#""verify_us": 0,"#).count(),
+        crates.matches(r#""verify_us": 0,"#).count(),
         count(&warm, "crates_verified")
     );
     run("audit", 0);

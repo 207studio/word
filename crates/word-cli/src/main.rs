@@ -67,36 +67,37 @@ impl LoadError {
     }
 }
 
+const COMMANDS: &[(&str, &str)] = &[
+    ("verify", "<file.word> [--deny-warnings] [--spec-lock=<baseline.word> [--allow-safe-effects] [--lock-tests] [--lock-asserts]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]"),
+    ("build", "<file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]"),
+    ("run", "<file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache] [-- args...]\n       wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"),
+    #[cfg(unix)]
+    ("test", test::USAGE),
+    ("fix", fix::USAGE),
+    ("ir", "<file.word> [--no-opt] [--target=<t>] [--std=DIR]"),
+    ("fmt", "[--check] <file.word|dir>..."),
+    ("inspect", "<file.word|dir> [--std=DIR] [--format=agent|human]"),
+    ("parallel-check", "<base.word> <agent_a.word> <agent_b.word> [--std=DIR] [--format=agent|human]"),
+    ("parallel-merge", "<base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--std=DIR] [--allow-contract-weakening] [--format=agent|human]"),
+];
+
 fn usage() {
     eprintln!(
         "WORD v{} — Universal 6-Platform & Bare-Metal Proof-Carrying Language",
         env!("CARGO_PKG_VERSION")
     );
     eprintln!("Usage:");
+    for (cmd, args) in COMMANDS {
+        eprintln!("  wordc {cmd:<14} {args}");
+    }
     eprintln!("  Proof options for verify, build, run, test and ir: --solver=z3 (fallback on Unknown), --runtime-checks (trap on unproved arithmetic or bounds)");
-    eprintln!("  wordc verify         <file.word> [--deny-warnings] [--spec-lock=<baseline.word> [--allow-safe-effects] [--lock-tests] [--lock-asserts]] [--target=<t>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --deny-warnings    Reject verification warnings with E_WARNINGS_DENIED (also for ws verify)");
     eprintln!("    --lock-tests       Preserve the bodies of baseline test_* functions");
     eprintln!("    --lock-asserts     Preserve each baseline assertion, including duplicates");
-    eprintln!("  wordc build          <file.word> [-o <out>] [--target=<t>] [--emit=obj] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--release] [--debug|-g] [--size-report] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache]");
     eprintln!("    --debug, -g        Include debug information for linux-x64 executables and macos-arm64 objects or native executables");
-    eprintln!("  wordc run            <file.word> [--release] [--link-lib=<name>] [--link-search=<dir>] [--std=DIR] [--format=agent|human] [--jobs=N] [--no-cache] [-- args...]");
-    eprintln!(
-        "  wordc run --interp   <file.word> [--steps=N] [--call-depth=N] [--leak-check] [--std=DIR] [--target=<t>] [--no-cache]"
-    );
-    #[cfg(unix)]
-    eprintln!("  wordc test           {}", test::USAGE);
-    eprintln!("  wordc ir             <file.word> [--no-opt] [--target=<t>] [--std=DIR]");
-    eprintln!("  wordc fix            {}", fix::USAGE);
-    eprintln!("  wordc fmt            [--check] <file.word|dir>...");
-    eprintln!("  wordc inspect        <file.word|dir> [--std=DIR] [--format=agent|human]");
-    eprintln!(
-        "  wordc parallel-check <base.word> <agent_a.word> <agent_b.word> [--std=DIR] [--format=agent|human]"
-    );
-    eprintln!("  wordc parallel-merge <base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--std=DIR] [--allow-contract-weakening] [--format=agent|human]");
     eprintln!("  Targets: {}", ws::target_list());
     eprintln!();
-    ws::ws_usage();
+    eprint!("{}", ws::ws_usage());
 }
 
 pub fn load_program_with_imports(entry: &str) -> Result<(ast::Program, SourceMap), LoadError> {
@@ -471,13 +472,21 @@ fn compiler_main() {
     }
 
     let cmd = args[1].as_str();
-    match cmd {
-        "run" | "verify" | "build" | "test" | "fix" | "inspect" | "ir" | "parallel-check"
-        | "parallel-merge"
-            if wants_help(&args[2..]) =>
-        {
-            usage()
+    if wants_help(&args[2..]) {
+        if let Some((_, usage)) = COMMANDS.iter().find(|(name, _)| *name == cmd) {
+            println!("Usage: wordc {cmd} {usage}");
+            if matches!(cmd, "verify" | "build" | "run" | "ir") {
+                println!("Proof options: --solver=z3 --runtime-checks");
+            }
+            return;
         }
+        if cmd == "audit" {
+            println!("Usage: wordc audit [dir] [--target=<t>] [--std=DIR] [--format=agent|human]");
+            return;
+        }
+    }
+    match cmd {
+        "audit" => ws::dispatch_ws(&args[1..]),
         "-h" | "--help" => {
             usage();
             process::exit(0);

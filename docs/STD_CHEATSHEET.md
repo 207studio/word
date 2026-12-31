@@ -1,18 +1,20 @@
 # WORD standard library and syntax
 
-See [docs/STD_API.md](STD_API.md) for the generated catalog of all 426 public functions across 11 std crates.
+See [docs/STD_API.md](STD_API.md) for the generated catalog of all 427 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
-- `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check.
+- `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
 
 ## `Word.toml` checks under `ws verify --spec-lock` and `ws parallel-merge`
 
 - Root `[workspace]` lists member paths in `members` and trusted crate names in `trusted_seals`. The lock rejects member removals and new trusted crates.
-- Crate `[package]` sets `name`, `kind` (`"bin"` or `"lib"`), entry path `entry`, direct dependencies `deps` and supported `targets`. The lock rejects kind changes, entry changes that drop exports and target removals.
+- Crate `[package]` sets `name`, `kind` (`"bin"` or `"lib"`), entry path `entry`, direct dependencies `deps` and supported `targets`. The lock compares exports across an `entry` rename. It permits preserved or stronger contracts and rejects missing or weakened exports, kind changes and target removals.
 - In `[package]`, `sealed_effects` must be a subset of `allowed_effects`. Only crates listed in the root `trusted_seals` can seal effects. The lock rejects widening or removing `allowed_effects` and adding sealed effects.
 - Native FFI `[link]` lists library names in `libs` and package-relative directories in `search`. Any change to either list requires `--allow-contract-weakening`.
+
+`wordc fix` recognizes inline variables in `println!("total={total}")`. With `use std_collections::*;`, it can rewrite `String::new()` to `string_new()` and `Vec::new()` to `vec_new()` when an annotation or the first `push` determines the element type.
 
 Use hyphens in package names and underscores in imports. For example, put these lines in the member manifest.
 
@@ -51,13 +53,12 @@ With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap. 
 
 ### `use std_collections::*;`
 
-Call `vec_new::<T>()`, `map_new::<K, V>()` or `string_new()` with `eff { mem }`. Call methods on values, e.g. `xs.push(42);`, `m.insert(7, 42);` or `s.push_str("ok");`.
-
 | Owner | Signature | Effects |
 | --- | --- | --- |
 | Free | `fn vec_new<T>() -> Vec<T>` | mem |
 | Free | `fn map_new<K: Hash + Eq, V>() -> HashMap<K, V>` | mem |
 | Free | `fn string_new() -> String` | mem |
+| Vec | `fn clone(view self) -> Vec<T>` | mem |
 | Vec | `fn len(view self) -> i64` | pure |
 | Vec | `fn push(inout self, own x: T)` | mem |
 | Vec | `fn get(view self, i: i64{0..self.len}) -> T` | mem |
@@ -73,10 +74,12 @@ Call `vec_new::<T>()`, `map_new::<K, V>()` or `string_new()` with `eff { mem }`.
 | String | `fn trim(view self) -> Result<String, i64>` | mem |
 
 Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
-Use `xs.len()` in code and `xs.len` in contracts.
-Use `for x in vec { ... }` to visit each element. The loop borrows the vector. Mutate it after the loop.
+Use `xs.len()` in code and `xs.len` in contracts. A `for x in vec { ... }` loop borrows the vector until the loop ends.
+`xs.clone()` and map reads by value support Copy types (including user structs), `String` and vectors of these types. For `groups: HashMap<String, Vec<i64>>`, `let group: Option<Vec<i64>> = groups.get_str("blue");` returns an independent vector on a hit.
 For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
+With `eff { io }`, `io.print("name> ")` writes without a newline and `let n: i64 = io.read(buf);` reads stdin into a writable `Slice<u8>`. Use the returned byte count, which can be shorter than the buffer. Zero indicates EOF for a nonempty buffer.
+
 Print a `String` with `io.println(s.as_slice())` in `eff { mem, io }`. `io.println` accepts a `Slice<u8>` or scalar.
 
 ### Common calls by module
@@ -96,10 +99,8 @@ Import each module with `use module_name::*;`. These fragments assume compatible
 For `Vec::map`, `Vec::retain` and `Vec::pop` with `mem`, use `let ys: Vec<i64> = xs.map(|x| x +% 1); ys.retain(|x| x > 0); let last = ys.pop();` (`Option<i64>`).
 Create a `std_core::Rng` with `let rng = rng_new(1);`. Advance it with `let bits = rng.next_u64();` (`Rng::next_u64`).
 
-Use native `wordc run app.word -- arg1 arg2` for real arguments, filesystem access, sockets or linked C calls.
-Everything after `--` goes to the program, including strings beginning with a dash.
-The pure interpreter (`wordc run --interp app.word`) supports console streams, environment and cwd.
-It supplies only a synthetic argv[0] and rejects unsupported OS operations such as opening files or sockets.
+Use native `wordc run app.word -- arg1 arg2` for files, sockets or linked C calls. It forwards every argument after `--`, including flags.
+`wordc run --interp app.word` supports console streams, environment and cwd, with only a synthetic argv[0].
 
 ### Collection & PRNG helpers (v3.9.0)
 
@@ -111,7 +112,7 @@ It supplies only a synthetic argv[0] and rejects unsupported OS operations such 
 
 ## Language and verification tips
 
-- `ens match ret` supports scalar, tuple, struct-field and nested payload bindings, including multi-field enum variants. For tuples, use `ens ret.0 <= ret.1` or `ens match ret { (a, b) => a <= b }`.
+- `ens match ret` supports scalars, tuples, direct structs (`ens match ret { Pair { a, b } => a <= b }`) and nested payloads (`ens match ret { .Ok(Pair { a, b }) => a <= b, .Err(.Worse(p, q)) => p < q, _ => true }`). With a known concrete layout, `mem.size_of::<T>()` is a pure constant in contracts, e.g. `ens ret == mem.size_of::<i64>()`. An unresolved type parameter has no known layout.
 - Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
 - Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
 - `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
@@ -173,8 +174,5 @@ fn count(n: i64) -> i64 req 0 <= n && n <= 20 ens ret == n {
     while i < n inv 0 <= i && i <= n dec n - i { i += 1; }
     ret i;
 }
-fn main() -> i64 {
-    if count(7) != 7 { ret 1; }
-    ret 0;
-}
+fn main() -> i64 { ret if count(7) == 7 { 0 } else { 1 }; }
 ```

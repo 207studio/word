@@ -1451,6 +1451,11 @@ impl<'a> Mono<'a> {
             iface_impls: program.iface_impls.clone(),
             ..Program::default()
         };
+        for imp in &mut out.iface_impls {
+            if !imp.type_params.is_empty() {
+                imp.target_move_only = self.drop_info().is_move_only(&imp.target_ty);
+            }
+        }
         for f in &program.functions {
             if f.type_params.is_empty() {
                 continue;

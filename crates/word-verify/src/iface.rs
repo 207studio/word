@@ -11,34 +11,39 @@ mod liskov;
 pub(crate) use dependency::key_dependency;
 
 #[test]
-fn copy_bound_excludes_only_concrete_move_only_targets() {
+fn copy_bound_excludes_move_only_targets() {
     use word_parse::{lexer::tokenize, parser::Parser};
 
     let blanket = "impl<T: Copy> Kind for T { fn kind(view self) -> i64 { ret 1; } }";
-    let explicit = "impl Kind for Item { fn kind(view self) -> i64 { ret 2; } }";
-    for (a, b) in [(blanket, explicit), (explicit, blanket)] {
-        for (drop_decl, overlaps) in [("drop Inner(self) {}", false), ("", true)] {
-            let src = format!(
-                "struct Inner {{ n: i64 }}
-                 struct Item {{ value: Inner }}
-                 {drop_decl}
-                 iface Kind {{ fn kind(view self) -> i64; }}
-                 {a} {b}
-                 fn which<T: Kind>(view x: T) -> i64 {{ ret x.kind(); }}
-                 fn probe(view x: Item) -> i64 {{ ret which(x); }}"
-            );
-            let parsed = Parser::new(tokenize(&src).unwrap())
-                .parse_program()
-                .unwrap();
-            let program = word_mono::elaborate_program(&parsed).unwrap();
-            let report = crate::Verifier::new(&program).verify_uncached();
-            let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
-            let expected: &[_] = if overlaps {
-                &["E_IFACE_DUPLICATE_IMPL"]
-            } else {
-                &[]
-            };
-            assert_eq!(codes, expected, "{src}");
+    for (item, explicit, probe) in [
+        ("Item", "impl Kind for Item", "Item"),
+        ("Item<T>", "impl<T> Kind for Item<T>", "Item<i64>"),
+    ] {
+        let explicit = format!("{explicit} {{ fn kind(view self) -> i64 {{ ret 2; }} }}");
+        for (a, b) in [(blanket, explicit.as_str()), (explicit.as_str(), blanket)] {
+            for (drop_decl, overlaps) in [("drop Inner(self) {}", false), ("", true)] {
+                let src = format!(
+                    "struct Inner {{ n: i64 }}
+                     struct {item} {{ value: Inner }}
+                     {drop_decl}
+                     iface Kind {{ fn kind(view self) -> i64; }}
+                     {a} {b}
+                     fn which<T: Kind>(view x: T) -> i64 {{ ret x.kind(); }}
+                     fn probe(view x: {probe}) -> i64 {{ ret which(x); }}"
+                );
+                let parsed = Parser::new(tokenize(&src).unwrap())
+                    .parse_program()
+                    .unwrap();
+                let program = word_mono::elaborate_program(&parsed).unwrap();
+                let report = crate::Verifier::new(&program).verify_uncached();
+                let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code).collect();
+                let expected: &[_] = if overlaps {
+                    &["E_IFACE_DUPLICATE_IMPL"]
+                } else {
+                    &[]
+                };
+                assert_eq!(codes, expected, "{src}");
+            }
         }
     }
 }
@@ -152,15 +157,13 @@ impl<'a> UnitCx<'_, 'a> {
         let Type::TypeParam(target) = &imp.target_ty else {
             return false;
         };
-        other.type_params.is_empty()
-            && imp.type_bounds.iter().any(|(tp, bounds)| {
-                tp == target
-                    && bounds
-                        .iter()
-                        .filter_map(Bound::interface)
-                        .any(|b| b.iface == "Copy")
-            })
-            && self.drop_info.is_move_only(&other.target_ty)
+        imp.type_bounds.iter().any(|(tp, bounds)| {
+            tp == target
+                && bounds
+                    .iter()
+                    .filter_map(Bound::interface)
+                    .any(|b| b.iface == "Copy")
+        }) && (other.target_move_only || self.drop_info.is_move_only(&other.target_ty))
     }
 
     pub(crate) fn verify_iface_impls_inner(&mut self, only_crate: &str, pre_mono: bool) {

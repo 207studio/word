@@ -241,6 +241,7 @@ impl<'a> HirView<'a> {
         source: &'a Program,
         externs: impl IntoIterator<Item = std::sync::Arc<FnDecl>>,
         program: Cow<'a, HirProgram>,
+        layouts: Option<&crate::TypeLayouts>,
     ) -> Self {
         let mut program = program;
         if program
@@ -253,7 +254,7 @@ impl<'a> HirView<'a> {
                 .iter()
                 .cloned()
                 .filter_map(|mut error| {
-                    if crate::proof_match::validate(source, &program, &mut error) {
+                    if crate::proof_match::validate(source, &program, layouts, &mut error) {
                         None
                     } else {
                         Some(error)

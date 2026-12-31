@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use word_ast::{Applicability, EditCandidate, SourceSnapshot, Span};
 use word_hash::sha256_hex;
 use word_hir::{HirExprKind, HirNodeIndex, HirTy};
-use word_parse::lexer::{tokenize, TokenKind};
+use word_parse::lexer::{tokenize, Token, TokenKind};
 
 use super::replay::{Problem, Review};
 use crate::scan::Scan;
@@ -69,7 +69,27 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     edits
 }
 
-fn println_types(scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
+fn captures(literal: &str) -> Option<Vec<&str>> {
+    let mut names = Vec::new();
+    let mut rest = literal.strip_prefix('"')?.strip_suffix('"')?;
+    while let Some(i) = rest.find(['{', '}']) {
+        rest = &rest[i..];
+        if rest.starts_with("{{") || rest.starts_with("}}") || rest.starts_with("{}") {
+            rest = &rest[2..];
+            continue;
+        }
+        let (name, tail) = rest.strip_prefix('{')?.split_once('}')?;
+        if !matches!(tokenize(name).ok()?.as_slice(), [Token {kind: TokenKind::Ident(id), ..}, Token {kind: TokenKind::Eof, ..}] if id == name)
+        {
+            return None;
+        }
+        names.push(name);
+        rest = tail;
+    }
+    Some(names)
+}
+
+fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
     use TokenKind::*;
     let mut tokens = Vec::new();
     for (i, token) in scan.tokens.iter().enumerate() {
@@ -80,9 +100,26 @@ fn println_types(scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
         {
             continue;
         }
+        if matches!(token.kind, Str(_))
+            && i >= 3
+            && scan.tokens[i - 1].kind == LParen
+            && scan.tokens[i - 2].kind == Bang
+            && matches!(&scan.tokens[i-3].kind, Ident(name) if name == "println")
+        {
+            for name in captures(&text[scan.spans[i].clone()])? {
+                for kind in [Ident(name.into()), Comma] {
+                    tokens.push(Token {
+                        kind,
+                        span: token.span,
+                    });
+                }
+            }
+        }
         tokens.push(token.clone());
     }
-    let program = word_parse::Parser::new(tokens).parse_program_raw().ok()?;
+    let program = word_parse::Parser::new(tokens)
+        .parse_program_syntax()
+        .ok()?;
     let hir = word_hir::build_hir(&program);
     let functions = program
         .functions
@@ -97,12 +134,20 @@ fn println_types(scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
     let mut types = HashMap::new();
     for index in functions.chain(drops).flatten() {
         for (expr, typed) in index.expressions() {
-            if matches!(&expr.kind, word_ast::ExprKind::Call { callee, .. } if callee == "println")
-            {
-                let HirExprKind::Call { args, .. } = &typed.kind else {
-                    return None;
-                };
-                types.insert(expr.span, args.iter().map(|arg| arg.ty.clone()).collect());
+            match &typed.kind {
+                HirExprKind::Call { args, .. } if matches!(&expr.kind, word_ast::ExprKind::Call { callee, .. } if callee == "println") =>
+                {
+                    types.insert(expr.span, args.iter().map(|arg| arg.ty.clone()).collect());
+                }
+                HirExprKind::MethodCall { args, method, .. } if method == "push" => {
+                    if let word_ast::ExprKind::MethodCall { receiver, .. } = &expr.kind {
+                        types.insert(
+                            receiver.span,
+                            args.iter().map(|arg| arg.ty.clone()).collect(),
+                        );
+                    }
+                }
+                _ => (),
             }
         }
     }
@@ -154,9 +199,15 @@ fn println_call(
         return Some((end, "io.println()".into()));
     };
     if !matches!(scan.tokens[open + 1].kind, Str(_)) {
-        return values
-            .is_empty()
-            .then(|| (end, format!("io.println({literal})")));
+        if !values.is_empty() {
+            return None;
+        }
+        let value = match types.and_then(|args| args.first()) {
+            Some(HirTy::Bool) => print_value(literal, &HirTy::Bool)?,
+            _ if matches!(literal, "true" | "false") => format!(r#""{literal}""#),
+            _ => literal.to_owned(),
+        };
+        return Some((end, format!("io.println({value})")));
     }
     if scan.spans[open + 1].len() != literal.len() {
         return None;
@@ -166,7 +217,9 @@ fn println_call(
         .strip_suffix('"')?
         .chars()
         .peekable();
-    let formatted = collections && !values.is_empty();
+    let names = captures(literal)?;
+    let formatted = collections && (!values.is_empty() || !names.is_empty());
+    let mut named = names.iter().enumerate();
     let mut parts = String::new();
     let mut outputs = Vec::new();
     let mut captures = values.iter().enumerate();
@@ -178,8 +231,17 @@ fn println_call(
                     parts.push(c);
                 }
             }
-            '{' if chars.next_if_eq(&'}').is_some() => {
-                let (index, arg) = captures.next()?;
+            '{' => {
+                let (index, arg) = if chars.next_if_eq(&'}').is_some() {
+                    let (index, &arg) = captures.next()?;
+                    (names.len() + 1 + index, arg)
+                } else {
+                    let (index, &name) = named.next()?;
+                    for _ in 0..=name.chars().count() {
+                        chars.next()?;
+                    }
+                    (index, name)
+                };
                 if arg.contains(['\r', '\n']) {
                     return None;
                 }
@@ -200,10 +262,10 @@ fn println_call(
                         outputs.push(format!(r#""{parts}""#));
                         parts.clear();
                     }
-                    outputs.push(print_value(arg, types?.get(index + 1)?)?);
+                    outputs.push(print_value(arg, types?.get(index)?)?);
                 }
             }
-            '{' | '}' => return None,
+            '}' => return None,
             _ => parts.push(c),
         }
     }
@@ -263,16 +325,47 @@ fn typed_vec(scan: &Scan, at: usize) -> bool {
         && (last.kind == Ret || matches!(prefix[at - 2].kind, Gt | Shr))
 }
 
-fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
+fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Option<String> {
     use TokenKind::*;
-    let mut out = text.to_owned();
+    let tokens = &scan.tokens;
+    let [binding, variable, equals] = tokens.get(at.checked_sub(3)?..at)? else {
+        return None;
+    };
+    let Ident(name) = &variable.kind else {
+        return None;
+    };
+    if binding.kind != Let || equals.kind != Eq {
+        return None;
+    }
+    let first = tokens[at + 5..]
+        .iter()
+        .take_while(|t| !matches!(t.kind, LBrace | RBrace | Fn))
+        .find(|t| matches!(&t.kind, Ident(id) if id == name))?;
+    let [ty] = types.get(&first.span)?.as_slice() else {
+        return None;
+    };
+    if !ty.is_scalar() && !matches!(ty, HirTy::F32 | HirTy::F64) {
+        return None;
+    }
+    Some(ty.to_ast(&Default::default()).display())
+}
+
+pub(crate) fn call_edits(
+    file: &str,
+    text: &str,
+    scan: &Scan,
+    macros: bool,
+) -> Option<Vec<EditCandidate>> {
+    use TokenKind::*;
+    let mut edits = Vec::new();
+    let snapshot = SourceSnapshot::new(0, text);
+    let hash = sha256_hex(text.as_bytes());
     let tokens = &scan.tokens;
     let collections = tokens.windows(2).any(|pair| {
         pair[0].kind == Use && matches!(&pair[1].kind, Ident(name) if name == "std_collections")
     });
-    let types = (!collections && problem.message.contains("Rust macros"))
-        .then(|| println_types(scan))
-        .flatten();
+    let types = std::cell::OnceCell::new();
+    let types = || types.get_or_init(|| call_types(text, scan)).as_ref();
     let mut limit = tokens.len();
     for i in (0..tokens.len()).rev() {
         if i > 0 && matches!(tokens[i - 1].kind, Dot | ColonColon | Fn) {
@@ -282,23 +375,26 @@ fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
             continue;
         };
         let (last, replacement) = match name.as_str() {
-            "println"
-                if problem.message.contains("Rust macros")
-                    && tokens[i + 1].kind == Bang
-                    && tokens[i + 2].kind == LParen =>
-            {
-                let args = types.as_ref().and_then(|t| t.get(&tokens[i].span));
+            "println" if macros && tokens[i + 1].kind == Bang && tokens[i + 2].kind == LParen => {
+                let args = types().and_then(|t| t.get(&tokens[i].span));
                 println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))?
             }
-            "Vec"
-                if problem.message.contains("Vec::new")
+            "Vec" | "String"
+                if collections
                     && tokens[i + 1].kind == ColonColon
                     && tokens[i + 2].kind == New
                     && tokens[i + 3].kind == LParen
-                    && tokens[i + 4].kind == RParen
-                    && typed_vec(scan, i) =>
+                    && tokens[i + 4].kind == RParen =>
             {
-                (i + 2, "vec_new".to_string())
+                let constructor = if name == "String" {
+                    "string_new".to_string()
+                } else if typed_vec(scan, i) {
+                    "vec_new".to_string()
+                } else {
+                    let ty = pushed_type(scan, i, types()?)?;
+                    format!("vec_new::<{ty}>")
+                };
+                (i + 2, constructor)
             }
             _ => continue,
         };
@@ -306,10 +402,22 @@ fn rust_calls(text: &str, scan: &Scan, problem: &Problem) -> Option<String> {
         if last >= limit || scan.comments.iter().any(|c| range.contains(&c.start)) {
             return None;
         }
-        out.replace_range(range, &replacement);
+        edits.push(EditCandidate::new(
+            &snapshot,
+            file,
+            &hash,
+            word_ast::ByteRange {
+                file_id: 0,
+                start: range.start,
+                end: range.end,
+            },
+            replacement,
+            Applicability::Certain,
+        )?);
         limit = i;
     }
-    (out != text).then_some(out)
+    edits.reverse();
+    (!edits.is_empty()).then_some(edits)
 }
 
 pub struct Insertion {
@@ -355,7 +463,14 @@ impl History {
             .problems
             .iter()
             .filter(|p| matches(&p.file))
-            .find_map(|p| rust_calls(text, &scan, p))
+            .find_map(|p| call_edits(&p.file, text, &scan, p.message.contains("Rust macros")))
+            .map(|edits| {
+                let mut out = text.to_owned();
+                for edit in edits.into_iter().rev() {
+                    out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
+                }
+                out
+            })
             .filter(|out| self.visit(out))
         {
             return vec![Proposal {

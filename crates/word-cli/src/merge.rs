@@ -486,66 +486,50 @@ pub fn run_parallel_op(
     }
 }
 
-fn collect_workspace_rel_files(
-    root: &Path,
-    cur: &Path,
-    out: &mut BTreeSet<PathBuf>,
-) -> Result<(), String> {
-    let rd = fs::read_dir(cur)
-        .map_err(|e| format!("failed to read directory '{}': {}", cur.display(), e))?;
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for entry_res in rd {
-        let entry =
-            entry_res.map_err(|e| format!("failed to read entry in '{}': {}", cur.display(), e))?;
-        entries.push(entry.path());
-    }
-    entries.sort();
-    for p in entries {
-        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            if matches!(name, ".wordcache" | "target" | ".git") {
-                continue;
-            }
+struct WorkspaceFile {
+    bytes: Vec<u8>,
+    permissions: fs::Permissions,
+    in_base: bool,
+}
+
+type FileSet = BTreeMap<PathBuf, WorkspaceFile>;
+
+fn collect_workspace_files(root: &Path, dir: &Path, out: &mut FileSet) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing to follow symlink '{}'",
+                path.display()
+            )));
         }
-        let meta = fs::symlink_metadata(&p)
-            .map_err(|e| format!("failed to inspect '{}': {}", p.display(), e))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to follow symlink '{}' during workspace parallel-merge",
-                p.display()
-            ));
+        if matches!(
+            entry.file_name().to_str(),
+            Some(".wordcache" | "target" | ".git")
+        ) {
+            continue;
         }
-        if meta.file_type().is_dir() {
-            collect_workspace_rel_files(root, &p, out)?;
-        } else if meta.file_type().is_file() {
-            let is_word = p.extension().and_then(|e| e.to_str()) == Some("word");
-            let is_manifest = p.file_name().and_then(|n| n.to_str()) == Some("Word.toml");
-            if is_word || is_manifest {
-                if let Ok(rel) = p.strip_prefix(root) {
-                    out.insert(rel.to_path_buf());
-                }
-            }
+        if kind.is_dir() {
+            collect_workspace_files(root, &path, out)?;
+        } else if kind.is_file() {
+            let rel = path.strip_prefix(root).unwrap();
+            let mut file = fs::File::open(&path)?;
+            let permissions = file.metadata()?.permissions();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)?;
+            out.insert(
+                rel.to_owned(),
+                WorkspaceFile {
+                    bytes,
+                    permissions,
+                    in_base: false,
+                },
+            );
         }
     }
     Ok(())
-}
-
-fn read_opt_file(root: &Path, rel: &Path) -> Result<Option<String>, String> {
-    let full = root.join(rel);
-    match fs::symlink_metadata(&full) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing to read symlink '{}'", full.display()));
-            }
-            if !meta.file_type().is_file() {
-                return Ok(None);
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("failed to inspect '{}': {}", full.display(), e)),
-    }
-    fs::read_to_string(&full)
-        .map(Some)
-        .map_err(|e| format!("failed to read {}: {}", full.display(), e))
 }
 
 pub(crate) struct MergeOptions<'a> {
@@ -617,13 +601,19 @@ impl WorkspaceChanges {
         &mut self,
         baseline: Option<&ResolvedWorkspace>,
         ws: &ResolvedWorkspace,
-        files: &BTreeMap<PathBuf, String>,
+        files: &FileSet,
         policy: crate::ws::ContractPolicy,
     ) -> Result<(), PkgError> {
         if let Some(base) = baseline {
             self.check_removed(base, ws, policy)?;
         }
+        let moves = baseline
+            .map(|base| crate::ws::entry_moves(&base.graph, &ws.graph))
+            .unwrap_or_default();
         for (rel, [base, a, b]) in &self.sources {
+            if moves.contains_key(rel) || moves.values().any(|path| path == rel) {
+                continue;
+            }
             let path = ws.graph.root_dir.join(rel);
             let unit = ws
                 .crates
@@ -646,20 +636,22 @@ impl WorkspaceChanges {
                         .unwrap_or("workspace")
                 });
             let file = path.display().to_string();
-            let parse = |text: Option<&String>| {
-                spec_lock::parse(text.map_or("", String::as_str))
+            let parse = |text: Option<&str>| {
+                spec_lock::parse(text.unwrap_or(""))
                     .map_err(|e| PkgError::new(PkgErrorCode::ParseError, e).with_file(&file))
             };
-            let old = parse(base.as_ref())?;
+            let old = parse(base.as_deref())?;
             let (before, original) = declaration_hashes(&old);
             let mut origins = BTreeMap::<String, Vec<&str>>::new();
-            let merged = files.get(rel);
+            let merged = files
+                .get(rel)
+                .and_then(|f| std::str::from_utf8(&f.bytes).ok());
             let mut branch_issues = BTreeMap::new();
             for (agent, source) in [("agent_a", a), ("agent_b", b)] {
                 if source == base {
                     continue;
                 }
-                let program = parse(source.as_ref())?;
+                let program = parse(source.as_deref())?;
                 let (_, hashes) = declaration_hashes(&program);
                 for key in original
                     .keys()
@@ -670,7 +662,7 @@ impl WorkspaceChanges {
                         origins.entry(key.clone()).or_default().push(agent);
                     }
                 }
-                if source.as_ref() != merged {
+                if source.as_deref() != merged {
                     for d in spec_lock::compare_workspace(&old, &program, &file, policy.lock, unit)
                     {
                         self.contracts.record(
@@ -771,158 +763,110 @@ pub fn run_ws_parallel_merge(
         }
     }
 
-    let mut rel_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    for d in [base_dir, a_dir, b_dir] {
-        if let Err(e) = collect_workspace_rel_files(d, d, &mut rel_paths) {
+    let mut inputs = [base_dir, a_dir, b_dir].map(|dir| {
+        let mut files = FileSet::new();
+        collect_workspace_files(dir, dir, &mut files).unwrap_or_else(|e| {
             emit_error(
                 agent_fmt,
                 "E_IO",
                 None,
-                Some(&d.display().to_string()),
+                Some(&dir.display().to_string()),
                 None,
                 None,
                 None,
-                &e,
-                Some("ensure all workspace directories are readable and contain no symlinks"),
+                &e.to_string(),
+                None,
             );
             process::exit(4);
-        }
-    }
-
-    let mut merged_files: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut a_changed_files: Vec<String> = Vec::new();
-    let mut b_changed_files: Vec<String> = Vec::new();
-    let mut conflicts: Vec<String> = Vec::new();
-
+        });
+        files
+    });
+    let rel_paths: BTreeSet<_> = inputs
+        .iter()
+        .flat_map(|files| files.keys().cloned())
+        .collect();
+    let mut merged_files = FileSet::new();
+    let mut a_changed_files = Vec::new();
+    let mut b_changed_files = Vec::new();
+    let mut conflicts = Vec::new();
     let mut changes = WorkspaceChanges::default();
-    for rel in &rel_paths {
+    for rel in rel_paths {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let base_c = match read_opt_file(base_dir, rel) {
-            Ok(v) => v,
-            Err(e) => {
-                emit_error(
-                    agent_fmt,
-                    "E_IO",
-                    None,
-                    Some(&rel_str),
-                    None,
-                    None,
-                    None,
-                    &e,
-                    None,
-                );
-                process::exit(4);
-            }
-        };
-        let a_c = match read_opt_file(a_dir, rel) {
-            Ok(v) => v,
-            Err(e) => {
-                emit_error(
-                    agent_fmt,
-                    "E_IO",
-                    None,
-                    Some(&rel_str),
-                    None,
-                    None,
-                    None,
-                    &e,
-                    None,
-                );
-                process::exit(4);
-            }
-        };
-        let b_c = match read_opt_file(b_dir, rel) {
-            Ok(v) => v,
-            Err(e) => {
-                emit_error(
-                    agent_fmt,
-                    "E_IO",
-                    None,
-                    Some(&rel_str),
-                    None,
-                    None,
-                    None,
-                    &e,
-                    None,
-                );
-                process::exit(4);
-            }
-        };
-
-        if a_c != base_c || b_c != base_c {
-            if rel.ends_with("Word.toml") {
-                let agents = [("agent_a", &a_c), ("agent_b", &b_c)]
+        let mut versions = inputs.each_mut().map(|files| files.remove(&rel));
+        let [base, a, b] = versions
+            .each_ref()
+            .map(|v| v.as_ref().map(|f| f.bytes.as_slice()));
+        let manifest = rel.ends_with("Word.toml");
+        let source = rel.extension().is_some_and(|ext| ext == "word");
+        if a != base {
+            a_changed_files.push(rel_str.clone());
+        }
+        if b != base {
+            b_changed_files.push(rel_str.clone());
+        }
+        if a != base || b != base {
+            if manifest {
+                let agents = [("agent_a", a), ("agent_b", b)]
                     .into_iter()
-                    .filter_map(|(agent, source)| (source != &base_c).then_some(agent))
+                    .filter_map(|(agent, bytes)| (bytes != base).then_some(agent))
                     .collect();
                 changes.manifests.insert(rel.clone(), agents);
-            } else {
-                changes
-                    .sources
-                    .insert(rel.clone(), [base_c.clone(), a_c.clone(), b_c.clone()]);
+            } else if source {
+                let texts = [base, a, b].map(|bytes| {
+                    bytes.map(|data| {
+                        std::str::from_utf8(data)
+                            .unwrap_or_else(|e| {
+                                emit_error(
+                                    agent_fmt,
+                                    "E_IO",
+                                    None,
+                                    Some(&rel_str),
+                                    None,
+                                    None,
+                                    None,
+                                    &e.to_string(),
+                                    None,
+                                );
+                                process::exit(4);
+                            })
+                            .to_owned()
+                    })
+                });
+                changes.sources.insert(rel.clone(), texts);
             }
         }
-        if a_c == b_c {
-            if a_c != base_c {
-                a_changed_files.push(rel_str.clone());
-                b_changed_files.push(rel_str);
-            }
-            if let Some(content) = a_c {
-                merged_files.insert(rel.clone(), content);
-            }
-            continue;
-        }
-        if a_c == base_c {
-            b_changed_files.push(rel_str);
-            if let Some(content) = b_c {
-                merged_files.insert(rel.clone(), content);
-            }
-            continue;
-        }
-        if b_c == base_c {
-            a_changed_files.push(rel_str);
-            if let Some(content) = a_c {
-                merged_files.insert(rel.clone(), content);
-            }
-            continue;
-        }
-
-        // Both A and B changed this file differently!
-        let is_word = rel.extension().and_then(|e| e.to_str()) == Some("word");
-        if is_word {
-            match (&base_c, &a_c, &b_c) {
-                (Some(bs), Some(asrc), Some(bsrc)) => {
-                    let res = three_way_merge_word_source(bs, asrc, bsrc);
-                    if !res.conflicts.is_empty() {
-                        for sym in res.conflicts {
-                            conflicts.push(format!("{}:{}", rel_str, sym));
-                        }
-                    } else {
-                        a_changed_files.push(rel_str.clone());
-                        b_changed_files.push(rel_str);
-                        merged_files.insert(rel.clone(), res.merged);
-                    }
-                }
-                (None, Some(asrc), Some(bsrc)) => {
-                    let res = three_way_merge_word_source("", asrc, bsrc);
-                    if !res.conflicts.is_empty() {
-                        for sym in res.conflicts {
-                            conflicts.push(format!("{}:{}", rel_str, sym));
-                        }
-                    } else {
-                        a_changed_files.push(rel_str.clone());
-                        b_changed_files.push(rel_str);
-                        merged_files.insert(rel.clone(), res.merged);
-                    }
-                }
-                _ => {
-                    // One side deleted the file while the other modified it.
-                    conflicts.push(format!("{}:<file>", rel_str));
-                }
-            }
+        let in_base = base.is_some();
+        let chosen = if a == b || b == base {
+            versions[1].take()
+        } else if a == base {
+            versions[2].take()
+        } else if source {
+            let [old, Some(left), Some(right)] = &changes.sources[&rel] else {
+                conflicts.push(format!("{rel_str}:<file>"));
+                continue;
+            };
+            let result = three_way_merge_word_source(old.as_deref().unwrap_or(""), left, right);
+            conflicts.extend(
+                result
+                    .conflicts
+                    .into_iter()
+                    .map(|sym| format!("{rel_str}:{sym}")),
+            );
+            versions[1].take().map(|mut file| {
+                file.bytes = result.merged.into_bytes();
+                file
+            })
         } else {
-            // Conflicting Word.toml edits fail closed.
-            conflicts.push(format!("{}:manifest", rel_str));
+            conflicts.push(if manifest {
+                format!("{rel_str}:manifest")
+            } else {
+                rel_str
+            });
+            continue;
+        };
+        if let Some(mut file) = chosen {
+            file.in_base = in_base;
+            merged_files.insert(rel, file);
         }
     }
 
@@ -1057,9 +1001,7 @@ impl MergeFailure {
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
-                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, "cache_hits": {}, "fresh_queries": {}, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
-                        changes.cache_hits,
-                        changes.fresh_queries,
+                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, "functions_verified": 0, "cache_hits": 0, "fresh_queries": 0, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
                         Trust::default().report_fields(&[]),
                         json_str(&out),
                         diags.join(", "),
@@ -1089,7 +1031,7 @@ impl MergeFailure {
 fn verify_and_publish(
     inputs: [&Path; 3],
     out_dir: &Path,
-    files: &BTreeMap<PathBuf, String>,
+    files: &FileSet,
     options: MergeOptions,
     changes: &mut WorkspaceChanges,
 ) -> Result<MergeProof, MergeFailure> {

@@ -321,3 +321,167 @@ fn trusted_model_depends_on_the_representation_seal() {
     assert_eq!(invalid.cached_hits, 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn layout_only_container_instances_reuse_all_proofs() {
+    let dir = cache_dir("layout");
+    let cache = word_hash::CrateProofCache::new(&dir, "containers");
+    let run = |name: &str, fields: &str| {
+        let src = format!(
+            "
+            struct {name} {{ {fields} }}
+            struct RawBuf<T> {{ ptr:i64 }}
+            drop RawBuf<T>(self) eff {{mem,raw_mem}} {{
+                let width = mem.size_of::<T>();
+                assert(width > 0);
+                mem.free(self.ptr,width);
+            }}
+            fn raw_push<T>(inout b:RawBuf<T>, own x:T) eff {{mem,raw_mem}} {{
+                mem.put::<T>(b.ptr,mem.size_of::<T>(),x);
+            }}
+            fn raw_get<T>(view b:RawBuf<T>)->T eff {{mem,raw_mem}} {{
+                ret mem.copy::<T>(b.ptr,mem.size_of::<T>());
+            }}
+            struct Vec<T> {{ buf:RawBuf<T> }}
+            impl<T> Vec<T> {{
+                fn push(inout self,own x:T) eff {{mem,raw_mem}} {{ raw_push(self.buf,x); }}
+                fn sort_by<F:Fn(view T,view T)->bool>(inout self,cmp:F)->bool eff {{mem,raw_mem}} {{
+                    let a = raw_get(self.buf);
+                    ret cmp(a,a);
+                }}
+            }}
+            fn compare(view a:{name},view b:{name})->bool {{ ret true; }}
+            fn driver(inout v:Vec<{name}>,own x:{name})->bool eff {{mem,raw_mem}} {{
+                v.push(x);
+                ret v.sort_by(compare);
+            }}"
+        );
+        let mut p =
+            word_mono::elaborate_program_with(&parse(&src), crate::checked_closure_plan).unwrap();
+        for f in &mut p.functions {
+            if matches!(f.name.as_str(), "driver" | "compare") {
+                f.crate_name = "driver".into();
+            }
+        }
+        let report = Verifier::new(&p).verify_program_with_crate_cache(&cache, true);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let mut keys = std::collections::BTreeMap::new();
+        for f in &p.functions {
+            if let Some(origin) = &f.mono_origin {
+                if !word_ast::is_closure_body_name(&f.name) {
+                    keys.insert(origin.clone(), report.proof_hashes[&f.name].clone());
+                }
+            }
+        }
+        for (key, digest) in &report.proof_hashes {
+            if key.starts_with("drop$") {
+                keys.insert(key.replace(name, "T"), digest.clone());
+            }
+        }
+        (keys, report)
+    };
+    let (first, cold) = run("Rec", "a:i64,b:i64");
+    assert!(cold.fresh_queries > 0);
+    assert!(first.len() >= 6, "{first:?}");
+    let (same, warm) = run("Item", "id:u64,score:i64");
+    assert_eq!(first, same);
+    assert_eq!((warm.cached_hits, warm.fresh_queries), (first.len(), 0));
+    let (small, _) = run("Small", "x:i64");
+    let (packed, _) = run("Packed", "a:i32,b:i32,c:i32,d:i32");
+    for (key, digest) in &first {
+        assert_ne!(digest, &small[key], "{key}");
+        assert_ne!(digest, &packed[key], "{key}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dependency_keys_follow_referenced_symbols() {
+    let dir = cache_dir("symbols");
+    let cache = word_hash::CrateProofCache::new(&dir, "app");
+    let src = "
+        pub struct Data { n:i64 } inv n>=0
+        pub fn read(view d:Data)->i64 req d.n>=0 ens ret>=0 { ret d.n; }
+        pub fn other()->i64 ens ret>=1 { ret 2; }
+        fn caller(view d:Data)->i64 ens ret>=0 { ret dep::read(d); }";
+    let run = |source: &str| {
+        let mut p = parse(source);
+        p.structs[0].crate_name = "dep".into();
+        for f in &mut p.functions {
+            f.crate_name = if f.is_pub { "dep" } else { "app" }.into();
+        }
+        let abi = word_hash::crate_abi_hash("dep", &p, &Default::default(), None);
+        let report = Verifier::new(&p)
+            .with_dep_abi_hashes([("dep".into(), abi.clone())].into())
+            .verify_program_with_crate_cache(&cache, true);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        (
+            abi,
+            report.proof_hashes["caller"].clone(),
+            report.cached_hits,
+        )
+    };
+    let (abi, key, _) = run(src);
+    for source in [
+        src.replace("ret>=1", "ret>=2"),
+        format!("{src} pub fn extra() {{}}"),
+    ] {
+        let (changed, same, hits) = run(&source);
+        assert_ne!(changed, abi);
+        assert_eq!(same, key);
+        assert_eq!(hits, 1);
+    }
+    assert_eq!(run(&src.replace("ret 2", "ret 3")).1, key);
+    for source in [
+        src.replace("req d.n>=0", "req d.n>=-1"),
+        src.replace("ens ret>=0 { ret d.n", "ens ret==d.n { ret d.n"),
+        src.replace("n:i64", "n:i64, flag:bool"),
+        src.replace("inv n>=0", "inv n>=1"),
+    ] {
+        let (_, changed, hits) = run(&source);
+        assert_ne!(changed, key);
+        assert_eq!(hits, 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn layout_keys_preserve_contracts_and_struct_obligations() {
+    let key = |name: &str, declaration: &str, guarantee: &str| {
+        let p = word_mono::elaborate_program(&parse(&format!(
+            "{declaration}
+             fn stride<T>(view x:T)->i64 ens {guarantee} {{ ret mem.size_of::<T>(); }}
+             fn driver(view x:{name})->i64 {{ ret stride(x); }}"
+        )))
+        .unwrap();
+        let f = p
+            .functions
+            .iter()
+            .find(|f| f.mono_origin.as_deref() == Some("stride"))
+            .unwrap();
+        let report = Verifier::new(&p).verify_uncached();
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        report.proof_hashes[&f.name].clone()
+    };
+    let decl = "struct Rec { x:i64, y:i64 }";
+    let plain = key("Rec", decl, "ret>0");
+    assert_eq!(
+        plain,
+        key("Item", "struct Item { id:u64, score:i64 }", "ret>0")
+    );
+    assert_ne!(plain, key("Rec", decl, "ret==16"));
+    for guarded in [
+        "struct Rec { x:i64, y:i64 } inv x>=0",
+        "struct Rec { x:i64{0..100}, y:i64 }",
+        "struct Rec { x:i64, y:i64 = 1 }",
+        "struct Rec { x:i64, y:i64 } model count:i64 = x",
+        "struct Rec { x:i64, y:i64 } drop Rec(self) {}",
+    ] {
+        let guarded_key = key("Rec", guarded, "ret>0");
+        assert_ne!(plain, guarded_key);
+        assert_ne!(
+            guarded_key,
+            key("Item", &guarded.replace("Rec", "Item"), "ret>0")
+        );
+    }
+}

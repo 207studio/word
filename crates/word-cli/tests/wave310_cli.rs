@@ -149,7 +149,7 @@ fn merge_target_lists_and_host_fallback() {
         .output()
         .unwrap();
     assert!(help.status.success());
-    let text = String::from_utf8(help.stderr).unwrap();
+    let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("--target=all") && text.contains("--std=DIR"));
 }
 

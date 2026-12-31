@@ -621,9 +621,17 @@ impl Verifier<'_> {
                 let _ = file.save();
             }
         }
+        let mut effects = BTreeSet::new();
         let mut seen = BTreeSet::new();
         report.diagnostics.retain(|d| {
-            !matches!(d.code, "E_PRECOND_FAIL" | "E_CAP_BUDGET_EXCEEDED")
+            if let Some(effect) = d.effect() {
+                return effects.insert((
+                    d.owner_crate.clone(),
+                    d.function.clone(),
+                    effect.to_owned(),
+                ));
+            }
+            d.code != "E_PRECOND_FAIL"
                 || seen.insert((
                     d.code,
                     d.owner_crate.clone(),

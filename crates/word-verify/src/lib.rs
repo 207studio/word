@@ -213,7 +213,13 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        let view = hir_view::HirView::new(program, items.externs.iter().cloned(), hir);
+        let layouts = TypeLayouts::build(program).ok();
+        let view = hir_view::HirView::new(
+            program,
+            items.externs.iter().cloned(),
+            hir,
+            layouts.as_ref(),
+        );
         let mut resource_states = HashMap::new();
         resource_states.insert(
             thread::THREAD.to_string(),
@@ -385,7 +391,7 @@ impl<'a> Verifier<'a> {
                 const_types: BTreeMap::new(),
                 const_arrays: BTreeMap::new(),
                 types,
-                layouts: TypeLayouts::build(program).ok(),
+                layouts,
                 placed: borrow::Placed::default(),
                 param_writes: array_alias::WriteTable::new(),
             },
@@ -530,7 +536,14 @@ impl<'a> UnitCx<'_, 'a> {
                         DiagCause::RealCounterexample | DiagCause::ContractCounterexample
                     )
                 })
-                .map(in_source_witness)
+                .map(|mut values| {
+                    for (internal, source) in &captures {
+                        if let Some(v) = values.remove(internal) {
+                            values.entry(source.clone()).or_insert(v);
+                        }
+                    }
+                    in_source_witness(values)
+                })
                 .filter(|w| {
                     !w.is_empty()
                         || cause == DiagCause::RealCounterexample && code == "E_INT_OVERFLOW"
@@ -745,17 +758,23 @@ impl<'a> UnitCx<'_, 'a> {
                         ),
                     ),
                 };
-                self.emit_fn_diag(
-                    f,
-                    "E_CAP_BUDGET_EXCEEDED",
+                self.emit_diag_structured(Report {
+                    code: "E_CAP_BUDGET_EXCEEDED",
+                    cause: DiagCause::Semantic,
+                    owner: Owner {
+                        function: &f.name,
+                        crate_hint: &f.crate_name,
+                    },
                     span,
-                    msg,
-                    Some(format!(
-                        "crate `{}` allowed_effects permits `{}`",
-                        crate_display, eff
+                    message: msg,
+                    violated_contract: Some(format!(
+                        "crate `{crate_display}` allowed_effects permits `{eff}`"
                     )),
+                    counterexample: None,
+                    known: Vec::new(),
+                    missing: Some(eff.to_owned()),
                     hint,
-                );
+                });
             }
         }
     }
@@ -808,3 +827,6 @@ mod tests_wave38;
 mod tests_wave39;
 #[cfg(test)]
 mod tests_witness;
+
+#[cfg(test)]
+mod tests_wave313;

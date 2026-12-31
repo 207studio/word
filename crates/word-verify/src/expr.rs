@@ -903,10 +903,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if let Some(idx_e) = idx_info.lin {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
-                        Formula::lt(idx_e, LinExpr::constant(n as i128)),
+                        Formula::lt(idx_e.clone(), LinExpr::constant(n as i128)),
                     ]);
-                    if self.check_executable(
-                        crate::hir_view::CheckAt::Index,
+                    if self.check_with_fallback(
                         f,
                         st,
                         &bounds_goal,
@@ -920,13 +919,12 @@ impl<'a> UnitCx<'_, 'a> {
                             ),
                             violated: Some(format!("0 <= {} < {}", idx_expr.to_source(), n)),
                             span: &expr.span,
-                            hint: &format!(
-                                "add `req {} >= 0 && {} < {}` or loop invariant",
-                                idx_expr.to_source(),
-                                idx_expr.to_source(),
-                                n
-                            ),
+                            hint: "use an index from zero up to, but excluding, the array length",
                         },
+                        Some(crate::hir_view::CheckAt::Index),
+                        idx_e
+                            .as_const()
+                            .map(|v| crate::smt_bridge::WitnessBinding::Index(v, n)),
                     ) {
                         st.eliminated_bounds_checks += 1;
                         in_bounds = true;

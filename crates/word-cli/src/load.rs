@@ -152,9 +152,9 @@ pub struct LoadedWorkspace {
     pub std_used: Option<String>,
 }
 
-fn std_used(ws: &ResolvedWorkspace, root: Option<&Path>) -> Option<String> {
+pub(crate) fn std_used(graph: &WorkspaceGraph, root: Option<&Path>) -> Option<String> {
     let root = root?;
-    ws.graph
+    graph
         .crates
         .values()
         .any(|spec| fs::canonicalize(&spec.root_dir).is_ok_and(|dir| dir.starts_with(root)))
@@ -169,7 +169,7 @@ pub fn workspace(
     let root = std_root(dir, explicit)?;
     let graph = workspace_graph(dir, target, root.as_deref())?;
     let ws = ResolvedWorkspace::from_graph(graph)?;
-    let std_used = std_used(&ws, root.as_deref());
+    let std_used = std_used(&ws.graph, root.as_deref());
     Ok(LoadedWorkspace { ws, std_used })
 }
 
@@ -315,7 +315,7 @@ pub fn single_input(
             ws
         }
     };
-    let std_used = std_used(&ws, Some(&root));
+    let std_used = std_used(&ws.graph, Some(&root));
     ws.graph.root_dir = PathBuf::from(".");
     Ok(Some(LoadedWorkspace { ws, std_used }))
 }
