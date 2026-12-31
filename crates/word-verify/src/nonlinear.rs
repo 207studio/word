@@ -544,8 +544,45 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
-        if num_nn && holds(st, Formula::gt(denom, zero())) {
+        if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
             assume_sign(st);
+            if let Some(name) = crate::state::single_var(&denom) {
+                let mut pending: Vec<_> = st.path_conds.iter().collect();
+                let mut lower = 0;
+                let mut upper = None;
+                while let Some(fact) = pending.pop() {
+                    match fact {
+                        Formula::And(parts) => pending.extend(parts),
+                        Formula::Le(diff) => {
+                            if let Some(bound) = num
+                                .checked_sub(diff)
+                                .filter(|b| b.constant <= 0 && b.coeffs.len() == 1)
+                            {
+                                if let Some(&k) = bound.coeffs.get(name).filter(|&&k| k >= 0) {
+                                    upper = Some(upper.unwrap_or(k).min(k));
+                                }
+                            }
+                            if let Some(bound) = num
+                                .checked_add(diff)
+                                .filter(|b| b.constant >= 0 && b.coeffs.len() == 1)
+                            {
+                                if let Some(&k) = bound.coeffs.get(name) {
+                                    lower = lower.max(k);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if lower > 0 {
+                    st.path_conds
+                        .push(Formula::ge(q.clone(), LinExpr::constant(lower)));
+                }
+                if let Some(upper) = upper {
+                    st.path_conds
+                        .push(Formula::le(q.clone(), LinExpr::constant(upper)));
+                }
+            }
             st.path_conds.push(Formula::le(q.clone(), num));
         }
     }

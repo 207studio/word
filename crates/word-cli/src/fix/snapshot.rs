@@ -114,6 +114,10 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn read(req: &single::Request) -> io::Result<Self> {
+        Self::read_for(req, None)
+    }
+
+    fn read_for(req: &single::Request, overlay: Option<&str>) -> io::Result<Self> {
         let path = Path::new(req.file);
         let (version, text) = Version::read(path)?;
         let entry = path.canonicalize()?;
@@ -151,13 +155,17 @@ impl Snapshot {
             dependencies: BTreeMap::new(),
             selected: Vec::new(),
         };
+        let source = overlay.unwrap_or(&text);
         let graph = if let Some(root) = &root {
             snapshot.record(&root.join("Word.toml"))?;
             Some(load::workspace_graph(root, req.target, std_root.as_deref()))
-        } else if let Some(root) = std_root.as_deref().filter(|dir| load::uses_std(&text, dir)) {
+        } else if let Some(root) = std_root
+            .as_deref()
+            .filter(|dir| load::uses_std(source, dir))
+        {
             snapshot.record(&root.join("Word.toml"))?;
             Some(word_pkg::resolve::single_file_graph(
-                path, req.target, root, &text,
+                path, req.target, root, source,
             ))
         } else {
             snapshot.imports(path, &text)?;
@@ -248,8 +256,27 @@ impl Snapshot {
         safe_path(path).is_ok() && path.canonicalize().is_ok_and(|p| p == self.entry)
     }
 
-    pub fn validate(&self, req: &single::Request) -> io::Result<()> {
-        if *self != Self::read(req)? || self.version != Version::read(&self.entry)?.0 {
+    pub fn with_imports(&self, req: &single::Request, text: &str) -> io::Result<Self> {
+        let next = Self::read_for(req, Some(text))?;
+        if self.version != next.version
+            || self.std_root != next.std_root
+            || self.root != next.root
+            || self
+                .dependencies
+                .iter()
+                .any(|(path, version)| next.dependencies.get(path) != Some(version))
+        {
+            return Err(io::Error::other(
+                "source or dependencies changed during repair",
+            ));
+        }
+        Ok(next)
+    }
+
+    pub fn validate(&self, req: &single::Request, text: &str) -> io::Result<()> {
+        if *self != Self::read_for(req, Some(text))?
+            || self.version != Version::read(&self.entry)?.0
+        {
             return Err(io::Error::other(
                 "source or dependencies changed during repair",
             ));
@@ -259,13 +286,13 @@ impl Snapshot {
 
     pub fn publish(&self, req: &single::Request, text: &str) -> io::Result<()> {
         let _original = source::lock(&self.entry)?;
-        self.validate(req)?;
+        self.validate(req, text)?;
         source::replace(
             &self.entry,
             text,
             self.version.permissions.clone(),
             ".fix.tmp",
-            || self.validate(req),
+            || self.validate(req, text),
         )
     }
 }

@@ -9,7 +9,9 @@ use word_hash::{
     proof_name, record, target_data_model, DependencyKind, DomainHasher, ProofBody, ProofTypes,
     DOMAIN_PROOF, SCHEMA_VERSION,
 };
-use word_hir::{DefId, HirCallTarget, HirExprKind};
+use word_hir::{DefId, HirCallTarget, HirExprKind, HirFn, HirTy};
+
+mod captures;
 
 pub(crate) struct ProofKey {
     pub unit: UnitId,
@@ -178,6 +180,42 @@ impl UnitCx<'_, '_> {
 }
 
 impl Frozen<'_> {
+    fn erased_callback(
+        &self,
+        root: &FnDecl,
+        caller: &HirFn,
+        callback: &HirFn,
+        specs: &BTreeSet<String>,
+    ) -> bool {
+        if !word_ast::is_static_instance_name(&caller.name)
+            || specs.contains(&callback.name)
+            || specs.contains(&caller.name)
+            || callback.ret_ownership != word_ast::Ownership::Copy
+            || !self
+                .fn_effects
+                .get(&word_hir::canonical_key(
+                    &callback.crate_name,
+                    &callback.name,
+                ))
+                .is_some_and(BTreeMap::is_empty)
+        {
+            return false;
+        }
+        if let HirTy::Enum(id, _) = callback.ret_ty {
+            return self.view.program.enum_by_def(id).is_some_and(|e| {
+                e.drop.is_none() && e.variants.iter().all(|v| v.payload.is_none())
+            });
+        }
+        root.name == caller.name
+            && root.crate_name == caller.crate_name
+            && crate::summary::forwarded_callback(root) == Some(&callback.name)
+            && self
+                .view
+                .contracts()
+                .function(&callback.crate_name, &callback.name)
+                .is_some_and(crate::summary::wrapping_callback)
+    }
+
     pub(crate) fn environment(&self, options: &ProofOptions) -> String {
         let mut env = DomainHasher::new("WORD_ENV_3");
         for version in [
@@ -192,7 +230,6 @@ impl Frozen<'_> {
             "abi:word-v3",
             &self.target,
             target_data_model(&self.target),
-            &self.cap_policy.crate_name,
         ] {
             env.write_str(version);
         }
@@ -226,6 +263,7 @@ impl Frozen<'_> {
         ] {
             env.write_u64(limit as u64);
         }
+        env.write_bool(self.cap_policy.crate_name.is_empty());
         env.write_bool(options.runtime_checks);
         env.write_bool(crate::loop_replay::enabled());
         env.write_bool(crate::loop_replay::written_only());
@@ -260,6 +298,7 @@ impl Frozen<'_> {
         let context = self.program_index.declaration_context();
         let mut h = DomainHasher::new("WORD_DECLARATION_PROOFS_1");
         h.write_str(&self.environment(&self.options));
+        h.write_str(&self.cap_policy.crate_name);
         h.write_str(filter);
         h.write_bool(modular);
         h.write_str(&context);
@@ -315,6 +354,11 @@ impl Frozen<'_> {
             let Some(f) = self.view.contracts().function(&owner, &name) else {
                 continue;
             };
+            if word_ast::is_closure_body_name(&f.name) {
+                h.write_tag("Callback");
+                h.write_bool(crate::summary::wrapping_callback(f));
+                h.write_bool(spec_calls.contains(&f.name));
+            }
             if forwarded == Some(&f.name)
                 && !spec_calls.contains(&f.name)
                 && crate::summary::wrapping_callback(f)
@@ -371,31 +415,47 @@ impl Frozen<'_> {
         let writes = self.param_writes.get(key);
         h.write_bool(writes.is_some());
         if let Some(writes) = writes {
-            h.write_u64(writes.bits.len() as u64);
-            for &bit in &writes.bits {
-                h.write_bool(bit);
+            let skip = aliases.forwarded_scalar(key);
+            h.write_u64((writes.bits.len() - usize::from(skip.is_some())) as u64);
+            for (i, &bit) in writes.bits.iter().enumerate() {
+                if skip != Some(i) {
+                    h.write_bool(bit);
+                }
             }
         }
         let effects = self.fn_effects.get(key);
         h.write_bool(effects.is_some());
         if let Some(effects) = effects {
             h.write_u64(effects.len() as u64);
-            for (source, via) in effects {
-                h.write_str(&source.effect);
-                h.write_str(&source.origin);
-                let origin = if source.origin.is_empty() {
-                    &self.cap_policy.crate_name
-                } else {
-                    &source.origin
-                };
-                h.write_bool(
-                    self.cap_policy
+            let mut entries: Vec<_> = effects
+                .iter()
+                .map(|(source, via)| {
+                    let origin = if source.origin.is_empty() {
+                        &self.cap_policy.crate_name
+                    } else {
+                        &source.origin
+                    };
+                    let sealed = self
+                        .cap_policy
                         .sealed
                         .get(origin)
-                        .is_some_and(|set| set.contains(&source.effect)),
-                );
-                optional(&mut h, source.via_type.as_deref().map(|ty| aliases.ty(ty)));
-                optional(&mut h, via.as_ref().map(|s| aliases.function(s)).as_deref());
+                        .is_some_and(|set| set.contains(&source.effect));
+                    (
+                        &source.effect,
+                        &source.origin,
+                        sealed,
+                        source.via_type.as_deref().map(|ty| aliases.ty(ty)),
+                        via.as_ref().map(|s| aliases.function(s)),
+                    )
+                })
+                .collect();
+            entries.sort_unstable();
+            for (effect, origin, sealed, ty, via) in entries {
+                h.write_str(effect);
+                h.write_str(origin);
+                h.write_bool(sealed);
+                optional(&mut h, ty);
+                optional(&mut h, via.as_deref());
             }
         }
         let generics = &self.items.generics;
@@ -441,7 +501,7 @@ impl Frozen<'_> {
                         if matches!(callee.as_str(), "mem.size_of" | "mem.align_of")
                 )
             });
-        let aliases = self.program_index.proof_types_with_layout(
+        let aliases = self.program_index.proof_types_with_callbacks(
             &self.view.program,
             &self.drop_info,
             f,
@@ -453,6 +513,11 @@ impl Frozen<'_> {
                 let layout = self.layouts.as_ref()?.structs.get(name)?;
                 Some((layout.size.try_into().ok()?, layout.align.try_into().ok()?))
             },
+            |caller, callback| self.erased_callback(f, caller, callback, &reads.spec_calls),
+        );
+        let aliases = aliases.with_forwarded_scalars(
+            self.forwarded_scalars(f, &reads.spec_calls)
+                .unwrap_or_default(),
         );
         let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
         let typed = self.typed_body(unit, &mut input).is_some();
@@ -480,6 +545,16 @@ impl Frozen<'_> {
             edges.extend(sum.scc_members.iter().cloned());
         }
         let inputs = self.program_index.proof_inputs(input, &edges);
+        let instance =
+            f.mono_origin.is_some() || matches!(unit, UnitId::Drop { instance: true, .. });
+        if !instance
+            || word_ast::is_closure_body_name(&f.name)
+            || f.body.is_empty()
+            || inputs.owners.contains("")
+        {
+            deps.write_tag("RootCrate");
+            deps.write_str(&self.cap_policy.crate_name);
+        }
         deps.write_tag("Edges");
         deps.write_u64(direct.len() as u64);
         for (id, target) in inputs.ordered(&direct) {

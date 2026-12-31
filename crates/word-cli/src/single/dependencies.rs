@@ -93,6 +93,21 @@ impl Dependencies {
         Some((scope.finish_hex(), Self::new(ws, &closure)?))
     }
 
+    fn for_crate(
+        ws: &ResolvedWorkspace,
+        name: &str,
+        target: &str,
+        cache: &ProofLayers,
+    ) -> Option<(String, Self)> {
+        if cache.excluded(name) {
+            None
+        } else if cache.is_library(name) {
+            Self::library(ws, name, target)
+        } else {
+            Self::workspace(ws, name, target)
+        }
+    }
+
     fn key(&self, library: &str, options: &ProofOptions) -> Option<String> {
         Some(record::digest(
             "WORD_STD_SCOPE_3",
@@ -250,15 +265,16 @@ pub(crate) fn audited_templates(
         .graph
         .topo_order
         .iter()
-        .filter(|name| cache.is_library(name))
         .filter_map(|name| {
-            let (key, summary) = Dependencies::library(ws, name, &ws.graph.target)?;
+            let (key, summary) = Dependencies::for_crate(ws, name, &ws.graph.target, cache)?;
             summary.load(ws, name, &key, cache, &ProofOptions::default())
         })
-        .flat_map(|result| {
+        .filter_map(|result| {
+            let library = cache.is_library(&result.crate_name);
             hits.insert(result.crate_name, result.cache_hits);
-            result.instantiated
+            library.then_some(result.instantiated)
         })
+        .flatten()
         .collect();
     (templates, hits)
 }
@@ -457,13 +473,7 @@ pub(crate) fn verify_selected(
     let mut missing = Vec::new();
     let mut pending = BTreeMap::new();
     for name in selected {
-        let entry = if cache.excluded(name) {
-            None
-        } else if cache.is_library(name) {
-            Dependencies::library(ws, name, target)
-        } else {
-            Dependencies::workspace(ws, name, target)
-        };
+        let entry = Dependencies::for_crate(ws, name, target, cache);
         let Some((library, summary)) = entry else {
             missing.push(name.clone());
             continue;

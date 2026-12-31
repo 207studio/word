@@ -239,7 +239,7 @@ fn source_model(
     st: &VerifyState,
     model: Model,
     binding: Option<WitnessBinding<'_>>,
-    loop_model: bool,
+    show_updates: bool,
     entry_copy: impl Fn(&Param) -> bool,
 ) -> Model {
     let mut clean = Model::new();
@@ -271,7 +271,7 @@ fn source_model(
                     || entry_copy(p)
                     || p.ownership == Ownership::Inout && crate::array_ssa::is_element(src_name))
         });
-        if !loop_model
+        if !show_updates
             && !entry
             && (!st.active_loop_invs.is_empty() || !st.loop_entries.is_empty())
             && !st.active_loop_invs.iter().any(|frame| {
@@ -284,14 +284,14 @@ fn source_model(
         {
             continue;
         }
-        if loop_model && entry && src_name != ssa_name {
+        if show_updates && entry && src_name != ssa_name {
             let name = source_name(src_name);
             clean.remove(&name);
             if let Some(&initial) = model.get(src_name) {
                 clean.insert(format!("old({name})"), initial);
             }
         }
-        let source = if entry && !loop_model {
+        let source = if entry && !show_updates {
             src_name
         } else {
             ssa_name
@@ -477,12 +477,12 @@ impl<'a> UnitCx<'_, 'a> {
                 p.name.contains("$slice")
                     || p.name.starts_with("__capture_")
                         && !(crate::closures::lengths::scalar_capture(f, p)
-                            && crate::interval::extract_lin_bounds(
+                            && crate::closures::lengths::free_capture(
+                                self.program,
+                                f,
+                                p,
                                 &self.entry_facts,
-                                &LinExpr::var(&p.name),
-                            )
-                            .zip(p.ty.int_bounds())
-                            .is_some_and(|((lo, hi), (min, max))| lo > min || hi < max))
+                            ))
             })
             || is_static_instance_name(&f.name)
                 && f.params.iter().any(|p| p.name.starts_with("__env_"))
@@ -705,6 +705,20 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let concrete = match (&outcome, &binding) {
             _ if is_closure_body_name(&f.name) => None,
+            (
+                Err(ProveErr::Counterexample(model)),
+                Some(binding @ WitnessBinding::Predicate(expr)),
+            ) if code == "E_ASSERT_FAIL"
+                && !self.discovery.in_trial()
+                && matches!(&expr.kind, ExprKind::BinOp(BinOp::Eq | BinOp::Ne, a, b)
+                        if self.payload_enum_ctor(a).is_some() || self.payload_enum_ctor(b).is_some()) =>
+            {
+                crate::concrete::inputs(f, &self.entry_facts, model)
+                    .into_iter()
+                    .find_map(|candidate| {
+                        crate::concrete::check_call(&self.view, f, span, binding, &candidate)?.ok()
+                    })
+            }
             (Err(error), Some(WitnessBinding::Precondition(call, req)))
                 if st.active_loop_invs.is_empty() =>
             {
@@ -717,7 +731,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
             (Err(error), binding)
                 if !self.discovery.in_trial()
-                    && (!st.loop_entries.is_empty() || !st.active_loop_invs.is_empty())
+                    && (!st.loop_entries.is_empty()
+                        || !st.active_loop_invs.is_empty()
+                        || code == "E_POSTCOND_FAIL"
+                            && !self.unmodeled_assumption
+                            && matches!(f.ret_ty, Type::Enum(_)))
                     && (matches!(binding, Some(WitnessBinding::Predicate(_)))
                         || matches!(site, Some(crate::hir_view::CheckAt::Store))
                         || matches!(site, Some(crate::hir_view::CheckAt::Index))
@@ -829,7 +847,8 @@ impl<'a> UnitCx<'_, 'a> {
                             st,
                             m,
                             binding,
-                            cause == crate::DiagCause::InsufficientInvariant,
+                            cause == crate::DiagCause::InsufficientInvariant
+                                || code == "E_TYPE_INV",
                             |p| {
                                 code == "E_POSTCOND_FAIL"
                                     && self.copies_aggregate(p.ownership, &p.ty)
@@ -838,14 +857,40 @@ impl<'a> UnitCx<'_, 'a> {
                     })
                 });
                 if code == "E_IFACE_LISKOV_ENS" {
-                    let witness = clean_ce.as_ref().and_then(|candidate| {
+                    let replay_result = |candidate: &Model| {
                         let result = crate::concrete::return_value(f, candidate)?;
-                        let mut inputs = raw_model.clone();
+                        let mut inputs = candidate.clone();
                         inputs.insert("ret".into(), result);
                         let (_, confirmed) = self.classify_model(f, st, goal, &inputs);
                         let checked = confirmed?;
                         (checked.get("ret") == Some(&result))
                             .then(|| source_model(f, st, checked, binding, false, |_| false))
+                    };
+                    let witness = clean_ce.as_ref().and_then(replay_result).or_else(|| {
+                        let [Stmt {
+                            kind: StmtKind::Return(expr),
+                            ..
+                        }] = f.body.as_slice()
+                        else {
+                            return None;
+                        };
+                        let path = field_path(expr)?;
+                        let (root, _) = path.split_once('.')?;
+                        if !f
+                            .params
+                            .iter()
+                            .any(|p| p.name == root && p.ownership == Ownership::View)
+                            || st.current_ssa(&path) != path
+                        {
+                            return None;
+                        }
+                        let mut facts = st.path_conds.clone();
+                        facts.push(Formula::eq(LinExpr::var("ret"), LinExpr::var(path)));
+                        let Err(ProveErr::Counterexample(candidate)) = self.prove(&facts, goal)
+                        else {
+                            return None;
+                        };
+                        replay_result(&candidate)
                     });
                     if let Some(witness) = witness {
                         cause = crate::DiagCause::RealCounterexample;
@@ -880,6 +925,11 @@ impl<'a> UnitCx<'_, 'a> {
                             }
                         }
                     }
+                }
+                if let (Some(WitnessBinding::Predicate(predicate)), Some(values)) =
+                    (binding, &mut clean_ce)
+                {
+                    self.layout_witness(f, predicate, values);
                 }
                 let (message, hint) = match cause {
                     crate::DiagCause::InsufficientInvariant if clean_ce.is_none() => (

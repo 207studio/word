@@ -38,9 +38,9 @@ impl DomainHasher {
 }
 
 pub fn proof_name(key: &str) -> std::borrow::Cow<'_, str> {
-    let (prefix, name) = key.split_at(key.rfind("::").map_or(0, |i| i + 2));
+    let name = crate::index::last_segment(key);
     if is_closure_body_name(name) {
-        format!("{prefix}$closure").into()
+        "$closure".into()
     } else if is_static_instance_name(name) {
         format!("{}$mono", &key[..key.len() - 20]).into()
     } else {
@@ -66,6 +66,9 @@ impl ProofNames {
 
     pub(crate) fn get<'a>(&self, key: &'a str) -> std::borrow::Cow<'a, str> {
         match self.0.get(crate::index::last_segment(key)) {
+            Some(slot) if is_closure_body_name(crate::index::last_segment(key)) => {
+                format!("{}_{slot}", self.1.function(key)).into()
+            }
             Some(slot) => format!("{}_{slot}", proof_name(key)).into(),
             None if self.1.is_empty() => key.into(),
             None => self.1.function(key),
@@ -76,6 +79,8 @@ impl ProofNames {
 pub struct ProofBody<'a> {
     defs: &'a DefTable,
     locals: HashMap<LocalId, usize>,
+    forwarded: Option<usize>,
+    skipped: Option<LocalId>,
     body: DomainHasher,
     refs: SymbolRefs,
     signature_types: BTreeSet<String>,
@@ -148,6 +153,8 @@ impl<'a> ProofBody<'a> {
         Self {
             defs,
             locals: HashMap::new(),
+            forwarded: aliases.scalar_slot(f),
+            skipped: None,
             body,
             refs,
             signature_types,
@@ -157,9 +164,15 @@ impl<'a> ProofBody<'a> {
     }
 
     pub fn locals(&mut self, locals: &[HirLocal]) {
-        self.body.write_u64(locals.len() as u64);
+        self.skipped = self.forwarded.and_then(|i| locals.get(i)).map(|l| l.id);
+        self.body
+            .write_u64((locals.len() - usize::from(self.skipped.is_some())) as u64);
         let mut names = HashMap::new();
-        for (i, local) in locals.iter().enumerate() {
+        for local in locals {
+            if Some(local.id) == self.skipped {
+                continue;
+            }
+            let i = self.locals.len();
             let first = names.entry(local.name.as_str()).or_insert(i);
             self.body.write_u64(*first as u64);
             self.locals.insert(local.id, i);
@@ -169,10 +182,15 @@ impl<'a> ProofBody<'a> {
 
     fn definition(&mut self, id: DefId, callable: bool) -> String {
         let d = self.defs.get(id);
-        self.refs.owners.insert(d.crate_name.clone());
+        let key = canonical_key(&d.crate_name, &d.name);
         self.body.write_tag("DefKey");
         self.body.write_u64(d.kind as u64);
-        self.body.write_str(&d.crate_name);
+        if self.refs.aliases.erased(&key) || self.refs.aliases.abstracted(&key) {
+            self.body.write_str("");
+        } else {
+            self.refs.owners.insert(d.crate_name.clone());
+            self.body.write_str(&d.crate_name);
+        }
         if callable {
             self.refs.write_callee(&mut self.body, &d.name);
         } else if matches!(d.kind, word_hir::DefKind::Struct | word_hir::DefKind::Enum) {
@@ -180,8 +198,9 @@ impl<'a> ProofBody<'a> {
         } else {
             self.body.write_str(&d.name);
         }
-        self.body.write_bool(d.vis.is_pub());
-        canonical_key(&d.crate_name, &d.name)
+        self.body
+            .write_bool(!self.refs.aliases.abstracted(&key) && d.vis.is_pub());
+        key
     }
 
     fn types(&mut self, args: &[HirTy]) {
@@ -228,6 +247,10 @@ impl<'a> ProofBody<'a> {
     }
 
     pub fn expression(&mut self, expr: &HirExpr) {
+        if matches!(expr.kind, HirExprKind::Var { res: HirVarRef::Local(id), .. } if Some(id) == self.skipped)
+        {
+            return;
+        }
         self.body.write_tag("expression");
         self.ty(&expr.ty);
         match &expr.kind {
@@ -295,6 +318,103 @@ impl<'a> ProofBody<'a> {
 }
 
 impl ProgramIndex<'_> {
+    fn callback_contracts(
+        &self,
+        refs: &mut SymbolRefs,
+        h: &mut DomainHasher,
+        calls: &mut BTreeSet<String>,
+    ) {
+        let Some(names) = &refs.names else { return };
+        let mut callbacks = std::collections::BTreeMap::new();
+        refs.callees.retain(|key| {
+            if !refs.aliases.erased(key) {
+                return true;
+            }
+            let callback = self.fn_by_name[key][0].0;
+            let key = canonical_key(&callback.crate_name, &callback.name);
+            callbacks.insert(names.get(&key).into_owned(), callback);
+            calls.insert(key);
+            false
+        });
+        for (id, f) in callbacks {
+            let mut signature = f.clone();
+            if !f.crate_name.is_empty() && refs.aliases.scalar_slot(f) == Some(0) {
+                signature.params.remove(0);
+            }
+            signature.crate_name.clear();
+            collect_fn_sig_refs(&signature, refs);
+            h.write_dependency(DependencyKind::ClosureBody);
+            h.write_str(&id);
+            h.write_str(&proof_contract(
+                &signature,
+                signature.mono_origin.as_deref(),
+                refs,
+            ));
+        }
+    }
+
+    fn layout_only_owner(&self, refs: &SymbolRefs, owner: &str) -> bool {
+        let owns_struct = |n: &String| {
+            self.struct_map
+                .get(n)
+                .into_iter()
+                .flatten()
+                .any(|s| s.crate_name == owner)
+        };
+        if !refs
+            .types
+            .iter()
+            .any(|n| refs.aliases.abstracted(n) && owns_struct(n))
+        {
+            return false;
+        }
+        let other_type = refs.types.iter().any(|n| {
+            !refs.aliases.abstracted(n)
+                && (owns_struct(n)
+                    || self
+                        .enum_map
+                        .get(n)
+                        .into_iter()
+                        .flatten()
+                        .any(|e| e.crate_name == owner)
+                    || self.alias_map.contains_key(n)
+                    || self
+                        .drop_map
+                        .get(crate::index::last_segment(n))
+                        .into_iter()
+                        .flatten()
+                        .any(|d| d.crate_name == owner))
+        });
+        let constant = refs.explicit_consts.iter().chain(&refs.free_vars).any(|n| {
+            self.const_map
+                .get(n)
+                .into_iter()
+                .flatten()
+                .any(|c| c.crate_name == owner)
+        });
+        let callee = refs.callees.iter().any(|n| {
+            self.fn_by_name
+                .get(n)
+                .into_iter()
+                .flatten()
+                .any(|(f, _)| f.crate_name == owner)
+                || self.extern_by_name.contains_key(n)
+        });
+        let interface = refs.ifaces.iter().any(|n| {
+            self.iface_map
+                .get(n)
+                .into_iter()
+                .flatten()
+                .any(|i| i.crate_name == owner)
+                || self.iface_impls.iter().any(|i| {
+                    i.crate_name == owner
+                        && crate::index::last_segment(&i.iface_name)
+                            == crate::index::last_segment(n)
+                })
+        });
+        refs.resources.is_empty() && !interface && !other_type && !constant && !callee
+    }
+
     pub fn proof_inputs(&self, mut unit: ProofBody<'_>, edges: &BTreeSet<String>) -> ProofInputs {
         for imp in &self.iface_impls {
             if unit
@@ -312,8 +432,17 @@ impl ProgramIndex<'_> {
         }
         let mut dependencies =
             DomainHasher::new("WORD_DEPENDENCIES_3").with_types(&unit.refs.aliases);
-        self.expand_and_hash(&mut dependencies, &mut unit.refs, Closure::Verified);
         let mut calls = edges.clone();
+        self.callback_contracts(&mut unit.refs, &mut dependencies, &mut calls);
+        let direct_owners = std::mem::take(&mut unit.refs.owners);
+        self.expand_and_hash(&mut dependencies, &mut unit.refs, Closure::Verified);
+        let refs = &mut unit.refs;
+        if !refs.aliases.is_empty() {
+            let mut owners = std::mem::take(&mut refs.owners);
+            owners.retain(|owner| !self.layout_only_owner(refs, owner));
+            refs.owners = owners;
+        }
+        refs.owners.extend(direct_owners);
         let mut complete = unit.complete;
         for callee in &unit.refs.callees {
             if let Some(matches) = self.fn_by_name.get(callee) {

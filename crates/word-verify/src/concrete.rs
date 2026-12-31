@@ -176,6 +176,7 @@ enum Flow {
     Next,
     Break,
     Return(Span, i128),
+    ReturnEnum(Span, (String, Model)),
     Failed(Model),
     AtCall,
 }
@@ -187,6 +188,7 @@ struct Replay<'a> {
     target: &'a Span,
     steps: usize,
     sequences: BTreeMap<String, Vec<i128>>,
+    enums: BTreeMap<String, (String, Model)>,
     failed_access: Option<Model>,
     has_views: bool,
     builtin: &'a dyn Fn(&str) -> bool,
@@ -212,12 +214,28 @@ fn index_witness(expr: &Expr, index: i128, len: usize, vars: &Model) -> Model {
 impl Replay<'_> {
     fn invoke(&mut self, callee: &str, args: &[Expr]) -> Option<()> {
         let sig = self.calls?.sig_named(self.owner, callee)?;
-        if !is_closure_body_name(&sig.name)
-            || !sig.effects.is_empty()
-            || sig.ret_ty != Type::Unit
-            || !sig.requires.is_empty()
-            || sig.params.len() != args.len()
-        {
+        if !is_closure_body_name(&sig.name) || sig.ret_ty != Type::Unit {
+            return None;
+        }
+        let mut nested = self.call_frame(&sig, args)?;
+        if !matches!(nested.block(&sig.body)?, Flow::Next) {
+            return None;
+        }
+        self.steps = nested.steps;
+        self.remaining = nested.remaining;
+        for (p, arg) in sig.params.iter().zip(args) {
+            if p.ownership == Ownership::Inout {
+                let ExprKind::Var(name) = &arg.kind else {
+                    return None;
+                };
+                *self.vars.get_mut(name)? = *nested.vars.get(&p.name)?;
+            }
+        }
+        Some(())
+    }
+
+    fn call_frame(&mut self, sig: &FnDecl, args: &[Expr]) -> Option<Self> {
+        if !sig.effects.is_empty() || !sig.requires.is_empty() || sig.params.len() != args.len() {
             return None;
         }
         let mut inputs = Model::new();
@@ -236,33 +254,20 @@ impl Replay<'_> {
             inputs.insert(p.name.clone(), n);
             types.insert(p.name.clone(), p.ty.clone());
         }
-        let mut nested = Replay {
+        Some(Self {
             vars: inputs,
             types,
             remaining: self.remaining,
             target: self.target,
             steps: self.steps,
             sequences: BTreeMap::new(),
+            enums: BTreeMap::new(),
             failed_access: None,
             has_views: false,
             builtin: self.builtin,
             calls: None,
             owner: self.owner,
-        };
-        if !matches!(nested.block(&sig.body)?, Flow::Next) {
-            return None;
-        }
-        self.steps = nested.steps;
-        self.remaining = nested.remaining;
-        for (p, arg) in sig.params.iter().zip(args) {
-            if p.ownership == Ownership::Inout {
-                let ExprKind::Var(name) = &arg.kind else {
-                    return None;
-                };
-                *self.vars.get_mut(name)? = *nested.vars.get(&p.name)?;
-            }
-        }
-        Some(())
+        })
     }
 
     fn value(&mut self, expr: &Expr) -> Option<i128> {
@@ -283,6 +288,70 @@ impl Replay<'_> {
                 value.copied()
             },
         )
+    }
+
+    fn constructor(&mut self, expr: &Expr) -> Option<(String, Model)> {
+        if let ExprKind::Var(name) = &expr.kind {
+            return self.enums.get(name).cloned();
+        }
+        if let ExprKind::Call { callee, args, .. } = &expr.kind {
+            let sig = self.calls?.sig_named(self.owner, callee)?;
+            let [Stmt {
+                kind: StmtKind::Return(value),
+                ..
+            }] = sig.body.as_slice()
+            else {
+                return None;
+            };
+            if sig.crate_name != self.owner
+                || !matches!(value.kind, ExprKind::EnumVariant { .. })
+                || sig.params.iter().any(|p| p.ownership == Ownership::Inout)
+            {
+                return None;
+            }
+            return self.call_frame(&sig, args)?.constructor(value);
+        }
+        let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let mut values = Model::new();
+        if let Some(arg) = payload {
+            match &arg.kind {
+                ExprKind::StructLit { name, fields, .. }
+                    if tuple_arity(name) == Some(fields.len()) =>
+                {
+                    for (field, value) in fields {
+                        values.insert(field.clone(), self.value(value)?);
+                    }
+                }
+                ExprKind::Unit => {}
+                _ => {
+                    values.insert("0".into(), self.value(arg)?);
+                }
+            }
+        }
+        Some((format!("{enum_name}::{variant}"), values))
+    }
+
+    fn enum_comparison(&mut self, predicate: &Expr) -> Option<bool> {
+        let ExprKind::BinOp(op @ (BinOp::Eq | BinOp::Ne), a, b) = &predicate.kind else {
+            return None;
+        };
+        let same = self.constructor(a)? == self.constructor(b)?;
+        Some(same == (*op == BinOp::Eq))
+    }
+
+    fn bind_enum(&mut self, name: &str, value: (String, Model)) {
+        for (key, n) in &value.1 {
+            self.vars.insert(format!("{name}.{key}"), *n);
+        }
+        self.enums.insert(name.to_owned(), value);
     }
 
     fn sequence(&self, expr: &Expr) -> Option<Vec<i128>> {
@@ -346,8 +415,13 @@ impl Replay<'_> {
                     ty,
                     refinement: None,
                     ..
-                } if !self.vars.contains_key(name) && !self.sequences.contains_key(name) => {
-                    if let Some(seq) = self.sequence(value) {
+                } if !self.vars.contains_key(name)
+                    && !self.sequences.contains_key(name)
+                    && !self.enums.contains_key(name) =>
+                {
+                    if let Some(ctor) = self.constructor(value) {
+                        self.bind_enum(name, ctor);
+                    } else if let Some(seq) = self.sequence(value) {
                         match ty {
                             Type::Infer => {}
                             Type::Array(elem, _) | Type::Slice(elem) if **elem == Type::I64 => {}
@@ -467,7 +541,12 @@ impl Replay<'_> {
                         }
                     }
                 }
-                StmtKind::Return(e) => return Some(Flow::Return(stmt.span, self.value(e)?)),
+                StmtKind::Return(e) => {
+                    if let Some(value) = self.constructor(e) {
+                        return Some(Flow::ReturnEnum(stmt.span, value));
+                    }
+                    return Some(Flow::Return(stmt.span, self.value(e)?));
+                }
                 _ => return None,
             }
         }
@@ -475,6 +554,11 @@ impl Replay<'_> {
             self.vars.remove(name);
             self.types.remove(name);
             self.sequences.remove(name);
+            if let Some((_, fields)) = self.enums.remove(name) {
+                for key in fields.keys() {
+                    self.vars.remove(&format!("{name}.{key}"));
+                }
+            }
         }
         Some(Flow::Next)
     }
@@ -521,6 +605,7 @@ pub(crate) fn check_call(
         target,
         steps: 512,
         sequences: BTreeMap::new(),
+        enums: BTreeMap::new(),
         failed_access: None,
         has_views: false,
         builtin: &|name| view.sig_named(&f.crate_name, name).is_none(),
@@ -550,7 +635,10 @@ pub(crate) fn check_call(
         return Some(Err(()));
     }
     let failed = match binding {
-        WitnessBinding::Predicate(assertion) => run.value(assertion)? == 0,
+        WitnessBinding::Predicate(assertion) => match run.enum_comparison(assertion) {
+            Some(holds) => !holds,
+            None => run.value(assertion)? == 0,
+        },
         WitnessBinding::Precondition(call, _) | WitnessBinding::Arguments(call) => {
             let mut args = Model::new();
             for (p, e) in call.sig.params.iter().zip(call.cx.args) {
@@ -597,16 +685,35 @@ pub(crate) fn replay(
     let bounds = matches!(code, "E_BOUNDS_UNPROVEN" | "E_SLICE_BOUNDS");
     if !bounds && !matches!(code, "E_POSTCOND_FAIL" | "E_LOOP_INV_PRESERVE")
         || f.params.iter().any(|p| {
-            p.refinement.is_some()
+            p.refinement.as_ref().is_some_and(|r| !p.ty.is_integer() || crate::summary::fixed_range(Some(r)).is_none())
                 || !(bounds && matches!(&p.ty, Type::Array(elem, n) if *n <= 512 && (elem.is_integer() || **elem == Type::Bool))
                     || p.ownership != Ownership::Inout && (p.ty.is_integer() || p.ty == Type::Bool))
         })
     {
         return None;
     }
-    inputs(f, facts, model).into_iter().find_map(|mut entry| {
+    let mut candidates = inputs(f, facts, model);
+    if code == "E_POSTCOND_FAIL" && matches!(f.ret_ty, Type::Enum(_)) {
+        candidates.push(
+            f.params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.clone(), i as i128))
+                .collect(),
+        );
+    }
+    candidates.into_iter().find_map(|mut entry| {
         let mut sequences = BTreeMap::new();
         for p in &f.params {
+            if !matches!(p.ty, Type::Array(..)) && !fits(*entry.get(&p.name)?, &p.ty) {
+                return None;
+            }
+            if let Some(range) = &p.refinement {
+                let (lo, hi) = crate::summary::fixed_range(Some(range))?;
+                if !(lo..=hi).contains(entry.get(&p.name)?) {
+                    return None;
+                }
+            }
             if let Type::Array(_, n) = p.ty {
                 entry.remove(&p.name);
                 sequences.insert(p.name.clone(), vec![0; n]);
@@ -622,6 +729,7 @@ pub(crate) fn replay(
             remaining: if bounds { 16 } else { 8 },
             sequences,
             has_views: false,
+            enums: BTreeMap::new(),
             failed_access: None,
             builtin,
             calls: None,
@@ -640,6 +748,14 @@ pub(crate) fn replay(
                 }
                 witness
             }
+            Some(Flow::ReturnEnum(at, actual)) if at == *span && code == "E_POSTCOND_FAIL" => {
+                run.vars = entry.clone();
+                run.bind_enum("ret", actual);
+                if run.enum_comparison(predicate?)? {
+                    return None;
+                }
+                run.vars
+            }
             Some(Flow::Return(at, v)) if at == *span && code == "E_POSTCOND_FAIL" => {
                 let mut scope = entry.clone();
                 scope.insert("ret".into(), v);
@@ -647,6 +763,7 @@ pub(crate) fn replay(
                 if eval_with(predicate?, &scope, &run.types, builtin, &mut |_, _, _| None)? != 0 {
                     return None;
                 }
+                run.vars.insert("ret".into(), v);
                 run.vars
             }
             Some(Flow::Failed(before)) if code == "E_LOOP_INV_PRESERVE" => before,

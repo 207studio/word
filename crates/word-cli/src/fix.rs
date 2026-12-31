@@ -171,7 +171,13 @@ pub fn command(args: &[String]) -> i32 {
     }
 }
 
-fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
+fn report(
+    agent: bool,
+    status: &str,
+    exit: i32,
+    review: &Review,
+    edits: &[word_ast::EditCandidate],
+) -> i32 {
     if agent {
         let diagnostics = review
             .problems
@@ -179,8 +185,9 @@ fn report(agent: bool, status: &str, exit: i32, review: &Review) -> i32 {
             .map(|p| p.json.as_str())
             .collect::<Vec<_>>();
         println!(
-            r#"{{"ok": {}, "status": "{status}", "diagnostics": [{}], {}}}"#,
+            r#"{{"ok": {}, "status": "{status}", "edits": {}, "diagnostics": [{}], {}}}"#,
             exit == 0,
+            word_ast::edits_json(edits),
             diagnostics.join(", "),
             review.trust.report_fields(&review.unverified)
         );
@@ -235,6 +242,7 @@ struct Plan {
     status: &'static str,
     review: Review,
     change: Option<(Snapshot, String)>,
+    edits: Vec<word_ast::EditCandidate>,
 }
 
 impl Plan {
@@ -243,6 +251,7 @@ impl Plan {
             status,
             review,
             change: None,
+            edits: Vec::new(),
         }
     }
 }
@@ -266,7 +275,7 @@ fn run(opts: &Options, agent: bool, lock: Option<PathBuf>) -> io::Result<i32> {
             fix_hint: Some("increase --budget-ms or simplify the proof"),
             ..Issue::default()
         }));
-        Ok(report(agent, "unresolved", 1, &best))
+        Ok(report(agent, "unresolved", 1, &best, &[]))
     };
     let mut best = Review::default();
     loop {
@@ -285,12 +294,19 @@ fn run(opts: &Options, agent: bool, lock: Option<PathBuf>) -> io::Result<i32> {
     if let Some((snapshot, candidate)) = plan.change {
         snapshot.publish(&opts.req, &candidate)?;
     }
-    Ok(report(agent, plan.status, plan.review.exit, &plan.review))
+    Ok(report(
+        agent,
+        plan.status,
+        plan.review.exit,
+        &plan.review,
+        &plan.edits,
+    ))
 }
 
 fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) -> io::Result<Plan> {
     let req = &opts.req;
-    let snapshot = Snapshot::read(req)?;
+    let mut snapshot = Snapshot::read(req)?;
+    let mut steps = Vec::new();
     let mut text = snapshot.text.clone();
     let mut original = review_text(opts, &snapshot, &text, lock, None)?;
     if original.exit == 0 {
@@ -312,13 +328,18 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
         if progress.send(current.summary()).is_err() {
             break;
         }
-        let proposals = history.proposals(&text, current, |file| snapshot.matches(file));
+        let proposals = history.proposals(&text, current, req.file, &snapshot);
         for plan::Proposal {
             text: candidate,
+            changes,
             insertions,
-            keyword_repair,
+            repair,
         } in proposals
         {
+            let importing = repair == plan::Repair::Import;
+            if importing {
+                snapshot = snapshot.with_imports(req, &candidate)?;
+            }
             let verify = || {
                 review_text(
                     opts,
@@ -332,14 +353,16 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if review.exit >= 3 || review.weakened() {
                 return Ok(Plan::unchanged("rejected", review));
             }
-            let repaired_syntax = keyword_repair
+            let repaired_syntax = repair != plan::Repair::Insertion
                 && review.exit <= 1
                 && (lock.is_none() || review.parsed() || spec_lock::parse(&candidate).is_ok());
             let propagating = opts.flags.allow_safe_effects && review.propagates_effects(current);
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
-            let partial = round == 0
+            steps.push(changes);
+            let partial = !importing
+                && round == 0
                 && !propagating
                 && current.has_certain_edits()
                 && (!repaired_syntax
@@ -362,7 +385,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
                 if replay != review {
                     return Ok(Plan::unchanged("unresolved", original));
                 }
-                verified = Some((candidate.clone(), replay));
+                verified = Some((candidate.clone(), replay, steps.len()));
                 if review.exit == 0 {
                     break 'round;
                 }
@@ -374,16 +397,22 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
         }
         break;
     }
-    if let Some((candidate, review)) = verified {
-        snapshot.validate(req)?;
+    if let Some((candidate, review, count)) = verified {
+        snapshot.validate(req, &candidate)?;
+        let edits = plan::planned_edits(req.file, &snapshot.text, &candidate, &steps[..count])
+            .ok_or_else(|| io::Error::other("cannot map repair to original source"))?;
         if opts.flags.check || !cfg!(any(unix, windows)) {
             original.trust = review.trust;
-            return Ok(Plan::unchanged("planned", original));
+            return Ok(Plan {
+                edits,
+                ..Plan::unchanged("planned", original)
+            });
         }
         return Ok(Plan {
             status: if review.exit == 0 { "fixed" } else { "partial" },
             review,
             change: Some((snapshot, candidate)),
+            edits,
         });
     }
     Ok(Plan::unchanged("unresolved", original))

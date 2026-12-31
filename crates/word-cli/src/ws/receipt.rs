@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::load::{self, LoadedWorkspace};
 use word_hash::{record, DomainHasher, DOMAIN_PROOF};
-use word_pkg::{ResolvedWorkspace, WorkspaceGraph};
+use word_pkg::{PkgError, ResolvedWorkspace, WorkspaceGraph};
 use word_verify::ProofOptions;
 
 use super::{dependencies, CrateVerifyResult, WorkspaceVerifySummary};
@@ -11,7 +12,39 @@ use super::{dependencies, CrateVerifyResult, WorkspaceVerifySummary};
 pub(super) struct Receipt {
     dir: PathBuf,
     key: String,
-    sources: Vec<(PathBuf, String)>,
+    sources: BTreeMap<PathBuf, String>,
+    selections: Vec<Vec<PathBuf>>,
+}
+
+pub(super) struct Input {
+    graph: WorkspaceGraph,
+    root: Option<PathBuf>,
+}
+
+impl Input {
+    pub fn load(path: &Path, target: &str, std_dir: Option<&Path>, agent: bool) -> Self {
+        let fail = |e: PkgError| -> ! {
+            super::emit_pkg_error(&e, agent);
+            std::process::exit(2);
+        };
+        let root = load::std_root(path, std_dir).unwrap_or_else(|e| fail(e));
+        let graph =
+            load::workspace_graph(path, target, root.as_deref()).unwrap_or_else(|e| fail(e));
+        Self { graph, root }
+    }
+
+    pub fn std_used(&self) -> Option<String> {
+        load::std_used(&self.graph, self.root.as_deref())
+    }
+
+    pub fn resolve(self, agent: bool) -> LoadedWorkspace {
+        let std_used = self.std_used();
+        let ws = ResolvedWorkspace::from_graph(self.graph).unwrap_or_else(|e| {
+            super::emit_pkg_error(&e, agent);
+            std::process::exit(2);
+        });
+        LoadedWorkspace { ws, std_used }
+    }
 }
 
 pub(super) struct Conclusion {
@@ -47,48 +80,66 @@ fn inventory(dir: &Path, files: &mut BTreeSet<PathBuf>, all: bool) -> Option<()>
 
 impl Receipt {
     pub fn new(
-        graph: &WorkspaceGraph,
-        std_root: Option<&Path>,
+        command: &str,
+        candidate: &Input,
+        baseline: Option<&Input>,
         proof: &ProofOptions,
         args: &[String],
     ) -> Option<Self> {
         let dir = crate::single::cache_root(true)?;
-        let mut hash = DomainHasher::new("WORD_WS_VERIFY_1");
+        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_2");
+        hash.write_str(command);
         hash.write_str(record::build_id());
-        hash.write_str(&graph.target);
         hash.write_str(proof.solver_identity()?);
         hash.write_bool(proof.runtime_checks);
-        hash.write_str(graph.root_dir.to_str()?);
         hash.write_str(std::env::current_dir().ok()?.to_str()?);
         hash.write_u64(args.len() as u64);
         for arg in args {
             hash.write_str(arg);
         }
-        let mut files = BTreeSet::from([graph.root_dir.join("Word.toml")]);
-        inventory(&graph.root_dir, &mut files, false)?;
-        hash.write_bool(std_root.is_some());
-        if let Some(root) = std_root {
-            hash.write_str(root.to_str()?);
-            inventory(root, &mut files, true)?;
+        let mut files = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        let mut sources = BTreeMap::new();
+        let mut selections = Vec::new();
+        hash.write_bool(baseline.is_some());
+        for input in std::iter::once(candidate).chain(baseline) {
+            let graph = &input.graph;
+            hash.write_str(&graph.target);
+            hash.write_str(graph.root_dir.to_str()?);
+            files.insert(graph.root_dir.join("Word.toml"));
+            inventory(&graph.root_dir, &mut files, false)?;
+            hash.write_bool(input.root.is_some());
+            if let Some(root) = &input.root {
+                hash.write_str(root.to_str()?);
+                if roots.insert(root) {
+                    inventory(root, &mut files, true)?;
+                }
+            }
+            hash.write_u64(graph.topo_order.len() as u64);
+            for name in &graph.topo_order {
+                let spec = &graph.crates[name];
+                dependencies::hash_spec(&mut hash, graph, name);
+                hash.write_str(&spec.ident);
+                hash.write_str(spec.root_dir.to_str()?);
+                hash.write_bool(spec.supports_target(&graph.target));
+                files.insert(spec.manifest_path.clone());
+            }
+            let selected = word_pkg::resolve::selected_sources(graph).ok()?;
+            hash.write_u64(selected.len() as u64);
+            for path in &selected {
+                hash.write_str(path.to_str()?);
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    sources.entry(path.clone())
+                {
+                    let digest = word_hash::sha256_hex(&fs::read(entry.key()).ok()?);
+                    entry.insert(digest);
+                }
+            }
+            selections.push(selected);
         }
-        hash.write_u64(graph.topo_order.len() as u64);
-        for name in &graph.topo_order {
-            let spec = &graph.crates[name];
-            dependencies::hash_spec(&mut hash, graph, name);
-            hash.write_str(&spec.ident);
-            hash.write_str(spec.root_dir.to_str()?);
-            hash.write_bool(spec.supports_target(&graph.target));
-            files.insert(spec.manifest_path.clone());
-        }
-        let selected = word_pkg::resolve::selected_sources(graph).ok()?;
-        hash.write_u64(selected.len() as u64);
-        let mut sources = Vec::new();
-        for path in selected {
-            hash.write_str(path.to_str()?);
-            let digest = word_hash::sha256_hex(&fs::read(&path).ok()?);
-            hash.write_str(&digest);
-            files.remove(&path);
-            sources.push((path, digest));
+        for (path, digest) in &sources {
+            files.remove(path);
+            hash.write_str(digest);
         }
         for path in files {
             hash.write_str(path.to_str()?);
@@ -98,7 +149,51 @@ impl Receipt {
             dir,
             key: hash.finish_hex(),
             sources,
+            selections,
         })
+    }
+
+    pub fn matches_baseline(&self, ws: &ResolvedWorkspace) -> bool {
+        self.selections
+            .get(1)
+            .is_some_and(|selected| self.matches(ws, selected))
+    }
+
+    fn matches(&self, ws: &ResolvedWorkspace, selected: &[PathBuf]) -> bool {
+        let mut expected = selected.iter();
+        for name in &ws.graph.topo_order {
+            for (id, path) in &ws.crates[name].source_files {
+                if Some(path) != expected.next()
+                    || !ws.source_map.snapshot(*id).is_some_and(|source| {
+                        self.sources.get(path).is_some_and(|digest| {
+                            *digest == word_hash::sha256_hex(source.text().as_bytes())
+                        })
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        expected.next().is_none()
+    }
+
+    pub fn save_audit(&self, ws: &ResolvedWorkspace, functions: usize, fields: &str) {
+        if self.matches(ws, &self.selections[0]) {
+            let _ = record::write(
+                &self.dir,
+                DOMAIN_PROOF,
+                &self.key,
+                b"audit",
+                [ws.crates.len(), functions, 0],
+                fields.as_bytes(),
+            );
+        }
+    }
+
+    pub fn read_audit(&self) -> Option<(usize, usize, String)> {
+        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"audit")?;
+        let [crates, functions, _] = record.counts;
+        Some((crates, functions, String::from_utf8(record.payload).ok()?))
     }
 
     pub fn save(
@@ -107,19 +202,7 @@ impl Receipt {
         summary: &WorkspaceVerifySummary,
         result: &Conclusion,
     ) -> Option<()> {
-        let mut sources = self.sources.iter();
-        for name in &ws.graph.topo_order {
-            for (id, path) in &ws.crates.get(name)?.source_files {
-                let (expected, digest) = sources.next()?;
-                if expected != path
-                    || *digest
-                        != word_hash::sha256_hex(ws.source_map.snapshot(*id)?.text().as_bytes())
-                {
-                    return None;
-                }
-            }
-        }
-        if sources.next().is_some() {
+        if !self.matches(ws, &self.selections[0]) {
             return None;
         }
         let mut values = vec![

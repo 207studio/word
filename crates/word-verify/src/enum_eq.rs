@@ -36,6 +36,21 @@ impl<'a> UnitCx<'_, 'a> {
             .is_some_and(|v| v.values().any(|d| d.payload.is_some()))
     }
 
+    pub(crate) fn bind_local_value(
+        &self,
+        st: &mut VerifyState,
+        ssa: &str,
+        value: &LinExpr,
+        ty: Option<&Type>,
+    ) {
+        st.bind_value(ssa, value);
+        if ty.is_some_and(|ty| self.is_payload_enum_ty(ty)) {
+            if let Some(payload) = payload_var(value) {
+                st.bind_value(&format!("{ssa}!p"), &payload);
+            }
+        }
+    }
+
     pub(crate) fn is_payload_enum_ty(&self, ty: &Type) -> bool {
         enum_name_of(ty).is_some_and(|(n, _)| self.is_payload_enum(n))
     }

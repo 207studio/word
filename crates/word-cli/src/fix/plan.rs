@@ -89,10 +89,27 @@ fn captures(literal: &str) -> Option<Vec<&str>> {
     Some(names)
 }
 
+fn empty_vec(tokens: &[Token]) -> bool {
+    use TokenKind::*;
+    matches!(tokens, [Token { kind: Ident(name), .. }, Token { kind: Bang, .. }, Token { kind: LBracket, .. }, Token { kind: RBracket, .. }, ..] if name == "vec")
+}
+
 fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
     use TokenKind::*;
     let mut tokens = Vec::new();
+    let mut skip = 0;
     for (i, token) in scan.tokens.iter().enumerate() {
+        if i < skip {
+            continue;
+        }
+        if empty_vec(&scan.tokens[i..]) {
+            tokens.extend([Ident("vec_new".into()), LParen, RParen].map(|kind| Token {
+                kind,
+                span: token.span,
+            }));
+            skip = i + 4;
+            continue;
+        }
         if token.kind == Bang
             && i > 0
             && matches!(&scan.tokens[i - 1].kind, Ident(name) if name == "println")
@@ -337,7 +354,7 @@ fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Opt
     if binding.kind != Let || equals.kind != Eq {
         return None;
     }
-    let first = tokens[at + 5..]
+    let first = tokens[at + 4..]
         .iter()
         .take_while(|t| !matches!(t.kind, LBrace | RBrace | Fn))
         .find(|t| matches!(&t.kind, Ident(id) if id == name))?;
@@ -379,14 +396,18 @@ pub(crate) fn call_edits(
                 let args = types().and_then(|t| t.get(&tokens[i].span));
                 println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))?
             }
-            "Vec" | "String"
-                if collections
-                    && tokens[i + 1].kind == ColonColon
-                    && tokens[i + 2].kind == New
-                    && tokens[i + 3].kind == LParen
-                    && tokens[i + 4].kind == RParen =>
-            {
-                let constructor = if name == "String" {
+            "vec" | "Vec" | "String" if collections => {
+                let is_macro = empty_vec(&tokens[i..]);
+                if !is_macro
+                    && (name == "vec"
+                        || tokens[i + 1].kind != ColonColon
+                        || tokens[i + 2].kind != New
+                        || tokens[i + 3].kind != LParen
+                        || tokens[i + 4].kind != RParen)
+                {
+                    continue;
+                }
+                let mut constructor = if name == "String" {
                     "string_new".to_string()
                 } else if typed_vec(scan, i) {
                     "vec_new".to_string()
@@ -394,7 +415,12 @@ pub(crate) fn call_edits(
                     let ty = pushed_type(scan, i, types()?)?;
                     format!("vec_new::<{ty}>")
                 };
-                (i + 2, constructor)
+                if is_macro {
+                    constructor.push_str("()");
+                    (i + 3, constructor)
+                } else {
+                    (i + 2, constructor)
+                }
             }
             _ => continue,
         };
@@ -420,6 +446,145 @@ pub(crate) fn call_edits(
     (!edits.is_empty()).then_some(edits)
 }
 
+fn missing_import(
+    text: &str,
+    scan: &Scan,
+    problems: &[&Problem],
+    root: &std::path::Path,
+) -> Option<String> {
+    use TokenKind::*;
+    let mut needed = BTreeSet::new();
+    for problem in problems {
+        let msg = &problem.message;
+        for prefix in [
+            "unknown type '",
+            "undefined function '",
+            "unresolved function '",
+            "unknown enum variant `",
+        ] {
+            let Some((_, rest)) = msg.split_once(prefix) else {
+                continue;
+            };
+            let symbol = rest.split(['\'', '`', ':']).next()?;
+            match symbol {
+                "Option" | "Result" | "clamp_i64" | "min_i64" | "max_i64" | "cmp_i64" => {
+                    needed.insert("std_core");
+                }
+                "Vec" | "HashMap" | "String" | "vec_new" | "map_new" | "string_new"
+                | "string_from_str" => {
+                    needed.insert("std_collections");
+                }
+                _ => {}
+            }
+        }
+    }
+    let unknown_receiver = problems
+        .iter()
+        .any(|p| p.message.contains("receiver of type `<unknown>`"));
+    for (i, token) in scan.tokens.iter().enumerate() {
+        if i > 0 && matches!(scan.tokens[i - 1].kind, Dot | ColonColon | Fn) {
+            continue;
+        }
+        if empty_vec(&scan.tokens[i..])
+            || unknown_receiver
+                && matches!(&token.kind, Ident(name) if matches!(name.as_str(), "vec_new" | "map_new" | "string_new" | "string_from_str"))
+        {
+            needed.insert("std_collections");
+        }
+    }
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut imports = String::new();
+    for module in needed {
+        let present = scan.tokens.windows(4).any(|w| {
+            w[0].kind == Use
+                && matches!(&w[1].kind, Ident(name) if name == module)
+                && w[2].kind == ColonColon
+                && w[3].kind == Star
+        });
+        if !present
+            && root
+                .join("crates")
+                .join(module.replace('_', "-"))
+                .join("Word.toml")
+                .is_file()
+        {
+            imports.push_str(&format!("use {module}::*;{newline}"));
+        }
+    }
+    (!imports.is_empty()).then_some(imports)
+}
+
+pub struct Change {
+    start: usize,
+    end: usize,
+    inserted: usize,
+}
+
+impl From<&EditCandidate> for Change {
+    fn from(edit: &EditCandidate) -> Self {
+        Self {
+            start: edit.start_byte,
+            end: edit.end_byte,
+            inserted: edit.replacement.len(),
+        }
+    }
+}
+
+pub fn planned_edits(
+    file: &str,
+    original: &str,
+    candidate: &str,
+    rounds: &[Vec<Change>],
+) -> Option<Vec<EditCandidate>> {
+    let mut unchanged = vec![(0..original.len(), 0usize)];
+    for change in rounds.iter().flat_map(|round| round.iter().rev()) {
+        let mut next = Vec::new();
+        for (range, at) in unchanged {
+            let left = range.len().min(change.start.saturating_sub(at));
+            if left > 0 {
+                next.push((range.start..range.start + left, at));
+            }
+            let right = change.end.saturating_sub(at);
+            if right < range.len() {
+                let shifted = at + right - change.end + change.start + change.inserted;
+                next.push((range.start + right..range.end, shifted));
+            }
+        }
+        unchanged = next;
+    }
+    let snapshot = SourceSnapshot::new(0, original);
+    let hash = sha256_hex(original.as_bytes());
+    let mut edits = Vec::new();
+    let (mut start, mut from) = (0, 0);
+    unchanged.push((original.len()..original.len(), candidate.len()));
+    for (range, at) in unchanged {
+        if start != range.start || from != at {
+            edits.push(EditCandidate::new(
+                &snapshot,
+                file,
+                &hash,
+                word_ast::ByteRange {
+                    file_id: 0,
+                    start,
+                    end: range.start,
+                },
+                candidate.get(from..at)?,
+                Applicability::Certain,
+            )?);
+        }
+        start = range.end;
+        from = at + range.len();
+    }
+    Some(edits)
+}
+
+#[derive(PartialEq, Eq)]
+pub enum Repair {
+    Import,
+    Syntax,
+    Insertion,
+}
+
 pub struct Insertion {
     pub file: String,
     pub line: usize,
@@ -428,9 +593,10 @@ pub struct Insertion {
 }
 
 pub struct Proposal {
+    pub changes: Vec<Change>,
     pub text: String,
     pub insertions: Vec<Insertion>,
-    pub keyword_repair: bool,
+    pub repair: Repair,
 }
 
 pub struct History {
@@ -454,30 +620,55 @@ impl History {
         &mut self,
         text: &str,
         review: &Review,
-        matches: impl Fn(&str) -> bool,
+        file: &str,
+        snapshot: &super::snapshot::Snapshot,
     ) -> Vec<Proposal> {
         let Ok(scan) = Scan::new(text) else {
             return Vec::new();
         };
-        if let Some(out) = review
+        let matches = |path: &str| snapshot.matches(path);
+        let local: Vec<_> = review
             .problems
             .iter()
-            .filter(|p| matches(&p.file))
-            .find_map(|p| call_edits(&p.file, text, &scan, p.message.contains("Rust macros")))
-            .map(|edits| {
+            .filter(|p| matches(&p.file) || p.file.is_empty() && p.code == "E_UNRESOLVED_SYMBOL")
+            .collect();
+        if !local.is_empty() {
+            if let Some(replacement) = snapshot
+                .std_root
+                .as_deref()
+                .and_then(|root| missing_import(text, &scan, &local, root))
+            {
+                let start = text.len() - text.trim_start_matches('\u{feff}').len();
                 let mut out = text.to_owned();
-                for edit in edits.into_iter().rev() {
+                out.insert_str(start, &replacement);
+                if self.visit(&out) {
+                    return vec![Proposal {
+                        text: out,
+                        changes: vec![Change {
+                            start,
+                            end: start,
+                            inserted: replacement.len(),
+                        }],
+                        insertions: Vec::new(),
+                        repair: Repair::Import,
+                    }];
+                }
+            }
+            let macros = local.iter().any(|p| p.message.contains("Rust macros"));
+            if let Some(edits) = call_edits(file, text, &scan, macros) {
+                let mut out = text.to_owned();
+                for edit in edits.iter().rev() {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
                 }
-                out
-            })
-            .filter(|out| self.visit(out))
-        {
-            return vec![Proposal {
-                text: out,
-                insertions: Vec::new(),
-                keyword_repair: true,
-            }];
+                if self.visit(&out) {
+                    return vec![Proposal {
+                        text: out,
+                        changes: edits.iter().map(Change::from).collect(),
+                        insertions: Vec::new(),
+                        repair: Repair::Syntax,
+                    }];
+                }
+            }
         }
         if !review.parsed() || review.has_certain_edits() {
             return self
@@ -502,9 +693,14 @@ impl History {
                 self.visit(&out).then(|| {
                     self.remaining -= 1;
                     Proposal {
+                        changes: vec![Change {
+                            start: at,
+                            end: at,
+                            inserted: replacement.len(),
+                        }],
                         text: out,
                         insertions: Vec::new(),
-                        keyword_repair: false,
+                        repair: Repair::Insertion,
                     }
                 })
             })
@@ -528,9 +724,10 @@ impl History {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
                 }
                 return self.visit(&out).then_some(Proposal {
+                    changes: problem.edits.iter().map(Change::from).collect(),
                     text: out,
                     insertions: Vec::new(),
-                    keyword_repair: true,
+                    repair: Repair::Syntax,
                 });
             }
         }
@@ -582,18 +779,27 @@ impl History {
         self.remaining = self.remaining.checked_sub(selected.len())?;
         let mut out = text.to_string();
         let mut insertions = Vec::new();
+        let mut changes = Vec::new();
         for group in selected
             .chunk_by(|(_, a), (_, b)| a.start_byte == b.start_byte)
             .rev()
         {
             let (next, insertion) = insert(&out, group)?;
+            let at = group[0].1.start_byte;
+            changes.push(Change {
+                start: at,
+                end: at,
+                inserted: next.len() - out.len(),
+            });
             insertions.push(insertion);
             out = next;
         }
+        changes.reverse();
         self.visit(&out).then_some(Proposal {
+            changes,
             text: out,
             insertions,
-            keyword_repair: false,
+            repair: Repair::Insertion,
         })
     }
 }

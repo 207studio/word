@@ -175,7 +175,7 @@ pub struct WorkspaceVerifySummary {
 }
 
 impl WorkspaceVerifySummary {
-    fn verify_binaries(
+    pub(crate) fn verify_binaries(
         &mut self,
         ws: &ResolvedWorkspace,
         target: &str,
@@ -365,7 +365,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("build", "wordc ws build [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--debug] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-cache]"),
     ("run", "wordc ws run [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-cache] [-- args]"),
     ("inspect", "wordc ws inspect [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]"),
-    ("audit", "wordc ws audit [dir] [--target=<t>] [--std=DIR] [--format=agent|human]"),
+    ("audit", "wordc ws audit [dir] [--target=<t>] [--std=DIR] [--format=agent|human] [--no-cache]"),
     ("parallel-merge", MERGE_USAGE),
 ];
 
@@ -944,17 +944,6 @@ pub fn verify_workspace_crates(
         .unwrap_or_else(verification_io_error)
 }
 
-pub(crate) fn try_verify_workspace_crates(
-    ws: &ResolvedWorkspace,
-    selected: &[String],
-    target: &str,
-    scheduler: &Scheduler,
-    layers: &ProofLayers,
-) -> Result<WorkspaceVerifySummary, String> {
-    let proof = dependencies::with_libraries(ws, selected, target, layers, &scheduler.proof);
-    layers.verify(ws, selected, target, &scheduler.with_proof(&proof))
-}
-
 pub(crate) fn verify_with_layers(
     ws: &ResolvedWorkspace,
     selected: &[String],
@@ -1033,9 +1022,10 @@ fn select_crates_for_verify(
 fn crate_verify_result_to_json(r: &CrateVerifyResult) -> String {
     let diags: Vec<String> = diagnostics_json(r.diagnostics.iter());
     format!(
-        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
+        "{{\"crate\": {}, \"abi_hash\": {}, \"functions_verified\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"proven_obligations\": {}, \"eliminated_bounds_checks\": {}, \"eliminated_div_checks\": {}, \"verify_us\": {}, \"diagnostics\": [{}]}}",
         json_str(&r.crate_name),
         json_str(&r.abi_hash),
+        r.functions_verified,
         r.functions_verified,
         r.cache_hits,
         r.fresh_queries,
@@ -1498,7 +1488,7 @@ fn cmd_ws_verify(args: &[String]) {
                 diagnostics_json(summary.results.iter().flat_map(|r| &r.diagnostics));
             all_diags.extend(denial.iter().map(crate::json::Issue::json));
             println!(
-            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
+            "{{{}{}\"ok\": {}, \"status\": {}, \"target\": {}, \"jobs\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"eliminated_bounds_checks\": {}, \"parse_us\": {}, \"verify_us\": {}, \"total_us\": {}, \"crates\": [{}], \"diagnostics\": [{}], {}}}",
             crate::trust::solver_stats_field(&proof),
             std_root_field(std_used),
             ok,
@@ -1506,6 +1496,7 @@ fn cmd_ws_verify(args: &[String]) {
             json_str(&target),
             jobs,
             summary.results.len(),
+            summary.total_functions(),
             summary.total_functions(),
             summary.total_cache_hits(),
             summary.results.iter().map(|r| r.fresh_queries).sum::<usize>(),
@@ -1565,6 +1556,8 @@ fn cmd_ws_verify(args: &[String]) {
             }
         }
     };
+    let input = |path: &Path| receipt::Input::load(path, &target, std_dir.as_deref(), agent_fmt);
+    let baseline_input = baseline.as_deref().map(input);
     let mut receipt = None;
     let loaded = if seed {
         let Some(dir) = dir.as_deref() else {
@@ -1588,29 +1581,21 @@ fn cmd_ws_verify(args: &[String]) {
             ws,
             std_used: Some(root.display().to_string()),
         }
-    } else if use_cache && baseline.is_none() {
-        let fail = |e: PkgError| -> ! {
-            emit_pkg_error(&e, agent_fmt);
-            process::exit(2);
-        };
-        let path = Path::new(ws_dir);
-        let root = load::std_root(path, std_dir.as_deref()).unwrap_or_else(|e| fail(e));
-        let graph =
-            load::workspace_graph(path, &target, root.as_deref()).unwrap_or_else(|e| fail(e));
-        let std_used = load::std_used(&graph, root.as_deref());
-        receipt = receipt::Receipt::new(&graph, root.as_deref(), &proof, args);
+    } else if use_cache {
+        let candidate = input(Path::new(ws_dir));
+        receipt =
+            receipt::Receipt::new("verify", &candidate, baseline_input.as_ref(), &proof, args);
         if let Some((summary, result)) = receipt.as_ref().and_then(receipt::Receipt::read) {
             output(
                 &summary,
                 result,
-                std_used.as_deref(),
+                candidate.std_used().as_deref(),
                 t_parse.elapsed().as_micros(),
                 None,
             );
             return;
         }
-        let ws = ResolvedWorkspace::from_graph(graph).unwrap_or_else(|e| fail(e));
-        LoadedWorkspace { ws, std_used }
+        candidate.resolve(agent_fmt)
     } else {
         load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt)
     };
@@ -1623,7 +1608,7 @@ fn cmd_ws_verify(args: &[String]) {
         if !contracts.allow_weakening && !issues.is_empty() {
             if agent_fmt {
                 println!(
-                    r#"{{"ok": false, "status": "rejected", "code": "E_SPEC_WEAKENED", "diagnostics": [{}], {}}}"#,
+                    r#"{{"ok": false, "status": "rejected", "code": "E_SPEC_WEAKENED", "functions_verified": 0, "functions": 0, "cache_hits": 0, "fresh_queries": 0, "diagnostics": [{}], {}}}"#,
                     diagnostics_json(issues.iter()).join(", "),
                     Trust::default().report_fields(&[])
                 );
@@ -1635,8 +1620,9 @@ fn cmd_ws_verify(args: &[String]) {
             process::exit(1);
         }
     };
-    let base = baseline.as_deref().map(|path| {
-        let base = load_or_exit(path, &target, std_dir.as_deref(), agent_fmt);
+    let base = baseline_input.map(|input| {
+        let base = input.resolve(agent_fmt);
+        receipt = receipt.take().filter(|r| r.matches_baseline(&base.ws));
         let issues = manifest_contracts(&base.ws.graph, &ws.graph).unwrap_or_else(|error| {
             emit_pkg_error(&error, agent_fmt);
             process::exit(2);
@@ -3332,6 +3318,7 @@ fn cmd_ws_audit(args: &[String]) {
     let agent_fmt_early = wants_agent_format(args, false);
     let mut dir: Option<String> = None;
     let mut agent_fmt = false;
+    let mut use_cache = true;
 
     let (args, std_dir) = take_std_flag(args);
     let (args, target) = take_target_flag(&args, agent_fmt_early);
@@ -3340,7 +3327,9 @@ fn cmd_ws_audit(args: &[String]) {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if arg == "--format=agent" || arg == "--json" {
+        if arg == "--no-cache" {
+            use_cache = false;
+        } else if arg == "--format=agent" || arg == "--json" {
             agent_fmt = true;
         } else if arg == "--format=human" {
             agent_fmt = false;
@@ -3388,7 +3377,7 @@ fn cmd_ws_audit(args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws audit`", arg),
-                Some("supported flags: --format=agent|human"),
+                Some("supported flags: --target=<t>, --std=DIR, --format=agent|human, --no-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -3403,7 +3392,7 @@ fn cmd_ws_audit(args: &[String]) {
                 None,
                 None,
                 &format!("unexpected positional argument '{}' for `ws audit`", arg),
-                Some("usage: wordc ws audit [dir] [--format=agent|human]"),
+                Some("usage: wordc ws audit [dir] [--format=agent|human] [--no-cache]"),
             );
             process::exit(2);
         }
@@ -3412,7 +3401,32 @@ fn cmd_ws_audit(args: &[String]) {
 
     let ws_dir = dir.as_deref().unwrap_or(".");
     let t0 = Instant::now();
-    let loaded = load_or_exit(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
+    let input = receipt::Input::load(Path::new(ws_dir), &target, std_dir.as_deref(), agent_fmt);
+    let receipt = if use_cache {
+        receipt::Receipt::new("audit", &input, None, &Default::default(), args)
+    } else {
+        None
+    };
+    let output = |ok: bool, crates: usize, functions: usize, hits: usize, fields: &str| {
+        let elapsed = t0.elapsed().as_micros();
+        if agent_fmt {
+            println!(
+                r#"{{"functions": {functions}, "cache_hits": {hits}, "fresh_queries": 0, "elapsed_us": {elapsed}, {fields}}}"#
+            );
+        } else {
+            println!(
+                "WS CAPABILITY AUDIT ({crates} crates, {elapsed}µs) | status={}\n{fields}",
+                if ok { "CLEAN" } else { "VIOLATION" }
+            );
+        }
+    };
+    if let Some((crates, functions, fields)) =
+        receipt.as_ref().and_then(receipt::Receipt::read_audit)
+    {
+        output(true, crates, functions, functions, &fields);
+        return;
+    }
+    let loaded = input.resolve(agent_fmt);
     let ws = loaded.ws;
     let std_used = loaded.std_used;
 
@@ -3425,7 +3439,7 @@ fn cmd_ws_audit(args: &[String]) {
             std_used.as_deref().map(Path::new),
         )
     };
-    let cache = ProofLayers::new(&ws, true, std_used.as_deref());
+    let cache = ProofLayers::new(&ws, use_cache, std_used.as_deref());
     let (report, functions, cache_hits) = match audit::report(&ws, &budgets, &cache) {
         Ok(report) => report,
         Err(e) => {
@@ -3450,10 +3464,9 @@ fn cmd_ws_audit(args: &[String]) {
     };
 
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();
-    let elapsed_us = t0.elapsed().as_micros();
     let ok = report.is_clean();
 
-    if agent_fmt {
+    let fields = if agent_fmt {
         let violation = |v: &word_cap::EffectBudgetViolation| {
             let message = format!(
                 "crate '{}' fn '{}' uses disallowed effect '{}'{}",
@@ -3539,36 +3552,36 @@ fn cmd_ws_audit(args: &[String]) {
 
         let all_viols: Vec<String> = report.violations.iter().map(violation).collect();
 
-        println!(
-            "{{{}\"ok\": {}, \"status\": {}, \"target\": {}, \"raw_mem_crates\": {}, \"functions\": {functions}, \"cache_hits\": {cache_hits}, \"fresh_queries\": 0, \"code\": {}, \"elapsed_us\": {}, \"crates\": [{}], \"violations\": [{}], \"diagnostics\": [{}], {}}}",
+        format!(
+            r#"{}"ok": {}, "status": {}, "target": {}, "raw_mem_crates": {}, "code": {}, "crates": [{}], "violations": [{}], "diagnostics": [{}], {}"#,
             std_root_field(std_used.as_deref()),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
             json_str(&target),
             json_str_array(raw_mem_crates.iter().copied()),
-            if ok { "null".to_string() } else { json_str("E_CAP_BUDGET_EXCEEDED") },
-            elapsed_us,
+            if ok {
+                "null".to_string()
+            } else {
+                json_str("E_CAP_BUDGET_EXCEEDED")
+            },
             crates_json.join(", "),
             all_viols.join(", "),
             all_viols.join(", "),
             trust().report_fields(&[]),
-        );
+        )
     } else {
-        println!(
-            "WS CAPABILITY AUDIT ({} crates, {}µs) | status={}",
-            ws.graph.topo_order.len(),
-            elapsed_us,
-            if ok { "CLEAN" } else { "VIOLATION" }
-        );
-        print_std_root(std_used.as_deref());
-        println!(
+        let mut lines = Vec::new();
+        if let Some(root) = std_used.as_deref() {
+            lines.push(format!("std_root: {root}"));
+        }
+        lines.push(format!(
             "raw_mem crates: {}",
             if raw_mem_crates.is_empty() {
                 "none".to_string()
             } else {
                 raw_mem_crates.join(", ")
             }
-        );
+        ));
         for cname in &ws.graph.topo_order {
             let rc = &ws.crates[cname];
             let sealed_str = ws.graph.crates[cname]
@@ -3602,7 +3615,7 @@ fn cmd_ws_audit(args: &[String]) {
                 .get(cname)
                 .map(|c| c.violations.len())
                 .unwrap_or(0);
-            println!(
+            lines.push(format!(
                 "  {:<20} touches=[{:<24}] direct=[{}] budget=[{}] sealed=[{}]{}",
                 cname,
                 touches,
@@ -3618,9 +3631,16 @@ fn cmd_ws_audit(args: &[String]) {
                 } else {
                     String::new()
                 }
-            );
+            ));
         }
-        if !ok {
+        lines.join("\n")
+    };
+    if let Some(receipt) = receipt.filter(|_| ok) {
+        receipt.save_audit(&ws, functions, &fields);
+    }
+    output(ok, ws.crates.len(), functions, cache_hits, &fields);
+    if !ok {
+        if !agent_fmt {
             eprintln!(
                 "CAPABILITY POLICY VIOLATIONS ({}):",
                 report.violations.len()
@@ -3647,9 +3667,6 @@ fn cmd_ws_audit(args: &[String]) {
                 eprintln!("    fix hint: {}", v.fix_hint);
             }
         }
-    }
-
-    if !ok {
         process::exit(3);
     }
 }

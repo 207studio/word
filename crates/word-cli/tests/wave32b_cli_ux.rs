@@ -229,23 +229,32 @@ fn call_depth_requires_a_positive_integer_and_interpreter() {
 
 #[test]
 fn only_recursive_proofs_warn_about_the_runtime_stack_bound() {
-    for (source, recursive) in [(RECURSIVE, true), ("fn main() -> i64 { ret 0; }", false)] {
+    let bounded = RECURSIVE
+        .replace("n: i64", "n: i64{0..=20}")
+        .replace("count(600)", "count(20)");
+    for (source, warns) in [
+        (RECURSIVE, true),
+        (bounded.as_str(), false),
+        ("fn main() -> i64 { ret 0; }", false),
+    ] {
         let dir = package(source);
-        for args in [&["verify", "main.word"][..], &["ws", "verify", "."]] {
+        for (args, function) in [
+            (&["verify", "main.word"][..], "count"),
+            (&["ws", "verify", "."][..], "app__count"),
+        ] {
             let json = agent(&dir, args, 0);
-            let warnings = if recursive {
-                r#"[{"code": "W_STACK_BOUND", "message": "unbounded recursion relies on runtime stack_bound; consider bounded recursion or iteration"}]"#
+            let warnings = if warns {
+                format!(
+                    r#"[{{"code": "W_STACK_BOUND", "file": "main.word", "line": 1, "col": 1, "fn": "{function}", "message": "recursion in `{function}` relies on the runtime stack bound", "hint": "bound the decreasing measure to 256 or less, or use iteration"}}]"#
+                )
             } else {
-                "[]"
+                "[]".to_owned()
             };
             assert!(
                 json.contains(&format!(r#""warnings": {warnings}"#)),
                 "{json}"
             );
-            assert_eq!(
-                json.matches("W_STACK_BOUND").count(),
-                usize::from(recursive)
-            );
+            assert_eq!(json.matches("W_STACK_BOUND").count(), usize::from(warns));
         }
     }
 }

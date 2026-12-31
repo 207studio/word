@@ -1,6 +1,6 @@
 # WORD standard library and syntax
 
-See [docs/STD_API.md](STD_API.md) for the generated catalog of all 427 public functions across 11 std crates.
+See [docs/STD_API.md](STD_API.md) for the generated catalog of all 428 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 
 - `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
@@ -63,6 +63,7 @@ With `eff { mem }`, `let b: Box<i64> = box_new(7);` puts one value on the heap. 
 | Vec | `fn push(inout self, own x: T)` | mem |
 | Vec | `fn get(view self, i: i64{0..self.len}) -> T` | mem |
 | Vec | `fn at(view self, i: i64{0..self.len}) -> view T` | mem |
+| Vec | `fn swap(inout self, i: i64, j: i64)` | mem |
 | Vec | `fn fold<A, F: Fn(own A, view T) -> A eff { mem }>(view self, own seed: A, f: F) -> A` | mem |
 | Vec | `fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)` | mem |
 | HashMap | `fn insert(inout self, own k: K, own val: V) -> Option<V>` | mem |
@@ -80,7 +81,7 @@ For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
 With `eff { io }`, `io.print("name> ")` writes without a newline and `let n: i64 = io.read(buf);` reads stdin into a writable `Slice<u8>`. Use the returned byte count, which can be shorter than the buffer. Zero indicates EOF for a nonempty buffer.
 
-Print a `String` with `io.println(s.as_slice())` in `eff { mem, io }`. `io.println` accepts a `Slice<u8>` or scalar.
+In `eff { mem, io }`, `io.println(s)` accepts a `String` directly, as well as a `Slice<u8>` or scalar.
 
 ### Common calls by module
 
@@ -105,6 +106,7 @@ Use native `wordc run app.word -- arg1 arg2` for files, sockets or linked C call
 ### Collection & PRNG helpers (v3.9.0)
 
 - `Rng::next_bounded` requires a positive bound. Try `let roll = rng.next_bounded(6); let heads = rng.next_bool();` (`Rng::next_bool`).
+- `xs.swap(i, j)` exchanges two elements when `0 <= i && i < j && j < xs.len()`.
 - For `Vec` membership (`contains*`), call `xs.contains(needle)` (when `T: Eq`), `xs.contains_i64(7)`, `ids.contains_u64(9)`, or `bytes.contains_u8(65)`.
 - `String::starts_with` and `String::ends_with` take byte slices, e.g. `s.starts_with("a") && s.ends_with("z")`.
 - `String::cmp` returns `Ordering` in `s.cmp(other)`. `String::index_of_byte` returns `Option<i64>` in `s.index_of_byte(65)`.
@@ -113,7 +115,7 @@ Use native `wordc run app.word -- arg1 arg2` for files, sockets or linked C call
 ## Language and verification tips
 
 - `ens match ret` supports scalars, tuples, direct structs (`ens match ret { Pair { a, b } => a <= b }`) and nested payloads (`ens match ret { .Ok(Pair { a, b }) => a <= b, .Err(.Worse(p, q)) => p < q, _ => true }`). With a known concrete layout, `mem.size_of::<T>()` is a pure constant in contracts, e.g. `ens ret == mem.size_of::<i64>()`. An unresolved type parameter has no known layout.
-- Adding two `u8` values produces an `i64`. Check the range before storing the result in a byte.
+- Declare both operands explicitly, e.g. `let x: u8 = 255; let y: u8 = 1;`. Then `+`, `-` and `*` check that the result fits in `0..=255`. Use `+%`, `-%` and `*%` to wrap modulo 256, e.g. `x +% y` yields `0`.
 - Read-only captures of scalars and fixed arrays snapshot their values at closure creation. Without `move`, a `FnMut` closure that writes to either mutates the outer variable through an `inout` reference.
 - `move` copies scalars and fixed arrays so writes leave outer values unchanged. It transfers owned `Vec`, `String` and `Box` values into the closure.
 - Put the effect budget on the enclosing function and callable bound. Omit `eff` from the closure header.

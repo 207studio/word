@@ -82,7 +82,7 @@ pub use cap::{
 };
 pub use diag::{DiagCause, Diagnostic, VerifyReport};
 pub use options::{ProofOptions, SolverStats};
-pub use termination::{has_recursive_calls, recursive_functions};
+pub use termination::{has_recursive_calls, recursive_functions, runtime_recursive_functions};
 pub use unit::UnitScheduler;
 
 use crate::names::{in_source_terms, in_source_witness};
@@ -213,13 +213,8 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        let layouts = TypeLayouts::build(program).ok();
-        let view = hir_view::HirView::new(
-            program,
-            items.externs.iter().cloned(),
-            hir,
-            layouts.as_ref(),
-        );
+        let layouts = TypeLayouts::for_verification(program);
+        let view = hir_view::HirView::new(program, items.externs.iter().cloned(), hir, &layouts);
         let mut resource_states = HashMap::new();
         resource_states.insert(
             thread::THREAD.to_string(),
@@ -391,7 +386,7 @@ impl<'a> Verifier<'a> {
                 const_types: BTreeMap::new(),
                 const_arrays: BTreeMap::new(),
                 types,
-                layouts,
+                layouts: Some(layouts),
                 placed: borrow::Placed::default(),
                 param_writes: array_alias::WriteTable::new(),
             },
@@ -830,3 +825,6 @@ mod tests_witness;
 
 #[cfg(test)]
 mod tests_wave313;
+
+#[cfg(test)]
+mod tests_wave314;

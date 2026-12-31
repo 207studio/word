@@ -163,7 +163,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         if let Some(ref lin) = val_info.lin {
-            st.bind_value(&ssa, lin);
+            self.bind_local_value(st, &ssa, lin, var_ty.as_ref());
         }
         if preserved {
             if let Some(range) = st.persistent.get(name) {
@@ -534,7 +534,7 @@ impl<'a> UnitCx<'_, 'a> {
         let ssa = st.fresh(&full_path);
         st.bind_ssa(full_path.clone(), ssa.clone());
         if let Some(ref lin) = val_info.lin {
-            st.bind_value(&ssa, lin);
+            self.bind_local_value(st, &ssa, lin, resolved_field_ty.as_ref());
         }
         match &resolved_field_ty {
             Some(Type::Slice(_)) => {

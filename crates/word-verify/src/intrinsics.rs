@@ -11,23 +11,24 @@ const LINUX: [&str; 3] = ["linux-x64", "linux-arm64", "android-arm64"];
 const APPLE: [&str; 2] = ["macos-arm64", "ios-arm64"];
 
 pub(crate) fn layout_value(layouts: &crate::TypeLayouts, callee: &str, ty: &Type) -> Option<i128> {
-    if ty.contains_generic() {
+    fn concrete(ty: &Type) -> bool {
+        match ty {
+            Type::TypeParam(_) | Type::Infer => false,
+            Type::Generic { name, args } => {
+                tuple_arity(name) == Some(args.len()) && args.iter().all(concrete)
+            }
+            Type::Array(inner, _) | Type::NamedArray(inner, _) | Type::Slice(inner) => {
+                concrete(inner)
+            }
+            _ => true,
+        }
+    }
+    if !concrete(ty) {
         return None;
     }
     match callee {
         "mem.size_of" => layouts.size_of_type(ty).ok().map(i128::from),
-        "mem.align_of" => {
-            let mut element = ty;
-            while let Type::Array(inner, _) = element {
-                element = inner;
-            }
-            Some(i128::from(match element {
-                Type::Struct(name) => layouts.structs.get(name)?.align,
-                Type::Enum(name) => layouts.enums.get(name).map_or(8, |layout| layout.align),
-                Type::Slice(_) => 8,
-                _ => layouts.type_size(element).ok()?,
-            }))
-        }
+        "mem.align_of" => Some(i128::from(layouts.type_size_align(ty).ok()?.1)),
         _ => None,
     }
 }
@@ -324,6 +325,37 @@ impl<'a> UnitCx<'_, 'a> {
             _ => {}
         }
         info
+    }
+
+    pub(crate) fn layout_witness(
+        &self,
+        f: &FnDecl,
+        predicate: &Expr,
+        values: &mut crate::confirm::Model,
+    ) {
+        let Some(layouts) = &self.layouts else { return };
+        let mut pending = vec![predicate];
+        while let Some(expr) = pending.pop() {
+            pending.extend(crate::own::children(expr));
+            let ExprKind::Call {
+                callee,
+                args,
+                type_args,
+            } = &expr.kind
+            else {
+                continue;
+            };
+            let ([], [ty]) = (args.as_slice(), type_args.as_slice()) else {
+                continue;
+            };
+            if self.view.sig_named(&f.crate_name, callee).is_some() {
+                continue;
+            }
+            if let Some(value) = layout_value(layouts, callee, ty) {
+                let key = callee.trim_start_matches("mem.");
+                values.entry(key.to_owned()).or_insert(value);
+            }
+        }
     }
 
     fn size_of_lin(&self, st: &mut VerifyState, ty: &Type) -> LinExpr {

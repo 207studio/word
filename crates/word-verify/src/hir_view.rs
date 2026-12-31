@@ -241,7 +241,7 @@ impl<'a> HirView<'a> {
         source: &'a Program,
         externs: impl IntoIterator<Item = std::sync::Arc<FnDecl>>,
         program: Cow<'a, HirProgram>,
-        layouts: Option<&crate::TypeLayouts>,
+        layouts: &crate::TypeLayouts,
     ) -> Self {
         let mut program = program;
         if program

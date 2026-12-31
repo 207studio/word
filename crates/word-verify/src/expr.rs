@@ -1023,8 +1023,12 @@ impl<'a> UnitCx<'_, 'a> {
                 if let (Some(idx_e), Some(slen)) = (idx_info.lin, arr_info.slice_len.clone()) {
                     let bounds_goal = Formula::And(vec![
                         Formula::ge(idx_e.clone(), LinExpr::constant(0)),
-                        Formula::lt(idx_e.clone(), slen),
+                        Formula::lt(idx_e.clone(), slen.clone()),
                     ]);
+                    let index_witness = idx_e.as_const().and_then(|index| {
+                        let len = usize::try_from(crate::numeric::fixed_int(st, &slen)?).ok()?;
+                        Some(crate::smt_bridge::WitnessBinding::Index(index, len))
+                    });
                     if self.check_with_fallback(
                         f,
                         st,
@@ -1041,7 +1045,7 @@ impl<'a> UnitCx<'_, 'a> {
                             },
                         },
                         Some(crate::hir_view::CheckAt::Index),
-                        Some(crate::smt_bridge::WitnessBinding::Operand(&idx_expr.to_source(), &idx_e)),
+                        index_witness.or(Some(crate::smt_bridge::WitnessBinding::Operand(&idx_expr.to_source(), &idx_e))),
                     ) {
                         st.eliminated_bounds_checks += 1;
                     }

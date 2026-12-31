@@ -1099,6 +1099,7 @@ pub struct EnumLayout {
 pub struct TypeLayouts {
     pub structs: BTreeMap<String, StructLayout>,
     pub struct_decls: BTreeMap<String, StructDecl>,
+    unresolved_enums: BTreeSet<String>,
     pub enums: BTreeMap<String, EnumLayout>, // ONLY payload enums (`has_payloads() == true`)
 }
 
@@ -1116,6 +1117,15 @@ pub fn align_up_i32(val: i32, align: i32) -> Result<i32, String> {
 
 impl TypeLayouts {
     pub fn build(program: &Program) -> Result<Self, String> {
+        let (layouts, error) = Self::collect_layouts(program, false);
+        error.map_or(Ok(layouts), Err)
+    }
+
+    pub fn for_verification(program: &Program) -> Self {
+        Self::collect_layouts(program, true).0
+    }
+
+    fn collect_layouts(program: &Program, partial: bool) -> (Self, Option<String>) {
         let mut struct_decls = BTreeMap::new();
         for s in &program.structs {
             struct_decls.insert(s.name.clone(), s.clone());
@@ -1127,36 +1137,51 @@ impl TypeLayouts {
         for e in &program.enums {
             enum_decls.insert(e.name.clone(), e.clone());
         }
-        let mut structs = BTreeMap::new();
-        let mut enums = BTreeMap::new();
+        let mut layouts = Self {
+            struct_decls,
+            unresolved_enums: enum_decls
+                .values()
+                .filter(|e| e.has_payloads())
+                .map(|e| e.name.clone())
+                .collect(),
+            ..Self::default()
+        };
         let mut visiting = BTreeSet::new();
-        for s in &program.structs {
-            Self::compute_struct(
+        for s in program.structs.iter().filter(|s| s.type_params.is_empty()) {
+            if let Err(error) = Self::compute_struct(
                 &s.name,
-                &struct_decls,
+                &layouts.struct_decls,
                 &enum_decls,
-                &mut structs,
-                &mut enums,
+                &mut layouts.structs,
+                &mut layouts.enums,
                 &mut visiting,
-            )?;
-        }
-        for e in enum_decls.values() {
-            if e.has_payloads() {
-                Self::compute_enum(
-                    &e.name,
-                    &struct_decls,
-                    &enum_decls,
-                    &mut structs,
-                    &mut enums,
-                    &mut visiting,
-                )?;
+            ) {
+                if !partial {
+                    return (layouts, Some(error));
+                }
+                visiting.clear();
             }
         }
-        Ok(Self {
-            structs,
-            struct_decls,
-            enums,
-        })
+        for e in enum_decls
+            .values()
+            .filter(|e| e.has_payloads() && e.type_params.is_empty())
+        {
+            match Self::compute_enum(
+                &e.name,
+                &layouts.struct_decls,
+                &enum_decls,
+                &mut layouts.structs,
+                &mut layouts.enums,
+                &mut visiting,
+            ) {
+                Ok(_) => {
+                    layouts.unresolved_enums.remove(&e.name);
+                }
+                Err(error) if !partial => return (layouts, Some(error)),
+                Err(_) => visiting.clear(),
+            }
+        }
+        (layouts, None)
     }
 
     pub fn is_payload_enum(&self, name: &str) -> bool {
@@ -1325,10 +1350,7 @@ impl TypeLayouts {
         computed_enums: &mut BTreeMap<String, EnumLayout>,
         visiting: &mut BTreeSet<String>,
     ) -> Result<(i32, i32), String> {
-        if let Some(size) = scalar_size(ty) {
-            return Ok((size, size));
-        }
-        match ty {
+        Self::size_align_with(ty, &mut |ty| match ty {
             Type::Enum(ename) => {
                 if let Some(l) = Self::compute_enum(
                     ename,
@@ -1343,27 +1365,6 @@ impl TypeLayouts {
                     Ok((8, 8))
                 }
             }
-            Type::Slice(_) => Ok((16, 8)),
-            Type::NamedArray(_, name) => Err(format!(
-                "codegen: unresolved NamedArray length constant '{}'",
-                name
-            )),
-            Type::Array(elem, n) => {
-                let (esize, ealign) = Self::compute_type_size_align(
-                    elem,
-                    struct_decls,
-                    enum_decls,
-                    computed_structs,
-                    computed_enums,
-                    visiting,
-                )?;
-                let n_i32 = i32::try_from(*n)
-                    .map_err(|_| "codegen: array length exceeds i32::MAX".to_string())?;
-                let total = esize
-                    .checked_mul(n_i32)
-                    .ok_or_else(|| "codegen: array byte size overflow".to_string())?;
-                Ok((total, ealign))
-            }
             Type::Struct(sname) => {
                 let l = Self::compute_struct(
                     sname,
@@ -1375,36 +1376,69 @@ impl TypeLayouts {
                 )?;
                 Ok((l.size, l.align))
             }
-            _ => Err(format!("codegen: unsupported type '{}'", ty.display())),
-        }
+            _ => unreachable!(),
+        })
     }
 
-    pub fn type_size(&self, ty: &Type) -> Result<i32, String> {
+    fn size_align_with(
+        ty: &Type,
+        resolve: &mut impl FnMut(&Type) -> Result<(i32, i32), String>,
+    ) -> Result<(i32, i32), String> {
         if let Some(size) = scalar_size(ty) {
-            return Ok(size);
+            return Ok((size, size));
         }
         match ty {
-            Type::Enum(ename) => Ok(self.enums.get(ename).map(|l| l.total_size).unwrap_or(8)),
-            Type::Slice(_) => Ok(16),
+            Type::Enum(_) | Type::Struct(_) => resolve(ty),
+            Type::Generic { name, args } if tuple_arity(name) == Some(args.len()) => {
+                let mut offset = 0;
+                let mut align = 1;
+                for arg in args {
+                    let (size, field_align) = Self::size_align_with(arg, resolve)?;
+                    align = align.max(field_align);
+                    offset = align_up_i32(offset, field_align)?
+                        .checked_add(size)
+                        .ok_or_else(|| "codegen: tuple size overflow".to_owned())?;
+                }
+                Ok((align_up_i32(offset, align)?, align))
+            }
+            Type::Slice(_) => Ok((16, 8)),
             Type::NamedArray(_, name) => Err(format!(
                 "codegen: unresolved NamedArray length constant '{}'",
                 name
             )),
             Type::Array(elem, n) => {
-                let esize = self.type_size(elem)?;
+                let (esize, ealign) = Self::size_align_with(elem, resolve)?;
                 let n_i32 = i32::try_from(*n)
                     .map_err(|_| "codegen: array length exceeds i32::MAX".to_string())?;
-                esize
+                let total = esize
                     .checked_mul(n_i32)
-                    .ok_or_else(|| "codegen: array byte size overflow".to_string())
+                    .ok_or_else(|| "codegen: array byte size overflow".to_string())?;
+                Ok((total, ealign))
             }
-            Type::Struct(sname) => self
-                .structs
-                .get(sname)
-                .map(|l| l.size)
-                .ok_or_else(|| format!("codegen: unknown struct '{}'", sname)),
             _ => Err(format!("codegen: unsupported type '{}'", ty.display())),
         }
+    }
+
+    pub fn type_size_align(&self, ty: &Type) -> Result<(i32, i32), String> {
+        Self::size_align_with(ty, &mut |ty| match ty {
+            Type::Enum(name) if self.unresolved_enums.contains(name) => {
+                Err(format!("codegen: unresolved enum layout '{name}'"))
+            }
+            Type::Enum(name) => Ok(self
+                .enums
+                .get(name)
+                .map_or((8, 8), |l| (l.total_size, l.align))),
+            Type::Struct(name) => self
+                .structs
+                .get(name)
+                .map(|l| (l.size, l.align))
+                .ok_or_else(|| format!("codegen: unknown struct '{name}'")),
+            _ => unreachable!(),
+        })
+    }
+
+    pub fn type_size(&self, ty: &Type) -> Result<i32, String> {
+        self.type_size_align(ty).map(|(size, _)| size)
     }
 
     /// `mem.size_of::<T>()`: the `Slice<T>` element stride, never below 1.

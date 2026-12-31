@@ -121,11 +121,7 @@ pub(super) fn if_values(expr: &word_hir::HirExpr) -> Option<[&word_hir::HirExpr;
     Some([left?, right?])
 }
 
-fn layout_call(
-    expr: &word_hir::HirExpr,
-    hir: &HirProgram,
-    layouts: Option<&crate::TypeLayouts>,
-) -> bool {
+fn layout_call(expr: &word_hir::HirExpr, hir: &HirProgram, layouts: &crate::TypeLayouts) -> bool {
     let E::Call { target, args } = &expr.kind else {
         return false;
     };
@@ -139,13 +135,13 @@ fn layout_call(
         _ => return false,
     };
     args.is_empty()
-        && matches!(types.as_slice(), [ty] if layouts.and_then(|l| crate::intrinsics::layout_value(l, name, &ty.to_ast(&hir.defs))).is_some())
+        && matches!(types.as_slice(), [ty] if crate::intrinsics::layout_value(layouts, name, &ty.to_ast(&hir.defs)).is_some())
 }
 
 pub(super) fn validate(
     source: &Program,
     hir: &HirProgram,
-    layouts: Option<&crate::TypeLayouts>,
+    layouts: &crate::TypeLayouts,
     error: &mut HirError,
 ) -> bool {
     if !matches!(error.code, "E_PROOF_TYPE" | "E_PROOF_PURITY") {

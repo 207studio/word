@@ -259,6 +259,13 @@ fn opaque_instances_share_proofs() {
 fn interface_replay() {
     let src="struct Data { size:i64 } pub iface Positive {fn read(view self)->i64 ens ret>=0;} impl Positive for Data {fn read(view self)->i64 {ret self.size;}}";
     let d = expect(src, &["E_IFACE_LISKOV_ENS"]);
+    assert_eq!(d[0].cause, crate::DiagCause::RealCounterexample);
+    let w = d[0].counterexample.as_ref().unwrap();
+    assert!(w["self.size"] == w["ret"] && w["ret"] < 0);
+    let d = expect(
+        &src.replace("} pub", "} inv size>=0 pub"),
+        &["E_IFACE_LISKOV_ENS"],
+    );
     assert!(d[0].counterexample.is_none());
     assert_eq!(d[0].cause, crate::DiagCause::UnconfirmedCounterexample);
 }

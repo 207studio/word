@@ -118,6 +118,117 @@ pub(crate) fn scalar_capture(f: &FnDecl, p: &Param) -> bool {
             || is_static_instance_name(&f.name) && p.name.starts_with("__env_"))
 }
 
+fn literal_interval(pred: &Expr) -> Option<(i128, i128)> {
+    let range = pred.range_spec()?;
+    let lo = range.lower.pattern_integer()?;
+    let hi = range
+        .upper
+        .pattern_integer()?
+        .checked_sub(i128::from(!range.upper_closed))?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+pub(crate) fn free_capture(
+    program: &Program,
+    f: &FnDecl,
+    p: &Param,
+    entry: &crate::facts::Facts,
+) -> bool {
+    let Some(index) = f.params.iter().position(|param| param.name == p.name) else {
+        return false;
+    };
+    let types = word_own::TypeTable::new(program);
+    let slot = format!("{}_slot_{index}", f.name);
+    let mut free_binding = false;
+    let mut pending = vec![(f.name.as_str(), (0..f.params.len()).collect::<Vec<_>>())];
+    let mut seen = BTreeSet::new();
+    while let Some((target, positions)) = pending.pop() {
+        if !seen.insert(target) {
+            continue;
+        }
+        for owner in &program.functions {
+            let forwarding = is_static_instance_name(&owner.name);
+            if !owner.requires.is_empty()
+                || owner
+                    .params
+                    .iter()
+                    .filter_map(|p| p.refinement.as_ref())
+                    .any(|pred| literal_interval(pred).is_none())
+                || is_closure_body_name(&owner.name)
+                || !forwarding && owner.crate_name != f.crate_name
+            {
+                continue;
+            }
+            let mut direct = false;
+            visit_sites(
+                true,
+                program,
+                &types,
+                owner,
+                |name, _, state| {
+                    if forwarding || name != slot {
+                        return;
+                    }
+                    free_binding |= state.free_input(owner, name, p, entry).is_some()
+                        || state
+                            .locals
+                            .path(name)
+                            .and_then(|v| v.as_const())
+                            .is_some_and(|value| {
+                                crate::interval::extract_lin_bounds(entry, &LinExpr::var(&p.name))
+                                    == Some((value, value))
+                            });
+                },
+                |expr, state| {
+                    let ExprKind::Call { callee, args, .. } = &expr.kind else {
+                        return;
+                    };
+                    if callee != target || !state.unchanged(callee) {
+                        return;
+                    }
+                    let mut inputs = Vec::with_capacity(positions.len());
+                    for (&pos, param) in positions.iter().zip(&f.params) {
+                        let Some(ExprKind::Var(name)) = args.get(pos).map(|arg| &arg.kind) else {
+                            return;
+                        };
+                        let Some(i) = state.free_input(owner, name, param, entry) else {
+                            return;
+                        };
+                        if inputs.contains(&i) {
+                            return;
+                        }
+                        inputs.push(i);
+                    }
+                    if !forwarding {
+                        direct = true;
+                    } else if owner.params[inputs[index]].name.starts_with("__env_") {
+                        pending.push((owner.name.as_str(), inputs));
+                    }
+                },
+            );
+            if direct {
+                return true;
+            }
+        }
+    }
+    free_binding
+        && !program.functions.iter().any(|owner| {
+            let mut called = false;
+            walk_sites(
+                program,
+                &types,
+                owner,
+                |_, _, _| {},
+                |expr, _| {
+                    if matches!(&expr.kind, ExprKind::Call { callee, .. } if callee == &f.name) {
+                        called = true;
+                    }
+                },
+            );
+            called
+        })
+}
+
 fn literal_length(value: &Expr) -> Option<i128> {
     let n = match &value.kind {
         ExprKind::Str(text) => text.len() as i128,
@@ -140,10 +251,15 @@ fn literal_length(value: &Expr) -> Option<i128> {
 #[derive(Clone, Default)]
 struct Locals {
     values: BTreeMap<String, LinExpr>,
+    aliases: BTreeSet<String>,
     version: usize,
 }
 
 impl Locals {
+    fn direct(&self, name: &str) -> bool {
+        !self.values.contains_key(name) || self.aliases.contains(name)
+    }
+
     fn path(&self, path: &str) -> Option<LinExpr> {
         if let Some(v) = self.values.get(path) {
             return Some(v.clone());
@@ -158,6 +274,7 @@ impl Locals {
     }
 
     fn bind(&mut self, name: &str, rhs: Option<&Expr>) {
+        self.aliases.remove(name);
         let value = rhs.and_then(|e| self.value(e, false));
         let length = rhs.and_then(|e| self.value(e, true));
         self.version += 1;
@@ -333,6 +450,35 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    fn free_input(
+        &self,
+        owner: &FnDecl,
+        name: &str,
+        param: &Param,
+        entry: &crate::facts::Facts,
+    ) -> Option<usize> {
+        if !self.locals.direct(name) {
+            return None;
+        }
+        let value = self.locals.path(name)?;
+        let root = crate::state::single_var(&value)?;
+        if !self.unchanged(root) {
+            return None;
+        }
+        let index = owner
+            .params
+            .iter()
+            .position(|p| p.name == root && p.ty == param.ty)?;
+        if let Some(pred) = &owner.params[index].refinement {
+            let (min, max) = literal_interval(pred)?;
+            let (lo, hi) = crate::interval::extract_lin_bounds(entry, &LinExpr::var(&param.name))?;
+            if lo < min || hi > max {
+                return None;
+            }
+        }
+        Some(index)
+    }
+
     pub(super) fn unchanged(&self, name: &str) -> bool {
         !self.locals.values.contains_key(name)
     }
@@ -530,6 +676,36 @@ fn writes_in<'a>(
     writes
 }
 
+pub(crate) fn entry_bounds(program: &Program, f: &FnDecl, expr: &Expr) -> Option<(i128, i128)> {
+    let snapshot = entry_snapshot(program, f);
+    let measure = snapshot.locals.linear(expr)?;
+    let mut facts = crate::facts::Facts::default();
+    facts.extend(snapshot.guards.formulas(|name| Some(LinExpr::var(name))));
+    for param in &f.params {
+        let (value, lo, hi) = match &param.ty {
+            Type::Slice(_) => (
+                LinExpr::var(format!("{}.len", param.name)),
+                0,
+                crate::MAX_SLICE_LEN,
+            ),
+            Type::Array(_, n) => (
+                LinExpr::var(format!("{}.len", param.name)),
+                *n as i128,
+                *n as i128,
+            ),
+            ty => {
+                let Some((lo, hi)) = ty.int_bounds() else {
+                    continue;
+                };
+                (LinExpr::var(&param.name), lo, hi)
+            }
+        };
+        facts.push(Formula::ge(value.clone(), LinExpr::constant(lo)));
+        facts.push(Formula::le(value, LinExpr::constant(hi)));
+    }
+    crate::interval::extract_lin_bounds(&facts, &measure)
+}
+
 fn entry_snapshot(program: &Program, f: &FnDecl) -> Snapshot {
     let mut entry = Snapshot::default();
     for req in &f.requires {
@@ -557,6 +733,17 @@ pub(super) fn walk_sites<'a>(
     program: &Program,
     types: &word_own::TypeTable,
     f: &'a FnDecl,
+    binding: impl FnMut(&'a str, &Type, &Snapshot),
+    visit: impl FnMut(&'a Expr, &Snapshot),
+) {
+    visit_sites(false, program, types, f, binding, visit);
+}
+
+fn visit_sites<'a>(
+    straight_line: bool,
+    program: &Program,
+    types: &word_own::TypeTable,
+    f: &'a FnDecl,
     mut binding: impl FnMut(&'a str, &Type, &Snapshot),
     mut visit: impl FnMut(&'a Expr, &Snapshot),
 ) {
@@ -567,6 +754,19 @@ pub(super) fn walk_sites<'a>(
     )];
     while let Some((block, mut state, mut callbacks)) = blocks.pop() {
         for stmt in block {
+            if straight_line
+                && matches!(
+                    stmt.kind,
+                    StmtKind::If { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::Match { .. }
+                        | StmtKind::LetMatch { .. }
+                        | StmtKind::Break
+                        | StmtKind::Continue
+                )
+            {
+                return;
+            }
             let children = word_cap::items::child_blocks(stmt);
             let writes = if children.is_empty() {
                 BTreeSet::new()
@@ -604,6 +804,14 @@ pub(super) fn walk_sites<'a>(
             while let Some(step) = pending.pop() {
                 match step {
                     Eval(e) => match &e.kind {
+                        ExprKind::IfExpr { .. }
+                        | ExprKind::MatchExpr { .. }
+                        | ExprKind::Try(_)
+                        | ExprKind::BinOp(BinOp::And | BinOp::Or, ..)
+                            if straight_line =>
+                        {
+                            return
+                        }
                         ExprKind::Closure(c) => {
                             visit(e, &state);
                             let effects =
@@ -650,6 +858,9 @@ pub(super) fn walk_sites<'a>(
                             state.locals.bind(name, None)
                         });
                         visit(e, &state);
+                        if straight_line {
+                            return;
+                        }
                     }
                     Branches(branches) => {
                         let mut roots = Vec::new();
@@ -711,9 +922,25 @@ pub(super) fn walk_sites<'a>(
             }
             state.invalidate(&writes);
             match &stmt.kind {
-                StmtKind::Let { name, value, .. }
-                | StmtKind::GhostLet { name, value, .. }
-                | StmtKind::Assign { name, value } => state.locals.bind(name, Some(value)),
+                StmtKind::Let {
+                    name,
+                    value,
+                    refinement,
+                    ..
+                } => {
+                    let direct = refinement.is_none()
+                        && !name.starts_with("__shadow_")
+                        && state.unchanged(name)
+                        && !f.params.iter().any(|p| p.name == *name)
+                        && matches!(&value.kind, ExprKind::Var(input) if state.locals.direct(input));
+                    state.locals.bind(name, Some(value));
+                    if direct {
+                        state.locals.aliases.insert(name.clone());
+                    }
+                }
+                StmtKind::GhostLet { name, value, .. } | StmtKind::Assign { name, value } => {
+                    state.locals.bind(name, Some(value))
+                }
                 StmtKind::LetMatch { name, .. }
                 | StmtKind::FieldAssign { target: name, .. }
                 | StmtKind::IndexAssign { array: name, .. } => state.locals.bind(name, None),
@@ -727,6 +954,9 @@ pub(super) fn walk_sites<'a>(
             if let StmtKind::Let { name, ty, .. } | StmtKind::GhostLet { name, ty, .. } = &stmt.kind
             {
                 binding(name, ty, &state);
+            }
+            if straight_line && matches!(stmt.kind, StmtKind::Return(_)) {
+                return;
             }
         }
     }

@@ -545,6 +545,25 @@ impl Verifier<'_> {
             }
             selection.select(&mut cx)
         };
+        if !frozen.call_graph.recursive_sccs.is_empty() {
+            let unbounded = frozen.call_graph.stack_assumptions(&frozen.items);
+            for unit in &units {
+                let f = unit.declaration(frozen);
+                if unbounded.contains(&fn_canonical_key(f)) {
+                    cx.emit_fn_diag(
+                        f,
+                        "W_STACK_BOUND",
+                        &f.span,
+                        format!(
+                            "recursion in `{}` relies on the runtime stack bound",
+                            f.name
+                        ),
+                        None,
+                        "bound the decreasing measure to 256 or less, or use iteration".into(),
+                    );
+                }
+            }
+        }
         let mut names = Vec::new();
         let mut report = VerifyReport {
             total_functions: units.len(),

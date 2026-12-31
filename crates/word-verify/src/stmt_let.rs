@@ -57,9 +57,10 @@ impl<'a> UnitCx<'_, 'a> {
             self.check_range_assignment(f, st, range, val_info.lin.as_ref(), span, Some(value))
         });
 
-        // String literal passed where Slice<u8> is expected
-        if let (Type::Slice(elem), ExprKind::Str(lit)) = (resolved_ty, &value.kind) {
-            if **elem == Type::U8 {
+        if let ExprKind::Str(lit) = &value.kind {
+            if *resolved_ty == Type::Infer
+                || matches!(resolved_ty, Type::Slice(elem) if **elem == Type::U8)
+            {
                 val_info.ty = Some(Type::Slice(Box::new(Type::U8)));
                 val_info.slice_len = Some(LinExpr::constant(lit.len() as i128));
                 val_info.is_view = true;
@@ -165,7 +166,7 @@ impl<'a> UnitCx<'_, 'a> {
         st.bind_ssa(name.to_string(), ssa.clone());
 
         if let Some(ref lin) = val_info.lin {
-            st.bind_value(&ssa, lin);
+            self.bind_local_value(st, &ssa, lin, Some(&eff_ty));
         }
         self.declare_value(st, &eff_ty, &ssa, &val_info);
         let inherited = if eff_own == Ownership::Inout {

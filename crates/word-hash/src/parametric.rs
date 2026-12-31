@@ -10,17 +10,44 @@ use word_hir::{
     HirParam, HirProgram, HirStmt, HirStmtKind as S, HirTy,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Symbols {
     types: BTreeMap<String, String>,
     functions: BTreeMap<String, String>,
     abstracted: BTreeSet<String>,
+    callbacks: BTreeSet<String>,
+    forwarded: BTreeMap<String, usize>,
 }
 
 #[derive(Clone, Default)]
 pub struct ProofTypes(Option<Arc<Symbols>>);
 
 impl ProofTypes {
+    pub fn with_forwarded_scalars(mut self, slots: BTreeMap<String, usize>) -> Self {
+        if !slots.is_empty() {
+            Arc::make_mut(self.0.get_or_insert_with(Arc::default)).forwarded = slots;
+        }
+        self
+    }
+
+    pub fn forwarded_scalar(&self, key: &str) -> Option<usize> {
+        self.0.as_ref()?.forwarded.get(key).copied()
+    }
+
+    pub(crate) fn scalar_slot(&self, f: &FnDecl) -> Option<usize> {
+        if self.0.as_ref()?.forwarded.is_empty() {
+            return None;
+        }
+        let slot = self.forwarded_scalar(&canonical_key(&f.crate_name, &f.name))?;
+        let param = f.params.get(slot)?;
+        (param.ownership == word_ast::Ownership::Copy
+            && param.refinement.is_none()
+            && (param.ty.is_integer() || param.ty == Type::Bool)
+            && (slot == 0 && word_ast::is_closure_body_name(&f.name)
+                || slot + 1 == f.params.len() && word_ast::is_static_instance_name(&f.name)))
+        .then_some(slot)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
@@ -36,7 +63,16 @@ impl ProofTypes {
         self.0.as_ref().is_some_and(|s| s.abstracted.contains(key))
     }
 
+    pub(crate) fn erased(&self, key: &str) -> bool {
+        self.0.as_ref().is_some_and(|s| s.callbacks.contains(key))
+    }
+
     pub fn function<'a>(&self, key: &'a str) -> Cow<'a, str> {
+        if let Some((owner, name)) = key.rsplit_once("::") {
+            if word_ast::is_closure_body_name(name) && !self.erased(key) {
+                return format!("{owner}::$closure").into();
+            }
+        }
         self.0
             .as_ref()
             .and_then(|s| s.functions.get(key))
@@ -150,7 +186,12 @@ enum Observation {
     Semantic,
 }
 
-fn observation(hir: &HirProgram, roots: &[Observer<'_>], id: DefId) -> Observation {
+fn observation(
+    hir: &HirProgram,
+    roots: &[Observer<'_>],
+    id: DefId,
+    erased: &impl Fn(&HirFn, &HirFn) -> bool,
+) -> Observation {
     let mut stack = roots.to_vec();
     let mut seen = BTreeSet::new();
     let mut result = Observation::None;
@@ -180,7 +221,14 @@ fn observation(hir: &HirProgram, roots: &[Observer<'_>], id: DefId) -> Observati
                 E::Call { target, .. } | E::MethodCall { target, .. } => match target {
                     HirCallTarget::Direct(callee, _) => {
                         if let Some(next) = hir.fn_by_def(*callee) {
-                            stack.push(Observer::Function(next));
+                            if matches!(observer, Observer::Function(caller) if erased(caller, next))
+                            {
+                                if next.params.iter().any(|p| is(&p.ty)) {
+                                    result = Observation::Layout;
+                                }
+                            } else {
+                                stack.push(Observer::Function(next));
+                            }
                             false
                         } else {
                             true
@@ -221,6 +269,31 @@ impl ProgramIndex<'_> {
         f: &FnDecl,
         layout: impl Fn(&Type) -> Option<(u64, u64)>,
     ) -> ProofTypes {
+        self.proof_types_with_callbacks(hir, drop_info, f, layout, |_, _| false)
+    }
+
+    pub fn proof_types_with_callbacks(
+        &self,
+        hir: &HirProgram,
+        drop_info: &DropInfo,
+        f: &FnDecl,
+        layout: impl Fn(&Type) -> Option<(u64, u64)>,
+        erased: impl Fn(&HirFn, &HirFn) -> bool,
+    ) -> ProofTypes {
+        let erasable = |caller: &HirFn, next: &HirFn| {
+            word_ast::is_closure_body_name(&next.name)
+                && !next.is_proof()
+                && next.requires.is_empty()
+                && next.ensures.is_empty()
+                && next.decreases.is_none()
+                && next.ret_refinement.is_none()
+                && next.params.iter().all(|p| p.refinement.is_none())
+                && self
+                    .fn_by_name
+                    .get(&next.name)
+                    .is_some_and(|v| v.len() == 1 && v[0].0.effects.is_empty())
+                && erased(caller, next)
+        };
         let mut roots = Vec::new();
         if f.name.starts_with("drop$") {
             let Some(Type::Struct(name) | Type::Enum(name)) = f.params.first().map(|p| &p.ty)
@@ -336,7 +409,7 @@ impl ProgramIndex<'_> {
             {
                 continue;
             }
-            let slot = match observation(hir, &roots, id) {
+            let slot = match observation(hir, &roots, id, &erasable) {
                 Observation::Semantic => continue,
                 Observation::None => format!("$T{}:true:{opaque}:{}", params.len(), ty.is_linear()),
                 Observation::Layout => {
@@ -355,8 +428,32 @@ impl ProgramIndex<'_> {
                 symbols.types.insert(original, slot.clone());
             }
         }
+        if let [Observer::Function(caller)] = roots.as_slice() {
+            caller.visit_proof_expressions(|expr| {
+                let E::Call {
+                    target: HirCallTarget::Direct(id, _),
+                    ..
+                } = &expr.kind
+                else {
+                    return;
+                };
+                let Some(next) = hir.fn_by_def(*id) else {
+                    return;
+                };
+                if erasable(caller, next) {
+                    symbols.callbacks.insert(next.name.clone());
+                    symbols
+                        .callbacks
+                        .insert(canonical_key(&next.crate_name, &next.name));
+                }
+            });
+        }
         if params.is_empty() {
-            return ProofTypes::default();
+            return if symbols.callbacks.is_empty() {
+                ProofTypes::default()
+            } else {
+                ProofTypes(Some(Arc::new(symbols)))
+            };
         }
         let rename = |name: &str, origin: &str| -> Option<String> {
             let suffix = name.strip_prefix(origin)?.strip_prefix("__")?;

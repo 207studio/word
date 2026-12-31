@@ -1,0 +1,392 @@
+use crate::{Diagnostic, Verifier};
+use word_parse::{lexer::tokenize, parser::Parser};
+
+fn parse(src: &str) -> word_ast::Program {
+    Parser::new(tokenize(src).unwrap())
+        .parse_program_raw()
+        .unwrap()
+}
+
+fn verify(src: &str) -> crate::VerifyReport {
+    let ast = parse(src);
+    let (program, issues, _) = word_mono::diagnose_program(&ast, |resolved, issues| {
+        crate::collect_closure_plan(
+            resolved,
+            &crate::CrateCapPolicy::unrestricted(),
+            &crate::ProofOptions::default(),
+            issues,
+        )
+    });
+    assert!(issues.is_empty(), "{src} {issues:?}");
+    let program = program.unwrap();
+    let mut files = word_ast::SourceMap::new();
+    files.add_file("", "test.word");
+    Verifier::new(&program)
+        .with_sourcemap(&files)
+        .verify_uncached()
+}
+
+fn passes(src: &str) {
+    let d = verify(src).diagnostics;
+    assert!(d.is_empty(), "{src} {d:?}");
+}
+
+fn error(src: &str, code: &str) -> Diagnostic {
+    let d = verify(src).diagnostics;
+    assert!(d.iter().all(|v| v.code == code), "{src} {d:?}");
+    d.into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{src} missing {code}"))
+}
+
+fn witness(src: &str, code: &str) -> crate::confirm::Model {
+    let d = error(src, code);
+    assert_eq!(d.cause, crate::DiagCause::RealCounterexample, "{src} {d:?}");
+    d.counterexample
+        .clone()
+        .unwrap_or_else(|| panic!("{src} {d:?}"))
+}
+
+const SIZE:&str="enum A { X(i64,i64) } struct P {a:i64,b:i64} fn main()->i64 ens ret==mem.size_of::<i64>() {assert(mem.size_of::<P>()==16);ret 8;}";
+const CMD:&str="enum Cmd {Add(i64,i64),Remove(i64)} fn make_add(sku:i64,q:i64)->Cmd ens ret==Cmd::Add(sku,q) {ret Cmd::Add(sku,q);}";
+const CALL: &str = "fn main()->i64 {let c=make_add(7,3);assert(c==Cmd::Add(7,3));ret 0;}";
+const TEXT: &str = r#"fn f(){let s="hello";assert(s.len==5);let x=s[1];}"#;
+const IFACE:&str="struct S {size:i64} pub iface I {fn f(view self)->i64 ens ret<=10;} impl I for S {fn f(view self)->i64 ens ret==self.size {ret self.size;}}";
+const INV: &str = "struct P {a:i64,b:i64} inv a<=b fn f(){let p=P{a:1,b:2};p.a=9;}";
+const BREAK:&str="fn f(n:i64{0..=10})->i64 ens ret==n {let i=0;while i<n inv 0<=i && i<=n dec n-i {if i==1 {break;} i=i+1;}ret i;}";
+const CAP: &str = "fn f(k:i64){let cb=|x:i64| -> i64 {ret k+x;};}";
+const DIV: &str =
+    "fn f(t:i64,n:i64)->i64 req 0<n && n<=1000 && 0<=t && t<=n*100 ens ret<=100 {ret t/n;}";
+
+#[test]
+fn layouts_in_templates_and_instances() {
+    let tuple = "struct Boxed<T> {item:T} fn f(){let p=(1,2);assert(mem.size_of::<i64>()==8);}";
+    for src in [SIZE, tuple] {
+        let raw = word_mono::elaborate_templates(&parse(src)).unwrap();
+        let layouts = word_ir::layout::TypeLayouts::build(&raw).unwrap();
+        if src == SIZE {
+            assert_eq!(layouts.enums["A"].total_size, 24);
+        }
+        let d = Verifier::new(&raw)
+            .verify_modular_generics_uncached()
+            .1
+            .diagnostics;
+        assert!(d.is_empty(), "{src} {d:?}");
+        passes(src);
+    }
+    assert_eq!(
+        witness(&SIZE.replace("==16", "==8"), "E_ASSERT_FAIL")["size_of"],
+        16
+    );
+    assert_eq!(
+        witness(&SIZE.replace("ret 8", "ret 4"), "E_POSTCOND_FAIL")["size_of"],
+        8
+    );
+    error(&tuple.replace("==8", "==4"), "E_ASSERT_FAIL");
+}
+
+#[test]
+fn call_payload_identity() {
+    let src = format!("{CMD} {CALL}");
+    passes(&src);
+    passes(&src.replace("c==Cmd::Add(7,3)", "Cmd::Add(7,3)==c"));
+    passes(&src.replace("assert(c==", "let d=c;assert(d=="));
+    passes(&format!(
+        "{CMD} fn g(x:i64,y:i64)->Cmd ens ret==Cmd::Add(x,y) {{let c=make_add(x,y);ret c;}}"
+    ));
+    passes(&src.replace("c==Cmd::Add(7,3)", "c!=Cmd::Add(3,7)"));
+    for bad in ["Add(3,7)", "Add(7,7)", "Add(1,3)", "Remove(7)"] {
+        let w = witness(&src.replace("Add(7,3)", bad), "E_ASSERT_FAIL");
+        assert_eq!((w["c.0"], w["c.1"]), (7, 3));
+    }
+    let bad = CMD.replace("ens ret==Cmd::Add(sku,q)", "ens ret==Cmd::Add(q,sku)");
+    let w = witness(&bad, "E_POSTCOND_FAIL");
+    assert_ne!(w["sku"], w["q"]);
+    let local = bad.replace("ret Cmd::Add(sku,q);", "let pair=Cmd::Add(sku,q);ret pair;");
+    let replay = witness(&local, "E_POSTCOND_FAIL");
+    assert_ne!(replay["sku"], replay["q"]);
+    assert_eq!((w["ret.0"], w["ret.1"]), (w["sku"], w["q"]));
+    passes(&bad.replace("ens ret", "req sku==q ens ret"));
+}
+
+#[test]
+fn literal_byte_lengths() {
+    passes(TEXT);
+    passes(r#"fn f(){let s="";assert(s.len==0);}"#);
+    passes(&TEXT.replace("hello", "é猫"));
+    passes(&TEXT.replace("let s=", "let s:Slice<u8>="));
+    let w = witness(&TEXT.replace("[1]", "[5]"), "E_SLICE_BOUNDS");
+    assert_eq!((w["index"], w["len"]), (5, 5));
+    error(&TEXT.replace("==5", "==4"), "E_ASSERT_FAIL");
+}
+
+#[test]
+fn interface_field_return() {
+    let w = witness(IFACE, "E_IFACE_LISKOV_ENS");
+    assert_eq!((w["self.size"], w["ret"]), (11, 11));
+    let w = witness(
+        &IFACE.replace(" ens ret==self.size", ""),
+        "E_IFACE_LISKOV_ENS",
+    );
+    assert_eq!((w["self.size"], w["ret"]), (11, 11));
+    passes(&IFACE.replace("} pub", "} inv size<=10 pub"));
+}
+
+#[test]
+fn invariant_assignment() {
+    let w = witness(INV, "E_TYPE_INV");
+    assert_eq!((w["p.a"], w["p.b"]), (9, 2));
+    let w = witness(
+        &INV.replace("fn f(){let p=P{a:1,b:2};", "fn f(inout p:P){"),
+        "E_TYPE_INV",
+    );
+    assert_eq!(w["p.a"], 9);
+    assert!(w["old(p.a)"] <= w["p.b"] && w["p.b"] < 9);
+    passes(&INV.replace("=9", "=2"));
+}
+
+#[test]
+fn reachable_break() {
+    for src in [
+        BREAK.to_owned(),
+        BREAK
+            .replace("n:i64{0..=10}", "n:i64")
+            .replace("ens ret", "req n>=0 ens ret"),
+    ] {
+        let w = witness(&src, "E_POSTCOND_FAIL");
+        assert_eq!(w["ret"], 1);
+        assert!(w["n"] > 1);
+        passes(&src.replace("if i==1 {break;}", ""));
+    }
+    let safe = BREAK.replace("0..=10", "0..=1");
+    assert!(verify(&safe)
+        .diagnostics
+        .iter()
+        .all(|d| d.cause != crate::DiagCause::RealCounterexample));
+}
+
+#[test]
+fn captured_addition_after_binding_and_in_call() {
+    let after = CAP.replace("let cb", "let dummy=1; let cb");
+    let inline = "fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {ret f(x);}
+        fn f(k:i64,x:i64)->i64 {ret apply(|v| k+v,x);}";
+    let bound = inline.replace(
+        "ret apply(|v| k+v,x);",
+        "let cb=|y:i64| -> i64 {ret k+y;}; ret apply(cb,x);",
+    );
+    for (src, arg) in [(after.as_str(), "x"), (inline, "v"), (bound.as_str(), "y")] {
+        let w = witness(src, "E_INT_OVERFLOW");
+        assert!(i64::try_from(w["k"] + w[arg]).is_err());
+    }
+    for arg in ["1", "k"] {
+        let src = inline.replace("k+v,x", &format!("k+v,{arg}"));
+        let d = error(&src, "E_INT_OVERFLOW");
+        assert_eq!(d.cause, crate::DiagCause::UnconfirmedCounterexample);
+        assert!(d.counterexample.is_none());
+    }
+}
+
+#[test]
+fn free_capture_respects_control_flow_and_binding_changes() {
+    let free = |body: &str| {
+        let src = format!("fn f(k:i64,b:bool) {{ {body} }}");
+        let prog =
+            word_mono::elaborate_program_with(&parse(&src), crate::checked_closure_plan).unwrap();
+        let f = prog
+            .functions
+            .iter()
+            .find(|f| word_ast::is_closure_body_name(&f.name))
+            .unwrap();
+        crate::closures::lengths::free_capture(&prog, f, &f.params[0], &Default::default())
+    };
+    let cb = "let cb=|x:i64| -> i64 {ret k+%x;};";
+    assert!(!free(&format!("if b {{ {cb} }}")));
+    assert!(free(&format!("{cb} k=0;")));
+    for prefix in [
+        "k=0;",
+        "let k=0;",
+        "if b {k=0;}",
+        "let x=0; k=x;",
+        "rt.trap();",
+        "ret;",
+        "let x=if b {1} else {2};",
+        "let x=match k {0=>0,_=>1};",
+    ] {
+        assert!(!free(&format!("{prefix} {cb}")), "{prefix}");
+    }
+}
+
+#[test]
+fn captured_addition() {
+    let w = witness(CAP, "E_INT_OVERFLOW");
+    assert!(i64::try_from(w["k"] + w["x"]).is_err());
+    passes(&CAP.replace("k+x", "k+%x"));
+    let range = "fn f(k:i64){let cb=|x:i64{0..=10}| -> i64{0..=100} {ret k+x;};}";
+    let d = verify(range).diagnostics;
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert!(
+        d.iter()
+            .all(|d| d.cause == crate::DiagCause::RealCounterexample && d.counterexample.is_some()),
+        "{d:?}"
+    );
+    let w = d
+        .iter()
+        .find(|d| d.code == "E_CLOSURE_RANGE")
+        .unwrap()
+        .counterexample
+        .as_ref()
+        .unwrap();
+    assert_eq!(w["k"] + w["x"], w["ret"]);
+    assert!(!(0..=100).contains(&w["ret"]));
+}
+
+#[test]
+fn quotient_bounds() {
+    passes(DIV);
+    passes(&DIV.replace("n<=1000 && ", ""));
+    let both = DIV
+        .replace("0<=t", "0<=t && 3*n<=t")
+        .replace("ens ret", "ens 3<=ret && ret");
+    passes(&both);
+    error(&both.replace("3<=ret", "4<=ret"), "E_POSTCOND_FAIL");
+    error(&DIV.replace("ret<=100", "ret<=99"), "E_POSTCOND_FAIL");
+    error(
+        "fn f(t:i64,n:i64)->i64 req t==-1 && n==2 ens ret<0 {ret t/n;}",
+        "E_POSTCOND_FAIL",
+    );
+    error(
+        "fn f(t:i64,n:i64)->i64 req t==6 && n==-2 ens ret>=0 {ret t/n;}",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn stack_bounds_and_location() {
+    let src = "
+  fn f(n:i64)->i64 req n>=0 dec n {if n==0 {ret 0;}ret f(n-1);}";
+    for bounded in [
+        src.replace("n>=0", "n>=0 && n<=20"),
+        src.replace("n:i64)->i64 req n>=0", "n:i64{0..=256})->i64"),
+    ] {
+        passes(&bounded);
+        assert!(verify(&bounded).warnings.is_empty());
+        assert!(crate::recursive_functions(&parse(&bounded)).is_empty());
+        assert!(crate::has_recursive_calls(&parse(&bounded)));
+    }
+    for unbounded in [src.to_owned(), src.replace("n>=0", "n>=0 && n<=257")] {
+        passes(&unbounded);
+        let warnings = verify(&unbounded).warnings;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let w = &warnings[0];
+        assert_eq!(
+            (w.code, w.file.as_str(), w.function.as_str(), w.line, w.col),
+            ("W_STACK_BOUND", "test.word", "f", 2, 3)
+        );
+        assert!(crate::recursive_functions(&parse(&unbounded)).contains("f"));
+    }
+}
+
+#[test]
+fn tuple_layout_contracts() {
+    let src = "fn ens_sz() -> i64 ens ret == mem.size_of::<(i64, i64)>() { ret 16; }";
+    passes(src);
+    assert_eq!(
+        witness(&src.replace("ret 16", "ret 8"), "E_POSTCOND_FAIL")["size_of"],
+        16
+    );
+    passes("fn f()->i64 ens ret==24 {assert(mem.size_of::<(i64,i64)>()==16); ret mem.size_of::<(u8,(i64,i64))>();}");
+}
+
+#[test]
+fn guarded_capture_calls_are_not_confirmed() {
+    let cb = "let cb=|y:i64| -> i64 {ret 100/k;};";
+    for body in [
+        format!("{cb} if k<0 || k>0 {{ret cb(x);}} ret 0;"),
+        format!("{cb} if k<0 || k>0 {{ret apply(cb,x);}} ret 0;"),
+        format!("{cb} ret maybe_apply(cb,x);"),
+        "guard_nz(k); ret apply(|y:i64| -> i64 {ret 100/k;},x);".into(),
+        format!("{cb} let z=checked(k); ret cb(x);"),
+    ] {
+        let src = format!(
+            "fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{ret f(x);}}
+             fn maybe_apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{if false {{ret f(x);}} ret 0;}}
+             fn guard_nz(k:i64) {{if k==0 {{rt.trap();}}}}
+             fn checked(k:i64)->i64 {{guard_nz(k); ret k;}}
+             fn f(k:i64,x:i64)->i64 {{ {body} }}"
+        );
+        let diagnostics = verify(&src).diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.cause != crate::DiagCause::RealCounterexample),
+            "{src} {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn conditional_captures_are_not_confirmed() {
+    let cb = "let cb=|y:i64| -> i64 {ret 100/k;};";
+    for body in [
+        format!("if k<0 || k>0 {{ {cb} }}"),
+        "if k<0 || k>0 {ret apply(|v| 100/k,x);}".into(),
+        format!("match k {{ 0 => {{ret 0;}}, _ => {{ {cb} }} }}"),
+        format!("if k==0 {{rt.trap();}} {cb}"),
+        format!("let ok=k!=0; if ok {{ {cb} }}"),
+        format!("if false {{ {cb} }}"),
+    ] {
+        let src = format!(
+            "fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{ret f(x);}}
+            fn f(k:i64,x:i64)->i64 {{ {body} ret 0; }}"
+        );
+        let diagnostics = verify(&src).diagnostics;
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.cause != crate::DiagCause::RealCounterexample),
+            "{src} {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn bounded_captures_require_unconditional_calls() {
+    let cb = "let cb=|y:i64| -> i64 {ret 100/k;};";
+    let bounded = "fn f(k:i64,x:i64)->i64 req k>=0";
+    for (signature, body) in [
+        (bounded, format!("{cb} if k<0 || k>0 {{ret cb(x);}} ret 0;")),
+        (
+            "fn f(k:i64{0..=10},x:i64)->i64",
+            format!("{cb} ret maybe_apply(cb,x);"),
+        ),
+        (
+            bounded,
+            "guard_nz(k); ret apply(|y:i64| -> i64 {ret 100/k;},x);".into(),
+        ),
+        (bounded, format!("{cb} if k%2==1 {{ret cb(x);}} ret 0;")),
+    ] {
+        let src = format!(
+            "fn apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{ret f(x);}}
+             fn maybe_apply<F:Fn(i64)->i64>(f:F,x:i64)->i64 {{if false {{ret f(x);}} ret 0;}}
+             fn guard_nz(k:i64) {{if k==0 {{rt.trap();}}}}
+             {signature} {{ {body} }}"
+        );
+        let d = error(&src, "E_DIV_BY_ZERO");
+        assert_eq!(
+            d.cause,
+            crate::DiagCause::UnconfirmedCounterexample,
+            "{src} {d:?}"
+        );
+        assert!(d.counterexample.is_none(), "{src} {d:?}");
+    }
+}
+
+#[test]
+fn bounded_capture_through_unconditional_apply() {
+    let src = "fn apply<F:Fn(i64{0..=10})->i64>(f:F,x:i64{0..=10})->i64 {ret f(x);}
+        fn f(k:i64{0..=91},x:i64{0..=10})->i64 {
+            ret apply(|v:i64{0..=10}| -> i64{0..=100} {ret k+v;},x);
+        }";
+    let w = witness(src, "E_CLOSURE_RANGE");
+    assert_eq!((w["k"], w["v"], w["ret"]), (91, 10, 101));
+}

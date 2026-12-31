@@ -2168,6 +2168,14 @@ impl<T> Vec<T> {
         ret self.map(|x| value_copy(x));
     }
 
+    pub fn swap(inout self, i: i64, j: i64)
+        req i >= 0 && i < j && j < self.len
+        ens self.len == old(self.len) && self.cap == old(self.cap)
+        eff { mem }
+    {
+        vec_swap(self, i, j);
+    }
+
     pub fn sort_by<F: Fn(view T, view T) -> Ordering eff { mem }>(inout self, compare: F)
         ens self.len == old(self.len) && self.cap >= old(self.cap)
         ens perm(self, old(self))
@@ -2767,7 +2775,7 @@ fn verify_instances() eff { mem } {
     if xs16.len() >= 2 {
         let item16 = xs16.get(0);
         xs16.set(1, item16);
-        vec_swap(xs16, 0, 1);
+        xs16.swap(0, 1);
     }
     xs16.sort_by(|a, b| cmp_i64(a.a, b.a));
     let tail16 = xs16.pop();
@@ -2779,7 +2787,7 @@ fn verify_instances() eff { mem } {
     if xs24.len() >= 2 {
         let item24 = xs24.get(0);
         xs24.set(1, item24);
-        vec_swap(xs24, 0, 1);
+        xs24.swap(0, 1);
     }
     xs24.sort_by(|a, b| cmp_i64(a.a, b.a));
     let tail24 = xs24.pop();
@@ -2791,14 +2799,28 @@ fn verify_instances() eff { mem } {
     if xs32.len() >= 2 {
         let item32 = xs32.get(0);
         xs32.set(1, item32);
-        vec_swap(xs32, 0, 1);
+        xs32.swap(0, 1);
     }
     xs32.sort_by(|a, b| cmp_i64(a.a, b.a));
     let tail32 = xs32.pop();
 
-    let pairs: HashMap<String, Seed16> = map_new();
-    let old_pair = pairs.insert(string_new(), seed16);
-    let pair = pairs.get_str(slice.from_str(""));
+    let map16: HashMap<String, Seed16> = map_new();
+    let old16 = map16.insert(string_new(), seed16);
+    let value16 = map16.get_str(slice.from_str(""));
+    let has16 = map16.contains_str(slice.from_str(""));
+    let len16 = map16.len();
+
+    let map24: HashMap<String, Seed24> = map_new();
+    let old24 = map24.insert(string_new(), seed24);
+    let value24 = map24.get_str(slice.from_str(""));
+    let has24 = map24.contains_str(slice.from_str(""));
+    let len24 = map24.len();
+
+    let map32: HashMap<String, Seed32> = map_new();
+    let old32 = map32.insert(string_new(), seed32);
+    let value32 = map32.get_str(slice.from_str(""));
+    let has32 = map32.contains_str(slice.from_str(""));
+    let len32 = map32.len();
 
     let numbers: Vec<i64> = vec_with_capacity::<i64>(4);
     vec_push(numbers, 1);
@@ -2829,6 +2851,7 @@ fn verify_instances() eff { mem } {
     filtered.retain(|x| x != 0);
     let sum: i64 = filtered.fold(0, |a, x| wrapping_add(a, x));
     numbers.insert(0, 2);
+    if numbers.len() >= 2 { numbers.swap(0, 1); }
     let has_number: bool = numbers.contains(1);
     numbers.sort();
     sort_i64_desc(numbers);

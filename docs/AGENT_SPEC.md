@@ -48,10 +48,10 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
-- Scalars include `i64`, `u64`, `bool` and `f64`. Arithmetic on two `u8` operands promotes them to `i64`.
+- Scalars include `i64`, `u64`, `bool` and `f64`. Cast numbers with `x as i64` or `x as u8`.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
-- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Enum constructors use `Reading::Value(7)`.
+- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality. Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
 - Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
@@ -59,18 +59,18 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
 - Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
 - With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type. For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
-- With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String.
-  Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
+- With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String. Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
 
 ### Interfaces and standard library
 
+- Define a method with `impl Span { fn start(view self) -> i64 { ret self.lo; } }`. Call it with `span.start()`.
 - Declare `iface Count { fn count(view self) -> i64; }`. Supply the method in `impl Count for Batch { ... }`.
   Call it through a bound like `fn size<T: Count>(view item: T) -> i64 { ret item.count(); }`.
   Implementations must accept the interface's inputs and preserve its guarantees.
 - In a member's `Word.toml`, set `deps = ["std-core", "std-collections"]` under `[package]`.
   Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
   `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`. Both `xs.clone()` and map reads by value support Copy types (including user structs), `String` and vectors of these types. For `HashMap<String, Vec<i64>>`, `get_str` returns an independent vector on a hit.
-  `String::as_slice()` borrows a `Slice<u8>`. Print a `String` with `io.println(s.as_slice())` in `eff { mem, io }`. `io.println` accepts a `Slice<u8>` or scalar.
+  `String::as_slice()` borrows a `Slice<u8>`. In `eff { mem, io }`, `io.println(s)` accepts a `String` directly, as well as a `Slice<u8>` or scalar.
 - `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. An `i64` comparator is invalid.
   Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
 - With `use std_fs::*;`, `read_to_string(path)` gives `Result<String, i64>` (`fs, mem`).

@@ -4,7 +4,7 @@ use std::path::Path;
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_hir::canonical_key;
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects, recursive_functions, ProofOptions, SolverStats};
+use word_verify::{audit_program_effects, runtime_recursive_functions, ProofOptions, SolverStats};
 
 use crate::audit;
 use crate::json::{json_str, json_str_array, relative_file};
@@ -15,7 +15,7 @@ fn trusted_model(expr: &Expr) -> bool {
 }
 
 pub fn declaration_counts(program: &ast::Program) -> String {
-    let recursive = word_verify::recursive_functions(program);
+    let recursive = runtime_recursive_functions(program);
     let mut counts = BTreeMap::from([
         ("functions", program.functions.len()),
         ("no_direct_marker", 0),
@@ -150,6 +150,17 @@ impl FfiCallSite {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Warning {
+    code: &'static str,
+    file: String,
+    line: usize,
+    col: usize,
+    function: String,
+    message: String,
+    hint: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Trust {
     user_assumptions: Assumptions,
@@ -159,7 +170,7 @@ pub struct Trust {
     traps: TrapSites,
     runtime_checks: usize,
     crate_runtime_checks: usize,
-    extra_warnings: BTreeSet<(String, String, Option<String>)>,
+    extra_warnings: BTreeSet<Warning>,
 }
 
 fn write_name(bytes: &mut Vec<u8>, name: &str) -> Option<()> {
@@ -366,7 +377,7 @@ impl Trust {
                 self.group(&s.crate_name).insert("trusted_model");
             }
         }
-        for key in recursive_functions(program) {
+        for key in runtime_recursive_functions(program) {
             self.group(&key).insert("stack_bound");
         }
         self.with_traps(Some(TrapSites::scan(program, None)))
@@ -495,8 +506,15 @@ impl Trust {
 
     pub fn with_warnings(mut self, warnings: &[word_verify::Diagnostic]) -> Self {
         for w in warnings {
-            self.extra_warnings
-                .insert((w.code.to_owned(), w.message.clone(), w.fix_hint.clone()));
+            self.extra_warnings.insert(Warning {
+                code: w.code,
+                file: w.file.clone(),
+                line: w.line,
+                col: w.col,
+                function: w.function.clone(),
+                message: w.message.clone(),
+                hint: w.fix_hint.clone(),
+            });
         }
         self
     }
@@ -630,24 +648,20 @@ impl Trust {
                 r#"{{"code": "{SOLVER_CODE}", "message": "{SOLVER_MESSAGE}", "hint": "{SOLVER_HINT}"}}"#
             ));
         }
-        if self.assumptions().contains(&"stack_bound") {
-            warnings.push(r#"{"code": "W_STACK_BOUND", "message": "unbounded recursion relies on runtime stack_bound; consider bounded recursion or iteration"}"#.to_owned());
-        }
-        for (code, message, hint) in &self.extra_warnings {
-            if let Some(hint) = hint {
-                warnings.push(format!(
-                    r#"{{"code": {}, "message": {}, "hint": {}}}"#,
-                    json_str(code),
-                    json_str(message),
-                    json_str(hint)
-                ));
-            } else {
-                warnings.push(format!(
-                    r#"{{"code": {}, "message": {}}}"#,
-                    json_str(code),
-                    json_str(message)
-                ));
-            }
+        for w in &self.extra_warnings {
+            let hint = w
+                .hint
+                .as_deref()
+                .map_or_else(String::new, |h| format!(r#", "hint": {}"#, json_str(h)));
+            warnings.push(format!(
+                r#"{{"code": {}, "file": {}, "line": {}, "col": {}, "fn": {}, "message": {}{hint}}}"#,
+                json_str(w.code),
+                json_str(relative_file(&w.file)),
+                w.line,
+                w.col,
+                json_str(&w.function),
+                json_str(&w.message),
+            ));
         }
         warnings
     }

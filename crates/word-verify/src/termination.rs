@@ -10,10 +10,10 @@ mod structural;
 mod tests;
 
 pub fn has_recursive_calls(program: &Program) -> bool {
-    !recursive_functions(program).is_empty()
+    !runtime_recursive_functions(program).is_empty()
 }
 
-pub fn recursive_functions(program: &Program) -> BTreeSet<String> {
+pub fn runtime_recursive_functions(program: &Program) -> BTreeSet<String> {
     let (items, _) = word_cap::items::build(program);
     let graph = CallGraph::build(&items);
     items
@@ -22,6 +22,12 @@ pub fn recursive_functions(program: &Program) -> BTreeSet<String> {
         .map(|(f, _)| fn_canonical_key(f))
         .filter(|key| graph.is_recursive(key))
         .collect()
+}
+
+pub fn recursive_functions(program: &Program) -> BTreeSet<String> {
+    let (items, _) = word_cap::items::build(program);
+    let graph = CallGraph::build(&items);
+    graph.stack_assumptions(&items)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -211,6 +217,25 @@ impl CallGraph {
         }
 
         (fn_scc_id, recursive_sccs)
+    }
+
+    pub(crate) fn stack_assumptions(&self, items: &word_cap::items::Items<'_>) -> BTreeSet<String> {
+        let mut unbounded = BTreeSet::new();
+        for (f, _) in items.functions().filter(|(f, _)| !f.is_proof()) {
+            let key = fn_canonical_key(f);
+            if !self.is_recursive(&key) {
+                continue;
+            }
+            let bounded = !f.effects.iter().any(|effect| effect == "diverge")
+                && f.decreases
+                    .as_ref()
+                    .and_then(|expr| crate::closures::lengths::entry_bounds(items.program, f, expr))
+                    .is_some_and(|(lo, hi)| lo >= 0 && hi <= 256);
+            if !bounded {
+                unbounded.insert(key);
+            }
+        }
+        unbounded
     }
 
     pub(crate) fn is_recursive(&self, fn_key: &str) -> bool {

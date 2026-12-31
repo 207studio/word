@@ -1047,6 +1047,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
                 self.unmodeled_assumption = true;
                 let mut joined = header;
+                joined.loop_entries = false_exit.loop_entries.clone();
                 self.check_exit_candidates(f, &plan, &mut false_exit, &mut joined, &stmt.span);
                 joined
             } else {

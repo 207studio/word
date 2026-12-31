@@ -428,17 +428,22 @@ impl<'a> ProgramIndex<'a> {
         ] {
             edge(h, kind, tag);
             h.write_u64(digests.len() as u64);
-            for (name, digest) in digests {
-                if kind == DependencyKind::TemplateBody {
-                    h.write_str(
-                        &refs
-                            .names
+            let mut entries: Vec<_> = digests
+                .iter()
+                .map(|(name, digest)| {
+                    let key = if kind == DependencyKind::TemplateBody {
+                        refs.names
                             .as_ref()
-                            .map_or_else(|| name.as_str().into(), |n| n.get(name)),
-                    );
-                } else {
-                    h.write_type_name(name);
-                }
+                            .map_or_else(|| name.as_str().into(), |n| n.get(name))
+                    } else {
+                        refs.aliases.ty(name).into()
+                    };
+                    (key, digest)
+                })
+                .collect();
+            entries.sort_unstable();
+            for (key, digest) in entries {
+                h.write_str(&key);
                 h.write_str(digest);
             }
         }

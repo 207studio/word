@@ -442,17 +442,21 @@ pub fn report(
             true
         });
     }
-    let hits = cached.values().sum::<usize>();
-    let functions = hits
-        + program
-            .functions
-            .iter()
-            .filter(|f| !cached.contains_key(&f.crate_name))
-            .count()
-        + program
-            .drops
-            .iter()
-            .filter(|d| !cached.contains_key(&d.crate_name))
-            .count();
+    let mut remaining = cached;
+    let functions = program.functions.len() + program.drops.len();
+    let hits = program
+        .functions
+        .iter()
+        .map(|f| &f.crate_name)
+        .chain(program.drops.iter().map(|d| &d.crate_name))
+        .filter(|owner| {
+            if let Some(count) = remaining.get_mut(*owner).filter(|count| **count > 0) {
+                *count -= 1;
+                true
+            } else {
+                false
+            }
+        })
+        .count();
     Ok((report, functions, hits))
 }

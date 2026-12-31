@@ -21,7 +21,7 @@ use crate::single;
 use crate::source;
 use crate::trust::Trust;
 use crate::units::{declarations, three_way_merge_word_source};
-use crate::ws::{default_jobs, target_list, try_verify_workspace_crates, ProofLayers};
+use crate::ws::{default_jobs, target_list, ProofLayers};
 use crate::LoadError;
 
 mod publication;
@@ -325,6 +325,7 @@ pub fn run_parallel_op(
         }
     }
 
+    let mut functions = 0;
     let mut hits = 0;
     let mut fresh = 0;
     let mut merged_trust = None;
@@ -379,6 +380,7 @@ pub fn run_parallel_op(
                         input_trust = input_trust.union(result.trust);
                         input_unverified.extend(result.unverified);
                     }
+                    functions += result.report.total_functions;
                     hits += result.report.cached_hits;
                     fresh += result.report.fresh_queries;
                 }
@@ -395,6 +397,7 @@ pub fn run_parallel_op(
         if let Some(out_file) = merge_out {
             match publish_verified(out_file, &src_merge.merged, target, std_dir) {
                 Ok((trust, unverified, report)) => {
+                    functions += report.total_functions;
                     hits += report.cached_hits;
                     fresh += report.fresh_queries;
                     merged_trust = Some((trust, unverified));
@@ -451,7 +454,7 @@ pub fn run_parallel_op(
             ""
         };
         println!(
-            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, {code}\"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}, {}}}",
+            "{{\"ok\": {}, \"status\": {}, \"parallel_safe\": {}, \"merged_verified\": {}, {code}\"agent_a_units\": {}, \"agent_b_units\": {}, \"conflicts\": {}, {contract_fields}, \"functions\": {functions}, \"cache_hits\": {hits}, \"fresh_queries\": {fresh}, \"elapsed_us\": {}, {}}}",
             ok,
             json_str(status),
             mergeable,
@@ -789,6 +792,20 @@ pub fn run_ws_parallel_merge(
     let mut a_changed_files = Vec::new();
     let mut b_changed_files = Vec::new();
     let mut conflicts = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut conflict = |file: &str, symbol: Option<&str>| {
+        let item = symbol.map_or_else(|| file.to_owned(), |name| format!("{file}:{name}"));
+        diagnostics.push(
+            crate::json::Issue {
+                code: "E_MERGE_CONFLICT",
+                file: Some(file),
+                message: &format!("workspace parallel-merge conflict on: {item}"),
+                ..Default::default()
+            }
+            .json(),
+        );
+        conflicts.push(item);
+    };
     let mut changes = WorkspaceChanges::default();
     for rel in rel_paths {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -842,26 +859,19 @@ pub fn run_ws_parallel_merge(
             versions[2].take()
         } else if source {
             let [old, Some(left), Some(right)] = &changes.sources[&rel] else {
-                conflicts.push(format!("{rel_str}:<file>"));
+                conflict(&rel_str, Some("<file>"));
                 continue;
             };
             let result = three_way_merge_word_source(old.as_deref().unwrap_or(""), left, right);
-            conflicts.extend(
-                result
-                    .conflicts
-                    .into_iter()
-                    .map(|sym| format!("{rel_str}:{sym}")),
-            );
+            for symbol in result.conflicts {
+                conflict(&rel_str, Some(&symbol));
+            }
             versions[1].take().map(|mut file| {
                 file.bytes = result.merged.into_bytes();
                 file
             })
         } else {
-            conflicts.push(if manifest {
-                format!("{rel_str}:manifest")
-            } else {
-                rel_str
-            });
+            conflict(&rel_str, manifest.then_some("manifest"));
             continue;
         };
         if let Some(mut file) = chosen {
@@ -877,7 +887,8 @@ pub fn run_ws_parallel_merge(
         );
         if agent_fmt {
             println!(
-                "{{\"ok\": false, \"status\": \"conflict\", \"cache_hits\": 0, \"fresh_queries\": 0, {}, {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                "{{\"ok\": false, \"status\": \"conflict\", \"diagnostics\": [{}], \"functions\": 0, \"cache_hits\": 0, \"fresh_queries\": 0, {}, {}, \"parallel_safe\": false, \"code\": \"E_MERGE_CONFLICT\", \"crate\": null, \"file\": null, \"line\": null, \"col\": null, \"fn\": null, \"message\": {}, \"conflicts\": {}, \"counterexample\": null, \"fix_hint\": \"resolve conflicting edits on the reported file:symbol pairs before re-running ws parallel-merge\"}}",
+                diagnostics.join(", "),
                 Trust::default().report_fields(&[]),
                 changes.contracts.fields(true),
                 json_str(&msg),
@@ -910,7 +921,7 @@ pub fn run_ws_parallel_merge(
     let contract_fields = changes.contracts.fields(agent_fmt);
     if agent_fmt {
         println!(
-            "{{\"ok\": true, \"status\": \"merged_and_proven\", {contract_fields}, \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
+            "{{\"ok\": true, \"status\": \"merged_and_proven\", {contract_fields}, \"merged_verified\": true, \"output_dir\": {}, \"files_merged\": {}, \"crates_verified\": {}, \"functions_verified\": {total_fns}, \"functions\": {}, \"cache_hits\": {}, \"fresh_queries\": {}, \"targets_skipped\": {}, \"agent_a_files\": {}, \"agent_b_files\": {}, \"conflicts\": [], \"verify_us\": {}, \"elapsed_us\": {}, {}}}",
             json_str(&out_dir.display().to_string()),
             merged_files.len(),
             crates_verified,
@@ -1001,7 +1012,7 @@ impl MergeFailure {
                 if agent_fmt {
                     let diags: Vec<String> = diagnostics_json(diagnostics.iter());
                     println!(
-                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, "functions_verified": 0, "cache_hits": 0, "fresh_queries": 0, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
+                        r#"{{"ok": false, "status": "{status}", {code}"parallel_safe": false, "merged_verified": false, {fields}, "functions_verified": 0, "functions": 0, "cache_hits": 0, "fresh_queries": 0, {}, "output_dir": {}, "diagnostics": [{}]}}"#,
                         Trust::default().report_fields(&[]),
                         json_str(&out),
                         diags.join(", "),
@@ -1193,14 +1204,23 @@ fn verify_and_publish(
             continue;
         }
         crate::ws::prepare_verification(&mut ws);
-        let mut layers = ProofLayers::new(
-            &ws,
+        let (layers, proof) = ProofLayers::prepare(
+            &mut ws,
+            &to_verify,
             options.use_cache,
             std_root.as_deref().and_then(Path::to_str),
+            &scheduler.proof,
         );
-        single::dependencies::limit_seeded_dependencies(&mut ws, &to_verify, &mut layers);
-        let summary = try_verify_workspace_crates(&ws, &to_verify, target, &scheduler, &layers)
+        let scheduler = scheduler.with_proof(&proof);
+        let mut summary = layers
+            .verify(&ws, &to_verify, target, &scheduler)
             .map_err(MergeFailure::Io)?;
+        crate::ws::release_verification(&mut ws);
+        if summary.is_ok() {
+            summary
+                .verify_binaries(&ws, target, &scheduler, &layers, None)
+                .map_err(package_error)?;
+        }
         total_verify_us += summary.total_verify_us;
         trust = trust.union(Trust::of_workspace(&ws, &to_verify, std_root.as_deref()));
         uninstantiated.extend(summary.unverified_generics());

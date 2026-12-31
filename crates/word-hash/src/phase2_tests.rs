@@ -1236,3 +1236,45 @@ fn verified_dependencies_include_impl_contracts_externs_and_constants() {
         dependencies(&nested.replace("n:i64 }", "n:i64, flag:bool }"))
     );
 }
+
+#[test]
+fn callback_layout_requires_an_erased_edge_and_an_opaque_contract() {
+    let slot = |contract: &str, erased: bool| {
+        let mut p = parse(&format!(
+            "struct Rec {{ x:i64, y:i64 }}
+             fn callback(view a:Rec)->i64 {contract} {{ ret a.x; }}
+             fn apply__Rec(view a:Rec)->i64 {{ ret callback(a); }}
+             fn caller__Rec(view a:Rec)->i64 {{ ret apply__Rec(a); }}"
+        ));
+        p.functions[0].name = "__closure_1234567890abcdef".into();
+        let StmtKind::Return(Expr {
+            kind: ExprKind::Call { callee, .. },
+            ..
+        }) = &mut p.functions[1].body[0].kind
+        else {
+            panic!()
+        };
+        *callee = "__closure_1234567890abcdef".into();
+        for f in &mut p.functions[1..] {
+            f.mono_origin = Some(f.name.split_once("__").unwrap().0.into());
+        }
+        let hir = word_hir::build_hir(&p);
+        assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+        let index = ProgramIndex::with_hir(&p, &hir);
+        let info = DropInfo::new(&p);
+        let aliases = index.proof_types_with_callbacks(
+            &hir,
+            &info,
+            &p.functions[2],
+            |_| Some((16, 8)),
+            |caller, callee| {
+                erased && caller.name == "apply__Rec" && callee.name == p.functions[0].name
+            },
+        );
+        aliases.ty("Rec").to_owned()
+    };
+    assert!(slot("", true).starts_with("$opaque_sz16_al8_"));
+    assert_eq!(slot("", false), "Rec");
+    assert_eq!(slot("req a.x >= 0", true), "Rec");
+    assert_eq!(slot("ens ret == a.x", true), "Rec");
+}

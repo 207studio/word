@@ -485,3 +485,365 @@ fn layout_keys_preserve_contracts_and_struct_obligations() {
         );
     }
 }
+
+fn sort_program(owner: &str, client: &str) -> (Program, CrateCapPolicy) {
+    let mut program = Program::default();
+    for (i, (owner, source)) in [
+        (
+            "std-core",
+            include_str!("../../../../std/word-std/crates/std-core/src/lib.word"),
+        ),
+        (
+            "storage",
+            include_str!("../../../../std/word-std/crates/std-alloc/src/lib.word"),
+        ),
+        (
+            "std-collections",
+            include_str!("../../../../std/word-std/crates/std-collections/src/lib.word"),
+        ),
+        (owner, client),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut part = Parser::with_known_types_and_file(
+            tokenize(source).unwrap(),
+            Default::default(),
+            program.structs.iter().map(|s| s.name.clone()).collect(),
+            program.enums.iter().map(|e| e.name.clone()).collect(),
+            i as u32,
+        )
+        .parse_program_raw()
+        .unwrap();
+        macro_rules! extend {
+            ($($field:ident),*) => {
+                $(for item in &mut part.$field {
+                    item.crate_name = owner.to_string();
+                }
+                program.$field.append(&mut part.$field);)*
+            };
+        }
+        extend!(
+            functions,
+            structs,
+            enums,
+            ifaces,
+            iface_impls,
+            drops,
+            consts
+        );
+    }
+    let mut policy = CrateCapPolicy {
+        crate_name: match owner {
+            "std-collections" => "root",
+            _ => owner,
+        }
+        .into(),
+        ..Default::default()
+    };
+    policy
+        .sealed
+        .insert("storage".into(), ["raw_mem".into()].into());
+    policy
+        .model_sources
+        .insert("std-collections".into(), ["storage".into()].into());
+    policy
+        .crate_budgets
+        .insert(owner.into(), ["mem".into()].into());
+    policy
+        .crate_budgets
+        .insert("std-collections".into(), ["mem".into()].into());
+    let p = word_mono::elaborate_program_with(&program, |resolved| {
+        crate::checked_closure_plan_with_policy(resolved, &policy)
+    })
+    .unwrap();
+    (p, policy)
+}
+
+fn sort_keys(name: &str, cmp: &str, init: &str) -> std::collections::BTreeMap<String, String> {
+    owned_sort_keys("client", name, cmp, init, false)
+}
+
+fn owned_sort_keys(
+    owner: &str,
+    name: &str,
+    cmp: &str,
+    init: &str,
+    effect: bool,
+) -> std::collections::BTreeMap<String, String> {
+    let src = format!("pub struct Rec {{ a:i64, b:i64 }} pub struct Item {{ id:i64, score:i64 }}
+        fn driver(inout xs:Vec<{name}>, direction:i64) eff {{mem}} {{ let dir:i64 = {init}; xs.sort_by(|a,b| {cmp}); }}");
+    let (p, policy) = sort_program(owner, &src);
+    let mut v = Verifier::new(&p).with_cap_policy(policy);
+    v.prepare();
+    let frozen = &mut v.frozen;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![format!("{owner}::driver")];
+    while let Some(key) = pending.pop() {
+        if seen.insert(key.clone()) {
+            pending.extend(
+                frozen
+                    .call_graph
+                    .edges
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+    }
+    if effect {
+        let callback = seen
+            .iter()
+            .find(|s| word_ast::is_closure_body_name(s.rsplit("::").next().unwrap()))
+            .unwrap();
+        let effects = frozen.fn_effects.get_mut(callback).unwrap();
+        assert!(effects.is_empty());
+        effects.insert(
+            word_cap::EffectSource {
+                effect: "io".into(),
+                origin: owner.into(),
+                via_type: None,
+            },
+            None,
+        );
+    }
+    let units = p
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            seen.contains(&crate::fn_canonical_key(f))
+                && f.mono_origin.is_some()
+                && !word_ast::is_closure_body_name(&f.name)
+        })
+        .map(|(i, _)| super::UnitId::Function(i))
+        .collect();
+    let mut keys = std::collections::BTreeMap::new();
+    let env = frozen.environment(&frozen.options);
+    for group in frozen.proof_groups(units) {
+        assert!(group.reusable);
+        for key in group.keys(&env) {
+            let f = key.unit.declaration(frozen);
+            let id = word_hash::proof_name(&f.name).replace(name, "T");
+            assert!(keys.insert(id, key.digest).is_none());
+        }
+    }
+    for helper in [
+        "Vec__m_sort_by$mono",
+        "sort_sift$mono",
+        "sort_heap$mono",
+        "sort_prefix$mono",
+    ] {
+        assert!(keys.contains_key(helper), "{helper} {keys:?}");
+    }
+    keys
+}
+
+#[test]
+fn sort_proofs_across_crates() {
+    for (name, cmp) in [("Rec", "cmp_i64(a.a,b.a)"), ("i64", "cmp_i64(a,b)")] {
+        let keys = |owner, effect| owned_sort_keys(owner, name, cmp, "direction", effect);
+        let alpha = keys("alpha", false);
+        for owner in ["beta", "std-collections", "root", "a_app", "rec16", "zeta"] {
+            let other = keys(owner, false);
+            assert_eq!(alpha, other, "{owner} {name}");
+        }
+        let noisy = keys("alpha", true);
+        assert_ne!(alpha["sort_sift$mono"], noisy["sort_sift$mono"]);
+        assert_ne!(
+            noisy["sort_sift$mono"],
+            keys("beta", true)["sort_sift$mono"]
+        );
+    }
+}
+
+#[test]
+fn sort_proofs() {
+    let plain = sort_keys("Rec", "cmp_i64(a.a,b.a)", "direction");
+    assert_eq!(plain, sort_keys("Item", "cmp_i64(a.id,b.id)", "direction"));
+    for (name, left, right) in [("Rec", "a.a", "b.a"), ("i64", "a", "b")] {
+        let direct = sort_keys(name, &format!("cmp_i64({left},{right})"), "direction");
+        let cmp = format!("cmp_i64({left} +% dir,{right})");
+        let reverse = format!("cmp_i64({right} -% dir,{left})");
+        let opaque = sort_keys(name, &cmp, "direction");
+        for (key, digest) in &direct {
+            assert_eq!(digest, &opaque[key], "{name} {key}");
+        }
+        let fixed = sort_keys(name, &cmp, "1");
+        assert_eq!(fixed, sort_keys(name, &reverse, "1"));
+        assert_ne!(fixed["sort_sift$mono"], opaque["sort_sift$mono"]);
+    }
+}
+
+const SORT_CHAIN: &str = "
+    struct Rec { a:i64, b:i64 }
+    enum Order { Less, Equal, Greater }
+    struct RawBuf<T> { x:T, y:T }
+    struct Vec<T> { buf:RawBuf<T> }
+    fn sift_down<T,F:Fn(view T,view T)->Order>(view b:RawBuf<T>,view cmp:F)->Order {
+        let width = mem.size_of::<T>();
+        assert(width > 0);
+        ret cmp(b.x,b.y);
+    }
+    fn heap_sort<T,F:Fn(view T,view T)->Order>(view b:RawBuf<T>,view cmp:F)->Order {
+        ret sift_down(b,cmp);
+    }
+    impl<T> Vec<T> {
+        fn sort_by<F:Fn(view T,view T)->Order>(view self,cmp:F)->Order {
+            ret heap_sort(self.buf,cmp);
+        }
+    }
+    fn driver(view v:Vec<Rec>,dir:i64)->Order {
+        ret v.sort_by(|a,b| if a.a < b.a {Order::Less} else {Order::Greater});
+    }";
+
+fn expand_sort(src: &str) -> Program {
+    word_mono::elaborate_program_with(&parse(src), crate::checked_closure_plan).unwrap()
+}
+
+#[test]
+fn sort_chain_reuses_only_the_helpers() {
+    let dir = cache_dir("chain");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let mut run = |src: &str| {
+        let p = expand_sort(src);
+        let mut verifier = Verifier::new(&p);
+        let report = checked(&mut verifier, &mut cache);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+        let mut keys = std::collections::BTreeMap::new();
+        let mut client_queries = 0;
+        for (i, f) in p.functions.iter().enumerate() {
+            if f.name == "driver" || word_ast::is_closure_body_name(&f.name) {
+                let mut cx = crate::UnitCx::new(&verifier.frozen);
+                cx.verify_fn(super::UnitId::Function(i));
+                client_queries += cx.fresh_queries.get();
+            }
+            if let Some(origin) = &f.mono_origin {
+                let id = if word_ast::is_closure_body_name(&f.name) {
+                    "callback"
+                } else {
+                    origin
+                };
+                keys.insert(id.to_owned(), report.proof_hashes[&f.name].clone());
+            }
+        }
+        let helper_queries = report.fresh_queries.checked_sub(client_queries).unwrap();
+        (keys, report.cached_hits, helper_queries)
+    };
+    let (first, _, cold) = run(SORT_CHAIN);
+    assert!(cold > 0);
+    let renamed = SORT_CHAIN
+        .replace("Rec", "Item")
+        .replace("a:i64, b:i64", "id:i64, score:i64")
+        .replace(".a ", ".id ");
+    let captured = renamed.replace("a.id < b.id", "b.id +% dir < a.id");
+    for src in [&renamed, &captured] {
+        let (next, hits, fresh) = run(src);
+        for helper in ["sift_down", "heap_sort", "Vec__m_sort_by"] {
+            assert_eq!(first[helper], next[helper], "{helper}");
+        }
+        assert_ne!(first["callback"], next["callback"]);
+        assert_eq!((hits, fresh), (3, 0));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn sort_callback_obligations_remain_separate() {
+    let dir = cache_dir("overflow");
+    let mut cache = ProofCache::load(dir.to_str().unwrap());
+    let valid = expand_sort(SORT_CHAIN);
+    assert!(checked(&mut Verifier::new(&valid), &mut cache)
+        .diagnostics
+        .is_empty());
+    let overflow = expand_sort(&SORT_CHAIN.replace("a.a < b.a", "a.a + b.a < 0"));
+    let rejected = checked(&mut Verifier::new(&overflow), &mut cache);
+    assert!(
+        rejected
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "E_INT_OVERFLOW" && word_ast::is_closure_body_name(&d.function)),
+        "{:?}",
+        rejected.diagnostics
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    let noisy = SORT_CHAIN
+        .replace(
+            "fn driver",
+            "fn noisy()->i64 eff {io} { io.println(1); ret 0; } fn driver",
+        )
+        .replace("a.a < b.a", "a.a < noisy()");
+    let err =
+        word_mono::elaborate_program_with(&parse(&noisy), crate::checked_closure_plan).unwrap_err();
+    assert!(err.contains("E_CLOSURE_EFFECT"), "{err}");
+}
+
+#[test]
+fn sort_keys_retain_layout_and_drop_obligations() {
+    let key = |src: &str| {
+        let p = expand_sort(src);
+        let mut v = Verifier::new(&p);
+        v.prepare();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| f.mono_origin.as_deref() == Some("sift_down"))
+            .unwrap();
+        v.frozen.proof_groups(vec![super::UnitId::Function(i)])[0]
+            .keys("test")
+            .remove(0)
+            .digest
+    };
+    let original = key(SORT_CHAIN);
+    for decl in [
+        "struct Rec { a:i64 }",
+        "struct Rec { a:i64, b:i64, c:i64 }",
+        "struct Rec { a:i64, b:i64 } inv a>=0",
+        "struct Rec { a:i64{0..100}, b:i64 }",
+        "struct Rec { a:i64, b:i64 } drop Rec(self) eff {io} { io.println(1); }",
+    ] {
+        assert_ne!(
+            original,
+            key(&SORT_CHAIN.replace("struct Rec { a:i64, b:i64 }", decl)),
+            "{decl}"
+        );
+    }
+}
+
+#[test]
+fn forwarded_wrapping_callbacks_keep_specification_reads() {
+    let key = |ty: &str, expr: &str, spec: bool| {
+        let p = expand_sort(&format!(
+            "struct {ty} {{ a:i64, b:i64 }}
+            fn apply<T,F:Fn(view T,view T)->i64>(view a:T,view b:T,cmp:F)->i64 {{
+                ret cmp(a,b);
+            }}
+            fn driver(view a:{ty},view b:{ty})->i64 {{
+                ret apply(a,b,|a,b| {expr});
+            }}"
+        ));
+        let mut v = Verifier::new(&p);
+        v.prepare();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| f.mono_origin.as_deref() == Some("apply"))
+            .unwrap();
+        let callback = crate::summary::forwarded_callback(&p.functions[i]).unwrap();
+        let mut reads = super::ProofReads::default();
+        if spec {
+            reads.spec_calls.insert(callback.into());
+        }
+        let m = v.frozen.member(super::UnitId::Function(i), &mut reads);
+        (m.body, m.interface, m.dependencies)
+    };
+    let wrap = "wrapping_sub(a.a,b.a)";
+    assert_eq!(key("Rec", wrap, false), key("Item", wrap, false));
+    assert_ne!(key("Rec", wrap, true), key("Item", wrap, true));
+    assert_ne!(
+        key("Rec", wrap, true),
+        key("Rec", "wrapping_sub(b.a,a.a)", true)
+    );
+    assert_ne!(key("Rec", "a.a", false), key("Item", "a.a", false));
+}
