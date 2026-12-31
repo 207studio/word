@@ -316,6 +316,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
         return Ok(Plan::unchanged("rejected", original));
     }
     let mut history = History::new(&text);
+    let mut needs_format = false;
     let mut current = &original;
     let mut verified = None;
     let mut next;
@@ -356,6 +357,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
+            needs_format |= repaired_syntax;
             steps.extend(changes);
             let partial = !propagating
                 && current.has_certain_edits()
@@ -388,7 +390,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     }
     if let Some((mut candidate, mut review, count)) = verified {
         steps.truncate(count);
-        if review.exit == 0 {
+        if review.exit == 0 && needs_format {
             let formatted = crate::fmt::format_source(&candidate).map_err(io::Error::other)?;
             if formatted != candidate {
                 review = review_text(opts, &snapshot, &formatted, lock, Some(&candidate))?;

@@ -1,6 +1,3 @@
-#[path = "support/formatted.rs"]
-mod formatted;
-
 mod support;
 
 use std::fs;
@@ -47,10 +44,7 @@ fn repair(input: &str, expected: &str, locked: bool) -> String {
     args.pop();
     let fixed = agent(&dir, &args, 0);
     assert!(fixed.contains(r#""status": "fixed""#), "{fixed}");
-    assert_eq!(
-        fs::read_to_string(&file).unwrap(),
-        formatted::expected(&dir.0, expected)
-    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
     let clean = agent(&dir, &args, 0);
     assert!(clean.contains(r#""status": "clean""#), "{clean}");
     args[0] = "verify";

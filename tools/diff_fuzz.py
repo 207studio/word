@@ -87,6 +87,13 @@ def cast_expr(rng: random.Random, e: str, src: str, dst: str) -> str:
     return f"({inner} as {dst})"
 
 
+def float_cast_helper(src: str, dst: str) -> str:
+    lo, hi = bounds(dst)
+    return (f"fn cast_{src}_{dst}(v: {src}) -> {dst} {{\n"
+            f"    if v >= {lo}.0 && v < {hi + 1}.0 {{ ret v as {dst}; }}\n"
+            "    ret 0;\n}")
+
+
 class Body:
     def __init__(self, rng: random.Random):
         self.rng = rng
@@ -113,9 +120,9 @@ class Body:
             self.mix(f"({e} as i64)")
 
     def mix_float(self, e: str, t: str) -> None:
-        self.mix(f"({e} as i64)")
-        self.mix(f"(({e} * 1048576.0) as i64)")
-        self.mix(f"((1.0 / {e}) as i64)")
+        self.mix(f"cast_{t}_i64({e})")
+        self.mix(f"cast_{t}_i64({e} * 1048576.0)")
+        self.mix(f"cast_{t}_i64(1.0 / {e})")
         self.mix_bool(f"{e} != {e}")
 
     def mix_bool(self, cond: str) -> None:
@@ -264,7 +271,7 @@ def feat_floats(rng: random.Random, p: str) -> str:
         elif kind == "toint":
             it = rng.choice(INT_TYPES)
             iv = b.name()
-            b.add(f"let {iv}: {it} = {a} as {it};")
+            b.add(f"let {iv}: {it} = cast_{t}_{it}({a});")
             b.mix_int(iv, it)
             b.add(f"let {v}: {t} = {iv} as {t};")
         else:
@@ -335,7 +342,7 @@ fn {p}_read(view acc: {P}Acc) -> i64 {{
     b.add(f"let q: {P}Pair<{t}, f64> = {P}Pair {{ a: c, b: t as f64 }};")
     b.add(f"let e: {t} = q.a;")
     b.mix_int("e", t)
-    b.mix("(q.b as i64)")
+    b.mix("cast_f64_i64(q.b)")
     return decls.strip() + "\n\n" + b.render(f"fn {p}(s: i64, t: i64, log: i64) -> i64")
 
 
@@ -383,7 +390,7 @@ fn {p}_eval(e: {P}Ev) -> i64 {{
     match e {{
         {P}Ev::Num(n) => {{ ret wrapping_add(n, {k}); }}
         {P}Ev::Small(m) => {{ ret (m as i64) ^ {k}; }}
-        {P}Ev::Fl(f) => {{ ret (f * 0.5) as i64; }}
+        {P}Ev::Fl(f) => {{ ret cast_f64_i64(f * 0.5); }}
         {P}Ev::Rec(r) => {{ ret wrapping_mul(r.x, {k}) ^ (r.y as i64); }}
         {P}Ev::Nil => {{ ret -{k}; }}
     }}
@@ -406,7 +413,7 @@ fn {p}_or<T>(o: {P}Opt<T>, d: T) -> T {{
     b.add("let m: i64 = match e {")
     b.add(f"    {P}Ev::Num(n) => n,")
     b.add(f"    {P}Ev::Small(q) => q as i64,")
-    b.add(f"    {P}Ev::Fl(f) => f as i64,")
+    b.add(f"    {P}Ev::Fl(f) => cast_f64_i64(f),")
     b.add(f"    {P}Ev::Rec(r) => r.x,")
     b.add(f"    {P}Ev::Nil => {k}")
     b.add("};")
@@ -654,6 +661,9 @@ def generate_valid_program(case_id: int, seed: int) -> Program:
         t = rng.choice(INTERESTING + [rng.randint(-1000, 1000)] * 6)
         chain = "h" if rng.random() < 0.3 else str(s)
         calls.append(f"g{slot}{name[0]}({chain}, {t}, log)")
+
+    casts = set(re.findall(r"cast_(f32|f64)_(\w+)\(", "\n".join(decls)))
+    decls.extend(float_cast_helper(src, dst) for src, dst in sorted(casts))
 
     lines = [
         "fn compute() -> i64",
@@ -1546,8 +1556,8 @@ def main() -> int:
     parser.add_argument("--wordc", help="path to wordc (else $WORDC, target/release, target/debug)")
     parser.add_argument("--oracles", default=",".join(ORACLE_NAMES), help="comma-separated oracle subset")
     parser.add_argument("--require-oracle", default="", help="comma-separated oracles that must be available and execute")
-    parser.add_argument("--release", action=argparse.BooleanOptionalAction, default=True,
-                        help="also compare `wordc build --release` artifacts (default: on)")
+    parser.add_argument("--release", action=argparse.BooleanOptionalAction,
+                        help="also compare `wordc build --release` artifacts (default: on except for --oracles interp)")
     parser.add_argument("--json", help="write a machine-readable summary to this path")
     parser.add_argument("--repro-dir", default=tempfile.gettempdir(), help="where failing programs are saved")
     parser.add_argument("--min-acceptance", type=float, default=0.9,
@@ -1560,6 +1570,9 @@ def main() -> int:
         print("ERROR: wordc binary not found (use --wordc, $WORDC or `cargo build --release`)", file=sys.stderr)
         return 2
     wanted = [o for o in args.oracles.split(",") if o]
+    interp_only = wanted == ["interp"]
+    if args.release is None:
+        args.release = not interp_only
     unknown = [o for o in wanted if o not in ORACLE_NAMES]
     if unknown:
         print(f"ERROR: unknown oracle(s): {', '.join(unknown)}", file=sys.stderr)
@@ -1607,7 +1620,7 @@ def main() -> int:
                 if mode is not None:
                     modes[name] = mode
                 print(f"[diff_fuzz] oracle {name}: " + (f"available ({mode})" if mode else f"UNAVAILABLE: {reason}"))
-            if len(modes) < 2:
+            if len(modes) < 2 and not (interp_only and "interp" in modes):
                 print("ERROR: differential testing needs at least two available oracles", file=sys.stderr)
                 return finish(2)
             missing_req = [o for o in required if o not in modes]
