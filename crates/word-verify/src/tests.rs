@@ -2780,6 +2780,7 @@ fn test_bug_hunt_all_7_soundness_and_cap_fixes() {
             if bx.data.len >= 1 {
                 slice.store_u8(bx.data, 0, 65)
             }
+            mem.free(b, 8)
             ret 0
         }
         "#,

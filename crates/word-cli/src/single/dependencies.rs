@@ -61,6 +61,44 @@ pub(crate) fn hash_tokens(
     Some(spans)
 }
 
+pub(crate) fn manifest_digest(bytes: &[u8]) -> Option<String> {
+    let mut hash = DomainHasher::new("WORD_MANIFEST_TOKENS_1");
+    let bare = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+');
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let first = bytes[i];
+        i += 1;
+        match first {
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' | b'\'' => loop {
+                let b = *bytes.get(i)?;
+                i += 1;
+                if b == first {
+                    break;
+                }
+                if first == b'"' && b == b'\\' {
+                    i += 1;
+                }
+            },
+            b if bare(&b) => {
+                while bytes.get(i).is_some_and(bare) {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        hash.write_bytes(&bytes[start..i]);
+    }
+    Some(hash.finish_hex())
+}
+
 pub(crate) fn source_digest(path: &Path, text: &str) -> Option<String> {
     if !path.extension().is_some_and(|ext| ext == "word") {
         return Some(word_hash::sha256_hex(text.as_bytes()));
@@ -79,13 +117,13 @@ impl Dependencies {
         if names.is_empty() {
             return None;
         }
-        let mut inputs = DomainHasher::new("WORD_STD_INPUTS_4");
+        let mut inputs = DomainHasher::new("WORD_STD_INPUTS_5");
         for name in names {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
             hash_spec(&mut inputs, &ws.graph, name);
             if spec.manifest_path.ends_with("Word.toml") {
-                inputs.write_bytes(&std::fs::read(&spec.manifest_path).ok()?);
+                inputs.write_str(&manifest_digest(&std::fs::read(&spec.manifest_path).ok()?)?);
             }
             inputs.write_str(&unit.crate_abi_hash);
             inputs.write_u64(unit.source_files.len() as u64);
@@ -104,11 +142,11 @@ impl Dependencies {
         let closure = ws.graph.transitive_closure(name).ok()?;
         let key = library_key(target, name);
         let root = ws.graph.crates[name].root_dir.parent()?.parent()?;
-        let manifest = std::fs::read(root.join("Word.toml")).ok()?;
+        let manifest = manifest_digest(&std::fs::read(root.join("Word.toml")).ok()?)?;
         let mut summary = Self::new(ws, &closure)?;
         summary.inputs = record::digest(
-            "WORD_LIBRARY_INPUTS_1",
-            &[&manifest, summary.inputs.as_bytes()],
+            "WORD_LIBRARY_INPUTS_2",
+            &[manifest.as_bytes(), summary.inputs.as_bytes()],
         );
         Some((key, summary))
     }
@@ -638,6 +676,40 @@ pub(crate) fn verify_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_tokens_bind_policy_and_quoted_contents() {
+        let digest = |src: &str| manifest_digest(src.as_bytes()).unwrap();
+        let src = r##"[package]
+name = "a\"# b"
+entry = 'src/a # b.word'
+allowed_effects = ["mem", "io"]
+deps = ["std-core"]
+"##;
+        let key = digest(src);
+        assert_eq!(
+            key,
+            digest(&format!(
+                "# header\r\n{}\n# end",
+                src.replace(" = ", "=")
+                    .replace(", ", ", # comment\n\t")
+                    .replace('\n', "  # tail\r\n")
+            ))
+        );
+        for (from, to) in [
+            ("# b", "# c"),
+            ("a #", "a#"),
+            ("mem", "io"),
+            ("std-core", "std-alloc"),
+            ("allowed_effects", "trusted_seals"),
+            ("entry", "name"),
+        ] {
+            assert_ne!(key, digest(&src.replace(from, to)));
+        }
+        assert_ne!(digest("x=1\n2=3"), digest("x=12\n2=3"));
+        assert_ne!(digest("x=1\n23=4"), digest("x=12\n3=4"));
+        assert!(manifest_digest(b"name='unterminated").is_none());
+    }
 
     #[test]
     fn tokens_bind_spelling_boundaries_and_literal_contents() {

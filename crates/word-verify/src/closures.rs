@@ -2,6 +2,7 @@ mod contracts;
 mod flow;
 pub(crate) mod lengths;
 mod proof;
+mod updates;
 pub(crate) use proof::parameter_signature;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

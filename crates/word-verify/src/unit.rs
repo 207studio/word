@@ -626,7 +626,19 @@ impl Verifier<'_> {
                     "E_CONTRACT_UNDECIDABLE" => "use a defined, well-typed specification expression",
                     "E_POSTCOND_UNPROVEN" => "use ret and the function's parameters in postconditions",
                     "E_TYPE_MISMATCH" => "use operands of compatible types",
-                    "E_PROOF_PURITY" => "use a pure non-recursive single-return function or mark helper as `ghost fn`",
+                    "E_PROOF_PURITY" => {
+                        let mut inline_if = false;
+                        if let Some(f) = view.program.fn_by_name(&error.owner_crate, &error.function) {
+                            f.visit_proof_expressions(|expr| {
+                                inline_if |= expr.span == error.span && matches!(expr.kind, HirExprKind::If { .. });
+                            });
+                        }
+                        if inline_if {
+                            "rewrite the inline `if` as boolean implications `(cond ==> a) && (!cond ==> b)` or mark helper as `ghost fn`"
+                        } else {
+                            "use a pure non-recursive single-return function or mark helper as `ghost fn`"
+                        }
+                    }
                     code if code.starts_with("E_PROOF") => {
                         "keep proof expressions pure and separate from runtime code"
                     }

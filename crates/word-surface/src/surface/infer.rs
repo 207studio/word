@@ -8,6 +8,50 @@ use super::{
 };
 
 impl SurfaceResolver {
+    pub(super) fn needs_binding_inference(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Infer => true,
+            Type::Enum(name) => self
+                .lookup_enum(name)
+                .is_some_and(|decl| !decl.type_params.is_empty()),
+            _ => false,
+        }
+    }
+
+    pub(super) fn infer_subject_ty(
+        &self,
+        value: &mut Expr,
+        env: &super::LocalTypes,
+    ) -> Option<Type> {
+        if let ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            payload: Some(payload),
+            type_args,
+        } = &mut value.kind
+        {
+            if type_args.is_empty()
+                && strip_qualifier(enum_name) == "Result"
+                && matches!(variant.as_str(), "Ok" | "Err")
+                && self.lookup_enum(enum_name).is_some_and(|decl| {
+                    decl.crate_name == "std-core" && decl.type_params.len() == 2
+                })
+            {
+                if let Some(ty) = self
+                    .infer_expr_ty(payload, env)
+                    .filter(|t| *t != Type::Infer)
+                {
+                    *type_args = if variant == "Ok" {
+                        vec![ty, Type::Unit]
+                    } else {
+                        vec![Type::Unit, ty]
+                    };
+                }
+            }
+        }
+        self.infer_expr_ty(value, env)
+    }
+
     pub(super) fn bind_initializer(
         &self,
         env: &mut super::LocalTypes,
@@ -410,8 +454,9 @@ impl SurfaceResolver {
                 | StmtKind::Let {
                     name, ty, value, ..
                 } => {
-                    let t = if *ty == Type::Infer {
+                    let t = if self.needs_binding_inference(ty) {
                         self.infer_expr_ty(value, &local_env)
+                            .or_else(|| Some(ty.clone()))
                     } else {
                         Some(ty.clone())
                     };

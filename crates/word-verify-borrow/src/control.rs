@@ -3,9 +3,9 @@ use super::{
     State, Val, CELL_LIMIT,
 };
 use crate::prov::{
-    is_exact, is_zero, join_freed, portable, segments, single, split_deref, write, Freed, Mask,
-    Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, FRESH_LIMIT, KILLED,
-    ZERO,
+    flatten, is_exact, is_zero, join_freed, portable, segments, single, split_deref, write, Freed,
+    Mask, Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, FRESH_LIMIT,
+    KILLED, ZERO,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -20,7 +20,7 @@ pub(super) enum Yield {
 
 impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn exit_check(&mut self, span: Span) {
-        let dangling: Vec<Rc<str>> = self.st.vars[..self.params]
+        let dangling: Vec<Rc<str>> = self.st.vars[..self.signature.params.len()]
             .iter()
             .filter(|(_, v)| v.dangling(&self.st.released))
             .map(|(n, _)| n.clone())
@@ -36,8 +36,114 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
     }
 
+    fn collect_transfers(&mut self, ty: &Type, paths: &Paths, transferred: &mut Origins) {
+        if paths.is_empty() || !self.drop_releases(Some(ty)) {
+            return;
+        }
+        let unit = match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                let key = self.cx.table.type_key(&self.crate_name, name);
+                self.cx
+                    .drops
+                    .get(&key)
+                    .and_then(|k| self.cx.placements.get(k))
+            }
+            _ => None,
+        };
+        if let Some(unit) = unit {
+            for ((i, path), guards) in &unit.kills {
+                if *i != 0
+                    || guards
+                        .iter()
+                        .any(|(_, test)| is_zero(&self.project(paths, test, 0)))
+                {
+                    continue;
+                }
+                transferred.extend(flatten(&self.project(paths, path, 0)).into_keys());
+            }
+            return;
+        }
+        let mut parts = BTreeMap::<_, Paths>::new();
+        for (path, slot) in paths {
+            if let Some(&part) = segments(path).first() {
+                parts
+                    .entry(part)
+                    .or_default()
+                    .insert(path[part.len()..].into(), slot.clone());
+            }
+        }
+        for (part, fields) in parts {
+            self.collect_transfers(self.path_type(ty, part), &fields, transferred);
+        }
+    }
+
+    fn live_allocations(&mut self) -> Origins {
+        let mut reachable = Origins::new();
+        for i in 0..self.st.vars.len() {
+            let v = self.st.vars[i].1.clone();
+            if v.owner {
+                reachable.extend(v.ptr());
+            } else if let Some(ty) = &v.ty {
+                self.collect_transfers(ty, &v.prov, &mut reachable);
+            }
+        }
+        reachable
+    }
+
+    pub(super) fn check_allocations(&mut self, ret: Option<&Val>, span: Span) {
+        if self.st.pending.is_empty() && (ret.is_none() || self.st.live_allocs == 0) {
+            return;
+        }
+        if !self.work.charge(
+            span,
+            "allocation escape analysis",
+            self.st.vars.len() + self.st.cells.len() + self.st.pending.len(),
+        ) {
+            return;
+        }
+        let reachable = if let Some(value) = ret {
+            let mut transferred = Origins::new();
+            self.collect_transfers(&self.signature.ret_ty, &value.prov, &mut transferred);
+            for (i, param) in self.signature.params.iter().enumerate() {
+                if param.ownership == Ownership::Inout {
+                    let slot = self.st.vars[i].1.clone();
+                    self.collect_transfers(&param.ty, &slot.prov, &mut transferred);
+                }
+            }
+            transferred
+        } else {
+            self.live_allocations()
+        };
+        let pending = self.st.pending.clone();
+        for origin in pending.difference(&reachable) {
+            let (at, _) = self.allocations[&origin.0];
+            let event = if ret.is_some() {
+                "return"
+            } else {
+                "assignment or scope exit"
+            };
+            self.report_diag(
+                super::BorrowKind::MemoryLeak,
+                at,
+                format!(
+                    "memory leak: allocation may be lost at {event} on line {}",
+                    span.line
+                ),
+            );
+            self.discharge([origin]);
+        }
+        if ret.is_some() && self.st.live_allocs > self.st.pending.len() {
+            self.report_diag(
+                super::BorrowKind::MemoryLeak,
+                span,
+                "memory leak: allocation may remain unreleased on return".into(),
+            );
+        }
+    }
+
     pub(super) fn leave(&mut self, ret: Val, span: Span) {
         if !self.cx.track {
+            self.check_allocations(Some(&ret), span);
             self.exit_check(span);
             return;
         }
@@ -48,6 +154,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         self.exit_check(span);
         let (_, value) = self.st.vars.pop().expect("return slot");
+        self.check_allocations(Some(&value), span);
         if value.dangling(&self.st.released) {
             self.diag(
                 span,
@@ -56,7 +163,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         let ret = value.prov.clone();
         let mut st = self.st.clone();
-        st.vars.truncate(self.params);
+        st.vars.truncate(self.signature.params.len());
         self.exit = Some(match self.exit.take() {
             Some(prev) => Exit {
                 ret: self.ids.join(&prev.ret, &prev.st.freed, &ret, &st.freed),
@@ -69,7 +176,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn refine(&mut self, cond: &Expr, truth: bool) -> (bool, usize) {
         let mut parts = Vec::new();
         conjuncts(cond, &mut parts);
-        if !self.cx.track || (!truth && parts.len() > 1) {
+        if (!self.cx.track && self.st.pending.is_empty()) || (!truth && parts.len() > 1) {
             return (true, 0);
         }
         let mut pushed = 0;
@@ -84,6 +191,24 @@ impl<'t, 'a> Flow<'t, 'a> {
             let tested = self.project(&prov, &rel, 0);
             if zero_when_true == truth {
                 if is_exact(&rel) {
+                    if let Some(o) = tested
+                        .get("")
+                        .filter(|s| s.len() == 1)
+                        .and_then(|s| s.keys().next())
+                    {
+                        if self
+                            .allocations
+                            .get(&o.0)
+                            .is_some_and(|(_, fallible)| *fallible)
+                        {
+                            self.discharge([o]);
+                        } else if rel.is_empty()
+                            && self.st.vars[i].1.owner
+                            && self.st.pending.contains(o)
+                        {
+                            return (false, pushed);
+                        }
+                    }
                     write(&mut self.st.var(i).prov, &rel, &single(ZERO), true);
                 }
             } else if is_zero(&tested) {
@@ -235,6 +360,26 @@ impl<'t, 'a> Flow<'t, 'a> {
         result.unwrap_or_default()
     }
 
+    fn return_value(&mut self, value: &Expr, span: Span) {
+        if !self.projection && (self.cx.track || !self.st.pending.is_empty()) {
+            if let ExprKind::IfExpr {
+                cond,
+                then_body,
+                else_body,
+            } = &value.kind
+            {
+                self.if_value(cond, then_body, else_body, Yield::Return(span));
+                return;
+            }
+        }
+        let v = if self.projection {
+            self.eval(value)
+        } else {
+            self.consume(value)
+        };
+        self.leave(v, span);
+    }
+
     fn yielding(
         &mut self,
         body: &[Stmt],
@@ -257,14 +402,25 @@ impl<'t, 'a> Flow<'t, 'a> {
         } else {
             body
         };
-        let diverged = self.statements(body);
+        let forwarded = match (value, tail) {
+            (Yield::Return(span), Some(t)) if matches!(t.kind, ExprKind::Var(_)) => Some(Stmt {
+                kind: StmtKind::Return(t.clone()),
+                span,
+            }),
+            _ => None,
+        };
+        let diverged = self.statements_before(body, forwarded.as_ref());
         if !diverged {
-            let got = tail.map(|t| self.consume(t));
             if let Yield::Return(span) = value {
-                self.leave(got.unwrap_or_default(), span);
+                if let Some(t) = tail {
+                    self.return_value(t, span);
+                } else {
+                    self.leave(Val::default(), span);
+                }
                 self.st.vars.truncate(outer);
                 return None;
             }
+            let got = tail.map(|t| self.consume(t));
             let held = self.st.vars.len();
             self.st.push(
                 "",
@@ -531,11 +687,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                 (Some(exit), end)
             };
             let frame = self.loops.last_mut().expect("active loop");
-            let next = frame
+            let mut next = frame
                 .continues
                 .drain(..)
                 .chain(end)
                 .fold(head.clone(), |a, b| a.merge(b, &mut self.ids));
+            next.live_allocs = next.live_allocs.min(next.pending.len().max(2));
             if next == head {
                 let breaks = std::mem::take(&mut frame.breaks);
                 self.loops.pop();
@@ -607,7 +764,6 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if ownership == Ownership::Inout {
                     v.writeback = self.located(value);
                 }
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.try_alloc" | "mem.realloc"));
                 self.bind(name, ownership, ty, v);
                 false
             }
@@ -627,7 +783,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                                 ..
                             }),
                         span,
-                    }) if self.cx.track
+                    }) if (self.cx.track || !self.st.pending.is_empty())
                         && !self.projection
                         && ret == name
                         && matches!(ownership, Ownership::Copy | Ownership::Own) =>
@@ -644,7 +800,6 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             StmtKind::Assign { name, value } => {
                 let mut v = self.consume(value);
-                v.owner = matches!(&value.kind, ExprKind::Call { callee, .. } if matches!(callee.as_str(), "mem.alloc" | "mem.try_alloc" | "mem.realloc"));
                 if let Some(i) = self.st.find(name) {
                     let old = self.st.vars[i].1.clone();
                     if v.ty.is_none() || !holds_pointer(old.ty.as_ref()) {
@@ -686,6 +841,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                     self.st.write_back(i);
                     if let Some(rel) = alias {
                         self.st.propagate_aliases(name, &v, Some(rel));
+                    }
+                    if old.owner {
+                        self.check_allocations(None, s.span);
                     }
                 }
                 false
@@ -837,11 +995,13 @@ impl<'t, 'a> Flow<'t, 'a> {
                 }
                 if let Some(ret) = next.filter(|s| matches!(s.kind, StmtKind::Return(_))) {
                     if ends.len() == 2
-                        && ends[0]
-                            .vars
-                            .iter()
-                            .zip(&ends[1].vars)
-                            .any(|((_, a), (_, b))| a.owns && a.prov != b.prov)
+                        && (!ends[0].pending.is_empty()
+                            || !ends[1].pending.is_empty()
+                            || ends[0]
+                                .vars
+                                .iter()
+                                .zip(&ends[1].vars)
+                                .any(|((_, a), (_, b))| a.owns && a.prov != b.prov))
                     {
                         for st in ends {
                             self.st = st;
@@ -880,23 +1040,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 true
             }
             StmtKind::Return(value) => {
-                if !self.projection && self.cx.track {
-                    if let ExprKind::IfExpr {
-                        cond,
-                        then_body,
-                        else_body,
-                    } = &value.kind
-                    {
-                        self.if_value(cond, then_body, else_body, Yield::Return(s.span));
-                        return true;
-                    }
-                }
-                let v = if self.projection {
-                    self.eval(value)
-                } else {
-                    self.consume(value)
-                };
-                self.leave(v, s.span);
+                self.return_value(value, s.span);
                 true
             }
             StmtKind::Expr(x) => {

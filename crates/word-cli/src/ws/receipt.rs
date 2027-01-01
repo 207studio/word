@@ -184,7 +184,11 @@ impl Receipt {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         let bytes = fs::read(entry.key()).ok()?;
-                        let raw = word_hash::sha256_hex(&bytes);
+                        let digest = if entry.key().ends_with("Word.toml") {
+                            dependencies::manifest_digest(&bytes)?
+                        } else {
+                            word_hash::sha256_hex(&bytes)
+                        };
                         let mut receipt = None;
                         if std_source {
                             let mut hash = DomainHasher::new("WORD_WS_LOCATIONS_1");
@@ -200,7 +204,7 @@ impl Receipt {
                             }
                             receipt = Some(hash.finish_hex());
                         }
-                        entry.insert((raw, receipt))
+                        entry.insert((digest, receipt))
                     }
                 };
                 signature.write_str(if std_source {

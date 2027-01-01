@@ -105,6 +105,14 @@ impl<'a> UnitCx<'_, 'a> {
         let zero = LinExpr::constant(0);
         let sa = self.sign_of(st, a);
         let sb = if a == b { sa } else { self.sign_of(st, b) };
+        if [(a, sa), (b, sb)].into_iter().any(|(factor, sign)| {
+            sign.is_some_and(|sign| !sign.strict)
+                && self
+                    .prove_internal(&st.path_conds, &Formula::eq(factor.clone(), zero.clone()))
+                    .is_ok()
+        }) {
+            st.path_conds.push(Formula::eq(tv.clone(), zero.clone()));
+        }
         let signs = product_facts(&tv, (a, sa), (b, sb));
         if signs.nonneg {
             st.assume_nonneg(tmp);
@@ -121,14 +129,23 @@ impl<'a> UnitCx<'_, 'a> {
             }
             let tv2 = LinExpr::var(&tmp2);
             link_product(st, (a, b, tmp), (&a2, &b2, &tmp2));
-            if a == b && a2 == b2 {
-                for (x, y, xx, yy) in [(a, &a2, &tv, &tv2), (&a2, a, &tv2, &tv)] {
+            if a != &a2 && a != &b2 && b != &a2 && b != &b2 {
+                for (u, v, uv, x, y, xy) in
+                    [(a, b, &tv, &a2, &b2, &tv2), (&a2, &b2, &tv2, a, b, &tv)]
+                {
+                    let ordered = |x: &LinExpr, y: &LinExpr| {
+                        Formula::And(vec![
+                            Formula::le(u.clone(), x.clone()),
+                            Formula::le(v.clone(), y.clone()),
+                        ])
+                    };
                     let guard = Formula::And(vec![
-                        Formula::ge(x.clone(), zero.clone()),
-                        Formula::le(x.clone(), y.clone()),
+                        Formula::ge(u.clone(), zero.clone()),
+                        Formula::ge(v.clone(), zero.clone()),
+                        Formula::Or(vec![ordered(x, y), ordered(y, x)]),
                     ]);
                     if self.prove_internal(&st.path_conds, &guard).is_ok() {
-                        st.path_conds.push(Formula::le(xx.clone(), yy.clone()));
+                        st.path_conds.push(Formula::le(uv.clone(), xy.clone()));
                     }
                 }
             }
@@ -735,7 +752,7 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let mut vars = goal.vars();
         for term in st.op_terms.iter().filter(|t| t.op == BinOp::Div) {
-            if term.value.coeffs.keys().any(|name| vars.contains(name)) {
+            if implication || term.value.coeffs.keys().any(|name| vars.contains(name)) {
                 for operand in &term.operands {
                     vars.extend(operand.coeffs.keys().cloned());
                 }
@@ -753,7 +770,8 @@ impl<'a> UnitCx<'_, 'a> {
                 .iter()
                 .filter(|(_, _, name)| vars.contains(name))
             {
-                if let Some((BinOp::Mul, _, _, ty)) = st.terms.borrow().binary_of(name) {
+                let binary = st.terms.borrow().binary_of(name);
+                if let Some((BinOp::Mul, _, _, ty)) = binary {
                     self.instantiate_product(&mut scoped, &ty, a, b, name);
                 }
             }
@@ -769,6 +787,21 @@ impl<'a> UnitCx<'_, 'a> {
                 continue;
             };
             let zero = LinExpr::constant(0);
+            if self
+                .prove_internal(&scoped.path_conds, &Formula::eq(num.clone(), zero.clone()))
+                .is_ok()
+                && self
+                    .prove_internal(
+                        &scoped.path_conds,
+                        &Formula::ne(denom.clone(), zero.clone()),
+                    )
+                    .is_ok()
+            {
+                scoped
+                    .path_conds
+                    .push(Formula::eq(term.value.clone(), zero));
+                continue;
+            }
             if !self.is_nonneg(&mut scoped, num) {
                 continue;
             }
@@ -1107,10 +1140,23 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<LinExpr> {
         if matches!(op, BinOp::Eq | BinOp::Ne) {
-            self.equality_operand(e, st, subst, 0)
-        } else {
-            self.expr_to_lin(e, st, subst)
+            return self.equality_operand(e, st, subst, 0);
         }
+        if let (BinOp::Le | BinOp::Ge, ExprKind::BinOp(BinOp::Mul, l, r)) = (op, &e.kind) {
+            let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
+            if ty == Type::I64 && !is_numeric_literal(l) && !is_numeric_literal(r) {
+                let a = self.expr_to_lin(l, st, subst)?;
+                let b = self.expr_to_lin(r, st, subst)?;
+                let nonnegative = Formula::And(vec![
+                    Formula::ge(a.clone(), LinExpr::constant(0)),
+                    Formula::ge(b.clone(), LinExpr::constant(0)),
+                ]);
+                if self.prove_internal(&st.path_conds, &nonnegative).is_ok() {
+                    return self.product_value(st, ty, a, b, ProductUse::Equality);
+                }
+            }
+        }
+        self.expr_to_lin(e, st, subst)
     }
 
     fn equality_operand(
@@ -1420,3 +1466,32 @@ impl<'a> UnitCx<'_, 'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod lemma_tests {
+    use crate::tests_wave314::{passes, verify};
+
+    #[test]
+    fn ordered_dimensions_compare_products() {
+        let src="fn f(w:i64,h:i64,mw:i64,mh:i64) req 0<=w && w<=mw && 0<=h && h<=mh && mw<=1000 && mh<=1000 ens w*h<=mw*mh {}";
+        passes(src);
+        passes(&src.replace("mw*mh", "mh*mw"));
+        passes(&src.replace(" && mw<=1000 && mh<=1000", ""));
+        passes("fn f(w:i64,h:i64,mw:i64,mh:i64) ens (0<=w && w<=mw && 0<=h && h<=mh) ==> w*h<=mw*mh {}");
+        passes("fn f(rows:i64,cols:i64,r:i64,c:i64) req rows<=1000 && cols<=1000 && 0<=r && r<rows && 0<=c && c<cols ens r*cols+c<rows*cols {}");
+        for guard in ["0<=w && ", "h<=mh && "] {
+            assert!(!verify(&src.replace(guard, "")).diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn zero_factor_under_implication() {
+        let src="fn f(x:i64,p:i64,d:i64)->i64 req -1000<=x && x<=1000 && 0<=p && p<=100 && d!=0 ens p==0 ==> ret==0 {ret x*p/d;}";
+        passes(src);
+        passes(&src.replace("p/d", "p/100"));
+        passes("fn f(x:i64,p:i64,d:i64) ens (p==0 && d!=0) ==> x*p/d==0 {}");
+        passes("fn f(x:i64,p:i64) ens p==0 ==> x*p/100==0 {}");
+        assert!(!verify(&src.replace("p==0", "p==1")).diagnostics.is_empty());
+        assert!(!verify(&src.replace(" && d!=0", "")).diagnostics.is_empty());
+    }
+}

@@ -30,6 +30,12 @@ fn read(e: &Expr) -> bool {
     access(previous(e).unwrap_or(e)).is_some()
 }
 
+fn snapshot_token(value: &LinExpr) -> Option<std::borrow::Cow<'_, str>> {
+    single_var(value)
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| value.as_const().map(|n| format!("$const:{n}").into()))
+}
+
 pub(crate) fn model_comparison(op: BinOp, left: &Expr, right: &Expr) -> bool {
     matches!(op, BinOp::Eq | BinOp::Ne)
         && [left, right].iter().any(|e| {
@@ -61,6 +67,11 @@ impl UnitCx<'_, '_> {
                 .iter()
                 .find(|m| !m.is_ghost && m.ty.collection_kind() == Some(CollectionKind::Vector))
         })
+    }
+
+    fn record_sequence(&self, krate: &str, ty: &Type) -> Option<&ModelField> {
+        self.key_projection(krate, ty)
+            .filter(|field| field.ty.collection_kind() == Some(CollectionKind::Vector))
     }
 
     pub(super) fn scalar_key(
@@ -196,7 +207,7 @@ impl UnitCx<'_, '_> {
             return None;
         }
         let mut fields = BTreeMap::new();
-        let key_path = match self.key_model(&st.crate_name, ty) {
+        let key_path = match self.record_sequence(&st.crate_name, ty) {
             Some(field) => Some(self.key_path(st, ty, field)?),
             None => None,
         };
@@ -231,9 +242,9 @@ impl UnitCx<'_, '_> {
             let extent = lookup(&path.extent)?;
             let id = single_var(&extent)?;
             let (array, n) = st.sequence_at(id);
-            let value = self.sequence_atom(st, &array, n.clone());
+            let value = self.sequence_atom(st, &array, n);
             key = Some((ty.clone(), id.to_owned()));
-            fields.insert(path.extent, n);
+            fields.insert(path.extent, extent.clone());
             if signature.is_empty() {
                 return Some(Record { value, fields, key });
             }
@@ -313,8 +324,9 @@ impl UnitCx<'_, '_> {
                 },
             );
         }
+        let token = snapshot_token(&record.value);
         for (path, value) in &record.fields {
-            if let (Some(token), Some(id)) = (single_var(&record.value), single_var(value)) {
+            if let (Some(token), Some(id)) = (&token, single_var(value)) {
                 if st.sequences.contains_key(id) {
                     st.content
                         .insert(format!("$snapshot:{token}:{path}"), id.to_owned());
@@ -335,7 +347,7 @@ impl UnitCx<'_, '_> {
             return;
         }
         if let Some(id) = self
-            .key_model(&st.crate_name, ty)
+            .record_sequence(&st.crate_name, ty)
             .and_then(|key| self.key_path(st, ty, key))
             .and_then(|path| fields.get(&path.extent))
         {
@@ -351,6 +363,9 @@ impl UnitCx<'_, '_> {
             return;
         }
         let length = LinExpr::var(id);
+        if crate::numeric::fixed_int(st, &length) == Some(0) {
+            return;
+        }
         let initial = Column::Items.array(st, id);
         let token = self.sequence_atom(st, &initial, length.clone());
         let mut array = initial.clone();
@@ -364,7 +379,9 @@ impl UnitCx<'_, '_> {
                 active => Formula::And(vec![active.clone(), same]),
             };
             let size = Formula::eq(length.clone(), source.length.clone());
-            if self.prove_internal(&st.path_conds, &guard).is_ok() {
+            if matches!(source.guard, Formula::True) && token == source.token
+                || sources.len() == 1 && self.prove_internal(&st.path_conds, &guard).is_ok()
+            {
                 st.path_conds.push(size);
                 st.sequences
                     .insert(id.into(), (source.array.clone(), source.length.clone()));
@@ -581,7 +598,7 @@ impl UnitCx<'_, '_> {
             path = field_path(&expanded)?.strip_prefix("$item.")?.to_owned();
             field_ty
         };
-        if let Some(key) = self.key_model(&st.crate_name, &ty) {
+        if let Some(key) = self.record_sequence(&st.crate_name, &ty) {
             if self.key_path(st, &ty, key)?.hidden(&path) {
                 return None;
             }

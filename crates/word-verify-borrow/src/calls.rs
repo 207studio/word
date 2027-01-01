@@ -668,6 +668,12 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         }
         if let Some(site) = allocation {
+            if self.check_leaks {
+                self.allocations
+                    .insert(site.0, (e.span, callee == "mem.try_alloc"));
+                Rc::make_mut(&mut self.st.pending).insert(site);
+                self.st.live_allocs = self.st.live_allocs.saturating_add(1);
+            }
             let new = Val {
                 prov: single(site),
                 owner: true,

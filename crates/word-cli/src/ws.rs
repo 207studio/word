@@ -372,7 +372,7 @@ pub const AUDIT_HELP: &str =
     "--verify checks workspace proofs before auditing capabilities and trust.";
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("verify", "wordc ws verify [dir] [--spec-lock=<base_dir>] [--allow-contract-weakening] [--allow-safe-effects] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-user-cache|--no-cache]\n       wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]"),
+    ("verify", "wordc ws verify [dir] [--spec-lock=<base_dir> [--lock-tests]] [--allow-contract-weakening] [--allow-safe-effects] [--deny-warnings] [--crate=<name>] [--target=<t>] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-user-cache|--no-cache]\n       wordc ws verify --seed-std-cache std/word-std [--target=<t>] [--jobs=N] [--format=agent|human]"),
     ("build", "wordc ws build [dir] [--crate=<name>] [--release] [--target=<t1,t2,...>] [-o <out_or_dir>] [--linker=system|none] [--link-lib=<name>] [--link-search=<dir>] [--debug] [--size-report] [--std=DIR] [--jobs=N] [--format=agent|human] [--no-user-cache|--no-cache]"),
     ("run", "wordc ws run [dir] --crate=<bin> [--std=DIR] [--jobs=N] [--no-user-cache|--no-cache] [-- args]"),
     ("inspect", "wordc ws inspect [dir] [--compact] [--target=<t>] [--std=DIR] [--format=agent|human]"),
@@ -1399,7 +1399,16 @@ fn cmd_ws_verify(original_args: &[String]) {
             i += 1;
             continue;
         }
-        if arg == "--format=agent" || arg == "--json" {
+        if arg == "--lock-tests" {
+            if baseline.is_none() || contracts.lock.tests {
+                crate::link::usage_exit(
+                    agent_fmt_early,
+                    "expected --lock-tests once with --spec-lock",
+                    "pass --spec-lock=<base_dir> --lock-tests",
+                );
+            }
+            contracts.lock.tests = true;
+        } else if arg == "--format=agent" || arg == "--json" {
             agent_fmt = true;
         } else if arg == "--format=human" {
             agent_fmt = false;
@@ -1517,7 +1526,7 @@ fn cmd_ws_verify(original_args: &[String]) {
                 None,
                 None,
                 &format!("unknown flag '{}' for `ws verify`", arg),
-                Some("supported flags: --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-user-cache, --no-cache, --deny-warnings, --seed-std-cache"),
+                Some("supported flags: --spec-lock=<base_dir>, --lock-tests, --allow-contract-weakening, --allow-safe-effects, --crate=<name>, --target=<t>, --std=DIR, --jobs=N, --format=agent|human, --no-user-cache, --no-cache, --deny-warnings, --seed-std-cache"),
             );
             process::exit(2);
         } else if dir.is_none() {
@@ -1532,7 +1541,7 @@ fn cmd_ws_verify(original_args: &[String]) {
                 None,
                 None,
                 &format!("unexpected positional argument '{}' for `ws verify`", arg),
-                Some("usage: wordc ws verify [dir] [--deny-warnings] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-user-cache|--no-cache]"),
+                Some("usage: wordc ws verify [dir] [--spec-lock=<base_dir> [--lock-tests]] [--deny-warnings] [--crate=<name>] [--target=<t>] [--jobs=N] [--format=agent] [--no-user-cache|--no-cache]"),
             );
             process::exit(2);
         }

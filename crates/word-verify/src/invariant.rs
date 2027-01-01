@@ -40,6 +40,13 @@ pub(crate) fn nonzero_guard(e: &Expr) -> Option<(&Expr, &Expr)> {
     Some((x, zero))
 }
 
+fn nonlinear(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::BinOp(BinOp::Mul | BinOp::Div | BinOp::Mod, ..)
+    ) || children(e).into_iter().any(nonlinear)
+}
+
 fn join(prefix: &str, field: &str) -> String {
     if prefix.is_empty() {
         field.to_string()
@@ -207,12 +214,13 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn invariant_formulas(
+    fn invariant_formula(
         &self,
         st: &mut VerifyState,
         decl: &StructDecl,
+        inv: &Expr,
         value: Option<&InvariantValue<'_>>,
-    ) -> Option<Vec<(Expr, Formula)>> {
+    ) -> Option<Formula> {
         let mut view = st.clone();
         view.crate_name = decl.crate_name.clone();
         view.var_types = Default::default();
@@ -224,40 +232,45 @@ impl<'a> UnitCx<'_, 'a> {
                 .filter(|m| m.is_ghost)
                 .map(|m| (m.name.clone(), m.ty.clone())),
         );
-        decl.invariants
-            .iter()
-            .map(|inv| {
-                let with_models = self.contracts().expand_decl_models(decl, inv, 0)?;
-                let without_calls = self.expand_calls(&with_models, &decl.crate_name, 0)?;
-                let expanded = self
-                    .contracts()
-                    .expand_decl_models(decl, &without_calls, 0)?;
-                let mut paths = BTreeMap::new();
-                self.bind_invariant_paths(&view, &expanded, &mut paths, &mut Vec::new())?;
-                let mut subst = HashMap::new();
-                let mut collection = false;
-                for (path, ty) in paths {
-                    let term = if let Some(value) = value {
-                        value(st, &path)?
-                    } else {
-                        self.assume_range_for_type(st, &ty, &path);
-                        LinExpr::var(&path)
-                    };
-                    if ty == Type::Bool {
-                        view.bool_ssas.insert(single_var(&term)?.to_owned());
-                    }
-                    collection |= matches!(ty, Type::Array(..)) || ty.collection_kind().is_some();
-                    subst.insert(path, term);
-                }
-                view.path_conds = st.path_conds.clone();
-                let formula = if collection {
-                    self.contract_formula_in(&expanded, st, &mut view, &subst)?
-                } else {
-                    self.expr_to_formula(&expanded, &view, &subst)?
-                };
-                Some((inv.clone(), formula))
-            })
-            .collect()
+        let with_models = self.contracts().expand_decl_models(decl, inv, 0)?;
+        let without_calls = self.expand_calls(&with_models, &decl.crate_name, 0)?;
+        let expanded = self
+            .contracts()
+            .expand_decl_models(decl, &without_calls, 0)?;
+        let mut paths = BTreeMap::new();
+        self.bind_invariant_paths(&view, &expanded, &mut paths, &mut Vec::new())?;
+        let mut subst = HashMap::new();
+        for (path, ty) in paths {
+            let term = if let Some(value) = value {
+                value(st, &path)?
+            } else {
+                self.assume_range_for_type(st, &ty, &path);
+                LinExpr::var(&path)
+            };
+            if ty == Type::Bool {
+                view.bool_ssas.insert(single_var(&term)?.to_owned());
+            }
+            subst.insert(path, term);
+        }
+        view.path_conds = st.path_conds.clone();
+        if let ExprKind::BinOp(op @ (BinOp::Ge | BinOp::Le | BinOp::Gt | BinOp::Lt), l, r) =
+            &expanded.kind
+        {
+            let bound = |field: &Expr, product: &Expr| {
+                field_path(field).is_some()
+                    && matches!(product.kind, ExprKind::BinOp(BinOp::Mul, ..))
+                    && self.contract_integer_ty(field, &view, &subst) == Some(Type::I64)
+                    && self.contract_integer_ty(product, &view, &subst) == Some(Type::I64)
+            };
+            if bound(l, r) || bound(r, l) {
+                return self.materialise(st, Some(&mut view), |scope| {
+                    let a = self.comparison_operand(BinOp::Eq, l, scope, &subst)?;
+                    let b = self.comparison_operand(BinOp::Eq, r, scope, &subst)?;
+                    crate::smt_bridge::comparison(*op, a, b)
+                });
+            }
+        }
+        self.contract_formula_in(&expanded, st, &mut view, &subst)
     }
 
     fn push_path_invariants(
@@ -271,22 +284,20 @@ impl<'a> UnitCx<'_, 'a> {
         let Some(decl) = self.contracts().invariant_decl(&st.crate_name, sname) else {
             return;
         };
-        let facts = self.invariant_formulas(
-            st,
-            decl,
-            Some(&|st, rel| {
-                let path = join(prefix, rel);
-                match ssas {
-                    Some(map) => map.get(&path).map(LinExpr::var),
-                    None => Some(LinExpr::var(st.current_ssa(&path))),
-                }
-            }),
-        );
-        if facts.is_none() {
-            st.terms.borrow_mut().lose_assumption();
+        let value = |st: &VerifyState, rel: &str| {
+            let path = join(prefix, rel);
+            match ssas {
+                Some(map) => map.get(&path).map(LinExpr::var),
+                None => Some(LinExpr::var(st.current_ssa(&path))),
+            }
+        };
+        for inv in word_verify_contracts::requirements(&decl.invariants) {
+            if let Some(fact) = self.invariant_formula(st, decl, inv, Some(&value)) {
+                st.path_conds.push(fact);
+            } else {
+                st.terms.borrow_mut().lose_assumption();
+            }
         }
-        st.path_conds
-            .extend(facts.into_iter().flatten().map(|(_, f)| f));
     }
 
     pub(crate) fn assume_invariants_at(
@@ -490,27 +501,32 @@ impl<'a> UnitCx<'_, 'a> {
         let Some(decl) = self.contracts().invariant_decl(&f.crate_name, sname) else {
             return;
         };
-        let Some(goals) = self.invariant_formulas(st, decl, Some(value)) else {
-            self.emit_fn_diag(
-                f,
-                "E_TYPE_INV",
-                span,
-                format!(
-                    "type invariants of `{}` cannot be established after {}",
-                    decl.name, what
-                ),
-                None,
-                "give every field named by the invariant a linear value".to_string(),
-            );
-            return;
-        };
-        for (inv, goal) in goals {
-            self.check_obligation(
+        for inv in word_verify_contracts::requirements(&decl.invariants) {
+            let code = if nonlinear(inv) {
+                "E_INVARIANT_FAIL"
+            } else {
+                "E_TYPE_INV"
+            };
+            let Some(goal) = self.invariant_formula(st, decl, inv, Some(value)) else {
+                self.emit_fn_diag(
+                    f,
+                    code,
+                    span,
+                    format!(
+                        "type invariants of `{}` cannot be established after {}",
+                        decl.name, what
+                    ),
+                    None,
+                    "provide field values and bounds that make the invariant defined".to_string(),
+                );
+                return;
+            };
+            if self.check_obligation(
                 f,
                 st,
                 &goal,
                 Obligation {
-                    code: "E_TYPE_INV",
+                    code,
                     msg: &format!(
                         "type invariant `{}` of `{}` does not hold after {}",
                         inv.to_source(),
@@ -521,7 +537,9 @@ impl<'a> UnitCx<'_, 'a> {
                     span,
                     hint: "keep the invariant true after every statement that touches the struct",
                 },
-            );
+            ) {
+                st.path_conds.push(goal);
+            }
         }
     }
 
@@ -534,6 +552,7 @@ impl<'a> UnitCx<'_, 'a> {
         what: &str,
         span: &Span,
     ) {
+        self.commit_capture_update(st, path, span);
         let segments: Vec<&str> = path.split('.').collect();
         for end in (1..segments.len()).rev() {
             let prefix = segments[..end].join(".");
@@ -571,8 +590,99 @@ impl<'a> UnitCx<'_, 'a> {
 
     pub(crate) fn invariant_item_errors(&self) -> Vec<word_verify_contracts::ItemIssue> {
         self.contracts().invariant_item_errors(|s| {
-            self.invariant_formulas(&mut VerifyState::new(), s, None)
-                .is_some()
+            let mut st = VerifyState::new();
+            for inv in word_verify_contracts::requirements(&s.invariants) {
+                let Some(fact) = self.invariant_formula(&mut st, s, inv, None) else {
+                    return false;
+                };
+                st.path_conds.push(fact);
+            }
+            if !s.invariants.iter().any(nonlinear) {
+                return true;
+            }
+            let impossible_square = st.mul_terms.iter().any(|(a, b, id)| {
+                a == b
+                    && crate::numeric::fixed_int(&st, &LinExpr::var(id))
+                        .is_some_and(|n| n < 0 || n.isqrt().pow(2) != n)
+            });
+            !impossible_square
+                && self
+                    .prove_internal(&st.path_conds, &Formula::False)
+                    .is_err()
         })
+    }
+}
+
+#[cfg(test)]
+mod nonlinear_tests {
+    use crate::tests_wave314::{passes, verify};
+
+    const GRID: &str = "struct Grid { rows:i64, cols:i64, data:Slice<i64> } inv rows>=0 && cols>=0 && rows<=1000 && cols<=1000 && data.len==rows*cols";
+    const RECT: &str = "struct Rect { w:i64, h:i64, area:i64 } inv area==w*h";
+
+    fn fails(src: &str, code: &str) {
+        let errors = verify(src).diagnostics;
+        assert!(errors.iter().any(|d| d.code == code), "{src} {errors:?}");
+    }
+
+    #[test]
+    fn grid_bounds_from_invariant() {
+        let src=format!("{GRID} fn get(view g:Grid,r:i64,c:i64)->i64 req 0<=r && r<g.rows && 0<=c && c<g.cols {{ret g.data[r*g.cols+c];}}");
+        passes(&src);
+        fails(&src.replace("c<g.cols", "c<=g.cols"), "E_SLICE_BOUNDS");
+    }
+
+    #[test]
+    fn products_at_construction_and_mutation() {
+        let src = format!("{RECT} fn f() {{let r=Rect{{w:2,h:3,area:6}}; r.area=6;}}");
+        passes(&src);
+        fails(&src.replace("area:6", "area:5"), "E_INVARIANT_FAIL");
+        fails(&src.replace("r.area=6", "r.h=4"), "E_INVARIANT_FAIL");
+        passes(&format!(
+            "{RECT} fn f(view r:Rect) ens r.area==r.h*r.w {{}}"
+        ));
+    }
+
+    #[test]
+    fn capacity_bounds_a_mathematical_product() {
+        let src="struct Storage {rows:i64,cols:i64,cap:i64} inv cap>=rows*cols fn f() {let s=Storage{rows:2,cols:3,cap:7};}";
+        passes(src);
+        fails(&src.replace("cap:7", "cap:5"), "E_INVARIANT_FAIL");
+        fails(
+            &src.replace("rows:2", "rows:9223372036854775807"),
+            "E_INVARIANT_FAIL",
+        );
+    }
+
+    #[test]
+    fn vector_model_dimensions() {
+        let decl="opaque struct RawBuf<T> {init:i64} model len:i64=init
+            opaque struct Vec<T> {buf:RawBuf<T>} model len:i64=buf.len
+            struct Grid {rows:i64,cols:i64,data:Vec<i64>} inv rows>=0 && cols>=0 && rows<=1000 && cols<=1000 && data.len==rows*cols";
+        let src=format!("{decl} fn f(own values:Vec<i64>) req values.len==6 {{let g=Grid{{rows:2,cols:3,data:values}};}}");
+        passes(&src);
+        fails(&src.replace("len==6", "len==5"), "E_INVARIANT_FAIL");
+        passes(&format!("{decl} fn get(view g:Grid,r:i64,c:i64) req 0<=r && r<g.rows && 0<=c && c<g.cols {{assert(r*g.cols+c<g.data.len);}}"));
+    }
+
+    #[test]
+    fn invalid_invariant_declarations() {
+        for decl in [
+            "struct Bad {x:f64} inv x*x==0.0",
+            "struct Bad {x:i64} inv x*x== -1",
+            "struct Bad {x:i64} inv x*x==2",
+            "struct Bad {x:i64,y:i64} inv x*y==1 && x*y==2",
+        ] {
+            fails(&format!("{decl} fn f() {{}}"), "E_CONTRACT_UNDECIDABLE");
+        }
+        fails("fn read(x:i64)->i64 eff {io} {io.println(x);ret x;} struct Bad {x:i64} inv read(x)==x*x fn f() {}", "E_PROOF_PURITY");
+    }
+
+    #[test]
+    fn guarded_division_and_remainder() {
+        let src="struct Parts { n:i64,d:i64,q:i64,r:i64 } inv d>0 && n/d==q && n%d==r fn f() {let a=Parts{n:7,d:2,q:3,r:1};}";
+        passes(src);
+        fails(&src.replace("r:1", "r:0"), "E_INVARIANT_FAIL");
+        fails(&src.replace("d>0 && ", ""), "E_CONTRACT_UNDECIDABLE");
     }
 }

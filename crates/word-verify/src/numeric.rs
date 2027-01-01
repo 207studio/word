@@ -14,7 +14,7 @@ use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
-use word_verify_logic::float::{ordinal, Width, FLOAT_ATOM};
+use word_verify_logic::float::{ordinal, settle_ordered, Width, FLOAT_ATOM};
 
 pub(crate) fn is_comparison(op: BinOp) -> bool {
     matches!(
@@ -117,11 +117,20 @@ impl FloatInterval {
                 if !value.is_finite() {
                     return None;
                 }
-                lo = lo.min(value);
-                hi = hi.max(value);
+                let exact = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => a == 0.0 || b == 0.0,
+                    BinOp::Div => a == 0.0,
+                    _ => false,
+                };
+                lo = lo.min(if exact {
+                    value
+                } else {
+                    next_down(value, width)
+                });
+                hi = hi.max(if exact { value } else { next_up(value, width) });
             }
         }
-        Self::new(next_down(lo, width), next_up(hi, width))
+        Self::new(lo, hi)
     }
 
     fn assume(self, st: &mut VerifyState, value: &FloatValue) {
@@ -333,10 +342,22 @@ impl<'a> UnitCx<'_, 'a> {
             FloatValue::Constant(v, _) => FloatInterval::new(v, v),
             FloatValue::Symbol(key, _) => {
                 let ord = LinExpr::var(format!("{FLOAT_ATOM}ord:{key}"));
-                if let Some(bounds) = extract_lin_bounds(&st.path_conds, &ord) {
-                    let ordered = compare(BinOp::Eq, value, value)?;
-                    if self.prove_internal(&st.path_conds, &ordered).is_ok() {
-                        return FloatInterval::from_ordinals(bounds);
+                let ordered = compare(BinOp::Eq, value, value)?;
+                if self.prove_internal(&st.path_conds, &ordered).is_ok() {
+                    let bounds = extract_lin_bounds(&st.path_conds, &ord).or_else(|| {
+                        let mut facts = st.path_conds.to_vec();
+                        facts.extend(word_verify_logic::prove::referenced_definitions(
+                            &st.path_conds,
+                            &self.definitions,
+                            &ordered,
+                        ));
+                        facts.push(ordered);
+                        let mut settled = crate::facts::Facts::default();
+                        settled.extend(settle_ordered(&facts, &Formula::True)?);
+                        extract_lin_bounds(&settled, &ord)
+                    });
+                    if let Some(range) = bounds.and_then(FloatInterval::from_ordinals) {
+                        return Some(range);
                     }
                 }
                 joined_float(st, &key)
@@ -472,6 +493,7 @@ impl<'a> UnitCx<'_, 'a> {
         expr: &Expr,
         span: &Span,
     ) {
+        self.stage_capture_update(st, expr, info);
         let src = info.ty.as_ref();
         let payload_as_number = target.is_numeric()
             && matches!(src, Some(Type::Enum(n)) if self.enums.get(n).is_some_and(|v| v.values().any(|d| d.payload.is_some())));
@@ -681,6 +703,8 @@ impl<'a> UnitCx<'_, 'a> {
             let mut info = self.verify_expr_info(f, expr, st);
             if info.ty.as_ref().is_some_and(Type::is_float) {
                 info.lin = self.float_arm(st, &info);
+            } else if let ExprKind::Call { .. } = expr.kind {
+                self.bind_capture_return(st, expr, &info);
             }
             return info;
         };
@@ -1330,6 +1354,20 @@ impl<'a> UnitCx<'_, 'a> {
             }
             return result;
         }
+        if let (Type::I64, ExprKind::Cast(source, Type::F64)) = (to, &inner.kind) {
+            if let ExprKind::Var(name) = &source.kind {
+                if st.var_types.get(name) == Some(&Type::I64) {
+                    let n = LinExpr::var(st.current_ssa(name));
+                    const EXACT: i128 = 1 << f64::MANTISSA_DIGITS;
+                    if extract_lin_bounds(&st.path_conds, &n)
+                        .is_some_and(|(lo, hi)| lo >= -EXACT && hi <= EXACT)
+                    {
+                        st.proven_obligations += 1;
+                        return ExprInfo::with_lin(n, to.clone());
+                    }
+                }
+            }
+        }
         if to.is_integer() && (from_int || from_float || from_bool) {
             let widens = from.as_ref().is_some_and(|s| s.can_widen_to(to));
             let lin = if from_float {
@@ -1471,5 +1509,56 @@ impl<'a> UnitCx<'_, 'a> {
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod interval_tests {
+    use crate::tests_wave314::{passes, verify};
+
+    fn rejects(src: &str) {
+        let d = verify(src).diagnostics;
+        assert!(
+            d.iter().any(|d| matches!(
+                d.code,
+                "E_CAST_RANGE" | "E_POSTCOND_FAIL" | "E_POSTCOND_UNPROVEN"
+            )),
+            "{src} {d:?}"
+        );
+    }
+
+    #[test]
+    fn binary_float_intervals() {
+        for (op, lo, hi) in [("+", 0, 510), ("-", -255, 255), ("*", 0, 65025)] {
+            let src=format!("fn f(a:f64,b:f64)->i64 req 0.0<=a && a<=255.0 && 0.0<=b && b<=255.0 ens {lo}<=ret && ret<={hi} {{ ret (a {op} b) as i64; }}");
+            passes(&src);
+            rejects(&src.replace(&format!("ret<={hi}"), &format!("ret<={}", hi - 1)));
+            rejects(&src.replace(" && b<=255.0", ""));
+        }
+    }
+
+    #[test]
+    fn ordered_guard_after_return() {
+        let src="fn f(x:f64)->i64 ens 0<=ret && ret<=100 { if x<0.0 || x>1.0 || x!=x {ret 0;} ret (x*100.0) as i64; }";
+        passes(src);
+        rejects(&src.replace(" || x!=x", ""));
+        rejects(&src.replace("x>1.0 || ", ""));
+    }
+
+    #[test]
+    fn affine_float_endpoints() {
+        let src="fn f(x:f64)->i64 req 0.0<=x && x<=100.0 ens 32<=ret && ret<=212 {ret (x*1.8+32.0) as i64;}";
+        passes(src);
+        rejects(&src.replace("32<=", "33<="));
+        rejects(&src.replace("<=212", "<=211"));
+    }
+
+    #[test]
+    fn exact_integer_float_round_trip() {
+        let src="fn f(n:i64)->i64 req -9007199254740992<=n && n<=9007199254740992 ens ret==n {ret (n as f64) as i64;}";
+        passes(src);
+        passes(&src.replace("9007199254740992", "1000000"));
+        rejects(&src.replace("9007199254740992", "9007199254740993"));
+        rejects(&src.replace("f64", "f32"));
     }
 }

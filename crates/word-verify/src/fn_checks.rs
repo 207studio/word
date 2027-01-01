@@ -312,14 +312,26 @@ impl<'a> UnitCx<'_, 'a> {
         let known = self.placed.reports.get(&key).cloned();
         let report = known.unwrap_or_default();
         self.untracked = report.untracked;
-        for (span, message) in report.diags {
+        for diag in report.diags {
+            let (code, obligation, hint) = match diag.kind {
+                crate::borrow::BorrowKind::MemoryLeak => (
+                    "E_MEMORY_LEAK",
+                    "allocation freed or transferred",
+                    "free the allocation or transfer ownership before returning",
+                ),
+                crate::borrow::BorrowKind::UseAfterFree => (
+                    "E_USE_AFTER_FREE",
+                    "backing buffer live",
+                    "keep each allocation live until its last access and pass distinct allocations when a parameter may be released",
+                ),
+            };
             self.emit_fn_diag(
                 f,
-                "E_USE_AFTER_FREE",
-                &span,
-                message,
-                Some("backing buffer live".to_string()),
-                "keep each allocation live until its last access and pass distinct allocations when a parameter may be released".to_string(),
+                code,
+                &diag.span,
+                diag.message,
+                Some(obligation.into()),
+                hint.into(),
             );
         }
     }

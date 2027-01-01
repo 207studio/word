@@ -12,6 +12,7 @@ pub(crate) struct Facts {
     inequalities: BTreeMap<Coefficients, i128>,
     excluded: BTreeSet<(String, i128)>,
     pub(crate) unreachable: bool,
+    update: Option<String>,
 }
 
 impl Facts {
@@ -108,6 +109,10 @@ impl Facts {
         } else {
             "CaptureFacts"
         });
+        if let Some(update) = &self.update {
+            h.write_tag("CaptureUpdate");
+            h.write_str(update);
+        }
         h.write_u64(self.inequalities.len() as u64);
         for (terms, c) in &self.inequalities {
             h.write_u64(terms.len() as u64);
@@ -1656,6 +1661,17 @@ pub(crate) fn collect(
             }
         }
         if known == next {
+            for sig in &program.functions {
+                if let Some(update) = super::updates::capture_update(sig) {
+                    let key = fn_canonical_key(sig);
+                    known.entry(key).or_default().update = Some(format!(
+                        "{:?} {} {}",
+                        update.index.map(Expr::to_source),
+                        update.value.to_source(),
+                        update.returned
+                    ));
+                }
+            }
             return known;
         }
         known = next;

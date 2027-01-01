@@ -186,7 +186,7 @@ impl UnitCx<'_, '_> {
         let (array, len) = self.sequence_model(receiver, st, subst)?;
         let index = self.position(index, &len, false, st, subst)?;
         let value = self.slot_value(st, &array, &index);
-        let token = single_var(&value)?;
+        let token = snapshot_token(&value)?;
         if let Some(source) = st.content.get(&format!("$snapshot:{token}:{path}")) {
             return Some(st.sequence_at(source));
         }
@@ -214,7 +214,17 @@ impl UnitCx<'_, '_> {
                 .map(|(k, _)| k.clone())
                 .min()
         });
+        let Element::Record(ty) = &slot.element else {
+            return;
+        };
+        let sequence = self
+            .record_sequence(&st.crate_name, ty)
+            .and_then(|field| self.key_path(st, ty, field));
+        let token = snapshot_token(&value);
         for (path, id) in &info.struct_field_ssas {
+            if sequence.as_ref().is_some_and(|key| key.hidden(path)) {
+                continue;
+            }
             if let Some(key) = &index {
                 if slot.parent.is_none() && !slot.root.is_empty() {
                     st.observed_fields
@@ -223,14 +233,22 @@ impl UnitCx<'_, '_> {
             }
             let term = self.projection(&value, path);
             st.path_conds.push(Formula::eq(LinExpr::var(id), term));
-            if let Some(source) = single_var(&value)
+            if let Some(source) = token
+                .as_ref()
                 .and_then(|token| st.content.get(&format!("$snapshot:{token}:{path}")))
                 .cloned()
             {
                 st.carry_models(id, &source);
-            } else if let Some(token) = single_var(&value) {
+            } else if let Some(token) = &token {
                 st.content
                     .insert(Column::Items.key(id), format!("$elements:{token}:{path}"));
+            }
+        }
+        if sequence.is_some() {
+            if let Some(record) = self.record(ty, st, |path| {
+                info.struct_field_ssas.get(path).map(LinExpr::var)
+            }) {
+                st.path_conds.push(Formula::eq(record.value, value));
             }
         }
     }

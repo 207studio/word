@@ -109,6 +109,8 @@ struct State {
     vars: Vec<(Rc<str>, Rc<Val>)>,
     freed: Rc<Freed>,
     released: Rc<Origins>,
+    pending: Rc<Origins>,
+    live_allocs: usize,
     escaped: Rc<Origins>,
     cells: Rc<BTreeMap<Origin, Paths>>,
 }
@@ -170,6 +172,10 @@ impl State {
         if self.released != other.released {
             Rc::make_mut(&mut self.released).extend(other.released.iter().copied());
         }
+        if self.pending != other.pending {
+            Rc::make_mut(&mut self.pending).extend(other.pending.iter().copied());
+        }
+        self.live_allocs = self.live_allocs.max(other.live_allocs);
         if self.escaped != other.escaped {
             Rc::make_mut(&mut self.escaped).extend(other.escaped.iter().copied());
         }
@@ -310,9 +316,22 @@ fn content(ids: &mut Ids, o: Origin) -> Paths {
     single(if next == o { ids.descendants(o) } else { next })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowKind {
+    UseAfterFree,
+    MemoryLeak,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BorrowDiag {
+    pub kind: BorrowKind,
+    pub span: Span,
+    pub message: String,
+}
+
 #[derive(Clone, Default)]
 pub struct BorrowReport {
-    pub diags: Vec<(Span, String)>,
+    pub diags: Vec<BorrowDiag>,
     pub untracked: HashSet<Span>,
     pub exhausted: Option<Exhausted>,
 }
@@ -381,7 +400,9 @@ struct Flow<'t, 'a> {
     crate_name: String,
     unit: Option<Type>,
     asked: RefCell<BTreeSet<String>>,
-    params: usize,
+    signature: &'t FnDecl,
+    check_leaks: bool,
+    allocations: BTreeMap<usize, (Span, bool)>,
     projection: bool,
     ids: Ids,
     loops: Vec<Loop>,
@@ -596,8 +617,16 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn diag(&mut self, span: Span, message: String) {
+        self.report_diag(BorrowKind::UseAfterFree, span, message);
+    }
+
+    fn report_diag(&mut self, kind: BorrowKind, span: Span, message: String) {
         if self.seen.insert((span, message.clone())) {
-            self.report.diags.push((span, message));
+            self.report.diags.push(BorrowDiag {
+                kind,
+                span,
+                message,
+            });
         }
     }
 
@@ -1138,6 +1167,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             self.st.cells = Rc::new(cells);
         }
         old(&mut self.st.released);
+        old(&mut self.st.pending);
         old(&mut self.st.escaped);
         if self.st.freed.keys().any(stale) {
             let mut freed = Freed::new();
@@ -1172,9 +1202,22 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn release(&mut self, origins: &Origins, span: Span) {
+        self.discharge(origins);
         self.check_escaped(origins, span);
         if origins.iter().any(|o| !self.st.released.contains(o)) {
             Rc::make_mut(&mut self.st.released).extend(origins.iter().copied());
+        }
+    }
+
+    fn discharge<'b>(&mut self, origins: impl IntoIterator<Item = &'b Origin>) {
+        if !self.st.pending.is_empty() {
+            let before = self.st.pending.len();
+            for o in origins {
+                Rc::make_mut(&mut self.st.pending).remove(o);
+            }
+            if self.st.pending.len() < before {
+                self.st.live_allocs = self.st.live_allocs.saturating_sub(1);
+            }
         }
     }
 
@@ -1192,6 +1235,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             return;
         }
         self.check_escaped(&set, span);
+        self.discharge(&set);
         let bits = if sweep == 0 { KILLED } else { sweep };
         for &o in &set {
             let Some((i, path)) = self.ids.entry(o) else {
@@ -1527,9 +1571,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                         cells = self.import_cells(unit, &[receiver], span, site, &releases);
                     }
                     let at = |i: usize| (i == 0).then(|| (v, rel.to_string()));
+                    let pending = self.st.pending.len();
+                    let live = self.st.live_allocs;
                     self.apply_kills(unit, &[], &at, span, &|_| {
                         format!("double free: dropping {what} frees a buffer that was (or may have been) freed already")
                     });
+                    self.st.live_allocs = live.saturating_sub(pending - self.st.pending.len());
                     self.apply_cells(cells);
                 }
             }
@@ -1635,14 +1682,19 @@ impl<'t, 'a> Flow<'t, 'a> {
         if !self.cx.track {
             return Val::default();
         }
-        if base.is_some_and(|b| self.varying(b).is_some()) {
+        let origins = ptr.scalar();
+        let local = origins.len() == 1
+            && origins
+                .keys()
+                .all(|o| !o.1 && self.st.pending.contains(o) && self.st.cells.contains_key(o));
+        if !local && base.is_some_and(|b| self.varying(b).is_some()) {
             return Val {
                 prov: single(self.fresh(span, u32::MAX, 0)),
                 ..Val::default()
             };
         }
         let (key, sweep) = offset.map_or((ANY_INDEX.to_string(), 0), |o| self.index(o));
-        let mut prov = self.read_cells(ptr.scalar(), &key, sweep);
+        let mut prov = self.read_cells(origins, &key, sweep);
         Self::swept(&mut prov, sweep);
         Val {
             prov,
@@ -1695,10 +1747,14 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn statements(&mut self, stmts: &[Stmt]) -> bool {
+        self.statements_before(stmts, None)
+    }
+
+    fn statements_before(&mut self, stmts: &[Stmt], next: Option<&Stmt>) -> bool {
         stmts
             .iter()
             .enumerate()
-            .any(|(i, s)| self.stmt(s, stmts.get(i + 1)))
+            .any(|(i, s)| self.stmt(s, stmts.get(i + 1).or(next)))
     }
 
     fn block(&mut self, stmts: &[Stmt], end: Span) -> bool {
@@ -1708,6 +1764,9 @@ impl<'t, 'a> Flow<'t, 'a> {
             self.drop_from(depth, stmts.last().map_or(end, |s| s.span));
         }
         self.st.vars.truncate(depth);
+        if !diverged && self.check_leaks {
+            self.check_allocations(None, stmts.last().map_or(Span::new(0, 0), |s| s.span));
+        }
         diverged
     }
 }
@@ -1742,7 +1801,9 @@ fn analyze_with(
         crate_name: f.crate_name.clone(),
         unit: f.params.first().filter(|_| unit).map(|p| p.ty.clone()),
         asked: RefCell::default(),
-        params: f.params.len(),
+        signature: f,
+        check_leaks: !f.effects.iter().any(|e| e == "raw_mem"),
+        allocations: BTreeMap::new(),
         projection: f.ret_ownership != Ownership::Copy,
         ids: Ids::new(),
         loops: Vec::new(),

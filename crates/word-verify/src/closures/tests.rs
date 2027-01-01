@@ -749,3 +749,50 @@ fn closures_can_read_the_surviving_conditional_owner() {
     assert_eq!(callers, 6);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn parameterized_mutable_capture() {
+    crate::tests_wave314::passes(
+        "fn f()->i64 ens ret==2 {let n=0;let step=|v:i64| {n=n +% v;};step(1);step(1);ret n;}",
+    );
+}
+
+#[test]
+fn returned_mutable_capture() {
+    crate::tests_wave314::passes("fn main()->i64 {let n=0;let inc=|d:i64{0..=10}| {n=n +% d;ret n;};let a=inc(3);assert(a==3);assert(n==3);ret 0;}");
+}
+
+#[test]
+fn fixed_array_mutable_capture() {
+    crate::tests_wave314::passes("fn f()->i64 ens ret==7 {let a=[0,0];let set=|v:i64| {a[0]=v;};set(7);assert(a[1]==0);ret a[0];}");
+}
+
+#[test]
+fn capture_update_guards_and_wraparound() {
+    let src = "fn f(b:bool)->i64 ens ret==1 {let n=0;let step=|v:i64| {n=n +% v;};step(1);ret n;}";
+    for call in [
+        "if b {step(1);}",
+        "let i=0;while i<2 inv 0<=i && i<=2 dec 2-i {step(1);i=i+1;}",
+        "step(2);",
+    ] {
+        check_capture(&src.replace("step(1);", call), Some("E_POSTCOND_FAIL"));
+    }
+    let overflow = src.replace("let n=0", "let n=9223372036854775807");
+    check_capture(
+        &overflow.replace("ret==1", "ret>0"),
+        Some("E_POSTCOND_FAIL"),
+    );
+    check_capture(&overflow.replace("ret==1", "ret<0"), None);
+    check_capture(
+        &src.replace("n=n +% v;", "if v>1 {n=n +% v;}"),
+        Some("E_POSTCOND_FAIL"),
+    );
+}
+
+#[test]
+fn indexed_capture_preserves_other_cells() {
+    let src="fn f()->i64 ens ret==9 {let a=[1,2,3];let put=|i:i64{0..=2},v:i64| {a[i]=v;};put(1,9);assert(a[0]==1 && a[2]==3);ret a[1];}";
+    check_capture(src, None);
+    check_capture(&src.replace("ret==9", "ret==2"), Some("E_POSTCOND_FAIL"));
+    check_capture(&src.replace("a[0]==1", "a[0]==9"), Some("E_ASSERT_FAIL"));
+}

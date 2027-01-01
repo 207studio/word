@@ -37,7 +37,7 @@ fn count(json: &str, key: &str) -> usize {
 }
 
 #[test]
-fn seed_binds_tokens_and_manifest_bytes() {
+fn seed_binds_source_and_manifest_tokens() {
     let dir = Scratch::new();
     let lib = "kit/crates/std-base/lib.word";
     let manifest = "kit/crates/std-base/Word.toml";
@@ -81,7 +81,19 @@ fn seed_binds_tokens_and_manifest_bytes() {
         count(&warm, "functions"),
         "{warm}"
     );
-    write(&dir, manifest, &format!("{package}\n"));
+    write(&dir, manifest, &format!("{package}\n# comment only\n"));
+    let unchanged = verify(0, false);
+    assert_eq!(count(&unchanged, "fresh_queries"), 0, "{unchanged}");
+    assert_eq!(
+        count(&unchanged, "cache_hits"),
+        count(&unchanged, "functions"),
+        "{unchanged}"
+    );
+    write(
+        &dir,
+        manifest,
+        &format!("{package}allowed_effects = [\"mem\"]\n"),
+    );
     verify(0, true);
     write(&dir, manifest, package);
     write(&dir, lib, &source.replace("ret 7;", "ret 8;"));

@@ -184,8 +184,9 @@ impl SurfaceResolver {
                 } else {
                     self.resolve_expr(value, expected, ret_ty, env, bounds, crate_name)?;
                 }
-                let resolved_ty = if *ty == Type::Infer {
-                    self.infer_expr_ty(value, env)
+                let resolved_ty = if self.needs_binding_inference(ty) {
+                    self.infer_subject_ty(value, env)
+                        .or_else(|| expected.cloned())
                 } else {
                     Some(ty.clone())
                 };

@@ -17,6 +17,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use word_ast::Applicability;
 
 const DEFAULT_BUDGET_MS: u64 = 12_000;
 const EXTENDED_BUDGET_MS: u64 = 120_000;
@@ -219,6 +220,34 @@ fn review_text(
     lock: Option<&Path>,
     previous: Option<&str>,
 ) -> io::Result<Review> {
+    let mut review = review_source(opts, snapshot, text, lock, previous)?;
+    for problem in &mut review.problems {
+        if plan::effect_code(&problem.code)
+            && !problem.edits.is_empty()
+            && problem
+                .edits
+                .iter()
+                .all(|edit| plan::effect(edit).is_none())
+        {
+            for edit in &mut problem.edits {
+                edit.applicability = Applicability::Suggested;
+            }
+            problem.json = problem.json.replace(
+                r#""applicability":"certain""#,
+                r#""applicability":"suggested""#,
+            );
+        }
+    }
+    Ok(review)
+}
+
+fn review_source(
+    opts: &Options,
+    snapshot: &Snapshot,
+    text: &str,
+    lock: Option<&Path>,
+    previous: Option<&str>,
+) -> io::Result<Review> {
     let req = &opts.req;
     let allow_safe_effects = match lock {
         Some(_) => opts.flags.allow_safe_effects,
@@ -320,7 +349,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     let mut current = &original;
     let mut verified = None;
     let mut next;
-    'round: for round in 0..plan::LIMIT {
+    'round: for _ in 0..plan::LIMIT {
         if progress.send(current.summary()).is_err() {
             break;
         }
@@ -361,9 +390,7 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             needs_format |=
                 repaired_syntax && (review.exit == 0 || repair != plan::Repair::ReturnKeyword);
             steps.extend(changes);
-            let partial = !propagating
-                && current.has_certain_edits()
-                && (round == 0 || review.parsed() && review.proof_only);
+            let partial = !propagating && current.has_certain_edits();
             if repaired_syntax && lock.is_none() {
                 if review.exit == 0 {
                     verified = Some((candidate, review, steps.len()));
@@ -429,7 +456,23 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             edits,
         });
     }
-    Ok(Plan::unchanged("unresolved", original))
+    let mut edits: Vec<_> = original
+        .problems
+        .iter()
+        .filter(|p| plan::effect_code(&p.code) && snapshot.matches(&p.file))
+        .flat_map(|p| &p.edits)
+        .filter(|e| e.applicability == Applicability::Suggested)
+        .map(|e| word_ast::EditCandidate {
+            file: req.file.to_owned(),
+            ..e.clone()
+        })
+        .collect();
+    edits.sort_by_key(|e| e.start_byte);
+    edits.dedup();
+    Ok(Plan {
+        edits,
+        ..Plan::unchanged("unresolved", original)
+    })
 }
 
 #[cfg(test)]

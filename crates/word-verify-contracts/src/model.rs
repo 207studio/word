@@ -470,7 +470,7 @@ impl<'a> Contracts<'_, 'a> {
             .filter(|s| !s.invariants.is_empty())
     }
 
-    pub fn invariant_item_errors(&self, linear: impl Fn(&StructDecl) -> bool) -> Vec<ItemIssue> {
+    pub fn invariant_item_errors(&self, supported: impl Fn(&StructDecl) -> bool) -> Vec<ItemIssue> {
         let mut errs = Vec::new();
         for s in &self.index.program.structs {
             if !s.type_params.is_empty() {
@@ -539,14 +539,14 @@ impl<'a> Contracts<'_, 'a> {
                 for inv in &s.invariants {
                     self.check_struct_expr_opaque_privacy(s, inv, &mut errs);
                 }
-                if !linear(s) {
+                if !supported(s) {
                     errs.push((
                         "E_CONTRACT_UNDECIDABLE",
                         s.name.clone(),
                         s.crate_name.clone(),
                         s.span,
                         format!(
-                            "invariants of `{}` must be linear over its integer and boolean fields",
+                            "invariants of `{}` must be consistent, defined predicates over supported fields and collection models",
                             s.name
                         ),
                     ));

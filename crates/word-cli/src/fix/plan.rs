@@ -1151,7 +1151,7 @@ pub(crate) fn missing_effect_edit(
     }
     let contract = d.violated_contract.as_deref()?;
     let effect = contract.strip_prefix("eff { ")?.strip_suffix(" }")?;
-    if !safe_effect(effect) {
+    if !safe_effect(effect) && !matches!(effect, "fs" | "os" | "net") {
         return None;
     }
     let f = program.functions.iter().find(|f| {

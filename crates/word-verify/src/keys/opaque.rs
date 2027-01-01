@@ -258,7 +258,7 @@ impl Frozen<'_> {
         f: &FnDecl,
         element: &str,
         specs: &BTreeSet<String>,
-    ) -> Option<String> {
+    ) -> Option<(String, bool)> {
         if !word_ast::is_static_instance_name(&f.name) || f.crate_name.is_empty() {
             return None;
         }
@@ -276,6 +276,11 @@ impl Frozen<'_> {
         let effects = self.mem_effects(decl)?;
         let required = self.mem_effects(f)?;
         let summary = hir.summaries.by_key.get(key)?;
+        let parameter = if element == "f64" {
+            Type::F64
+        } else {
+            Type::Struct(element.into())
+        };
         if callbacks.next().is_some()
             || callback.is_proof()
             || specs.contains(name)
@@ -284,7 +289,7 @@ impl Frozen<'_> {
             || callback.params.len() != 2
             || callback.params.iter().any(|p| {
                 p.ownership != Ownership::View
-                    || p.ty.to_ast(&hir.defs) != Type::Struct(element.into())
+                    || p.ty.to_ast(&hir.defs) != parameter
                     || p.refinement.is_some()
             })
             || !callback.requires.is_empty()
@@ -310,10 +315,18 @@ impl Frozen<'_> {
                 return None;
             }
         }
-        Some(key.clone())
+        let local = summary.derefs_params.is_empty()
+            && summary.derefs_param_fields.is_empty()
+            && self.placed.placements[key] == Default::default()
+            && self.erased_callback(f, hir.fn_by_name(&f.crate_name, &f.name)?, callback, specs);
+        Some((key.clone(), local))
     }
 
-    fn comparator_inputs(&self, callbacks: &BTreeSet<String>) -> Frozen<'_> {
+    fn comparator_inputs(
+        &self,
+        callbacks: &BTreeSet<String>,
+        local: &BTreeSet<String>,
+    ) -> Frozen<'_> {
         let mut inputs =
             crate::Verifier::new_with_hir(self.program, &self.view.program, &self.target)
                 .with_options(&self.options)
@@ -329,6 +342,10 @@ impl Frozen<'_> {
             summary.derefs_params.clear();
             summary.derefs_param_fields.clear();
             summary.direct_effects.remove("raw_mem");
+            if local.contains(key) {
+                summary.direct_effects.clear();
+                summary.transitive_effects.clear();
+            }
         }
         inputs
     }
@@ -404,6 +421,7 @@ impl Frozen<'_> {
     pub(super) fn members(&self, units: Vec<UnitId>, reads: &mut ProofReads) -> Vec<Member<'_>> {
         let mut pending = BTreeMap::<_, Vec<_>>::new();
         let mut callbacks = BTreeSet::new();
+        let mut local = BTreeSet::new();
         for (i, unit) in units.into_iter().enumerate() {
             let f = unit.declaration(self);
             let name = match unit {
@@ -411,14 +429,31 @@ impl Frozen<'_> {
                 _ => None,
             };
             let callback = name.and_then(|n| self.borrowed_comparator(f, n, &reads.spec_calls));
-            callbacks.extend(callback);
+            if let Some((key, local_only)) = callback {
+                if local_only {
+                    local.insert(key.clone());
+                }
+                callbacks.insert(key);
+            }
             pending.entry(name).or_default().push((i, unit));
         }
-        let inputs = (!callbacks.is_empty()).then(|| self.comparator_inputs(&callbacks));
+        let inputs = (!callbacks.is_empty()).then(|| self.comparator_inputs(&callbacks, &local));
         let mut members = Vec::new();
         let mut scalar_hir = None;
         for (name, batch) in pending {
-            let program = name.map(|name| self.borrowed_inputs(name));
+            let program = name.map(|name| {
+                let mut program = self.borrowed_inputs(name);
+                if !local.is_empty() {
+                    for f in &mut program.functions {
+                        if word_ast::is_closure_body_name(&f.name)
+                            && local.contains(&fn_canonical_key(f))
+                        {
+                            f.effects.clear();
+                        }
+                    }
+                }
+                program
+            });
             let (hir, scalar) = if let Some(n @ ("i64" | "f64")) = name {
                 let projected = scalar_hir.get_or_insert_with(|| (*self.view.program).clone());
                 let id = projected.defs.insert(

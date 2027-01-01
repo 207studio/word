@@ -10,7 +10,7 @@ wordc fix <file> --format=agent [--spec-lock=<base.word>] [--budget-ms=N] [--no-
 wordc test <file> [--solver=z3] [--runtime-checks] [--no-cache]
 wordc run <file> [-- args...]  |  wordc run --interp <file>
 wordc build <file> --linker=system [--link-lib=<lib>] [--link-search=<dir>]
-wordc ws verify <dir> --format=agent
+wordc ws verify <dir> --format=agent [--spec-lock=<base_dir> [--lock-tests]]
 wordc ws build <dir> --crate=<name> [--linker=none]
 wordc ws audit <dir> --format=agent
 ```
@@ -25,7 +25,7 @@ Save the baseline. Keep the target and imports fixed. A `--target` that differs 
 - `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97. It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-On `verify --spec-lock=<base.word>`, `--lock-tests` protects baseline `fn test_*` bodies against edits or removal.
+With `--spec-lock`, both `verify --lock-tests` and `ws verify --lock-tests` protect baseline `fn test_*` bodies against edits or removal.
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
 Empty `.word` files emit `W_EMPTY_INPUT`. `--deny-warnings` rejects it along with `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
@@ -51,7 +51,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`). For guarded floats in `[lo, hi]`, `as` propagates `[lo.trunc(), hi.trunc()]` to the integer result.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
-- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Enum constructors use `Reading::Value(7)`.
+- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Nonlinear struct invariants can use `inv data.len == rows * cols`. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality. Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
 - Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
@@ -117,7 +117,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 
 Omit `eff` for pure functions. Declare only the checked effects you need, including callees and drops.
 `eff { mem, io, fs, net, os, sync, thread }` covers allocation, console, files, networking,
-OS services, synchronization and threads. These permissions alone add no trust assumptions.
+OS services, synchronization and threads. These permissions alone add no trust assumptions. Without `raw_mem`, free or transfer each `mem.alloc` on every path to avoid `E_MEMORY_LEAK`.
 
 Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).

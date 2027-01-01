@@ -2040,3 +2040,67 @@ fn sort_opaque_rechecks_callback_invariant_drop_and_clone() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn straight_line_string_pushes() {
+    let src = format!(
+        r#"fn driver() eff {{mem}} {{
+        let s = vec_new::<String>();
+        {}
+        assert(s.len == 16);
+        for x in s {{ let _ = x.len(); }}
+    }}"#,
+        r#"s.push(match true { _ => { let t = string_new(); t.push_str("a"); t } });"#.repeat(16)
+    );
+    let (p, policy) = sort_program("client", &src);
+    let mut v = Verifier::new(&p).with_cap_policy(policy);
+    v.prepare();
+    let mut cx = crate::UnitCx::new(&v.frozen);
+    let i = p.functions.iter().position(|f| f.name == "driver").unwrap();
+    cx.verify_fn(super::UnitId::Function(i));
+    assert!(cx.diagnostics.is_empty(), "{:?}", cx.diagnostics);
+    assert!(cx.fresh_queries.get() < 100, "{}", cx.fresh_queries.get());
+}
+
+#[test]
+fn sort_allocating_comparators_reuse_seed() {
+    check_seeded_sort_helpers("root", &[
+        ("Row", "{ let t = string_new(); ret t.cmp(b.name); }"),
+        ("String", "{ let t = string_new(); ret t.cmp(b); }"),
+        ("f64", "{ let t = string_new(); let _ = t.len(); ret Ordering::Less; }"),
+        ("Row", "{ let t = string_new(); let _ = t.len(); if a.key < b.key { ret Ordering::Less; } ret Ordering::Greater; }"),
+        ("String", "{ let t = string_new(); if a.len() < b.len() { ret Ordering::Less; } ret t.cmp(b); }"),
+        ("f64", "{ let t = string_new(); let _ = t.len(); if a < b { ret Ordering::Less; } ret Ordering::Greater; }"),
+    ]);
+}
+
+#[test]
+fn allocating_comparators_keep_effect_and_body_checks() {
+    let src = "fn driver(inout xs:Vec<f64>) eff {mem} {
+        xs.sort_by(|a,b| {
+            let t = string_new();
+            assert(t.len() == 1);
+            if a < b { ret Ordering::Less; }
+            ret Ordering::Greater;
+        });
+    }";
+    let (p, policy) = sort_program("root", src);
+    let mut v = Verifier::new(&p).with_cap_policy(policy);
+    v.prepare();
+    let mut cx = crate::UnitCx::new(&v.frozen);
+    let i = p
+        .functions
+        .iter()
+        .position(|f| f.crate_name == "root" && word_ast::is_closure_body_name(&f.name))
+        .unwrap();
+    cx.verify_fn(super::UnitId::Function(i));
+    assert!(
+        cx.diagnostics.iter().any(|d| d.code == "E_ASSERT_FAIL"),
+        "{:?}",
+        cx.diagnostics
+    );
+    for bad in ["io.println(1);", "mem.free(0, 8);"] {
+        let err = try_sort_program("root", &src.replace("assert(t.len() == 1);", bad)).unwrap_err();
+        assert!(err.contains("E_CLOSURE_EFFECT"), "{err}");
+    }
+}

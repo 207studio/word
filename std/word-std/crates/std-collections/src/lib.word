@@ -2751,6 +2751,26 @@ impl<V> HashMap<String, V> {
     }
 }
 
+fn copy_vector<T: Clone<RawBuf<T>>>(view xs: Vec<T>) -> Vec<T>
+    ens ret.len == xs.len
+    ens ret.items == xs.items
+    eff { mem }
+{
+    let n = vec_len(xs);
+    let out: Vec<T> = vec_with_capacity(n);
+    let i = 0;
+    while i < n
+        inv 0 <= i && i <= n && n == xs.len && out.len == i
+        inv forall j in 0..i => same_value(seq_get(out.items, j), seq_get(xs.items, j))
+        dec n - i
+    {
+        let item: T = copy_element(xs.buf, i);
+        vec_push(out, item);
+        i = i + 1;
+    }
+    ret out;
+}
+
 impl<T: Clone<RawBuf<T>>> Clone<RawBuf<Vec<T>>> for Vec<T> {
     fn value_copy(view self) -> Vec<T> eff { mem } {
         ret self.clone();
@@ -2761,7 +2781,7 @@ impl<T: Clone<RawBuf<T>>> Clone<RawBuf<Vec<T>>> for Vec<T> {
         eff { mem }
     {
         if i < 0 || i >= buf.init { rt.trap(); }
-        ret rawbuf_at(buf, i).clone();
+        ret copy_vector(rawbuf_at(buf, i));
     }
 }
 
@@ -2847,6 +2867,12 @@ fn verify_instances() eff { mem } {
 
     numbers.reserve(4);
     numbers.push(1);
+    let copied_numbers: Vec<i64> = copy_vector(numbers);
+    assert(copied_numbers.items == numbers.items);
+    let number_rows: Vec<Vec<i64>> = vec_new();
+    number_rows.push(copied_numbers);
+    let number_row = number_rows.get(0);
+    assert(same_value(number_row, seq_get(number_rows.items, 0)));
     let groups: HashMap<String, Vec<i64>> = map_new();
     let old_group = groups.insert(string_new(), numbers.clone());
     let group: Option<Vec<i64>> = groups.get_str(slice.from_str(""));
@@ -2898,6 +2924,12 @@ fn verify_instances() eff { mem } {
     let equal: bool = text.eq(other);
     let same_bytes: bool = text.eq_bytes(other.as_slice());
     words.push(text);
+    let copied_words: Vec<String> = copy_vector(words);
+    assert(copied_words.items == words.items);
+    let word_rows: Vec<Vec<String>> = vec_new();
+    word_rows.push(copied_words);
+    let word_row = word_rows.get(0);
+    assert(same_value(word_row, seq_get(word_rows.items, 0)));
     let has_word: bool = words.contains(other);
     words.sort();
     if words.len() > 0 {

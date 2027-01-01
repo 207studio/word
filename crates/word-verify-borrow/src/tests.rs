@@ -191,7 +191,7 @@ fn only_a_backedge_exposes_freed_memory_to_the_next_iteration() {
     assert!(
         errors
             .iter()
-            .any(|(span, message)| span.line == 2 && message.contains("use-after-free")),
+            .any(|d| d.span.line == 2 && d.message.contains("use-after-free")),
         "{errors:?}"
     );
 }
@@ -244,10 +244,12 @@ fn realloc_invalidates_only_the_old_pointer_across_calls() {
     assert!(placed.reports["good"].diags.is_empty());
     assert_eq!(
         placed.reports["bad"].diags,
-        [(
-            Span::new(2, 1),
-            "use-after-free: `p` points into a buffer that was (or may have been) freed".into()
-        )]
+        [BorrowDiag {
+            kind: BorrowKind::UseAfterFree,
+            span: Span::new(2, 1),
+            message: "use-after-free: `p` points into a buffer that was (or may have been) freed"
+                .into()
+        }]
     );
 }
 
@@ -346,7 +348,7 @@ fn inout_replacement_reaches_the_owner_before_its_next_use() {
     assert!(
         errors
             .iter()
-            .any(|(span, message)| span.line == 6 && message.contains("use-after-free")),
+            .any(|d| d.span.line == 6 && d.message.contains("use-after-free")),
         "{errors:?}"
     );
 }
@@ -617,7 +619,7 @@ fn slice_writes_follow_branch_results_and_survive_rebinding_the_source() {
             assert!(
                 errors
                     .iter()
-                    .any(|(at, msg)| at.line == 6 && msg.contains("use-after-free")),
+                    .any(|d| d.span.line == 6 && d.message.contains("use-after-free")),
                 "{use_match} {forward} {name} {errors:?}"
             );
         }
@@ -912,7 +914,7 @@ fn raw_results_keep_only_releases_that_can_hit_the_returned_origin() {
         let placed = check(then_body, else_body, alias);
         let diags = &placed.reports["caller"].diags;
         assert_eq!(
-            diags.iter().any(|(_, d)| d.contains("use-after-free")),
+            diags.iter().any(|d| d.message.contains("use-after-free")),
             dead,
             "{diags:?} {:?}",
             placed.placements["pick_raw"]
@@ -1073,6 +1075,13 @@ fn copy_out(output: Output, pair: bool, alias: bool) -> Placed {
         vec![ptr.clone(), Int(0)],
     ))));
     setup.push(stmt(StmtKind::Expr(call(7, "mem.free", vec![ptr, Int(8)]))));
+    if matches!(output, Output::Cell) {
+        setup.push(stmt(StmtKind::Expr(call(
+            8,
+            "mem.free",
+            vec![var("out"), Int(8)],
+        ))));
+    }
     caller.body.splice(..0, setup);
     place_pickers(&Program {
         functions: vec![callee, caller],
@@ -1092,7 +1101,7 @@ fn check_copy_out(output: Output) {
                     assert!(
                         diags
                             .iter()
-                            .any(|(at, msg)| at.line == line && msg.contains(error)),
+                            .any(|d| d.span.line == line && d.message.contains(error)),
                         "{output:?} pair={pair} missing {error}: {diags:?} {:?}",
                         placed.placements["copy_out"]
                     );
@@ -1546,6 +1555,16 @@ fn dynamic_release(storage: Storage, action: Action, alias: bool) -> Placed {
             vec![ptr, Int(0)],
         ))));
     }
+    if matches!(action, Action::Store) {
+        setup.push(free(var("dst")));
+    }
+    if matches!(storage, Storage::Heap | Storage::HeapLoop) {
+        setup.push(stmt(StmtKind::Expr(call(
+            8,
+            "mem.free",
+            vec![var("cell"), Int(16)],
+        ))));
+    }
     caller.body.splice(..0, setup);
     program.functions = vec![f, caller];
     place_pickers(&program)
@@ -1571,7 +1590,7 @@ fn check_dynamic(storage: Storage, action: Action) {
             assert!(
                 diags
                     .iter()
-                    .any(|(at, msg)| at.line == line && msg.contains(error)),
+                    .any(|d| d.span.line == line && d.message.contains(error)),
                 "{storage:?} {action:?} alias={alias}: {diags:?} {f:?}"
             );
         } else {
@@ -1684,7 +1703,7 @@ fn wildcard_release_checks_repeated_initializers_and_loop_stores() {
     let placed = dynamic_release(Storage::Loop, Action::FreeBoth, true);
     let diags = &placed.reports["caller"].diags;
     assert!(
-        diags.iter().any(|(_, msg)| msg.contains("same allocation")),
+        diags.iter().any(|d| d.message.contains("same allocation")),
         "{diags:?}"
     );
 }
@@ -1765,6 +1784,410 @@ mod indexed_outputs {
         call(7, "mem.load_i64", vec![ptr, Int(0)])
     }
 
+    #[test]
+    fn nested_return_arms_preserve_each_owner_until_the_caller_drops_it() {
+        let ty = Type::Struct("Buf".into());
+        for count in [3, 4, 8] {
+            for lowered in [false, true] {
+                let leaf = |i| stmt(StmtKind::Expr(expr(var(&format!("a{i}")))));
+                let mut body = vec![leaf(count - 1)];
+                for i in (0..count - 1).rev() {
+                    let cond = expr(var(&format!("c{i}")));
+                    if lowered {
+                        let arm = |pattern, body| MatchArm {
+                            pattern,
+                            body,
+                            origin: Default::default(),
+                            binding: None,
+                            inout: false,
+                        };
+                        let name = format!("r{i}");
+                        body = vec![
+                            stmt(StmtKind::LetMatch {
+                                name: name.clone(),
+                                ownership: Ownership::Copy,
+                                ty: Type::Infer,
+                                refinement: None,
+                                scrutinee: cond,
+                                arms: vec![
+                                    arm(Some(expr(ExprKind::Bool(true))), vec![leaf(i)]),
+                                    arm(None, body),
+                                ],
+                            }),
+                            stmt(StmtKind::Expr(expr(var(&name)))),
+                        ];
+                    } else {
+                        body = vec![stmt(StmtKind::Expr(expr(ExprKind::IfExpr {
+                            cond: Box::new(cond),
+                            then_body: vec![leaf(i)],
+                            else_body: body,
+                        })))];
+                    }
+                }
+                let Some(Stmt {
+                    kind: StmtKind::Expr(tail),
+                    ..
+                }) = body.pop()
+                else {
+                    unreachable!()
+                };
+                let mut pick = function("pick", None, tail);
+                pick.ret_ty = ty.clone();
+                pick.body.splice(..0, body);
+                pick.params.clear();
+                let mut caller = function("caller", None, expr(Int(0)));
+                caller.params.clear();
+                let mut args = Vec::new();
+                for i in 0..count {
+                    let name = format!("a{i}");
+                    pick.params.push(Param {
+                        ownership: Ownership::Own,
+                        ..param(&name, ty.clone())
+                    });
+                    caller.params.push(param(&name, Type::I64));
+                    args.push(buf_value(expr(var(&name))));
+                }
+                for i in 0..count - 1 {
+                    pick.params.push(param(&format!("c{i}"), Type::Bool));
+                    args.push(ExprKind::Bool(false));
+                }
+                caller.body.insert(0, bind("result", call(5, "pick", args)));
+                let placed = place_buf_owners(pick.clone(), caller.clone());
+                let summary = &placed.placements["pick"];
+                assert_eq!(summary.kills.len(), count);
+                assert_eq!(summary.rets[".ptr"].len(), count);
+                assert!(summary.rets[".ptr"].values().all(|dead| !dead));
+                assert!(placed.reports.values().all(|r| r.diags.is_empty()));
+                pick.body
+                    .insert(0, stmt(StmtKind::Expr(free_buf(expr(var("a1"))))));
+                let bad = place_buf_owners(pick, caller);
+                assert!(!bad.reports["caller"].diags.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn local_allocations_must_be_released_or_owned_on_every_path() {
+        let alloc = || bind("q", call(1, "mem.alloc", vec![Int(8)]));
+        let branch = |other| {
+            stmt(StmtKind::If {
+                cond: expr(var("c")),
+                then_body: vec![free(var("q"))],
+                else_body: other,
+            })
+        };
+        let check = |body, ret| {
+            let mut f = function("f", None, expr(ret));
+            f.effects = vec!["mem".into()];
+            f.params.push(param("c", Type::Bool));
+            f.body.splice(..0, body);
+            let placed = place_pickers(&Program {
+                functions: vec![f],
+                ..Program::default()
+            });
+            placed.reports["f"]
+                .diags
+                .iter()
+                .any(|d| d.kind == BorrowKind::MemoryLeak)
+        };
+        assert!(check(vec![alloc()], Int(0)));
+        assert!(check(vec![alloc(), branch(vec![])], Int(0)));
+        assert!(!check(vec![alloc(), branch(vec![free(var("q"))])], Int(0)));
+        assert!(check(vec![alloc()], var("q")));
+        assert!(check(
+            vec![
+                alloc(),
+                stmt(StmtKind::Assign {
+                    name: "q".into(),
+                    value: call(2, "mem.alloc", vec![Int(8)]),
+                }),
+                free(var("q"))
+            ],
+            Int(0)
+        ));
+        assert!(check(
+            vec![bind("q", call(2, "mem.try_alloc", vec![Int(8)]))],
+            Int(0)
+        ));
+        assert!(!check(
+            vec![
+                bind("q", call(2, "mem.try_alloc", vec![Int(8)])),
+                stmt(StmtKind::If {
+                    cond: expr(ExprKind::BinOp(
+                        BinOp::Ne,
+                        Box::new(expr(var("q"))),
+                        Box::new(expr(Int(0))),
+                    )),
+                    then_body: vec![free(var("q"))],
+                    else_body: vec![],
+                }),
+            ],
+            Int(0)
+        ));
+        let grow = || bind("r", call(2, "mem.realloc", vec![var("q"), Int(8), Int(8)]));
+        assert!(check(vec![alloc(), grow()], Int(0)));
+        assert!(!check(vec![alloc(), grow(), free(var("r"))], Int(0)));
+        assert!(check(vec![alloc(), store_at("p", 0, var("q"))], Int(0)));
+    }
+
+    fn check_allocation_exit(mut program: Program, mut f: FnDecl, leaks: &[usize]) {
+        f.effects = vec!["mem".into()];
+        let name = f.name.clone();
+        program.functions.push(f);
+        let placed = place_pickers(&program);
+        let report = &placed.reports[&name];
+        assert!(report.exhausted.is_none());
+        let mut lines = Vec::new();
+        for diag in &report.diags {
+            assert_eq!(diag.kind, BorrowKind::MemoryLeak, "{diag:?}");
+            lines.push(diag.span.line);
+        }
+        lines.sort_unstable();
+        assert_eq!(lines, leaks, "{name}: {:?}", report.diags);
+    }
+
+    #[test]
+    fn scalar_copies_do_not_preserve_reassigned_allocations() {
+        let initial = || bind("p", call(2, "mem.alloc", vec![Int(64)]));
+        let replace = || {
+            stmt(StmtKind::Assign {
+                name: "p".into(),
+                value: call(4, "mem.alloc", vec![Int(64)]),
+            })
+        };
+        let copied = || vec![bind("tmp", expr(var("p"))), replace()];
+        let branch = |then_body| {
+            stmt(StmtKind::If {
+                cond: expr(var("c")),
+                then_body,
+                else_body: vec![],
+            })
+        };
+        let arm = |pattern, body| MatchArm {
+            origin: ArmOrigin::Written,
+            pattern,
+            binding: None,
+            inout: false,
+            body,
+        };
+        let matched = stmt(StmtKind::Match {
+            scrutinee: expr(var("k")),
+            arms: vec![arm(Some(expr(Int(1))), copied()), arm(None, vec![])],
+        });
+        for (input, mut body) in [
+            (param("c", Type::Bool), vec![initial(), branch(copied())]),
+            (
+                param("c", Type::Bool),
+                vec![
+                    initial(),
+                    bind("alias", expr(var("p"))),
+                    branch(vec![replace()]),
+                ],
+            ),
+            (param("k", Type::I64), vec![initial(), matched]),
+        ] {
+            let mut f = function("f", None, expr(Int(0)));
+            f.params = vec![input];
+            body.push(stmt(StmtKind::Expr(call(
+                5,
+                "mem.free",
+                vec![var("p"), Int(64)],
+            ))));
+            f.body.splice(..0, body);
+            check_allocation_exit(Program::default(), f, &[2]);
+        }
+    }
+
+    #[test]
+    fn a_scalar_copy_cannot_outlive_the_block_owner() {
+        let mut f = function("f", None, expr(Int(0)));
+        f.params.push(param("c", Type::Bool));
+        let branch = stmt(StmtKind::If {
+            cond: expr(var("c")),
+            then_body: vec![
+                bind("q", call(2, "mem.alloc", vec![Int(8)])),
+                stmt(StmtKind::Assign {
+                    name: "p".into(),
+                    value: expr(var("q")),
+                }),
+            ],
+            else_body: vec![],
+        });
+        f.body.splice(..0, [branch, free(var("p"))]);
+        check_allocation_exit(Program::default(), f, &[2]);
+    }
+
+    #[test]
+    fn one_free_releases_only_one_allocation_per_path() {
+        let alloc = |line| call(line, "mem.alloc", vec![Int(64)]);
+        let choose = |a, b| {
+            bind(
+                "p",
+                expr(ExprKind::IfExpr {
+                    cond: Box::new(expr(var("c"))),
+                    then_body: vec![stmt(StmtKind::Expr(a))],
+                    else_body: vec![stmt(StmtKind::Expr(b))],
+                }),
+            )
+        };
+        let check = |mut body: Vec<Stmt>, leaks: &[usize]| {
+            let mut f = function("f", None, expr(Int(0)));
+            f.params = vec![param("c", Type::Bool)];
+            body.push(stmt(StmtKind::Expr(call(
+                5,
+                "mem.free",
+                vec![var("p"), Int(64)],
+            ))));
+            f.body.splice(..0, body);
+            check_allocation_exit(Program::default(), f, leaks);
+        };
+        check(vec![choose(alloc(2), alloc(3))], &[]);
+        check(
+            vec![
+                bind("a", alloc(2)),
+                bind("b", alloc(3)),
+                choose(expr(var("a")), expr(var("b"))),
+            ],
+            &[1],
+        );
+    }
+
+    #[test]
+    fn closure_cannot_return_a_raw_allocation() {
+        let mut f = function(
+            "__closure_0123456789abcdef",
+            None,
+            call(2, "mem.alloc", vec![Int(64)]),
+        );
+        f.params.clear();
+        check_allocation_exit(Program::default(), f, &[2]);
+    }
+
+    #[test]
+    fn helper_cannot_return_a_raw_allocation() {
+        for allocator in ["mem.alloc", "mem.try_alloc"] {
+            let mut f = function("make", None, expr(var("q")));
+            f.params.clear();
+            f.body
+                .insert(0, bind("q", call(2, allocator, vec![Int(64)])));
+            check_allocation_exit(Program::default(), f, &[2]);
+        }
+        let mut f = function(
+            "grow",
+            None,
+            call(3, "mem.realloc", vec![var("q"), Int(8), Int(64)]),
+        );
+        f.body.insert(0, alloc("q"));
+        check_allocation_exit(Program::default(), f, &[3]);
+    }
+
+    #[test]
+    fn raw_inout_and_slice_slots_cannot_own_allocations() {
+        let mut f = function("make_into", None, expr(ExprKind::Unit));
+        f.ret_ty = Type::Unit;
+        f.params[0].ownership = Ownership::Inout;
+        f.body.clear();
+        f.body.push(stmt(StmtKind::Assign {
+            name: "p".into(),
+            value: call(2, "mem.alloc", vec![Int(64)]),
+        }));
+        check_allocation_exit(Program::default(), f.clone(), &[2]);
+        f.params[0].ty = Type::Slice(Box::new(Type::I64));
+        f.body = vec![
+            alloc("q"),
+            stmt(StmtKind::Expr(call(
+                2,
+                "slice.store_i64",
+                vec![var("p"), Int(0), var("q")],
+            ))),
+        ];
+        check_allocation_exit(Program::default(), f, &[1]);
+    }
+
+    #[test]
+    fn plain_and_noop_drop_structs_cannot_own_allocations() {
+        let mut program = buf_program();
+        let mut f = function(
+            "make",
+            None,
+            expr(buf_value(call(2, "mem.alloc", vec![Int(8)]))),
+        );
+        f.ret_ty = declare_struct(&mut program, "Buf", vec![("ptr".into(), Type::I64)]);
+        program.functions[0].body.clear();
+        check_allocation_exit(program.clone(), f.clone(), &[2]);
+        program.drops.clear();
+        program.functions.clear();
+        check_allocation_exit(program, f, &[2]);
+    }
+
+    #[test]
+    fn releasing_drop_covers_return_inout_and_local_owners() {
+        let mut program = buf_program();
+        let ty = declare_struct(&mut program, "Buf", vec![("ptr".into(), Type::I64)]);
+        let owner = || expr(buf_value(call(2, "mem.alloc", vec![Int(8)])));
+        let mut f = function("make", None, owner());
+        f.ret_ty = ty.clone();
+        check_allocation_exit(program.clone(), f, &[]);
+        let mut f = function("replace", None, expr(ExprKind::Unit));
+        f.ret_ty = Type::Unit;
+        f.params[0].ownership = Ownership::Inout;
+        f.params[0].ty = ty;
+        f.body.insert(
+            0,
+            stmt(StmtKind::Assign {
+                name: "p".into(),
+                value: owner(),
+            }),
+        );
+        f.body.insert(1, bind("local", owner()));
+        check_allocation_exit(program, f, &[]);
+    }
+
+    #[test]
+    fn releasing_field_does_not_cover_raw_siblings() {
+        let mut program = buf_program();
+        let buf = declare_struct(&mut program, "Buf", vec![("ptr".into(), Type::I64)]);
+        let pair = declare_struct(
+            &mut program,
+            "Pair",
+            vec![("owned".into(), buf), ("raw".into(), Type::I64)],
+        );
+        let value = record(
+            "Pair",
+            [
+                ("owned", buf_value(call(2, "mem.alloc", vec![Int(8)]))),
+                ("raw", var("q")),
+            ],
+        );
+        let mut f = function("make", None, expr(value));
+        f.ret_ty = pair;
+        f.body.insert(0, alloc("q"));
+        check_allocation_exit(program, f, &[1]);
+    }
+
+    #[test]
+    fn drop_only_transfers_the_paths_it_releases() {
+        let mut program = buf_program();
+        let ty = declare_struct(
+            &mut program,
+            "Buf",
+            vec![("ptr".into(), Type::I64), ("other".into(), Type::I64)],
+        );
+        let value = record("Buf", [("ptr", var("buf")), ("other", var("raw"))]);
+        let mut f = function("make", None, expr(value));
+        f.ret_ty = ty;
+        f.body.splice(
+            ..0,
+            [
+                alloc("buf"),
+                bind("raw", call(2, "mem.alloc", vec![Int(8)])),
+                bind("inner", call(3, "mem.alloc", vec![Int(8)])),
+                store("buf", var("inner")),
+            ],
+        );
+        check_allocation_exit(program, f, &[2, 3]);
+    }
+
     fn check(mut program: Program, inner: FnDecl, setup: Vec<Stmt>, error: Option<(usize, &str)>) {
         let name = inner.name.clone();
         let mut caller = function("caller", None, expr(Int(0)));
@@ -1784,7 +2207,7 @@ mod indexed_outputs {
             assert!(
                 diags
                     .iter()
-                    .any(|(at, msg)| at.line == line && msg.contains(message)),
+                    .any(|d| d.span.line == line && d.message.contains(message)),
                 "{diags:?} {summary:?}"
             );
         } else {
@@ -1806,6 +2229,14 @@ mod indexed_outputs {
 
     fn buffer() -> Stmt {
         bind("buf", call(1, "mem.alloc", vec![Int(32)]))
+    }
+
+    fn free_buffer() -> Stmt {
+        stmt(StmtKind::Expr(call(
+            8,
+            "mem.free",
+            vec![var("buf"), Int(32)],
+        )))
     }
 
     fn transfer(action: Action, victim: bool, offset: i64, alias: bool) {
@@ -1856,6 +2287,10 @@ mod indexed_outputs {
             setup.push(free(var("p")));
         }
         setup.push(stmt(StmtKind::Expr(load(read))));
+        setup.push(free_buffer());
+        if matches!(action, Action::Store) {
+            setup.push(free(var("dst")));
+        }
         check(
             Program::default(),
             f,
@@ -1925,6 +2360,7 @@ mod indexed_outputs {
             [
                 alloc("src"),
                 bind("ptr", load(var("src"))),
+                free(var("src")),
                 alloc("dst"),
                 store_expr(var("dst"), var("idx"), var("ptr")),
             ],
@@ -1984,6 +2420,8 @@ mod indexed_outputs {
                     stmt(StmtKind::Expr(call(5, &f.name, args))),
                     free(var("p")),
                     stmt(StmtKind::Expr(load(load(var(second)).kind))),
+                    free(var("x")),
+                    free(var("y")),
                 ];
                 check(program, f, setup, alias.then_some((7, "use-after-free")));
             }
@@ -2029,7 +2467,7 @@ mod indexed_outputs {
                 report
                     .diags
                     .iter()
-                    .any(|(s, msg)| s.line == 7 && msg.contains("use-after-free")),
+                    .any(|d| d.span.line == 7 && d.message.contains("use-after-free")),
                 "helper={helper} {:?}",
                 report.diags
             );
@@ -2065,6 +2503,7 @@ mod indexed_outputs {
                     alloc("dst"),
                     stmt(StmtKind::Expr(expr(trap))),
                     stmt(StmtKind::Expr(load(read.kind))),
+                    free(var("dst")),
                 ];
                 check(
                     program,
@@ -2096,11 +2535,20 @@ mod indexed_outputs {
                     free(var(if src { "q" } else { "p" })),
                 ],
             );
-            f.body.last_mut().unwrap().kind = StmtKind::Return(call(
-                6,
-                "mem.load_i64",
-                vec![var("buf"), Int(if src { 8 } else { 0 })],
-            ));
+            f.body.pop();
+            f.body.extend([
+                bind(
+                    "result",
+                    call(
+                        6,
+                        "mem.load_i64",
+                        vec![var("buf"), Int(if src { 8 } else { 0 })],
+                    ),
+                ),
+                free(var("empty")),
+                free_buffer(),
+                stmt(StmtKind::Return(expr(var("result")))),
+            ]);
             let setup = vec![stmt(StmtKind::Expr(load(
                 call(5, &f.name, vec![var("p"), var("q")]).kind,
             )))];
@@ -2194,6 +2642,9 @@ mod indexed_outputs {
                 store("last", var("p")),
                 stmt(StmtKind::Expr(call(5, &f.name, vec![var("head")]))),
                 stmt(StmtKind::Expr(load(var(if alias { "p" } else { "q" })))),
+                free(var("head")),
+                free(var("mid")),
+                free(var("last")),
             ];
             check(
                 Program::default(),
@@ -2226,10 +2677,12 @@ mod indexed_outputs {
                             name: "link".into(),
                             value: load(var("outer")),
                         }),
+                        free(var("outer")),
                         stmt(StmtKind::Break),
                     ],
                 }),
                 bind("p", load(var("link"))),
+                free(var("inner")),
                 store("dst", var("p")),
             ],
         );
@@ -2244,7 +2697,12 @@ mod indexed_outputs {
             bind("out", call(5, &f.name, vec![var("dst")])),
             free(var("out")),
         ];
-        check(Program::default(), f.clone(), setup.clone(), None);
+        check(
+            Program::default(),
+            f.clone(),
+            [setup.clone(), vec![free(var("dst"))]].concat(),
+            None,
+        );
         setup.push(free(load(var("dst")).kind));
         check(Program::default(), f, setup, Some((3, "double free")));
     }
@@ -2296,6 +2754,8 @@ mod indexed_outputs {
             stmt(StmtKind::Expr(call(5, &f.name, vec![var("target")]))),
             free(var("p")),
             stmt(StmtKind::Expr(load(load(var(holder)).kind))),
+            free(var("a")),
+            free(var("b")),
         ];
         check(Program::default(), f, setup, error);
     }
@@ -2402,6 +2862,7 @@ mod indexed_outputs {
             free(var("cell")),
             free(var("nested")),
             free(var("holder")),
+            free_buffer(),
         ];
         check(Program::default(), f.clone(), setup.clone(), None);
         for name in ["ret", "cell", "nested", "holder"] {
@@ -2494,6 +2955,7 @@ mod indexed_outputs {
                 free(var("b0")),
                 free(var("b1")),
                 free(var("b2")),
+                free_buffer(),
             ]);
             check(
                 Program::default(),
@@ -2669,6 +3131,11 @@ mod indexed_outputs {
                     }),
                 ],
             }),
+            stmt(StmtKind::Expr(call(
+                3,
+                "mem.free",
+                vec![field("p", "buf"), Int(32)],
+            ))),
         ];
         for alias in [false, true] {
             check_drop(
@@ -2727,7 +3194,13 @@ mod indexed_outputs {
                 }
                 f.body.insert(f.body.len() - 1, write.clone());
                 body.push(free(var(if alias { "p" } else { "q" })));
+
                 body.extend_from_slice(&read);
+                body.push(stmt(StmtKind::Expr(call(
+                    8,
+                    "mem.free",
+                    vec![var("dst"), Int(16)],
+                ))));
                 check(
                     program.clone(),
                     f,
@@ -2836,6 +3309,7 @@ mod indexed_outputs {
                     stmt(StmtKind::Expr(call(5, "inner", vec![var("p"), var("buf")]))),
                     free(var(if alias { "p" } else { "q" })),
                     stmt(StmtKind::Expr(load(read.kind))),
+                    free_buffer(),
                 ];
                 check(
                     Program::default(),
@@ -2872,6 +3346,9 @@ mod indexed_outputs {
                 ))),
                 free(var(if alias { "p" } else { "q" })),
                 stmt(StmtKind::Expr(load(load(var("dst")).kind))),
+                free_buffer(),
+                free(var("dst")),
+                free(var("holder")),
             ];
             check(
                 Program::default(),
@@ -2950,6 +3427,7 @@ mod indexed_outputs {
                     setup.push(free(var("p")));
                 }
                 setup.push(stmt(StmtKind::Expr(load(load(field("h", "buf")).kind))));
+                setup.extend([free_buffer(), free(field("h", "buf"))]);
                 check(program, f, setup, alias.then_some((7, "use-after-free")));
             }
         }
@@ -2980,6 +3458,8 @@ mod indexed_outputs {
                 bind("b", call(5, "inner", vec![var("w")])),
                 free(if alias { field("w", "p") } else { var("q") }),
                 stmt(StmtKind::Expr(load(load(var("b")).kind))),
+                free_buffer(),
+                free(var("b")),
             ];
             check(program, f, setup, alias.then_some((7, "use-after-free")));
         }
@@ -3041,6 +3521,7 @@ mod indexed_outputs {
             }
             setup.push(free(var(if alias { "p" } else { "q" })));
             setup.push(stmt(StmtKind::Expr(load(field("w", "p")))));
+            setup.push(free_buffer());
             check(program, f, setup, alias.then_some((7, "use-after-free")));
         }
     }
@@ -3214,6 +3695,7 @@ mod indexed_outputs {
         setup.extend(before);
         setup.push(release_at(5));
         setup.extend(after);
+        setup.push(free_buffer());
         check(Program::default(), indexed_free(), setup, error);
     }
 
@@ -3332,7 +3814,11 @@ mod indexed_outputs {
             } else {
                 var("out")
             };
+
             setup.push(stmt(StmtKind::Expr(load(ptr))));
+            if mode == Pick::Store {
+                setup.push(free(var("dst")));
+            }
             check(
                 Program::default(),
                 f,

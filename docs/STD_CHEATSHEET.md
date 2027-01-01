@@ -3,7 +3,7 @@
 See [docs/STD_API.md](STD_API.md) for the generated catalog of all 428 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. `W_TARGET_SEED_MISS` means `--target` differs from the seeded stdlib target. A stale stdlib seed adds `W_STD_SEED_MISMATCH` to agent JSON `"warnings"`. Both seed warnings remain advisory under `--deny-warnings`. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 - `ws audit` checks capabilities, PAL and the trust surface (`proofs_checked: false`). Use `ws verify --spec-lock` or `ws audit --verify` as the proof gate.
-- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
+- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. With that baseline, `ws verify --lock-tests` also protects `fn test_*` bodies. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
 
@@ -31,7 +31,7 @@ In `main.word`, write `use std_core::*;` and `use std_collections::*;`. Add othe
 `wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`. Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
 
 ## Imports and signatures
-
+Nonlinear struct invariants can use `inv data.len == rows * cols`. Without `raw_mem`, leaking a `mem.alloc` on any return path triggers `E_MEMORY_LEAK`.
 Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes. Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
 
 `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`. The pure `slice.from_array` returns a `Slice<T>` over `[T; N]`. Require `off >= 0`, `len >= 0` and `off + len <= N`.

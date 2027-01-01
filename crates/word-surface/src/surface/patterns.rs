@@ -254,7 +254,7 @@ impl SurfaceResolver {
         env: &LocalTypes,
         value: bool,
     ) -> Result<Option<Type>, String> {
-        let ty = self.infer_expr_ty(subject, env);
+        let ty = self.infer_subject_ty(subject, env);
         if !arms.iter().any(needs_pattern_compilation) {
             return Ok(ty);
         }
