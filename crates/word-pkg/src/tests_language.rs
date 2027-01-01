@@ -143,6 +143,141 @@ fn test_dce_strips_100_unused_functions_and_types() {
 }
 
 #[test]
+fn float_const_casts_with_std_core_preserve_full_u64_range() {
+    let dir = TempDir::new("float_std");
+    let source = r#"
+use std_core::*;
+const U: u64 = 9223372036854775808.0 as u64;
+const U2: u64 = 18446744073709549568.0 as u64;
+const U3: u64 = (9223372036854775808.0 as f32) as u64;
+const X: i64 = 42.0 as i64;
+const Y: u64 = 42.0 as u64;
+const N: i8 = (-5.0) as i8;
+const DELTA: u64 = U2 - U;
+fn main() -> i64 { ret X }
+"#;
+    dir.write("entry.word", source);
+    let std = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std/word-std");
+    let ws = ResolvedWorkspace::from_single_source(
+        &dir.path().join("entry.word"),
+        "wasm32",
+        &std,
+        source,
+    )
+    .unwrap();
+    let hir = word_hir::build_hir(&ws.crates["root"].verify_program);
+    assert!(hir.errors.is_empty(), "{:?}", hir.errors);
+    for (name, expected) in [
+        ("U", 1_i128 << 63),
+        ("U2", (1_i128 << 64) - 2048),
+        ("U3", 1_i128 << 63),
+        ("X", 42),
+        ("Y", 42),
+        ("N", -5),
+        ("DELTA", (1_i128 << 63) - 2048),
+    ] {
+        assert_eq!(hir.consts.get_i128("root", name), Some(expected), "{name}");
+    }
+}
+
+#[test]
+fn float_consts_round_at_declarations_casts_and_operations_across_crates() {
+    let dir = TempDir::new("float_workspace");
+    crate::test_support::two_crate_ws(
+        &dir,
+        "pub const F: f64 = 10.0; pub const SINGLE: f32 = 16777217.0;",
+        r#"
+use dep::F;
+const I: i64 = F as i64;
+const N: i64 = LOCAL as i64;
+const LOCAL: f64 = 2.9;
+const ARITH: i64 = ((F + 1.0) * 2.0 / 4.0 - 6.75) as i64;
+const SINGLE: i64 = dep::SINGLE as i64;
+const STEP: i64 = ((dep::SINGLE + 1.0) - 16777216.0) as i64;
+const DOUBLE: i64 = ((dep::SINGLE as f64) + 1.0) as i64;
+const ROUNDED: i64 = (16777219 as f32) as i64;
+const ZERO: u8 = (-0.9) as u8;
+const MIN: i8 = (-128.9) as i8;
+const MAX: u8 = 255.9 as u8;
+fn main() -> i64 { let a: [i64; N] = [0; 2]; ret I }
+"#,
+    );
+    let ws = ResolvedWorkspace::load(dir.path()).unwrap();
+    let app = &ws.crates["app"].own_program;
+    for (name, expected) in [
+        ("I", 10),
+        ("N", 2),
+        ("ARITH", -1),
+        ("SINGLE", 16777216),
+        ("STEP", 0),
+        ("DOUBLE", 16777217),
+        ("ROUNDED", 16777220),
+        ("ZERO", 0),
+        ("MIN", -128),
+        ("MAX", 255),
+    ] {
+        let decl = app
+            .consts
+            .iter()
+            .find(|c| c.name == format!("app__{name}"))
+            .unwrap();
+        assert!(
+            matches!(decl.value.kind, ExprKind::Int(n) if n == expected),
+            "{decl:?}"
+        );
+    }
+    let StmtKind::Let { ty, .. } = &app.functions[0].body[0].kind else {
+        panic!()
+    };
+    assert_eq!(*ty, Type::Array(Box::new(Type::I64), 2));
+}
+
+#[test]
+fn invalid_float_casts_reach_verification_without_substituting_a_value() {
+    let dir = TempDir::new("float_deferred");
+    crate::test_support::two_crate_ws(
+        &dir,
+        "pub const BAD: u8 = 300.5 as u8;",
+        r#"
+const NAN_I: i64 = (0.0 / 0.0) as i64;
+const INF: i64 = (1.0 / 0.0) as i64;
+const BIG: i64 = 9223372036854775808.0 as i64;
+const BIG_U: u64 = 18446744073709551616.0 as u64;
+const NEG: u8 = (-1.0) as u8;
+const NEXT: i64 = dep::BAD as i64;
+fn main() -> i64 { ret 0 }
+"#,
+    );
+    let ws = ResolvedWorkspace::load(dir.path()).unwrap();
+    let decls = &ws.crates["app"].verify_program.consts;
+    assert_eq!(decls.len(), 7);
+    for c in decls {
+        assert!(matches!(c.value.kind, ExprKind::Cast(..)), "{c:?}");
+    }
+}
+
+#[test]
+fn invalid_float_cast_cannot_supply_an_array_length_or_range_bound() {
+    let dir = TempDir::new("float_length");
+    for usage in [
+        "fn main() -> i64 { let a: [u8; BAD] = [0; 127]; ret 0 }",
+        "fn main() -> i64 { let a: [u8; 127] = [0; BAD]; ret 0 }",
+        "type Limit = i64{0..=BAD} fn main() -> i64 { ret 0 }",
+        "fn main() -> i64 { let a: [u8; dep::BAD] = [0; 127]; ret 0 }",
+        "const NEG: i8 = (-1000.0) as i8; fn main() -> i64 { let a: [u8; NEG] = [0; 1]; ret 0 }",
+        "const COUNT: i64 = BAD as i64; fn main() -> i64 { let a: [u8; COUNT] = [0; 127]; ret 0 }",
+    ] {
+        crate::test_support::two_crate_ws(
+            &dir,
+            "pub const BAD: i8 = 1000.0 as i8;",
+            &format!("const BAD: i8 = 1000.0 as i8;\n{usage}"),
+        );
+        let err = ResolvedWorkspace::load(dir.path()).unwrap_err();
+        assert_eq!(err.code, PkgErrorCode::ConstEval, "{usage}: {err:?}");
+    }
+}
+
+#[test]
 fn test_checked_const_eval_rejects_overflow_and_cycles() {
     let td = TempDir::new("const_overflow");
     td.write("Word.toml", "[workspace]\nmembers = [\"crates/*\"]\n");

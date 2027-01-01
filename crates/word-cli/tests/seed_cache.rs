@@ -267,9 +267,17 @@ fn mismatched_build_or_corrupt_proofs_are_read_only_misses() {
     let foreign = case.seed();
     let (report, stderr) = case.run_with_stderr("foreign", VERIFY, &[], 0);
     hits(&report, 0);
-    let warning = "warning: seeded stdlib cache did not match current compiler/sources";
+    let warning =
+        "warning[W_STD_SEED_MISMATCH]: seeded stdlib cache did not match current compiler/sources";
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
     assert!(!report.contains(warning), "{report}");
+    assert_eq!(report.matches("W_STD_SEED_MISMATCH").count(), 1, "{report}");
+    let (other, err) = case.run_with_stderr("foreign", VERIFY, &["--target=wasm32"], 0);
+    assert!(
+        other.contains("W_TARGET_SEED_MISS") && !other.contains("W_STD_SEED_MISMATCH"),
+        "{other}"
+    );
+    assert!(err.starts_with("warning[W_TARGET_SEED_MISS]"), "{err}");
     assert_eq!(case.seed(), foreign);
     for path in original.keys() {
         fs::write(path, b"truncated").unwrap();

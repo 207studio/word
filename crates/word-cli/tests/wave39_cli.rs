@@ -79,7 +79,7 @@ fn formatting_preserves_library_sites_and_relocates_user_sites() {
         assert_eq!(count(&hit, "fresh_queries"), 0, "{hit}");
         assert_eq!(count(&hit, "cache_hits"), count(&hit, "functions"));
         let full = agent(&dir, &[&verify[..], &["--no-cache"]].concat(), 0);
-        let fields = |json: &str| json.split_once(r#""warnings": "#).unwrap().1.to_owned();
+        let fields = |json: &str| json.split_once(r#""trap_sites": "#).unwrap().1.to_owned();
         assert_eq!(fields(&hit), fields(&full));
         if text.contains("rt.trap()") {
             assert_ne!(fields(&before), fields(&hit));

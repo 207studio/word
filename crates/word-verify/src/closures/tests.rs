@@ -457,6 +457,28 @@ fn short_circuit_releases_the_last_mutable_call_before_the_rhs() {
 }
 
 #[test]
+fn mutable_call_guards_refine_only_paths_that_require_the_rhs() {
+    for body in [
+        "if add(4) != 9 || n != 9 {ret 1;} ret n - 9;",
+        "if add(4) == 9 && n == 9 {ret n - 9;} ret 1;",
+        "if add(4) != 9 || n != 9 {ret 1;} else {ret n - 9;}",
+    ] {
+        let diags = verified(&with_add(body), CrateCapPolicy::unrestricted());
+        assert!(diags.is_empty(), "{body}: {diags:?}");
+    }
+    for body in [
+        "if add(4) == 9 || n == 9 {ret n - 9;} ret 1;",
+        "if add(4) != 9 && n != 9 {ret 1;} ret n - 9;",
+    ] {
+        let diags = verified(&with_add(body), CrateCapPolicy::unrestricted());
+        assert!(
+            diags.iter().any(|d| d.code == "E_INT_OVERFLOW"),
+            "{body}: {diags:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_mutable_calls_release_the_capture_before_the_rhs() {
     for cond in [
         "arr[add(4)] == 0 && n == 9",
@@ -550,6 +572,15 @@ fn indexed_callback(helper: &str, body: &str, len: usize, prefix: &str) -> Vec<D
 
 #[test]
 fn local_mutable_results_use_only_bounds_valid_on_every_call() {
+    reject(
+        "fn main()->i64 {
+            let k:i64 = 0;
+            let add = |x:i64{0..=4}| -> i64 { k = k +% 1; ret k + x; };
+            let arr: [i64; 10] = [0; 10];
+            ret arr[add(4)];
+        }",
+        "E_INT_OVERFLOW",
+    );
     let clamp = "fn clamp_i64(v:i64,lo:i64,hi:i64)->i64{lo..=hi} req lo<=hi {
         if v<lo {ret lo;} if v>hi {ret hi;} ret v;
     }";
@@ -559,6 +590,9 @@ fn local_mutable_results_use_only_bounds_valid_on_every_call() {
     for (helper, body) in [
         ("", "n = 5 + x; ret n;"),
         ("", "n = x; ret 5 + x;"),
+        ("", "n = n +% 1; ret 5 + x;"),
+        ("", "let y = 5 + x; n = n +% 1; ret y;"),
+        ("", "n = n +% 1; let y = x; ret 5 + y;"),
         ("", "n = x; if x == 0 {ret 0;} ret 5 + 4;"),
         (clamp, "n = clamp_i64(n +% x, 0, 9); ret n;"),
         (clamp, "n = n +% x; ret clamp_i64(n, 0, 9);"),
@@ -576,6 +610,9 @@ fn local_mutable_results_use_only_bounds_valid_on_every_call() {
     }
     for (helper, body) in [
         ("", "n = n +% x; ret n;"),
+        ("", "n = n +% 1; ret n +% x;"),
+        ("", "let y = n; n = n +% 1; ret y;"),
+        ("", "let y = x; n = n +% 1; y = n; ret y;"),
         ("", "n = x; if x == 4 {ret 10;} ret 0;"),
         ("", "n = 5 + x; n = n +% x; ret n;"),
         ("", "n = x; ret x - 1;"),

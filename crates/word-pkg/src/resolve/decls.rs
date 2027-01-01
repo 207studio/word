@@ -41,6 +41,7 @@ pub(super) fn finish_consts(
         let ctx = scope.ctx(file_idx, &[]);
         ctx.resolve_type(&mut c.ty, c.span)?;
         if let Some(val) = global_const_values
+            .integers
             .get(&mangled)
             .and_then(|&v| i64::try_from(v).ok())
         {
@@ -62,7 +63,10 @@ pub(super) fn finish_consts(
         }
         c.name = mangled.clone();
         if c.is_pub {
-            if let Some(value) = crate_consts.get(&orig_name) {
+            if let Some(value) = crate_consts
+                .get(&orig_name)
+                .filter(|_| !global_const_values.deferred.contains(&mangled))
+            {
                 exports
                     .pub_const_values
                     .insert(orig_name.clone(), value.clone());

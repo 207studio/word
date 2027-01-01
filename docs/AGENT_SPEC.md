@@ -15,7 +15,7 @@ wordc ws build <dir> --crate=<name> [--linker=none]
 wordc ws audit <dir> --format=agent
 ```
 
-Save the baseline. Keep the target and imports fixed. A `--target` that differs from the seeded stdlib target triggers `W_TARGET_SEED_MISS`. Require exit 0 and `"ok": true`.
+Save the baseline. Keep the target and imports fixed. A `--target` that differs from the seeded stdlib target triggers `W_TARGET_SEED_MISS`. A stale stdlib seed adds `W_STD_SEED_MISMATCH` to agent JSON `"warnings"`. Require exit 0 and `"ok": true`.
 
 - 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
 - 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure, merge conflicts, failed tests and changes needed by `fmt --check`.
@@ -48,7 +48,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
-- Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`).
+- Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`). For guarded floats in `[lo, hi]`, `as` propagates `[lo.trunc(), hi.trunc()]` to the integer result.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
 - Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Enum constructors use `Reading::Value(7)`.

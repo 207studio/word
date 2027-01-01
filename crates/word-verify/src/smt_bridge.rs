@@ -321,6 +321,50 @@ fn source_model(
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    fn has_pure_call(&self, f: &FnDecl, expr: &Expr) -> bool {
+        let mut pending = vec![expr];
+        while let Some(e) = pending.pop() {
+            if let ExprKind::Call { callee, .. } = &e.kind {
+                if self
+                    .view
+                    .sig_named(&f.crate_name, callee)
+                    .is_some_and(|sig| sig.effects.is_empty())
+                {
+                    return true;
+                }
+            }
+            pending.extend(crate::own::children(e));
+        }
+        false
+    }
+
+    fn clean_witness(&self, f: &FnDecl, st: &VerifyState, values: &mut Model) {
+        let mut lengths = Model::new();
+        values.retain(|name, v| {
+            if name.parse::<i128>().is_ok() || name.starts_with("lit#") {
+                return false;
+            }
+            let Some((root, path)) = name.split_once('.') else {
+                return true;
+            };
+            let public = format!("{root}.len");
+            if path.contains('.')
+                && self
+                    .resolve_model_path(st, Some(&f.ret_ty), &public, f.span)
+                    .and_then(|(_, e)| field_path(&e))
+                    .as_ref()
+                    == Some(name)
+            {
+                lengths.insert(public, *v);
+                return false;
+            }
+            true
+        });
+        for (name, v) in lengths {
+            values.entry(name).or_insert(v);
+        }
+    }
+
     pub(crate) fn suggest_effect(&mut self, f: &FnDecl, effect: &str) {
         if self.discovery.in_trial() {
             return;
@@ -998,6 +1042,31 @@ impl<'a> UnitCx<'_, 'a> {
                         clean_ce = None;
                     }
                 }
+                let pure_predicate = match binding {
+                    Some(WitnessBinding::Predicate(e)) if self.has_pure_call(f, e) => Some(e),
+                    _ => None,
+                };
+                if code == "E_POSTCOND_FAIL" && cause == crate::DiagCause::RealCounterexample {
+                    if let Some(predicate) = pure_predicate {
+                        let expanded = self
+                            .inline_tuple_match(f)
+                            .or_else(|| self.inline_return_call(f));
+                        clean_ce = self.replay_expression(f, predicate).and_then(|condition| {
+                            crate::concrete::replay(
+                                expanded.as_ref().unwrap_or(f),
+                                &self.entry_facts,
+                                &raw_model,
+                                span,
+                                code,
+                                Some(&condition),
+                                &|name| self.view.sig_named(&f.crate_name, name).is_none(),
+                            )
+                        });
+                        if clean_ce.is_none() {
+                            cause = crate::DiagCause::UnconfirmedCounterexample;
+                        }
+                    }
+                }
                 if matches!(code, "E_ASSERT_FAIL" | "E_PRECOND_FAIL")
                     && matches!(
                         cause,
@@ -1008,12 +1077,26 @@ impl<'a> UnitCx<'_, 'a> {
                     && st.active_loop_invs.is_empty()
                 {
                     if let (Some(binding), Some(candidate)) = (&binding, &clean_ce) {
-                        match crate::concrete::check_call(&self.view, f, span, binding, candidate) {
+                        let checked =
+                            crate::concrete::check_call(&self.view, f, span, binding, candidate)
+                                .or_else(|| {
+                                    let expanded = self.replay_expression(f, pure_predicate?)?;
+                                    crate::concrete::check_call(
+                                        &self.view,
+                                        f,
+                                        span,
+                                        &WitnessBinding::Predicate(&expanded),
+                                        candidate,
+                                    )
+                                });
+                        match checked {
                             Some(Ok(witness)) => {
                                 cause = crate::DiagCause::RealCounterexample;
                                 clean_ce = Some(witness);
                             }
-                            None if !crate::concrete::calls_closure(f) => {}
+                            None if !crate::concrete::calls_closure(f)
+                                && (pure_predicate.is_none()
+                                    || cause == crate::DiagCause::ContractCounterexample) => {}
                             Some(Err(())) | None => {
                                 cause = crate::DiagCause::UnconfirmedCounterexample;
                                 clean_ce = None;
@@ -1025,6 +1108,9 @@ impl<'a> UnitCx<'_, 'a> {
                     (binding, &mut clean_ce)
                 {
                     self.layout_witness(f, predicate, values);
+                }
+                if let Some(values) = &mut clean_ce {
+                    self.clean_witness(f, st, values);
                 }
                 let (message, hint) = match cause {
                     crate::DiagCause::InsufficientInvariant if clean_ce.is_none() => (

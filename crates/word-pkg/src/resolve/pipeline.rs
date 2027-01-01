@@ -5,7 +5,7 @@ use word_ast::ast::{ConstDecl, Program};
 use word_ast::sourcemap::SourceMap;
 
 use super::collect::{collect_declarations, record_local_visibility};
-use super::consts::eval_local_consts_iteratively;
+use super::consts::{check_folded_bounds, eval_local_consts_iteratively, EvaluatedConsts};
 use super::decls::{
     finish_consts, resolve_const_values, resolve_enums, resolve_resources, resolve_structs,
     resolve_type_aliases,
@@ -29,7 +29,7 @@ use crate::PkgError;
 
 pub(super) struct Globals {
     lemmas: BTreeSet<String>,
-    pub(super) const_values: BTreeMap<String, i128>,
+    pub(super) const_values: EvaluatedConsts,
     pub(super) type_vis: TypeVis,
     pub(super) const_vis: SymVis,
     pub(super) fn_vis: SymVis,
@@ -62,7 +62,7 @@ impl<'a> CrateScope<'a> {
             graph: self.graph,
             raw_catalogs: self.raw_catalogs,
             exports: self.exports,
-            const_values: &self.globals.const_values,
+            const_values: &self.globals.const_values.integers,
             type_vis: &self.globals.type_vis,
             const_vis: &self.globals.const_vis,
             fn_vis: &self.globals.fn_vis,
@@ -231,6 +231,7 @@ impl<'g> Workspace<'g> {
             ..ResolvedExports::default()
         };
         let scope = self.scope(spec, &file_scopes, &local_symbols);
+        check_folded_bounds(&scope, &files)?;
         let consts = finish_consts(&scope, prelim_consts, &crate_consts, &mut exports)?;
         let resources = resolve_resources(spec, decls.resources, &mut exports);
         let enums = resolve_enums(&scope, decls.enums, &mut exports)?;
@@ -415,7 +416,7 @@ fn seed_global_visibility(
     }
     Ok(Globals {
         lemmas: BTreeSet::new(),
-        const_values: BTreeMap::new(),
+        const_values: EvaluatedConsts::default(),
         type_vis: global_type_vis,
         const_vis: global_const_vis,
         fn_vis: global_fn_vis,

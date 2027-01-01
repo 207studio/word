@@ -3,7 +3,7 @@ use crate::scan::Scan;
 use word_ast::{BinOp, Expr, ExprKind, Stmt, StmtKind, UnOp};
 use word_parse::{lexer::TokenKind, Parser};
 
-fn brace(scan: &Scan, body: &[Stmt]) -> Option<usize> {
+pub(super) fn brace(scan: &Scan, body: &[Stmt]) -> Option<usize> {
     let first = body.first()?.span;
     let pos = scan
         .tokens

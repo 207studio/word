@@ -23,7 +23,7 @@ pub(super) enum Mode<'a> {
 
 impl Mode<'_> {
     fn key(self, inputs: &str) -> String {
-        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_5");
+        let mut hash = DomainHasher::new("WORD_WS_RECEIPT_6");
         hash.write_str(inputs);
         match self {
             Mode::Verify {
@@ -123,64 +123,74 @@ impl Receipt {
         proof: &ProofOptions,
     ) -> Option<Self> {
         let dir = crate::single::cache_root(true)?;
-        let mut hash = DomainHasher::new("WORD_WS_INPUTS_5");
+        let mut hash = DomainHasher::new("WORD_WS_INPUTS_6");
         hash.write_str(record::build_id());
         hash.write_str(proof.solver_identity()?);
         hash.write_bool(proof.runtime_checks);
         hash.write_str(std::env::current_dir().ok()?.to_str()?);
-        let missing_target = candidate
-            .root
-            .as_deref()
-            .and_then(record::ProofSource::open)
-            .is_some_and(|source| dependencies::missing_target(&source, &candidate.graph.target));
-        hash.write_bool(missing_target);
-        let mut files = BTreeSet::new();
-        let mut roots = BTreeSet::new();
+        dependencies::hash_seed(&mut hash, &candidate.graph, candidate.root.as_deref())?;
         let mut sources = BTreeMap::new();
         let mut selections = Vec::new();
-        hash.write_bool(baseline.is_some());
+        let mut roots = BTreeMap::new();
+        let mut signatures = Vec::new();
         for input in std::iter::once(candidate).chain(baseline) {
             let graph = &input.graph;
-            hash.write_str(&graph.target);
-            hash.write_str(graph.root_dir.to_str()?);
-            files.insert(graph.root_dir.join("Word.toml"));
+            let mut signature = DomainHasher::new("WORD_WS_TREE_1");
+            let write_path = |hash: &mut DomainHasher, path: &Path| {
+                let relative = path.strip_prefix(&graph.root_dir);
+                hash.write_bool(relative.is_ok());
+                hash.write_str(relative.unwrap_or(path).to_str()?);
+                Some(())
+            };
+            signature.write_str(&graph.target);
+            let mut files = BTreeSet::from([graph.root_dir.join("Word.toml")]);
             inventory(&graph.root_dir, &mut files, false)?;
-            hash.write_bool(input.root.is_some());
+            signature.write_bool(input.root.is_some());
             if let Some(root) = &input.root {
-                hash.write_str(root.to_str()?);
-                if roots.insert(root) {
-                    inventory(root, &mut files, true)?;
+                signature.write_str(root.to_str()?);
+                if !roots.contains_key(root) {
+                    let mut std_files = BTreeSet::new();
+                    inventory(root, &mut std_files, true)?;
+                    roots.insert(root, std_files);
                 }
+                files.extend(roots[root].iter().cloned());
             }
-            hash.write_u64(graph.topo_order.len() as u64);
+            signature.write_u64(graph.topo_order.len() as u64);
             for name in &graph.topo_order {
                 let spec = &graph.crates[name];
-                dependencies::hash_spec(&mut hash, graph, name);
-                hash.write_str(&spec.ident);
-                hash.write_str(spec.root_dir.to_str()?);
-                hash.write_bool(spec.supports_target(&graph.target));
+                dependencies::hash_spec(&mut signature, graph, name);
+                signature.write_str(&spec.ident);
+                write_path(&mut signature, &spec.root_dir)?;
+                write_path(&mut signature, &spec.manifest_path)?;
+                signature.write_bool(spec.supports_target(&graph.target));
                 files.insert(spec.manifest_path.clone());
             }
             let selected = word_pkg::resolve::selected_sources(graph).ok()?;
-            hash.write_u64(selected.len() as u64);
+            signature.write_u64(selected.len() as u64);
             for path in &selected {
-                hash.write_str(path.to_str()?);
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    sources.entry(path.clone())
-                {
-                    let digest = word_hash::sha256_hex(&fs::read(entry.key()).ok()?);
-                    entry.insert(digest);
-                }
+                write_path(&mut signature, path)?;
+                files.insert(path.clone());
             }
             selections.push(selected);
+            signature.write_u64(files.len() as u64);
+            for path in files {
+                write_path(&mut signature, &path)?;
+                let digest = match sources.entry(path) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let digest = word_hash::sha256_hex(&fs::read(entry.key()).ok()?);
+                        entry.insert(digest)
+                    }
+                };
+                signature.write_str(digest);
+            }
+            signatures.push(signature.finish_hex());
         }
-        for (path, digest) in &sources {
-            files.remove(path);
-            hash.write_str(digest);
-        }
-        for path in files {
-            hash.write_str(path.to_str()?);
-            hash.write_bytes(&fs::read(path).ok()?);
+        hash.write_str(candidate.graph.root_dir.to_str()?);
+        hash.write_str(&signatures[0]);
+        if let Some(base) = baseline.filter(|_| signatures[1] != signatures[0]) {
+            hash.write_str(base.graph.root_dir.to_str()?);
+            hash.write_str(&signatures[1]);
         }
         let inputs = hash.finish_hex();
         Some(Self {
@@ -224,23 +234,51 @@ impl Receipt {
         warnings: &str,
     ) {
         if self.matches(ws, &self.selections[0]) {
-            let _ = record::write(
-                &self.dir,
-                DOMAIN_PROOF,
-                &self.key,
-                b"audit-v2",
-                [ws.crates.len(), functions, fields.len()],
-                [fields, warnings].concat().as_bytes(),
-            );
+            self.store_audit(&self.key, ws.crates.len(), functions, fields, warnings);
         }
     }
 
+    pub fn write_audit(
+        &self,
+        verify: bool,
+        agent_fmt: bool,
+        crates: usize,
+        functions: usize,
+        fields: &str,
+        warnings: &str,
+    ) {
+        let key = Mode::Audit { verify, agent_fmt }.key(&self.inputs);
+        self.store_audit(&key, crates, functions, fields, warnings);
+    }
+
+    fn store_audit(
+        &self,
+        key: &str,
+        crates: usize,
+        functions: usize,
+        fields: &str,
+        warnings: &str,
+    ) {
+        let _ = record::write(
+            &self.dir,
+            DOMAIN_PROOF,
+            key,
+            b"audit-v3",
+            [crates, functions, fields.len()],
+            [fields, warnings, "\0", crate::trust::seed_notice()]
+                .concat()
+                .as_bytes(),
+        );
+    }
+
     pub fn read_audit(&self) -> Option<(usize, usize, String, String)> {
-        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"audit-v2")?;
+        let record = record::read(&self.dir, DOMAIN_PROOF, &self.key, b"audit-v3")?;
         let [crates, functions, len] = record.counts;
         let (fields, warnings) = std::str::from_utf8(&record.payload)
             .ok()?
             .split_at_checked(len)?;
+        let (warnings, notice) = warnings.split_once('\0')?;
+        crate::trust::replay_seed(notice);
         Some((crates, functions, fields.into(), warnings.into()))
     }
 
@@ -254,6 +292,7 @@ impl Receipt {
             return None;
         }
         let mut values = vec![
+            crate::trust::seed_notice().to_owned(),
             result.status.clone(),
             result.verdict.clone(),
             result.human_warnings.clone(),
@@ -311,6 +350,7 @@ impl Receipt {
         let record = record::read(&self.dir, DOMAIN_PROOF, key, b"workspace")?;
         let [crates, functions, warnings] = record.counts;
         let mut fields = std::str::from_utf8(&record.payload).ok()?.split('\0');
+        let notice = fields.next()?;
         let result = Conclusion {
             status: fields.next()?.into(),
             verdict: fields.next()?.into(),
@@ -339,7 +379,10 @@ impl Receipt {
             results,
             total_verify_us: 0,
         };
-        (crates != 0 && fields.next().is_none() && functions == summary.total_functions())
-            .then_some((summary, result))
+        if crates == 0 || fields.next().is_some() || functions != summary.total_functions() {
+            return None;
+        }
+        crate::trust::replay_seed(notice);
+        Some((summary, result))
     }
 }

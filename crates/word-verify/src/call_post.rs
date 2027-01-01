@@ -514,6 +514,7 @@ impl<'a> UnitCx<'_, 'a> {
             || self.call_graph.is_recursive(call.callee_key)
             || !(sig.ret_ty.is_integer()
                 || sig.ret_ty == Type::Bool
+                || matches!(sig.ret_ty, Type::Struct(_))
                 || self.payload_enum_ctor(body).is_some())
             || self
                 .materialise(st, Some(view), |scope| {
@@ -521,6 +522,16 @@ impl<'a> UnitCx<'_, 'a> {
                 })
                 .is_none()
         {
+            return;
+        }
+        if matches!(sig.ret_ty, Type::Struct(_)) {
+            if let Some(fields) = self.constructor_fields(view, subst, body, &sig.ret_ty) {
+                for (path, value) in fields {
+                    if let Some(ssa) = ret.ret_struct_field_ssas.get(&path) {
+                        st.bind_value(ssa, &value);
+                    }
+                }
+            }
             return;
         }
         if self.payload_enum_ctor(body).is_some() {

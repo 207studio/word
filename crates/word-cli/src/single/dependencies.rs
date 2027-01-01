@@ -63,10 +63,7 @@ impl Dependencies {
 
     fn library(ws: &ResolvedWorkspace, name: &str, target: &str) -> Option<(String, Self)> {
         let closure = ws.graph.transitive_closure(name).ok()?;
-        let key = record::digest(
-            "WORD_STRICT_LIBRARY_3",
-            &[target.as_bytes(), name.as_bytes()],
-        );
+        let key = library_key(target, name);
         Some((key, Self::new(ws, &closure)?))
     }
 
@@ -298,12 +295,59 @@ fn target_key(target: &str) -> String {
     record::digest("WORD_SEEDED_TARGET_1", &[target.as_bytes()])
 }
 
-pub(crate) fn missing_target(source: &record::ProofSource, target: &str) -> bool {
-    let present = |name: &str| source.read(&target_key(name), name.as_bytes()).is_some();
+fn library_key(target: &str, name: &str) -> String {
+    record::digest(
+        "WORD_STRICT_LIBRARY_3",
+        &[target.as_bytes(), name.as_bytes()],
+    )
+}
+
+fn seed_file(root: &Path, key: &str) -> std::path::PathBuf {
+    root.join(".wordcache")
+        .join(DOMAIN_PROOF)
+        .join(format!("{key}.v3"))
+}
+
+pub(crate) fn missing_target(root: &Path, target: &str) -> bool {
+    let present = |name: &str| seed_file(root, &target_key(name)).is_file();
     !present(target)
         && word_manifest::manifest::TARGET_NAMES
             .iter()
             .any(|name| present(name))
+}
+
+pub(crate) fn hash_seed(
+    hash: &mut DomainHasher,
+    graph: &word_pkg::WorkspaceGraph,
+    root: Option<&Path>,
+) -> Option<()> {
+    let Some(root) = root.filter(|root| record::ProofSource::open(root).is_some()) else {
+        hash.write_bool(false);
+        return Some(());
+    };
+    hash.write_bool(true);
+    hash.write_bool(missing_target(root, &graph.target));
+    let crates = root.join("crates");
+    for name in &graph.topo_order {
+        if graph.crates[name].root_dir.parent() != Some(&crates) {
+            continue;
+        }
+        hash.write_str(name);
+        let path = seed_file(root, &library_key(&graph.target, name));
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta)
+                if meta.is_file()
+                    && meta.len() <= 32 * 1024 * 1024
+                    && path.canonicalize().ok()? == path =>
+            {
+                hash.write_bool(true);
+                hash.write_bytes(&std::fs::read(path).ok()?);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => hash.write_bool(false),
+            _ => return None,
+        }
+    }
+    Some(())
 }
 
 fn bundle_key(target: &str, name: &str) -> String {
@@ -318,14 +362,23 @@ pub(crate) fn limit_seeded_dependencies(
     selected: &[String],
     layers: &mut ProofLayers,
 ) {
-    let seeded: BTreeSet<_> = selected
-        .iter()
-        .filter(|name| {
-            layers
-                .fallback(name)
-                .is_some_and(|source| seeded(ws, name, &ws.graph.target, source).is_some())
-        })
-        .collect();
+    let Some(root) = layers.seed_root() else {
+        return;
+    };
+    let mut seeded = BTreeSet::new();
+    let mut warned = false;
+    for name in selected {
+        let Some(source) = layers.fallback(name) else {
+            continue;
+        };
+        if self::seeded(ws, name, &ws.graph.target, source).is_some() {
+            seeded.insert(name);
+        } else if !warned {
+            let target = &ws.graph.target;
+            crate::trust::warn_seed(target, (!missing_target(root, target)).then_some(name));
+            warned = true;
+        }
+    }
     if seeded.is_empty() {
         return;
     }

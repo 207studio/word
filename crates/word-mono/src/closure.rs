@@ -187,15 +187,38 @@ impl Closures {
         true
     }
 
-    fn sequence_block(&self, body: &mut [Stmt]) {
-        for stmt in body {
+    fn bind_condition(prefix: &mut Vec<Stmt>, cond: &mut Expr) {
+        let span = cond.span;
+        let name = format!("$closure_test_{}_{}", span.line, span.col);
+        let value = std::mem::replace(cond, var(&name, span));
+        prefix.push(Stmt {
+            span,
+            kind: StmtKind::Let {
+                name,
+                ownership: Ownership::Copy,
+                ty: Type::Bool,
+                refinement: None,
+                value,
+            },
+        });
+    }
+
+    fn sequence_block(&self, body: &mut Vec<Stmt>) {
+        let statements = std::mem::take(body);
+        body.reserve(statements.len());
+        for mut stmt in statements {
             match &mut stmt.kind {
                 StmtKind::If {
                     cond,
                     then_body,
                     else_body,
                 } => {
-                    self.sequence_condition(cond);
+                    if let ExprKind::BinOp(BinOp::And | BinOp::Or, lhs, rhs) = &mut cond.kind {
+                        if self.sequence_condition(lhs) {
+                            Self::bind_condition(body, lhs);
+                        }
+                        self.sequence_condition(rhs);
+                    }
                     self.sequence_block(then_body);
                     self.sequence_block(else_body);
                 }
@@ -207,19 +230,7 @@ impl Closures {
                 } => {
                     self.sequence_block(test_prefix);
                     if self.sequence_condition(cond) {
-                        let span = cond.span;
-                        let name = format!("$closure_test_{}_{}", span.line, span.col);
-                        let value = std::mem::replace(cond, var(&name, span));
-                        test_prefix.push(Stmt {
-                            span,
-                            kind: StmtKind::Let {
-                                name,
-                                ownership: Ownership::Copy,
-                                ty: Type::Bool,
-                                refinement: None,
-                                value,
-                            },
-                        });
+                        Self::bind_condition(test_prefix, cond);
                     }
                     self.sequence_block(body);
                 }
@@ -243,6 +254,7 @@ impl Closures {
                 }
                 _ => {}
             }
+            body.push(stmt);
         }
     }
 
@@ -821,11 +833,17 @@ impl Mono<'_> {
         })
     }
 
-    fn scalar_expression(e: &Expr) -> bool {
+    fn scalar_expression(&self, e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Bool(_) => true,
-            ExprKind::BinOp(_, a, b) => Self::scalar_expression(a) && Self::scalar_expression(b),
-            ExprKind::UnOp(_, v) => Self::scalar_expression(v),
+            ExprKind::BinOp(_, a, b) => self.scalar_expression(a) && self.scalar_expression(b),
+            ExprKind::UnOp(_, v) => self.scalar_expression(v),
+            ExprKind::Call { callee, args, .. } => {
+                word_ast::IntegerTransform::from_name(callee).is_some()
+                    && self.lookup_local(callee).is_none()
+                    && self.fns.find(callee, &self.crate_name).is_none()
+                    && args.iter().all(|arg| self.scalar_expression(arg))
+            }
             _ => false,
         }
     }
@@ -839,7 +857,7 @@ impl Mono<'_> {
             ExprKind::Int(n) => Some((*n as i128, *n as i128)),
             ExprKind::Var(name) => known.get(name.as_str()).copied(),
             ExprKind::BinOp(op @ (BinOp::Add | BinOp::Sub), lhs, rhs) => {
-                if !Self::scalar_expression(expr) {
+                if !self.scalar_expression(expr) {
                     return None;
                 }
                 let (a, b) = self.result_interval(lhs, known)?;
@@ -909,7 +927,7 @@ impl Mono<'_> {
             match &stmt.kind {
                 StmtKind::Let { name, value, .. } | StmtKind::Assign { name, value } => {
                     let interval = self.result_interval(value, &known);
-                    if !Self::scalar_expression(value) {
+                    if !self.scalar_expression(value) {
                         known.clear();
                     }
                     known.remove(name.as_str());
@@ -926,7 +944,7 @@ impl Mono<'_> {
                     cond,
                     then_body,
                     else_body,
-                } if Self::scalar_expression(cond) => {
+                } if self.scalar_expression(cond) => {
                     for branch in [then_body, else_body] {
                         if !branch.is_empty() {
                             let r = self.inferred_result(branch, known.clone())?;
@@ -1576,31 +1594,32 @@ mod tests {
 
     #[test]
     fn mutable_capture_short_circuit_keeps_the_rhs_conditional() {
-        for (op, rhs) in [("||", 1), ("&&", 0)] {
+        for (op, expected) in [("||", BinOp::Or), ("&&", BinOp::And)] {
             let src = format!("fn main()->i64 {{let n = 5; let add = |d:i64| {{n = n +% d; ret n;}}; if add(4) == 9 {op} n == 9 {{ret 1;}} ret 0;}}");
             let program = Parser::new(tokenize(&src).unwrap())
                 .parse_program_raw()
                 .unwrap();
             let program = crate::elaborate_program(&program).unwrap();
             let main = program.functions.iter().find(|f| f.name == "main").unwrap();
-            let arms = main
+            let (binding, cond) = main
                 .body
-                .iter()
-                .find_map(|stmt| match &stmt.kind {
-                    StmtKind::LetMatch {
-                        scrutinee, arms, ..
-                    } if matches!(scrutinee.kind, ExprKind::BinOp(BinOp::Eq, ..)) => Some(arms),
+                .windows(2)
+                .find_map(|pair| match (&pair[0].kind, &pair[1].kind) {
+                    (StmtKind::Let { name, value, .. }, StmtKind::If { cond, .. })
+                        if matches!(&value.kind, ExprKind::BinOp(BinOp::Eq, lhs, _) if matches!(lhs.kind, ExprKind::Call { .. })) =>
+                    {
+                        Some((name, cond))
+                    }
                     _ => None,
                 })
                 .unwrap();
-            let StmtKind::Expr(value) = &arms[rhs].body[0].kind else {
+            let ExprKind::BinOp(actual, lhs, rhs) = &cond.kind else {
                 panic!()
             };
+            assert_eq!(*actual, expected);
+            assert!(matches!(&lhs.kind, ExprKind::Var(name) if name == binding));
             assert!(
-                matches!(&value.kind, ExprKind::BinOp(BinOp::Eq, lhs, _) if matches!(&lhs.kind, ExprKind::Var(name) if name == "n"))
-            );
-            assert!(
-                matches!(&arms[1-rhs].body[0].kind, StmtKind::Expr(e) if matches!(e.kind, ExprKind::Bool(b) if b == (op == "||")))
+                matches!(&rhs.kind, ExprKind::BinOp(BinOp::Eq, lhs, _) if matches!(&lhs.kind, ExprKind::Var(name) if name == "n"))
             );
         }
     }

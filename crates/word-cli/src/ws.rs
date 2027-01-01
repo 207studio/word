@@ -583,12 +583,6 @@ fn verify_single_crate(
         if let Some(hit) = dependencies::seeded(ws, &rc.name, target, source) {
             return Ok(hit);
         }
-        static WARN: std::sync::Once = std::sync::Once::new();
-        if !layers.seed_miss {
-            WARN.call_once(|| {
-                eprintln!("warning: seeded stdlib cache did not match current compiler/sources for '{cname}'; verifying fresh (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}' to refresh)");
-            });
-        }
     }
     let use_cache = layers.dir.is_some() || layers.source.is_some();
     let cache = CrateProofCache::new(
@@ -836,9 +830,8 @@ fn target_source_hashes(
 
 #[derive(Default)]
 pub(crate) struct ProofLayers {
-    seed_miss: bool,
     pub dir: Option<PathBuf>,
-    source: Option<ProofSource>,
+    source: Option<(PathBuf, ProofSource)>,
     eligible: BTreeSet<String>,
     excluded: BTreeSet<String>,
     external_std: BTreeSet<String>,
@@ -878,7 +871,7 @@ impl ProofLayers {
             }
             if mode != CacheMode::Off {
                 layers.eligible = libraries;
-                layers.source = ProofSource::open(&root);
+                layers.source = ProofSource::open(&root).map(|source| (root, source));
             }
         }
         layers
@@ -892,13 +885,6 @@ impl ProofLayers {
         proof: &word_verify::ProofOptions,
     ) -> (Self, word_verify::ProofOptions) {
         let mut layers = Self::new(ws, mode, std_used);
-        layers.seed_miss = selected
-            .iter()
-            .find_map(|name| layers.fallback(name))
-            .is_some_and(|source| dependencies::missing_target(source, &ws.graph.target));
-        if layers.seed_miss {
-            crate::trust::warn_seed_miss(&ws.graph.target);
-        }
         dependencies::limit_seeded_dependencies(ws, selected, &mut layers);
         let proof = dependencies::with_libraries(ws, selected, &ws.graph.target, &layers, proof);
         (layers, proof)
@@ -969,8 +955,15 @@ impl ProofLayers {
         eligible
     }
 
+    pub fn seed_root(&self) -> Option<&Path> {
+        self.source.as_ref().map(|(root, _)| root.as_path())
+    }
+
     pub fn fallback(&self, name: &str) -> Option<&ProofSource> {
-        self.source.as_ref().filter(|_| self.is_library(name))
+        self.source
+            .as_ref()
+            .map(|(_, source)| source)
+            .filter(|_| self.is_library(name))
     }
 }
 
@@ -1812,7 +1805,14 @@ fn cmd_ws_verify(original_args: &[String]) {
         unverified,
     };
     if let Some(receipt) = receipt.filter(|_| ok) {
-        receipt.save(&ws, &summary, &result);
+        if receipt.save(&ws, &summary, &result).is_some()
+            && baseline.is_none()
+            && crate_filter.is_none()
+            && proof.is_default()
+            && std_used.is_some()
+        {
+            cache_verified_audits(&receipt, &ws, std_used.as_deref(), &summary, &result);
+        }
     }
     output(&summary, result, std_used.as_deref(), parse_us, denial);
     if !ok {
@@ -3618,10 +3618,64 @@ fn cmd_ws_audit(args: &[String]) {
         }
     };
 
+    let ok = report.is_clean();
+    let fields = audit_fields(
+        &ws,
+        &report,
+        std_used.as_deref(),
+        agent_fmt,
+        &trust,
+        &unverified,
+    );
+    if let Some(receipt) = receipt.filter(|_| ok) {
+        receipt.save_audit(&ws, functions, &fields, &warnings);
+    }
+    output(ok, ws.crates.len(), functions, cache_hits, fresh, &fields);
+    if !ok {
+        if !agent_fmt {
+            eprintln!(
+                "CAPABILITY POLICY VIOLATIONS ({}):",
+                report.violations.len()
+            );
+            for v in &report.violations {
+                let file_str = ws
+                    .source_map
+                    .get(v.span.file_id)
+                    .map(|(_, p)| format!("{}:", p))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [E_CAP_BUDGET_EXCEEDED] ({}) {}{}:{} in fn `{}`: disallowed effect '{}'{}",
+                    v.crate_name,
+                    file_str,
+                    v.span.line,
+                    v.span.col,
+                    v.fn_name,
+                    v.effect,
+                    v.via_callee
+                        .as_ref()
+                        .map(|c| format!(" (via `{}`)", c))
+                        .unwrap_or_default()
+                );
+                eprintln!("    fix hint: {}", v.fix_hint);
+            }
+        }
+        process::exit(3);
+    }
+}
+
+fn audit_fields(
+    ws: &ResolvedWorkspace,
+    report: &word_verify::EffectAuditReport,
+    std_used: Option<&str>,
+    agent_fmt: bool,
+    trust: &Trust,
+    unverified: &[String],
+) -> String {
+    let target = &ws.graph.target;
     let raw_mem_crates: Vec<&str> = report.raw_mem_crates.iter().map(String::as_str).collect();
     let ok = report.is_clean();
 
-    let fields = if agent_fmt {
+    if agent_fmt {
         let violation = |v: &word_cap::EffectBudgetViolation| {
             let message = format!(
                 "crate '{}' fn '{}' uses disallowed effect '{}'{}",
@@ -3709,7 +3763,7 @@ fn cmd_ws_audit(args: &[String]) {
 
         format!(
             r#"{}"ok": {}, "status": {}, "target": {}, "raw_mem_crates": {}, "code": {}, "crates": [{}], "violations": [{}], "diagnostics": [{}], {}"#,
-            std_root_field(std_used.as_deref()),
+            std_root_field(std_used),
             ok,
             json_str(if ok { "audit_ok" } else { "audit_failed" }),
             json_str(target),
@@ -3722,11 +3776,11 @@ fn cmd_ws_audit(args: &[String]) {
             crates_json.join(", "),
             all_viols.join(", "),
             all_viols.join(", "),
-            trust.report_fields(&unverified),
+            trust.report_fields(unverified),
         )
     } else {
         let mut lines = Vec::new();
-        if let Some(root) = std_used.as_deref() {
+        if let Some(root) = std_used {
             lines.push(format!("std_root: {root}"));
         }
         lines.push(format!(
@@ -3789,40 +3843,51 @@ fn cmd_ws_audit(args: &[String]) {
             ));
         }
         lines.join("\n")
-    };
-    if let Some(receipt) = receipt.filter(|_| ok) {
-        receipt.save_audit(&ws, functions, &fields, &warnings);
     }
-    output(ok, ws.crates.len(), functions, cache_hits, fresh, &fields);
-    if !ok {
-        if !agent_fmt {
-            eprintln!(
-                "CAPABILITY POLICY VIOLATIONS ({}):",
-                report.violations.len()
+}
+
+fn cache_verified_audits(
+    receipt: &receipt::Receipt,
+    ws: &ResolvedWorkspace,
+    std_used: Option<&str>,
+    summary: &WorkspaceVerifySummary,
+    result: &receipt::Conclusion,
+) {
+    let cache = ProofLayers::new(ws, CacheMode::All, std_used);
+    let Ok((report, functions, _)) =
+        audit::report(ws, &collect_all_budgets(ws), &cache, &BTreeSet::new())
+    else {
+        return;
+    };
+    if !report.is_clean() {
+        return;
+    }
+    let plain = Trust::of_workspace(ws, &ws.graph.topo_order, std_used.map(Path::new));
+    let checked = summary
+        .add_warnings(plain.clone())
+        .with_unverified(&result.unverified);
+    let warnings = format!(
+        "{}{}",
+        result.human_warnings,
+        pipeline::unverified_warning(&result.unverified)
+    );
+    for agent_fmt in [false, true] {
+        for verify in [false, true] {
+            let (trust, unverified, human) = if verify {
+                (&checked, result.unverified.as_slice(), warnings.as_str())
+            } else {
+                (&plain, &[][..], "")
+            };
+            let fields = audit_fields(ws, &report, std_used, agent_fmt, trust, unverified);
+            receipt.write_audit(
+                verify,
+                agent_fmt,
+                ws.crates.len(),
+                functions,
+                &fields,
+                human,
             );
-            for v in &report.violations {
-                let file_str = ws
-                    .source_map
-                    .get(v.span.file_id)
-                    .map(|(_, p)| format!("{}:", p))
-                    .unwrap_or_default();
-                eprintln!(
-                    "  [E_CAP_BUDGET_EXCEEDED] ({}) {}{}:{} in fn `{}`: disallowed effect '{}'{}",
-                    v.crate_name,
-                    file_str,
-                    v.span.line,
-                    v.span.col,
-                    v.fn_name,
-                    v.effect,
-                    v.via_callee
-                        .as_ref()
-                        .map(|c| format!(" (via `{}`)", c))
-                        .unwrap_or_default()
-                );
-                eprintln!("    fix hint: {}", v.fix_hint);
-            }
         }
-        process::exit(3);
     }
 }
 

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Add, Div, Mul, Sub};
 
 use word_ast::ast::{BinOp, ConstDecl, Expr, ExprKind, Span, Type, UnOp};
 use word_ast::sourcemap::SourceMap;
@@ -7,6 +8,7 @@ use word_parse::lexer::{Token, TokenKind};
 
 use super::aliases::referenced_names;
 use super::errors::{extract_line_col, span_error};
+use super::pipeline::CrateScope;
 use super::symbols::{FileScope, RawCatalog, RawSymKind, ResolvedExports, TokenizedFile};
 use crate::graph::{CrateSpec, WorkspaceGraph};
 use crate::{normalize_crate_ident, PkgError, PkgErrorCode};
@@ -115,13 +117,6 @@ pub(super) fn module_const_scopes(
         bind_crate_consts(values, &spec.ident, &crate_consts);
     }
     (crate_consts, imported)
-}
-
-pub(super) fn names_negative_bound_length(parse_error: &str, tokens: &[Token]) -> bool {
-    parse_error
-        .split_once("negative array ")
-        .and_then(|(_, rest)| rest.split('\'').nth(1))
-        .is_some_and(|name| !declared_const_names(tokens).contains(name))
 }
 
 pub(super) fn unfoldable_const_error(
@@ -260,9 +255,126 @@ pub(super) fn collect_const_expr_deps(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatTy {
+    F32,
+    F64,
+}
+
+#[derive(Clone, Copy)]
+enum Number {
+    Int(i128),
+    Float(f64, Option<FloatTy>),
+}
+
+impl Number {
+    fn as_float(self, ty: &Type) -> Self {
+        match (self, ty) {
+            (Self::Int(n), Type::F32) => Self::Float(f64::from(n as f32), Some(FloatTy::F32)),
+            (Self::Float(x, _), Type::F32) => Self::Float(f64::from(x as f32), Some(FloatTy::F32)),
+            (Self::Int(n), _) => Self::Float(n as f64, Some(FloatTy::F64)),
+            (Self::Float(x, _), _) => Self::Float(x, Some(FloatTy::F64)),
+        }
+    }
+}
+
+fn checked_float_integer(value: f64, to: &Type) -> Option<i128> {
+    let (lo, hi) = to.int_bounds()?;
+    let n = value.trunc();
+    (value.is_finite() && n >= lo as f64 && n < (hi + 1) as f64).then_some(n as i128)
+}
+
+fn float_binary<T>(op: BinOp, a: T, b: T) -> Option<T>
+where
+    T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
+{
+    match op {
+        BinOp::Add => Some(a + b),
+        BinOp::Sub => Some(a - b),
+        BinOp::Mul => Some(a * b),
+        BinOp::Div => Some(a / b),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct EvaluatedConsts {
+    pub(super) integers: BTreeMap<String, i128>,
+    floats: BTreeMap<String, Number>,
+    pub(super) deferred: BTreeSet<String>,
+}
+
+impl EvaluatedConsts {
+    fn get(&self, name: &str) -> Option<Number> {
+        self.integers
+            .get(name)
+            .copied()
+            .map(Number::Int)
+            .or_else(|| self.floats.get(name).copied())
+    }
+}
+
+pub(super) fn check_folded_bounds(
+    scope: &CrateScope<'_>,
+    files: &[TokenizedFile],
+) -> Result<(), PkgError> {
+    let deferred = &scope.globals.const_values.deferred;
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    for (idx, file) in files.iter().enumerate() {
+        let ctx = scope.ctx(idx, &[]);
+        for tokens in file.tokens.windows(3).chain(file.tokens.windows(5)) {
+            let [start, path @ .., end] = tokens else {
+                continue;
+            };
+            if !matches!(
+                (&start.kind, &end.kind),
+                (TokenKind::Semi, TokenKind::RBracket)
+                    | (TokenKind::LBrace, TokenKind::DotDot | TokenKind::DotDotEq)
+                    | (TokenKind::DotDot | TokenKind::DotDotEq, TokenKind::RBrace)
+            ) {
+                continue;
+            }
+            let TokenKind::Ident(head) = &path[0].kind else {
+                continue;
+            };
+            let name = if path.len() == 1 {
+                head.clone()
+            } else if let (TokenKind::ColonColon, TokenKind::Ident(sym)) =
+                (&path[1].kind, &path[2].kind)
+            {
+                format!("{head}::{sym}")
+            } else {
+                continue;
+            };
+            let span = path[0].span;
+            let Ok(key) = ctx.resolve_const_name(&name, span) else {
+                continue;
+            };
+            if !deferred.contains(&key) {
+                continue;
+            }
+            if start.kind == TokenKind::Semi {
+                ctx.eval_const_len(&key, &name, span)?;
+            } else {
+                return Err(span_error(
+                    PkgErrorCode::ConstEval,
+                    format!("constant '{name}' is not a compile-time integer"),
+                    &scope.spec.name,
+                    span,
+                    scope.source_map,
+                    "use a valid integer constant for this bound",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn eval_local_consts_iteratively(
     local_consts: &BTreeMap<String, (ConstDecl, usize)>,
-    values: &mut BTreeMap<String, i128>,
+    values: &mut EvaluatedConsts,
     const_vis: &BTreeMap<String, (String, String, bool)>,
     spec: &CrateSpec,
     source_map: &SourceMap,
@@ -271,8 +383,8 @@ pub(super) fn eval_local_consts_iteratively(
     let mut order: Vec<String> = Vec::with_capacity(local_consts.len());
 
     for (root_name, (root_decl, _)) in local_consts {
-        if !root_decl.ty.is_integer()
-            || values.contains_key(root_name)
+        if !root_decl.ty.is_numeric()
+            || values.get(root_name).is_some()
             || state.contains_key(root_name)
         {
             continue;
@@ -301,7 +413,7 @@ pub(super) fn eval_local_consts_iteratively(
                 }
                 _ => {}
             }
-            if values.contains_key(&name) {
+            if values.get(&name).is_some() {
                 state.insert(name, 2);
                 continue;
             }
@@ -335,11 +447,20 @@ pub(super) fn eval_local_consts_iteratively(
     }
 
     for mangled_name in order {
-        if values.contains_key(&mangled_name) {
-            continue;
-        }
         let (decl, _) = &local_consts[&mangled_name];
-        let val = eval_const_expr_iter(decl, values, const_vis, spec, source_map)?;
+        let val = match eval_const_expr_iter(decl, values, const_vis, spec, source_map)? {
+            Some(Number::Int(n)) if decl.ty.is_integer() => n,
+            Some(v @ Number::Float(_, width))
+                if decl.ty.is_float() && !(width == Some(FloatTy::F64) && decl.ty == Type::F32) =>
+            {
+                values.floats.insert(mangled_name, v.as_float(&decl.ty));
+                continue;
+            }
+            _ => {
+                values.deferred.insert(mangled_name);
+                continue;
+            }
+        };
         if let Some((lo, hi)) = decl.ty.int_bounds() {
             if !(lo..=hi).contains(&val) {
                 return Err(span_error(
@@ -359,18 +480,18 @@ pub(super) fn eval_local_consts_iteratively(
                 ));
             }
         }
-        values.insert(mangled_name, val);
+        values.integers.insert(mangled_name, val);
     }
     Ok(())
 }
 
-pub(super) fn eval_const_expr_iter(
+fn eval_const_expr_iter(
     decl: &ConstDecl,
-    values: &BTreeMap<String, i128>,
+    values: &EvaluatedConsts,
     const_vis: &BTreeMap<String, (String, String, bool)>,
     spec: &CrateSpec,
     source_map: &SourceMap,
-) -> Result<i128, PkgError> {
+) -> Result<Option<Number>, PkgError> {
     enum Work<'a> {
         Eval(&'a Expr),
         ApplyNeg(Span),
@@ -379,7 +500,7 @@ pub(super) fn eval_const_expr_iter(
     }
 
     let mut work = vec![Work::Eval(&decl.value)];
-    let mut vals: Vec<i128> = Vec::new();
+    let mut vals = Vec::new();
     let wide = decl.ty == Type::U64;
     let fits = |n: &i128| {
         if wide {
@@ -393,11 +514,12 @@ pub(super) fn eval_const_expr_iter(
         match step {
             Work::Eval(expr) => match &expr.kind {
                 ExprKind::SpecInt(n)
-                    if wide && n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() =>
+                    if n.0 > i128::from(i64::MAX) && u64::try_from(n.0).is_ok() =>
                 {
-                    vals.push(n.0)
+                    vals.push(Number::Int(n.0))
                 }
-                ExprKind::Int(n) => vals.push(i128::from(*n)),
+                ExprKind::Int(n) => vals.push(Number::Int(i128::from(*n))),
+                ExprKind::Float(bits) => vals.push(Number::Float(f64::from_bits(*bits), None)),
                 ExprKind::Var(name) => {
                     if let Some((owner_crate, orig_name, is_pub)) = const_vis.get(name) {
                         if owner_crate != &spec.name {
@@ -436,8 +558,10 @@ pub(super) fn eval_const_expr_iter(
                             }
                         }
                     }
-                    if let Some(&v) = values.get(name) {
+                    if let Some(v) = values.get(name) {
                         vals.push(v);
+                    } else if values.deferred.contains(name) {
+                        return Ok(None);
                     } else {
                         return Err(span_error(
                             PkgErrorCode::ConstEval,
@@ -445,7 +569,7 @@ pub(super) fn eval_const_expr_iter(
                             &spec.name,
                             expr.span,
                             source_map,
-                            "const expressions may only reference compile-time integer constants",
+                            "const expressions may only reference compile-time numeric constants",
                         ));
                     }
                 }
@@ -466,18 +590,24 @@ pub(super) fn eval_const_expr_iter(
                     return Err(span_error(
                         PkgErrorCode::ConstEval,
                         format!(
-                            "unsupported expression '{}' in integer const",
+                            "unsupported expression '{}' in numeric const",
                             expr.to_source()
                         ),
                         &spec.name,
                         expr.span,
                         source_map,
-                        "use integer literals, other integer consts, and checked arithmetic operators",
+                        "use numeric literals, other numeric consts, and checked arithmetic operators",
                     ));
                 }
             },
             Work::ApplyNeg(span) => {
-                let v = vals.pop().unwrap_or(0);
+                let v = match vals.pop().unwrap() {
+                    Number::Int(n) => n,
+                    Number::Float(x, ty) => {
+                        vals.push(Number::Float(-x, ty));
+                        continue;
+                    }
+                };
                 let res = v.checked_neg().filter(fits).ok_or_else(|| {
                     span_error(
                         PkgErrorCode::ConstEval,
@@ -488,12 +618,26 @@ pub(super) fn eval_const_expr_iter(
                         "avoid negating i64::MIN",
                     )
                 })?;
-                vals.push(res);
+                vals.push(Number::Int(res));
             }
             Work::ApplyCast(ty, span) => {
-                let v = vals.pop().unwrap_or(0);
+                let value = vals.pop().unwrap();
+                if ty.is_float() {
+                    vals.push(value.as_float(ty));
+                    continue;
+                }
+                let v = match value {
+                    Number::Int(n) => n,
+                    Number::Float(x, _) => {
+                        let Some(n) = checked_float_integer(x, ty) else {
+                            return Ok(None);
+                        };
+                        vals.push(Number::Int(n));
+                        continue;
+                    }
+                };
                 match ty.int_bounds() {
-                    Some((lo, hi)) if (lo..=hi).contains(&v) => vals.push(v),
+                    Some((lo, hi)) if (lo..=hi).contains(&v) => vals.push(Number::Int(v)),
                     _ => {
                         return Err(span_error(
                             PkgErrorCode::ConstEval,
@@ -511,8 +655,26 @@ pub(super) fn eval_const_expr_iter(
                 }
             }
             Work::ApplyBin(op, span) => {
-                let rv = vals.pop().unwrap_or(0);
-                let lv = vals.pop().unwrap_or(0);
+                let right = vals.pop().unwrap();
+                let left = vals.pop().unwrap();
+                let (lv, rv) = match (left, right) {
+                    (Number::Int(a), Number::Int(b)) => (a, b),
+                    (Number::Float(a, l), Number::Float(b, r)) => {
+                        if l.is_some() && r.is_some() && l != r {
+                            return Ok(None);
+                        }
+                        let ty = l.or(r);
+                        let result = if ty == Some(FloatTy::F32) {
+                            float_binary(op, a as f32, b as f32).map(f64::from)
+                        } else {
+                            float_binary(op, a, b)
+                        };
+                        let Some(x) = result else { return Ok(None) };
+                        vals.push(Number::Float(x, ty));
+                        continue;
+                    }
+                    _ => return Ok(None),
+                };
                 let res = match op {
                     BinOp::Add => lv.checked_add(rv),
                     BinOp::Sub => lv.checked_sub(rv),
@@ -569,9 +731,9 @@ pub(super) fn eval_const_expr_iter(
                         "avoid overflow, division by zero, or invalid shifts in const expressions",
                     )
                 })?;
-                vals.push(val);
+                vals.push(Number::Int(val));
             }
         }
     }
-    Ok(vals.pop().unwrap_or(0))
+    Ok(vals.pop())
 }

@@ -210,6 +210,12 @@ impl<'a> UnitCx<'_, 'a> {
         b: LinExpr,
         expr: &Expr,
     ) -> LinExpr {
+        if let Some((num, denom)) = self.division_product(st, ty, &a, &b) {
+            let remainder = self.quotient_value(st, ty, BinOp::Mod, num.clone(), denom);
+            if let Some(value) = num.checked_sub(&remainder) {
+                return value;
+            }
+        }
         let (_, hi) = bounds_of(ty);
         let tmp = match find_product(st, &a, &b) {
             Some(tmp) => tmp.clone(),
@@ -330,6 +336,26 @@ impl<'a> UnitCx<'_, 'a> {
             .zip(extract_lin_bounds(&st.path_conds, b).filter(within))
             .and_then(|(a, b)| product_range(a, b))
             .is_some_and(|range| within(&range))
+    }
+
+    fn division_product(
+        &self,
+        st: &VerifyState,
+        ty: &Type,
+        a: &LinExpr,
+        b: &LinExpr,
+    ) -> Option<(LinExpr, LinExpr)> {
+        let (num, denom) = st.op_terms.iter().find_map(|term| {
+            let [n, d] = term.operands.as_slice() else {
+                return None;
+            };
+            (term.op == BinOp::Div
+                && &term.ty == ty
+                && ((&term.value == a && d == b) || (&term.value == b && d == a)))
+                .then_some((n, d))
+        })?;
+        self.division_defined(st, ty, num, denom, false)
+            .then(|| (num.clone(), denom.clone()))
     }
 
     pub(crate) fn division_defined(
@@ -562,11 +588,44 @@ impl<'a> UnitCx<'_, 'a> {
         }
         if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
             assume_sign(st);
-            Self::quotient_bounds(st, &num, &denom, &q);
+            self.quotient_bounds(st, &num, &denom, &q);
         }
     }
 
-    fn quotient_bounds(st: &mut VerifyState, num: &LinExpr, denom: &LinExpr, q: &LinExpr) {
+    fn quotient_bounds(&self, st: &mut VerifyState, num: &LinExpr, denom: &LinExpr, q: &LinExpr) {
+        if let Some((name, &factor)) = num
+            .coeffs
+            .iter()
+            .next()
+            .filter(|_| num.constant == 0 && num.coeffs.len() == 1)
+        {
+            if factor > 1
+                && self
+                    .prove_internal(
+                        &st.path_conds,
+                        &Formula::le(LinExpr::var(name), denom.clone()),
+                    )
+                    .is_ok()
+            {
+                st.path_conds
+                    .push(Formula::le(q.clone(), LinExpr::constant(factor)));
+            }
+            if let Some((a, b, _)) = st
+                .mul_terms
+                .iter()
+                .find(|(_, _, v)| factor == 1 && v == name)
+            {
+                for (part, scale) in [(a, b), (b, a)] {
+                    let guard = Formula::And(vec![
+                        Formula::le(part.clone(), denom.clone()),
+                        Formula::gt(scale.clone(), LinExpr::constant(0)),
+                    ]);
+                    if self.prove_internal(&st.path_conds, &guard).is_ok() {
+                        st.path_conds.push(Formula::le(q.clone(), scale.clone()));
+                    }
+                }
+            }
+        }
         if let Some(name) = crate::state::single_var(denom) {
             let mut pending: Vec<_> = st.path_conds.iter().collect();
             let mut lower = 0;
@@ -607,6 +666,38 @@ impl<'a> UnitCx<'_, 'a> {
         st.path_conds.push(Formula::le(q.clone(), num.clone()));
     }
 
+    fn square_inequalities(
+        st: &VerifyState,
+        vars: &std::collections::BTreeSet<String>,
+        facts: &mut crate::facts::Facts,
+    ) {
+        for (a, b, cross) in st
+            .mul_terms
+            .iter()
+            .filter(|(_, _, name)| vars.contains(name))
+        {
+            for (x, y) in [(a, b), (b, a)] {
+                let Some(yy) = find_product(st, y, y) else {
+                    continue;
+                };
+                for (base, _, xx) in st.mul_terms.iter().filter(|(u, v, _)| u == v) {
+                    let twice = if base == x {
+                        LinExpr::var(cross).checked_scale(2)
+                    } else if base.checked_scale(2).as_ref() == Some(x) {
+                        Some(LinExpr::var(cross))
+                    } else {
+                        continue;
+                    };
+                    if let Some((sum, rhs)) =
+                        LinExpr::var(xx).checked_add(&LinExpr::var(yy)).zip(twice)
+                    {
+                        facts.push(Formula::ge(sum, rhs));
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn nonlinear_scope(
         &self,
         st: &VerifyState,
@@ -619,12 +710,19 @@ impl<'a> UnitCx<'_, 'a> {
             }
             _ => None,
         };
-        if (assumption.is_none() || st.mul_terms.is_empty())
+        if (assumption.is_none() && st.mul_terms.len() < 3 || st.mul_terms.is_empty())
             && !st.op_terms.iter().any(|t| t.op == BinOp::Div)
         {
             return None;
         }
-        let vars = goal.vars();
+        let mut vars = goal.vars();
+        for term in st.op_terms.iter().filter(|t| t.op == BinOp::Div) {
+            if term.value.coeffs.keys().any(|name| vars.contains(name)) {
+                for operand in &term.operands {
+                    vars.extend(operand.coeffs.keys().cloned());
+                }
+            }
+        }
         let relevant = |value: &LinExpr| value.coeffs.keys().any(|name| vars.contains(name));
         let mut scoped = st.clone();
         if let Some(guard) = assumption {
@@ -642,6 +740,7 @@ impl<'a> UnitCx<'_, 'a> {
                 }
             }
         }
+        Self::square_inequalities(st, &vars, &mut scoped.path_conds);
         let mut positive = Vec::new();
         for term in st
             .op_terms
@@ -664,7 +763,7 @@ impl<'a> UnitCx<'_, 'a> {
                 .is_ok()
             {
                 scoped.path_conds.push(Formula::ge(q.clone(), zero));
-                Self::quotient_bounds(&mut scoped, num, denom, q);
+                self.quotient_bounds(&mut scoped, num, denom, q);
                 positive.push((num, denom, q));
             } else if self
                 .prove(&scoped.path_conds, &Formula::ne(denom.clone(), zero))
@@ -692,23 +791,49 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn in_type_range(&self, st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
+        for term in st
+            .op_terms
+            .iter()
+            .filter(|term| term.op == BinOp::Mod && &term.ty == ty)
+        {
+            if let [n, d] = term.operands.as_slice() {
+                if n.checked_sub(&term.value).as_ref() == Some(value)
+                    && self.division_defined(st, ty, n, d, false)
+                {
+                    return true;
+                }
+            }
+        }
         if let Some(name) = crate::state::single_var(value) {
             if let Some((a, b, _)) = st.mul_terms.iter().find(|(_, _, n)| n == name) {
                 if Self::bounded_product(st, ty, a, b) {
                     return true;
                 }
             }
-            if let Some(term) = st
-                .op_terms
-                .iter()
-                .find(|t| t.op == BinOp::Div && &t.ty == ty && &t.value == value)
-            {
+            if let Some(term) = st.op_terms.iter().find(|t| {
+                matches!(t.op, BinOp::Div | BinOp::Mod) && &t.ty == ty && &t.value == value
+            }) {
                 if let [num, denom] = term.operands.as_slice() {
                     return self.division_defined(st, ty, num, denom, true);
                 }
             }
         }
         self.check_type_range(st, value, ty, true)
+    }
+
+    fn product_sum_bounds(st: &VerifyState, value: &LinExpr) -> Option<(i128, i128)> {
+        value.coeffs.iter().try_fold(
+            (value.constant, value.constant),
+            |(lo, hi), (name, &coefficient)| {
+                let (a, b, _) = st.mul_terms.iter().find(|(_, _, n)| n == name)?;
+                let range = product_range(
+                    extract_lin_bounds(&st.path_conds, a)?,
+                    extract_lin_bounds(&st.path_conds, b)?,
+                )?;
+                let (min, max) = product_range(range, (coefficient, coefficient))?;
+                Some((lo.checked_add(min)?, hi.checked_add(max)?))
+            },
+        )
     }
 
     fn check_type_range(
@@ -721,6 +846,11 @@ impl<'a> UnitCx<'_, 'a> {
         let (lo, hi) = bounds_of(ty);
         if extract_lin_bounds(&st.path_conds, value)
             .is_some_and(|(min, max)| min >= lo && max <= hi)
+        {
+            return true;
+        }
+        if !st.mul_terms.is_empty()
+            && Self::product_sum_bounds(st, value).is_some_and(|(min, max)| min >= lo && max <= hi)
         {
             return true;
         }
@@ -1034,6 +1164,10 @@ impl<'a> UnitCx<'_, 'a> {
         usage: ProductUse,
     ) -> Option<LinExpr> {
         let mathematical = usage == ProductUse::Equality && ty == Type::I64;
+        if let Some((num, denom)) = self.division_product(st, &ty, &a, &b) {
+            let rem = self.theory_lin(st, &ty, BinOp::Mod, num.clone(), denom)?;
+            return num.checked_sub(&rem);
+        }
         let (a, b) = if find_product(st, &a, &b).is_some() {
             (a, b)
         } else {

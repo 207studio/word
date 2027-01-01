@@ -526,25 +526,86 @@ fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Opt
     Some(ty.to_ast(&Default::default()).display())
 }
 
-fn has_io_edit(body: &[word_ast::Stmt], calls: &BTreeSet<(usize, usize)>) -> bool {
-    use word_ast::StmtKind::*;
-    body.iter().any(|stmt| {
-        calls.contains(&(stmt.span.line, stmt.span.col))
-            || match &stmt.kind {
-                If {
-                    then_body,
-                    else_body,
-                    ..
-                } => has_io_edit(then_body, calls) || has_io_edit(else_body, calls),
-                While {
-                    test_prefix, body, ..
-                } => has_io_edit(test_prefix, calls) || has_io_edit(body, calls),
-                Match { arms, .. } | LetMatch { arms, .. } => {
-                    arms.iter().any(|arm| has_io_edit(&arm.body, calls))
-                }
-                _ => false,
+fn inserted(mut at: usize, rounds: &[Vec<Change>]) -> bool {
+    for change in rounds.iter().rev().flatten() {
+        if at >= change.start {
+            if at < change.start + change.inserted {
+                return true;
             }
-    })
+            at = at - change.inserted + change.end - change.start;
+        }
+    }
+    false
+}
+
+fn collection_call(name: &str) -> bool {
+    matches!(
+        name,
+        "vec_new" | "map_new" | "string_new" | "string_from_str"
+    )
+}
+
+fn synthetic_effects(
+    file: &str,
+    text: &str,
+    changes: &[Vec<Change>],
+    imported: bool,
+) -> Option<Vec<EditCandidate>> {
+    use TokenKind::*;
+    let scan = Scan::new(text).ok()?;
+    let mut parsed = scan.tokens.clone();
+    for i in (1..parsed.len()).rev() {
+        if parsed[i].kind == Bang && matches!(&parsed[i - 1].kind, Ident(name) if name == "println")
+        {
+            parsed.remove(i);
+        }
+    }
+    let program = word_parse::Parser::new(parsed)
+        .parse_program_syntax()
+        .ok()?;
+    let snapshot = SourceSnapshot::new(0, text);
+    let mut edits = Vec::new();
+    for f in &program.functions {
+        if f.is_proof() || f.is_extern_c {
+            continue;
+        }
+        let Some(open) = super::candidates::brace(&scan, &f.body) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut effects = BTreeSet::new();
+        for i in open + 1..scan.tokens.len() {
+            match &scan.tokens[i].kind {
+                LBrace => depth += 1,
+                RBrace if depth == 0 => break,
+                RBrace => depth -= 1,
+                Ident(name)
+                    if name == "io"
+                        && scan.tokens[i + 1].kind == Dot
+                        && matches!(&scan.tokens[i + 2].kind, Ident(method) if matches!(method.as_str(), "print" | "println"))
+                        && inserted(scan.spans[i].start, changes) =>
+                {
+                    effects.insert("io");
+                }
+                Ident(name)
+                    if collection_call(name)
+                        && !matches!(scan.tokens[i - 1].kind, Dot | ColonColon)
+                        && matches!(scan.tokens[i + 1].kind, LParen | ColonColon)
+                        && (imported || inserted(scan.spans[i].start, changes)) =>
+                {
+                    effects.insert("mem");
+                }
+                _ => (),
+            }
+        }
+        effects.retain(|&e| !f.effects.iter().any(|existing| existing == e));
+        if !effects.is_empty() {
+            let added = effects.into_iter().collect::<Vec<_>>().join(", ");
+            edits.extend(effect_edit(file, &snapshot, &scan, f, &added));
+        }
+    }
+    edits.sort_by_key(|edit| edit.start_byte);
+    Some(edits)
 }
 
 pub(crate) fn call_edits(
@@ -637,31 +698,6 @@ pub(crate) fn call_edits(
         )?);
         limit = first;
     }
-    let io_calls: BTreeSet<_> = edits
-        .iter()
-        .filter(|e| e.replacement.starts_with("io."))
-        .map(|e| (e.start_line, e.start_col))
-        .collect();
-    if macros && !io_calls.is_empty() {
-        let mut parsed = tokens.clone();
-        for i in (1..parsed.len()).rev() {
-            if parsed[i].kind == Bang
-                && matches!(&parsed[i - 1].kind, Ident(name) if name == "println")
-            {
-                parsed.remove(i);
-            }
-        }
-        if let Ok(program) = word_parse::Parser::new(parsed).parse_program_syntax() {
-            for f in &program.functions {
-                if f.is_proof() || f.is_extern_c || f.effects.iter().any(|e| e == "io") {
-                    continue;
-                }
-                if has_io_edit(&f.body, &io_calls) {
-                    edits.extend(effect_edit(file, &snapshot, scan, f, "io"));
-                }
-            }
-        }
-    }
     edits.sort_by_key(|e| e.start_byte);
     (!edits.is_empty()).then_some(edits)
 }
@@ -709,8 +745,7 @@ fn missing_import(
             || matches!(&token.kind, Ident(name) if name == "Vec" || name == "String")
                 && scan.tokens[i + 1].kind == ColonColon
                 && scan.tokens[i + 2].kind == New
-            || unknown_receiver
-                && matches!(&token.kind, Ident(name) if matches!(name.as_str(), "vec_new" | "map_new" | "string_new" | "string_from_str"))
+            || unknown_receiver && matches!(&token.kind, Ident(name) if collection_call(name))
         {
             needed.insert("std_collections");
         }
@@ -832,6 +867,7 @@ pub fn planned_edits(
 #[derive(PartialEq, Eq)]
 pub enum Repair {
     Import,
+    ReturnKeyword,
     Syntax,
     Insertion,
 }
@@ -886,7 +922,8 @@ impl History {
         if !local.is_empty() {
             let mut out = text.to_owned();
             let mut changes = Vec::new();
-            let mut repair = Repair::Syntax;
+            let mut repair = Repair::ReturnKeyword;
+            let mut imported = false;
             if let Some(replacement) = snapshot
                 .std_root
                 .as_deref()
@@ -899,6 +936,7 @@ impl History {
                     end: start,
                     inserted: replacement.len(),
                 }]);
+                imported = replacement.contains("use std_collections::*;");
                 repair = Repair::Import;
             }
             for _ in 0..LIMIT {
@@ -912,6 +950,11 @@ impl History {
                     };
                     edits = calls;
                 }
+                if repair == Repair::ReturnKeyword
+                    && edits.iter().any(|edit| edit.replacement != "ret")
+                {
+                    repair = Repair::Syntax;
+                }
                 for edit in edits.iter().rev() {
                     out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
                 }
@@ -921,6 +964,17 @@ impl History {
                 changes.push(edits.iter().map(Change::from).collect());
             }
             if !changes.is_empty() {
+                if let Some(effects) =
+                    synthetic_effects(file, &out, &changes, imported).filter(|e| !e.is_empty())
+                {
+                    for edit in effects.iter().rev() {
+                        out.insert_str(edit.start_byte, &edit.replacement);
+                    }
+                    if !self.visit(&out) {
+                        return Vec::new();
+                    }
+                    changes.push(effects.iter().map(Change::from).collect());
+                }
                 return vec![Proposal {
                     text: out,
                     changes,

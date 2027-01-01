@@ -80,6 +80,21 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
         Some(())
     }
 
+    fn constructor(sig: &FnDecl) -> bool {
+        let [Stmt {
+            kind: StmtKind::Return(expr),
+            ..
+        }] = sig.body.as_slice()
+        else {
+            return false;
+        };
+        match (&sig.ret_ty, &expr.kind) {
+            (Type::Enum(_), ExprKind::EnumVariant { .. }) => true,
+            (Type::Struct(expected), ExprKind::StructLit { name, .. }) => name == expected,
+            _ => false,
+        }
+    }
+
     fn call(
         &mut self,
         owner: &str,
@@ -131,17 +146,7 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 || inline
                     && !sig.is_ghost
                     && matches!(self.purpose, Purpose::Definition)
-                    && matches!(sig.ret_ty, Type::Enum(_))
-                    && matches!(
-                        sig.body.as_slice(),
-                        [Stmt {
-                            kind: StmtKind::Return(Expr {
-                                kind: ExprKind::EnumVariant { .. },
-                                ..
-                            }),
-                            ..
-                        }]
-                    ))
+                    && Self::constructor(&sig))
             || sig.params.len() != args.len()
             || sig.params.iter().any(|p| {
                 p.refinement.is_some()
@@ -264,7 +269,12 @@ impl<'s, 'v, 'p> Expansion<'s, 'v, 'p> {
                 fields,
                 type_args,
             } if matches!(self.purpose, Purpose::Definition)
-                && word_ast::tuple_arity(name) == Some(fields.len()) =>
+                && (word_ast::tuple_arity(name) == Some(fields.len())
+                    || type_args.is_empty()
+                        && self
+                            .cx
+                            .equality_fields(owner, &Type::Struct(name.clone()))
+                            .is_some()) =>
             {
                 ExprKind::StructLit {
                     name: name.clone(),
@@ -597,6 +607,16 @@ impl UnitCx<'_, '_> {
             .is_some()
     }
 
+    pub(crate) fn replay_expression(&self, f: &FnDecl, expr: &Expr) -> Option<Expr> {
+        let mut entry = VerifyState::new();
+        entry.crate_name.clone_from(&f.crate_name);
+        let subst = HashMap::new();
+        let mut expansion = Expansion::new(self);
+        expansion.inputs = Some((&entry, &subst));
+        expansion.replay = true;
+        expansion.expr(expr, &f.crate_name, None, 0)
+    }
+
     pub(crate) fn inline_return_call(&self, f: &FnDecl) -> Option<FnDecl> {
         let [Stmt {
             kind: StmtKind::Return(expr),
@@ -609,19 +629,19 @@ impl UnitCx<'_, '_> {
             return None;
         };
         if !f.ret_ty.is_integer()
-            || !args
-                .iter()
-                .any(|e| matches!(e.kind, ExprKind::Call { .. } | ExprKind::EnumVariant { .. }))
+            || self.view.sig_named(&f.crate_name, callee).is_none()
+            || !args.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    ExprKind::Call { .. }
+                        | ExprKind::EnumVariant { .. }
+                        | ExprKind::StructLit { .. }
+                )
+            })
         {
             return None;
         }
-        let mut entry = VerifyState::new();
-        entry.crate_name.clone_from(&f.crate_name);
-        let subst = HashMap::new();
-        let mut expansion = Expansion::new(self);
-        expansion.inputs = Some((&entry, &subst));
-        expansion.replay = true;
-        let value = expansion.call(&f.crate_name, callee, args, None, 0)?;
+        let value = self.replay_expression(f, expr)?;
         let mut replay = f.clone();
         replay.body[0].kind = StmtKind::Return(value);
         Some(replay)

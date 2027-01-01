@@ -19,9 +19,10 @@ pub struct Verification {
     pub trust: Trust,
 }
 
-fn graph_inputs(graph: &WorkspaceGraph) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_8");
+fn graph_inputs(graph: &WorkspaceGraph, root: &Path) -> Option<DomainHasher> {
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_9");
     hash.write_str(&graph.target);
+    dependencies::hash_seed(&mut hash, graph, Some(root))?;
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
         let spec = &graph.crates[name];
@@ -89,13 +90,12 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     if !load::uses_std(&text, &root) {
         return None;
     }
-    if record::ProofSource::open(&root)
-        .is_some_and(|source| dependencies::missing_target(&source, req.target))
+    if record::ProofSource::open(&root).is_some() && dependencies::missing_target(&root, req.target)
     {
-        crate::trust::warn_seed_miss(req.target);
+        crate::trust::warn_seed(req.target, None);
     }
     let graph = single_file_graph(entry, req.target, &root, &text).ok()?;
-    let mut hash = graph_inputs(&graph)?;
+    let mut hash = graph_inputs(&graph, &root)?;
     let mut paths = selected_sources(&graph).ok()?;
     let main = paths.pop()?;
     let canonical = entry.canonicalize().ok()?;
@@ -150,7 +150,9 @@ fn read_summary(dir: &Path, key: &str, locations: &RootLocations) -> Option<(Sta
     let record = record::read(dir, DOMAIN_PROOF, key, b"verify")?;
     let [proven_obligations, eliminated_bounds_checks, eliminated_div_checks] = record.counts;
     let (count, payload) = record.payload.split_first_chunk::<4>()?;
-    let trust = Trust::decode_strict(payload, locations)?;
+    let (notice, payload) = payload.split_at_checked(payload.iter().position(|b| *b == 0)?)?;
+    let trust = Trust::decode_strict(&payload[1..], locations)?;
+    crate::trust::replay_seed(std::str::from_utf8(notice).ok()?);
     let total_functions = u32::from_le_bytes(*count) as usize;
     Some((
         Stats {
@@ -166,7 +168,9 @@ fn read_summary(dir: &Path, key: &str, locations: &RootLocations) -> Option<(Sta
 }
 
 fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, RootLocations)> {
-    let mut hash = graph_inputs(&ws.graph)?;
+    let first = ws.graph.topo_order.first()?;
+    let std_root = ws.graph.crates[first].root_dir.parent()?.parent()?;
+    let mut hash = graph_inputs(&ws.graph, std_root)?;
     let (root, deps) = ws.graph.topo_order.split_last()?;
     if root != "root" {
         return None;
@@ -198,6 +202,8 @@ impl Verification {
             .ok()?
             .to_le_bytes()
             .to_vec();
+        payload.extend_from_slice(crate::trust::seed_notice().as_bytes());
+        payload.push(0);
         payload.extend(self.trust.encode_strict(&locations)?);
         let counts = [
             report.proven_obligations,

@@ -174,6 +174,27 @@ impl UnitCx<'_, '_> {
         }
     }
 
+    pub(crate) fn constructor_fields(
+        &self,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+        expr: &Expr,
+        ty: &Type,
+    ) -> Option<Vec<(String, LinExpr)>> {
+        if !matches!(expr.kind, ExprKind::StructLit { .. })
+            || &self.contract_operand_type(st, expr)? != ty
+        {
+            return None;
+        }
+        let mut bindings = Vec::new();
+        for (path, field_ty) in self.equality_fields(&st.crate_name, ty)? {
+            if let Value::Scalar(value) = self.contract_field(st, subst, expr, &path, &field_ty)? {
+                bindings.push((path, value));
+            }
+        }
+        Some(bindings)
+    }
+
     fn contract_field(
         &self,
         st: &VerifyState,

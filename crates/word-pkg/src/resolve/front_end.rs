@@ -7,9 +7,7 @@ use word_parse::parser::Parser;
 
 use super::alias_budget::AliasScope;
 use super::aliases::{alias_decls, order_local_aliases, referenced_names, AliasDecl, AliasMap};
-use super::consts::{
-    module_const_scopes, names_negative_bound_length, unfoldable_const_error, ConstValues,
-};
+use super::consts::{module_const_scopes, unfoldable_const_error, ConstValues};
 use super::errors::syntax_error;
 use super::imports::{
     augment_known_types_for_file, build_base_known_types, build_file_scope, CrateTypes, KnownTypes,
@@ -191,9 +189,15 @@ pub(super) fn parse_crate(input: CrateInput<'_>) -> Result<FrontEnd, PkgError> {
             .unwrap_or_else(|| {
                 let file = tf.path.to_string_lossy();
                 let mut error = syntax_error(&e, false, &spec.name, &file);
-                if names_negative_bound_length(&e, &tf.tokens) {
+                if let Some(name) = e
+                    .split_once(": negative array ")
+                    .and_then(|(_, rest)| rest.split('\'').nth(1))
+                {
                     error.code = PkgErrorCode::ConstEval;
-                    return error;
+                    error.message =
+                        format!("array length constant '{name}' must be a non-negative integer");
+                    return error
+                        .with_hint("use a valid non-negative integer for the array length");
                 }
                 let Some(snapshot) = source_map.snapshot(tf.file_id) else {
                     return error;

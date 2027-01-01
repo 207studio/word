@@ -357,8 +357,6 @@ fn import_and_syntax_edits_survive_a_remaining_proof_error() {
         "{json}"
     );
     let repaired = fs::read_to_string(file).unwrap();
-    assert!(
-        repaired.starts_with("use std_core::*;") && repaired.ends_with("ret 2; }"),
-        "{repaired}"
-    );
+    assert_eq!(repaired, "use std_core::*;\n\nfn main() -> i64 ens ret == 0 {\n    let v: Option<i64> = Option::Some(2);\n    ret 2;\n}\n");
+    invoke(&dir, &["fmt", "--check", "main.word"], 0);
 }

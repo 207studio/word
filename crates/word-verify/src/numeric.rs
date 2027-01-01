@@ -46,6 +46,23 @@ fn float_integer_range(value: &FloatValue, to: &Type) -> Option<Formula> {
     Some(Formula::And(vec![lower, bound(BinOp::Lt, hi + 1)?]))
 }
 
+fn truncated_bounds(st: &VerifyState, value: &FloatValue) -> Option<(i128, i128)> {
+    let FloatValue::Symbol(key, _) = value else {
+        return None;
+    };
+    let ord = LinExpr::var(format!("{}ord:{key}", word_verify_logic::float::FLOAT_ATOM));
+    let (lo, hi) = extract_lin_bounds(&st.path_conds, &ord)?;
+    let truncate = |n: i128| {
+        let magnitude = u64::try_from(n.unsigned_abs()).ok()?;
+        if magnitude >= f64::INFINITY.to_bits() {
+            return None;
+        }
+        let bits = magnitude | (u64::from(n < 0) << 63);
+        Some(f64::from_bits(bits).trunc() as i128)
+    };
+    Some((truncate(lo)?, truncate(hi)?))
+}
+
 fn is_arithmetic(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
 }
@@ -1129,6 +1146,16 @@ impl<'a> UnitCx<'_, 'a> {
                             .is_ok()
                     }) {
                         st.proven_obligations += 1;
+                        if let Some((lo, hi)) = value.and_then(|v| truncated_bounds(st, v)) {
+                            let result = st.fresh("cast");
+                            self.assume_range_for_type(st, to, &result);
+                            let cast = LinExpr::var(result);
+                            st.path_conds
+                                .push(Formula::ge(cast.clone(), LinExpr::constant(lo)));
+                            st.path_conds
+                                .push(Formula::le(cast.clone(), LinExpr::constant(hi)));
+                            return ExprInfo::with_lin(cast, to.clone());
+                        }
                     } else {
                         self.emit_fn_diag(
                             f,

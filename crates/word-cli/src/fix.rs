@@ -357,7 +357,8 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }
-            needs_format |= repaired_syntax;
+            needs_format |=
+                repaired_syntax && (review.exit == 0 || repair != plan::Repair::ReturnKeyword);
             steps.extend(changes);
             let partial = !propagating
                 && current.has_certain_edits()
@@ -390,15 +391,24 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
     }
     if let Some((mut candidate, mut review, count)) = verified {
         steps.truncate(count);
-        if review.exit == 0 && needs_format {
-            let formatted = crate::fmt::format_source(&candidate).map_err(io::Error::other)?;
-            if formatted != candidate {
-                review = review_text(opts, &snapshot, &formatted, lock, Some(&candidate))?;
-                if review.exit != 0 {
-                    return Ok(Plan::unchanged("rejected", review));
+        let unresolved_constructor = review
+            .problems
+            .iter()
+            .any(|p| p.code == "E_UNKNOWN_FN" && p.message.contains("Vec::new"));
+        if needs_format && !unresolved_constructor {
+            let formatted = match crate::fmt::format_source(&candidate) {
+                Ok(text) => Some(text),
+                Err(_) if review.exit != 0 => None,
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if let Some(formatted) = formatted.filter(|text| text != &candidate) {
+                let replay = review_text(opts, &snapshot, &formatted, lock, Some(&candidate))?;
+                if replay.exit > review.exit || replay.weakened() {
+                    return Ok(Plan::unchanged("rejected", replay));
                 }
                 steps.push(plan::format_changes(&candidate, &formatted).map_err(io::Error::other)?);
                 candidate = formatted;
+                review = replay;
             }
         }
         snapshot.validate(req, &candidate)?;

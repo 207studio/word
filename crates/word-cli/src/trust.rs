@@ -72,15 +72,31 @@ pub fn declaration_counts(program: &ast::Program) -> String {
 }
 
 static SOLVER_UNAVAILABLE: std::sync::Once = std::sync::Once::new();
-static SEED_MISSES: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-const SEED_CODE: &str = "W_TARGET_SEED_MISS";
+static SEED_WARNING: std::sync::OnceLock<(&str, String, String)> = std::sync::OnceLock::new();
+const TARGET_MISS: &str = "W_TARGET_SEED_MISS";
+const SEED_MISMATCH: &str = "W_STD_SEED_MISMATCH";
 
-pub fn warn_seed_miss(target: &str) {
+pub fn warn_seed(target: &str, mismatch: Option<&str>) {
     use std::io::Write;
-    let message = format!("seeded stdlib cache does not contain target '{target}'; missing proofs will be verified locally (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}')");
-    if SEED_MISSES.lock().unwrap().insert(message.clone()) {
-        eprintln!("warning[{SEED_CODE}]: {message}");
+    SEED_WARNING.get_or_init(|| {
+        let (code, reason) = match mismatch {
+            Some(name) => (SEED_MISMATCH, format!("seeded stdlib cache did not match current compiler/sources for '{name}' on target '{target}'")),
+            None => (TARGET_MISS, format!("seeded stdlib cache does not contain target '{target}'")),
+        };
+        let message = format!("{reason}; missing proofs will be verified locally (run 'wordc ws verify <std_dir> --seed-std-cache --target={target}')");
+        eprintln!("warning[{code}]: {message}");
         let _ = std::io::stderr().flush();
+        (code, message, format!("{target} {}", mismatch.unwrap_or_default()))
+    });
+}
+
+pub fn seed_notice() -> &'static str {
+    SEED_WARNING.get().map_or("", |(_, _, notice)| notice)
+}
+
+pub fn replay_seed(notice: &str) {
+    if let Some((target, name)) = notice.split_once(' ') {
+        warn_seed(target, (!name.is_empty()).then_some(name));
     }
 }
 
@@ -729,9 +745,9 @@ impl Trust {
 
     fn warnings(&self, unverified: &[String]) -> Vec<String> {
         let mut warnings = Vec::new();
-        for message in SEED_MISSES.lock().unwrap().iter() {
+        if let Some((code, message, _)) = SEED_WARNING.get() {
             warnings.push(format!(
-                r#"{{"code": "{SEED_CODE}", "message": {}}}"#,
+                r#"{{"code": "{code}", "message": {}}}"#,
                 json_str(message)
             ));
         }
