@@ -82,7 +82,7 @@ fn mutate(dir: &Scratch, file: &str, from: &str, to: &str) {
 
 #[test]
 fn locked_receipt_binds_both_trees_and_policy() {
-    let dir = workspace(&format!("{APP}#1\n"), MAIN);
+    let dir = workspace(&format!("{APP}version = \"0.1.0\"\n#1\n"), MAIN);
     let check = || {
         let cold = agent(&dir, LOCK, 0);
         assert!(count(&cold, "verify_us") > 0, "{cold}");
@@ -94,6 +94,10 @@ fn locked_receipt_binds_both_trees_and_policy() {
     check();
     for root in ["base", "a"] {
         mutate(&dir, &format!("{root}/Word.toml"), "#1", "#2");
+        let hit = agent(&dir, LOCK, 0);
+        warm(&hit, 1);
+        assert_eq!(count(&hit, "verify_us"), 0, "{hit}");
+        mutate(&dir, &format!("{root}/Word.toml"), "0.1.0", "0.2.0");
         check();
         mutate(&dir, &format!("{root}/main.word"), "ret 2", "ret 3");
         check();

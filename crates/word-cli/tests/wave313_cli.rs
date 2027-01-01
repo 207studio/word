@@ -244,9 +244,24 @@ fn workspace_receipts_track_bytes_options_and_dependencies() {
     };
     check();
     for (file, text) in [
-        ("a/Word.toml", format!("{app}\n")),
+        ("a/Word.toml", format!("{app}\n# comment\n")),
+        (
+            "kit/crates/std-example/Word.toml",
+            format!("{manifest}\n# comment\n"),
+        ),
+    ] {
+        write(&dir, file, text);
+        let warm = agent(&dir, args, 0);
+        assert_eq!(count(&warm, "verify_us"), 0, "{warm}");
+        assert_eq!(count(&warm, "cache_hits"), 2, "{warm}");
+    }
+    for (file, text) in [
+        ("a/Word.toml", format!("{app}version = \"0.2.0\"\n")),
         ("a/src/lib.word", format!("{source}\n")),
-        ("kit/crates/std-example/Word.toml", format!("{manifest}\n")),
+        (
+            "kit/crates/std-example/Word.toml",
+            format!("{manifest}version = \"0.2.0\"\n"),
+        ),
         (dep, SOURCE.replace("ret 2", "ret 1 + 1")),
     ] {
         write(&dir, file, text);

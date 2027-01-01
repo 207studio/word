@@ -681,7 +681,7 @@ fn interpreter_runs_std_programs_with_step_and_leak_limits() {
 
     t.write(
         "app/leak.word",
-        "fn main() -> i64\n  eff { mem }\n{\n  let p = mem.alloc(8)\n  ret 0\n}\n",
+        "fn main() -> i64\n  eff { mem, raw_mem }\n{\n  let p = mem.alloc(8)\n  ret 0\n}\n",
     );
     wordc(&app, &["run", "--interp", "--leak-check", "leak.word"])
         .assert(97)
