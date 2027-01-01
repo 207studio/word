@@ -244,7 +244,7 @@ fn binary_diagnostics_and_proof_gate_survive_rescheduling() {
         &format!(
             "{}\n{}",
             PROGRAM.replace("ret 1;", "ret 0;"),
-            "fn unknown(x: f64) -> f64 ens ret == x { ret x }"
+            "fn unknown(x: f64) -> f64 req 0.0 <= x && x <= 10.0 ens ret >= 0.0 { ret x * x - 2.0 * x + 1.0 }"
         ),
     );
     let serial = case.run(BUILD, &["--jobs=1"], 1);

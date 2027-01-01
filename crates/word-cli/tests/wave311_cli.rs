@@ -370,13 +370,14 @@ fn main() -> i64 { let a = helper(3); ret nonneg(3) +% helper(a); }";
         base.replace("ens ret >= 0", "ens ret == 2")
             .replace("req n >= -100", ""),
         base.replace("inv i >= 0", "inv i >= -1"),
-        base.replace("n < 0", "n < -1"),
+        base.replace("n < 0", "0 > n"),
         base.replace("helper(a)", "helper(2)"),
     ] {
         write(&dir, "a.word", &ok);
         run(&dir, &verify, 0);
     }
     for bad in [
+        base.replace("n < 0", "n < -1"),
         base.replace("n < 0", "n <= 0"),
         base.replace("n < 0", "n == 1"),
         base.replace("ret 2;", "rt.trap();"),

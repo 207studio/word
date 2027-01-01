@@ -384,9 +384,14 @@ fn spec_lock_distinguishes_literals_from_trust_sites() {
     let check = |src: &str| spec_lock::check_spec_lock_sources(base, src, "c.word").unwrap();
     assert!(check(r#"fn g() { let s = "rt.trap()"; } fn f() { rt.trap() }"#).is_empty());
     let moved = check("fn f() {} fn g() { rt.trap() }");
-    assert_eq!(moved.len(), 1);
-    assert_eq!(moved[0].function, "g");
-    assert_eq!(check("fn f() { rt.trap(); rt.trap() } fn g() {}").len(), 1);
+    assert_eq!(moved.len(), 2);
+    assert!(moved.iter().any(|d| d.function == "f"));
+    assert!(moved.iter().any(|d| d.function == "g"));
+    let extra = check("fn f() { rt.trap(); rt.trap() } fn g() {}");
+    assert!(!extra.is_empty());
+    assert!(extra
+        .iter()
+        .all(|d| d.code == "E_SPEC_WEAKENED" && d.function == "f"));
 }
 
 #[test]

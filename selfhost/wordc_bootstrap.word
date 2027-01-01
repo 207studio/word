@@ -361,7 +361,7 @@ fn lex_one_tok(st: i64, src: i64, slen: i64, i: i64) -> i64
     }
     // Decimal literal
     if is_digit(ch) == 1 {
-        let num = ch - '0'
+        let num = (ch as i64) - '0'
         let j = i + 1
         while j < slen
             inv j >= i + 1 && j <= slen
@@ -369,7 +369,7 @@ fn lex_one_tok(st: i64, src: i64, slen: i64, i: i64) -> i64
         {
             let d = mem.load_u8(src, j)
             if is_digit(d) == 0 { break }
-            num = wrapping_add(wrapping_mul(num, 10), d - '0')
+            num = wrapping_add(wrapping_mul(num, 10), (d as i64) - '0')
             j = j + 1
         }
         push_tok(st, 11, num)
