@@ -353,7 +353,8 @@ fn plan(opts: &Options, lock: Option<&Path>, progress: &mpsc::Sender<Review>) ->
                 return Ok(Plan::unchanged("unresolved", original));
             }
             let repaired_syntax = repair != plan::Repair::Insertion && review.exit <= 1;
-            let propagating = opts.flags.allow_safe_effects && review.propagates_effects(current);
+            let propagating = (lock.is_none() || opts.flags.allow_safe_effects)
+                && review.propagates_effects(current);
             if !repaired_syntax && !propagating && !review.reduces(current, &insertions) {
                 continue;
             }

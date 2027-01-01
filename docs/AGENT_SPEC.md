@@ -15,7 +15,7 @@ wordc ws build <dir> --crate=<name> [--linker=none]
 wordc ws audit <dir> --format=agent
 ```
 
-Save the baseline. Keep the target and imports fixed. A `--target` that differs from the seeded stdlib target triggers `W_TARGET_SEED_MISS`. A stale stdlib seed adds `W_STD_SEED_MISMATCH` to agent JSON `"warnings"`. Require exit 0 and `"ok": true`.
+Save the baseline. Keep the target and imports fixed. A `--target` that differs from the seeded stdlib target triggers `W_TARGET_SEED_MISS`. A stale stdlib seed adds `W_STD_SEED_MISMATCH` to agent JSON `"warnings"`. Both seed warnings are advisory even under `--deny-warnings`. Require exit 0 and `"ok": true`.
 
 - 0 means success. Native `run` and `ws run` forward program status (Unix signal N gives 128 + N).
 - 1 covers verification rejection (including type, ownership, effect, mono and proof errors), lock failure, merge conflicts, failed tests and changes needed by `fmt --check`.
@@ -122,7 +122,7 @@ OS services, synchronization and threads. These permissions alone add no trust a
 Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
 
-- `stack_bound` and `W_STACK_BOUND` flag potentially unbounded stack use even with a termination measure.
+- `stack_bound` and `W_STACK_BOUND` flag potentially unbounded stack use even with a termination measure. A static frame over 64 KiB triggers `W_STACK_BOUND`. Over 8 MiB, verification fails with `E_STACK_FRAME_LIMIT`.
   `wordc run --interp --call-depth=N <file>` sets the recursion limit (default 512). `--steps=N` caps steps.
 - `user_trust_assumptions` includes `rt.trap` even in uncalled user functions.
 - `std_trust_assumptions` lists library markers. For binaries it includes only reachable std `rt.trap` calls.
@@ -245,6 +245,6 @@ fn main() -> i64 eff { io } { close(Ticket { id: 9 }); ret 0; }
 1. Return values with `ret`. An expression statement alone does not return a function result.
 2. For Vec, call `ys.len()` at runtime and use `ys.len` in contracts. `Vec::swap(i, j)` accepts any `0 <= i, j < len`. It exchanges the elements even when `i > j` and does nothing when `i == j`.
 3. Construct with `vec_new::<T>()`. Avoid Rust's `Vec::new()`.
-4. Prove ordinary integer arithmetic cannot overflow. Choose `+%` only for intentional wrapping.
+4. Prove ordinary integer arithmetic cannot overflow. Like other narrow integers (`i8` through `u32`), `u8` checks `+`, `-`, `*` against its range (`0..=255`). Use `+%`, `-%`, `*%` to wrap modulo 256.
 5. For `u64` division `a / b`, establish `req b > 0` or guard the operation.
 6. Under `--spec-lock`, preserve baseline guarantees. Never remove `ens` or add caller obligations to hide a failure. Restore the contract and repair the implementation or proof.

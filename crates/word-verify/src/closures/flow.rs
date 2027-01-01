@@ -231,6 +231,31 @@ struct Liveness<'a> {
 }
 
 impl<'a> Liveness<'a> {
+    fn next_receiver(&self, state: &Flow, lhs: &Expr, rhs: &Expr) -> Option<usize> {
+        let ExprKind::Call { callee, .. } = &rhs.kind else {
+            return None;
+        };
+        if self.last.get(callee.as_str()) != Some(&(self.stmt, 1)) {
+            return None;
+        }
+        let i = state.find(callee)?;
+        if i < self.mark || state.locals[i].callback.as_ref()?.sig.kind != CallableKind::FnMut {
+            return None;
+        }
+        visit(&[], Some(lhs), |e| {
+            !matches!(
+                e.kind,
+                ExprKind::Var(_)
+                    | ExprKind::Int(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::BinOp(..)
+                    | ExprKind::UnOp(..)
+            )
+        })
+        .is_none()
+        .then_some(i)
+    }
+
     fn new(mark: usize, stmts: &'a [Stmt]) -> Self {
         let mut last = HashMap::new();
         for (i, stmt) in stmts.iter().enumerate().rev() {
@@ -364,7 +389,14 @@ impl Check<'_, '_> {
         live: &mut Liveness<'_>,
     ) -> Result<(), String> {
         if let ExprKind::BinOp(BinOp::And | BinOp::Or, lhs, rhs) = &expr.kind {
-            self.sequenced_expr(state, lhs, live)?;
+            if let Some(i) = live.next_receiver(state, lhs, rhs) {
+                let mut reading = state.clone();
+                reading.locals[i].callback.as_mut().unwrap().env.end_loans();
+                self.expr(&mut reading, lhs)?;
+                live.finish_operand(lhs);
+            } else {
+                self.sequenced_expr(state, lhs, live)?;
+            }
             live.end_dead_loans(state);
             let skipped = state.clone();
             self.sequenced_expr(state, rhs, live)

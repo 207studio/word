@@ -1089,14 +1089,12 @@ impl History {
                 && (effect_code(&a.code) && effect_code(&b.code) && a.function == b.function
                     || invariant_code(&a.code) && invariant_code(&b.code))
         });
-        self.remaining = self.remaining.checked_sub(selected.len())?;
+        let groups = selected.chunk_by(|(_, a), (_, b)| a.start_byte == b.start_byte);
+        self.remaining = self.remaining.checked_sub(groups.clone().count())?;
         let mut out = text.to_string();
         let mut insertions = Vec::new();
         let mut changes = Vec::new();
-        for group in selected
-            .chunk_by(|(_, a), (_, b)| a.start_byte == b.start_byte)
-            .rev()
-        {
+        for group in groups.rev() {
             let (next, insertion) = insert(&out, group)?;
             let at = group[0].1.start_byte;
             changes.push(Change {
@@ -1191,9 +1189,17 @@ fn effect_edit(
     {
         return None;
     }
-    let first = pos(f.body.first()?.span)?;
-    let body = first.checked_sub(1)?;
-    if body <= start || scan.tokens[body].kind != LBrace {
+    let body = super::candidates::brace(scan, &f.body).or_else(|| {
+        let syntax = word_parse::Parser::new(scan.tokens.clone())
+            .parse_program_syntax()
+            .ok()?;
+        let written = syntax
+            .functions
+            .iter()
+            .find(|decl| pos(decl.span) == Some(start) && decl.effects == f.effects)?;
+        super::candidates::brace(scan, &written.body)
+    })?;
+    if body <= start {
         return None;
     }
     let (at, replacement) =
@@ -1295,15 +1301,18 @@ fn insert(text: &str, group: &[(&Problem, &EditCandidate)]) -> Option<(String, I
     let replacement = if group.len() == 1 {
         edit.replacement.clone()
     } else {
-        let mut effects = Vec::new();
+        let mut effects = BTreeSet::new();
         for (p, e) in group {
             if !effect_code(&p.code) || p.function != problem.function {
                 return None;
             }
-            effects.push(effect(e)?);
+            effects.insert(effect(e)?);
         }
-        edit.replacement
-            .replacen(effects[0], &effects.join(", "), 1)
+        edit.replacement.replacen(
+            effect(edit)?,
+            &effects.into_iter().collect::<Vec<_>>().join(", "),
+            1,
+        )
     };
     let addition = tokenize(&replacement).ok()?;
     let added: Vec<_> = addition.iter().map(|t| &t.kind).collect();

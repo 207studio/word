@@ -5,6 +5,29 @@ use word_ast::ast::{
 
 const MAX_EXPR_DEPTH: usize = 128;
 
+pub fn fold_integer_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
+    let (a, b) = (i64::try_from(a).ok()?, i64::try_from(b).ok()?);
+    let shift = u32::try_from(b).ok().filter(|k| *k < i64::BITS);
+    let value = match op {
+        BinOp::Add => a.checked_add(b)?,
+        BinOp::Sub => a.checked_sub(b)?,
+        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Div => a.checked_div(b)?,
+        BinOp::Mod => a.checked_rem(b)?,
+        BinOp::BitAnd => a & b,
+        BinOp::BitOr => a | b,
+        BinOp::BitXor => a ^ b,
+        BinOp::Shr => a >> shift?,
+        BinOp::Shl => {
+            let k = shift?;
+            let shifted = a.wrapping_shl(k);
+            (shifted >> k == a).then_some(shifted)?
+        }
+        _ => return None,
+    };
+    Some(i128::from(value))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstVal {
     Int(i128),

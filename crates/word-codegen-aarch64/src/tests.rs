@@ -7,6 +7,41 @@ use word_c_abi::c_header::generate_c_header;
 
 static TMP_ID: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn stack_probe_encodings_and_boundary() {
+    let words = |bytes| {
+        let mut emitter = CodegenAArch64::new();
+        emitter.emit_sp_sub(bytes);
+        emitter
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    assert!(words(0).is_empty());
+    assert_eq!(words(4080), [enc_sub_imm(SP, SP, 4080, false)]);
+    assert_eq!(words(4096), [0xd14007ff]);
+    let probe = [0xd14007ff, 0xf90003ff, 0xf10005ef, 0x54ffffa1];
+    for pages in [2, 4, 16, 64] {
+        let mut expected = vec![enc_movz(X15, pages, 0)];
+        expected.extend(probe);
+        assert_eq!(words(u32::from(pages) * 4096), expected);
+    }
+    let mut expected = vec![enc_movz(X15, 1, 0)];
+    expected.extend(probe);
+    expected.extend([enc_sub_imm(SP, SP, 80, false), 0xf90003ff]);
+    assert_eq!(words(4176), expected);
+    let giant = words(150_994_944 * 8);
+    assert_eq!(
+        &giant[..2],
+        &[enc_movz(X15, 0x8000, 0), enc_movk(X15, 4, 1)]
+    );
+    assert_eq!(&giant[2..], &probe);
+}
+
 fn temp_path(suffix: &str) -> String {
     let id = TMP_ID.fetch_add(1, Ordering::Relaxed);
     format!(

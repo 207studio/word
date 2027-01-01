@@ -58,6 +58,22 @@ fn main_returning_float_or_aggregate_fails_closed() {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn link_and_run(prog: &Program, c_src: &str) -> String {
+    let run = run_driver(prog, c_src, |_| {});
+    assert!(
+        run.status.success(),
+        "exit {:?}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stdout)
+    );
+    String::from_utf8(run.stdout).unwrap()
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn run_driver(
+    prog: &Program,
+    c_src: &str,
+    inspect: impl FnOnce(&std::path::Path),
+) -> std::process::Output {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
     static ID: AtomicU64 = AtomicU64::new(0);
@@ -93,16 +109,93 @@ fn link_and_run(prog: &Program, c_src: &str) -> String {
         "{}",
         String::from_utf8_lossy(&cc.stderr)
     );
+    inspect(&o);
     let run = Command::new(&exe).output().expect("run");
-    assert!(
-        run.status.success(),
-        "exit {:?}: {}",
-        run.status,
-        String::from_utf8_lossy(&run.stdout)
-    );
-    let out = String::from_utf8(run.stdout).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
-    out
+    run
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn native_stack_probes_touch_each_page_and_fault_before_scan() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut source = String::from(
+        r#"
+        extern "C" fn scan() -> i64;
+        pub extern "C" fn giant(early: bool) -> i64 eff { ffi } {
+            if early { ret scan(); }
+            let buf: [i64; 150994944] = [0; 150994944];
+            ret buf[0];
+        }
+    "#,
+    );
+    for n in [2048, 8192, 32768] {
+        source.push_str(&format!(
+            r#"
+            pub extern "C" fn probe{n}(x: i64, i: i64) -> i64 {{
+                let buf: [i64; {n}] = [0; {n}];
+                buf[0] = x;
+                buf[i] = {n};
+                ret buf[0] + buf[i];
+            }}
+        "#
+        ));
+    }
+    let driver = r#"
+#include <pthread.h>
+#include <signal.h>
+#include <unistd.h>
+#include <sys/ucontext.h>
+#include "w.h"
+static char alternate[65536];
+static uintptr_t bottom;
+int64_t scan(void) { _exit(42); }
+static void guard(int sig, siginfo_t *info, void *ctx) {
+    uintptr_t addr = (uintptr_t)info->si_addr;
+    ucontext_t *uc = ctx;
+    if (addr != uc->uc_mcontext->__ss.__sp ||
+        *(uint32_t *)uc->uc_mcontext->__ss.__pc != 0xf90003ff ||
+        addr >= bottom || bottom - addr > 4096) _exit(43);
+    write(1, "guard", 5);
+}
+int main(void) {
+    if (probe2048(11, 2047) != 2059 || probe8192(17, 8191) != 8209 ||
+        probe32768(23, 32767) != 32791) return 1;
+    write(1, "medium ", 7);
+    pthread_t t = pthread_self();
+    bottom = (uintptr_t)pthread_get_stackaddr_np(t) - pthread_get_stacksize_np(t);
+    stack_t stack = {.ss_sp = alternate, .ss_size = sizeof(alternate)};
+    struct sigaction sa = {.sa_sigaction = guard, .sa_flags = SA_ONSTACK | SA_SIGINFO | SA_RESETHAND};
+    if (sigaltstack(&stack, 0) || sigaction(SIGBUS, &sa, 0) || sigaction(SIGSEGV, &sa, 0)) return 2;
+    giant(1);
+    return 3;
+}
+"#;
+    let run = run_driver(&parse(&source), driver, |object| {
+        let dump = std::process::Command::new("otool")
+            .arg("-tv")
+            .arg(object)
+            .output()
+            .unwrap();
+        assert!(dump.status.success());
+        let asm = String::from_utf8(dump.stdout).unwrap();
+        let ops: Vec<_> = asm
+            .lines()
+            .map(|l| l.split_whitespace().skip(1).collect::<String>())
+            .collect();
+        let loops = ops
+            .windows(4)
+            .filter(|w| {
+                w[0].starts_with("subsp,sp,#0x1,lsl#12")
+                    && w[1] == "strxzr,[sp]"
+                    && w[2] == "subsx15,x15,#0x1"
+                    && w[3].starts_with("b.ne")
+            })
+            .count();
+        assert_eq!(loops, 4, "{asm}");
+    });
+    assert_eq!(run.stdout, b"medium guard", "{run:?}");
+    assert!(matches!(run.status.signal(), Some(10 | 11)), "{run:?}");
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

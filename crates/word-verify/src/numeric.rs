@@ -3,6 +3,7 @@ use crate::bitwise::ShiftSyntax;
 use crate::smt_bridge::Obligation;
 use std::collections::HashMap;
 use word_ast::ast::*;
+use word_hir::const_eval::fold_integer_literal as fold_literal;
 use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
 
@@ -13,7 +14,7 @@ use crate::smt_bridge::{bool_equality, comparison, formula_size};
 use crate::state::{ConstVal, ExprInfo, VerifyState};
 use crate::summary::field_path;
 use crate::UnitCx;
-use word_verify_logic::float::Width;
+use word_verify_logic::float::{ordinal, Width, FLOAT_ATOM};
 
 pub(crate) fn is_comparison(op: BinOp) -> bool {
     matches!(
@@ -46,48 +47,154 @@ fn float_integer_range(value: &FloatValue, to: &Type) -> Option<Formula> {
     Some(Formula::And(vec![lower, bound(BinOp::Lt, hi + 1)?]))
 }
 
-fn truncated_bounds(st: &VerifyState, value: &FloatValue) -> Option<(i128, i128)> {
-    let FloatValue::Symbol(key, _) = value else {
-        return None;
-    };
-    let ord = LinExpr::var(format!("{}ord:{key}", word_verify_logic::float::FLOAT_ATOM));
-    let (lo, hi) = extract_lin_bounds(&st.path_conds, &ord)?;
-    let truncate = |n: i128| {
-        let magnitude = u64::try_from(n.unsigned_abs()).ok()?;
-        if magnitude >= f64::INFINITY.to_bits() {
+#[derive(Clone, Copy)]
+struct FloatInterval {
+    lo: f64,
+    hi: f64,
+}
+
+impl FloatInterval {
+    fn new(lo: f64, hi: f64) -> Option<Self> {
+        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some(Self { lo, hi })
+    }
+
+    fn from_ordinals((lo, hi): (i128, i128)) -> Option<Self> {
+        let decode = |n: i128| {
+            let magnitude = u64::try_from(n.unsigned_abs()).ok()?;
+            (magnitude < f64::INFINITY.to_bits())
+                .then(|| f64::from_bits(magnitude | (u64::from(n < 0) << 63)))
+        };
+        Self::new(decode(lo)?, decode(hi)?)
+    }
+
+    fn from_integers((lo, hi): (i128, i128), width: Width) -> Option<Self> {
+        let round = |n: i128| match width {
+            Width::Single => f64::from(n as f32),
+            Width::Double => n as f64,
+        };
+        let (a, b) = (round(lo), round(hi));
+        Self::new(
+            if a as i128 > lo {
+                next_down(a, width)
+            } else {
+                a
+            },
+            if (b as i128) < hi {
+                next_up(b, width)
+            } else {
+                b
+            },
+        )
+    }
+
+    fn binary(self, op: BinOp, rhs: Self, width: Width) -> Option<Self> {
+        if op == BinOp::Div && rhs.lo <= 0.0 && rhs.hi >= 0.0 {
             return None;
         }
-        let bits = magnitude | (u64::from(n < 0) << 63);
-        Some(f64::from_bits(bits).trunc() as i128)
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for a in [self.lo, self.hi] {
+            for b in [rhs.lo, rhs.hi] {
+                let value = match width {
+                    Width::Double => match op {
+                        BinOp::Add => a + b,
+                        BinOp::Sub => a - b,
+                        BinOp::Mul => a * b,
+                        BinOp::Div => a / b,
+                        _ => return None,
+                    },
+                    Width::Single => {
+                        let (a, b) = (a as f32, b as f32);
+                        f64::from(match op {
+                            BinOp::Add => a + b,
+                            BinOp::Sub => a - b,
+                            BinOp::Mul => a * b,
+                            BinOp::Div => a / b,
+                            _ => return None,
+                        })
+                    }
+                };
+                if !value.is_finite() {
+                    return None;
+                }
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+        Self::new(next_down(lo, width), next_up(hi, width))
+    }
+
+    fn assume(self, st: &mut VerifyState, value: &FloatValue) {
+        for (op, bound) in [(BinOp::Ge, self.lo), (BinOp::Le, self.hi)] {
+            if let Some(fact) = compare(op, value, &FloatValue::Constant(bound, Width::Double)) {
+                st.path_conds.push(fact);
+            }
+        }
+    }
+
+    fn truncated(self, to: &Type) -> Option<(i128, i128)> {
+        Some((
+            checked_float_integer(self.lo, to)?,
+            checked_float_integer(self.hi, to)?,
+        ))
+    }
+}
+
+fn next_down(value: f64, width: Width) -> f64 {
+    -next_up(-value, width)
+}
+
+fn next_up(value: f64, width: Width) -> f64 {
+    match width {
+        Width::Single => f64::from((value as f32).next_up()),
+        Width::Double => value.next_up(),
+    }
+}
+
+const FLOAT_ARM: &str = "?cmp:finite-arm";
+
+fn joined_float(st: &VerifyState, key: &str) -> Option<FloatInterval> {
+    let arm = |branch: &Formula| {
+        let Formula::And(facts) = branch else {
+            return None;
+        };
+        let marker = facts.iter().find_map(|fact| {
+            let Formula::And(pair) = fact else {
+                return None;
+            };
+            let [Formula::Le(diff), Formula::Le(reverse)] = pair.as_slice() else {
+                return None;
+            };
+            if diff.coeffs.get(key) != Some(&1) || diff.checked_scale(-1)? != *reverse {
+                return None;
+            }
+            let incoming = LinExpr::var(key).checked_sub(diff)?;
+            let value = st
+                .terms
+                .borrow()
+                .alias_of(crate::state::single_var(&incoming)?)?;
+            (crate::state::single_var(&value)?.starts_with(FLOAT_ARM)
+                && facts.contains(&Formula::eq(incoming, value.clone())))
+            .then_some(value)
+        })?;
+        let mut local = crate::facts::Facts::default();
+        local.push(branch.clone());
+        FloatInterval::from_ordinals(extract_lin_bounds(&local, &marker)?)
     };
-    Some((truncate(lo)?, truncate(hi)?))
+    st.path_conds.iter().find_map(|fact| {
+        let Formula::Or(branches) = fact else {
+            return None;
+        };
+        let (first, rest) = branches.split_first()?;
+        rest.iter().try_fold(arm(first)?, |range, branch| {
+            let next = arm(branch)?;
+            FloatInterval::new(range.lo.min(next.lo), range.hi.max(next.hi))
+        })
+    })
 }
 
 fn is_arithmetic(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
-}
-
-fn fold_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
-    let (a, b) = (i64::try_from(a).ok()?, i64::try_from(b).ok()?);
-    let shift = u32::try_from(b).ok().filter(|k| *k < i64::BITS);
-    let value = match op {
-        BinOp::Add => a.checked_add(b)?,
-        BinOp::Sub => a.checked_sub(b)?,
-        BinOp::Mul => a.checked_mul(b)?,
-        BinOp::Div => a.checked_div(b)?,
-        BinOp::Mod => a.checked_rem(b)?,
-        BinOp::BitAnd => a & b,
-        BinOp::BitOr => a | b,
-        BinOp::BitXor => a ^ b,
-        BinOp::Shr => a >> shift?,
-        BinOp::Shl => {
-            let k = shift?;
-            let shifted = a.wrapping_shl(k);
-            (shifted >> k == a).then_some(shifted)?
-        }
-        _ => return None,
-    };
-    Some(i128::from(value))
 }
 
 fn literal_integer(e: &Expr) -> Option<i128> {
@@ -216,6 +323,59 @@ fn element_conflict<'t>(target: &'t Type, value: &'t Type) -> Option<(&'t Type, 
 }
 
 impl<'a> UnitCx<'_, 'a> {
+    fn float_interval(
+        &self,
+        st: &VerifyState,
+        value: &FloatValue,
+        width: Width,
+    ) -> Option<FloatInterval> {
+        match value.widen_to(width)? {
+            FloatValue::Constant(v, _) => FloatInterval::new(v, v),
+            FloatValue::Symbol(key, _) => {
+                let ord = LinExpr::var(format!("{FLOAT_ATOM}ord:{key}"));
+                if let Some(bounds) = extract_lin_bounds(&st.path_conds, &ord) {
+                    let ordered = compare(BinOp::Eq, value, value)?;
+                    if self.prove_internal(&st.path_conds, &ordered).is_ok() {
+                        return FloatInterval::from_ordinals(bounds);
+                    }
+                }
+                joined_float(st, &key)
+            }
+            FloatValue::Literal(_) => None,
+        }
+    }
+
+    fn float_arm(&self, st: &mut VerifyState, info: &ExprInfo) -> Option<LinExpr> {
+        let value = info.float_value.as_ref()?;
+        let word_hir::HirStmtKind::LetMatch { arms, ty, .. } = self.facts.stmt(&self.facts.path)?
+        else {
+            return None;
+        };
+        let node = self.facts.expr?;
+        if !arms.iter().any(|arm| {
+            matches!(arm.body.last().map(|s| &s.kind),
+            Some(word_hir::HirStmtKind::Expr(e)) if std::ptr::eq(e, node))
+        }) {
+            return None;
+        }
+        let width = match ty {
+            word_hir::HirTy::F32 => Width::Single,
+            word_hir::HirTy::F64 => Width::Double,
+            _ => return None,
+        };
+        let range = self.float_interval(st, value, width)?;
+        let marker = LinExpr::var(st.fresh(FLOAT_ARM));
+        st.path_conds.push(Formula::ge(
+            marker.clone(),
+            LinExpr::constant(ordinal(range.lo)),
+        ));
+        st.path_conds.push(Formula::le(
+            marker.clone(),
+            LinExpr::constant(ordinal(range.hi)),
+        ));
+        Some(marker)
+    }
+
     pub(crate) fn type_mismatch(&mut self, f: &FnDecl, span: &Span, message: String) {
         self.emit_fn_diag(
             f,
@@ -518,7 +678,11 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         let Type::Array(elem, declared) = expected else {
-            return self.verify_expr_info(f, expr, st);
+            let mut info = self.verify_expr_info(f, expr, st);
+            if info.ty.as_ref().is_some_and(Type::is_float) {
+                info.lin = self.float_arm(st, &info);
+            }
+            return info;
         };
         let (values, len): (Vec<&Expr>, usize) = match &expr.kind {
             ExprKind::ArrayLit(es) => (es.iter().collect(), es.len()),
@@ -648,7 +812,6 @@ impl<'a> UnitCx<'_, 'a> {
         span: &Span,
     ) -> Type {
         let int = |i: &ExprInfo| i.ty.clone().filter(Type::is_integer);
-        let legacy = |t: Type| if t == Type::U8 { Type::I64 } else { t };
         match (int(li), int(ri)) {
             (Some(mut a), Some(mut b)) => {
                 let (llit, rlit) = (is_numeric_literal(l), is_numeric_literal(r));
@@ -682,7 +845,7 @@ impl<'a> UnitCx<'_, 'a> {
                     }
                 }
                 if a == b {
-                    legacy(a)
+                    a
                 } else if a.can_widen_to(&b) {
                     b
                 } else if b.can_widen_to(&a) {
@@ -709,7 +872,7 @@ impl<'a> UnitCx<'_, 'a> {
                         format!("`{}` cannot be combined with a non-integer", a.display()),
                     );
                 }
-                legacy(a)
+                a
             }
             (None, None) => Type::I64,
         }
@@ -771,6 +934,17 @@ impl<'a> UnitCx<'_, 'a> {
             .zip(ri.float_value.as_ref())
             .filter(|_| is_arithmetic(op))
             .and_then(|(a, b)| arithmetic(op, a, b));
+        if let (Some(result @ FloatValue::Symbol(_, Some(width))), Some(a), Some(b)) =
+            (&float_value, &li.float_value, &ri.float_value)
+        {
+            if let Some(range) = self
+                .float_interval(st, a, *width)
+                .zip(self.float_interval(st, b, *width))
+                .and_then(|(a, b)| a.binary(op, b, *width))
+            {
+                range.assume(st, result);
+            }
+        }
         ExprInfo {
             float_value,
             ..ExprInfo::with_ty(ty.unwrap_or(Type::F64))
@@ -1079,6 +1253,33 @@ impl<'a> UnitCx<'_, 'a> {
         self.quotient_value(st, ty, op, num, denom)
     }
 
+    fn float_cast_error(
+        &mut self,
+        owner: crate::Owner<'_>,
+        expr: &Expr,
+        cause: crate::DiagCause,
+        message: String,
+        hint: &str,
+    ) {
+        let index = self.diagnostics.len();
+        self.emit_diag_structured(crate::Report {
+            code: "E_CAST_RANGE",
+            cause,
+            owner,
+            span: &expr.span,
+            message,
+            violated_contract: Some(expr.to_source()),
+            counterexample: None,
+            known: Vec::new(),
+            missing: None,
+            hint: hint.into(),
+        });
+        if let Some(diagnostic) = self.diagnostics.get_mut(index) {
+            diagnostic.repair_hint = hint.into();
+            diagnostic.fix_hint = Some(hint.into());
+        }
+    }
+
     pub(crate) fn invalid_float_cast(
         &mut self,
         owner: crate::Owner<'_>,
@@ -1086,21 +1287,16 @@ impl<'a> UnitCx<'_, 'a> {
         value: f64,
         to: &Type,
     ) {
-        self.emit_diag_structured(crate::Report {
-            code: "E_CAST_RANGE",
-            cause: crate::DiagCause::RealCounterexample,
+        self.float_cast_error(
             owner,
-            span: &expr.span,
-            message: format!(
+            expr,
+            crate::DiagCause::RealCounterexample,
+            format!(
                 "float `{value}` cannot be converted to `{}` without saturation or NaN conversion",
                 to.display()
             ),
-            violated_contract: Some(expr.to_source()),
-            counterexample: None,
-            known: Vec::new(),
-            missing: None,
-            hint: "use a finite value whose integer part fits the target type".into(),
-        });
+            "use a finite value whose integer part fits the target type",
+        );
     }
 
     pub(crate) fn verify_cast(
@@ -1116,8 +1312,23 @@ impl<'a> UnitCx<'_, 'a> {
         let from_int = from.as_ref().is_some_and(Type::is_integer);
         let from_float = from.as_ref().is_some_and(Type::is_float);
         let from_bool = from == Some(Type::Bool);
-        if to.is_float() && (from_int || from_float) {
-            return ExprInfo::with_ty(to.clone());
+        if let Some(width) = Width::of(to).filter(|_| from_int || from_float) {
+            let mut result = ExprInfo::with_ty(to.clone());
+            if let Some(range) = info
+                .lin
+                .as_ref()
+                .and_then(|lin| extract_lin_bounds(&st.path_conds, lin))
+                .and_then(|bounds| FloatInterval::from_integers(bounds, width))
+            {
+                let value = self
+                    .float_value(expr, st, &HashMap::new())
+                    .unwrap_or_else(|| FloatValue::Symbol(st.fresh("float"), Some(width)));
+                if matches!(value, FloatValue::Symbol(..)) {
+                    range.assume(st, &value);
+                }
+                result.float_value = Some(value);
+            }
+            return result;
         }
         if to.is_integer() && (from_int || from_float || from_bool) {
             let widens = from.as_ref().is_some_and(|s| s.can_widen_to(to));
@@ -1140,13 +1351,18 @@ impl<'a> UnitCx<'_, 'a> {
                         to,
                     );
                 } else {
+                    let bounds = value
+                        .and_then(|v| self.float_interval(st, v, Width::Double))
+                        .and_then(|range| range.truncated(to));
                     let goal = value.and_then(|v| float_integer_range(v, to));
-                    if goal.is_some_and(|g| {
-                        self.prove_at(&st.path_conds, &g, expr.span, "E_CAST_RANGE")
-                            .is_ok()
-                    }) {
+                    if bounds.is_some()
+                        || goal.is_some_and(|g| {
+                            self.prove_at(&st.path_conds, &g, expr.span, "E_CAST_RANGE")
+                                .is_ok()
+                        })
+                    {
                         st.proven_obligations += 1;
-                        if let Some((lo, hi)) = value.and_then(|v| truncated_bounds(st, v)) {
+                        if let Some((lo, hi)) = bounds {
                             let result = st.fresh("cast");
                             self.assume_range_for_type(st, to, &result);
                             let cast = LinExpr::var(result);
@@ -1157,17 +1373,19 @@ impl<'a> UnitCx<'_, 'a> {
                             return ExprInfo::with_lin(cast, to.clone());
                         }
                     } else {
-                        self.emit_fn_diag(
-                            f,
-                            "E_CAST_RANGE",
-                            &expr.span,
+                        self.float_cast_error(
+                            crate::Owner {
+                                function: &f.name,
+                                crate_hint: &f.crate_name,
+                            },
+                            expr,
+                            crate::DiagCause::Semantic,
                             format!(
                                 "cannot prove `{}` is finite and its integer part fits `{}`",
                                 inner.to_source(),
                                 to.display()
                             ),
-                            Some(expr.to_source()),
-                            "guard both bounds with ordered float comparisons".into(),
+                            "guard both bounds with ordered float comparisons",
                         );
                     }
                 }

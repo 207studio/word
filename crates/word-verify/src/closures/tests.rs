@@ -628,3 +628,124 @@ fn local_mutable_results_use_only_bounds_valid_on_every_call() {
         );
     }
 }
+
+fn check_capture(src: &str, expected: Option<&str>) {
+    ok(src);
+    let diags = verified(src, CrateCapPolicy::unrestricted());
+    assert_eq!(diags.first().map(|d| d.code), expected, "{src}: {diags:?}");
+}
+
+#[test]
+fn conditional_capture_writes_respect_short_circuiting() {
+    for (condition, expected) in [
+        ("false && f(1)", None),
+        ("true || f(2)", None),
+        ("true && f(1)", Some("E_ASSERT_FAIL")),
+        ("false || f(2)", Some("E_ASSERT_FAIL")),
+        ("false && (true || f(1))", None),
+        ("true && (false || f(1))", Some("E_ASSERT_FAIL")),
+    ] {
+        check_capture(&format!("fn main()->i64 {{let n=0; let f=|x:i64| {{n=x; ret true;}}; let b={condition}; assert(n==0); ret n;}}"), expected);
+    }
+}
+
+#[test]
+fn conditional_capture_read_precedes_the_mutable_call() {
+    let source = |cond: &str| {
+        format!("fn main()->i64 {{let s=1; let q=|d:i64| {{s=s +% d; ret s>0;}}; if {cond} {{ret s-3;}} ret 0;}}")
+    };
+    for cond in ["s>0 && q(2)", "s==0 || q(2)"] {
+        check_capture(&source(cond), None);
+    }
+    for cond in ["s>0 && q(s)", "s==0 || q(s)", "q(s) && q(2)"] {
+        reject(&source(cond), "E_CLOSURE_ALIAS");
+    }
+}
+
+#[test]
+fn local_capture_assignment_establishes_the_post_state() {
+    let src = "fn cnt3()->i64 ens ret==3 {let n=0; let f=|x:i64{0..=10}| {n=x; ret true;}; let z=f(3); ret n;}";
+    check_capture(src, None);
+    check_capture(&src.replace("ret==3", "ret==4"), Some("E_POSTCOND_FAIL"));
+}
+
+#[test]
+fn local_capture_increment_is_guarded_against_wraparound() {
+    for update in ["n +%= 1", "n = n +% 1"] {
+        check_capture(&format!("fn main()->i64 {{let n=0; let inc=|| {{{update};}}; inc(); inc(); let xs:[i64;3]=[5,6,7]; if xs[n]!=7 {{ret 1;}} ret 0;}}"), None);
+        check_capture(&format!("fn main()->i64 {{let n=9223372036854775807; let inc=|| {{{update};}}; inc(); assert(n>0); ret n;}}"), Some("E_ASSERT_FAIL"));
+    }
+}
+
+#[test]
+fn closures_can_read_the_surviving_conditional_owner() {
+    let mut client = String::from(
+        "
+        struct Buf { ptr: i64 }
+        drop Buf(self) eff { mem, raw_mem } { mem.free(self.ptr, 8); }
+    ",
+    );
+    for (name, ty, read, effects) in [
+        ("buf", "Buf", "r.ptr", "mem, raw_mem"),
+        ("string", "String", "string_len(r)", "mem"),
+        ("vec", "Vec<i64>", "vec_len(r)", "mem"),
+    ] {
+        for (case, body) in [
+            ("expr", "ret if c { a } else { b };"),
+            ("assign", "let r = a; if !c { r = b; } ret r;"),
+        ] {
+            client.push_str(&format!(
+                "
+                fn pick_{name}_{case}(own a:{ty}, own b:{ty}, c:bool) -> {ty} eff {{ {effects} }} {{
+                    {body}
+                }}
+                fn use_{name}_{case}(own a:{ty}, own b:{ty}, c:bool) -> i64 eff {{ {effects} }} {{
+                    let r = pick_{name}_{case}(a, b, c);
+                    let read = || {read};
+                    ret read();
+                }}
+            "
+            ));
+        }
+    }
+    let program = crate::tests_p3::workspace(&[
+        (
+            "std-core",
+            include_str!("../../../../std/word-std/crates/std-core/src/lib.word"),
+        ),
+        (
+            "storage",
+            include_str!("../../../../std/word-std/crates/std-alloc/src/lib.word"),
+        ),
+        (
+            "collections",
+            include_str!("../../../../std/word-std/crates/std-collections/src/lib.word"),
+        ),
+        ("client", &client),
+    ]);
+    let mut policy = CrateCapPolicy::unrestricted();
+    policy
+        .sealed
+        .insert("storage".into(), ["raw_mem".into()].into());
+    policy
+        .model_sources
+        .insert("collections".into(), ["storage".into()].into());
+    let concrete = word_mono::elaborate_program_with(&program, |resolved| {
+        checked_closure_plan_with_policy(resolved, &policy)
+    })
+    .unwrap();
+    let mut verifier = Verifier::new(&concrete).with_cap_policy(policy);
+    verifier.prepare();
+    let mut diagnostics = verifier.preparation_diags.clone();
+    let mut callers = 0;
+    for (i, f) in concrete.functions.iter().enumerate() {
+        if f.crate_name == "client" {
+            callers += usize::from(f.name.starts_with("use_"));
+            let mut cx = crate::UnitCx::new(&verifier.frozen);
+            cx.verify_fn(crate::unit::UnitId::Function(i));
+            diagnostics.extend(cx.diagnostics);
+        }
+    }
+    assert_eq!(callers, 6);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

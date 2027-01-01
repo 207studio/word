@@ -99,6 +99,12 @@ fn seed_advisories_follow_target_sources_and_reseeding() {
     };
     verify(MAC, 0, "");
     write(&dir, LIB, "pub fn value() -> i64 ens ret == 7 { ret 7; }\n");
+    verify(MAC, 0, "");
+    write(
+        &dir,
+        LIB,
+        "pub fn value() -> i64 ens ret == 7 { ret 3 + 4; }",
+    );
     for _ in 0..2 {
         verify(MAC, 0, "W_STD_SEED_MISMATCH");
         verify(LINUX, 0, "W_TARGET_SEED_MISS");

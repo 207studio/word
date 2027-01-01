@@ -52,16 +52,25 @@ impl CodegenAArch64 {
     }
 
     pub(super) fn emit_sp_sub(&mut self, bytes: u32) {
+        const PAGE_SIZE: u32 = 4096;
         if bytes == 0 {
             return;
         }
-        if bytes <= 4095 {
+        if bytes < PAGE_SIZE {
             self.emit_u32(enc_sub_imm(SP, SP, bytes, false));
-        } else if (bytes & 0xFFF) == 0 && (bytes >> 12) <= 4095 {
-            self.emit_u32(enc_sub_imm(SP, SP, bytes >> 12, true));
+        } else if bytes == PAGE_SIZE {
+            self.emit_u32(enc_sub_imm(SP, SP, 1, true));
         } else {
-            self.emit_mov_imm64(X15, bytes as u64);
-            self.emit_u32(enc_sub_ext_uxtx(SP, SP, X15));
+            self.emit_mov_imm64(X15, u64::from(bytes / PAGE_SIZE));
+            self.emit_u32(enc_sub_imm(SP, SP, 1, true));
+            self.emit_u32(enc_str_uimm(XZR, SP, 0));
+            self.emit_u32(enc_subs_imm(X15, X15, 1, false));
+            self.emit_u32(enc_b_cond(COND_NE, -3));
+            let rem = bytes % PAGE_SIZE;
+            if rem != 0 {
+                self.emit_u32(enc_sub_imm(SP, SP, rem, false));
+                self.emit_u32(enc_str_uimm(XZR, SP, 0));
+            }
         }
     }
 

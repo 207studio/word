@@ -56,7 +56,7 @@ pub(super) struct Receipt {
     dir: PathBuf,
     key: String,
     inputs: String,
-    sources: BTreeMap<PathBuf, String>,
+    sources: BTreeMap<PathBuf, (String, Option<String>)>,
     selections: Vec<Vec<PathBuf>>,
 }
 
@@ -135,7 +135,7 @@ impl Receipt {
         let mut signatures = Vec::new();
         for input in std::iter::once(candidate).chain(baseline) {
             let graph = &input.graph;
-            let mut signature = DomainHasher::new("WORD_WS_TREE_1");
+            let mut signature = DomainHasher::new("WORD_WS_TREE_2");
             let write_path = |hash: &mut DomainHasher, path: &Path| {
                 let relative = path.strip_prefix(&graph.root_dir);
                 hash.write_bool(relative.is_ok());
@@ -175,14 +175,39 @@ impl Receipt {
             signature.write_u64(files.len() as u64);
             for path in files {
                 write_path(&mut signature, &path)?;
+                let std_source = input
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| path.starts_with(root))
+                    && path.extension().is_some_and(|ext| ext == "word");
                 let digest = match sources.entry(path) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let digest = word_hash::sha256_hex(&fs::read(entry.key()).ok()?);
-                        entry.insert(digest)
+                        let bytes = fs::read(entry.key()).ok()?;
+                        let raw = word_hash::sha256_hex(&bytes);
+                        let mut receipt = None;
+                        if std_source {
+                            let mut hash = DomainHasher::new("WORD_WS_LOCATIONS_1");
+                            let mut spans = dependencies::hash_tokens(
+                                &mut hash,
+                                std::str::from_utf8(&bytes).ok()?,
+                                0,
+                            )?;
+                            spans.pop();
+                            for span in spans {
+                                hash.write_u64(span.line as u64);
+                                hash.write_u64(span.col as u64);
+                            }
+                            receipt = Some(hash.finish_hex());
+                        }
+                        entry.insert((raw, receipt))
                     }
                 };
-                signature.write_str(digest);
+                signature.write_str(if std_source {
+                    digest.1.as_ref()?
+                } else {
+                    &digest.0
+                });
             }
             signatures.push(signature.finish_hex());
         }
@@ -215,7 +240,7 @@ impl Receipt {
                 if Some(path) != expected.next()
                     || !ws.source_map.snapshot(*id).is_some_and(|source| {
                         self.sources.get(path).is_some_and(|digest| {
-                            *digest == word_hash::sha256_hex(source.text().as_bytes())
+                            digest.0 == word_hash::sha256_hex(source.text().as_bytes())
                         })
                     })
                 {

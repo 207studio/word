@@ -9,7 +9,7 @@ use word_ir::ir::{
 };
 
 const GUARD_END: i64 = 16;
-const MAX_STACK_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STACK_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HEAP_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_STEP_LIMIT: u64 = 2_000_000_000;
 const HEAP_GAP: i64 = 16;
@@ -272,7 +272,9 @@ impl LinearMem {
             .checked_add(size)
             .ok_or_else(|| "interpreter: stack size overflow".to_string())?;
         if new_len > MAX_STACK_BYTES {
-            return Err("interpreter: stack overflow".to_string());
+            return Err(format!(
+                "interpreter: stack overflow ({new_len} bytes exceeds 8 MiB stack limit)"
+            ));
         }
         self.stack.resize(new_len, 0);
         self.stack_base
@@ -755,7 +757,7 @@ impl<'a> Interpreter<'a> {
                 Ok(a) => a,
                 Err(e) => {
                     self.mem.pop_stack(frame_prev_stack);
-                    return Err(e);
+                    return Err(format!("{e} in function '{}'", func.name));
                 }
             };
             slot_addrs[slot.id.0 as usize] = Some(addr);
@@ -2945,6 +2947,63 @@ mod tests {
                 },
             }],
         )
+    }
+
+    #[test]
+    fn oversized_stack_slots_trap_before_execution() {
+        for size in [8 * 1024 * 1024 + 1, 3_000_000 * 8, 150_994_944 * 8] {
+            let mut main = main_fn(vec![konst(0, 0)], 0);
+            main.slots.push(StackSlot {
+                id: SlotId(0),
+                size,
+                align: 8,
+            });
+            let module = make_module(vec![main], Some(FuncId(0)), vec![]);
+            let error = interpret_entry(&module).unwrap_err();
+            assert!(
+                error.contains("stack overflow")
+                    && error.contains("8 MiB")
+                    && error.contains("main"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_limit_counts_active_frames_and_releases_returned_slots() {
+        let call = |id, dst| Inst::Call {
+            dst: Some(ValueId(dst)),
+            dst_len: None,
+            callee: FuncId(id),
+            args: vec![],
+            sret: None,
+        };
+        let slot = StackSlot {
+            id: SlotId(0),
+            size: 4 * 1024 * 1024,
+            align: 8,
+        };
+        let mut main = main_fn(vec![call(1, 0), call(1, 1)], 1);
+        main.slots.push(slot);
+        let mut leaf = main_fn(vec![konst(0, 37)], 0);
+        leaf.id = FuncId(1);
+        leaf.name = "leaf".into();
+        leaf.slots.push(slot);
+        let mut module = make_module(vec![main, leaf], Some(FuncId(0)), vec![]);
+        assert_eq!(interpret_entry(&module).unwrap().ret, InterpVal::Scalar(37));
+        module.functions[0].slots[0].size += 1;
+        let error = interpret_entry(&module).unwrap_err();
+        assert!(
+            error.contains("stack overflow") && error.contains("leaf"),
+            "{error}"
+        );
+        module.functions[0].slots.clear();
+        module.functions[1].blocks[0].insts = vec![call(1, 0)];
+        let error = interpret_entry(&module).unwrap_err();
+        assert!(
+            error.contains("stack overflow") && error.contains("leaf"),
+            "{error}"
+        );
     }
 
     fn run(insts: Vec<Inst>, ret: u32) -> Result<InterpResult, String> {

@@ -776,3 +776,245 @@ fn wave318_nonlinear_guards() {
         error(src, "E_POSTCOND_FAIL");
     }
 }
+
+#[test]
+fn wave319_width_operator_matrix() {
+    use word_ast::Type;
+    for ty in [
+        Type::U8,
+        Type::I8,
+        Type::U16,
+        Type::I16,
+        Type::U32,
+        Type::I32,
+        Type::U64,
+        Type::I64,
+    ] {
+        let (lo, hi) = ty.int_bounds().unwrap();
+        let twice = if lo == 0 { hi - 1 } else { -2 };
+        let name = ty.display();
+        for (op, a, b, result) in [("+", hi, 1, lo), ("-", lo, 1, hi), ("*", hi, 2, twice)] {
+            let bindings = format!("let a:{name}={a};let b:{name}={b};");
+            error(
+                &format!("fn f(){{{bindings}let bad=a {op} b;}}"),
+                "E_INT_OVERFLOW",
+            );
+            passes(&format!(
+                "fn f(){{{bindings}let good=a {op}% b;assert(good=={result});}}"
+            ));
+            let expected = match op {
+                "+" => 9,
+                "-" => 5,
+                _ => 14,
+            };
+            passes(&format!("fn f()->{name} ens ret=={expected} {{let a:{name}=7;let b:{name}=2;ret a {op} b;}}"));
+        }
+    }
+}
+
+#[test]
+fn wave319_byte_arithmetic() {
+    for expr in [
+        "x+y",
+        "y-x",
+        "x*x",
+        "x+1",
+        "1+x",
+        "(x + y) +% y",
+        "(y + 254) + y",
+    ] {
+        error(
+            &format!("fn f(){{let x:u8=255;let y:u8=1;let bad={expr};}}"),
+            "E_INT_OVERFLOW",
+        );
+    }
+    passes("fn f()->u8 ens ret==88 {let x:u8=200;let a=x +% x;ret a +% x;}");
+    passes("fn f()->u8 ens ret==88 {let x:u8=200;ret (x +% x) +% x;}");
+    passes("fn f()->u8 ens ret==44 {let x:u8=100;ret (x+x) +% x;}");
+    passes("fn f(x:u8,y:i64)->i64 req x==250 && y==10 ens ret==x +% y && ret==260 {ret x +% y;}");
+    passes("fn f(x:u8)->i64 req x==250 ens ret==256 +% x && ret==506 {ret x +% 256;}");
+    passes("fn f(x:u8)->u8 req x==100 ens ret==(x+x) +% x && ret==44 {ret (x+x) +% x;}");
+    passes("fn f(){let x:u8=255;let y:i64=1;let z=x+y;assert(z==256);let a=x+256;assert(a==511);let b=x +% (255+1);assert(b==511);}");
+}
+
+#[test]
+fn wave319_nonlinear_guards() {
+    for (params, guard, claim, bad) in [
+        (
+            "x:i64,p:i64",
+            "0<=x && x<=1000 && 0<=p && p<=100",
+            "0<=x*p/100 && x*p/100<=x",
+            "x*p/100<x",
+        ),
+        (
+            "x:i64,p:i64,c:i64",
+            "0<=x && x<=1000 && 0<=p && p<=c && 0<c && c<=100",
+            "0<=p*x/c && p*x/c<=x",
+            "p*x/c<x",
+        ),
+        (
+            "x:i64,y:i64",
+            "0<=x && x<=y && y<=1000",
+            "x*x<=y*y",
+            "x*x<y*y",
+        ),
+        (
+            "x:i64,y:i64",
+            "0<=x && x<=y && y<=1000",
+            "y*y-x*x>=0",
+            "y*y-x*x>0",
+        ),
+    ] {
+        for src in [
+            format!("fn f({params}) req {guard} ens {claim} {{}}"),
+            format!("fn f({params}) ens ({guard}) ==> ({claim}) {{}}"),
+            format!("fn f({params}) {{assert(({guard}) ==> ({claim}));}}"),
+            format!("fn f({params}) req {guard} {{assert({claim});}}"),
+        ] {
+            passes(&src);
+            assert!(
+                !verify(&src.replace(claim, bad)).diagnostics.is_empty(),
+                "{src}"
+            );
+        }
+    }
+    let pct = "fn f(x:i64{0..=1000},p:i64{0..=100})->i64 ens 0<=ret && ret<=x {ret x*p/100;}";
+    passes(pct);
+    passes(&pct.replace("ret x*p/100;", "let n=x*p;let q=n/100;ret q;"));
+    passes("fn f(x:i64{0..=1000},y:i64{0..=1000})->i64 req x<=y ens ret>=0 {ret y*y-x*x;}");
+    error(
+        "fn f(x:i64,y:i64)->i64 req 0<=x && x<=y {ret y*y;}",
+        "E_INT_OVERFLOW",
+    );
+    error(&pct.replace("=100}", "=101}"), "E_POSTCOND_FAIL");
+    error(
+        "fn f(x:i64,y:i64) req x== -5 && y==3 {assert(x*x<=y*y);}",
+        "E_ASSERT_FAIL",
+    );
+    error(
+        "fn f(x:i64,y:i64) req -5<=x && x<=y && y<=3 ens x*x<=y*y {}",
+        "E_POSTCOND_FAIL",
+    );
+}
+
+#[test]
+fn wave319_ssa_div_mod() {
+    let src = "fn f(a:i64,b:i64)->i64 req b>0 ens ret==a {let q=a/b;let r=a%b;ret q*b+r;}";
+    passes(src);
+    passes(&src.replace("b>0", "b!=0 && b!= -1").replace("q*b", "b*q"));
+    passes(
+        &src.replace("b>0", "b!=0 && a>= -1000 && a<=1000")
+            .replace("ret q*b+r;", "let copy=q;assert(copy*b+r==a);ret copy*b+r;"),
+    );
+    passes(&src.replace("ret q*b+r;", "assert(b>0 ==> q*b+r==a);ret q*b+r;"));
+    for guard in ["b!=0", "b==0", "b== -1"] {
+        let bad = src.replace("b>0", guard);
+        assert!(
+            verify(&bad)
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E_DIV_BY_ZERO"),
+            "{bad}"
+        );
+    }
+    for invalid in ["q*(b-1)+r", "q*b-r", "q*b+(a%2)"] {
+        assert!(
+            !verify(&src.replace("q*b+r", invalid))
+                .diagnostics
+                .is_empty(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn wave319_float_bounds() {
+    let scale="fn scale(x:f64)->i64 ens 0<=ret && ret<=100 {if x>=0.0 && x<=1.0 {let y=x*100.0;ret y as i64;} ret 0;}";
+    let half="fn half(n:i64)->i64 req 0<=n && n<=1000 ens 0<=ret && ret<=500 {let x=n as f64;let y=x/2.0;ret y as i64;}";
+    let round="fn round(x:f64)->i64 ens 0<=ret && ret<=1000 {if x>=0.0 && x<=1000.0 {ret (x+0.5) as i64;} ret 0;}";
+    for ty in ["f32", "f64"] {
+        for src in [scale, half, round] {
+            passes(&src.replace("f64", ty));
+        }
+        error(
+            &scale.replace("f64", ty).replace("ret<=100", "ret<=99"),
+            "E_POSTCOND_FAIL",
+        );
+        for (expr, lo, hi) in [
+            ("x+y", -6, 6),
+            ("x-y", -5, 7),
+            ("x*y", -12, 9),
+            ("x/ -2.0", -1, 1),
+            ("3.0-x", 0, 5),
+        ] {
+            let src=format!("fn f(x:{ty},y:{ty})->i64 req -2.0<=x && x<=3.0 && -4.0<=y && y<=3.0 ens {lo}<=ret && ret<={hi} {{ret ({expr}) as i64;}}");
+            passes(&src);
+            error(
+                &src.replace(&format!("ret<={hi}"), &format!("ret<={}", hi - 1)),
+                "E_POSTCOND_FAIL",
+            );
+        }
+        passes(&format!("fn div(x:{ty},y:{ty})->i64 req -4.0<=x && x<=6.0 && -3.0<=y && y<= -1.0 ens -6<=ret && ret<=4 {{ret (x/y) as i64;}}"));
+    }
+}
+
+#[test]
+fn wave319_float_joins() {
+    for ty in ["f32", "f64"] {
+        let src=format!("fn clamp(x:{ty})->i64 ens 0<=ret && ret<=100 {{let y=if x>=0.0 && x<=100.0 {{x}} else {{0.0}};ret y as i64;}}");
+        passes(&src);
+        error(&src.replace("ret<=100", "ret<=99"), "E_POSTCOND_FAIL");
+        passes(&src.replace("{x} else {0.0}", "{x/2.0} else {100.0}"));
+        passes(
+            &src.replace("x<=100.0", "x<=1.0")
+                .replace("y as i64", "(y*100.0) as i64"),
+        );
+        error(
+            &src.replace("ret y as i64", "y=x;ret y as i64")
+                .replace("ens 0<=ret && ret<=100", ""),
+            "E_CAST_RANGE",
+        );
+        passes(&format!("fn f(b:bool)->i64 ens -3<=ret && ret<=7 {{let x:{ty}=if b {{-3.0}} else {{7.0}};ret x as i64;}}"));
+        for value in [
+            "if x<0.0 {0.0} else {x}",
+            "if x<0.0 {0.0} else if x>100.0 {100.0} else {x}",
+            "if x>=0.0 {x} else {0.0}",
+            "if x>=0.0 && x<=1.0 {x} else {0.0/0.0}",
+        ] {
+            error(
+                &format!("fn f(x:{ty})->i64 {{let y={value};ret y as i64;}}"),
+                "E_CAST_RANGE",
+            );
+        }
+    }
+}
+
+#[test]
+fn wave319_float_rejections_and_hints() {
+    for src in [
+        "fn f(x:f64)->i64 req 0.0<=x && x<=2.0 {ret (x*1e308) as i64;}",
+        "fn f(x:f32)->i64 req 0.0<=x && x<=2.0 {ret (x*3e38) as i64;}",
+        "fn f(x:f64,y:f64)->i64 req 0.0<=x && x<=2.0 && -1.0<=y && y<=1.0 {ret (x/y) as i64;}",
+        "fn f(x:f64)->i64 req !(x<0.0 || x>10.0) {ret (x*2.0) as i64;}",
+        "fn f(x:f64)->i64 {ret (x*0.0) as i64;}",
+        "fn f(n:i64)->i64 {ret (n as f64) as i64;}",
+        "fn f(n:i64)->u32 req n==4294967295 {ret (n as f32) as u32;}",
+        "fn f()->i64 {ret (0.0/0.0) as i64;}",
+        "const X:u8=256.0 as u8;",
+    ] {
+        let d = error(src, "E_CAST_RANGE");
+        for hint in [d.hint(), &d.repair_hint] {
+            assert!(
+                !hint.contains("+%") && !hint.contains("wrapping") && !hint.is_empty(),
+                "{d:?}"
+            );
+        }
+    }
+    error(
+        "fn f(n:i64)->i64 req n==16777219 ens ret<=16777219 {ret (n as f32) as i64;}",
+        "E_POSTCOND_FAIL",
+    );
+    assert!(error("fn f(n:i64)->u8 {ret n as u8;}", "E_CAST_RANGE")
+        .hint()
+        .contains("+%"));
+}

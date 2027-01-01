@@ -11,7 +11,9 @@ pub(crate) type Freed = BTreeMap<Origin, BTreeMap<String, Mask>>;
 pub(crate) const ZERO: Origin = (0, false);
 pub(crate) const KILLED: Mask = 1;
 pub(crate) const ANY_INDEX: &str = "[*]";
+pub(crate) const FRESH_LIMIT: usize = 8;
 const DEREF_LIMIT: usize = 3;
+pub(crate) const DESCENDANTS: &str = "**";
 const PATH_LIMIT: usize = 32;
 const KEY_LIMIT: usize = 512;
 const KILL_LIMIT: usize = 64;
@@ -94,13 +96,32 @@ fn same_start(a: &str, b: &str) -> bool {
 }
 
 fn covers(killed: &[&str], path: &[&str]) -> bool {
+    if let Some(prefix) = killed.strip_suffix(&["*", "*"]) {
+        return path.get(prefix.len()) == Some(&"*")
+            && prefix.iter().zip(path).all(|(a, b)| may_match(a, b));
+    }
     killed.len() <= path.len()
         && killed.iter().zip(path).all(|(a, b)| may_match(a, b))
         && !path[killed.len()..].contains(&"*")
 }
 
 pub(crate) fn is_exact(path: &str) -> bool {
-    !path.contains(ANY_INDEX)
+    !path.contains(ANY_INDEX) && !path.ends_with(DESCENDANTS)
+}
+
+fn effect_path(path: String) -> String {
+    let mut depth = 0;
+    let mut end = 0;
+    for part in segments(path.strip_suffix(DESCENDANTS).unwrap_or(&path)) {
+        if part == "*" {
+            depth += 1;
+            if depth == DEREF_LIMIT {
+                return format!("{}{DESCENDANTS}", &path[..end]);
+            }
+        }
+        end += part.len();
+    }
+    path
 }
 
 impl Ids {
@@ -147,17 +168,37 @@ impl Ids {
         matches!(self.sources[self.split(o).0 .0], Source::Site(..))
     }
 
-    pub(crate) fn field(&mut self, o: Origin, rest: &str) -> Option<Origin> {
+    pub(crate) fn definite_holder(&self, o: Origin) -> bool {
+        let (root, path) = self.split(o);
+        if root.1 || !is_exact(path) {
+            return false;
+        }
+        let parts = segments(path);
+        parts.len() < PATH_LIMIT && parts.iter().filter(|s| **s == "*").count() < DEREF_LIMIT
+    }
+
+    pub(crate) fn field(&mut self, o: Origin, rest: &str) -> Origin {
         if rest.is_empty() || o == ZERO {
-            return Some(o);
+            return o;
         }
         let (root, path) = self.split(o);
+        if path.ends_with(DESCENDANTS) {
+            return o;
+        }
         let full = format!("{path}{rest}");
         let parts = segments(&full);
         if parts.len() > PATH_LIMIT || parts.iter().filter(|s| **s == "*").count() > DEREF_LIMIT {
-            return None;
+            return o;
         }
-        Some(self.id(Source::Field(root, full)))
+        self.id(Source::Field(root, full))
+    }
+
+    pub(crate) fn descendants(&mut self, o: Origin) -> Origin {
+        let (root, path) = self.split(o);
+        if o == ZERO || path.ends_with(DESCENDANTS) {
+            return o;
+        }
+        self.id(Source::Field(root, format!("{path}{DESCENDANTS}")))
     }
 
     pub(crate) fn aged(&mut self, o: Origin, sites: &BTreeSet<usize>) -> Origin {
@@ -225,10 +266,9 @@ impl Ids {
         let below = segments(rest).contains(&"*");
         let mut out = Slot::new();
         for (o, mask) in slot {
-            if let Some(id) = self.field(*o, rest) {
-                let inherited = if below { 0 } else { *mask };
-                *out.entry(id).or_default() |= inherited | self.killed(id, freed) & !sweep;
-            }
+            let id = self.field(*o, rest);
+            let inherited = if below && id != *o { 0 } else { *mask };
+            *out.entry(id).or_default() |= inherited | self.killed(id, freed) & !sweep;
         }
         out
     }
@@ -265,6 +305,7 @@ impl Ids {
                 }
             }
         }
+        let own = paths.contains_key(rel);
         let mut exact = Paths::new();
         let mut near = Paths::new();
         let mut parent: Option<(usize, bool, &str)> = None;
@@ -281,6 +322,9 @@ impl Ids {
             let same = have[..n] == want[..n];
             if have.len() >= want.len() {
                 let rest: String = have[n..].concat();
+                if !same && own && is_exact(rel) && !have[..n].contains(&ANY_INDEX) {
+                    continue;
+                }
                 join_slot(
                     if same { &mut exact } else { &mut near }
                         .entry(rest)
@@ -291,15 +335,25 @@ impl Ids {
                 parent = Some((n, same, k));
             }
         }
-        let own = exact.contains_key("");
-        if !own || rel.contains(ANY_INDEX) {
-            for (k, slot) in near {
-                join_slot(exact.entry(k).or_default(), &slot);
-            }
-        }
         if let (false, Some((n, _, k))) = (own, parent) {
             let derived = self.derive(&paths[k], &want[n..].concat(), freed, sweep);
-            join_slot(exact.entry(String::new()).or_default(), &derived);
+            for (rest, slot) in &mut near {
+                if !rest.is_empty() && !exact.contains_key(rest) {
+                    join_slot(slot, &self.derive(&derived, rest, freed, sweep));
+                }
+            }
+            exact.insert(String::new(), derived);
+        }
+        for (k, slot) in near {
+            if !own || !is_exact(rel) {
+                join_slot(exact.entry(k).or_default(), &slot);
+            } else if let Some(matched) = exact.get_mut(&k) {
+                for (origin, mask) in matched {
+                    if let Some(bits) = slot.get(origin) {
+                        *mask |= bits & KILLED;
+                    }
+                }
+            }
         }
         exact
     }
@@ -381,6 +435,22 @@ pub(crate) fn embed(dst: &mut Paths, rel: &str, src: &Paths) {
     }
 }
 
+pub(crate) fn repeat(src: &Paths, len: Option<usize>) -> Paths {
+    let mut out = Paths::new();
+    let width = src.values().map(Slot::len).sum::<usize>();
+    if width == 0 || flatten(src).is_empty() {
+        return out;
+    }
+    if let Some(n) = len.filter(|n| n.saturating_mul(width) <= KEY_LIMIT) {
+        for i in 0..n {
+            embed(&mut out, &format!("[|{i}]"), src);
+        }
+    } else {
+        embed(&mut out, ANY_INDEX, src);
+    }
+    out
+}
+
 pub(crate) fn slice_paths(paths: &Paths, rel: &str) -> Paths {
     if rel.is_empty() {
         return paths.clone();
@@ -442,11 +512,15 @@ pub(crate) fn write(dst: &mut Paths, rel: &str, src: &Paths, strong: bool) {
     }
     embed(dst, rel, src);
     if dst.len() > KEY_LIMIT {
-        let merged = flatten(dst);
-        dst.clear();
-        if !merged.is_empty() {
-            dst.insert(String::new(), merged);
+        let mut merged = Slot::new();
+        for (key, slot) in std::mem::take(dst) {
+            join_slot(&mut merged, &slot);
+            let path = crate::generalize_indices(&segments(&key));
+            if path != ANY_INDEX {
+                join_slot(dst.entry(path).or_default(), &slot);
+            }
         }
+        dst.insert(ANY_INDEX.into(), merged);
     }
 }
 
@@ -549,6 +623,8 @@ pub(crate) type OutSlot = BTreeMap<Outside, bool>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Placement {
     pub(crate) kills: BTreeMap<(usize, String), BTreeSet<(usize, String)>>,
+    pub(crate) kill_indices: BTreeMap<(usize, String), usize>,
+    pub(crate) multi_kills: BTreeSet<(usize, String)>,
     pub(crate) counted: BTreeSet<crate::counts::Location>,
     pub(crate) retains: BTreeSet<crate::counts::Location>,
     pub(crate) balanced: BTreeSet<crate::counts::Location>,
@@ -568,6 +644,29 @@ pub enum CountedOwner {
 }
 
 impl Placement {
+    pub fn only_accesses(&self) -> bool {
+        let mut rest = self.clone();
+        rest.uses.clear();
+        rest.overwrites.clear();
+        rest == Self::default()
+    }
+
+    pub fn adds_entry_cells_to(&self, original: &Self) -> bool {
+        if self.cells.is_empty()
+            || self.cells.iter().any(|((i, _, _), slot)| {
+                slot.is_empty()
+                    || slot.iter().any(|(origin, dead)| {
+                        *dead || !matches!(origin, Outside::Entry(j, _) if i == j)
+                    })
+            })
+        {
+            return false;
+        }
+        let mut rest = self.clone();
+        rest.cells.clear();
+        rest == *original
+    }
+
     pub fn only_reads(&self, permitted: impl Fn(usize) -> bool) -> bool {
         self.uses.iter().all(|(i, _)| permitted(*i))
             && *self
@@ -640,6 +739,8 @@ impl Placement {
 
         let Self {
             kills,
+            kill_indices,
+            multi_kills,
             counted,
             retains,
             balanced,
@@ -656,6 +757,12 @@ impl Placement {
             place(&mut out, *index, path);
             places(&mut out, guards);
         }
+        number(&mut out, kill_indices.len());
+        for ((index, path), arg) in kill_indices {
+            place(&mut out, *index, path);
+            number(&mut out, *arg);
+        }
+        places(&mut out, multi_kills);
         places(&mut out, uses);
         for cells in [counted, retains, balanced] {
             number(&mut out, cells.len());
@@ -697,80 +804,139 @@ impl Placement {
         out
     }
 
-    fn canonicalize_fresh(&mut self, fresh: usize) {
-        if fresh <= 2 {
-            return;
-        }
-        let mut occurrences = vec![Vec::new(); fresh];
-        for (index, slot) in self.rets.values().chain(self.exits.values()).enumerate() {
-            for (origin, dead) in slot {
-                if let Outside::Fresh(id) = origin {
-                    occurrences[*id as usize].push((index, *dead));
+    pub(crate) fn fresh_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rets
+            .values()
+            .chain(self.exits.values())
+            .chain(self.cells.values())
+            .chain(self.fresh_cells.values())
+            .flat_map(BTreeMap::keys)
+            .filter_map(|o| match o {
+                Outside::Fresh(id) => Some(*id),
+                _ => None,
+            })
+            .chain(self.fresh_cells.keys().map(|(id, _)| *id))
+    }
+
+    fn canonicalize_fresh(&mut self, mut fresh: usize) {
+        type Signature = Vec<(u8, usize, bool)>;
+
+        fn record<'a>(
+            occurrences: &mut [Signature],
+            kind: u8,
+            slots: impl Iterator<Item = &'a OutSlot>,
+        ) {
+            for (index, slot) in slots.enumerate() {
+                for (origin, dead) in slot {
+                    if let Outside::Fresh(id) = origin {
+                        occurrences[*id as usize].push((kind, index, *dead));
+                    }
                 }
             }
         }
-        let mut classes: BTreeMap<Vec<(usize, bool)>, (usize, u32)> = BTreeMap::new();
-        let mut remap = vec![None; fresh];
-        let mut collapse_to = vec![0u32; fresh];
-        let mut next = 0;
-        for (id, positions) in occurrences.into_iter().enumerate() {
-            let entry = classes.entry(positions).or_insert((0, next));
-            if entry.0 < 2 {
-                entry.0 += 1;
-                remap[id] = Some(next);
-                collapse_to[id] = next;
-                next += 1;
-            } else {
-                collapse_to[id] = entry.1;
-            }
-        }
-        if next as usize == fresh {
+
+        if fresh == 0 {
             return;
         }
-        for slot in self.rets.values_mut().chain(self.exits.values_mut()) {
-            *slot = std::mem::take(slot)
-                .into_iter()
-                .filter_map(|(origin, dead)| {
+        loop {
+            let mut occurrences = vec![Signature::new(); fresh];
+            record(&mut occurrences, 0, self.rets.values());
+            record(&mut occurrences, 1, self.exits.values());
+            record(&mut occurrences, 2, self.cells.values());
+            record(&mut occurrences, 3, self.fresh_cells.values());
+
+            let mut classes: BTreeMap<Signature, (usize, u32)> = BTreeMap::new();
+            let mut remap = vec![None; fresh];
+            let mut next = 0;
+            for (id, positions) in occurrences.into_iter().enumerate() {
+                if positions.is_empty() {
+                    continue;
+                }
+                let (count, first) = classes.entry(positions).or_insert((0, next));
+                if *count < 2 {
+                    remap[id] = Some(next);
+                    *count += 1;
+                    next += 1;
+                } else {
+                    remap[id] = Some(*first);
+                }
+            }
+            if next as usize == fresh {
+                break;
+            }
+
+            let merge = |into: &mut OutSlot, from: OutSlot| {
+                for (origin, dead) in from {
                     let origin = match origin {
-                        Outside::Fresh(id) => Outside::Fresh(remap[id as usize]?),
+                        Outside::Fresh(id) => Outside::Fresh(
+                            remap[id as usize].expect("fresh origin has a signature"),
+                        ),
                         other => other,
                     };
-                    Some((origin, dead))
-                })
-                .collect();
-        }
-        let mut remapped_cells: BTreeMap<(u32, String), OutSlot> = BTreeMap::new();
-        for ((id, field), value) in std::mem::take(&mut self.fresh_cells) {
-            if let Some(&new_id) = collapse_to.get(id as usize) {
-                let into = remapped_cells.entry((new_id, field)).or_default();
-                for (o, dead) in value {
-                    *into.entry(o).or_default() |= dead;
+                    *into.entry(origin).or_default() |= dead;
+                }
+            };
+            for slot in self
+                .rets
+                .values_mut()
+                .chain(self.exits.values_mut())
+                .chain(self.cells.values_mut())
+            {
+                let from = std::mem::take(slot);
+                merge(slot, from);
+            }
+            for ((id, field), value) in std::mem::take(&mut self.fresh_cells) {
+                if let Some(mapped) = remap[id as usize] {
+                    merge(self.fresh_cells.entry((mapped, field)).or_default(), value);
                 }
             }
+            fresh = next as usize;
         }
-        self.fresh_cells = remapped_cells;
+    }
+
+    fn map_kills(&mut self, map: impl Fn(String) -> String) {
+        for ((i, path), guards) in std::mem::take(&mut self.kills) {
+            self.kills
+                .entry((i, map(path)))
+                .and_modify(|prev| prev.retain(|x| guards.contains(x)))
+                .or_insert(guards);
+        }
+        self.multi_kills = std::mem::take(&mut self.multi_kills)
+            .into_iter()
+            .map(|(i, path)| (i, map(path)))
+            .collect();
     }
 
     pub(crate) fn coarsen(&mut self, fresh: usize) {
         self.canonicalize_fresh(fresh);
+        self.uses = std::mem::take(&mut self.uses)
+            .into_iter()
+            .map(|(i, path)| (i, effect_path(path)))
+            .collect();
+        self.map_kills(effect_path);
+        self.multi_kills.retain(|k| self.kills.contains_key(k));
         while self.kills.len() > KILL_LIMIT {
             let deepest = self
                 .kills
                 .keys()
-                .map(|(_, p)| segments(p).len())
+                .filter(|(_, path)| !path.contains('*'))
+                .map(|(_, path)| segments(path).len())
                 .max()
                 .unwrap_or(0);
             if deepest == 0 {
-                return;
+                break;
             }
-            for ((i, path), guards) in std::mem::take(&mut self.kills) {
+            self.map_kills(|path| {
+                if path.contains('*') {
+                    return path;
+                }
                 let parts = segments(&path);
-                let kept = parts[..parts.len().min(deepest - 1)].concat();
-                self.kills
-                    .entry((i, kept))
-                    .and_modify(|g| g.retain(|x| guards.contains(x)))
-                    .or_insert(guards);
-            }
+                if parts.len() >= deepest {
+                    parts[..deepest - 1].concat()
+                } else {
+                    path
+                }
+            });
         }
     }
 }

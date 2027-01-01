@@ -261,6 +261,143 @@ fn quotient_bounds() {
 }
 
 #[test]
+fn static_stack_limits_include_inferred_and_unreachable_buffers() {
+    for n in [1_100_000, 3_000_000, 150_994_944] {
+        for annotation in [String::new(), format!(": [i64; {n}]")] {
+            let src = format!("fn f(early:bool)->i64 {{ if early {{ret 7;}} let buf{annotation} = [0; {n}]; ret buf[0]; }}");
+            let d = error(&src, "E_STACK_FRAME_LIMIT");
+            assert_eq!(
+                d.message,
+                format!(
+                    "static stack frame of `f` (~{} bytes) exceeds portable 8 MiB stack limit",
+                    n * 8 + 8
+                )
+            );
+            assert_eq!(
+                d.fix_hint.as_deref(),
+                Some("allocate large buffers on the heap with Vec or reduce fixed array size")
+            );
+        }
+    }
+}
+
+#[test]
+fn static_stack_thresholds_are_strict_and_count_storage_once() {
+    for (n, warns) in [
+        (32, false),
+        (8192, false),
+        (8193, true),
+        (10000, true),
+        (1_048_576, true),
+    ] {
+        let src = format!("fn f()->i64 {{let buf:[i64;{n}]=[0;{n}];ret buf[0];}}");
+        let report = verify(&src);
+        assert!(
+            report.diagnostics.is_empty(),
+            "{src} {:?}",
+            report.diagnostics
+        );
+        assert_eq!(report.warnings.len(), usize::from(warns), "{src}");
+        assert_eq!(
+            Verifier::new(&parse(&src))
+                .stack_bound_functions()
+                .contains("f"),
+            warns,
+            "{src}"
+        );
+        if warns {
+            let w = &report.warnings[0];
+            assert_eq!(w.code, "W_STACK_BOUND");
+            assert!(w.message.contains(&format!("~{} bytes", n * 8)), "{w:?}");
+        }
+    }
+    error(
+        "fn f(){let buf:[i64;1048577]=[0;1048577];}",
+        "E_STACK_FRAME_LIMIT",
+    );
+    error(
+        "fn f(){let a=[0;550000];let b=[0;550000];}",
+        "E_STACK_FRAME_LIMIT",
+    );
+}
+
+#[test]
+fn static_stack_uses_peak_call_path_and_aggregate_layouts() {
+    let src = "fn leaf()->i64 {let a=[0;550000];ret a[0];}
+               fn mid()->i64 {ret leaf();}
+               fn root()->i64 {let b=[0;550000];ret mid();}
+               fn siblings()->i64 {let x=leaf();ret mid();}";
+    let report = verify(src);
+    assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
+    let d = &report.diagnostics[0];
+    assert_eq!(
+        (d.code, d.function.as_str()),
+        ("E_STACK_FRAME_LIMIT", "root")
+    );
+    assert!(d.message.contains("~8800000 bytes"), "{d:?}");
+    assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
+    for src in [
+        "struct Pair {a:i64,b:i64} fn f(){let a=[Pair{a:1,b:2};550000];}",
+        "enum E {A(i64),B} fn f(){let a=[E::A(7);550000];}",
+        "fn f(){let a=[(1,2);550000];}",
+        "fn f(buf:[i64;1048577])->i64 {ret buf[0];}",
+        "fn f()->i64 {ret [0;3000000][0];}",
+        "const N:i64=3000000; fn f(){let b=[0;N];}",
+        "fn f(){if true {let b=[0;3000000];}}",
+    ] {
+        error(src, "E_STACK_FRAME_LIMIT");
+    }
+    let borrowed = verify("fn f(view buf:[i64;1048577])->i64 {ret buf[0];}");
+    assert!(
+        borrowed.diagnostics.is_empty() && borrowed.warnings.is_empty(),
+        "{borrowed:?}"
+    );
+    let snapshot = verify("fn f(inout buf:[i64;1048577]) ens perm(buf,old(buf)) {}");
+    assert!(
+        snapshot.diagnostics.is_empty() && snapshot.warnings.is_empty(),
+        "{snapshot:?}"
+    );
+}
+
+#[test]
+fn static_stack_packs_array_elements_and_counts_scalar_slots() {
+    let report = verify("fn f(x:u8){let a:[u8;65536]=[0;65536];}");
+    assert!(report.diagnostics.is_empty(), "{report:?}");
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].message.contains("~65544 bytes"));
+    let report = verify("struct S {a:[u8;65536]} fn f(){let s=S{a:[0;65536]};}");
+    assert!(
+        report.diagnostics.is_empty() && report.warnings.is_empty(),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn static_stack_works_on_cache_hits_and_aggregates_by_function() {
+    let p = parse(
+        "fn big()->i64 {let b:[i64;10000]=[0;10000];ret b[0];}
+                   fn small()->i64 {ret 1;}
+                   fn giant()->i64 {let b:[i64;3000000]=[0;3000000];ret b[0];}",
+    );
+    let dir = std::env::temp_dir().join(format!("word_stack_bounds_{}", std::process::id()));
+    let mut cache = word_hash::ProofCache::load(dir.to_str().unwrap());
+    let mut verifier = Verifier::new(&p);
+    assert_eq!(
+        verifier.stack_bound_functions(),
+        ["big".into(), "giant".into()].into()
+    );
+    for hits in [0, 3] {
+        let report = verifier.verify_program(&mut cache, true);
+        assert_eq!(report.cached_hits, hits);
+        assert_eq!(report.warnings.len(), 1);
+        assert_eq!(report.warnings[0].code, "W_STACK_BOUND");
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].code, "E_STACK_FRAME_LIMIT");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn stack_bounds_and_location() {
     let src = "
   fn f(n:i64)->i64 req n>=0 dec n {if n==0 {ret 0;}ret f(n-1);}";

@@ -20,8 +20,9 @@ pub struct Verification {
 }
 
 fn graph_inputs(graph: &WorkspaceGraph, root: &Path) -> Option<DomainHasher> {
-    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_9");
+    let mut hash = DomainHasher::new("WORD_SINGLE_VERIFY_10");
     hash.write_str(&graph.target);
+    hash.write_bytes(&std::fs::read(root.join("Word.toml")).ok()?);
     dependencies::hash_seed(&mut hash, graph, Some(root))?;
     hash.write_u64(graph.topo_order.len() as u64);
     for name in &graph.topo_order {
@@ -32,8 +33,11 @@ fn graph_inputs(graph: &WorkspaceGraph, root: &Path) -> Option<DomainHasher> {
         dependencies::hash_spec(&mut hash, graph, name);
         hash.write_str(&spec.ident);
         hash.write_bool(spec.entry.is_some());
-        if let Some(entry) = spec.entry.as_ref().filter(|_| name != "root") {
-            dependencies::hash_path(&mut hash, entry);
+        if name != "root" {
+            hash.write_bytes(&std::fs::read(&spec.manifest_path).ok()?);
+            if let Some(entry) = &spec.entry {
+                dependencies::hash_path(&mut hash, entry);
+            }
         }
     }
     Some(hash)
@@ -41,41 +45,35 @@ fn graph_inputs(graph: &WorkspaceGraph, root: &Path) -> Option<DomainHasher> {
 
 fn add_dependency(
     hash: &mut DomainHasher,
+    locations: &mut Vec<Vec<word_ast::Span>>,
     spec: &word_pkg::CrateSpec,
     path: &Path,
     text: &str,
 ) -> Option<()> {
     hash.write_str(&spec.name);
     dependencies::hash_path(hash, path.strip_prefix(&spec.root_dir).ok()?);
-    hash.write_str(text);
+    let id = u32::try_from(locations.len()).ok()?;
+    locations.push(dependencies::hash_tokens(hash, text, id)?);
     Some(())
 }
 
 fn add_root(
     mut hash: DomainHasher,
+    mut locations: Vec<Vec<word_ast::Span>>,
     id: u32,
     path: &Path,
     text: &str,
 ) -> Option<(String, RootLocations)> {
     hash.write_str("root");
     hash.write_u64(id.into());
-    let (tokens, ranges) = word_parse::lexer::tokenize_with_ranges(text, id).ok()?;
-    hash.write_u64(ranges.len() as u64);
-    let mut previous = "";
-    let mut end = 0;
-    for range in ranges {
-        let token = text.get(range.start..range.end)?;
-        if matches!((previous, token), ("==", ">") | ("?", "?")) {
-            hash.write_bool(end == range.start);
-        }
-        hash.write_str(token);
-        previous = token;
-        end = range.end;
+    if locations.len() != id as usize {
+        return None;
     }
+    locations.push(dependencies::hash_tokens(&mut hash, text, id)?);
     let locations = RootLocations {
         id,
         file: crate::json::relative_file(&path.to_string_lossy()).to_owned(),
-        tokens: tokens.into_iter().map(|token| token.span).collect(),
+        tokens: locations,
     };
     Some((hash.finish_hex(), locations))
 }
@@ -108,6 +106,7 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     }
     let id = u32::try_from(paths.len()).ok()?;
     let mut paths = paths.into_iter().peekable();
+    let mut locations = Vec::new();
     for name in deps {
         let spec = &graph.crates[name];
         while let Some(path) = paths.next_if(|p| p.starts_with(&spec.root_dir)) {
@@ -116,6 +115,7 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
             }
             add_dependency(
                 &mut hash,
+                &mut locations,
                 spec,
                 &path,
                 &std::fs::read_to_string(&path).ok()?,
@@ -125,7 +125,7 @@ fn lookup(req: &Request, start: Instant) -> Option<Verification> {
     if paths.next().is_some() {
         return None;
     }
-    let (key, locations) = add_root(hash, id, &main, &text)?;
+    let (key, locations) = add_root(hash, locations, id, &main, &text)?;
     let parse_us = start.elapsed().as_micros();
     let (report, trust) = read_summary(&cache_root(true)?, &key, &locations)?;
     Some(Verification {
@@ -175,10 +175,12 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, RootLocatio
     if root != "root" {
         return None;
     }
+    let mut locations = Vec::new();
     for name in deps {
         for (id, path) in &ws.crates[name].source_files {
             add_dependency(
                 &mut hash,
+                &mut locations,
                 &ws.graph.crates[name],
                 path,
                 ws.source_map.snapshot(*id)?.text(),
@@ -189,7 +191,7 @@ fn resolved_key(ws: &word_pkg::ResolvedWorkspace) -> Option<(String, RootLocatio
         return None;
     };
     let text = ws.source_map.snapshot(*id)?.text();
-    add_root(hash, *id, path, text)
+    add_root(hash, locations, *id, path, text)
 }
 
 impl Verification {

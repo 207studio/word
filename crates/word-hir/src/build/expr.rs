@@ -240,10 +240,7 @@ impl Builder<'_, '_> {
             };
             let right = typeck::literal_of(&rhs);
             let ty = typeck::binop_type(link.op, &mut acc, literal, &mut rhs, link.want.as_ref());
-            literal = Literal {
-                numeric: typeck::is_arithmetic(link.op) && literal.numeric && right.numeric,
-                float: literal.float || right.float,
-            };
+            literal = literal.combine(link.op, right);
             self.check_operands(link.op, &acc, &rhs, link.span);
             acc = HirExpr {
                 kind: HirExprKind::BinOp(link.op, Box::new(acc), Box::new(rhs)),

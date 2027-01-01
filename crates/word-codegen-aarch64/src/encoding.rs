@@ -42,7 +42,7 @@ pub(super) fn enc_adds_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
 }
 
 #[inline]
-fn enc_subs_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
+pub(super) fn enc_subs_imm(rd: u32, rn: u32, imm12: u32, shift12: bool) -> u32 {
     0xF100_0000 | ((shift12 as u32) << 22) | ((imm12 & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
 }
 
@@ -66,7 +66,7 @@ pub(super) fn enc_add_ext_uxtx(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }
 
-#[inline]
+#[cfg(test)]
 pub(super) fn enc_sub_ext_uxtx(rd: u32, rn: u32, rm: u32) -> u32 {
     0xCB20_6000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
 }

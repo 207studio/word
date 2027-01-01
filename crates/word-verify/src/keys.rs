@@ -12,6 +12,7 @@ use word_hash::{
 use word_hir::{DefId, HirCallTarget, HirExprKind, HirFn, HirTy};
 
 mod captures;
+mod opaque;
 
 pub(crate) struct ProofKey {
     pub unit: UnitId,
@@ -27,12 +28,14 @@ pub(crate) struct ProofGroup<'a> {
     pub reusable: bool,
 }
 
+type ProjectedBorrows = (crate::prov::Placement, BTreeSet<String>);
+
 #[derive(Default)]
 struct ProofReads {
     summaries: BTreeMap<(String, Option<String>), String>,
     spec_calls: BTreeSet<String>,
     projections: BTreeMap<DefId, Projection>,
-    projected: BTreeMap<String, (crate::prov::Placement, BTreeSet<String>)>,
+    projected: BTreeMap<String, ProjectedBorrows>,
 }
 
 enum Projection {
@@ -65,13 +68,24 @@ fn node(h: &mut DomainHasher, node: &NodeKey) {
     }
 }
 
-fn exits(h: &mut DomainHasher, f: &FnDecl, plans: &word_own::BodyPlan, aliases: &ProofTypes) {
+fn exits(
+    h: &mut DomainHasher,
+    f: &FnDecl,
+    plans: &word_own::BodyPlan,
+    aliases: &ProofTypes,
+    exchange: bool,
+) {
     h.write_tag("ExitPlan");
     h.write_u64(plans.len() as u64);
     for plan in plans.values() {
         node(h, &plan.edge);
         h.write_u64(plan.kind as u64);
-        for nodes in [&plan.transfer, &plan.live_flags] {
+        let flags = if exchange {
+            &[][..]
+        } else {
+            plan.live_flags.as_slice()
+        };
+        for nodes in [plan.transfer.as_slice(), flags] {
             h.write_u64(nodes.len() as u64);
             for n in nodes {
                 node(h, n);
@@ -182,7 +196,40 @@ impl UnitCx<'_, '_> {
     }
 }
 
+fn clean_borrows(report: &crate::borrow::BorrowReport) -> bool {
+    report.diags.is_empty() && report.exhausted.is_none() && report.untracked.is_empty()
+}
+
 impl Frozen<'_> {
+    fn projection_analyzer(
+        &self,
+    ) -> impl Fn(&FnDecl, &crate::prov::Placements) -> Option<ProjectedBorrows> + '_ {
+        let drops = self
+            .items
+            .units
+            .iter()
+            .map(|u| (u.key.clone(), fn_canonical_key(&u.function)))
+            .collect();
+        move |f, placements| {
+            let cx = crate::borrow::Context {
+                table: &self.types,
+                callee_keys: &self.view.program.summaries.name_to_key,
+                derefs: &BTreeMap::new(),
+                frees: &self.fn_frees_params,
+                returns: &self.fn_returns_params,
+                explicit: &self.fn_fallback_frees,
+                placements,
+                drops: &drops,
+                element_sweeps: &BTreeSet::new(),
+                track: true,
+                track_fresh_cells: false,
+            };
+            let (report, placement, mut asked) = crate::borrow::analyze(cx, f, false);
+            asked.retain(|k| self.placed.placements.contains_key(k));
+            clean_borrows(&report).then_some((placement, asked))
+        }
+    }
+
     fn mem_effects(&self, decl: &FnDecl) -> Option<&word_cap::FnEffects> {
         if decl.effects.is_empty() || decl.effects.iter().any(|e| e != "mem") {
             return None;
@@ -299,7 +346,7 @@ impl Frozen<'_> {
             "synthesis:cfg-v3",
             "intrinsics:checked-v4",
             "captures:forwarding-v4",
-            "layout:proof-reads-v1",
+            "layout:proof-reads-v2",
             "loans:last-use-v2",
             "abi:word-v3",
             &self.target,
@@ -402,6 +449,7 @@ impl Frozen<'_> {
         forwarded: Option<&str>,
         aliases: &ProofTypes,
         projection: Option<&crate::prov::Placement>,
+        borrowed: Option<&opaque::Borrowed>,
     ) -> String {
         let mut h = DomainHasher::new("WORD_SUMMARY_3");
         h.write_str(&aliases.function(key));
@@ -484,11 +532,16 @@ impl Frozen<'_> {
         }
         let skip = aliases.forwarded_captures(key);
         let callback = !skip.is_empty() && word_ast::is_closure_body_name(name);
+        let comparator = !owner.is_empty()
+            && word_ast::is_closure_body_name(name)
+            && aliases.function(key) == "$closure";
         let empty = crate::prov::Placement::default();
         let placement = if callback {
             Some(&empty)
         } else {
-            projection.or_else(|| self.placed.placements.get(key))
+            projection
+                .or_else(|| borrowed?.placements.get(key))
+                .or_else(|| self.placed.placements.get(key))
         };
         h.write_bool(placement.is_some());
         if let Some(placement) = placement {
@@ -511,6 +564,8 @@ impl Frozen<'_> {
                 .iter()
                 .filter(|(source, via)| {
                     !callback
+                        && !(comparator && source.effect == "mem")
+                        && !self.forwarded_memory(key, source, aliases, spec_calls)
                         && !(projection.is_some()
                             && source.effect == "mem"
                             && source.via_type.is_none()
@@ -567,7 +622,12 @@ impl Frozen<'_> {
         h.finish_hex()
     }
 
-    fn member(&self, unit: UnitId, reads: &mut ProofReads) -> Member<'_> {
+    fn member(
+        &self,
+        unit: UnitId,
+        reads: &mut ProofReads,
+        borrowed: Option<&opaque::Borrowed>,
+    ) -> Member<'_> {
         let f = unit.declaration(self);
         let name = fn_canonical_key(f);
         let owner = if f.crate_name.is_empty() {
@@ -596,20 +656,37 @@ impl Frozen<'_> {
                         if matches!(callee.as_str(), "mem.size_of" | "mem.align_of")
                 )
             });
-        let aliases = self.program_index.proof_types_with_callbacks(
-            &self.view.program,
-            &self.drop_info,
+        let index = borrowed.map_or(&self.program_index, |b| &b.index);
+        let hir = borrowed.map_or(&*self.view.program, |b| b.hir);
+        let aliases = index.proof_types_with_callbacks(
+            hir,
+            borrowed.map_or(&self.drop_info, |b| &b.drops),
             f,
             |ty| {
                 if exposes_layout {
                     return None;
                 }
                 let Type::Struct(name) = ty else { return None };
+                if borrowed.is_some_and(|b| b.scalar.is_some() && b.name == name) {
+                    let (size, align) = self
+                        .layouts
+                        .as_ref()?
+                        .type_size_align(if name == "f64" {
+                            &Type::F64
+                        } else {
+                            &Type::I64
+                        })
+                        .ok()?;
+                    return Some((size.try_into().ok()?, align.try_into().ok()?));
+                }
                 let layout = self.layouts.as_ref()?.structs.get(name)?;
                 Some((layout.size.try_into().ok()?, layout.align.try_into().ok()?))
             },
             |caller, callback| self.erased_callback(f, caller, callback, &reads.spec_calls),
         );
+        if borrowed.is_some_and(|b| aliases.ty(b.name) == b.name) {
+            return self.member(unit, reads, None);
+        }
         let local = !f.crate_name.is_empty()
             && f.crate_name == self.cap_policy.crate_name
             && !f.is_extern_c
@@ -657,8 +734,15 @@ impl Frozen<'_> {
                     })
             });
         let aliases = aliases.with_forwarded_captures(slots.unwrap_or_default());
-        let mut input = ProofBody::with_types(f, origin, &self.view.program.defs, &aliases);
-        let typed = self.typed_body(unit, &mut input).is_some();
+        let container = self
+            .borrowed_container(f)
+            .filter(|s| aliases.ty(&s.name) != s.name);
+        let projected = opaque::declaration(f, unit, borrowed, container);
+        let mut input = ProofBody::with_types(&projected, origin, &hir.defs, &aliases);
+        let typed = match (borrowed, unit) {
+            (Some(b), UnitId::Function(i)) if b.scalar.is_some() => b.typed_body(i, &mut input),
+            _ => self.typed_body(unit, &mut input).is_some(),
+        };
         let mut edges = self
             .call_graph
             .edges
@@ -690,7 +774,7 @@ impl Frozen<'_> {
         if let Some(sum) = self.view.program.summaries.by_key.get(&name) {
             edges.extend(sum.scc_members.iter().cloned());
         }
-        let inputs = self.program_index.proof_inputs(input, &edges);
+        let inputs = index.proof_inputs(input, &edges);
         let instance =
             f.mono_origin.is_some() || matches!(unit, UnitId::Drop { instance: true, .. });
         if !instance
@@ -777,7 +861,10 @@ impl Frozen<'_> {
         let mut body = DomainHasher::new("WORD_HIR_3");
         body.write_str(&inputs.body);
         if let Some(own) = self.items.own.get(&name) {
-            exits(&mut body, f, &own.exits, &aliases);
+            let exchange = borrowed.is_some()
+                && !word_ast::is_static_instance_name(&f.name)
+                && f.ret_ty == Type::Unit;
+            exits(&mut body, f, &own.exits, &aliases, exchange);
         }
         let forwarded = crate::summary::forwarded_callback(f);
         let mut leaf = |key: &str| {
@@ -788,12 +875,16 @@ impl Frozen<'_> {
                     forwarded,
                     &aliases,
                     projection(key).map(|(p, _)| p),
+                    borrowed
+                        .filter(|_| key != name || f.ret_ownership != word_ast::Ownership::View),
                 );
             }
             reads
                 .summaries
                 .entry((key.to_owned(), forwarded.map(str::to_owned)))
-                .or_insert_with(|| self.summary(key, &reads.spec_calls, forwarded, &aliases, None))
+                .or_insert_with(|| {
+                    self.summary(key, &reads.spec_calls, forwarded, &aliases, None, None)
+                })
                 .clone()
         };
         let interface = record::digest(
@@ -805,7 +896,16 @@ impl Frozen<'_> {
         deps.write_u64(inputs.calls.len() as u64);
         for (id, key) in inputs.ordered(&inputs.calls) {
             deps.write_str(&id);
-            deps.write_str(&leaf(key));
+            if !direct.contains(key)
+                && container.is_some_and(|s| {
+                    self.items.generics.drop_types.get(key)
+                        == Some(&word_hir::canonical_key(&s.crate_name, &s.name))
+                })
+            {
+                deps.write_tag("BorrowedDrop");
+            } else {
+                deps.write_str(&leaf(key));
+            }
         }
         let proof_owner = aliases.owner(owner, &f.name);
         Member {
@@ -837,10 +937,7 @@ impl Frozen<'_> {
             spec_calls: word_verify_contracts::specification_callees(self.program),
             ..ProofReads::default()
         };
-        let mut members: Vec<_> = units
-            .into_iter()
-            .map(|unit| self.member(unit, &mut reads))
-            .collect();
+        let mut members = self.members(units, &mut reads);
         let graph: BTreeMap<_, _> = members
             .iter_mut()
             .map(|m| (m.name.clone(), std::mem::take(&mut m.calls)))

@@ -3,12 +3,20 @@ use super::{
     State, Val, CELL_LIMIT,
 };
 use crate::prov::{
-    is_exact, is_zero, join_freed, portable, segments, single, write, Freed, Mask, Origin, Origins,
-    OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, KILLED, ZERO,
+    is_exact, is_zero, join_freed, portable, segments, single, split_deref, write, Freed, Mask,
+    Origin, Origins, OutSlot, Outside, Paths, Placement, Slot, ANY_INDEX, FRESH_LIMIT, KILLED,
+    ZERO,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use word_ast::ast::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Yield {
+    Discard,
+    Value,
+    Return(Span),
+}
 
 impl<'t, 'a> Flow<'t, 'a> {
     pub(super) fn exit_check(&mut self, span: Span) {
@@ -106,16 +114,19 @@ impl<'t, 'a> Flow<'t, 'a> {
         let kills = condition.counted.then(|| {
             (
                 self.out.kills.clone(),
+                self.out.multi_kills.clone(),
                 self.log.len(),
                 self.st.freed.clone(),
+                self.st.cells.clone(),
                 self.out.counted.clone(),
                 self.out.balanced.clone(),
             )
         });
         let ended = feasible && !self.block(body, span);
         self.guards.truncate(self.guards.len() - pushed);
-        if let Some((kills, mark, freed, counted, balanced)) = kills {
+        if let Some((kills, multi_kills, mark, freed, cells, counted, balanced)) = kills {
             self.out.kills = kills;
+            self.out.multi_kills = multi_kills;
             let guard = condition.counter.release(truth);
             let owner = guard.and_then(|((origin, _), _)| self.ids.entry(origin));
             let protected = |i: usize, path: &str| {
@@ -158,12 +169,48 @@ impl<'t, 'a> Flow<'t, 'a> {
                     Rc::make_mut(v).prov.values_mut().for_each(revived);
                 }
             }
+            if let Some(((owner, _), _)) = guard {
+                for (&holder, held) in Rc::make_mut(&mut self.st.cells) {
+                    if holder != owner
+                        && !self
+                            .ids
+                            .entry(holder)
+                            .is_some_and(|(i, path)| protected(i, path))
+                    {
+                        continue;
+                    }
+                    for (key, slot) in held {
+                        for (&o, mask) in slot {
+                            if killed.contains(&o)
+                                && self
+                                    .ids
+                                    .entry(o)
+                                    .is_some_and(|(i, path)| protected(i, path))
+                            {
+                                *mask = cells
+                                    .get(&holder)
+                                    .and_then(|p| p.get(key))
+                                    .and_then(|s| s.get(&o))
+                                    .copied()
+                                    .unwrap_or(0)
+                                    | self.ids.killed(o, &freed);
+                            }
+                        }
+                    }
+                }
+            }
             self.st.freed = freed;
         }
         ended.then(|| self.st.clone())
     }
 
-    pub(super) fn if_value(&mut self, cond: &Expr, then_body: &[Stmt], else_body: &[Stmt]) -> Val {
+    pub(super) fn if_value(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        value: Yield,
+    ) -> Val {
         self.eval(cond);
         let pre = self.st.clone();
         let mut ends = Vec::new();
@@ -175,7 +222,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             if feasible {
                 ends.extend(self.yielding(
                     body,
-                    true,
+                    value,
                     pre.vars.len(),
                     cond.span,
                     &mut result,
@@ -191,7 +238,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn yielding(
         &mut self,
         body: &[Stmt],
-        value: bool,
+        value: Yield,
         outer: usize,
         span: Span,
         result: &mut Option<Val>,
@@ -201,7 +248,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             Some(Stmt {
                 kind: StmtKind::Expr(t),
                 ..
-            }) if value && !diverges(t) => Some(t),
+            }) if !matches!(value, Yield::Discard) && !diverges(t) => Some(t),
             _ => None,
         };
         let end = body.last().map_or(span, |s| s.span);
@@ -210,9 +257,14 @@ impl<'t, 'a> Flow<'t, 'a> {
         } else {
             body
         };
-        let diverged = body.iter().any(|s| self.stmt(s));
+        let diverged = self.statements(body);
         if !diverged {
             let got = tail.map(|t| self.consume(t));
+            if let Yield::Return(span) = value {
+                self.leave(got.unwrap_or_default(), span);
+                self.st.vars.truncate(outer);
+                return None;
+            }
             let held = self.st.vars.len();
             self.st.push(
                 "",
@@ -254,7 +306,12 @@ impl<'t, 'a> Flow<'t, 'a> {
         None
     }
 
-    pub(super) fn arms(&mut self, scrutinee: &Expr, arms: &[MatchArm], value: bool) -> (bool, Val) {
+    pub(super) fn arms(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        value: Yield,
+    ) -> (bool, Val) {
         let mut scr = self.eval(scrutinee);
         let decl = match &scr.ty {
             Some(Type::Enum(n) | Type::Generic { name: n, .. }) => {
@@ -462,7 +519,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 return true;
             }
             self.st = head.clone();
-            let (exit, end) = if test_prefix.iter().any(|stmt| self.stmt(stmt)) {
+            let (exit, end) = if self.statements(test_prefix) {
                 (None, None)
             } else {
                 let condition = self.eval(cond);
@@ -500,7 +557,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.guards.truncate(self.guards.len() - pushed);
     }
 
-    pub(super) fn stmt(&mut self, s: &Stmt) -> bool {
+    pub(super) fn stmt(&mut self, s: &Stmt, next: Option<&Stmt>) -> bool {
         if !self
             .work
             .charge(s.span, "ownership transfer", 1 + self.st.vars.len())
@@ -562,7 +619,24 @@ impl<'t, 'a> Flow<'t, 'a> {
                 ownership,
                 ..
             } => {
-                let (diverged, v) = self.arms(scrutinee, arms, true);
+                let destination = match next {
+                    Some(Stmt {
+                        kind:
+                            StmtKind::Return(Expr {
+                                kind: ExprKind::Var(ret),
+                                ..
+                            }),
+                        span,
+                    }) if self.cx.track
+                        && !self.projection
+                        && ret == name
+                        && matches!(ownership, Ownership::Copy | Ownership::Own) =>
+                    {
+                        Yield::Return(*span)
+                    }
+                    _ => Yield::Value,
+                };
+                let (diverged, v) = self.arms(scrutinee, arms, destination);
                 if !diverged {
                     self.bind(name, *ownership, ty, v);
                 }
@@ -761,6 +835,21 @@ impl<'t, 'a> Flow<'t, 'a> {
                     self.st = pre.clone();
                     ends.extend(self.branch(cond, truth, &condition, body, s.span, pre.vars.len()));
                 }
+                if let Some(ret) = next.filter(|s| matches!(s.kind, StmtKind::Return(_))) {
+                    if ends.len() == 2
+                        && ends[0]
+                            .vars
+                            .iter()
+                            .zip(&ends[1].vars)
+                            .any(|((_, a), (_, b))| a.owns && a.prov != b.prov)
+                    {
+                        for st in ends {
+                            self.st = st;
+                            self.stmt(ret, None);
+                        }
+                        return true;
+                    }
+                }
                 match self.join(ends) {
                     Some(st) => {
                         self.st = st;
@@ -769,7 +858,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     None => true,
                 }
             }
-            StmtKind::Match { scrutinee, arms } => self.arms(scrutinee, arms, false).0,
+            StmtKind::Match { scrutinee, arms } => self.arms(scrutinee, arms, Yield::Discard).0,
             StmtKind::While {
                 test_prefix,
                 cond,
@@ -791,6 +880,17 @@ impl<'t, 'a> Flow<'t, 'a> {
                 true
             }
             StmtKind::Return(value) => {
+                if !self.projection && self.cx.track {
+                    if let ExprKind::IfExpr {
+                        cond,
+                        then_body,
+                        else_body,
+                    } = &value.kind
+                    {
+                        self.if_value(cond, then_body, else_body, Yield::Return(s.span));
+                        return true;
+                    }
+                }
                 let v = if self.projection {
                     self.eval(value)
                 } else {
@@ -818,16 +918,10 @@ impl<'t, 'a> Flow<'t, 'a> {
     ) -> OutSlot {
         let mut out = OutSlot::new();
         for (o, m) in slot {
-            let from = match self.ids.entry(*o) {
+            let from = match self.ids.entry(*o).map(|(i, path)| (i, portable(path))) {
                 _ if *o == ZERO => Outside::Zero,
-                Some((i, path))
-                    if (is_exact(&portable(path))
-                        || (self.cx.track_fresh_cells
-                            && allow_deref
-                            && segments(path).contains(&"*")))
-                        && (allow_deref || !segments(path).contains(&"*")) =>
-                {
-                    Outside::Entry(i, portable(path))
+                Some(entry) if self.export_entry(&entry, allow_deref) => {
+                    Outside::Entry(entry.0, entry.1)
                 }
                 _ => {
                     let next = fresh.len() as u32;
@@ -839,105 +933,393 @@ impl<'t, 'a> Flow<'t, 'a> {
         out
     }
 
-    pub(super) fn finish(
-        mut self,
+    fn export_entry(&self, entry: &(usize, String), allow_deref: bool) -> bool {
+        allow_deref || !segments(&entry.1).contains(&"*") || self.out.kills.contains_key(entry)
+    }
+
+    fn path_type<'b>(&self, root: &'b Type, path: &str) -> &'b Type
+    where
+        'a: 'b,
+    {
+        let mut ty = root;
+        for part in segments(path) {
+            ty = match ty {
+                Type::Struct(name) if part.starts_with('.') => self
+                    .cx
+                    .table
+                    .struct_decl(&self.crate_name, name)
+                    .and_then(|s| s.fields.iter().find(|(field, _)| field == &part[1..]))
+                    .map(|(_, ty)| ty),
+                Type::Enum(name) if part.starts_with('?') => self
+                    .cx
+                    .table
+                    .enum_decl(&self.crate_name, name)
+                    .and_then(|e| e.variants.iter().find(|v| v.name == part[1..]))
+                    .and_then(|v| v.payload.as_ref()),
+                Type::Array(elem, _) | Type::NamedArray(elem, _) | Type::Slice(elem)
+                    if part.starts_with('[') =>
+                {
+                    Some(elem.as_ref())
+                }
+                _ => None,
+            }
+            .unwrap_or(ty);
+        }
+        ty
+    }
+
+    fn contains_slice_opt(&self, ty: Option<&Type>) -> bool {
+        ty.is_some_and(|t| self.contains_slice(t))
+    }
+
+    fn path_trackable(&self, ty: &Type, path: &str) -> bool {
+        let resolved = Some(self.path_type(ty, path));
+        holds_pointer(resolved)
+            && !self.drop_releases(resolved)
+            && !self.contains_slice_opt(resolved)
+    }
+
+    fn pointer_fields(
+        &self,
+        ty: &Type,
+        path: String,
+        visiting: &mut BTreeSet<String>,
+        fields: &mut Vec<String>,
+    ) {
+        if !holds_pointer(Some(ty)) {
+            return;
+        }
+        let name = match ty {
+            Type::Struct(name) | Type::Enum(name) => {
+                if !visiting.insert(name.clone()) {
+                    return;
+                }
+                Some(name)
+            }
+            _ => None,
+        };
+        match ty {
+            Type::Struct(n) => {
+                if let Some(decl) = self.cx.table.struct_decl(&self.crate_name, n) {
+                    for (field, ty) in &decl.fields {
+                        self.pointer_fields(ty, format!("{path}.{field}"), visiting, fields);
+                    }
+                }
+            }
+            Type::Enum(n) => {
+                if let Some(decl) = self.cx.table.enum_decl(&self.crate_name, n) {
+                    for variant in &decl.variants {
+                        if let Some(ty) = &variant.payload {
+                            self.pointer_fields(
+                                ty,
+                                format!("{path}?{}", variant.name),
+                                visiting,
+                                fields,
+                            );
+                        }
+                    }
+                }
+            }
+            Type::Array(elem, _) | Type::NamedArray(elem, _) => {
+                self.pointer_fields(elem, format!("{path}{ANY_INDEX}"), visiting, fields);
+            }
+            _ => {}
+        }
+        if let Some(name) = name {
+            visiting.remove(name);
+        }
+        if !path.is_empty() && !self.drop_releases(Some(ty)) {
+            fields.push(path);
+        }
+    }
+
+    fn export_output(&mut self, param: Option<usize>, path: &str, out: OutSlot) {
+        let path = portable(path);
+        let into = match param {
+            Some(i) => {
+                if out == OutSlot::from([(Outside::Entry(i, path.clone()), false)]) {
+                    return;
+                }
+                self.out.exits.entry((i, path)).or_default()
+            }
+            None if out.is_empty() => return,
+            None => self.out.rets.entry(path).or_default(),
+        };
+        for (origin, dead) in out {
+            *into.entry(origin).or_default() |= dead;
+        }
+    }
+
+    fn export_outputs(
+        &mut self,
+        f: &FnDecl,
+        param: Option<usize>,
+        paths: &Paths,
+        fresh: &mut BTreeMap<Origin, u32>,
+    ) {
+        let root = param.map_or(&f.ret_ty, |i| &f.params[i].ty);
+        for (k, slot) in paths {
+            let allow_deref = if param.is_some() {
+                true
+            } else if self.cx.track_fresh_cells {
+                f.ret_ownership != Ownership::Inout
+            } else {
+                k.is_empty() && root.is_numeric()
+            };
+            let ty = self.path_type(root, k);
+            let releases = allow_deref && self.drop_releases(Some(ty));
+            let out = self.outside(slot, fresh, allow_deref && !releases);
+            self.export_output(param, k, out);
+            if !releases
+                || !slot.keys().any(|&o| {
+                    self.ids
+                        .entry(o)
+                        .is_some_and(|(_, path)| split_deref(path).is_some())
+                })
+            {
+                continue;
+            }
+            let mut fields = Vec::new();
+            self.pointer_fields(ty, String::new(), &mut BTreeSet::new(), &mut fields);
+            for sub in fields {
+                let path = format!("{k}{sub}");
+                if paths.contains_key(&path) {
+                    continue;
+                }
+                let mut derived = Slot::new();
+                for (&o, &mask) in slot {
+                    let id = self.ids.field(o, &sub);
+                    *derived.entry(id).or_default() |= mask;
+                }
+                if !derived.is_empty() {
+                    let out = self.outside(&derived, fresh, true);
+                    self.export_output(param, &path, out);
+                }
+            }
+        }
+    }
+
+    fn cell_outputs(
+        &self,
         params: &[Param],
+        cells: &BTreeMap<Origin, Paths>,
+        held: &Paths,
+        fresh: &mut BTreeMap<Origin, u32>,
+        holder: Option<Origin>,
         allow_deref: bool,
-    ) -> (BorrowReport, Placement, BTreeSet<String>) {
+    ) -> BTreeMap<String, OutSlot> {
+        let mut outputs = BTreeMap::<String, OutSlot>::new();
+        let fresh_holder = holder.is_some();
+        for (k, slot) in held {
+            let key = if k.is_empty() {
+                if !fresh_holder {
+                    continue;
+                }
+                ANY_INDEX.to_string()
+            } else {
+                portable(k)
+            };
+            let slot = slot
+                .iter()
+                .filter_map(|(&o, &mask)| {
+                    let (root, path) = self.ids.split(o);
+                    let default = path.strip_prefix('*') == Some(k.as_str());
+                    let implicit = holder == Some(root) && default;
+                    (o == ZERO
+                        || self.ids.entry(o).is_some()
+                        || (self.cx.track_fresh_cells
+                            && ((!implicit && self.ids.is_site(o)) || cells.contains_key(&o))))
+                    .then_some((o, mask))
+                })
+                .collect();
+            let mut out = self.outside(&slot, fresh, allow_deref);
+            out.retain(|origin, dead| {
+                let (idx, path) = match origin {
+                    Outside::Fresh(_) => return allow_deref,
+                    Outside::Zero => return !fresh_holder,
+                    Outside::Entry(idx, path) => (*idx, path),
+                };
+                if split_deref(path).is_some() {
+                    return true;
+                }
+                let ty = self.path_type(&params[idx].ty, path);
+                if !self.drop_releases(Some(ty)) || self.contains_slice(ty) {
+                    return !fresh_holder || (holds_pointer(Some(ty)) && !self.contains_slice(ty));
+                }
+                let mut fields = Vec::new();
+                self.pointer_fields(ty, String::new(), &mut BTreeSet::new(), &mut fields);
+                for sub in fields {
+                    if held.contains_key(&format!("{k}{sub}")) {
+                        continue;
+                    }
+                    let field = Outside::Entry(idx, format!("{path}{sub}"));
+                    *outputs
+                        .entry(format!("{key}{sub}"))
+                        .or_default()
+                        .entry(field)
+                        .or_default() |= *dead;
+                }
+                false
+            });
+            if !out.is_empty() || (!fresh_holder && is_exact(&key)) {
+                let into = outputs.entry(key).or_default();
+                for (o, dead) in out {
+                    *into.entry(o).or_default() |= dead;
+                }
+            }
+        }
+        outputs
+    }
+
+    fn export_cells(
+        &mut self,
+        params: &[Param],
+        cells: &BTreeMap<Origin, Paths>,
+        fresh: &mut BTreeMap<Origin, u32>,
+    ) {
+        for (&o, held) in cells {
+            let Some((i, path)) = self.ids.entry(o) else {
+                continue;
+            };
+            let deref = split_deref(path);
+            let trackable =
+                self.path_trackable(&params[i].ty, deref.map_or(path, |(base, _)| base));
+            if deref.is_some() && !trackable {
+                continue;
+            }
+            let path = portable(path);
+            for (key, out) in self.cell_outputs(params, cells, held, fresh, None, trackable) {
+                let key = if self.out.cells.len() < CELL_LIMIT {
+                    key
+                } else {
+                    ANY_INDEX.to_string()
+                };
+                let into = self.out.cells.entry((i, path.clone(), key)).or_default();
+                for (o, dead) in out {
+                    *into.entry(o).or_default() |= dead;
+                }
+            }
+        }
+        if !self.cx.track_fresh_cells {
+            return;
+        }
+        let mut start = 0;
+        for _ in 0..CELL_LIMIT {
+            let end = fresh.len() as u32;
+            if start == end {
+                break;
+            }
+            for (o, held) in cells {
+                let Some(&id) = fresh.get(o).filter(|id| (start..end).contains(*id)) else {
+                    continue;
+                };
+                for (key, out) in self.cell_outputs(params, cells, held, fresh, Some(*o), true) {
+                    let key = if self.out.fresh_cells.len() < FRESH_LIMIT {
+                        key
+                    } else {
+                        ANY_INDEX.to_string()
+                    };
+                    let into = self.out.fresh_cells.entry((id, key)).or_default();
+                    for (o, dead) in out {
+                        *into.entry(o).or_default() |= dead;
+                    }
+                }
+            }
+            start = end;
+        }
+        if start < fresh.len() as u32 {
+            let frontier: Vec<_> = fresh
+                .iter()
+                .filter(|(_, id)| **id >= start)
+                .map(|(&o, &id)| (o, id))
+                .collect();
+            for (holder, id) in frontier {
+                let mut queue = VecDeque::from([holder]);
+                let mut reachable = Slot::from([(holder, 0)]);
+                while let Some(o) = queue.pop_front() {
+                    if let Some(held) = cells.get(&o) {
+                        for (&next, &mask) in held.values().flatten() {
+                            let bits = reachable.entry(next).or_insert_with(|| {
+                                queue.push_back(next);
+                                0
+                            });
+                            *bits |= mask;
+                        }
+                    }
+                }
+                let out = self.outside(&reachable, fresh, true);
+                let into = self
+                    .out
+                    .fresh_cells
+                    .entry((id, ANY_INDEX.into()))
+                    .or_default();
+                for (o, dead) in out {
+                    *into.entry(o).or_default() |= dead;
+                }
+            }
+        }
+    }
+
+    fn export_kill_indices(&mut self, f: &FnDecl) {
+        if !self
+            .out
+            .kills
+            .keys()
+            .any(|(_, path)| path.starts_with("*[*]"))
+        {
+            return;
+        }
+        let mut assigned = BTreeSet::new();
+        assigned_names(&f.body, &mut assigned);
+        let mut indices = BTreeMap::new();
+        for &origin in &self.log {
+            let Some((i, path)) = self.ids.entry(origin) else {
+                continue;
+            };
+            let key = (i, portable(path));
+            if !key.1.starts_with("*[*]") || !self.out.kills.contains_key(&key) {
+                continue;
+            }
+            let arg = path
+                .strip_prefix("*[")
+                .and_then(|p| p.split_once("|0]"))
+                .and_then(|(name, _)| {
+                    f.params.iter().position(|p| {
+                        p.name == name && p.ty.is_numeric() && !assigned.contains(name)
+                    })
+                });
+            indices
+                .entry(key)
+                .and_modify(|prev| {
+                    if *prev != arg {
+                        *prev = None;
+                    }
+                })
+                .or_insert(arg);
+        }
+        self.out.kill_indices = indices
+            .into_iter()
+            .filter_map(|(k, arg)| Some((k, arg?)))
+            .collect();
+    }
+
+    pub(super) fn finish(mut self, f: &FnDecl) -> (BorrowReport, Placement, BTreeSet<String>) {
+        let params = &f.params;
         let mut fresh = BTreeMap::new();
         if let Some(exit) = self.exit.take() {
             self.export_counts(&exit.st.credits);
-            for (k, slot) in &exit.ret {
-                let slot = self.outside(
-                    slot,
-                    &mut fresh,
-                    allow_deref && (self.cx.track_fresh_cells || k.is_empty()),
-                );
-                if !slot.is_empty() {
-                    let into = self.out.rets.entry(portable(k)).or_default();
-                    slot.into_iter()
-                        .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
-                }
-            }
+            self.export_outputs(f, None, &exit.ret, &mut fresh);
             for (i, (p, (_, v))) in params.iter().zip(&exit.st.vars).enumerate() {
                 let by_value = p.ownership != Ownership::Inout && (p.ty.is_numeric() || v.owns);
                 if by_value || p.ownership == Ownership::View {
                     continue;
                 }
-                for (k, slot) in &v.prov {
-                    let path = portable(k);
-                    let out = self.outside(slot, &mut fresh, false);
-                    if out != OutSlot::from([(Outside::Entry(i, path.clone()), false)]) {
-                        let into = self.out.exits.entry((i, path)).or_default();
-                        out.into_iter()
-                            .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
-                    }
-                }
+                self.export_outputs(f, Some(i), &v.prov, &mut fresh);
             }
-            let trackable_params: Vec<bool> = params
-                .iter()
-                .map(|p| {
-                    holds_pointer(Some(&p.ty))
-                        && !self.drop_releases(Some(&p.ty))
-                        && !self.contains_slice(&p.ty)
-                })
-                .collect();
-            for (o, held) in exit.st.cells.iter() {
-                if let Some((i, path)) = self
-                    .ids
-                    .entry(*o)
-                    .filter(|(_, p)| !segments(p).contains(&"*"))
-                {
-                    let path = portable(path);
-                    for (k, slot) in held.iter().filter(|(k, _)| !k.is_empty()) {
-                        let key = portable(k);
-                        let mut out = self.outside(slot, &mut BTreeMap::new(), false);
-                        out.retain(|o, _| !matches!(o, Outside::Fresh(_)));
-                        if out.is_empty() && !is_exact(&key) {
-                            continue;
-                        }
-                        let key = if self.out.cells.len() < CELL_LIMIT {
-                            key
-                        } else {
-                            ANY_INDEX.to_string()
-                        };
-                        let into = self.out.cells.entry((i, path.clone(), key)).or_default();
-                        out.into_iter()
-                            .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
-                    }
-                } else if self.cx.track_fresh_cells {
-                    if let Some(&fresh_id) = fresh.get(o) {
-                        for (k, slot) in held.iter() {
-                            let key = if k.is_empty() {
-                                ANY_INDEX.to_string()
-                            } else {
-                                portable(k)
-                            };
-                            let mut out = self.outside(slot, &mut BTreeMap::new(), true);
-                            out.retain(|o, _| match o {
-                                Outside::Entry(idx, path) => {
-                                    segments(path).contains(&"*")
-                                        || trackable_params.get(*idx).copied().unwrap_or(false)
-                                }
-                                _ => false,
-                            });
-                            if out.is_empty() {
-                                continue;
-                            }
-                            let key = if self.out.fresh_cells.len() < 8 {
-                                key
-                            } else {
-                                ANY_INDEX.to_string()
-                            };
-                            let into = self.out.fresh_cells.entry((fresh_id, key)).or_default();
-                            out.into_iter()
-                                .for_each(|(o, dead)| *into.entry(o).or_default() |= dead);
-                        }
-                    }
-                }
-            }
+            self.export_cells(params, &exit.st.cells, &mut fresh);
         }
         self.out.coarsen(fresh.len());
-        (self.report, self.out, self.asked)
+        self.export_kill_indices(f);
+        (self.report, self.out, self.asked.into_inner())
     }
 }

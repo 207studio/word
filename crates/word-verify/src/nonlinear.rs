@@ -121,6 +121,17 @@ impl<'a> UnitCx<'_, 'a> {
             }
             let tv2 = LinExpr::var(&tmp2);
             link_product(st, (a, b, tmp), (&a2, &b2, &tmp2));
+            if a == b && a2 == b2 {
+                for (x, y, xx, yy) in [(a, &a2, &tv, &tv2), (&a2, a, &tv2, &tv)] {
+                    let guard = Formula::And(vec![
+                        Formula::ge(x.clone(), zero.clone()),
+                        Formula::le(x.clone(), y.clone()),
+                    ]);
+                    if self.prove_internal(&st.path_conds, &guard).is_ok() {
+                        st.path_conds.push(Formula::le(xx.clone(), yy.clone()));
+                    }
+                }
+            }
             let pairs = [
                 (a, b, &a2, &b2),
                 (a, b, &b2, &a2),
@@ -345,13 +356,22 @@ impl<'a> UnitCx<'_, 'a> {
         a: &LinExpr,
         b: &LinExpr,
     ) -> Option<(LinExpr, LinExpr)> {
+        if !st
+            .op_terms
+            .iter()
+            .any(|t| t.op == BinOp::Div && &t.ty == ty)
+        {
+            return None;
+        }
+        let a = self.resolve_operand(st, a);
+        let b = self.resolve_operand(st, b);
         let (num, denom) = st.op_terms.iter().find_map(|term| {
             let [n, d] = term.operands.as_slice() else {
                 return None;
             };
             (term.op == BinOp::Div
                 && &term.ty == ty
-                && ((&term.value == a && d == b) || (&term.value == b && d == a)))
+                && ((term.value == a && *d == b) || (term.value == b && *d == a)))
                 .then_some((n, d))
         })?;
         self.division_defined(st, ty, num, denom, false)
@@ -550,6 +570,10 @@ impl<'a> UnitCx<'_, 'a> {
                     .push(Formula::le(q.clone(), LinExpr::constant(limit)));
             }
         }
+        if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
+            assume_sign(st);
+            self.quotient_bounds(st, &self.resolve_operand(st, &num), &denom, &q);
+        }
         if let Some(c) = denom.as_const() {
             if c > 0 && c <= MAX_MODELLED_DIVISOR {
                 if let (Some(cq), Some(cq_plus), Some(cq_minus)) = (
@@ -569,7 +593,6 @@ impl<'a> UnitCx<'_, 'a> {
                         Formula::le(q.clone(), zero()),
                     ];
                     if num_nn {
-                        assume_sign(st);
                         st.path_conds.extend(non_neg);
                     } else if num_np {
                         st.path_conds.extend(non_pos);
@@ -582,13 +605,8 @@ impl<'a> UnitCx<'_, 'a> {
                         st.path_conds
                             .push(Formula::Or(vec![Formula::And(a), Formula::And(b)]));
                     }
-                    return;
                 }
             }
-        }
-        if num_nn && holds(st, Formula::gt(denom.clone(), zero())) {
-            assume_sign(st);
-            self.quotient_bounds(st, &num, &denom, &q);
         }
     }
 
@@ -618,7 +636,7 @@ impl<'a> UnitCx<'_, 'a> {
                 for (part, scale) in [(a, b), (b, a)] {
                     let guard = Formula::And(vec![
                         Formula::le(part.clone(), denom.clone()),
-                        Formula::gt(scale.clone(), LinExpr::constant(0)),
+                        Formula::ge(scale.clone(), LinExpr::constant(0)),
                     ]);
                     if self.prove_internal(&st.path_conds, &guard).is_ok() {
                         st.path_conds.push(Formula::le(q.clone(), scale.clone()));
@@ -1001,20 +1019,15 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
         depth: usize,
     ) -> Option<OperandTy> {
-        let legacy = |t: Type| if t == Type::U8 { Type::I64 } else { t };
         let left = self.operand_ty(l, st, subst, depth)?;
         let right = self.operand_ty(r, st, subst, depth)?;
         let ty = match (left, right) {
             (OperandTy::Literal, OperandTy::Literal) => return Some(OperandTy::Literal),
-            (OperandTy::Typed(t), OperandTy::Literal) => {
-                self.literal_fits(r, &t, st, subst).then(|| legacy(t))?
-            }
-            (OperandTy::Literal, OperandTy::Typed(t)) => {
-                self.literal_fits(l, &t, st, subst).then(|| legacy(t))?
-            }
+            (OperandTy::Typed(t), OperandTy::Literal) => self.literal_type(r, t, st, subst)?,
+            (OperandTy::Literal, OperandTy::Typed(t)) => self.literal_type(l, t, st, subst)?,
             (OperandTy::Typed(a), OperandTy::Typed(b)) => {
                 if a == b {
-                    legacy(a)
+                    a
                 } else if a.can_widen_to(&b) {
                     b
                 } else if b.can_widen_to(&a) {
@@ -1027,19 +1040,20 @@ impl<'a> UnitCx<'_, 'a> {
         Some(OperandTy::Typed(ty))
     }
 
-    fn literal_fits(
+    fn literal_type(
         &self,
         e: &Expr,
-        ty: &Type,
+        ty: Type,
         st: &VerifyState,
         subst: &HashMap<String, LinExpr>,
-    ) -> bool {
-        let (lo, hi) = bounds_of(ty);
-        *ty == Type::U8
-            || self
-                .expr_to_lin(e, st, subst)
-                .and_then(|v| v.as_const())
-                .is_some_and(|c| c >= lo && c <= hi)
+    ) -> Option<Type> {
+        let (lo, hi) = bounds_of(&ty);
+        let c = self.expr_to_lin(e, st, subst)?.as_const()?;
+        if (lo..=hi).contains(&c) {
+            Some(ty)
+        } else {
+            (ty == Type::U8).then_some(Type::I64)
+        }
     }
 
     pub(crate) fn contract_integer_ty(
@@ -1065,7 +1079,14 @@ impl<'a> UnitCx<'_, 'a> {
                 _ => Type::I64,
             });
         }
-        self.joined_integer_ty((l, r), st, subst)
+        let ty = self.joined_integer_ty((l, r), st, subst)?;
+        Some(match (op, ty) {
+            (
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor,
+                Type::U8,
+            ) => Type::I64,
+            (_, ty) => ty,
+        })
     }
 
     pub(crate) fn joined_integer_ty(

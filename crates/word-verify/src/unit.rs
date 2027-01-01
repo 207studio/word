@@ -1,6 +1,11 @@
 use super::*;
 use crate::keys::{ProofGroup, ProofKey};
-use word_hir::{HirExprId, HirNodeIndex, RuntimeCheck, RuntimeChecks};
+use word_hir::{
+    HirExprId, HirExprKind, HirNodeIndex, HirStmtKind, HirTy, RuntimeCheck, RuntimeChecks,
+};
+
+const STACK_WARN_BYTES: u64 = 64 * 1024;
+const STACK_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
 
 pub trait UnitScheduler {
     fn map<T: Send>(&self, weights: &[usize], run: impl Fn(usize) -> T + Sync) -> Vec<T>;
@@ -146,6 +151,158 @@ struct ProofMode {
 }
 
 impl Frozen<'_> {
+    fn stack_bytes(&self, mut ty: &HirTy, ownership: Ownership) -> u64 {
+        if matches!(ty, HirTy::Slice(_)) {
+            return 16;
+        }
+        if ty.is_scalar() || matches!(ownership, Ownership::View | Ownership::Inout) {
+            return 8;
+        }
+        let mut elements = 1u64;
+        while let HirTy::Array(element, count) = ty {
+            elements = elements.saturating_mul(*count as u64);
+            ty = element;
+        }
+        let ty = ty.to_ast(&self.view.program.defs);
+        let stride = self
+            .layouts
+            .as_ref()
+            .and_then(|l| l.type_size(&ty).ok())
+            .map_or(8, |size| size as u64);
+        elements.saturating_mul(stride)
+    }
+
+    fn body_stack_bytes(&self, nodes: &HirNodeIndex<'_>) -> u64 {
+        let mut bytes = 0u64;
+        let mut placed = HashSet::new();
+        for (_, stmt) in nodes.statements() {
+            match &stmt.kind {
+                HirStmtKind::Let {
+                    ty,
+                    ownership,
+                    value,
+                    ..
+                } => {
+                    bytes = bytes.saturating_add(self.stack_bytes(ty, *ownership));
+                    if !ty.is_scalar() && !matches!(ownership, Ownership::View | Ownership::Inout) {
+                        placed.insert(std::ptr::from_ref(value));
+                    }
+                }
+                HirStmtKind::LetMatch { ty, ownership, .. } => {
+                    bytes = bytes.saturating_add(self.stack_bytes(ty, *ownership));
+                }
+                HirStmtKind::GhostLet { value, .. } => {
+                    placed.insert(std::ptr::from_ref(value));
+                }
+                _ => {}
+            }
+        }
+        for (_, expr) in nodes.expressions() {
+            match &expr.kind {
+                HirExprKind::ArrayRepeat(value, _)
+                | HirExprKind::ArrayRepeatConst { value, .. } => {
+                    placed.insert(std::ptr::from_ref(value.as_ref()));
+                }
+                HirExprKind::ArrayLit(values) => {
+                    placed.extend(values.iter().map(std::ptr::from_ref));
+                }
+                HirExprKind::StructLit { fields, name, .. }
+                    if self
+                        .layouts
+                        .as_ref()
+                        .is_some_and(|l| l.structs.contains_key(name)) =>
+                {
+                    placed.extend(fields.iter().map(|(_, v)| std::ptr::from_ref(v)));
+                }
+                HirExprKind::EnumVariant {
+                    payload, enum_name, ..
+                } if self
+                    .layouts
+                    .as_ref()
+                    .is_some_and(|l| l.enums.contains_key(enum_name)) =>
+                {
+                    placed.extend(payload.as_deref().map(std::ptr::from_ref));
+                }
+                HirExprKind::Call { target, .. } | HirExprKind::MethodCall { target, .. }
+                    if matches!(
+                        expr.ty,
+                        HirTy::Array(..) | HirTy::Struct(..) | HirTy::Enum(..)
+                    ) =>
+                {
+                    let word_hir::HirCallTarget::Direct(id, _) = target else {
+                        continue;
+                    };
+                    if self.view.program.fn_by_def(*id).is_some_and(|f| {
+                        f.is_proof()
+                            || matches!(f.ret_ownership, Ownership::View | Ownership::Inout)
+                    }) {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            if !placed.contains(&std::ptr::from_ref(expr)) {
+                bytes = bytes.saturating_add(self.stack_bytes(&expr.ty, Ownership::Copy));
+            }
+        }
+        bytes
+    }
+
+    fn stack_bounds(&self) -> Vec<u64> {
+        let graph = &self.call_graph;
+        let hir = &self.view.program;
+        let mut frames = vec![0u64; graph.fn_scc_id.len()];
+        let mut callees = vec![Vec::new(); frames.len()];
+        let mut add = |f: &FnDecl, bytes: u64| {
+            let key = fn_canonical_key(f);
+            let Some(&id) = graph.fn_scc_id.get(&key) else {
+                return;
+            };
+            frames[id] = frames[id].saturating_add(bytes);
+            for target in &graph.edges[&key] {
+                if let Some(&child) = graph.fn_scc_id.get(target) {
+                    if child != id {
+                        debug_assert!(child < id);
+                        callees[id].push(child);
+                    }
+                }
+            }
+        };
+        for (f, typed) in self.program.functions.iter().zip(&hir.fns) {
+            if f.is_proof() {
+                continue;
+            }
+            let params = typed.params.iter().fold(0u64, |sum, p| {
+                sum.saturating_add(self.stack_bytes(&p.ty, p.ownership))
+            });
+            let body =
+                HirNodeIndex::for_fn(f, typed).map_or(0, |nodes| self.body_stack_bytes(&nodes));
+            add(f, params.saturating_add(body));
+        }
+        for unit in &self.items.units {
+            let body = self
+                .program
+                .drops
+                .iter()
+                .zip(&hir.drops)
+                .find(|(d, _)| {
+                    d.type_name == unit.type_name && d.crate_name == unit.function.crate_name
+                })
+                .and_then(|(d, typed)| HirNodeIndex::for_drop(d, typed).ok())
+                .map_or(0, |nodes| self.body_stack_bytes(&nodes));
+            add(&unit.function, body.saturating_add(8));
+        }
+        for (id, children) in callees.iter().enumerate() {
+            let peak = children
+                .iter()
+                .map(|&child| frames[child])
+                .max()
+                .unwrap_or(0);
+            frames[id] = frames[id].saturating_add(peak);
+        }
+        frames
+    }
+
     fn encode_plan(
         &self,
         unit: UnitId,
@@ -352,6 +509,24 @@ impl Frozen<'_> {
 }
 
 impl Verifier<'_> {
+    pub fn stack_bound_functions(&self) -> BTreeSet<String> {
+        let bounds = self.frozen.stack_bounds();
+        let graph = &self.frozen.call_graph;
+        self.frozen
+            .items
+            .functions()
+            .filter(|(f, _)| !f.is_proof())
+            .map(|(f, _)| fn_canonical_key(f))
+            .filter(|key| {
+                graph.is_recursive(key)
+                    || graph
+                        .fn_scc_id
+                        .get(key)
+                        .is_some_and(|&id| bounds[id] > STACK_WARN_BYTES)
+            })
+            .collect()
+    }
+
     pub fn verify_library(
         &mut self,
         bundles: &mut BTreeMap<String, ProofBundle>,
@@ -545,6 +720,34 @@ impl Verifier<'_> {
             }
             selection.select(&mut cx)
         };
+        if !units.is_empty() {
+            let bounds = frozen.stack_bounds();
+            for unit in &units {
+                let f = unit.declaration(frozen);
+                let Some(&id) = frozen.call_graph.fn_scc_id.get(&fn_canonical_key(f)) else {
+                    continue;
+                };
+                let bytes = bounds[id];
+                let (code, limit) = if bytes > STACK_LIMIT_BYTES {
+                    ("E_STACK_FRAME_LIMIT", "portable 8 MiB stack limit")
+                } else if bytes > STACK_WARN_BYTES {
+                    ("W_STACK_BOUND", "64 KiB stack warning threshold")
+                } else {
+                    continue;
+                };
+                cx.emit_fn_diag(
+                    f,
+                    code,
+                    &f.span,
+                    format!(
+                        "static stack frame of `{}` (~{bytes} bytes) exceeds {limit}",
+                        f.name
+                    ),
+                    None,
+                    "allocate large buffers on the heap with Vec or reduce fixed array size".into(),
+                );
+            }
+        }
         if !frozen.call_graph.recursive_sccs.is_empty() {
             let unbounded = frozen.call_graph.stack_assumptions(&frozen.items);
             for unit in &units {

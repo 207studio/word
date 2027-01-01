@@ -41,35 +41,11 @@ impl Frozen<'_> {
         &self,
         key: &str,
         params: Range<usize>,
-    ) -> Option<(crate::prov::Placement, BTreeSet<String>)> {
+    ) -> Option<ProjectedBorrows> {
         let (owner, name) = key.split_once("::").unwrap_or(("", key));
         let f = self.view.contracts().function(owner, name)?;
-        let drops = self
-            .items
-            .units
-            .iter()
-            .map(|u| (u.key.clone(), fn_canonical_key(&u.function)))
-            .collect();
-        let cx = crate::borrow::Context {
-            table: &self.types,
-            callee_keys: &self.view.program.summaries.name_to_key,
-            derefs: &BTreeMap::new(),
-            frees: &self.fn_frees_params,
-            returns: &self.fn_returns_params,
-            explicit: &self.fn_fallback_frees,
-            placements: &self.placed.placements,
-            drops: &drops,
-            element_sweeps: &BTreeSet::new(),
-            track: true,
-            track_fresh_cells: false,
-        };
-        let analyze = |f| {
-            let (report, placement, mut asked) = crate::borrow::analyze(cx, f, false);
-            asked.retain(|k| self.placed.placements.contains_key(k));
-            (report.diags.is_empty() && report.exhausted.is_none() && report.untracked.is_empty())
-                .then_some((placement, asked))
-        };
-        let (original, asked) = analyze(f)?;
+        let analyze = self.projection_analyzer();
+        let (original, asked) = analyze(f, &self.placed.placements)?;
         if &original != self.placed.placements.get(key)?
             || &asked != self.placed.asked.get(key)?
             || !self.placed.reports.get(key)?.untracked.is_empty()
@@ -80,7 +56,7 @@ impl Frozen<'_> {
         for param in projected.params.get_mut(params)? {
             param.ty = Type::Unit;
         }
-        analyze(&projected)
+        analyze(&projected, &self.placed.placements)
     }
 
     pub(crate) fn capture_facts(

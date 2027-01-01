@@ -9,6 +9,28 @@ use crate::ty::HirTy;
 pub(crate) struct Literal {
     pub numeric: bool,
     pub float: bool,
+    pub integer: Option<i128>,
+}
+
+impl Literal {
+    pub(crate) fn combine(self, op: BinOp, rhs: Self) -> Self {
+        Self {
+            numeric: is_arithmetic(op) && self.numeric && rhs.numeric,
+            float: self.float || rhs.float,
+            integer: self
+                .integer
+                .zip(rhs.integer)
+                .and_then(|(a, b)| crate::const_eval::fold_integer_literal(op, a, b)),
+        }
+    }
+
+    fn operand_type(self, other: &HirTy) -> HirTy {
+        if *other == HirTy::U8 && !matches!(self.integer, Some(0..=255)) {
+            HirTy::I64
+        } else {
+            other.clone()
+        }
+    }
 }
 
 const SCALARS: [(HirTy, Type); 13] = [
@@ -149,21 +171,24 @@ pub(crate) fn is_boolean(op: BinOp) -> bool {
 
 pub(crate) fn literal_of(e: &HirExpr) -> Literal {
     match &e.kind {
-        HirExprKind::Int(_) => Literal {
+        HirExprKind::Int(n) => Literal {
+            integer: Some(i128::from(*n)),
             numeric: true,
             float: false,
         },
         HirExprKind::Float(_) => Literal {
+            integer: None,
             numeric: true,
             float: true,
         },
-        HirExprKind::UnOp(UnOp::Neg, x) => literal_of(x),
+        HirExprKind::UnOp(UnOp::Neg, x) => {
+            let mut literal = literal_of(x);
+            literal.integer = literal.integer.and_then(i128::checked_neg);
+            literal
+        }
         HirExprKind::BinOp(op, l, r) if is_arithmetic(*op) => {
             let (a, b) = (literal_of(l), literal_of(r));
-            Literal {
-                numeric: a.numeric && b.numeric,
-                float: a.float || b.float,
-            }
+            a.combine(*op, b)
         }
         _ => Literal::default(),
     }
@@ -269,15 +294,17 @@ pub(crate) fn binop_type(
     }
     if rl.numeric {
         if is_numeric(&l.ty) {
-            adapt(r, &l.ty);
-            return widen(l.ty.clone());
+            let ty = rl.operand_type(&l.ty);
+            adapt(r, &ty);
+            return ty;
         }
         return common_type(&l.ty, &r.ty);
     }
     if ll.numeric {
         if is_numeric(&r.ty) {
-            adapt(l, &r.ty);
-            return widen(r.ty.clone());
+            let ty = ll.operand_type(&r.ty);
+            adapt(l, &ty);
+            return ty;
         }
         return common_type(&l.ty, &r.ty);
     }
@@ -311,13 +338,10 @@ pub(crate) fn common_type(a: &HirTy, b: &HirTy) -> HirTy {
     if is_unknown(b) {
         return b.clone();
     }
-    let byte_or_word = |t: &HirTy| matches!(t, HirTy::U8 | HirTy::I64);
     if matches!(a, HirTy::Bool) && is_numeric(b) {
         widen(b.clone())
-    } else if a == b || (matches!(b, HirTy::Bool) && is_numeric(a)) {
+    } else if matches!(b, HirTy::Bool) && is_numeric(a) {
         widen(a.clone())
-    } else if byte_or_word(a) && byte_or_word(b) {
-        HirTy::I64
     } else if can_widen(a, b) {
         b.clone()
     } else {
@@ -356,6 +380,14 @@ fn mixes_bool(e: &HirExpr) -> bool {
 pub(crate) fn local_type(value: &HirExpr) -> HirTy {
     if is_integer(&value.ty) && mixes_bool(value) {
         HirTy::I64
+    } else if matches!(
+        &value.kind,
+        HirExprKind::Call {
+            target: HirCallTarget::Intrinsic(IntrinsicKind::Wrapping, ..),
+            ..
+        }
+    ) {
+        value.ty.clone()
     } else {
         binding_type(&value.ty)
     }

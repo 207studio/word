@@ -4,39 +4,113 @@ use super::{
 };
 use crate::counts::Counter;
 use crate::prov::{
-    embed, flatten, is_exact, is_zero, join_slot, portable, reindexed, single, write, Mask, Origin,
-    Outside, Paths, Placement, Slot, Source, ANY_INDEX, ZERO,
+    embed, flatten, is_exact, is_zero, join_slot, may_match, portable, reindexed, segments, single,
+    write, Ids, Mask, Origin, Origins, Paths, Placement, Slot, Source, ANY_INDEX, ZERO,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use word_ast::ast::*;
 
 #[derive(Clone, Copy)]
-struct Argument<'a> {
+pub(super) struct Argument<'a> {
     index: usize,
     path: &'a str,
+    repeated: bool,
 }
 
-impl Argument<'_> {
-    fn separate(self, other: Self) -> bool {
-        if self.index != other.index {
+impl<'a> Argument<'a> {
+    fn new(index: usize, path: &'a str) -> Self {
+        Self {
+            index,
+            path,
+            repeated: false,
+        }
+    }
+
+    pub(super) fn aliases_entry(self, index: usize, path: &str) -> bool {
+        if self.index != index {
             return true;
         }
-        let field = |p: &str| p.starts_with('.') && !p.contains(['?', '[', '*']);
-        field(self.path)
-            && field(other.path)
-            && self
-                .path
-                .split('.')
-                .zip(other.path.split('.'))
-                .any(|(l, r)| l != r)
+        let left = segments(self.path);
+        let right = segments(path);
+        let mut wildcard = false;
+        for (l, r) in left.iter().zip(&right) {
+            if !may_match(l, r) {
+                return wildcard || (!l.starts_with('?') && !r.starts_with('?'));
+            }
+            wildcard |= !is_exact(l) || !is_exact(r);
+        }
+        match left.len().cmp(&right.len()) {
+            std::cmp::Ordering::Less => self.repeated || right[left.len()..].contains(&"*"),
+            std::cmp::Ordering::Greater => self.repeated || left[right.len()..].contains(&"*"),
+            std::cmp::Ordering::Equal => self.repeated,
+        }
+    }
+}
+
+pub(super) struct CellWrite {
+    holder: Origin,
+    key: String,
+    value: Paths,
+    strong: bool,
+}
+
+#[derive(Default)]
+struct WildcardMatches {
+    first: BTreeMap<Origin, String>,
+    repeated: Origins,
+}
+
+impl WildcardMatches {
+    fn collect(
+        &mut self,
+        ids: &mut Ids,
+        paths: &Paths,
+        cells: &BTreeMap<Origin, Paths>,
+        prefix: &str,
+        want: &[&str],
+    ) {
+        let depth = want.iter().position(|s| *s == "*").unwrap_or(want.len());
+        let target = &want[..depth];
+        for (path, slot) in paths {
+            let have = segments(path);
+            if (have.len() > depth && depth < want.len())
+                || !have.iter().zip(target).all(|(a, b)| may_match(a, b))
+            {
+                continue;
+            }
+            let rest = target[have.len().min(depth)..].concat();
+            let at = format!("{prefix}{path}");
+            let wildcard = at.contains(ANY_INDEX);
+            for &o in slot.keys().filter(|o| **o != ZERO) {
+                let o = ids.field(o, &rest);
+                if depth < want.len() {
+                    let default;
+                    let cell = match cells.get(&o) {
+                        Some(cell) => cell,
+                        None => {
+                            default = content(ids, o);
+                            &default
+                        }
+                    };
+                    self.collect(ids, cell, cells, &format!("{at}*"), &want[depth + 1..]);
+                } else if wildcard
+                    || self
+                        .first
+                        .insert(o, at.clone())
+                        .is_some_and(|prev| prev != at)
+                {
+                    self.repeated.insert(o);
+                }
+            }
+        }
     }
 }
 
 impl<'t, 'a> Flow<'t, 'a> {
     fn released_arguments<'p>(
         &mut self,
-        base: usize,
+        argument: &impl Fn(&Self, usize) -> Option<Rc<Val>>,
         key: &str,
         known: Option<&'p Placement>,
         span: Span,
@@ -45,39 +119,61 @@ impl<'t, 'a> Flow<'t, 'a> {
         if !self.cx.track {
             return releases;
         }
-        let mut record = |flow: &mut Self, arg: Argument<'p>, origins: Slot| {
-            for origin in origins.into_keys().filter(|o| *o != ZERO) {
-                if let Some(previous) = releases.insert(origin, arg).filter(|p| p.separate(arg)) {
-                    flow.alias_conflict(span, key, previous, arg);
-                }
+        let mut record = |flow: &mut Self, origin, arg: Argument<'p>| {
+            if let Some(previous) = releases
+                .insert(origin, arg)
+                .filter(|p| p.aliases_entry(arg.index, arg.path))
+            {
+                flow.alias_conflict(span, key, previous, arg);
             }
         };
         if let Some(placement) = known {
-            for ((i, path), guards) in &placement.kills {
+            for (entry @ (i, path), guards) in &placement.kills {
                 if guards.iter().any(|(g, test)| {
-                    let Some((_, v)) = self.st.vars.get(base + g).cloned() else {
+                    let Some(v) = argument(self, *g) else {
                         return false;
                     };
                     is_zero(&self.project(&v.prov, test, v.sweep))
                 }) {
                     continue;
                 }
-                if let Some((_, v)) = self.st.vars.get(base + i).cloned() {
+                if let Some(v) = argument(self, *i) {
                     let projected = self.project(&v.prov, path, v.sweep);
-                    record(self, Argument { index: *i, path }, flatten(&projected));
+                    let mut matches = WildcardMatches::default();
+                    if path.contains(ANY_INDEX) {
+                        matches.collect(
+                            &mut self.ids,
+                            &v.prov,
+                            &self.st.cells,
+                            "",
+                            &segments(path),
+                        );
+                    }
+                    let multi = placement.multi_kills.contains(entry);
+                    for origin in flatten(&projected).into_keys() {
+                        let mut arg = Argument::new(*i, path);
+                        arg.repeated = matches.repeated.contains(&origin);
+                        if multi && arg.repeated {
+                            self.alias_conflict(span, key, arg, arg);
+                        }
+                        if multi {
+                            if let Some((outer, raw)) = self.ids.entry(origin) {
+                                let path = portable(raw);
+                                if !is_exact(&path) {
+                                    self.out.multi_kills.insert((outer, path));
+                                }
+                            }
+                        }
+                        record(self, origin, arg);
+                    }
                 }
             }
         } else if let Some(indices) = self.cx.explicit.get(key) {
             for i in indices {
-                if let Some((_, v)) = self.st.vars.get(base + i) {
-                    record(
-                        self,
-                        Argument {
-                            index: *i,
-                            path: "",
-                        },
-                        flatten(&v.prov),
-                    );
+                if let Some(v) = argument(self, *i) {
+                    for origin in flatten(&v.prov).into_keys() {
+                        record(self, origin, Argument::new(*i, ""));
+                    }
                 }
             }
         }
@@ -101,6 +197,124 @@ impl<'t, 'a> Flow<'t, 'a> {
         );
     }
 
+    pub(super) fn check_arguments<'p>(
+        &mut self,
+        argument: impl Fn(&Self, usize) -> Option<Rc<Val>>,
+        key: &str,
+        known: Option<&'p Placement>,
+        span: Span,
+        what: impl Fn(usize) -> String,
+    ) -> BTreeMap<Origin, Argument<'p>> {
+        let releases = self.released_arguments(&argument, key, known, span);
+        let accesses = known.map(|p| &p.uses).or_else(|| self.cx.derefs.get(key));
+        if let Some(accesses) = accesses.filter(|_| self.cx.track) {
+            for (i, path) in accesses {
+                let Some(v) = argument(self, *i) else {
+                    continue;
+                };
+                let mut projected = self.project(&v.prov, path, v.sweep);
+                let slot = if known.is_some() {
+                    projected.remove("").unwrap_or_default()
+                } else {
+                    flatten(&projected)
+                };
+                if let Some((&origin, _)) = slot.iter().find(|(_, mask)| **mask != 0) {
+                    let mut message = what(*i);
+                    if !path.is_empty() {
+                        message.push_str(&format!(" at argument {}{path}", i + 1));
+                    }
+                    if let Some((param, field)) = self.ids.entry(origin) {
+                        message.push_str(&format!(
+                            " from parameter `{}{field}`",
+                            self.st.vars[param].0
+                        ));
+                    }
+                    self.diag(span, message);
+                }
+                for o in slot.keys() {
+                    if let Some(&release) = releases.get(o).filter(|p| p.aliases_entry(*i, path)) {
+                        self.alias_conflict(span, key, release, Argument::new(*i, path));
+                    }
+                    if let Some((p, q)) = self.ids.entry(*o) {
+                        self.out.uses.insert((p, portable(q)));
+                    }
+                }
+            }
+        }
+        releases
+    }
+
+    pub(super) fn age_call(&mut self, callee: &Placement, span: Span, site: u32) {
+        let sites = callee
+            .fresh_ids()
+            .filter_map(|n| self.ids.known(&Source::Site(span, site, n + 1)))
+            .collect();
+        self.age(&sites);
+    }
+
+    pub(super) fn import_cells(
+        &mut self,
+        callee: &Placement,
+        before: &[Rc<Val>],
+        span: Span,
+        site: u32,
+        releases: &BTreeMap<Origin, Argument<'_>>,
+    ) -> Vec<CellWrite> {
+        let mut writes = Vec::new();
+        let mut seen = Origins::new();
+        let mut repeated = Origins::new();
+        for ((i, path, key), slot) in &callee.cells {
+            let Some(v) = before.get(*i) else {
+                continue;
+            };
+            let holders = self
+                .project(&v.prov, path, v.sweep)
+                .remove("")
+                .unwrap_or_default();
+            let strong = holders.len() == 1 && v.sweep == 0 && is_exact(path);
+            let value = self.import(slot, before, span, site, releases);
+            for holder in holders.into_keys().filter(|o| *o != ZERO) {
+                if !seen.insert(holder) {
+                    repeated.insert(holder);
+                }
+                writes.push(CellWrite {
+                    holder,
+                    key: key.clone(),
+                    value: value.clone(),
+                    strong,
+                });
+            }
+        }
+        for write in &mut writes {
+            write.strong &= !repeated.contains(&write.holder);
+        }
+        for ((id, key), slot) in &callee.fresh_cells {
+            let holder = self.ids.id(Source::Site(span, site, *id + 1));
+            let value = self.import(slot, before, span, site, releases);
+            let at = segments(key);
+            let overlap = callee
+                .fresh_cells
+                .range((*id, String::new())..)
+                .take_while(|((other, _), _)| other == id)
+                .any(|((_, other), _)| {
+                    other != key && at.iter().zip(segments(other)).all(|(a, b)| may_match(a, b))
+                });
+            writes.push(CellWrite {
+                holder,
+                key: key.clone(),
+                value,
+                strong: !overlap,
+            });
+        }
+        writes
+    }
+
+    pub(super) fn apply_cells(&mut self, writes: Vec<CellWrite>) {
+        for write in writes {
+            self.write_cell(write.holder, &write.key, &write.value, write.strong);
+        }
+    }
+
     pub(super) fn user_call(
         &mut self,
         e: &Expr,
@@ -114,7 +328,7 @@ impl<'t, 'a> Flow<'t, 'a> {
             self.st.push("", v);
         }
         let key = self.callee_key(callee);
-        self.asked.insert(key.to_owned());
+        self.asked.get_mut().insert(key.to_owned());
         let known = self.cx.placements.get(key).filter(|_| self.cx.track);
         if let Some(placement) = known {
             let inputs = self.st.vars[base..]
@@ -145,7 +359,24 @@ impl<'t, 'a> Flow<'t, 'a> {
                 return (Vec::new(), Paths::new());
             }
         }
-        let releases = self.released_arguments(base, key, known, e.span);
+        let site = known.map(|callee| {
+            let site = self.expr_site(e);
+            self.age_call(callee, e.span, site);
+            site
+        });
+        let releases = self.check_arguments(
+            |flow, i| flow.st.vars.get(base + i).map(|(_, v)| v.clone()),
+            key,
+            known,
+            e.span,
+            |i| {
+                format!(
+                    "`{}` accesses reclaimed storage through `{}`",
+                    callee,
+                    args[i].to_source()
+                )
+            },
+        );
         if let Some(freed) = self.cx.frees.get(key).filter(|_| known.is_none()) {
             for i in freed {
                 if let Some((_, v)) = self.st.vars.get(base + i) {
@@ -160,88 +391,33 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         let mut ret = Paths::new();
         let mut exits = Vec::new();
-        let mut cells = Vec::new();
-        let accesses = known.map(|p| &p.uses).or_else(|| self.cx.derefs.get(key));
-        if let Some(accesses) = accesses.filter(|_| self.cx.track) {
-            for (i, path) in accesses {
-                if let Some((_, v)) = self.st.vars.get(base + i).cloned() {
-                    let mut projected = self.project(&v.prov, path, v.sweep);
-                    let slot = if known.is_some() {
-                        projected.remove("").unwrap_or_default()
-                    } else {
-                        flatten(&projected)
-                    };
-                    self.live(&slot, e.span, || {
-                        format!(
-                            "`{}` accesses reclaimed storage through `{}`",
-                            callee,
-                            args[*i].to_source()
-                        )
-                    });
-                    for o in slot.keys() {
-                        let arg = Argument { index: *i, path };
-                        if let Some(&release) = releases.get(o).filter(|p| p.separate(arg)) {
-                            self.alias_conflict(e.span, key, release, arg);
-                        }
-                        if let Some((p, q)) = self.ids.entry(*o) {
-                            self.out.uses.insert((p, portable(q)));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(callee_out) = known {
-            let site = self.expr_site(e);
-            let sites: BTreeSet<usize> = callee_out
-                .rets
-                .values()
-                .chain(callee_out.exits.values())
-                .flat_map(BTreeMap::keys)
-                .filter_map(|o| match o {
-                    Outside::Fresh(n) => self.ids.known(&Source::Site(e.span, site, n + 1)),
-                    _ => None,
-                })
-                .collect();
-            self.age(&sites);
+        if let (Some(callee_out), Some(site)) = (known, site) {
             let before: Vec<Rc<Val>> = self.st.vars[base..]
                 .iter()
                 .map(|(_, v)| v.clone())
                 .collect();
             for ((i, path), slot) in &callee_out.exits {
-                exits.push((*i, path.clone(), self.import(slot, &before, e.span, site)));
+                exits.push((
+                    *i,
+                    path.clone(),
+                    self.import(slot, &before, e.span, site, &releases),
+                ));
             }
-            for ((i, path, key), slot) in &callee_out.cells {
-                if let Some(v) = before.get(*i) {
-                    let holders = self
-                        .project(&v.prov, path, v.sweep)
-                        .remove("")
-                        .unwrap_or_default();
-                    let got = self.import(slot, &before, e.span, site);
-                    cells.extend(
-                        holders
-                            .into_keys()
-                            .filter(|o| *o != ZERO)
-                            .map(|o| (o, key.clone(), got.clone())),
-                    );
-                }
-            }
-            for ((fresh_id, key), slot) in &callee_out.fresh_cells {
-                let holder = self.ids.id(Source::Site(e.span, site, *fresh_id + 1));
-                let got = self.import(slot, &before, e.span, site);
-                cells.push((holder, key.clone(), got));
-            }
+            let cells = self.import_cells(callee_out, &before, e.span, site, &releases);
             for (path, slot) in &callee_out.rets {
-                let got = self.import(slot, &before, e.span, site);
+                let got = self.import(slot, &before, e.span, site, &releases);
                 embed(&mut ret, path, &got);
             }
             self.apply_kills(
                 callee_out,
+                args,
                 &|i| (i < args.len()).then(|| (base + i, String::new())),
                 e.span,
                 &|i| {
                     format!("double free: `{}` frees a buffer of `{}` that was (or may have been) freed already", callee, args[i].to_source())
                 },
             );
+            self.apply_cells(cells);
         } else {
             let all = self.st.vars[base..]
                 .iter()
@@ -279,15 +455,6 @@ impl<'t, 'a> Flow<'t, 'a> {
             } else if v.temp {
                 self.drop_value(Val::clone(v), e.span, "a temporary argument");
             }
-        }
-        for (o, key, prov) in cells {
-            let default = content(&mut self.ids, o);
-            write(
-                Rc::make_mut(&mut self.st.cells).entry(o).or_insert(default),
-                &key,
-                &prov,
-                is_exact(&key) && !self.ids.split(o).0 .1,
-            );
         }
         for (i, path, prov) in exits {
             let Some((v, rel)) = args.get(i).and_then(|a| self.located(a)) else {
@@ -516,7 +683,8 @@ impl<'t, 'a> Flow<'t, 'a> {
                 if let Some(a) = args.first() {
                     self.free(&first, a, e.span);
                 }
-                self.copy_cells(&new, &first);
+                let held = self.read_cells(first.scalar(), "", 0);
+                Rc::make_mut(&mut self.st.cells).insert(site, held);
             }
             return new;
         }
@@ -641,12 +809,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                     val(1).counter
                 };
                 self.counter_write(&first, offset);
-                self.store(&first, args.get(1), &val(2));
+                self.store(&first, args.get(1), &val(2), true);
                 Val::default()
             }
             "mem.move_bytes" => {
                 self.counter_write(&first, Counter::Unknown);
-                self.copy_cells(&first, &val(2));
+                self.merge_cells(&first, &val(2));
                 Val::default()
             }
             "atomic.fetch_add" | "atomic.cas" => {
@@ -657,7 +825,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 } else {
                     self.counter_write(&first, val(1).counter);
                     if let Some(new_val) = vals.get(3) {
-                        self.store(&first, args.get(1), new_val);
+                        self.store(&first, args.get(1), new_val, false);
                     }
                     Counter::Unknown
                 };
@@ -697,11 +865,9 @@ impl<'t, 'a> Flow<'t, 'a> {
                     let (root, path) = ids.split(o);
                     let to = match reindexed(path, name, step) {
                         Some(p) => ids.field(root, &p),
-                        None => Some(o),
+                        None => o,
                     };
-                    if let Some(to) = to {
-                        *moved.entry(to).or_default() |= m;
-                    }
+                    *moved.entry(to).or_default() |= m;
                 }
                 let key = reindexed(&k, name, step).unwrap_or(k);
                 crate::prov::join_slot(out.entry(key).or_default(), &moved);
@@ -752,5 +918,50 @@ impl<'t, 'a> Flow<'t, 'a> {
         v.temp = false;
         let v = self.filtered(v);
         self.st.push(name, v);
+    }
+}
+
+#[test]
+fn symbolic_dereferences_do_not_repeat_wildcard_matches() {
+    let mut ids = Ids::new();
+    let root = single(ids.id(Source::Entry(0)));
+    for path in ["*[*].ptr*[|0].ptr", "*[*].ptr*[*].ptr**"] {
+        let mut matches = WildcardMatches::default();
+        matches.collect(&mut ids, &root, &BTreeMap::new(), "", &segments(path));
+        assert_eq!(matches.first.len(), 1);
+        assert!(matches.repeated.is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn argument_separation_stops_at_the_first_distinct_segment() {
+    for (left, right, separate) in [
+        ("[|0]", "[|1]", true),
+        (".xs[|0]", ".xs[|1]", true),
+        ("*[|0]", "*[|8]", true),
+        ("?Some.a", "?Some.b", true),
+        ("?Some.a", "?Other.b", false),
+        ("[|0]?One", "[|0]?Two", false),
+        ("[|0]?One", "[*]?Two", true),
+        ("[*]?One", "[|0]?Two", true),
+        ("[*].e?One", "[*].e?Two", true),
+        (".a?Some", ".b?Other", true),
+        (".xs[*]", ".xs[|1]", false),
+        ("*[|0]", "*[|0].field", false),
+        ("", ".b", false),
+    ] {
+        let arg = Argument::new(0, left);
+        assert_eq!(arg.aliases_entry(0, right), separate, "{left} {right}");
+        assert!(arg.aliases_entry(1, right));
+    }
+}
+
+#[test]
+fn repeated_release_checks_both_sides_of_a_projection() {
+    for (left, right) in [("[*]", "[*].a"), ("[*].a", "[*]")] {
+        let mut arg = Argument::new(0, left);
+        assert!(!arg.aliases_entry(0, right));
+        arg.repeated = true;
+        assert!(arg.aliases_entry(0, right));
     }
 }

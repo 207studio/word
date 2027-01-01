@@ -244,12 +244,12 @@ fn workspace_receipts_track_bytes_options_and_dependencies() {
     };
     check();
     for (file, text) in [
-        ("a/Word.toml", app.as_str()),
-        ("a/src/lib.word", source),
-        ("kit/crates/std-example/Word.toml", manifest.as_str()),
-        (dep, SOURCE),
+        ("a/Word.toml", format!("{app}\n")),
+        ("a/src/lib.word", format!("{source}\n")),
+        ("kit/crates/std-example/Word.toml", format!("{manifest}\n")),
+        (dep, SOURCE.replace("ret 2", "ret 1 + 1")),
     ] {
-        write(&dir, file, format!("{text}\n"));
+        write(&dir, file, text);
         check();
     }
     let bypass = agent(&dir, &["ws", "verify", "a", "--std=kit", "--no-cache"], 0);

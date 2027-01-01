@@ -220,7 +220,8 @@ impl FnLowerCtx<'_> {
         local: &Type,
     ) -> Result<(), String> {
         let found = match self.val_type(value) {
-            IrType::U8 | IrType::Ptr => IrType::I64,
+            IrType::U8 if *local == Type::I64 => IrType::I64,
+            IrType::Ptr => IrType::I64,
             other => other,
         };
         if !self.cur_terminated && found != ir_type_of(local) {

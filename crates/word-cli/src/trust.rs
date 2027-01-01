@@ -4,7 +4,7 @@ use std::path::Path;
 use word_ast::ast::{self, Expr, ExprKind, MatchArm, Stmt, StmtKind};
 use word_hir::canonical_key;
 use word_pkg::resolve::ResolvedWorkspace;
-use word_verify::{audit_program_effects, runtime_recursive_functions, ProofOptions, SolverStats};
+use word_verify::{audit_program_effects, ProofOptions, SolverStats, Verifier};
 
 use crate::audit;
 use crate::json::{json_str, json_str_array, relative_file};
@@ -15,7 +15,7 @@ fn trusted_model(expr: &Expr) -> bool {
 }
 
 pub fn declaration_counts(program: &ast::Program) -> String {
-    let recursive = runtime_recursive_functions(program);
+    let recursive = Verifier::new(program).stack_bound_functions();
     let mut counts = BTreeMap::from([
         ("functions", program.functions.len()),
         ("no_direct_marker", 0),
@@ -226,33 +226,25 @@ fn read_number(data: &mut &[u8]) -> Option<u32> {
 pub struct RootLocations {
     pub id: u32,
     pub file: String,
-    pub tokens: Vec<ast::Span>,
+    pub tokens: Vec<Vec<ast::Span>>,
 }
 
 impl RootLocations {
     fn write(&self, bytes: &mut Vec<u8>, id: u32, line: usize, col: usize) -> Option<()> {
         bytes.extend(id.to_le_bytes());
-        if id == self.id {
-            let index = self
-                .tokens
-                .binary_search_by_key(&(line, col), |s| (s.line, s.col))
-                .ok()?;
-            bytes.extend(u32::try_from(index).ok()?.to_le_bytes());
-        } else {
-            bytes.extend(u32::try_from(line).ok()?.to_le_bytes());
-            bytes.extend(u32::try_from(col).ok()?.to_le_bytes());
-        }
+        let index = self
+            .tokens
+            .get(id as usize)?
+            .binary_search_by_key(&(line, col), |s| (s.line, s.col))
+            .ok()?;
+        bytes.extend(u32::try_from(index).ok()?.to_le_bytes());
         Some(())
     }
 
     fn read(&self, data: &mut &[u8]) -> Option<ast::Span> {
         let id = read_number(data)?;
         let first = read_number(data)? as usize;
-        if id == self.id {
-            return self.tokens.get(first).copied();
-        }
-        let col = read_number(data)? as usize;
-        (first > 0 && col > 0).then(|| ast::Span::with_file(id, first, col))
+        self.tokens.get(id as usize)?.get(first).copied()
     }
 }
 
@@ -405,7 +397,7 @@ impl Trust {
                 self.group(&s.crate_name).insert("trusted_model");
             }
         }
-        for key in runtime_recursive_functions(program) {
+        for key in Verifier::new(program).stack_bound_functions() {
             self.group(&key).insert("stack_bound");
         }
         self.with_traps(Some(TrapSites::scan(program, None)))

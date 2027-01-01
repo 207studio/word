@@ -839,6 +839,9 @@ fn valid_intrinsic(kind: K, args: &[HirExpr]) -> bool {
         (K::BitCount, [v]) => matches!(v.ty, Ty::I64 | Ty::U64),
         (K::SliceLen, [v]) => typeck::element(&v.ty).is_some(),
         (K::SliceGet, [v, i]) => typeck::element(&v.ty).is_some() && i.ty == Ty::I64,
+        (K::Wrapping, [a, b]) if a.ty == Ty::U8 || b.ty == Ty::U8 => {
+            typeck::can_widen(&a.ty, &b.ty) || typeck::can_widen(&b.ty, &a.ty)
+        }
         (K::Min | K::Max | K::SatSub | K::Wrapping, [a, b]) => {
             typeck::is_numeric(&a.ty) && a.ty == b.ty
         }

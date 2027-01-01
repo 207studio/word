@@ -822,7 +822,7 @@ fn target_source_hashes(
                 .source_files
                 .iter()
                 .find(|(_, p)| *p == path)?;
-            let digest = sha256_hex(ws.source_map.snapshot(*id)?.text().as_bytes());
+            let digest = dependencies::source_digest(&path, ws.source_map.snapshot(*id)?.text())?;
             Some((format!("target-source:{}", dep), digest))
         })
         .collect()

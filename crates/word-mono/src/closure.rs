@@ -155,8 +155,8 @@ impl Closures {
         };
         let left = self.sequence_condition(lhs);
         let right = self.sequence_condition(rhs);
-        if !left {
-            return right;
+        if !left && !right {
+            return false;
         }
         let short = *op == BinOp::Or;
         let span = expr.span;
@@ -214,10 +214,12 @@ impl Closures {
                     else_body,
                 } => {
                     if let ExprKind::BinOp(BinOp::And | BinOp::Or, lhs, rhs) = &mut cond.kind {
-                        if self.sequence_condition(lhs) {
+                        if self.mutates_capture(rhs) {
+                            self.sequence_condition(cond);
+                            Self::bind_condition(body, cond);
+                        } else if self.sequence_condition(lhs) {
                             Self::bind_condition(body, lhs);
                         }
-                        self.sequence_condition(rhs);
                     }
                     self.sequence_block(then_body);
                     self.sequence_block(else_body);
@@ -284,6 +286,7 @@ pub(crate) struct Context {
 
 #[derive(Clone)]
 pub(crate) struct Body {
+    local_mut: bool,
     pub decl: FnDecl,
     pub context: Context,
     pub subst: Subst,
@@ -370,6 +373,79 @@ fn var(name: &str, span: Span) -> Expr {
     Expr {
         kind: ExprKind::Var(name.to_string()),
         span,
+    }
+}
+
+fn capture_postcondition(f: &FnDecl, captures: usize) -> Option<Expr> {
+    let (first, tail) = f.body.split_first()?;
+    let StmtKind::Assign { name, value } = &first.kind else {
+        return None;
+    };
+    let target = f.params[..captures].iter().find(|p| p.name == *name)?;
+    if target.ownership != Ownership::Inout || target.ty != Type::I64 {
+        return None;
+    }
+    let span = first.span;
+    let expr = |kind| Expr { kind, span };
+    let bin = |op, a, b| expr(ExprKind::BinOp(op, Box::new(a), Box::new(b)));
+    let current = var(name, span);
+    let eq = |rhs| bin(BinOp::Eq, current.clone(), rhs);
+    match tail {
+        [] => {}
+        [Stmt {
+            kind: StmtKind::Return(result),
+            ..
+        }] => match &result.kind {
+            ExprKind::Var(_) | ExprKind::Int(_) | ExprKind::Unit | ExprKind::Bool(_) => {}
+            ExprKind::BinOp(BinOp::Gt | BinOp::Ge | BinOp::Lt | BinOp::Le, left, right)
+                if matches!(&left.kind, ExprKind::Var(v) if v == name)
+                    && matches!(right.kind, ExprKind::Int(_)) =>
+            {
+                return Some(bin(
+                    BinOp::Or,
+                    expr(ExprKind::UnOp(
+                        word_ast::UnOp::Not,
+                        Box::new(var("ret", span)),
+                    )),
+                    result.clone(),
+                ));
+            }
+            _ => return None,
+        },
+        _ => return None,
+    }
+    match &value.kind {
+        ExprKind::Int(_) => Some(eq(value.clone())),
+        ExprKind::Var(v)
+            if f.params
+                .iter()
+                .any(|p| p.name == *v && p.ty == Type::I64 && p.ownership == Ownership::Copy) =>
+        {
+            Some(eq(value.clone()))
+        }
+        ExprKind::Call { callee, args, .. } if callee == "wrapping_add" => {
+            let [lhs, rhs] = args.as_slice() else {
+                return None;
+            };
+            let (ExprKind::Var(v), ExprKind::Int(step)) = (&lhs.kind, &rhs.kind) else {
+                return None;
+            };
+            if v != name || *step <= 0 {
+                return None;
+            }
+            let old = expr(ExprKind::Call {
+                callee: "old".into(),
+                args: vec![current.clone()],
+                type_args: vec![],
+            });
+            let overflow = bin(BinOp::Gt, old.clone(), expr(ExprKind::Int(i64::MAX - step)));
+            Some(bin(
+                BinOp::Or,
+                overflow,
+                eq(bin(BinOp::Add, old, rhs.clone())),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -818,6 +894,7 @@ impl Mono<'_> {
         self.enqueue_body(
             &callback.argument,
             Body {
+                local_mut: local.is_some() && kind == CallableKind::FnMut,
                 decl,
                 context,
                 subst: self.subst.clone(),
@@ -1244,6 +1321,13 @@ impl Mono<'_> {
     pub(crate) fn emit_owners(&self, functions: &mut Vec<FnDecl>) {
         if !self.closures.bodies.is_empty() {
             for f in functions.iter_mut() {
+                if let Some((arg, body)) = self.closures.bodies.get(&f.name) {
+                    if body.local_mut {
+                        if let Some(post) = capture_postcondition(f, arg.captures.len()) {
+                            f.ensures.push(post);
+                        }
+                    }
+                }
                 self.closures.sequence_block(&mut f.body);
             }
         }

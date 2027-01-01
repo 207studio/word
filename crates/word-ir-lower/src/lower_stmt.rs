@@ -34,6 +34,9 @@ fn is_narrow(ty: IrType) -> bool {
 }
 
 fn common_operand_type(a: IrType, b: IrType) -> Result<IrType, String> {
+    if a == IrType::U8 && b == IrType::U8 {
+        return Ok(IrType::U8);
+    }
     if is_legacy_class(a) && is_legacy_class(b) {
         return Ok(IrType::I64);
     }
@@ -253,7 +256,9 @@ impl<'a> FnLowerCtx<'a> {
         expr: &Expr,
         other: IrType,
     ) -> Result<ValueId, String> {
-        if is_legacy_class(other) {
+        if other == IrType::U8 && matches!(literal_value(expr), Some(Literal::Int(0..=255))) {
+            self.lower_as(expr, other)
+        } else if is_legacy_class(other) {
             self.lower_scalar_expr(expr)
         } else {
             self.lower_as(expr, other)
@@ -835,14 +840,7 @@ impl<'a> FnLowerCtx<'a> {
         }
         let out = self.emit_binop(op, lv, rv, ty);
         let wraps = !matches!(op, IrBinOp::Min | IrBinOp::Max | IrBinOp::SatSub);
-        let byte_literal = |arg: &Expr| matches!(literal_value(arg), Some(Literal::Int(0..=255)));
-        let byte_operands = match (a, b) {
-            (IrType::U8, IrType::U8) => true,
-            (IrType::U8, IrType::I64) => byte_literal(&args[1]),
-            (IrType::I64, IrType::U8) => byte_literal(&args[0]),
-            _ => false,
-        };
-        Ok(if wraps && byte_operands {
+        Ok(if wraps && ty == IrType::U8 {
             self.emit_mask_u8(out)
         } else if wraps && is_narrow(ty) {
             self.emit_cast(out, ty)

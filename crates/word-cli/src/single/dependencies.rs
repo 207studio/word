@@ -34,6 +34,42 @@ pub(crate) fn hash_spec(inputs: &mut DomainHasher, graph: &word_pkg::WorkspaceGr
     }
 }
 
+pub(crate) fn hash_tokens(
+    hash: &mut DomainHasher,
+    text: &str,
+    id: u32,
+) -> Option<Vec<word_ast::Span>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let (tokens, ranges) = word_parse::lexer::tokenize_with_ranges(text, id).ok()?;
+    hash.write_u64(tokens.len() as u64);
+    let mut previous = "";
+    let mut end = 0;
+    let mut kinds = DefaultHasher::new();
+    let mut spans = Vec::with_capacity(tokens.len());
+    for (token, range) in tokens.into_iter().zip(ranges) {
+        let spelling = text.get(range.start..range.end)?;
+        if matches!((previous, spelling), ("==", ">") | ("?", "?")) {
+            hash.write_bool(end == range.start);
+        }
+        std::mem::discriminant(&token.kind).hash(&mut kinds);
+        hash.write_str(spelling);
+        previous = spelling;
+        end = range.end;
+        spans.push(token.span);
+    }
+    hash.write_u64(kinds.finish());
+    Some(spans)
+}
+
+pub(crate) fn source_digest(path: &Path, text: &str) -> Option<String> {
+    if !path.extension().is_some_and(|ext| ext == "word") {
+        return Some(word_hash::sha256_hex(text.as_bytes()));
+    }
+    let mut hash = DomainHasher::new("WORD_SOURCE_TOKENS_1");
+    hash_tokens(&mut hash, text, 0)?;
+    Some(hash.finish_hex())
+}
+
 struct Dependencies {
     inputs: String,
 }
@@ -43,17 +79,20 @@ impl Dependencies {
         if names.is_empty() {
             return None;
         }
-        let mut inputs = DomainHasher::new("WORD_STD_INPUTS_3");
+        let mut inputs = DomainHasher::new("WORD_STD_INPUTS_4");
         for name in names {
             let spec = &ws.graph.crates[name];
             let unit = &ws.crates[name];
             hash_spec(&mut inputs, &ws.graph, name);
+            if spec.manifest_path.ends_with("Word.toml") {
+                inputs.write_bytes(&std::fs::read(&spec.manifest_path).ok()?);
+            }
             inputs.write_str(&unit.crate_abi_hash);
             inputs.write_u64(unit.source_files.len() as u64);
             for (id, path) in &unit.source_files {
                 let path = path.strip_prefix(&spec.root_dir).ok()?;
                 hash_path(&mut inputs, path);
-                inputs.write_str(ws.source_map.snapshot(*id)?.text());
+                inputs.write_str(&source_digest(path, ws.source_map.snapshot(*id)?.text())?);
             }
         }
         Some(Self {
@@ -64,7 +103,14 @@ impl Dependencies {
     fn library(ws: &ResolvedWorkspace, name: &str, target: &str) -> Option<(String, Self)> {
         let closure = ws.graph.transitive_closure(name).ok()?;
         let key = library_key(target, name);
-        Some((key, Self::new(ws, &closure)?))
+        let root = ws.graph.crates[name].root_dir.parent()?.parent()?;
+        let manifest = std::fs::read(root.join("Word.toml")).ok()?;
+        let mut summary = Self::new(ws, &closure)?;
+        summary.inputs = record::digest(
+            "WORD_LIBRARY_INPUTS_1",
+            &[&manifest, summary.inputs.as_bytes()],
+        );
+        Some((key, summary))
     }
 
     fn workspace(ws: &ResolvedWorkspace, name: &str, target: &str) -> Option<(String, Self)> {
@@ -587,4 +633,29 @@ pub(crate) fn verify_selected(
                 .ok_or_else(|| format!("missing verification result for '{name}'"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_bind_spelling_boundaries_and_literal_contents() {
+        let digest = |text: &str| source_digest(Path::new("lib.word"), text).unwrap();
+        let src = r#"fn f() { let s = "a // b"; ret 7 < 8; }"#;
+        let key = digest(src);
+        assert_eq!(key, digest(&format!("// first\n{src}\n// last\n")));
+        for (before, after) in [
+            ("a // b", "a // c"),
+            ("7", "07"),
+            ("<", ">"),
+            ("ret 7", "ret7"),
+            ("ret 7", "let n = 0; ret 7"),
+        ] {
+            assert_ne!(key, digest(&src.replace(before, after)));
+        }
+        assert_ne!(digest("x ==> y"), digest("x == > y"));
+        assert_ne!(digest("x ?? y"), digest("x ? ? y"));
+        assert!(source_digest(Path::new("lib.word"), "\"").is_none());
+    }
 }
