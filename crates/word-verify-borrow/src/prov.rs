@@ -16,7 +16,7 @@ const DEREF_LIMIT: usize = 3;
 pub(crate) const DESCENDANTS: &str = "**";
 const PATH_LIMIT: usize = 32;
 const KEY_LIMIT: usize = 512;
-const KILL_LIMIT: usize = 64;
+pub(crate) const KILL_LIMIT: usize = 64;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
@@ -89,7 +89,9 @@ fn same_start(a: &str, b: &str) -> bool {
     if a.contains(',') || b.contains(',') {
         return true;
     }
-    a.bytes()
+    a.strip_suffix(DESCENDANTS)
+        .unwrap_or(a)
+        .bytes()
         .zip(b.bytes())
         .take_while(|(x, y)| *x != b'[' && *y != b'[')
         .all(|(x, y)| x == y)
@@ -97,7 +99,9 @@ fn same_start(a: &str, b: &str) -> bool {
 
 fn covers(killed: &[&str], path: &[&str]) -> bool {
     if let Some(prefix) = killed.strip_suffix(&["*", "*"]) {
-        return path.get(prefix.len()) == Some(&"*")
+        return path
+            .get(prefix.len()..)
+            .is_some_and(|rest| rest.contains(&"*"))
             && prefix.iter().zip(path).all(|(a, b)| may_match(a, b));
     }
     killed.len() <= path.len()
@@ -122,6 +126,29 @@ fn effect_path(path: String) -> String {
         end += part.len();
     }
     path
+}
+
+fn coarsen_depth<'a>(paths: impl Iterator<Item = &'a (usize, String)>) -> Option<usize> {
+    paths
+        .map(|(_, path)| segments(path.strip_suffix(DESCENDANTS).unwrap_or(path)).len())
+        .max()?
+        .checked_sub(1)
+}
+
+fn coarsen_path(path: &str, max_parts: usize) -> String {
+    let base = path.strip_suffix(DESCENDANTS).unwrap_or(path);
+    let parts = segments(base);
+    if parts.len() <= max_parts {
+        return path.to_owned();
+    }
+    let mut out = parts[..max_parts].concat();
+    if base != path || parts[max_parts..].contains(&"*") {
+        while out.ends_with('*') {
+            out.pop();
+        }
+        out.push_str(DESCENDANTS);
+    }
+    out
 }
 
 impl Ids {
@@ -914,29 +941,22 @@ impl Placement {
             .map(|(i, path)| (i, effect_path(path)))
             .collect();
         self.map_kills(effect_path);
-        self.multi_kills.retain(|k| self.kills.contains_key(k));
         while self.kills.len() > KILL_LIMIT {
-            let deepest = self
-                .kills
-                .keys()
-                .filter(|(_, path)| !path.contains('*'))
-                .map(|(_, path)| segments(path).len())
-                .max()
-                .unwrap_or(0);
-            if deepest == 0 {
+            let Some(depth) = coarsen_depth(self.kills.keys()) else {
                 break;
-            }
-            self.map_kills(|path| {
-                if path.contains('*') {
-                    return path;
-                }
-                let parts = segments(&path);
-                if parts.len() >= deepest {
-                    parts[..deepest - 1].concat()
-                } else {
-                    path
-                }
-            });
+            };
+            self.map_kills(|path| coarsen_path(&path, depth));
+        }
+        self.multi_kills
+            .retain(|k| !is_exact(&k.1) && self.kills.contains_key(k));
+        while self.uses.len() > KILL_LIMIT {
+            let Some(depth) = coarsen_depth(self.uses.iter()) else {
+                break;
+            };
+            self.uses = std::mem::take(&mut self.uses)
+                .into_iter()
+                .map(|(i, path)| (i, coarsen_path(&path, depth)))
+                .collect();
         }
     }
 }

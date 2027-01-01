@@ -636,14 +636,11 @@ impl<'t, 'a> Flow<'t, 'a> {
         let Some((holder, inside)) = split_deref(rel) else {
             return self.ids.project(prov, rel, &self.st.freed, sweep);
         };
-        let slot = self
-            .ids
-            .project(prov, holder, &self.st.freed, sweep)
-            .remove("")
-            .unwrap_or_default();
+        let mut projected = self.ids.project(prov, holder, &self.st.freed, sweep);
         if inside == "*" {
-            return single_slot(self.descendants(&slot, sweep));
+            return single_slot(self.descendants(&flatten(&projected), sweep));
         }
+        let slot = projected.remove("").unwrap_or_default();
         if !self.cx.track_fresh_cells || inside.starts_with('[') {
             return self.read_cells(slot, inside, sweep);
         }
@@ -1469,17 +1466,14 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
             _ => 0,
         };
-        let cells = self
-            .project(prov, holder, sweep)
-            .remove("")
-            .unwrap_or_default();
+        let mut projected = self.project(prov, holder, sweep);
         if inside == "*" {
-            let slot = self.descendants(&cells, sweep);
+            let slot = self.descendants(&flatten(&projected), sweep);
             self.live(&slot, span, what);
             self.kill(&slot, sweep, span, &BTreeSet::new());
             return;
         }
-        for o in cells.into_keys() {
+        for o in projected.remove("").unwrap_or_default().into_keys() {
             let (held, sweep) = match self.st.cells.get(&o) {
                 Some(cell) => (cell.clone(), 0),
                 None => (content(&mut self.ids, o), sweep),

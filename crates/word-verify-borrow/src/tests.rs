@@ -412,38 +412,78 @@ fn key_overflow_unions_all_origins_and_masks_at_any_index() {
 #[test]
 fn numerous_releases_keep_their_dereference_paths() {
     let mut placement = Placement::default();
-    for i in 0..65 {
-        placement
-            .kills
-            .insert((0, format!("*[|{i}]*[|0]")), BTreeSet::new());
+    let mut ids = Ids::new();
+    let root = ids.id(Source::Entry(0));
+    let mut targets = Vec::new();
+    for i in 0..=prov::KILL_LIMIT {
+        let path = format!("*[|{i}]*[|0]");
+        targets.push(ids.field(root, &path));
+        placement.kills.insert((0, path.clone()), BTreeSet::new());
+        placement.uses.insert((0, path));
     }
-    let expected = placement.clone();
     placement.coarsen(0);
-    assert_eq!(placement, expected);
+    assert!(placement.kills.len() <= prov::KILL_LIMIT);
+    assert_eq!(placement.uses, placement.kills.keys().cloned().collect());
+    let mut freed = Freed::new();
+    for (i, path) in &placement.uses {
+        assert_eq!(*i, 0);
+        assert!(path.ends_with(prov::DESCENDANTS));
+        freed.entry(root).or_default().insert(path.clone(), KILLED);
+    }
+    assert_eq!(ids.killed(root, &freed), 0);
+    for target in targets {
+        assert_eq!(ids.killed(target, &freed), KILLED);
+    }
 }
 
 #[test]
-fn coarsening_merges_only_field_releases_and_their_guards() {
+fn coarsened_descendants_cover_dereferences_through_fields() {
     let mut placement = Placement::default();
-    for i in 0..63 {
-        let key = (0, format!("*[|{i}]*[|0]"));
+    let mut ids = Ids::new();
+    let root = ids.id(Source::Entry(0));
+    let mut targets = Vec::new();
+    for i in 0..=prov::KILL_LIMIT {
+        let path = format!(".pair.f{i}.ptr");
+        targets.push(ids.field(root, &format!("{path}*[|0]")));
+        let key = (0, format!("{path}**"));
         placement.kills.insert(key.clone(), BTreeSet::new());
-        placement.multi_kills.insert(key);
+        placement.uses.insert(key);
+    }
+    placement.coarsen(0);
+    let key = (0, ".pair**".to_string());
+    assert_eq!(placement.uses, BTreeSet::from([key.clone()]));
+    assert_eq!(placement.kills, BTreeMap::from([(key, BTreeSet::new())]));
+    let holder = ids.field(root, ".pair.f0.ptr");
+    let sibling = ids.field(root, ".other.ptr*[|0]");
+    let killed = ids.field(root, ".pair**");
+    let covered = ids.covered_by(killed);
+    assert!(!covered.contains(&holder));
+    assert!(!covered.contains(&sibling));
+    assert!(targets.iter().all(|o| covered.contains(o)));
+}
+
+#[test]
+fn coarsening_intersects_guards_and_keeps_wildcard_releases() {
+    let mut placement = Placement::default();
+    for i in 0..prov::KILL_LIMIT - 1 {
+        placement
+            .kills
+            .insert((0, format!(".f{i}")), BTreeSet::new());
     }
     let mut expected = placement.clone();
     let shared = (1, ".enabled".to_string());
-    let parent = (0, ".pair".to_string());
+    let parent = (0, ".pair[*]".to_string());
     expected
         .kills
         .insert(parent.clone(), BTreeSet::from([shared.clone()]));
     expected.multi_kills.insert(parent);
-    for field in [".pair.a", ".pair.b"] {
+    for field in [".pair[*].a", ".pair[*].b"] {
         let key = (0, field.to_string());
         placement
             .kills
             .insert(key.clone(), BTreeSet::from([shared.clone(), key]));
     }
-    placement.multi_kills.insert((0, ".pair.b".into()));
+    placement.multi_kills.insert((0, ".pair[*].b".into()));
     placement.coarsen(0);
     assert_eq!(placement, expected);
 }
@@ -2100,6 +2140,43 @@ mod indexed_outputs {
                 alias.then_some((7, "use-after-free")),
             );
         }
+    }
+
+    #[test]
+    fn coarsened_effects_reach_concrete_array_contents() {
+        let n = prov::KILL_LIMIT + 1;
+        let mut f = function("dispose", None, expr(Int(0)));
+        f.params = vec![param("arr", Type::Array(Box::new(Type::I64), n))];
+        f.body.splice(
+            ..0,
+            (0..n).map(|i| free(load(index(var("arr"), Int(i as i64))).kind)),
+        );
+        let mut items = vec![expr(Int(0)); n];
+        items[n - 1] = expr(var("buf"));
+        let dispose = stmt(StmtKind::Expr(call(
+            5,
+            &f.name,
+            vec![ExprKind::ArrayLit(items)],
+        )));
+        let setup = vec![
+            buffer(),
+            cell(0, var("p")),
+            dispose.clone(),
+            stmt(StmtKind::Expr(load(var("p")))),
+        ];
+        check(
+            Program::default(),
+            f.clone(),
+            setup,
+            Some((7, "use-after-free")),
+        );
+        let setup = vec![buffer(), free(var("buf")), dispose];
+        check(
+            Program::default(),
+            f,
+            setup,
+            Some((5, "accesses reclaimed storage")),
+        );
     }
 
     #[test]

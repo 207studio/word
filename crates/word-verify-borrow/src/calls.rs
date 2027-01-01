@@ -212,12 +212,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                 let Some(v) = argument(self, *i) else {
                     continue;
                 };
-                let mut projected = self.project(&v.prov, path, v.sweep);
-                let slot = if known.is_some() {
-                    projected.remove("").unwrap_or_default()
-                } else {
-                    flatten(&projected)
-                };
+                let slot = flatten(&self.project(&v.prov, path, v.sweep));
                 if let Some((&origin, _)) = slot.iter().find(|(_, mask)| **mask != 0) {
                     let mut message = what(*i);
                     if !path.is_empty() {
