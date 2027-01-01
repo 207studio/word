@@ -269,7 +269,7 @@ fn static_stack_limits_include_inferred_and_unreachable_buffers() {
             assert_eq!(
                 d.message,
                 format!(
-                    "static stack frame of `f` (~{} bytes) exceeds portable 8 MiB stack limit",
+                    "static stack frame of `f` (~{} bytes) exceeds portable 7 MiB stack limit",
                     n * 8 + 8
                 )
             );
@@ -288,7 +288,7 @@ fn static_stack_thresholds_are_strict_and_count_storage_once() {
         (8192, false),
         (8193, true),
         (10000, true),
-        (1_048_576, true),
+        (7_340_032 / 8, true),
     ] {
         let src = format!("fn f()->i64 {{let buf:[i64;{n}]=[0;{n}];ret buf[0];}}");
         let report = verify(&src);
@@ -312,7 +312,7 @@ fn static_stack_thresholds_are_strict_and_count_storage_once() {
         }
     }
     error(
-        "fn f(){let buf:[i64;1048577]=[0;1048577];}",
+        "fn f(){let buf:[i64;917505]=[0;917505];}",
         "E_STACK_FRAME_LIMIT",
     );
     error(
@@ -340,19 +340,19 @@ fn static_stack_uses_peak_call_path_and_aggregate_layouts() {
         "struct Pair {a:i64,b:i64} fn f(){let a=[Pair{a:1,b:2};550000];}",
         "enum E {A(i64),B} fn f(){let a=[E::A(7);550000];}",
         "fn f(){let a=[(1,2);550000];}",
-        "fn f(buf:[i64;1048577])->i64 {ret buf[0];}",
+        "fn f(buf:[i64;917505])->i64 {ret buf[0];}",
         "fn f()->i64 {ret [0;3000000][0];}",
         "const N:i64=3000000; fn f(){let b=[0;N];}",
         "fn f(){if true {let b=[0;3000000];}}",
     ] {
         error(src, "E_STACK_FRAME_LIMIT");
     }
-    let borrowed = verify("fn f(view buf:[i64;1048577])->i64 {ret buf[0];}");
+    let borrowed = verify("fn f(view buf:[i64;917505])->i64 {ret buf[0];}");
     assert!(
         borrowed.diagnostics.is_empty() && borrowed.warnings.is_empty(),
         "{borrowed:?}"
     );
-    let snapshot = verify("fn f(inout buf:[i64;1048577]) ens perm(buf,old(buf)) {}");
+    let snapshot = verify("fn f(inout buf:[i64;917505]) ens perm(buf,old(buf)) {}");
     assert!(
         snapshot.diagnostics.is_empty() && snapshot.warnings.is_empty(),
         "{snapshot:?}"

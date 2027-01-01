@@ -382,33 +382,14 @@ impl SurfaceResolver {
             _ if format_push => {
                 let arg = &mut args[0];
                 self.resolve_expr(arg, None, fn_ret_ty, env, bounds, crate_name)?;
-                match self.infer_expr_ty(arg, env) {
-                    Some(Type::I64) => "push_i64",
-                    Some(Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32) => {
-                        arg.kind = ExprKind::Cast(Box::new(super::take_expr(arg)), Type::I64);
-                        "push_i64"
-                    }
-                    Some(Type::U64) => "push_u64",
-                    Some(Type::Bool) => "push_bool",
-                    Some(Type::F64) => "push_f64",
-                    Some(Type::Slice(elem)) if *elem == Type::U8 => "push_str",
-                    Some(ty @ Type::Struct(_)) if Some(&ty) == recv_ty.as_ref() => {
-                        let callee = self.lookup_impl_method(Some(&ty), "as_slice", crate_name, arg.span)?
-                            .ok_or_else(|| super::stored::error(arg.span, "E_TYPE_MISMATCH: format capture requires String.as_slice"))?;
-                        arg.kind = ExprKind::Call {
-                            callee,
-                            args: vec![super::take_expr(arg)],
-                            type_args: Vec::new(),
-                        };
-                        "push_str"
-                    }
-                    ty => {
-                        return Err(super::stored::error(
-                            arg.span,
-                            &format!("E_TYPE_MISMATCH: cannot format {}: expected a fixed-width integer, bool, f64, Slice<u8> or String", ty.unwrap_or(Type::Infer).display()),
-                        ))
-                    }
+                if let Some(owner) = &recv_ty {
+                    self.output_argument(arg, site, Some((receiver, owner)))?;
                 }
+                let ty = self.infer_expr_ty(arg, env).unwrap_or(Type::Infer);
+                self.output_scalar(arg, &ty).ok_or_else(|| super::stored::error(
+                    arg.span,
+                    &format!("E_TYPE_MISMATCH: cannot format {}; print a scalar, String or Slice<u8> field instead",ty.display()),
+                ))?
             }
             _ => method,
         };
@@ -708,6 +689,11 @@ impl SurfaceResolver {
         for (i, a) in args.iter_mut().enumerate() {
             if !settled[i] && !(callee == "thread.spawn" && i == 0) {
                 self.resolve_argument(a, sig, i, &subst, site)?;
+            }
+        }
+        if matches!(callee.as_str(), "io.print" | "io.println") {
+            if let [arg] = args {
+                self.output_argument(arg, site, None)?;
             }
         }
         *callee = self.runtime_callee(callee, args, site)?;

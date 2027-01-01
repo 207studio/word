@@ -28,6 +28,19 @@ pub fn fold_integer_literal(op: BinOp, a: i128, b: i128) -> Option<i128> {
     Some(i128::from(value))
 }
 
+pub fn literal_integer(expr: &Expr) -> Option<i128> {
+    fn eval(expr: &Expr, depth: usize) -> Option<i128> {
+        let next = depth.checked_sub(1)?;
+        match &expr.kind {
+            ExprKind::Int(n) => Some(i128::from(*n)),
+            ExprKind::UnOp(UnOp::Neg, x) => fold_integer_literal(BinOp::Sub, 0, eval(x, next)?),
+            ExprKind::BinOp(op, l, r) => fold_integer_literal(*op, eval(l, next)?, eval(r, next)?),
+            _ => None,
+        }
+    }
+    eval(expr, MAX_EXPR_DEPTH)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstVal {
     Int(i128),

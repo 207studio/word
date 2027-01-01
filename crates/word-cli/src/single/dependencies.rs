@@ -63,6 +63,8 @@ pub(crate) fn hash_tokens(
 
 pub(crate) fn manifest_digest(bytes: &[u8]) -> Option<String> {
     let mut hash = DomainHasher::new("WORD_MANIFEST_TOKENS_1");
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    let mut targets = None;
     let bare = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+');
     let mut i = 0;
     while i < bytes.len() {
@@ -94,7 +96,31 @@ pub(crate) fn manifest_digest(bytes: &[u8]) -> Option<String> {
             }
             _ => {}
         }
-        hash.write_bytes(&bytes[start..i]);
+        let token = &bytes[start..i];
+        if token == b"[" && tokens.ends_with(&[b"targets", b"="]) {
+            targets = Some(tokens.len() + 1);
+        } else if token == b"]" {
+            if let Some(start) = targets.take() {
+                let items = &mut tokens[start..];
+                if items.iter().enumerate().all(|(i, t)| {
+                    if i % 2 == 0 {
+                        matches!(t[0], b'"' | b'\'')
+                    } else {
+                        *t == b","
+                    }
+                }) {
+                    let mut values: Vec<_> = items.iter().step_by(2).copied().collect();
+                    values.sort_unstable();
+                    for (item, value) in items.iter_mut().step_by(2).zip(values) {
+                        *item = value;
+                    }
+                }
+            }
+        }
+        tokens.push(token);
+    }
+    for token in tokens {
+        hash.write_bytes(token);
     }
     Some(hash.finish_hex())
 }
@@ -676,6 +702,27 @@ pub(crate) fn verify_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_target_strings_are_order_independent() {
+        let digest = |text: &str| manifest_digest(text.as_bytes()).unwrap();
+        let a = digest("targets=['linux-x64', \"macos-arm64\"]");
+        assert_eq!(
+            a,
+            digest("targets = [\"macos-arm64\", # note\n 'linux-x64']")
+        );
+        assert_ne!(a, digest("targets=['linux-x64']"));
+        assert_ne!(
+            a,
+            digest("targets=['linux-x64', 'linux-x64', \"macos-arm64\"]")
+        );
+        for key in ["members", "deps", "other_targets"] {
+            assert_ne!(
+                digest(&format!("{key}=['a','b']")),
+                digest(&format!("{key}=['b','a']"))
+            );
+        }
+    }
 
     #[test]
     fn manifest_tokens_bind_policy_and_quoted_contents() {

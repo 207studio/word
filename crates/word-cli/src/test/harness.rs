@@ -39,6 +39,39 @@ pub struct Suite {
     cases: Vec<Case>,
 }
 
+#[derive(Default)]
+pub(super) struct ProofCounts {
+    pub functions: usize,
+    pub hits: usize,
+    queries: usize,
+}
+
+impl ProofCounts {
+    pub fn record(&mut self, functions: usize, hits: usize, queries: usize) {
+        self.functions += functions;
+        self.hits += hits;
+        self.queries += queries;
+    }
+
+    pub fn queries(&self) -> (usize, usize) {
+        if self.functions > 0 && self.hits == self.functions {
+            (0, self.queries)
+        } else {
+            (self.queries, 0)
+        }
+    }
+}
+
+#[test]
+fn harness_counts_keep_non_function_work_separate() {
+    let mut counts = ProofCounts::default();
+    counts.record(10, 10, 21);
+    assert_eq!(counts.queries(), (0, 21));
+    counts.record(2, 1, 5);
+    assert_eq!((counts.functions, counts.hits), (12, 11));
+    assert_eq!(counts.queries(), (26, 0));
+}
+
 struct Case {
     name: String,
     source: String,

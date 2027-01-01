@@ -1203,8 +1203,8 @@ fn retained_trapping_calls_lock_guards_arguments_and_multiplicity() {
     ] {
         locked(&base, &candidate, false);
     }
-    locked(&base, BASE, true);
-    locked(&base, &base.replace("if n == 0 { rt.trap(); } ", ""), true);
+    locked(&base, BASE, false);
+    locked(&base, &base.replace("if n == 0 { rt.trap(); } ", ""), false);
     locked(&base, &base.replace("ret x;", "let y = x; ret y;"), true);
     locked(&base, &base.replace("ret n;", "let y = n; ret y;"), true);
     for binding in ["chk", "|n: i64| chk(n)"] {

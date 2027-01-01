@@ -96,7 +96,7 @@ fn safe_allocations_require_release_on_every_path() {
         fs::write(dir.0.join("main.word"), source).unwrap();
         let json = invoke(&dir, &["verify", "main.word", "--no-cache"], 1);
         assert!(json.contains("E_MEMORY_LEAK"), "{json}");
-        assert!(json.contains("free the allocation or transfer ownership before returning"), "{json}");
+        assert!(json.contains("free the allocation with `mem.free` before returning"), "{json}");
         assert!(!json.contains("E_USE_AFTER_FREE"), "{json}");
     }
 }

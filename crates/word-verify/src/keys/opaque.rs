@@ -10,6 +10,7 @@ pub(super) struct Borrowed<'a> {
     pub scalar: Option<DefId>,
     pub hir: &'a HirProgram,
     pub program: &'a Program,
+    pub comparator_captures: &'a BTreeMap<String, usize>,
     pub placements: crate::prov::Placements,
 }
 
@@ -206,7 +207,13 @@ impl Frozen<'_> {
                 continue;
             }
             for (_, ty) in &s.fields {
-                if ty.is_numeric() || *ty == Type::Bool {
+                let mut scalar = ty;
+                while let Type::Array(inner, _) = scalar {
+                    scalar = inner;
+                }
+                if (scalar.is_numeric() || *scalar == Type::Bool)
+                    && !self.drop_info.is_move_only(ty)
+                {
                     continue;
                 }
                 let Type::Struct(n) = ty else { return false };
@@ -239,8 +246,11 @@ impl Frozen<'_> {
             };
         };
         let s = self.types.struct_decl(&f.crate_name, name)?;
+        let array_record = s.fields.iter().any(|(_, ty)| matches!(ty, Type::Array(..)));
         if s.mono_origin.is_some()
-            || !self.drop_info.needs_drop(element)
+            || array_record && !s.models.is_empty()
+            || !(self.drop_info.needs_drop(element)
+                || array_record && !self.drop_info.is_move_only(element))
             || !self.plain_storage(s)
             || !s.invariants.is_empty()
             || !s.view_fields.is_empty()
@@ -258,7 +268,7 @@ impl Frozen<'_> {
         f: &FnDecl,
         element: &str,
         specs: &BTreeSet<String>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(String, bool, usize)> {
         if !word_ast::is_static_instance_name(&f.name) || f.crate_name.is_empty() {
             return None;
         }
@@ -276,6 +286,7 @@ impl Frozen<'_> {
         let effects = self.mem_effects(decl)?;
         let required = self.mem_effects(f)?;
         let summary = hir.summaries.by_key.get(key)?;
+        let operands = captures::comparator_operands(callback)?;
         let parameter = if element == "f64" {
             Type::F64
         } else {
@@ -283,11 +294,11 @@ impl Frozen<'_> {
         };
         if callbacks.next().is_some()
             || callback.is_proof()
+            || decl.params.len() != callback.params.len()
             || specs.contains(name)
             || specs.contains(&f.name)
             || !effects.keys().all(|s| required.contains_key(s))
-            || callback.params.len() != 2
-            || callback.params.iter().any(|p| {
+            || callback.params[operands.clone()].iter().any(|p| {
                 p.ownership != Ownership::View
                     || p.ty.to_ast(&hir.defs) != parameter
                     || p.refinement.is_some()
@@ -298,8 +309,16 @@ impl Frozen<'_> {
             || callback.ret_refinement.is_some()
             || callback.ret_ownership != Ownership::Copy
             || !matches!(callback.ret_ty, HirTy::Enum(..))
-            || !self.placed.placements.get(key)?.only_reads(|i| i < 2)
-            || summary.derefs_params.iter().any(|&i| i >= 2)
+            || !self
+                .placed
+                .placements
+                .get(key)?
+                .only_reads(|i| operands.contains(&i))
+            || summary.derefs_params.iter().any(|i| !operands.contains(i))
+            || summary
+                .derefs_param_fields
+                .keys()
+                .any(|i| !operands.contains(i))
         {
             return None;
         }
@@ -319,7 +338,7 @@ impl Frozen<'_> {
             && summary.derefs_param_fields.is_empty()
             && self.placed.placements[key] == Default::default()
             && self.erased_callback(f, hir.fn_by_name(&f.crate_name, &f.name)?, callback, specs);
-        Some((key.clone(), local))
+        Some((key.clone(), local, operands.start))
     }
 
     fn comparator_inputs(
@@ -422,6 +441,7 @@ impl Frozen<'_> {
         let mut pending = BTreeMap::<_, Vec<_>>::new();
         let mut callbacks = BTreeSet::new();
         let mut local = BTreeSet::new();
+        let mut comparator_captures = BTreeMap::new();
         for (i, unit) in units.into_iter().enumerate() {
             let f = unit.declaration(self);
             let name = match unit {
@@ -429,9 +449,11 @@ impl Frozen<'_> {
                 _ => None,
             };
             let callback = name.and_then(|n| self.borrowed_comparator(f, n, &reads.spec_calls));
-            if let Some((key, local_only)) = callback {
+            if let Some((key, local_only, count)) = callback {
                 if local_only {
                     local.insert(key.clone());
+                } else if count > 0 {
+                    comparator_captures.insert(key.clone(), count);
                 }
                 callbacks.insert(key);
             }
@@ -443,12 +465,16 @@ impl Frozen<'_> {
         for (name, batch) in pending {
             let program = name.map(|name| {
                 let mut program = self.borrowed_inputs(name);
-                if !local.is_empty() {
+                if !local.is_empty() || !comparator_captures.is_empty() {
                     for f in &mut program.functions {
-                        if word_ast::is_closure_body_name(&f.name)
-                            && local.contains(&fn_canonical_key(f))
-                        {
+                        if !word_ast::is_closure_body_name(&f.name) {
+                            continue;
+                        }
+                        let key = fn_canonical_key(f);
+                        if local.contains(&key) {
                             f.effects.clear();
+                        } else if let Some(&count) = comparator_captures.get(&key) {
+                            f.params.drain(..count);
                         }
                     }
                 }
@@ -470,6 +496,7 @@ impl Frozen<'_> {
             let projected = name.zip(program.as_ref()).map(|(name, program)| Borrowed {
                 name,
                 program,
+                comparator_captures: &comparator_captures,
                 scalar,
                 hir,
                 index: ProgramIndex::with_hir(program, &self.view.program),

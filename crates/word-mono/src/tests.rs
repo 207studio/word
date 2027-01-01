@@ -396,12 +396,12 @@ fn let_match_arms_share_a_type() {
 }
 
 #[test]
-fn inferred_u8_let_becomes_i64() {
+fn inferred_u8_let_and_index_share_the_same_specialization() {
     let out = mono(&format!(
         "{ID}fn f(s: Slice<u8>) {{ let b = s[0]; id(b); }}
          fn g(s: Slice<u8>) {{ id(s[0]); }}"
     ));
-    assert_eq!(fn_names(&out), ["id__i64", "id__u8", "f", "g"]);
+    assert_eq!(fn_names(&out), ["id__u8", "f", "g"]);
 }
 
 #[test]
@@ -1148,7 +1148,7 @@ const JOINED: [[&str; 9]; 9] = [
         "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64", "i64",
     ],
     [
-        "i64", "i16", "i32", "i64", "i64", "u16", "u32", "u64", "usize",
+        "i64", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize",
     ],
     [
         "i64", "i64", "i32", "i64", "u16", "u16", "u32", "u64", "usize",
@@ -1200,13 +1200,12 @@ fn integer_builtins_join_their_operand_types() {
 #[test]
 fn integer_builtins_give_literals_the_other_operand_type() {
     for ty in INTS {
-        let want = if ty == "u8" { "i64" } else { ty };
         let params = format!("a: {ty}");
         for f in JOINING_BUILTINS {
             for args in ["a, 2", "2, a", "a, 1 + 1", "2 * 3, a"] {
                 assert_eq!(
                     instance_of_id(&params, &format!("{f}({args})")),
-                    want,
+                    ty,
                     "{f}({args}) with {ty}"
                 );
             }
@@ -1399,19 +1398,19 @@ fn inferred_let_of_a_type_parameter_keeps_the_instance_type() {
 
 #[test]
 fn parameter_and_concrete_lets_are_typed_independently() {
-    let out = instance_at("u8", "let z = x; let w = b; w = w + 300;");
-    assert_eq!(let_types(func(&out, "g__u8")), [Type::U8, Type::Infer]);
+    let out = instance_at("u8", "let z = x; let w = b; w = w +% 1;");
+    assert_eq!(let_types(func(&out, "g__u8")), [Type::U8, Type::U8]);
     let out = instance_at("u8", "let w = b; let z = x; let l = p.l; let r = p.r;");
     assert_eq!(
         let_types(func(&out, "g__u8")),
-        [Type::Infer, Type::U8, Type::U8, Type::Infer]
+        [Type::U8, Type::U8, Type::U8, Type::U8]
     );
     let out = instance_at("u8", "let r = p.r; sink(r);");
-    assert_eq!(sinks(&out), ["i64"]);
+    assert_eq!(sinks(&out), ["u8"]);
     let out = instance_at("u8", "let r = id::<u8>(b); sink(r);");
-    assert_eq!(sinks(&out), ["i64"]);
+    assert_eq!(sinks(&out), ["u8"]);
     let out = instance_at("u8", "let r = b >> 1; sink(r);");
-    assert_eq!(sinks(&out), ["i64"]);
+    assert_eq!(sinks(&out), ["u8"]);
 }
 
 #[test]
@@ -1426,7 +1425,7 @@ fn drop_bodies_keep_field_parameter_types() {
 }
 
 #[test]
-fn expected_type_settles_widened_parameter_arithmetic() {
+fn parameter_arithmetic_preserves_width_except_negation_and_left_shift() {
     for value in [
         "x + 1",
         "x & 7",
@@ -1447,7 +1446,12 @@ fn expected_type_settles_widened_parameter_arithmetic() {
         let out = mono(&format!(
             "{ID}fn g<T>(x: T) {{ id({value}); }} fn main(x: u8) {{ g(x); }}"
         ));
-        assert_eq!(fn_names(&out), ["id__i64", "g__u8", "main"], "{value}");
+        let id = if matches!(value, "x << 1" | "-x") {
+            "id__i64"
+        } else {
+            "id__u8"
+        };
+        assert_eq!(fn_names(&out), [id, "g__u8", "main"], "{value}");
     }
 }
 
@@ -1490,21 +1494,25 @@ fn shifts_are_weak_only_when_both_operands_are() {
 
 #[test]
 fn literal_operands_take_the_other_operand_type() {
+    for expr in [
+        "x + 300",
+        "256 + x",
+        "wrapping_add(x, 255 + 1)",
+        "min(-1, x)",
+        "2 - 3 - x",
+    ] {
+        assert_eq!(instance_of_id("x: u8", expr), "i64", "{expr}");
+    }
     for op in ["+", "-", "*", "/", "%", "&", "|", "^"] {
         for ty in INTS {
-            let want = if ty == "u8" { "i64" } else { ty };
             for arg in [
                 format!("x {op} 2"),
                 format!("2 {op} x"),
                 format!("(1 + 2) {op} x"),
-                format!("2 {op} 3 {op} x"),
+                format!("3 {op} 2 {op} x"),
                 format!("(2 << 1) {op} x"),
             ] {
-                assert_eq!(
-                    instance_of_id(&format!("x: {ty}"), &arg),
-                    want,
-                    "{arg}: {ty}"
-                );
+                assert_eq!(instance_of_id(&format!("x: {ty}"), &arg), ty, "{arg}: {ty}");
             }
         }
     }

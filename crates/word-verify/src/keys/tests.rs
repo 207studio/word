@@ -1904,7 +1904,10 @@ fn check_seeded_sort_helpers(owner: &str, cases: &[(&str, &str)]) {
         .map(|key| key.digest)
         .collect();
     for &(name, cmp) in cases {
-        let src = format!("struct Row {{key:i64, name:String}} fn driver(inout rows:Vec<{name}>) eff {{mem}} {{rows.sort_by(|a,b| {cmp});}}");
+        let src = format!("struct Row {{key:i64, name:String}}
+            struct Fixed {{id:i64, score:i64, extra:[i64;3]}}
+            struct Mixed {{id:i64, score:i64, extra:[i64;3], name:String}}
+            fn driver(inout rows:Vec<{name}>) eff {{mem}} {{let rev=false; rows.sort_by(|a,b| {cmp});}}");
         let (keys, _, _) = sort_proof_keys(owner, name, &src, false);
         let helpers: Vec<_> = keys
             .iter()
@@ -1916,9 +1919,72 @@ fn check_seeded_sort_helpers(owner: &str, cases: &[(&str, &str)]) {
         let misses: Vec<_> = helpers
             .into_iter()
             .filter(|(_, v)| !seed.contains(*v))
-            .map(|(k, _)| k)
+            .map(|(k, _)| k.as_str())
             .collect();
-        assert!(misses.is_empty(), "{name} {cmp} {misses:?}");
+        let expected: &[&str] = if matches!(name, "Fixed" | "Mixed") {
+            &["rawbuf_at__T", "rawbuf_swap__T"]
+        } else {
+            &[]
+        };
+        assert_eq!(misses, expected, "{name} {cmp}");
+    }
+}
+
+#[test]
+fn sort_seeded_capture_and_fixed_arrays() {
+    check_seeded_sort_helpers(
+        "client",
+        &[
+            (
+                "String",
+                "{ if false { ret Ordering::Equal; } ret a.cmp(b); }",
+            ),
+            (
+                "String",
+                "{ if rev { ret Ordering::Equal; } ret a.cmp(b); }",
+            ),
+            ("Fixed", "cmp_i64(a.id,b.id)"),
+            ("Mixed", "cmp_i64(a.id,b.id)"),
+        ],
+    );
+}
+
+#[test]
+fn sort_string_capture_preserves_callback_constraints() {
+    let src = "fn driver(inout xs:Vec<String>) eff {mem} {
+        let rev=false; xs.sort_by(|a,b| {if rev {ret Ordering::Equal;} ret a.cmp(b);});
+    }";
+    let (p, policy) = sort_program("client", src);
+    let i = p
+        .functions
+        .iter()
+        .position(|f| f.crate_name == "client" && word_ast::is_closure_body_name(&f.name))
+        .unwrap();
+    let key = |p: &Program| {
+        let mut v = Verifier::new(p).with_cap_policy(policy.clone());
+        v.prepare();
+        let j = p
+            .functions
+            .iter()
+            .position(|f| f.mono_origin.as_deref() == Some("sort_sift") && f.params.len() == 5)
+            .unwrap();
+        v.frozen.proof_groups(vec![super::UnitId::Function(j)])[0]
+            .keys("test")
+            .remove(0)
+            .digest
+    };
+    let original = key(&p);
+    for change in ["requires", "ownership", "effects"] {
+        let mut edited = p.clone();
+        let callback = &mut edited.functions[i];
+        match change {
+            "requires" => {
+                callback.requires = parse("fn f() req true {}").functions.remove(0).requires
+            }
+            "ownership" => callback.params[0].ownership = word_ast::Ownership::Inout,
+            _ => callback.effects.push("io".into()),
+        }
+        assert_ne!(key(&edited), original, "{change}");
     }
 }
 

@@ -81,22 +81,10 @@ fn replay_type(e: &Expr, types: &BTreeMap<String, Type>) -> Option<Type> {
         }
         ExprKind::Int(_) => Some(Type::I64),
         ExprKind::Bool(_) | ExprKind::UnOp(UnOp::Not, _) => Some(Type::Bool),
-        ExprKind::UnOp(UnOp::Neg, x) => Some(match ty(x)? {
-            Type::U8 => Type::I64,
-            t => t,
-        }),
+        ExprKind::UnOp(UnOp::Neg, x) => ty(x),
         ExprKind::BinOp(op, _, _) if crate::numeric::is_comparison(*op) => Some(Type::Bool),
-        ExprKind::BinOp(BinOp::Shr, x, _) => ty(x),
-        ExprKind::BinOp(BinOp::Shl, x, _) => Some(match ty(x)? {
-            Type::U8 => Type::I64,
-            t => t,
-        }),
-        ExprKind::BinOp(_, a, b) => Some(
-            match crate::numeric::wrapping_type((a, ty(a)?), (b, ty(b)?))? {
-                Type::U8 => Type::I64,
-                t => t,
-            },
-        ),
+        ExprKind::BinOp(BinOp::Shr | BinOp::Shl, x, _) => ty(x),
+        ExprKind::BinOp(_, a, b) => crate::numeric::wrapping_type((a, ty(a)?), (b, ty(b)?)),
         _ => None,
     }
 }
@@ -451,10 +439,7 @@ impl Replay<'_> {
                     } else if ty.is_integer() || matches!(ty, Type::Bool | Type::Infer) {
                         let n = self.value(value)?;
                         let ty = if *ty == Type::Infer {
-                            match replay_type(value, &self.types)? {
-                                Type::U8 => Type::I64,
-                                t => t,
-                            }
+                            replay_type(value, &self.types)?
                         } else {
                             ty.clone()
                         };
@@ -776,4 +761,25 @@ pub(crate) fn replay(
         }
         Some(values)
     })
+}
+
+#[test]
+fn replay_wraps_inferred_byte_locals() {
+    let source = "fn bump(a: u8) -> u8 ens ret != 0 { let x = a; ret wrapping_add(x, 1); }";
+    let program = word_parse::Parser::new(word_parse::lexer::tokenize(source).unwrap())
+        .parse_program_syntax()
+        .unwrap();
+    let f = &program.functions[0];
+    let witness = replay(
+        f,
+        &Facts::default(),
+        &Model::new(),
+        &f.body.last().unwrap().span,
+        "E_POSTCOND_FAIL",
+        f.ensures.first(),
+        &|name| name == "wrapping_add",
+    )
+    .unwrap();
+    assert_eq!(witness["a"], 255);
+    assert_eq!(witness["ret"], 0);
 }

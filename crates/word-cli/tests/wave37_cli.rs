@@ -128,7 +128,7 @@ fn wildcard_changes_follow_the_exporting_crate() {
 }
 
 #[test]
-fn trap_paths_are_locked_but_removal_and_non_trap_edits_are_safe() {
+fn trap_paths_and_removal_are_locked_but_non_trap_edits_are_safe() {
     let base =
         "pub fn cost(n: i64) -> i64 req n >= 0 ens ret == n { if n == 0 { rt.trap(); } ret n; }";
     for guard in ["n == 1", "n <= 1"] {
@@ -136,9 +136,12 @@ fn trap_paths_are_locked_but_removal_and_non_trap_edits_are_safe() {
         locked(&dir, &[], false);
         agent(&dir, &[MERGE, &["--allow-contract-weakening"]].concat(), 0);
     }
-    for change in ["", "if (n==0) {\n rt.trap(); } let copy = n;"] {
+    for (change, allowed) in [
+        ("", false),
+        ("if (n==0) {\n rt.trap(); } let copy = n;", true),
+    ] {
         let dir = inputs(base, &base.replace("if n == 0 { rt.trap(); }", change));
-        locked(&dir, &[], true);
+        locked(&dir, &[], allowed);
     }
     let before = base.replace("if n == 0", "if n == 2 { ret n; } if n <= 3");
     locked(

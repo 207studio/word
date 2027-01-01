@@ -447,7 +447,7 @@ impl Frozen<'_> {
         key: &str,
         spec_calls: &BTreeSet<String>,
         forwarded: Option<&str>,
-        aliases: &ProofTypes,
+        (aliases, signature): (&ProofTypes, &ProofTypes),
         projection: Option<&crate::prov::Placement>,
         borrowed: Option<&opaque::Borrowed>,
     ) -> String {
@@ -456,7 +456,7 @@ impl Frozen<'_> {
         let summary = self.view.program.summaries.by_key.get(key);
         h.write_bool(summary.is_some());
         if let Some(summary) = summary {
-            h.write_bytes(&aliases.summary(summary));
+            h.write_bytes(&signature.summary(summary));
         }
         if let Some(facts) = self.capture_facts(key, aliases) {
             facts.hash(&mut h);
@@ -733,12 +733,28 @@ impl Frozen<'_> {
                         true
                     })
             });
-        let aliases = aliases.with_forwarded_captures(slots.unwrap_or_default());
+        let slots = slots.unwrap_or_default();
+        let mut signature_slots = None;
+        if let Some(b) = borrowed.filter(|b| !b.comparator_captures.is_empty()) {
+            for key in self.call_graph.edges.get(&name).into_iter().flatten() {
+                if let Some(&count) = b.comparator_captures.get(key) {
+                    if slots.get(key) != Some(&(0..count)) {
+                        return self.member(unit, reads, None);
+                    }
+                    signature_slots
+                        .get_or_insert_with(|| slots.clone())
+                        .remove(key);
+                }
+            }
+        }
+        let signature = signature_slots.map(|slots| aliases.clone().with_forwarded_captures(slots));
+        let aliases = aliases.with_forwarded_captures(slots);
+        let signature = signature.as_ref().unwrap_or(&aliases);
         let container = self
             .borrowed_container(f)
             .filter(|s| aliases.ty(&s.name) != s.name);
         let projected = opaque::declaration(f, unit, borrowed, container);
-        let mut input = ProofBody::with_types(&projected, origin, &hir.defs, &aliases);
+        let mut input = ProofBody::with_types(&projected, origin, &hir.defs, signature);
         let typed = match (borrowed, unit) {
             (Some(b), UnitId::Function(i)) if b.scalar.is_some() => b.typed_body(i, &mut input),
             _ => self.typed_body(unit, &mut input).is_some(),
@@ -873,7 +889,7 @@ impl Frozen<'_> {
                     key,
                     &reads.spec_calls,
                     forwarded,
-                    &aliases,
+                    (&aliases, signature),
                     projection(key).map(|(p, _)| p),
                     borrowed
                         .filter(|_| key != name || f.ret_ownership != word_ast::Ownership::View),
@@ -883,7 +899,14 @@ impl Frozen<'_> {
                 .summaries
                 .entry((key.to_owned(), forwarded.map(str::to_owned)))
                 .or_insert_with(|| {
-                    self.summary(key, &reads.spec_calls, forwarded, &aliases, None, None)
+                    self.summary(
+                        key,
+                        &reads.spec_calls,
+                        forwarded,
+                        (&aliases, signature),
+                        None,
+                        None,
+                    )
                 })
                 .clone()
         };

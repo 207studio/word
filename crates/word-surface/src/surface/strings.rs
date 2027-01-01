@@ -5,6 +5,188 @@ use super::{
 };
 
 impl SurfaceResolver {
+    pub(super) fn output_scalar(&self, arg: &mut Expr, ty: &Type) -> Option<&'static str> {
+        Some(match ty {
+            Type::I64 => "push_i64",
+            Type::I8 | Type::I16 | Type::I32 | Type::U8 | Type::U16 | Type::U32 => {
+                arg.kind = ExprKind::Cast(Box::new(super::take_expr(arg)), Type::I64);
+                "push_i64"
+            }
+            Type::U64 => "push_u64",
+            Type::Bool => "push_bool",
+            Type::F64 => "push_f64",
+            Type::F32 => {
+                arg.kind = ExprKind::Cast(Box::new(super::take_expr(arg)), Type::F64);
+                "push_f64"
+            }
+            Type::Slice(elem) if **elem == Type::U8 => "push_str",
+            Type::Struct(owner) if strip_qualifier(owner) == "String" => {
+                arg.kind = ExprKind::Call {
+                    callee: self.string_helper(owner, "string_as_slice"),
+                    args: vec![super::take_expr(arg)],
+                    type_args: Vec::new(),
+                };
+                "push_str"
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn output_argument(
+        &self,
+        arg: &mut Expr,
+        site: &super::CallSite,
+        builder: Option<(&Expr, &Type)>,
+    ) -> Result<(), String> {
+        let Some(ty) = self.infer_subject_ty(arg, site.env) else {
+            return Ok(());
+        };
+        let span = arg.span;
+        let printable = |t: &Type| {
+            (t.is_integer() && *t != Type::Usize)
+                || t.is_float()
+                || *t == Type::Bool
+                || matches!(t, Type::Slice(elem) if **elem == Type::U8)
+                || matches!(t, Type::Struct(name) if strip_qualifier(name) == "String")
+        };
+        if printable(&ty) || matches!(ty, Type::Infer | Type::TypeParam(_) | Type::Usize) {
+            return Ok(());
+        }
+        let fail = |hint: &str| {
+            super::stored::error(
+                span,
+                &format!("E_TYPE_MISMATCH: cannot format {}; {hint}", ty.display()),
+            )
+        };
+        let generic = "print a scalar, String or Slice<u8> field instead";
+        let Type::Generic { name, args } = &ty else {
+            if builder.is_none()
+                && matches!(&ty, Type::Enum(name) if self.lookup_enum(name).is_some_and(|decl| !decl.has_payloads()))
+            {
+                return Ok(());
+            }
+            return Err(fail(generic));
+        };
+        let tags = match (strip_qualifier(name), args.len()) {
+            ("Option", 1) => ["Some", "None"],
+            ("Result", 2) => ["Ok", "Err"],
+            _ => return Err(fail(generic)),
+        };
+        if !self
+            .lookup_enum(name)
+            .is_some_and(|d| d.crate_name == "std-core")
+        {
+            return Err(fail(generic));
+        }
+        if !args
+            .iter()
+            .all(|t| printable(t) || (args.len() == 2 && *t == Type::Unit))
+        {
+            return Err(fail(if args.len() == 1 {
+                "use `if let .Some(x) = opt` to print a field of x"
+            } else {
+                "use `match` on Ok and Err to print a payload field"
+            }));
+        }
+        let expr = |kind| Expr { kind, span };
+        let text = |s: &str| expr(ExprKind::Str(s.into()));
+        let stmt = |e| Stmt {
+            kind: StmtKind::Expr(e),
+            span,
+        };
+        let emit = |mut value: Expr, payload: &Type| -> Result<Stmt, String> {
+            let method = self
+                .output_scalar(&mut value, payload)
+                .ok_or_else(|| fail(generic))?;
+            if builder.is_none() && *payload == Type::Bool {
+                value = expr(ExprKind::MatchExpr {
+                    scrutinee: Box::new(value),
+                    arms: super::bool_if_arms(
+                        vec![stmt(text("true"))],
+                        vec![stmt(text("false"))],
+                        span,
+                    ),
+                });
+            }
+            let (callee, args) = if let Some((recv, owner)) = builder {
+                let callee = self
+                    .lookup_impl_method(Some(owner), method, site.crate_name, span)?
+                    .ok_or_else(|| fail(generic))?;
+                (callee, vec![recv.clone(), value])
+            } else {
+                ("io.print".into(), vec![value])
+            };
+            Ok(stmt(expr(ExprKind::Call {
+                callee,
+                args,
+                type_args: vec![],
+            })))
+        };
+        let mut arms = Vec::new();
+        for (i, tag) in tags.into_iter().enumerate() {
+            let mut body = Vec::new();
+            let binding = if let Some(payload) = args.get(i) {
+                let bind = "$output_value".to_string();
+                let bytes = Type::Slice(Box::new(Type::U8));
+                body.push(emit(text(&format!("{tag}(")), &bytes)?);
+                if *payload != Type::Unit {
+                    body.push(emit(expr(ExprKind::Var(bind.clone())), payload)?);
+                }
+                body.push(stmt(text(")")));
+                Some(bind)
+            } else {
+                body.push(stmt(text(tag)));
+                None
+            };
+            arms.push(MatchArm {
+                origin: Default::default(),
+                inout: false,
+                pattern: Some(expr(ExprKind::EnumVariant {
+                    enum_name: name.clone(),
+                    variant: tag.into(),
+                    payload: None,
+                    type_args: vec![],
+                })),
+                binding,
+                body,
+            });
+        }
+        let value = super::take_expr(arg);
+        let subject = "$output_subject".to_string();
+        let ownership = if is_place_expr(&value) {
+            Ownership::View
+        } else {
+            Ownership::Own
+        };
+        let body = vec![
+            Stmt {
+                span,
+                kind: StmtKind::Let {
+                    name: subject.clone(),
+                    ownership,
+                    ty,
+                    refinement: None,
+                    value,
+                },
+            },
+            stmt(expr(ExprKind::MatchExpr {
+                scrutinee: Box::new(expr(ExprKind::Var(subject))),
+                arms,
+            })),
+        ];
+        arg.kind = ExprKind::MatchExpr {
+            scrutinee: Box::new(expr(ExprKind::Bool(true))),
+            arms: vec![MatchArm {
+                origin: Default::default(),
+                inout: false,
+                pattern: None,
+                binding: None,
+                body,
+            }],
+        };
+        Ok(())
+    }
+
     pub(super) fn lower_print_string(&self, args: &mut [Expr], env: &LocalTypes) {
         let [arg] = args else { return };
         let Some(owner) = self.string_type(arg, env) else {

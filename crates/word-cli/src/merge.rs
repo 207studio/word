@@ -38,6 +38,21 @@ fn declaration_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<S
     (contracts, declarations)
 }
 
+fn workspace_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let (mut contracts, mut declarations) = declaration_hashes(p);
+    for item in &p.structs {
+        let invariants = item
+            .invariants
+            .iter()
+            .map(|e| e.to_source())
+            .collect::<Vec<_>>()
+            .join("\n");
+        contracts.insert(item.name.clone(), invariants.clone());
+        declarations.insert(item.name.clone(), invariants);
+    }
+    (contracts, declarations)
+}
+
 pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
     crate::json::Issue::load(&err).emit(agent_fmt);
     process::exit(if matches!(err, LoadError::Io { .. }) {
@@ -129,23 +144,29 @@ fn publish_verified(
 struct ContractChanges {
     all: Vec<String>,
     strengthened: Vec<String>,
+    breaks: Vec<String>,
     weakened: Vec<String>,
 }
 
 impl ContractChanges {
     fn record(&mut self, agent: &str, key: &str, weakened: bool) {
+        self.classify(agent, key, weakened, false);
+    }
+
+    fn classify(&mut self, agent: &str, key: &str, rejected: bool, tightened: bool) {
         let label = format!("{agent}:{key}");
-        if self.all.contains(&label) {
-            if weakened && !self.weakened.contains(&label) {
-                self.strengthened.retain(|item| item != &label);
+        if !self.all.contains(&label) {
+            self.all.push(label.clone());
+        }
+        if rejected && !self.breaks.contains(&label) {
+            self.breaks.push(label.clone());
+        }
+        if rejected && !tightened {
+            self.strengthened.retain(|item| item != &label);
+            if !self.weakened.contains(&label) {
                 self.weakened.push(label);
             }
-            return;
-        }
-        self.all.push(label.clone());
-        if weakened {
-            self.weakened.push(label);
-        } else {
+        } else if !self.weakened.contains(&label) && !self.strengthened.contains(&label) {
             self.strengthened.push(label);
         }
     }
@@ -153,9 +174,10 @@ impl ContractChanges {
     fn fields(&self, agent_fmt: bool) -> String {
         if agent_fmt {
             let all = json_str_array(self.all.iter().map(String::as_str));
+            let breaks = json_str_array(self.breaks.iter().map(String::as_str));
             let weakened = json_str_array(self.weakened.iter().map(String::as_str));
             format!(
-                r#""contract_breaks": {weakened}, "contract_changes": {all}, "contract_strengthenings": {}, "contract_weakenings": {weakened}"#,
+                r#""contract_breaks": {breaks}, "contract_changes": {all}, "contract_strengthenings": {}, "contract_weakenings": {weakened}"#,
                 json_str_array(self.strengthened.iter().map(String::as_str)),
             )
         } else {
@@ -306,7 +328,7 @@ pub fn run_parallel_op(
             contracts.record(agent, &key, true);
         }
     }
-    if contracts.weakened.is_empty()
+    if contracts.breaks.is_empty()
         && src_merge.conflicts.is_empty()
         && src_merge.merged != *src_a
         && src_merge.merged != *src_b
@@ -332,7 +354,7 @@ pub fn run_parallel_op(
     let mut input_trust = Trust::default();
     let mut input_unverified = BTreeSet::new();
     if let Some(out_file) = merge_out {
-        if !allow_contract_weakening && !contracts.weakened.is_empty() {
+        if !allow_contract_weakening && !contracts.breaks.is_empty() {
             if agent_fmt {
                 println!(
                     r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", {}, {contract_fields}}}"#,
@@ -362,7 +384,7 @@ pub fn run_parallel_op(
             process::exit(1);
         }
     }
-    if conflicts.is_empty() && (contracts.weakened.is_empty() || allow_contract_weakening) {
+    if conflicts.is_empty() && (contracts.breaks.is_empty() || allow_contract_weakening) {
         let std_root = load::std_root(
             Path::new(base_p).parent().unwrap_or(Path::new(".")),
             std_dir,
@@ -434,7 +456,7 @@ pub fn run_parallel_op(
         }
     }
     let elapsed_us = t0.elapsed().as_micros();
-    let mergeable = conflicts.is_empty() && contracts.weakened.is_empty();
+    let mergeable = conflicts.is_empty() && contracts.breaks.is_empty();
     let merged_written = merged_trust.is_some();
     let ok = mergeable || merged_written;
     let status = if merged_written {
@@ -644,7 +666,7 @@ impl WorkspaceChanges {
                     .map_err(|e| PkgError::new(PkgErrorCode::ParseError, e).with_file(&file))
             };
             let old = parse(base.as_deref())?;
-            let (before, original) = declaration_hashes(&old);
+            let (before, original) = workspace_hashes(&old);
             let mut origins = BTreeMap::<String, Vec<&str>>::new();
             let merged = files
                 .get(rel)
@@ -655,7 +677,7 @@ impl WorkspaceChanges {
                     continue;
                 }
                 let program = parse(source.as_deref())?;
-                let (_, hashes) = declaration_hashes(&program);
+                let (_, hashes) = workspace_hashes(&program);
                 for key in original
                     .keys()
                     .chain(hashes.keys())
@@ -666,25 +688,35 @@ impl WorkspaceChanges {
                     }
                 }
                 if source.as_deref() != merged {
-                    for d in spec_lock::compare_workspace(&old, &program, &file, policy.lock, unit)
-                    {
-                        self.contracts.record(
+                    let branch = spec_lock::compare_workspace(
+                        &old,
+                        &program,
+                        &file,
+                        policy.lock,
+                        unit,
+                        None,
+                    );
+                    for d in branch.diagnostics {
+                        self.contracts.classify(
                             agent,
                             &format!("{owner}:{}", d.function.replace(' ', ":")),
                             true,
+                            branch.strengthened_invariants.contains(&d.function),
                         );
                         branch_issues.insert(d.function.clone(), d);
                     }
                 }
             }
             let new = parse(merged)?;
-            let (after, _) = declaration_hashes(&new);
+            let (after, _) = workspace_hashes(&new);
             let mut changes: BTreeMap<_, _> = before
                 .iter()
                 .filter(|(name, hash)| after.get(*name) != Some(*hash))
                 .map(|(name, _)| (name.clone(), false))
                 .collect();
-            for d in spec_lock::compare_workspace(&old, &new, &file, policy.lock, unit) {
+            let comparison =
+                spec_lock::compare_workspace(&old, &new, &file, policy.lock, unit, None);
+            for d in comparison.diagnostics {
                 changes.insert(d.function.clone(), true);
                 branch_issues.insert(d.function.clone(), d);
             }
@@ -701,10 +733,11 @@ impl WorkspaceChanges {
                         .collect()
                 });
                 for agent in agents {
-                    self.contracts.record(
+                    self.contracts.classify(
                         agent,
                         &format!("{owner}:{}", name.replace(' ', ":")),
                         rejected,
+                        comparison.strengthened_invariants.contains(&name),
                     );
                 }
             }
@@ -1233,7 +1266,7 @@ fn verify_and_publish(
         }
     }
 
-    if !options.contracts.allow_weakening && !changes.contracts.weakened.is_empty() {
+    if !options.contracts.allow_weakening && !changes.contracts.breaks.is_empty() {
         all_diagnostics.append(&mut changes.diagnostics);
     }
     if !all_diagnostics.is_empty() {

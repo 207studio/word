@@ -1092,6 +1092,34 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn refine_division_hint(&mut self, start: usize, st: &VerifyState, node: &Expr, rhs: &Expr) {
+        if self.diagnostics.len() == start {
+            return;
+        }
+        let zero = match &rhs.kind {
+            ExprKind::Int(0) => true,
+            ExprKind::Var(name) if st.var_types.contains_key(name) => st
+                .terms
+                .borrow()
+                .alias_of(&st.current_ssa(name))
+                .is_some_and(|v| v.as_const() == Some(0)),
+            ExprKind::Var(name) => matches!(
+                self.const_value(&st.crate_name, name),
+                Some(ConstVal::Int(0))
+            ),
+            _ => false,
+        };
+        if zero {
+            for diag in &mut self.diagnostics[start..] {
+                if diag.code == "E_DIV_BY_ZERO" && diag.span == node.span {
+                    diag.repair_hint =
+                        "divisor is constant 0; division by zero is always invalid".into();
+                    diag.fix_hint = Some(diag.repair_hint.clone());
+                }
+            }
+        }
+    }
+
     fn verify_binop_chain(
         &mut self,
         f: &FnDecl,
@@ -1114,13 +1142,22 @@ impl<'a> UnitCx<'_, 'a> {
             cur = l;
         }
         if steps.len() == 1 {
-            return self.verify_binop(f, st, top_op, top_expr, top_l, top_r);
+            let start = self.diagnostics.len();
+            let info = self.verify_binop(f, st, top_op, top_expr, top_l, top_r);
+            if matches!(top_op, BinOp::Div | BinOp::Mod) {
+                self.refine_division_hint(start, st, top_expr, top_r);
+            }
+            return info;
         }
         let mut acc = self.with_expr(typed, |cx| cx.verify_expr_info(f, cur, st));
         for (op, node, l_expr, r_expr, parent) in steps.into_iter().rev() {
+            let start = self.diagnostics.len();
             acc = self.with_expr(parent, |cx| {
                 cx.verify_binop_rhs(f, st, op, node, (acc, l_expr), r_expr)
             });
+            if matches!(op, BinOp::Div | BinOp::Mod) {
+                self.refine_division_hint(start, st, node, r_expr);
+            }
             acc.hir_ty = parent.map(|e| e.ty.clone());
         }
         acc

@@ -173,13 +173,13 @@ fn test_version_and_unknown_flag_fail_closed_exit_2() {
             .output()
             .expect("run version");
         assert_eq!(ver.status.code(), Some(0));
-        assert_eq!(ver.stdout, b"wordc 3.20.0 (WORD v3.20.0)\n");
+        assert_eq!(ver.stdout, b"wordc 3.21.0 (WORD v3.21.0)\n");
         assert!(ver.stderr.is_empty());
     }
     let help = Command::new(wordc_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8(help.stderr).unwrap();
-    assert!(help.contains("WORD v3.20.0 Workspace Commands"));
+    assert!(help.contains("WORD v3.21.0 Workspace Commands"));
     assert!(help.contains("--spec-lock=<baseline.word>"));
     assert!(help.contains("--link-lib=<name>"));
     assert!(help.contains("--link-search=<dir>"));
@@ -3535,30 +3535,26 @@ fn test_gate_v8_parallel_merge_impl_and_opaque_struct_regressions() {
         "opaque struct Box { x: i64 } inv x >= 9\nfn main() -> i64 { ret 0; }\n",
     )
     .unwrap();
-    let (code2, out2, err2) = wordc_in(
-        &dir,
-        &[
-            "parallel-merge",
-            obase.to_str().unwrap(),
-            oa.to_str().unwrap(),
-            ob.to_str().unwrap(),
-            "-o",
-            om.to_str().unwrap(),
-        ],
-    );
-    assert_ne!(
-        code2,
-        Some(0),
-        "conflicting opaque struct inv edits must fail closed: {}{}",
-        out2,
-        err2
-    );
-    assert!(
-        out2.contains("E_MERGE_CONFLICT") || err2.contains("E_MERGE_CONFLICT"),
-        "expected E_MERGE_CONFLICT, got: {}{}",
-        out2,
-        err2
-    );
+    let args = [
+        "parallel-merge",
+        obase.to_str().unwrap(),
+        oa.to_str().unwrap(),
+        ob.to_str().unwrap(),
+        "-o",
+        om.to_str().unwrap(),
+    ];
+    for (flags, expected) in [
+        (&[][..], "E_SPEC_WEAKENED"),
+        (&["--allow-contract-weakening"][..], "E_MERGE_CONFLICT"),
+    ] {
+        let (code, out, err) = wordc_in(&dir, &[args.as_slice(), flags].concat());
+        assert_eq!(code, Some(1), "{out}{err}");
+        assert!(
+            out.contains(expected) || err.contains(expected),
+            "{out}{err}"
+        );
+        assert!(!om.exists());
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

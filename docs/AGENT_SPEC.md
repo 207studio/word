@@ -25,7 +25,7 @@ Save the baseline. Keep the target and imports fixed. A `--target` that differs 
 - `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97. It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-With `--spec-lock`, both `verify --lock-tests` and `ws verify --lock-tests` protect baseline `fn test_*` bodies against edits or removal.
+With `--spec-lock`, both `verify --lock-tests` and `ws verify --lock-tests` protect baseline `fn test_*` bodies and their transitive private helpers against edits or removal. `--spec-lock` requires equivalent struct `inv` predicates.
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
 Empty `.word` files emit `W_EMPTY_INPUT`. `--deny-warnings` rejects it along with `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
@@ -51,7 +51,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - Scalars include `i64`, `u64`, `bool` and `f64`. `as` checks the target range. For `x as u8`, the verifier must prove `0 <= x <= 255` or report `E_CAST_RANGE`. Integer narrowing never truncates. Float-to-int casts also require a finite value in the target range (`E_CAST_RANGE`). For guarded floats in `[lo, hi]`, `as` propagates `[lo.trunc(), hi.trunc()]` to the integer result.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
-- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Nonlinear struct invariants can use `inv data.len == rows * cols`. Enum constructors use `Reading::Value(7)`.
+- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Nonlinear struct invariants can use `inv data.len == rows * cols`. Nonlinear loop invariants remain available after normal `for` exit. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality. Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple.
 - Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
@@ -70,7 +70,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 - In a member's `Word.toml`, set `deps = ["std-core", "std-collections"]` under `[package]`.
   Import `use std_core::*;` and `use std_collections::*;`. With `eff { mem }` create a `Vec<T>` with
   `vec_new::<T>()`, a `HashMap<K, V>` with `map_new::<K, V>()` (`K: Hash + Eq`), or a String with `string_new()`. Both `xs.clone()` and map reads by value support Copy types (including user structs), `String` and vectors of these types. For `HashMap<String, Vec<i64>>`, `get_str` returns an independent vector on a hit.
-  `String::as_slice()` borrows a `Slice<u8>`. In `eff { mem, io }`, `io.println(s)` accepts a `String` directly, as well as a `Slice<u8>` or scalar.
+  `String::as_slice()` borrows a `Slice<u8>`. In `eff { mem, io }`, `io.print(x)`, `io.println(x)` and `f"{x}"` accept scalars, `String`, `Slice<u8>` and `Option` or `Result` with printable payloads. Output preserves the tag, e.g. `Some(7)`, `None`, `Ok(hi)` or `Err(1)`.
 - `Vec::sort_by` requires `F: Fn(view T, view T) -> Ordering eff { mem }`. An `i64` comparator is invalid.
   Block comparator: `xs.sort_by(|a, b| { if a < b { ret Ordering::Less; } if a == b { ret Ordering::Equal; } ret Ordering::Greater; });`
 - With `use std_fs::*;`, `read_to_string(path)` gives `Result<String, i64>` (`fs, mem`).
@@ -122,7 +122,7 @@ OS services, synchronization and threads. These permissions alone add no trust a
 Review `raw_mem` (raw memory), `ffi` (foreign code) and `diverge` (termination exemption).
 Also inspect `rt.trap` (explicit abort) and `trusted_model` (assumed model facts).
 
-- `stack_bound` and `W_STACK_BOUND` flag potentially unbounded stack use even with a termination measure. A static frame over 64 KiB triggers `W_STACK_BOUND`. Over 8 MiB, verification fails with `E_STACK_FRAME_LIMIT`.
+- `stack_bound` and `W_STACK_BOUND` flag potentially unbounded stack use even with a termination measure. A static frame over 64 KiB triggers `W_STACK_BOUND`. Over 7 MiB, verification fails with `E_STACK_FRAME_LIMIT`.
   `wordc run --interp --call-depth=N <file>` sets the recursion limit (default 512). `--steps=N` caps steps.
 - `user_trust_assumptions` includes `rt.trap` even in uncalled user functions.
 - `std_trust_assumptions` lists library markers. For binaries it includes only reachable std `rt.trap` calls.

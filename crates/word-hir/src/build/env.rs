@@ -152,7 +152,7 @@ impl Env<'_> {
             .resolve(declared, &entry.crate_name, &[])
             .ok()
             .filter(|t| !typeck::is_unknown(t));
-        let ty = declared.unwrap_or_else(|| {
+        declared.unwrap_or_else(|| {
             match self
                 .consts
                 .values
@@ -162,8 +162,7 @@ impl Env<'_> {
                 Some(ConstVal::Float(_)) => HirTy::F64,
                 _ => HirTy::I64,
             }
-        });
-        typeck::widen(ty)
+        })
     }
 
     pub(crate) fn bound_method<'a>(

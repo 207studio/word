@@ -210,19 +210,19 @@ fn let_match_binds_the_backend_type_of_the_first_non_literal_arm() {
     ] {
         assert_eq!(codes(&parse(src)), ["E_INT_OVERFLOW"], "{src}");
     }
-    let widened = parse("fn main(c: i64, w: u8) -> bool { let x = match c { 0 => 1, _ => w }; let y = x + 1; ret y > 0; }\n");
-    assert!(codes(&widened).is_empty());
+    let byte = parse("fn main(c: i64, w: u8) -> bool { let x = match c { 0 => 1, _ => w }; let y = x + 1; ret y > 0; }\n");
+    assert_eq!(codes(&byte), ["E_INT_OVERFLOW"]);
     assert_eq!(
-        binding_ty(Verifier::new(&widened).hir(), "main", "x"),
-        HirTy::I64
+        binding_ty(Verifier::new(&byte).hir(), "main", "x"),
+        HirTy::U8
     );
 }
 
 #[test]
-fn a_u8_constant_is_bound_at_the_backend_width() {
+fn a_u8_constant_can_be_explicitly_widened() {
     let program = parse(
         "const C: u8 = 200;\n\
-         fn main(c: i64) -> i64 { let x = C; let z = match c { 0 => C, _ => 1 }; let y = x + 100; let w = z + 100; ret y + w; }\n",
+         fn main(c: i64) -> i64 { let x = C as i64; let z = match c { 0 => C as i64, _ => 1 }; let y = x + 100; let w = z + 100; ret y + w; }\n",
     );
     assert!(codes(&program).is_empty());
     let verifier = Verifier::new(&program);

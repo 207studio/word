@@ -312,12 +312,17 @@ impl<'a> UnitCx<'_, 'a> {
         let known = self.placed.reports.get(&key).cloned();
         let report = known.unwrap_or_default();
         self.untracked = report.untracked;
-        for diag in report.diags {
+        for mut diag in report.diags {
+            if diag.kind == crate::borrow::BorrowKind::MemoryLeak && diag.span.line != 0 {
+                if let Some(prefix) = diag.message.strip_suffix("on line 0") {
+                    diag.message = format!("{prefix}on line {}", diag.span.line);
+                }
+            }
             let (code, obligation, hint) = match diag.kind {
                 crate::borrow::BorrowKind::MemoryLeak => (
                     "E_MEMORY_LEAK",
-                    "allocation freed or transferred",
-                    "free the allocation or transfer ownership before returning",
+                    "allocation freed",
+                    "free the allocation with `mem.free` before returning (or use an owned std type like Vec/String)",
                 ),
                 crate::borrow::BorrowKind::UseAfterFree => (
                     "E_USE_AFTER_FREE",

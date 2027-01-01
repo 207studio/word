@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use word_ast::ast::*;
 use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
@@ -55,6 +55,111 @@ pub(crate) fn find_product<'s>(
         .iter()
         .find(|(a2, b2, _)| (a2 == a && b2 == b) || (a2 == b && b2 == a))
         .map(|(_, _, tmp)| tmp)
+}
+
+type Monomial = Vec<String>;
+
+#[derive(Default)]
+struct Polynomial(BTreeMap<Monomial, i128>);
+
+impl Polynomial {
+    fn add(&mut self, term: Monomial, amount: i128) -> Option<()> {
+        let sum = self
+            .0
+            .get(&term)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(amount)?;
+        if sum == 0 {
+            self.0.remove(&term);
+        } else {
+            self.0.insert(term, sum);
+        }
+        (self.0.len() <= 128).then_some(())
+    }
+
+    fn accumulate(&mut self, other: &Self, scale: i128) -> Option<()> {
+        for (term, n) in &other.0 {
+            self.add(term.clone(), n.checked_mul(scale)?)?;
+        }
+        Some(())
+    }
+
+    fn expand(value: &LinExpr, products: &HashMap<&str, Self>) -> Option<Self> {
+        let mut out = Self::default();
+        out.add(Vec::new(), value.constant)?;
+        for (var, k) in &value.coeffs {
+            if let Some(p) = products.get(var.as_str()) {
+                out.accumulate(p, *k)?;
+            } else {
+                out.add(vec![var.clone()], *k)?;
+            }
+        }
+        Some(out)
+    }
+
+    fn multiply(&self, other: &Self) -> Option<Self> {
+        if self.0.len() * other.0.len() > 512 {
+            return None;
+        }
+        let mut out = Self::default();
+        for (a, n) in &self.0 {
+            for (b, m) in &other.0 {
+                if a.len() + b.len() > 8 {
+                    return None;
+                }
+                let mut term = a.clone();
+                term.extend_from_slice(b);
+                term.sort_unstable();
+                out.add(term, n.checked_mul(*m)?)?;
+            }
+        }
+        Some(out)
+    }
+}
+
+fn polynomial_link(st: &VerifyState) -> Option<Formula> {
+    let mut expanded = HashMap::new();
+    let mut basis = BTreeMap::<Monomial, (Polynomial, LinExpr)>::new();
+    for (a, b, name) in st.mul_terms.iter() {
+        let full =
+            Polynomial::expand(a, &expanded)?.multiply(&Polynomial::expand(b, &expanded)?)?;
+        let mut nonlinear = Polynomial::default();
+        let mut linear = LinExpr::var(name);
+        for (term, k) in &full.0 {
+            match term.as_slice() {
+                [] => linear = linear.checked_sub(&LinExpr::constant(*k))?,
+                [v] => linear = linear.checked_sub(&LinExpr::var(v).checked_scale(*k)?)?,
+                _ => nonlinear.add(term.clone(), *k)?,
+            }
+        }
+        expanded.insert(name.as_str(), full);
+        loop {
+            let Some((term, &coefficient)) = nonlinear.0.last_key_value() else {
+                if st.mul_terms.last()?.2 == *name {
+                    return Some(Formula::eq(linear, LinExpr::constant(0)));
+                }
+                break;
+            };
+            let Some((prior, value)) = basis.get(term) else {
+                basis.insert(term.clone(), (nonlinear, linear));
+                break;
+            };
+            let pivot = prior.0[term];
+            let factor = if coefficient.checked_rem(pivot)? == 0 {
+                coefficient.checked_div(pivot)?
+            } else {
+                linear = linear.checked_scale(pivot)?;
+                for n in nonlinear.0.values_mut() {
+                    *n = n.checked_mul(pivot)?;
+                }
+                coefficient
+            };
+            nonlinear.accumulate(prior, factor.checked_neg()?)?;
+            linear = linear.checked_sub(&value.checked_scale(factor)?)?;
+        }
+    }
+    None
 }
 
 fn link_product(
@@ -214,6 +319,18 @@ impl<'a> UnitCx<'_, 'a> {
         self.product_lemmas(st, a, b, tmp);
         if find_product(st, a, b).is_none() && st.mul_terms.len() < MAX_PRODUCTS {
             st.mul_terms.push((a.clone(), b.clone(), tmp.to_string()));
+            if st.mul_terms.len() > 1 {
+                if let Some(link) = polynomial_link(st) {
+                    if !matches!(link, Formula::Unknown(_))
+                        && !st
+                            .path_conds
+                            .iter()
+                            .any(|f| crate::prove::same_formula(f, &link))
+                    {
+                        st.path_conds.push(link);
+                    }
+                }
+            }
         }
         let (lo, hi) = bounds_of(ty);
         let range = extract_lin_bounds(&st.path_conds, a)
@@ -734,7 +851,7 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn nonlinear_scope(
-        &self,
+        &mut self,
         st: &VerifyState,
         goal: &Formula,
         implication: bool,
@@ -773,6 +890,39 @@ impl<'a> UnitCx<'_, 'a> {
                 let binary = st.terms.borrow().binary_of(name);
                 if let Some((BinOp::Mul, _, _, ty)) = binary {
                     self.instantiate_product(&mut scoped, &ty, a, b, name);
+                }
+            }
+        }
+        for (a, b, name) in st
+            .mul_terms
+            .iter()
+            .filter(|(_, _, name)| vars.contains(name))
+        {
+            for (nested, outer) in [(a, b), (b, a)] {
+                let Some(inner) = crate::state::single_var(nested) else {
+                    continue;
+                };
+                let Some((x, y, _)) = st.mul_terms.iter().find(|(_, _, v)| v == inner) else {
+                    continue;
+                };
+                for (common, factor) in [(x, y), (y, x)] {
+                    if !st
+                        .mul_terms
+                        .iter()
+                        .any(|(l, r, v)| v != inner && (l == common || r == common))
+                    {
+                        continue;
+                    }
+                    let Some((_, _, _, ty)) = st.terms.borrow().binary_of(name) else {
+                        continue;
+                    };
+                    if ty != Type::I64 && !Self::bounded_product(&scoped, &ty, factor, outer) {
+                        continue;
+                    }
+                    self.contract_product(&mut scoped, &ty, factor, outer);
+                    if let Some(product) = find_product(&scoped, factor, outer).cloned() {
+                        self.product_lemmas(&mut scoped, common, &LinExpr::var(product), name);
+                    }
                 }
             }
         }
@@ -1132,6 +1282,37 @@ impl<'a> UnitCx<'_, 'a> {
             .map(OperandTy::integer)
     }
 
+    fn nonnegative_product_sum(
+        &self,
+        e: &Expr,
+        st: &VerifyState,
+        subst: &HashMap<String, LinExpr>,
+    ) -> bool {
+        let mut pending = vec![e];
+        let mut factors = Vec::new();
+        let mut products = 0;
+        while let Some(part) = pending.pop() {
+            match &part.kind {
+                ExprKind::BinOp(op @ (BinOp::Mul | BinOp::Add), a, b) => {
+                    products += usize::from(*op == BinOp::Mul);
+                    pending.extend([a.as_ref(), b.as_ref()]);
+                }
+                ExprKind::Var(_) | ExprKind::FieldAccess(..) | ExprKind::Int(_) => {
+                    factors.push(part)
+                }
+                _ => return false,
+            }
+        }
+        products >= 2
+            && factors.into_iter().all(|part| {
+                self.contract_integer_ty(part, st, subst) == Some(Type::I64)
+                    && self.expr_to_lin(part, st, subst).is_some_and(|v| {
+                        self.prove_internal(&st.path_conds, &Formula::ge(v, LinExpr::constant(0)))
+                            .is_ok()
+                    })
+            })
+    }
+
     pub(crate) fn comparison_operand(
         &self,
         op: BinOp,
@@ -1141,6 +1322,15 @@ impl<'a> UnitCx<'_, 'a> {
     ) -> Option<LinExpr> {
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             return self.equality_operand(e, st, subst, 0);
+        }
+        if let ExprKind::BinOp(BinOp::Mul | BinOp::Add, l, r) = &e.kind {
+            if [l, r]
+                .iter()
+                .any(|part| matches!(part.kind, ExprKind::BinOp(BinOp::Mul | BinOp::Add, ..)))
+                && self.nonnegative_product_sum(e, st, subst)
+            {
+                return self.equality_operand(e, st, subst, 0);
+            }
         }
         if let (BinOp::Le | BinOp::Ge, ExprKind::BinOp(BinOp::Mul, l, r)) = (op, &e.kind) {
             let ty = self.contract_op_ty(BinOp::Mul, l, r, st, subst)?;
@@ -1172,6 +1362,16 @@ impl<'a> UnitCx<'_, 'a> {
         let operand = |x| self.equality_operand(x, st, subst, depth + 1);
         match &e.kind {
             ExprKind::Cast(x, to) if to.is_integer() => {
+                if let ExprKind::Cast(source, Type::F64) = &x.kind {
+                    if matches!(to, Type::I64 | Type::U64)
+                        && self.contract_integer_ty(source, st, subst).as_ref() == Some(to)
+                    {
+                        let value = self.expr_to_lin(source, st, subst)?;
+                        if crate::numeric::exact_f64(st, &value, to) {
+                            return Some(value);
+                        }
+                    }
+                }
                 self.expr_to_lin(e, st, subst).or_else(|| {
                     let from = self.place_type(st, x)?;
                     let value = self.expr_to_lin(x, st, subst)?;
@@ -1441,6 +1641,19 @@ impl<'a> UnitCx<'_, 'a> {
         st: &mut VerifyState,
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Formula> {
+        if !self.lemma
+            && matches!(self.facts.stmt(&self.facts.path),Some(word_hir::HirStmtKind::Expr(word_hir::HirExpr{
+            kind:word_hir::HirExprKind::Call{target:word_hir::HirCallTarget::Intrinsic(_,name,_)|word_hir::HirCallTarget::Unresolved(name,_),..},..
+        })) if name=="assert")
+        {
+            if let ExprKind::BinOp(_, l, r) = &e.kind {
+                if [l, r].iter().any(|v| {
+                    matches!(v.kind, ExprKind::BinOp(..)) && self.is_float_expr(v, st, subst)
+                }) {
+                    return None;
+                }
+            }
+        }
         if self.lemma {
             return self.scoped_formula(e, st, subst);
         }

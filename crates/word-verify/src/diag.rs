@@ -48,6 +48,35 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    pub(crate) fn record_loop_products(&mut self, st: &crate::state::VerifyState) {
+        use word_smt::{Formula, LinExpr};
+        let names: BTreeMap<_, _> = st
+            .ssa_map
+            .iter()
+            .filter(|(name, _)| !name.starts_with(['$', '_']) && !name.contains(['#', '$']))
+            .map(|(name, ssa)| (ssa.as_str(), name.as_str()))
+            .collect();
+        let visible = |term: &LinExpr| names.get(crate::state::single_var(term)?).copied();
+        for (a, b, product) in st.mul_terms.iter() {
+            let (Some(a), Some(b)) = (visible(a), visible(b)) else {
+                continue;
+            };
+            for key in st.loop_entries.keys() {
+                let Some(name) = names.get(key.as_str()) else {
+                    continue;
+                };
+                let eq = Formula::eq(LinExpr::var(key), LinExpr::var(product));
+                if st
+                    .path_conds
+                    .iter()
+                    .any(|fact| crate::prove::same_formula(fact, &eq))
+                {
+                    self.known.push(format!("{name} == {a} * {b}"));
+                }
+            }
+        }
+    }
+
     pub fn effect(&self) -> Option<&str> {
         if self.code != "E_CAP_BUDGET_EXCEEDED" {
             return None;
@@ -197,4 +226,31 @@ pub struct VerifyReport {
     pub proof_hashes: BTreeMap<String, String>,
     pub diagnostics: Vec<Diagnostic>,
     pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Default)]
+pub(crate) struct FloatWitness {
+    pub(crate) values: BTreeMap<String, i128>,
+    pub(crate) known: Vec<String>,
+}
+
+impl FloatWitness {
+    pub(crate) fn float(&mut self, name: String, value: f64, single: bool) {
+        if value.is_finite()
+            && value.fract() == 0.0
+            && value.abs() <= u64::MAX as f64
+            && value.to_bits() != (-0.0f64).to_bits()
+        {
+            self.values.insert(name, value as i128);
+        } else {
+            let (width, bits) = if single {
+                ("f32", u64::from((value as f32).to_bits()))
+            } else {
+                ("f64", value.to_bits())
+            };
+            self.known.push(format!("{name} = {value} ({width})"));
+            self.values
+                .insert(format!("{name}.{width}_bits"), i128::from(bits));
+        }
+    }
 }

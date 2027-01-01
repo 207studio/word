@@ -1077,6 +1077,10 @@ impl<'a> FnLowerCtx<'a> {
                 ));
             };
             self.check_hir_agreement(name, v, &eff_ty)?;
+            let eff_ty = match (eff_ty, self.val_type(v)) {
+                (Type::I64, IrType::U8) => Type::U8,
+                (ty, _) => ty,
+            };
             let slot = self.alloc_slot(8, 8);
             let addr = self.emit_slot_addr(slot);
             self.emit_store(addr, 0, v, mem_width_of(&eff_ty));

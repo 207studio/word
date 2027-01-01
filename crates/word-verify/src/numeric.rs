@@ -3,7 +3,7 @@ use crate::bitwise::ShiftSyntax;
 use crate::smt_bridge::Obligation;
 use std::collections::HashMap;
 use word_ast::ast::*;
-use word_hir::const_eval::fold_integer_literal as fold_literal;
+use word_hir::const_eval::{fold_integer_literal as fold_literal, literal_integer};
 use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
 
@@ -95,25 +95,7 @@ impl FloatInterval {
         let mut hi = f64::NEG_INFINITY;
         for a in [self.lo, self.hi] {
             for b in [rhs.lo, rhs.hi] {
-                let value = match width {
-                    Width::Double => match op {
-                        BinOp::Add => a + b,
-                        BinOp::Sub => a - b,
-                        BinOp::Mul => a * b,
-                        BinOp::Div => a / b,
-                        _ => return None,
-                    },
-                    Width::Single => {
-                        let (a, b) = (a as f32, b as f32);
-                        f64::from(match op {
-                            BinOp::Add => a + b,
-                            BinOp::Sub => a - b,
-                            BinOp::Mul => a * b,
-                            BinOp::Div => a / b,
-                            _ => return None,
-                        })
-                    }
-                };
+                let value = float_operation(op, a, b, width)?;
                 if !value.is_finite() {
                     return None;
                 }
@@ -147,6 +129,28 @@ impl FloatInterval {
             checked_float_integer(self.hi, to)?,
         ))
     }
+}
+
+fn float_operation(op: BinOp, a: f64, b: f64, width: Width) -> Option<f64> {
+    Some(match width {
+        Width::Double => match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            _ => return None,
+        },
+        Width::Single => {
+            let (a, b) = (a as f32, b as f32);
+            f64::from(match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => a / b,
+                _ => return None,
+            })
+        }
+    })
 }
 
 fn next_down(value: f64, width: Width) -> f64 {
@@ -206,15 +210,6 @@ fn is_arithmetic(op: BinOp) -> bool {
     matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
 }
 
-fn literal_integer(e: &Expr) -> Option<i128> {
-    match &e.kind {
-        ExprKind::Int(n) => Some(i128::from(*n)),
-        ExprKind::UnOp(UnOp::Neg, x) => fold_literal(BinOp::Sub, 0, literal_integer(x)?),
-        ExprKind::BinOp(op, l, r) => fold_literal(*op, literal_integer(l)?, literal_integer(r)?),
-        _ => None,
-    }
-}
-
 pub(crate) fn wrapping_type((l, a): (&Expr, Type), (r, b): (&Expr, Type)) -> Option<Type> {
     if !a.is_integer() || !b.is_integer() {
         return None;
@@ -271,6 +266,61 @@ pub(crate) fn fold_builtin(callee: &str, a: i128, b: i128, ty: &Type) -> Option<
         "max" => Some(a.max(b)),
         "sat_sub" => Some((a - b).max(0)).filter(|v| *v <= hi),
         _ => None,
+    }
+}
+
+pub(crate) fn exact_f64(st: &VerifyState, value: &LinExpr, ty: &Type) -> bool {
+    const EXACT: i128 = 1 << f64::MANTISSA_DIGITS;
+    let min = if ty.is_signed_int() { -EXACT } else { 0 };
+    extract_lin_bounds(&st.path_conds, value).is_some_and(|(lo, hi)| lo >= min && hi <= EXACT)
+}
+
+struct ExactIntFloat {
+    source: LinExpr,
+    signed: bool,
+    bits: u32,
+}
+
+impl ExactIntFloat {
+    fn key(&self) -> String {
+        format!(
+            "$exact_{}{}",
+            if self.signed { "i" } else { "u" },
+            self.bits
+        )
+    }
+
+    fn capture(st: &mut VerifyState, info: &ExprInfo, width: Width) -> Option<FloatValue> {
+        let ty = info.ty.as_ref()?;
+        if width != Width::Double || !matches!(ty, Type::I64 | Type::U64) {
+            return None;
+        }
+        let origin = Self {
+            source: info.lin.clone()?,
+            signed: ty.is_signed_int(),
+            bits: 64,
+        };
+        if !exact_f64(st, &origin.source, ty) {
+            return None;
+        }
+        let key = st.fresh(&origin.key());
+        st.define(&key, crate::confirm::Term::Linear(origin.source));
+        Some(FloatValue::Symbol(key, Some(width)))
+    }
+
+    fn recover(st: &VerifyState, value: Option<&FloatValue>, to: &Type) -> Option<Self> {
+        let FloatValue::Symbol(key, Some(Width::Double)) = value? else {
+            return None;
+        };
+        if !matches!(to, Type::I64 | Type::U64) {
+            return None;
+        }
+        let origin = Self {
+            source: st.terms.borrow().alias_of(key)?,
+            signed: to.is_signed_int(),
+            bits: 64,
+        };
+        (key.split_once('#')?.0 == origin.key()).then_some(origin)
     }
 }
 
@@ -1344,8 +1394,8 @@ impl<'a> UnitCx<'_, 'a> {
                 .and_then(|lin| extract_lin_bounds(&st.path_conds, lin))
                 .and_then(|bounds| FloatInterval::from_integers(bounds, width))
             {
-                let value = self
-                    .float_value(expr, st, &HashMap::new())
+                let value = ExactIntFloat::capture(st, &info, width)
+                    .or_else(|| self.float_value(expr, st, &HashMap::new()))
                     .unwrap_or_else(|| FloatValue::Symbol(st.fresh("float"), Some(width)));
                 if matches!(value, FloatValue::Symbol(..)) {
                     range.assume(st, &value);
@@ -1354,19 +1404,9 @@ impl<'a> UnitCx<'_, 'a> {
             }
             return result;
         }
-        if let (Type::I64, ExprKind::Cast(source, Type::F64)) = (to, &inner.kind) {
-            if let ExprKind::Var(name) = &source.kind {
-                if st.var_types.get(name) == Some(&Type::I64) {
-                    let n = LinExpr::var(st.current_ssa(name));
-                    const EXACT: i128 = 1 << f64::MANTISSA_DIGITS;
-                    if extract_lin_bounds(&st.path_conds, &n)
-                        .is_some_and(|(lo, hi)| lo >= -EXACT && hi <= EXACT)
-                    {
-                        st.proven_obligations += 1;
-                        return ExprInfo::with_lin(n, to.clone());
-                    }
-                }
-            }
+        if let Some(origin) = ExactIntFloat::recover(st, info.float_value.as_ref(), to) {
+            st.proven_obligations += 1;
+            return ExprInfo::with_lin(origin.source, to.clone());
         }
         if to.is_integer() && (from_int || from_float || from_bool) {
             let widens = from.as_ref().is_some_and(|s| s.can_widen_to(to));
@@ -1411,6 +1451,7 @@ impl<'a> UnitCx<'_, 'a> {
                             return ExprInfo::with_lin(cast, to.clone());
                         }
                     } else {
+                        let index = self.diagnostics.len();
                         self.float_cast_error(
                             crate::Owner {
                                 function: &f.name,
@@ -1425,6 +1466,13 @@ impl<'a> UnitCx<'_, 'a> {
                             ),
                             "guard both bounds with ordered float comparisons",
                         );
+                        if let Some(witness) = self.float_witness(f, st, FloatCheck::Cast(expr)) {
+                            if let Some(d) = self.diagnostics.get_mut(index) {
+                                d.cause = crate::DiagCause::RealCounterexample;
+                                d.counterexample = Some(witness.values);
+                                d.known = witness.known;
+                            }
+                        }
                     }
                 }
                 None
@@ -1509,6 +1557,418 @@ impl<'a> UnitCx<'_, 'a> {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Sample {
+    Float(f64, Option<Width>),
+    Int(i128),
+    Bool(bool),
+}
+
+type Samples = HashMap<String, Sample>;
+
+fn sample_compare<T: PartialOrd>(op: BinOp, a: T, b: T) -> Option<Sample> {
+    Some(Sample::Bool(match op {
+        BinOp::Eq => a == b,
+        BinOp::Ne => a != b,
+        BinOp::Lt => a < b,
+        BinOp::Gt => a > b,
+        BinOp::Le => a <= b,
+        BinOp::Ge => a >= b,
+        _ => return None,
+    }))
+}
+
+impl Sample {
+    fn real(self, width: Width) -> Option<f64> {
+        Some(match (self, width) {
+            (Self::Float(x, _), Width::Single) => f64::from(x as f32),
+            (Self::Float(x, _), Width::Double) => x,
+            (Self::Int(n), Width::Single) => f64::from(n as f32),
+            (Self::Int(n), Width::Double) => n as f64,
+            _ => return None,
+        })
+    }
+
+    fn cast(self, to: &Type) -> Option<Self> {
+        if let Some(width) = Width::of(to) {
+            return Some(Self::Float(self.real(width)?, Some(width)));
+        }
+        match self {
+            Self::Float(x, _) => checked_float_integer(x, to).map(Self::Int),
+            Self::Int(n) if to.is_integer() && within(n, to) => Some(self),
+            Self::Bool(_) if *to == Type::Bool => Some(self),
+            _ => None,
+        }
+    }
+
+    fn eval(e: &Expr, vars: &Samples, depth: usize) -> Option<Self> {
+        if depth > 48 {
+            return None;
+        }
+        let eval = |v| Self::eval(v, vars, depth + 1);
+        match &e.kind {
+            ExprKind::Int(n) => Some(Self::Int(i128::from(*n))),
+            ExprKind::SpecInt(BoundLit(n)) => Some(Self::Int(*n)),
+            ExprKind::Float(bits) => Some(Self::Float(f64::from_bits(*bits), None)),
+            ExprKind::Bool(b) => Some(Self::Bool(*b)),
+            ExprKind::Var(name) => vars.get(name).copied(),
+            ExprKind::UnOp(UnOp::Neg, x) => match eval(x)? {
+                Self::Int(n) => Some(Self::Int(n.checked_neg()?)),
+                Self::Float(x, w) => Some(Self::Float(-x, w)),
+                _ => None,
+            },
+            ExprKind::UnOp(UnOp::Not, x) => Some(Self::Bool(!eval(x)?.truth()?)),
+            ExprKind::Cast(x, to) => eval(x)?.cast(to),
+            ExprKind::BinOp(BinOp::And, a, b) => {
+                Some(Self::Bool(eval(a)?.truth()? && eval(b)?.truth()?))
+            }
+            ExprKind::BinOp(BinOp::Or, a, b) => {
+                Some(Self::Bool(eval(a)?.truth()? || eval(b)?.truth()?))
+            }
+            ExprKind::BinOp(op, l, r) => {
+                let (a, b) = (eval(l)?, eval(r)?);
+                match (a, b) {
+                    (Self::Int(x), Self::Int(y)) => sample_compare(*op, x, y),
+                    (Self::Bool(x), Self::Bool(y)) => sample_compare(*op, x, y),
+                    _ => {
+                        let width = |v| if let Self::Float(_, w) = v { w } else { None };
+                        let w = width(a).max(width(b)).unwrap_or(Width::Double);
+                        let (x, y) = (a.real(w)?, b.real(w)?);
+                        if is_comparison(*op) {
+                            sample_compare(*op, x, y)
+                        } else {
+                            Some(Self::Float(float_operation(*op, x, y, w)?, Some(w)))
+                        }
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn truth(self) -> Option<bool> {
+        if let Self::Bool(b) = self {
+            Some(b)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum FloatCheck<'a> {
+    Cast(&'a Expr),
+    Post(&'a Expr, Span),
+    Assert(&'a Expr, Span),
+}
+
+impl FloatCheck<'_> {
+    fn fails(self, f: &FnDecl, inputs: &Samples) -> Option<bool> {
+        if !f
+            .requires
+            .iter()
+            .all(|e| Sample::eval(e, inputs, 0).and_then(Sample::truth) == Some(true))
+        {
+            return None;
+        }
+        let mut vars = inputs.clone();
+        let mut pending: Vec<_> = f.body.iter().rev().collect();
+        let mut at = f.span;
+        let mut result = None;
+        for _ in 0..128 {
+            let Some(stmt) = pending.pop() else {
+                break;
+            };
+            let value = match &stmt.kind {
+                StmtKind::Let { value, .. }
+                | StmtKind::Assign { value, .. }
+                | StmtKind::Return(value)
+                | StmtKind::Expr(value) => value,
+                StmtKind::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let branch = if Sample::eval(cond, &vars, 0)?.truth()? {
+                        then_body
+                    } else {
+                        else_body
+                    };
+                    pending.extend(branch.iter().rev());
+                    continue;
+                }
+                _ => return None,
+            };
+            if let Self::Cast(target) = self {
+                if target.span == value.span {
+                    let ExprKind::Cast(inner, to) = &value.kind else {
+                        return None;
+                    };
+                    let Sample::Float(v, _) = Sample::eval(inner, &vars, 0)? else {
+                        return None;
+                    };
+                    return Some(to.is_integer() && checked_float_integer(v, to).is_none());
+                }
+            }
+            match &stmt.kind {
+                StmtKind::Let {
+                    name,
+                    ty,
+                    refinement: None,
+                    ..
+                } => {
+                    if vars.contains_key(name) {
+                        return None;
+                    }
+                    let v = Sample::eval(value, &vars, 0)?;
+                    vars.insert(
+                        name.clone(),
+                        if *ty == Type::Infer { v } else { v.cast(ty)? },
+                    );
+                }
+                StmtKind::Expr(Expr {
+                    kind: ExprKind::Call { callee, args, .. },
+                    ..
+                }) if callee == "assert" => {
+                    let [arg] = args.as_slice() else {
+                        return None;
+                    };
+                    if let Self::Assert(predicate, span) = self {
+                        if span == value.span || span == stmt.span {
+                            return Some(!Sample::eval(predicate, &vars, 0)?.truth()?);
+                        }
+                    }
+                    if !Sample::eval(arg, &vars, 0)?.truth()? {
+                        return None;
+                    }
+                }
+                StmtKind::Return(_) => {
+                    at = stmt.span;
+                    result = Some(Sample::eval(value, &vars, 0)?.cast(&f.ret_ty)?);
+                    pending.clear();
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let Self::Post(predicate, span) = self else {
+            return None;
+        };
+        if at != span || !pending.is_empty() {
+            return None;
+        }
+        let mut post = inputs.clone();
+        if let Some(v) = result {
+            post.insert("ret".into(), v);
+        } else if f.ret_ty != Type::Unit {
+            return None;
+        }
+        Some(!Sample::eval(predicate, &post, 0)?.truth()?)
+    }
+}
+
+impl UnitCx<'_, '_> {
+    fn float_samples(&self, st: &VerifyState, p: &Param) -> Option<Vec<Sample>> {
+        if p.ownership == Ownership::Inout {
+            return None;
+        }
+        if let Some(width) = Width::of(&p.ty) {
+            if p.refinement.is_some() {
+                return None;
+            }
+            let mut samples = Vec::new();
+            let value = FloatValue::Symbol(p.name.clone(), Some(width));
+            if let Some(FloatInterval { lo, hi }) = self.float_interval(st, &value, width) {
+                samples.extend([hi, lo, lo * 0.5 + hi * 0.5]);
+            }
+            samples.extend([
+                0.0,
+                1.0,
+                -1.0,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                9007199254740993_i128 as f64,
+            ]);
+            return samples
+                .into_iter()
+                .map(|v| Sample::Float(v, None).cast(&p.ty))
+                .collect();
+        }
+        if p.ty == Type::Bool && p.refinement.is_none() {
+            return Some(vec![Sample::Bool(false), Sample::Bool(true)]);
+        }
+        let (mut lo, mut hi) = p.ty.int_bounds()?;
+        if let Some(pred) = &p.refinement {
+            let range = pred.range_spec()?;
+            lo = lo.max(range.lower.pattern_integer()?);
+            hi = hi.min(
+                range
+                    .upper
+                    .pattern_integer()?
+                    .checked_sub(i128::from(!range.upper_closed))?,
+            );
+        }
+        if let Some((a, b)) = extract_lin_bounds(&st.path_conds, &LinExpr::var(&p.name)) {
+            lo = lo.max(a);
+            hi = hi.min(b);
+        }
+        Some(
+            [
+                9007199254740993,
+                -9007199254740993,
+                hi,
+                lo,
+                0,
+                1,
+                -1,
+                (lo + hi) / 2,
+            ]
+            .into_iter()
+            .filter(|v| (lo..=hi).contains(v))
+            .map(Sample::Int)
+            .collect(),
+        )
+    }
+
+    pub(crate) fn float_witness(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        check: FloatCheck<'_>,
+    ) -> Option<crate::diag::FloatWitness> {
+        if f.params.is_empty()
+            || f.params.len() > 6
+            || self.discovery.in_trial()
+            || is_closure_body_name(&f.name)
+            || is_static_instance_name(&f.name)
+        {
+            return None;
+        }
+        let choices = f
+            .params
+            .iter()
+            .map(|p| self.float_samples(st, p))
+            .collect::<Option<Vec<_>>>()?;
+        let count = choices.iter().map(Vec::len).product::<usize>().min(512);
+        let mut inputs = Samples::new();
+        for mut n in 0..count {
+            for (p, values) in f.params.iter().zip(&choices) {
+                inputs.insert(p.name.clone(), values[n % values.len()]);
+                n /= values.len();
+            }
+            if check.fails(f, &inputs) == Some(true) {
+                let mut witness = crate::diag::FloatWitness::default();
+                for (name, value) in inputs {
+                    match value {
+                        Sample::Float(value, width) => {
+                            witness.float(name, value, width == Some(Width::Single))
+                        }
+                        Sample::Int(n) => {
+                            witness.values.insert(name, n);
+                        }
+                        Sample::Bool(b) => {
+                            witness.values.insert(name, i128::from(b));
+                        }
+                    }
+                }
+                return Some(witness);
+            }
+        }
+        None
+    }
+}
+
+impl UnitCx<'_, '_> {
+    pub(crate) fn confirm_cast_postcondition(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        span: &Span,
+    ) -> Option<()> {
+        let d = self.diagnostics.last()?;
+        if d.code != "E_POSTCOND_FAIL"
+            || d.counterexample.is_some()
+            || d.span != *span
+            || !f.ret_ty.is_integer()
+        {
+            return None;
+        }
+        let word_hir::HirStmtKind::Return(value) = self.facts.stmt(&self.facts.path)? else {
+            return None;
+        };
+        if !matches!(&value.kind,word_hir::HirExprKind::Cast(inner,_) if matches!(inner.ty,word_hir::HirTy::F64|word_hir::HirTy::F32))
+        {
+            return None;
+        }
+        let contract = d.violated_contract.as_ref()?;
+        let ens = f
+            .ensures
+            .iter()
+            .find(|e| format!("ens {}", e.to_source()) == *contract)?;
+        let w = self.float_witness(f, st, FloatCheck::Post(ens, *span))?;
+        let d = self.diagnostics.last_mut()?;
+        d.cause = crate::DiagCause::RealCounterexample;
+        d.message = format!("IEEE 754 evaluation violates `{}`", ens.to_source());
+        d.counterexample = Some(w.values);
+        d.known.extend(w.known);
+        d.repair_hint = "check the conversion precision and the input range".into();
+        d.fix_hint = Some(d.repair_hint.clone());
+        Some(())
+    }
+
+    pub(crate) fn check_float_samples(
+        &mut self,
+        f: &FnDecl,
+        st: &VerifyState,
+        goal: &Formula,
+        obligation: &Obligation<'_>,
+        predicate: &Expr,
+    ) -> Option<()> {
+        if self.sourcemap.is_none()
+            || self.discovery.in_trial()
+            || !goal.vars().iter().any(|v| v.starts_with(FLOAT_ATOM))
+        {
+            return None;
+        }
+        let contract = obligation.violated.as_ref()?;
+        if self.diagnostics.iter().any(|d| {
+            d.span == *obligation.span
+                && d.code == obligation.code
+                && d.violated_contract.as_ref() == Some(contract)
+                && d.cause == crate::DiagCause::RealCounterexample
+                && d.counterexample.is_some()
+        }) {
+            return Some(());
+        }
+        if self.prove_internal(&st.path_conds, goal).is_ok() {
+            return None;
+        }
+        let check = match obligation.code {
+            "E_ASSERT_FAIL" => FloatCheck::Assert(predicate, *obligation.span),
+            "E_POSTCOND_FAIL" => FloatCheck::Post(predicate, *obligation.span),
+            _ => return None,
+        };
+        let w = self.float_witness(f, st, check)?;
+        self.emit_diag_structured(crate::Report {
+            owner: crate::Owner {
+                function: &f.name,
+                crate_hint: &f.crate_name,
+            },
+            code: obligation.code,
+            cause: crate::DiagCause::RealCounterexample,
+            span: obligation.span,
+            message: format!("IEEE 754 evaluation violates `{contract}`"),
+            violated_contract: Some(contract.clone()),
+            counterexample: Some(w.values),
+            known: w.known,
+            missing: None,
+            hint: "check the expression and its input bounds".into(),
+        });
+        Some(())
     }
 }
 

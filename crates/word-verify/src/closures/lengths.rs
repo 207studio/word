@@ -355,9 +355,20 @@ impl crate::UnitCx<'_, '_> {
                 Some((key.clone(), *model.get(&key)?))
             })
             .collect();
+        let mut inputs = captures.clone();
+        let used = goal.vars();
+        for p in &f.params {
+            if used.contains(&p.name)
+                && !p.name.starts_with("__capture_")
+                && (p.ty.is_integer() || p.ty == Type::Bool)
+            {
+                if let Some(&n) = model.get(&p.name) {
+                    inputs.insert(p.name.clone(), n);
+                }
+            }
+        }
         let fails = |part: &Formula| {
-            part.vars().iter().all(|v| captures.contains_key(v))
-                && part.eval(&captures) == Some(false)
+            part.vars().iter().all(|v| inputs.contains_key(v)) && part.eval(&inputs) == Some(false)
         };
         if captures.is_empty()
             || !(fails(goal) || matches!(goal, Formula::And(parts) if parts.iter().any(fails)))
@@ -399,7 +410,7 @@ impl crate::UnitCx<'_, '_> {
                                 input
                                     .insert(name.clone(), proposal.get(name).copied().unwrap_or(n));
                             }
-                            self.capture_path(owner, f, &captures, input.clone(), 0)
+                            self.capture_path(owner, f, &inputs, input.clone(), 0)
                                 .is_some()
                         })
                     })
@@ -485,6 +496,9 @@ impl crate::UnitCx<'_, '_> {
                                 return None;
                             }
                         } else if let Some(v) = eval(arg, &values) {
+                            if captures.get(&p.name).is_some_and(|actual| *actual != v) {
+                                return None;
+                            }
                             if let Some(pred) = &p.refinement {
                                 let (lo, hi) = literal_interval(pred)?;
                                 if !(lo..=hi).contains(&v) {
@@ -1665,7 +1679,8 @@ pub(crate) fn collect(
                 if let Some(update) = super::updates::capture_update(sig) {
                     let key = fn_canonical_key(sig);
                     known.entry(key).or_default().update = Some(format!(
-                        "{:?} {} {}",
+                        "{:?} {:?} {} {}",
+                        update.guard.map(Expr::to_source),
                         update.index.map(Expr::to_source),
                         update.value.to_source(),
                         update.returned

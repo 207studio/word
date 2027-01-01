@@ -1299,6 +1299,7 @@ pub(crate) fn workspace_contracts(
         }
     }
     let mut diagnostics = Vec::new();
+    let mut tests = BTreeMap::new();
     for ((name, key), [before, after]) in files {
         if matches!(scope, ContractScope::RemovedSources) && key.is_some() && after.is_some() {
             continue;
@@ -1313,8 +1314,18 @@ pub(crate) fn workspace_contracts(
         let old = spec_lock::parse(before)
             .map_err(|e| format!("{}: {e}", baseline.graph.root_dir.join(previous).display()))?;
         let new = spec_lock::parse(after).map_err(|e| format!("{file}: {e}"))?;
+        let locked = baseline
+            .crates
+            .get(name)
+            .filter(|unit| options.tests && unit.source_files.len() > 1)
+            .map(|unit| {
+                &*tests
+                    .entry(name)
+                    .or_insert_with(|| spec_lock::workspace_test_bodies(unit))
+            });
         let mut issues =
-            spec_lock::compare_workspace(&old, &new, &file, options, ws.crates.get(name));
+            spec_lock::compare_workspace(&old, &new, &file, options, ws.crates.get(name), locked)
+                .diagnostics;
         for d in &mut issues {
             d.crate_name.clone_from(name);
             d.owner_crate.clone_from(name);

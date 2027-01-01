@@ -349,10 +349,6 @@ pub(crate) fn common_type(a: &HirTy, b: &HirTy) -> HirTy {
     }
 }
 
-pub(crate) fn binding_type(value: &HirTy) -> HirTy {
-    widen(value.clone())
-}
-
 fn mixes_bool(e: &HirExpr) -> bool {
     let mixed = |a: &HirExpr, b: &HirExpr| (a.ty == HirTy::Bool) != (b.ty == HirTy::Bool);
     match &e.kind {
@@ -380,16 +376,8 @@ fn mixes_bool(e: &HirExpr) -> bool {
 pub(crate) fn local_type(value: &HirExpr) -> HirTy {
     if is_integer(&value.ty) && mixes_bool(value) {
         HirTy::I64
-    } else if matches!(
-        &value.kind,
-        HirExprKind::Call {
-            target: HirCallTarget::Intrinsic(IntrinsicKind::Wrapping, ..),
-            ..
-        }
-    ) {
-        value.ty.clone()
     } else {
-        binding_type(&value.ty)
+        value.ty.clone()
     }
 }
 

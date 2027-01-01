@@ -277,9 +277,11 @@ impl Options<'_> {
                 return Ok(());
             }
         };
-        report.functions += checked.report.total_functions;
-        report.cache_hits += checked.report.cached_hits;
-        report.fresh_queries += checked.report.fresh_queries;
+        report.proofs.record(
+            checked.report.total_functions,
+            checked.report.cached_hits,
+            checked.report.fresh_queries,
+        );
         report.trust = report.trust.union(checked.trust);
         report.runtime_checks += checked.unit.runtime_checks.len();
         report.unverified.extend(checked.unverified);
@@ -355,13 +357,13 @@ impl Options<'_> {
         let scheduler = crate::scheduler::Scheduler::new(ws::default_jobs()).with_proof(&proof);
         let mut summary = layers.verify(&workspace, &order, self.target, &scheduler)?;
         ws::release_verification(&mut workspace);
-        report.functions += summary.total_functions();
-        report.cache_hits += summary.total_cache_hits();
-        report.fresh_queries += summary
-            .results
-            .iter()
-            .map(|r| r.fresh_queries)
-            .sum::<usize>();
+        for result in &summary.results {
+            report.proofs.record(
+                result.functions_verified,
+                result.cache_hits,
+                result.fresh_queries,
+            );
+        }
         let mut rejected = BTreeSet::new();
         summary.results.retain_mut(|result| {
             if result.diagnostics.is_empty() {
@@ -391,9 +393,11 @@ impl Options<'_> {
             let unit =
                 match check_linked(&workspace, linked, &name, self.target, &scheduler, &layers)
                     .and_then(|(unit, linked_report)| {
-                        report.functions += linked_report.total_functions;
-                        report.cache_hits += linked_report.cached_hits;
-                        report.fresh_queries += linked_report.fresh_queries;
+                        report.proofs.record(
+                            linked_report.total_functions,
+                            linked_report.cached_hits,
+                            linked_report.fresh_queries,
+                        );
                         unit.select(
                             crate::pipeline::ArtifactKind::TestHarness,
                             &workspace.source_map,
@@ -441,9 +445,7 @@ struct Outcome {
 
 #[derive(Default)]
 struct Report {
-    functions: usize,
-    cache_hits: usize,
-    fresh_queries: usize,
+    proofs: harness::ProofCounts,
     trust: Trust,
     runtime_checks: usize,
     unverified: Vec<String>,
@@ -512,11 +514,16 @@ impl Report {
                     json_opt_str(test.error.as_deref())
                 );
             }
+            let (fresh, other) = self.proofs.queries();
+            let additional = if other == 0 {
+                String::new()
+            } else {
+                format!(r#""other_queries": {other}, "#)
+            };
             println!(
-                r#"], "functions": {}, "cache_hits": {}, "fresh_queries": {}, "diagnostics": [{}], "errors": {}, {}{}}}"#,
-                self.functions,
-                self.cache_hits,
-                self.fresh_queries,
+                r#"], "functions": {}, "cache_hits": {}, "fresh_queries": {fresh}, {additional}"diagnostics": [{}], "errors": {}, {}{}}}"#,
+                self.proofs.functions,
+                self.proofs.hits,
                 diagnostics.join(", "),
                 json_str_array(self.errors.iter().map(String::as_str)),
                 crate::trust::solver_stats_field(proof),

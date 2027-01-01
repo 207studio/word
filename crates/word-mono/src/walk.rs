@@ -35,17 +35,6 @@ impl Slot {
             template: None,
         }
     }
-
-    fn widened(self) -> Self {
-        if matches!(self.template, Some(Type::TypeParam(_))) {
-            return self;
-        }
-        Self {
-            local: self.local,
-            ty: legacy_let(self.ty),
-            template: self.template,
-        }
-    }
 }
 
 impl<T> Typed<T> {
@@ -101,7 +90,7 @@ fn element(ty: Option<&Type>) -> Option<Type> {
     }
 }
 
-fn legacy_let(ty: Option<Type>) -> Option<Type> {
+fn promote_byte_operand(ty: Option<Type>) -> Option<Type> {
     ty.map(|t| if t == Type::U8 { Type::I64 } else { t })
 }
 
@@ -130,7 +119,7 @@ fn is_concrete_emittable(ty: &Type) -> bool {
     }
 }
 
-fn arithmetic(l: &Info, r: &Info) -> Option<Type> {
+fn arithmetic(l: &Info, r: &Info, lhs: &Expr, rhs: &Expr) -> Option<Type> {
     let (Some(a), Some(b)) = (&l.ty, &r.ty) else {
         return l.ty.clone().or_else(|| r.ty.clone());
     };
@@ -151,12 +140,16 @@ fn arithmetic(l: &Info, r: &Info) -> Option<Type> {
     } else {
         a
     };
-    let small = |t: &Info| t.weak || t.ty == Some(Type::U8);
-    if *picked == Type::U8 && small(l) && small(r) {
-        Some(Type::I64)
-    } else {
-        Some(picked.clone())
+    if *picked == Type::U8 && l.weak != r.weak {
+        let literal = if l.weak { lhs } else { rhs };
+        if !matches!(
+            word_hir::const_eval::literal_integer(literal),
+            Some(0..=255)
+        ) {
+            return Some(Type::I64);
+        }
     }
+    Some(picked.clone())
 }
 
 fn bare_param(template: Option<&Type>) -> Option<Type> {
@@ -227,12 +220,12 @@ impl Family {
                 let ty = if link.op == BinOp::Shr {
                     left.ty
                 } else {
-                    legacy_let(left.ty)
+                    promote_byte_operand(left.ty)
                 };
                 (ty, bare_param(left.template.as_ref()), weak)
             }
             Self::Arithmetic => (
-                arithmetic(&left, &right),
+                arithmetic(&left, &right, link.lhs, link.rhs),
                 joined_template(&left, &right),
                 weak,
             ),
@@ -248,6 +241,7 @@ impl Family {
 
 struct Link<'a> {
     op: BinOp,
+    lhs: &'a Expr,
     rhs: &'a Expr,
     span: Span,
     hint: Option<Type>,
@@ -536,7 +530,7 @@ impl Mono<'_> {
                     ty: if not {
                         Some(Type::Bool)
                     } else {
-                        legacy_let(t.ty)
+                        promote_byte_operand(t.ty)
                     },
                     template,
                     weak: !not && t.weak,
@@ -821,6 +815,7 @@ impl Mono<'_> {
             hint = Family::of(*op).hint(hint.as_ref());
             links.push(Link {
                 op: *op,
+                lhs: left,
                 rhs: right,
                 span: base.span,
                 hint: hint.clone(),
@@ -1495,7 +1490,9 @@ impl Mono<'_> {
         let (ty, template) = match operands.as_slice() {
             [_] if callee == "bits_i64_to_u64" => (Some(Type::U64), None),
             [_] if callee == "bits_u64_to_i64" => (Some(Type::I64), None),
-            [l, r] if joins_operands(callee) => (arithmetic(l, r), joined_template(l, r)),
+            [l, r] if joins_operands(callee) => {
+                (arithmetic(l, r, &args[0], &args[1]), joined_template(l, r))
+            }
             _ => (None, None),
         };
         Ok(strong(
@@ -1802,12 +1799,11 @@ impl Mono<'_> {
             ));
         }
         if *written == Type::Infer {
-            let var = value.widened();
-            let emitted = match &var.ty {
+            let emitted = match &value.ty {
                 Some(t) if is_concrete_emittable(t) && contains_non_default_numeric(t) => t.clone(),
                 _ => Type::Infer,
             };
-            return Ok((emitted, var));
+            return Ok((emitted, value));
         }
         let want_name = match written {
             Type::Struct(n) | Type::Enum(n) => Some(n.as_str()),

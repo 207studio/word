@@ -335,7 +335,7 @@ fn rejects_goal(src: &str, goal: &str) {
 
 #[test]
 fn symbolic_arrays_are_independent_of_length() {
-    for n in [1, 4, 7, 8, 9, 12, 16, 24, 64, 65, 128, 256, 1048576] {
+    for n in [1, 4, 7, 8, 9, 12, 16, 24, 64, 65, 128, 256, 917_504] {
         let swap = format!(
             "fn f(inout a:[i64;{n}], i:i64, j:i64)
             req 0 <= i && i < {n} && 0 <= j && j < {n}

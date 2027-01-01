@@ -360,7 +360,7 @@ impl Builder<'_, '_> {
             let diverging = bodies.iter().all(|b| tail_of(b).is_none_or(diverges));
             let found = branch_type(&bodies, diverging.then_some(&HirTy::I64));
             unify_tails(arms.iter_mut().map(|a| &mut a.body), &found);
-            typeck::binding_type(&found)
+            found
         });
         self.locals.bind(local, ty.clone());
         let refinement = parts

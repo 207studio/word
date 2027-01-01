@@ -5,7 +5,7 @@ use word_hir::{
 };
 
 const STACK_WARN_BYTES: u64 = 64 * 1024;
-const STACK_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const STACK_LIMIT_BYTES: u64 = 7 * 1024 * 1024;
 
 pub trait UnitScheduler {
     fn map<T: Send>(&self, weights: &[usize], run: impl Fn(usize) -> T + Sync) -> Vec<T>;
@@ -248,6 +248,44 @@ impl Frozen<'_> {
         bytes
     }
 
+    fn recursion_frames(&self, f: &FnDecl) -> Option<u64> {
+        use crate::closures::lengths::entry_bounds;
+        let measure = f.decreases.as_ref()?;
+        if f.requires.is_empty() && f.params.iter().all(|p| p.refinement.is_none()) {
+            return None;
+        }
+        let mut signature = f.clone();
+        let cx = UnitCx::new(self);
+        let mut pending: Vec<_> = signature.requires.iter_mut().collect();
+        while let Some(expr) = pending.pop() {
+            if let ExprKind::Var(name) = &expr.kind {
+                if !f.params.iter().any(|p| p.name == *name) {
+                    if let Some(ConstVal::Int(n)) = cx.const_value(&f.crate_name, name) {
+                        expr.kind = ExprKind::SpecInt(BoundLit(n));
+                    }
+                }
+                continue;
+            }
+            match &mut expr.kind {
+                ExprKind::BinOp(_, left, right) => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+                ExprKind::UnOp(_, inner) => pending.push(inner),
+                _ => {}
+            }
+        }
+        let (_, upper) = entry_bounds(self.program, &signature, measure)?;
+        signature.requires.clear();
+        for param in &mut signature.params {
+            param.refinement = None;
+        }
+        if entry_bounds(self.program, &signature, measure).is_some_and(|(_, hi)| upper >= hi) {
+            return None;
+        }
+        Some(u64::try_from(upper).ok()?.saturating_add(1))
+    }
+
     fn stack_bounds(&self) -> Vec<u64> {
         let graph = &self.call_graph;
         let hir = &self.view.program;
@@ -258,7 +296,12 @@ impl Frozen<'_> {
             let Some(&id) = graph.fn_scc_id.get(&key) else {
                 return;
             };
-            frames[id] = frames[id].saturating_add(bytes);
+            let depth = if graph.edges[&key].contains(&key) {
+                self.recursion_frames(f).unwrap_or(1)
+            } else {
+                1
+            };
+            frames[id] = frames[id].saturating_add(bytes.saturating_mul(depth));
             for target in &graph.edges[&key] {
                 if let Some(&child) = graph.fn_scc_id.get(target) {
                     if child != id {
@@ -635,6 +678,10 @@ impl Verifier<'_> {
                         }
                         if inline_if {
                             "rewrite the inline `if` as boolean implications `(cond ==> a) && (!cond ==> b)` or mark helper as `ghost fn`"
+                        } else if error.message.starts_with("proof depends on impure function ")
+                            || error.message == "proof calls require a statically known pure function"
+                        {
+                            "bind the result before asserting: `let r = f(...); assert(...)`, or mark pure helper as `ghost fn`"
                         } else {
                             "use a pure non-recursive single-return function or mark helper as `ghost fn`"
                         }
@@ -689,6 +736,11 @@ impl Verifier<'_> {
         let mut declarations = (reusable
             && (!frozen.program.ifaces.is_empty()
                 || !frozen.program.iface_impls.is_empty()
+                || frozen
+                    .program
+                    .structs
+                    .iter()
+                    .any(|s| !s.invariants.is_empty())
                 || !frozen.program.extern_fns.is_empty()))
         .then(|| cache.store(frozen, &frozen.options, modular, 1))
         .flatten()
@@ -698,7 +750,14 @@ impl Verifier<'_> {
         });
         let mut cx = UnitCx::new(&self.frozen);
         cx.diagnostics = self.preparation_diags.clone();
-        cx.emit_item_diags(filter);
+        let hit = declarations.as_ref().is_some_and(|(store, key, context)| {
+            store
+                .get(key, context.as_bytes())
+                .is_some_and(|entry| entry.payload == b"checked-items")
+        });
+        if !hit || !frozen.item_diags.is_empty() || !frozen.pal_violations.is_empty() {
+            cx.emit_item_diags(filter);
+        }
         let units = if cx.diagnostics.iter().any(|d| {
             matches!(
                 d.code,
@@ -707,11 +766,6 @@ impl Verifier<'_> {
         }) {
             Vec::new()
         } else {
-            let hit = declarations.as_ref().is_some_and(|(store, key, context)| {
-                store
-                    .get(key, context.as_bytes())
-                    .is_some_and(|entry| entry.payload == b"checked")
-            });
             if modular {
                 cx.check_callback_effects(filter);
             }
@@ -725,7 +779,7 @@ impl Verifier<'_> {
                     && cx.fresh_queries.get() > 0
                 {
                     if let Some((store, key, context)) = &mut declarations {
-                        store.put(key, context.as_bytes(), [0; 3], b"checked");
+                        store.put(key, context.as_bytes(), [0; 3], b"checked-items");
                         store.commit();
                     }
                 }
@@ -741,7 +795,7 @@ impl Verifier<'_> {
                 };
                 let bytes = bounds[id];
                 let (code, limit) = if bytes > STACK_LIMIT_BYTES {
-                    ("E_STACK_FRAME_LIMIT", "portable 8 MiB stack limit")
+                    ("E_STACK_FRAME_LIMIT", "portable 7 MiB stack limit")
                 } else if bytes > STACK_WARN_BYTES {
                     ("W_STACK_BOUND", "64 KiB stack warning threshold")
                 } else {
@@ -886,4 +940,28 @@ fn frozen_is_sync_and_outcomes_are_send() {
     fn assert_send<T: Send>() {}
     assert_sync::<Frozen<'_>>();
     assert_send::<Outcome>();
+}
+
+#[test]
+fn stack_limit_reserves_headroom_and_counts_recursive_frames() {
+    use crate::tests_wave314::{error, passes};
+    passes("fn f(){let a=[0;917504];}");
+    for n in [917505, 1046000] {
+        let d = error(&format!("fn f(){{let a=[0;{n}];}}"), "E_STACK_FRAME_LIMIT");
+        assert!(d.message.contains("7 MiB"));
+    }
+    let src = "fn f(n:i64)->i64 req 0<=n && n<=200 dec n {
+        let a=[0;10240]; if n==0 {ret a[0];} ret f(n-1);
+    }";
+    for example in [
+        src.to_owned(),
+        src.replace("n<=200", "201>n"),
+        format!("const K:i64=200; {}", src.replace("n<=200", "n<=K")),
+    ] {
+        let d = error(&example, "E_STACK_FRAME_LIMIT");
+        assert!(d.message.contains(&format!("~{} bytes", 201 * (81920 + 8))));
+    }
+    passes(&src.replace("n<=200", "n<=88"));
+    error(&src.replace("n<=200", "n<=89"), "E_STACK_FRAME_LIMIT");
+    passes(&src.replace(" && n<=200", ""));
 }

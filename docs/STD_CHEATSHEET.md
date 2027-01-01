@@ -3,7 +3,7 @@
 See [docs/STD_API.md](STD_API.md) for the generated catalog of all 428 public functions across 11 std crates.
 Pass `--std=std/word-std` from the repository root or set `WORD_STD` to the std workspace. Both `parallel-check` and `parallel-merge` accept these options. `W_TARGET_SEED_MISS` means `--target` differs from the seeded stdlib target. A stale stdlib seed adds `W_STD_SEED_MISMATCH` to agent JSON `"warnings"`. Both seed warnings remain advisory under `--deny-warnings`. See [AGENT_SPEC.md](AGENT_SPEC.md) for commands.
 - `ws audit` checks capabilities, PAL and the trust surface (`proofs_checked: false`). Use `ws verify --spec-lock` or `ws audit --verify` as the proof gate.
-- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. With that baseline, `ws verify --lock-tests` also protects `fn test_*` bodies. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
+- `wordc ws verify <dir> --spec-lock=<base_dir>` protects baseline contracts. With that baseline, `ws verify --lock-tests` also protects `fn test_*` bodies and their transitive private helpers. `--spec-lock` requires equivalent struct `inv` predicates. Use `--allow-safe-effects` for `mem` and `io` additions only or `--allow-contract-weakening` to permit weakening.
 - `wordc ws parallel-merge base/ a/ b/ -o out/` rejects weakening by default with `E_SPEC_WEAKENED` before writing. Only `--allow-contract-weakening` overrides this check. The merge preserves non-source assets such as native libraries and rejects conflicting edits to the same asset.
   Use `--format=agent` to inspect `contract_weakenings` and `contract_strengthenings`, `--target=<t>` to override the host target and `--std=DIR` to select the std workspace.
 
@@ -31,7 +31,7 @@ In `main.word`, write `use std_core::*;` and `use std_collections::*;`. Add othe
 `wordc ws build` produces a runnable host binary for `kind = "bin"` on macOS ARM64 and Linux x64, even without `[link]`. Use `--linker=none` for a macOS object. Both `ws build` and `ws run` use libraries from `[link]` by default.
 
 ## Imports and signatures
-Nonlinear struct invariants can use `inv data.len == rows * cols`. Without `raw_mem`, leaking a `mem.alloc` on any return path triggers `E_MEMORY_LEAK`.
+Nonlinear struct invariants can use `inv data.len == rows * cols`. Nonlinear loop invariants remain available after normal `for` exit. Without `raw_mem`, leaking a `mem.alloc` on any return path triggers `E_MEMORY_LEAK`.
 Use the imports you need. Signatures below omit contracts and visibility. Declare the listed effects in the caller. Pass arguments directly. `view` borrows, `inout` mutates exclusively and `own` consumes. Scalar-only structs are implicitly Copy. Structs with `String`, `Vec` or a `drop` implementation move on `own`.
 
 `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`. The pure `slice.from_array` returns a `Slice<T>` over `[T; N]`. Require `off >= 0`, `len >= 0` and `off + len <= N`.
@@ -81,7 +81,7 @@ For `String::as_slice()`, keep the owner alive while using the slice.
 Compare two `Slice<u8>` values with `std_core::bytes_eq(a, b)`. For a `String`, use `s.eq_bytes("dep")` or `s.eq_bytes(other.as_slice())` with `eff { mem }`.
 With `eff { io }`, `io.print("name> ")` writes without a newline and `let n: i64 = io.read(buf);` reads stdin into a writable `Slice<u8>`. Use the returned byte count, which can be shorter than the buffer. Zero indicates EOF for a nonempty buffer.
 
-In `eff { mem, io }`, `io.println(s)` accepts a `String` directly, as well as a `Slice<u8>` or scalar.
+In `eff { mem, io }`, `io.print(x)`, `io.println(x)` and `f"{x}"` accept scalars, `String`, `Slice<u8>` and `Option` or `Result` with printable payloads. Output preserves the tag, e.g. `Some(7)`, `None`, `Ok(hi)` or `Err(1)`.
 
 ### Common calls by module
 
@@ -155,7 +155,7 @@ fn main() -> i64 {
 
 **Ghost predicate and test discovery**
 
-Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test --no-cache demo.word` for top-level, non-generic `fn test_*()` cases without cached proofs. `--no-user-cache` keeps the seeded stdlib while bypassing the user cache. Static stack frames over 64 KiB trigger `W_STACK_BOUND` and those over 8 MiB fail with `E_STACK_FRAME_LIMIT`. Empty `.word` files emit `W_EMPTY_INPUT`, rejected by `--deny-warnings`.
+Contracts unfold pure single-return helpers, including `ghost fn` with `ret if` or `ret match`. Recursive `ghost fn` calls are never unfolded in contracts. Run `wordc test --no-cache demo.word` for top-level, non-generic `fn test_*()` cases without cached proofs. `--no-user-cache` keeps the seeded stdlib while bypassing the user cache. Static stack frames over 64 KiB trigger `W_STACK_BOUND` and those over 7 MiB fail with `E_STACK_FRAME_LIMIT`. Empty `.word` files emit `W_EMPTY_INPUT`, rejected by `--deny-warnings`.
 A normal unit return or `i64` zero passes. Implication `a ==> b` works in contracts (desugared to `!a || b`).
 
 ```word

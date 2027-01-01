@@ -756,6 +756,21 @@ impl<'a> UnitCx<'_, 'a> {
         site: Option<crate::hir_view::CheckAt>,
         binding: Option<WitnessBinding<'_>>,
     ) -> bool {
+        let scoped = match (obligation.code, binding) {
+            ("E_ASSERT_FAIL", Some(WitnessBinding::Predicate(e)))
+            | ("E_POSTCOND_FAIL", Some(WitnessBinding::Postcondition(e, _))) => {
+                if self
+                    .check_float_samples(f, target, goal, &obligation, e)
+                    .is_some()
+                {
+                    return false;
+                }
+                let implication = matches!(&e.kind, ExprKind::BinOp(BinOp::Or, left, _)
+                    if matches!(left.kind, ExprKind::UnOp(UnOp::Not, _)));
+                self.nonlinear_scope(target, goal, implication)
+            }
+            _ => None,
+        };
         let Obligation {
             code,
             msg,
@@ -763,15 +778,6 @@ impl<'a> UnitCx<'_, 'a> {
             span,
             hint,
         } = obligation;
-        let scoped = match (code, binding) {
-            ("E_ASSERT_FAIL", Some(WitnessBinding::Predicate(e)))
-            | ("E_POSTCOND_FAIL", Some(WitnessBinding::Postcondition(e, _))) => {
-                let implication = matches!(&e.kind, ExprKind::BinOp(BinOp::Or, left, _)
-                    if matches!(left.kind, ExprKind::UnOp(UnOp::Not, _)));
-                self.nonlinear_scope(target, goal, implication)
-            }
-            _ => None,
-        };
         let st = scoped.as_ref().unwrap_or(target);
         let projection = binding;
         let binding = match binding {

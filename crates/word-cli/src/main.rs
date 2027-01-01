@@ -1121,6 +1121,16 @@ fn check_single<T>(
         Err(single::Failure::Load(mut e)) => {
             if let LoadError::Pkg(err) = &mut e {
                 err.file.get_or_insert_with(|| file.to_owned());
+                if err.code == word_pkg::PkgErrorCode::TypeMismatch
+                    && err.message.starts_with("cannot format ")
+                {
+                    let mut issue = json::Issue::package(err);
+                    if let Some((_, hint)) = err.message.split_once("; ") {
+                        issue.fix_hint = Some(hint);
+                    }
+                    issue.emit(format_agent);
+                    process::exit(1);
+                }
             }
             merge::handle_load_error(e, format_agent)
         }

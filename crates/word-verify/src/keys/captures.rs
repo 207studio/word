@@ -36,6 +36,15 @@ fn capture_slots(f: &HirFn, count: usize) -> Option<Range<usize>> {
     Some(slots)
 }
 
+pub(super) fn comparator_operands(callback: &HirFn) -> Option<Range<usize>> {
+    let count = callback.params.len().checked_sub(2)?;
+    let captures = capture_slots(callback, count)?;
+    callback.params[captures]
+        .iter()
+        .all(|p| p.ownership == Ownership::Copy && p.ty.is_scalar())
+        .then_some(count..callback.params.len())
+}
+
 impl Frozen<'_> {
     pub(super) fn projected_borrows(
         &self,

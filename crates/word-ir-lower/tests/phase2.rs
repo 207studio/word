@@ -507,7 +507,7 @@ fn wrapping_ops_renormalise_narrow_types() {
 }
 
 #[test]
-fn mixed_widths_widen_and_legacy_u8_stays_i64() {
+fn mixed_widths_widen_and_bytes_can_be_explicitly_widened() {
     let r = ret(r#"
         fn main() -> i64 {
             let a: u8 = 200;
@@ -515,7 +515,7 @@ fn mixed_widths_widen_and_legacy_u8_stays_i64() {
             let c: u16 = 1000;
             let d: i32 = -5;
             let e: i16 = 3;
-            let sum = a + b;
+            let sum = (a as i64) + b;
             let wide = c + a;
             let s = d + e;
             ret sum * 1000000 + (wide as i64) * 100 + (s as i64);
@@ -1091,8 +1091,8 @@ fn float_text_is_shared_by_print_and_byte_lookup() {
 }
 
 #[test]
-fn tuple_unpack_obeys_normal_local_widening() {
-    assert_eq!(main_i64("let t: (u8, i32, f32) = (250, 7, 1.5); let (x,y,z) = t; x = x + 10; ret x + (y as i64) + (z as i64);"), 268);
+fn tuple_unpack_preserves_byte_width() {
+    assert_eq!(main_i64("let t: (u8, i32, f32) = (250, 7, 1.5); let (x,y,z) = t; x = x +% 10; ret x + (y as i64) + (z as i64);"), 12);
 }
 
 #[test]

@@ -119,7 +119,7 @@ fn unsupported_format_capture_is_rejected() {
     let source = r#"use std_collections::*;
 struct Boxed { n: i64 }
 fn bad(x: Boxed) -> String eff { mem } { ret f"{x}"; }"#;
-    let errors = check(source, "verify", 2).1;
+    let errors = check(source, "verify", 1).1;
     assert!(
         errors.contains("cannot format") && errors.contains("Boxed"),
         "{errors}"

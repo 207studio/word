@@ -32,6 +32,23 @@ fn body_has_early_exit(stmts: &[Stmt]) -> bool {
     })
 }
 
+fn product_invariant(inv: &Expr) -> bool {
+    let mut pending = vec![inv];
+    let mut product = false;
+    while let Some(e) = pending.pop() {
+        match &e.kind {
+            ExprKind::BinOp(op, a, b) => {
+                product |= *op == BinOp::Mul;
+                pending.extend([a.as_ref(), b.as_ref()]);
+            }
+            ExprKind::UnOp(_, x) | ExprKind::FieldAccess(x, _) => pending.push(x),
+            ExprKind::Int(_) | ExprKind::Var(_) | ExprKind::Bool(_) => {}
+            _ => return false,
+        }
+    }
+    product
+}
+
 fn counted_bounds(cond: &Expr) -> Option<(&Expr, &Expr)> {
     match &cond.kind {
         ExprKind::BinOp(BinOp::Lt, lhs, rhs) => Some((lhs, rhs)),
@@ -362,11 +379,19 @@ impl<'a> UnitCx<'_, 'a> {
     }
 
     pub(crate) fn replay_invariant(
-        &self,
+        &mut self,
         f: &FnDecl,
         st: &VerifyState,
         span: &Span,
     ) -> Option<word_ast::EditCandidate> {
+        if self.confirm_cast_postcondition(f, st, span).is_some() {
+            return None;
+        }
+        if let Some(d) = self.diagnostics.last_mut() {
+            if !st.loop_entries.is_empty() {
+                d.record_loop_products(st);
+            }
+        }
         let map = self.sourcemap.as_ref()?;
         if self.discovery.in_trial()
             || self.unmodeled_assumption
@@ -442,7 +467,11 @@ impl<'a> UnitCx<'_, 'a> {
             return None;
         };
         let StmtKind::While {
-            test_prefix, cond, ..
+            test_prefix,
+            cond,
+            invariants,
+            body,
+            ..
         } = &loop_stmt.kind
         else {
             return None;
@@ -458,15 +487,58 @@ impl<'a> UnitCx<'_, 'a> {
         {
             return None;
         }
-        let entered = Formula::lt(
-            LinExpr::var(st.current_ssa(lo)),
-            LinExpr::var(st.current_ssa(hi)),
-        );
+        let nonlinear = invariants.iter().skip(2).any(product_invariant);
+        let start = LinExpr::var(st.current_ssa(lo));
+        let end = LinExpr::var(st.current_ssa(hi));
+        let entered = Formula::lt(start.clone(), end.clone());
         if self.prove_internal(&st.path_conds, &entered).is_err() {
-            return Some(self.if_stmt(f, stmt, st, fn_ret_ty, true));
+            let ordered = Formula::le(start.clone(), end.clone());
+            if !nonlinear || self.prove_internal(&st.path_conds, &ordered).is_err() {
+                return Some(self.if_stmt(f, stmt, st, fn_ret_ty, true));
+            }
+            let mut entry = st.isolated();
+            entry.var_types.insert(name.clone(), Type::I64);
+            entry.bind_ssa(name.clone(), st.current_ssa(lo));
+            for inv in &invariants[2..] {
+                if self
+                    .contract_formula(inv, &mut entry, &HashMap::new())
+                    .is_none_or(|goal| self.prove_internal(&entry.path_conds, &goal).is_err())
+                {
+                    return Some(self.if_stmt(f, stmt, st, fn_ret_ty, true));
+                }
+            }
         }
         let roots = st.var_types.keys().cloned().collect();
         let returns = self.verify_block(f, then_body, st, fn_ret_ty, &self.facts.path.child(0));
+        if nonlinear && !returns && !stmts_contain_break(body) {
+            let exit = Formula::eq(LinExpr::var(st.current_ssa(name)), end.clone());
+            if self.prove_internal(&st.path_conds, &exit).is_ok() {
+                st.path_conds.push(exit);
+                let bound = st
+                    .terms
+                    .borrow()
+                    .alias_of(&st.current_ssa(hi))
+                    .unwrap_or(end.clone());
+                let bound = if self
+                    .prove_internal(&st.path_conds, &Formula::eq(bound.clone(), end.clone()))
+                    .is_ok()
+                {
+                    bound
+                } else {
+                    end
+                };
+                let subst = HashMap::from([(name.clone(), bound)]);
+                for inv in invariants
+                    .iter()
+                    .skip(2)
+                    .filter(|inv| product_invariant(inv))
+                {
+                    if let Some(fact) = self.contract_formula(inv, st, &subst) {
+                        st.path_conds.push(fact);
+                    }
+                }
+            }
+        }
         st.drop_scoped_locals(&roots);
         Some(returns)
     }

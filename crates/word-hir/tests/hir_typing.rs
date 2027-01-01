@@ -135,7 +135,7 @@ fn literals_take_the_expected_numeric_type() {
 }
 
 #[test]
-fn operators_widen_bytes_and_adapt_literal_operands() {
+fn operators_preserve_byte_width_and_adapt_literal_operands() {
     let hir = typed(
         r#"
         fn f(b: u8, w: u32, n: i64, x: f32) {
@@ -162,7 +162,7 @@ fn operators_widen_bytes_and_adapt_literal_operands() {
     assert_eq!(
         got,
         [
-            HirTy::I64,
+            HirTy::U8,
             HirTy::I64,
             HirTy::U32,
             HirTy::U32,
@@ -170,10 +170,10 @@ fn operators_widen_bytes_and_adapt_literal_operands() {
             HirTy::Bool,
             HirTy::Bool,
             HirTy::I64,
-            HirTy::I64,
+            HirTy::U8,
             HirTy::U64,
             HirTy::F32,
-            HirTy::I64,
+            HirTy::U8,
         ]
     );
     let stmts = body(&hir, "f");
@@ -226,7 +226,7 @@ fn names_resolve_with_block_scopes_shadowing_consts_and_ret() {
     assert_eq!(value(&then_body[0]).ty, slice(HirTy::U8));
     assert_eq!(value(&then_body[1]).ty, slice(HirTy::U8));
     assert_eq!(res(value(&f.body[2])), HirVarRef::Local(f.locals[1].id));
-    assert_eq!(value(&f.body[3]).ty, HirTy::I64);
+    assert_eq!(value(&f.body[3]).ty, HirTy::U8);
     assert_eq!(res(value(&f.body[4])), HirVarRef::Local(f.locals[5].id));
     let HirExprKind::BinOp(_, ret, old) = &f.ensures[0].kind else {
         panic!()
@@ -255,7 +255,7 @@ fn arrays_index_store_and_repeat_by_constant() {
     );
     assert_eq!(local_ty(&hir, "f", "a"), array(HirTy::U8, 4));
     assert_eq!(local_ty(&hir, "f", "b"), array(HirTy::I64, 3));
-    assert_eq!(local_ty(&hir, "f", "e"), HirTy::I64);
+    assert_eq!(local_ty(&hir, "f", "e"), HirTy::U8);
     assert_eq!(local_ty(&hir, "f", "c"), array(HirTy::U32, 2));
     assert_eq!(local_ty(&hir, "f", "one"), HirTy::U32);
     let stmts = body(&hir, "f");
@@ -399,9 +399,9 @@ fn enum_payloads_bind_per_arm_and_let_match_takes_the_typed_tail() {
     let hir = typed(EVENTS);
     let event = HirTy::Enum(def(&hir, DefKind::Enum, "Event"), Vec::new());
     assert_eq!(local_ty(&hir, "f", "total"), HirTy::U32);
-    assert_eq!(local_ty(&hir, "f", "guess"), HirTy::I64);
-    assert_eq!(local_ty(&hir, "f", "w"), HirTy::I64);
-    assert_eq!(local_ty(&hir, "f", "inner"), HirTy::I64);
+    assert_eq!(local_ty(&hir, "f", "guess"), HirTy::U8);
+    assert_eq!(local_ty(&hir, "f", "w"), HirTy::U8);
+    assert_eq!(local_ty(&hir, "f", "inner"), HirTy::U8);
     assert_eq!(local_ty(&hir, "f", "made"), event);
     let stmts = body(&hir, "f");
     let HirStmtKind::LetMatch {
@@ -570,7 +570,7 @@ fn builtins_have_their_table_types() {
         got,
         [
             HirTy::U32,
-            HirTy::I64,
+            HirTy::U8,
             slice(HirTy::U8),
             slice(HirTy::U32),
             HirTy::U32,

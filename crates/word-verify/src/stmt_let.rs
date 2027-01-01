@@ -31,13 +31,6 @@ struct LetMatchJoin<'a> {
     narrowed: bool,
 }
 
-fn widened(found: Option<&Type>) -> Type {
-    match found {
-        Some(Type::U8) | None => Type::I64,
-        Some(other) => other.clone(),
-    }
-}
-
 impl<'a> UnitCx<'_, 'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn bind_let_value(
@@ -83,9 +76,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
 
         let eff_ty = match resolved_ty {
+            Type::Infer if val_info.ty == Some(Type::U8) => Type::U8,
             Type::Infer => self
                 .backend_type(&f.crate_name, val_info.ty.as_ref(), typed)
-                .unwrap_or_else(|| widened(val_info.ty.as_ref())),
+                .or_else(|| val_info.ty.clone())
+                .unwrap_or(Type::I64),
             _ => resolved_ty.clone(),
         };
 
