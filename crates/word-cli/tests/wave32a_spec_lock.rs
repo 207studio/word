@@ -234,5 +234,6 @@ fn refactoring_strengthening_and_normalized_declarations_are_clean() {
     check(counted, &counted.replace("0 {", "0 inv i >= 0 dec i {"), 0);
     check("fn f() eff { io } {}", "fn f() {}", 0);
     let digit = "struct Digit { n:i64 } inv n >= 0";
-    check(digit, &digit.replace(">= 0", "> 0"), 0);
+    check(digit, &digit.replace("n >= 0", "0 <= n"), 0);
+    check(digit, &digit.replace(">= 0", "> 0"), 1);
 }
