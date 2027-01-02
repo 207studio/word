@@ -17,6 +17,58 @@ pub(crate) struct CallCx<'a> {
     pub(crate) target: &'a Callee,
 }
 
+fn append_arguments<'a>(
+    path: &[u32],
+    cx: &'a CallCx<'_>,
+    sig: &'a FnDecl,
+    st: &VerifyState,
+) -> Option<(crate::state::AppendInput<'a>, &'a Type)> {
+    let ([at], [base, item], [receiver, value]) = (path, cx.args, sig.params.as_slice()) else {
+        return None;
+    };
+    let ExprKind::Var(root) = &base.kind else {
+        return None;
+    };
+    if receiver.ownership != Ownership::Inout
+        || value.ownership != Ownership::Own
+        || sig.ret_ty != Type::Unit
+        || !matches!(cx.target, Callee::Direct(_))
+    {
+        return None;
+    }
+    let stmt = cx.f.body.get(*at as usize)?;
+    let prior = cx.f.body.get(at.checked_sub(1)? as usize)?;
+    let name = word_verify_borrow::temporary_input(prior, item)?;
+    if !matches!(&stmt.kind, StmtKind::Expr(e) if e.span==cx.expr.span) || root == name {
+        return None;
+    }
+    if st.linear_state.contains_key(name) {
+        return None;
+    }
+    Some((
+        st.append_input(*at, root, name, format_temporary(prior)),
+        &value.ty,
+    ))
+}
+
+fn format_temporary(stmt: &Stmt) -> Option<(&str, &str)> {
+    let StmtKind::LetMatch { arms, .. } = &stmt.kind else {
+        return None;
+    };
+    let body = &arms.first()?.body;
+    let StmtKind::Let { name, value, .. } = &body.first()?.kind else {
+        return None;
+    };
+    let ExprKind::Call { callee, .. } = &value.kind else {
+        return None;
+    };
+    let StmtKind::Expr(result) = &body.last()?.kind else {
+        return None;
+    };
+    (name.starts_with("__format_") && matches!(&result.kind, ExprKind::Var(v) if v == name))
+        .then_some((name, callee))
+}
+
 impl<'a> UnitCx<'_, 'a> {
     #[inline(never)]
     pub(crate) fn verify_call(
@@ -101,9 +153,16 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let start = st.path_conds.len();
         let sequences = st.sequences.len();
+        let append = signature
+            .as_ref()
+            .filter(|_| outer.is_none())
+            .and_then(|sig| append_arguments(self.facts.path.ordinals(), &cx, sig, st));
         let result = self.judge_call(&cx, st);
         if st.sequences.len() > sequences {
             st.pin_sequence_extents(start);
+            if let Some((input, _)) = append.filter(|(_, ty)| self.drop_info.needs_drop(ty)) {
+                st.compact_append(input);
+            }
         }
         if let Some(mut facts) = outer {
             facts.extend(st.path_conds.iter().skip(start).cloned());
@@ -284,5 +343,168 @@ impl<'a> UnitCx<'_, 'a> {
         let r = st.fresh("str");
         st.assume_i64_range(&r);
         ExprInfo::with_lin(LinExpr::var(r), Type::I64)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests_m2_straight_line {
+    use std::time::Instant;
+    use word_ast::{ExprKind, StmtKind};
+
+    fn check(n: usize, tail: &str) -> Vec<crate::Diagnostic> {
+        let pushes: String = (0..n).map(|i| format!("v.push(f\"item{i}\");\n")).collect();
+        let src = format!("fn straight() -> i64 eff {{ mem }} {{ let v: Vec<String> = vec_new();\n{pushes}{tail} }}");
+        check_source(n, &src)
+    }
+
+    pub(crate) fn check_source(n: usize, src: &str) -> Vec<crate::Diagnostic> {
+        let start = Instant::now();
+        let mut program = crate::tests_p3::workspace(&[
+            (
+                "std-core",
+                include_str!("../../../std/word-std/crates/std-core/src/lib.word"),
+            ),
+            (
+                "storage",
+                include_str!("../../../std/word-std/crates/std-alloc/src/lib.word"),
+            ),
+            (
+                "std-collections",
+                include_str!("../../../std/word-std/crates/std-collections/src/lib.word"),
+            ),
+            ("client", src),
+        ]);
+        for stmt in &mut program.functions.last_mut().unwrap().body {
+            let StmtKind::Expr(e) = &mut stmt.kind else {
+                continue;
+            };
+            let ExprKind::MethodCall { args, .. } = &mut e.kind else {
+                continue;
+            };
+            for arg in args {
+                let ExprKind::MatchExpr { arms, .. } = &mut arg.kind else {
+                    continue;
+                };
+                let StmtKind::Let { value, .. } = &mut arms[0].body[0].kind else {
+                    continue;
+                };
+                let ExprKind::Call { callee, .. } = &mut value.kind else {
+                    continue;
+                };
+                assert_eq!(callee, "std_collections::string_new");
+                *callee = "string_new".into();
+            }
+        }
+        let mut policy = crate::CrateCapPolicy::unrestricted();
+        policy
+            .sealed
+            .insert("storage".into(), ["raw_mem".into()].into());
+        policy
+            .model_sources
+            .insert("std-collections".into(), ["storage".into()].into());
+        let p = word_mono::elaborate_program_with(&program, |resolved| {
+            crate::checked_closure_plan_with_policy(resolved, &policy)
+        })
+        .unwrap();
+        let mono = Instant::now();
+        let hir = word_hir::build_hir(&p);
+        let built = Instant::now();
+        let mut v = crate::Verifier::new_with_hir(&p, &hir, "linux-x64").with_cap_policy(policy);
+        let init = Instant::now();
+        v.prepare();
+        let prep = Instant::now();
+        let mut d = v.preparation_diags.clone();
+        let i = p
+            .functions
+            .iter()
+            .position(|f| f.name == "straight")
+            .unwrap();
+        let mut cx = crate::UnitCx::new(&v.frozen);
+        let counts = cx.verify_fn(crate::unit::UnitId::Function(i));
+        d.extend(cx.diagnostics);
+        let end = Instant::now();
+        let ms = |a: Instant, b: Instant| (b - a).as_secs_f64() * 1000.;
+        eprintln!(
+            "n={n} parse_mono={:.3}ms hir={:.3}ms init={:.3}ms prepare={:.3}ms verify={:.3}ms total={:.3}ms checks={counts:?} errors={}",
+            ms(start, mono),
+            ms(mono, built),
+            ms(built, init),
+            ms(init, prep),
+            ms(prep, end),
+            ms(start, end),
+            d.len()
+        );
+        d
+    }
+
+    #[test]
+    fn adjacent_pushes_preserve_interpolation_mutations() {
+        let src = r#"fn bump(inout y:i64) -> i64 req y < 100 ens y == old(y) + 1 {
+            y = y + 1;
+            ret y;
+        }
+        fn straight() -> i64 ens ret == 2 eff { mem } {
+            let v: Vec<String> = vec_new();
+            let y: i64 = 0;
+            v.push(f"a{bump(y)}");
+            v.push(f"b{bump(y)}");
+            assert(y == 2);
+            ret y;
+        }"#;
+        let good = check_source(2, src);
+        assert!(good.is_empty(), "{good:?}");
+        let bad = check_source(2, &src.replace("assert(y == 2)", "assert(y == 3)"));
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].code, "E_ASSERT_FAIL", "{bad:?}");
+    }
+
+    #[test]
+    fn repeated_pushes_preserve_read_only_interpolation() {
+        let pushes = "v.push(f\"item{i}\");\n".repeat(300);
+        let src = format!(
+            "fn straight(i:i64) -> i64 ens ret == 300 eff {{ mem }} {{
+                let v: Vec<String> = vec_new();
+                {pushes}
+                ret v.len();
+            }}"
+        );
+        let good = check_source(300, &src);
+        assert!(good.is_empty(), "{good:?}");
+    }
+
+    #[test]
+    fn pushed_string_bounds() {
+        for n in [100, 200, 300] {
+            let good = check(
+                n,
+                &format!(
+                    "let last = v.at({}); let _n = last.len(); ret v.len() - {n};",
+                    n - 1
+                ),
+            );
+            assert!(good.is_empty(), "{good:?}");
+        }
+        let bad = check(300, "let s = v.at(300); ret 0;");
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert_eq!(bad[0].code, "E_PRECOND_FAIL", "{bad:?}");
+        let model = bad[0].counterexample.as_ref().unwrap();
+        assert_eq!((model["i"], model["v.len"]), (300, 300));
+    }
+
+    #[test]
+    fn pushed_string_ownership() {
+        for (tail, code) in [
+            (
+                "let t = string_new(); v.push(t); ret t.len();",
+                "E_USE_AFTER_MOVE",
+            ),
+            (
+                "let s = v.at(1); v.push(string_new()); ret s.len();",
+                "E_ALIAS_CONFLICT",
+            ),
+        ] {
+            let d = check(4, tail);
+            assert!(d.iter().any(|diag| diag.code == code), "{d:?}");
+        }
     }
 }

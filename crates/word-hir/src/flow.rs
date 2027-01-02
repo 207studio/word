@@ -251,6 +251,9 @@ pub(crate) fn scan_param_memory<'a>(
     sigs: &'a Signatures<'a>,
     summaries: &'a BTreeMap<String, FnSummary>,
 ) -> MemoryFacts {
+    if f.params.is_empty() {
+        return MemoryFacts::default();
+    }
     let params = f
         .params
         .iter()
@@ -1399,6 +1402,18 @@ impl<'a> Scan<'a> {
         if !self.live || arms.is_empty() {
             self.discard_temp(&scr);
             return Val::default();
+        }
+        if let [arm] = arms {
+            if matches!(scrutinee.kind, ExprKind::Bool(_))
+                && arm.pattern.is_none()
+                && arm.binding.is_none()
+            {
+                self.state.scopes.push(Scope::default());
+                let mut val = self.block(&arm.body);
+                self.pop_scope();
+                val.temp = true;
+                return val;
+            }
         }
         let base = self.state.clone();
         let mut outs = Vec::new();

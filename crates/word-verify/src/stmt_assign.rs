@@ -42,7 +42,22 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn scalar_writeback(&self, f: &FnDecl, st: &VerifyState, name: &str) -> Option<String> {
+    pub(crate) fn scalar_writeback(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        name: &str,
+    ) -> Option<String> {
+        self.scalar_writeback_at(f, st, name, &self.facts.path)
+    }
+
+    pub(crate) fn scalar_writeback_at(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        name: &str,
+        path: &word_own::HirPath,
+    ) -> Option<String> {
         if st.var_ownership.get(name) != Some(&Ownership::Inout) {
             return None;
         }
@@ -54,7 +69,7 @@ impl<'a> UnitCx<'_, 'a> {
         let mut block = f.body.as_slice();
         let mut parent = word_own::HirPath::default();
         let mut writes = BTreeSet::new();
-        for step in self.facts.path.ordinals().chunks(2) {
+        for step in path.ordinals().chunks(2) {
             let at = step[0] as usize;
             let stmt = block.get(at)?;
             for (i, next) in block.iter().enumerate().skip(at + 1) {

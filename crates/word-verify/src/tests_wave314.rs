@@ -565,8 +565,6 @@ fn recursive_calls_use_immutable_local_integers() {
     for body in [
         "let k=100; ret down(k);",
         "let k=100000000; k=1; ret down(k);",
-        "let k=100000000; if c {k=1;} ret down(k);",
-        "let k=10; if c {k=100000000;} ret down(k);",
         "let k=100000000; while c inv k>=0 dec k {k=1; break;} ret down(k);",
         "let k=100000000; reset(k); ret down(k);",
         "let k=100000000; let inout z=k; z=1; ret down(k);",
@@ -574,6 +572,61 @@ fn recursive_calls_use_immutable_local_integers() {
         passes(&format!(
             "{down} fn reset(inout v:i64) ens v==1 {{v=1;}} fn caller(c:bool)->i64 {{ {body} }}"
         ));
+    }
+}
+
+#[test]
+fn recursive_arguments_follow_block_local_assignments() {
+    let functions = "fn down(n:i64)->i64 req n>=0 dec n {if n==0 {ret 0;} ret down(n-1);}
+        fn mid(n:i64)->i64 req n>=0 {ret down(n);}";
+    for block in [
+        "if c {BODY} ret 0;",
+        "if c {if d {BODY}} ret 0;",
+        "while c inv true dec 1 {BODY} ret 0;",
+        "match c {true => {BODY}, false => {ret 0;}}",
+        "let n=10000000; if c {BODY} ret 0;",
+    ] {
+        for call in ["down", "mid"] {
+            let caller = |initial, assigned| {
+                let body = format!("let n:i64={initial}; n={assigned}; ret {call}(n);");
+                let body = block.replace("BODY", &body);
+                format!("{functions} fn caller(c:bool,d:bool)->i64 {{ {body} }}")
+            };
+            passes(&caller(10000000, 1));
+            error(&caller(1, 10000000), "E_STACK_FRAME_LIMIT");
+        }
+    }
+}
+
+#[test]
+fn recursive_arguments_join_only_fallthrough_paths() {
+    let caller = |body| {
+        format!(
+            "fn down(n:i64)->i64 req n>=0 dec n {{if n==0 {{ret 0;}} ret down(n-1);}}
+            fn caller(c:bool)->i64 {{ {body} }}"
+        )
+    };
+    for body in [
+        "let k=100000000; if c {k=1;} ret down(k);",
+        "let k=10; if c {k=100000000;} ret down(k);",
+        "let k=10000000; if c {k=1;} else {ret down(k);} ret 0;",
+        "let k=1; match c {true => {k=10000000;}, false => {k=2;}} ret down(k);",
+        "let k=10000000; if c {k=1;} ret down(10000000-k);",
+        "let k=1; while c inv true dec 1 {k=10000000; ret down(k);} ret 0;",
+    ] {
+        error(&caller(body), "E_STACK_FRAME_LIMIT");
+    }
+    for body in [
+        "let k=1; if c {k=10000000; ret 0;} ret down(k);",
+        "let k=1; if c {k=10000000;} else {ret down(k);} ret 0;",
+        "let k=1; if c {let k=2; k=10000000;} ret down(k);",
+        "let k=10000000; if c {k=1;} else {k=2;} ret down(k);",
+        "let k=10000000; if true {k=1;} ret down(k);",
+        "let k=1; if false {k=10000000;} ret down(k);",
+        "let k=1; let j=1; if c {k=10000000; j=k;} ret down(k-j);",
+        "let k=10000000; while c inv true dec 1 {k=1; ret down(k);} ret 0;",
+    ] {
+        passes(&caller(body));
     }
 }
 
@@ -601,4 +654,239 @@ fn recursive_literal_calls_charge_the_caller() {
             .replace("dec n", "dec 1000*n+1"),
         "E_STACK_FRAME_LIMIT",
     );
+}
+
+#[test]
+fn scalar_loan_conditional_writeback() {
+    let spec = "(c ==> ret==3) && (!c ==> ret==0)";
+    let src =
+        format!("fn g(c:bool)->i64 ens {spec} {{let x=0;let inout z=x;if c {{z=3;}} ret x;}}");
+    passes(&src);
+    passes(&src.replace("if c {z=3;}", "if !c {z=0;} else {z=3;}"));
+    for bad in ["ret==3", "ret==0"] {
+        error(&src.replace(spec, bad), "E_POSTCOND_FAIL");
+    }
+}
+
+#[test]
+fn scalar_loan_call_writeback() {
+    let src =
+        "fn set3(inout v:i64) ens v==3 {v=3;} fn g() {let x=0;let inout z=x;set3(z);assert(x==3);}";
+    passes(src);
+    error(&src.replace("x==3", "x==0"), "E_ASSERT_FAIL");
+    error(&src.replace("ens v==3", ""), "E_ASSERT_FAIL");
+    error(&src.replace("set3(z);", "set3(z);z=7;"), "E_ASSERT_FAIL");
+    let conditional = src
+        .replace("fn g()", "fn g(c:bool)")
+        .replace("set3(z);", "if c {set3(z);}");
+    error(&conditional, "E_ASSERT_FAIL");
+    passes(&conditional.replace("assert(x==3);", "if c {assert(x==3);} else {assert(x==0);}"));
+}
+
+#[test]
+fn recursive_abi_floor_and_forwarding() {
+    let down = "fn down(n:i64)->i64 req n>=0 dec n {if n==0 {ret 0;}ret down(n-1);}";
+    for depth in [600000, 900000] {
+        let src = format!("fn down(n:i64{{0..={depth}}})->i64 ens ret==n dec n {{if n==0 {{ret 0;}}ret 1+down(n-1);}} fn main()->i64 {{ret down({depth})-{depth};}}");
+        error(&src, "E_STACK_FRAME_LIMIT");
+    }
+    for caller in [
+        "fn main()->i64 {let k=1;k=100000000;ret down(k);}",
+        "fn main()->i64 {let k=1;k=100000000;let n=down(k);k=2;ret n;}",
+        "fn main()->i64 {let k=1;if false {k=2;} k=100000000;ret down(k);}",
+        "fn mid(k:i64)->i64 req k>=0 {ret down(k);} fn main()->i64 {ret mid(100000000);}",
+        "fn mid(x:i64,k:i64)->i64 req 0<=k && k<=100000000 {ret down(k+2);} fn main()->i64 {ret mid(1,100000000);}",
+    ] {
+        let src = format!("{down} {caller}");
+        assert_eq!(error(&src, "E_STACK_FRAME_LIMIT").function, "main");
+        passes(&src.replace("100000000", "100"));
+    }
+}
+
+fn recursive_caller(body: &str) -> String {
+    format!(
+        "fn recurse(n:i64)->i64 req n>=0 dec n {{if n==0 {{ret 0;}} ret recurse(n-1);}}
+        fn caller(t:i64,c1:bool,c2:bool)->i64 {{ {body} }}"
+    )
+}
+
+#[test]
+fn recursive_arguments_keep_extremes_across_multiple_joins() {
+    for body in [
+        "let n=1; match t {0 => {n=10;}, 1 => {n=10000000;}, _ => {n=5;}} ret recurse(n);",
+        "let n=1; if c1 {n=1;} else {if c2 {n=10000000;} else {n=2;}} ret recurse(n);",
+        "let n=1; if c1 {n=2;} if c2 {n=10000000;} ret recurse(n);",
+        "let n=10000000; if c1 {n=1;} if c2 {n=9999999;} ret recurse(10000000-n);",
+    ] {
+        error(&recursive_caller(body), "E_STACK_FRAME_LIMIT");
+        passes(&recursive_caller(
+            &body.replace("10000000", "20").replace("9999999", "19"),
+        ));
+    }
+}
+
+#[test]
+fn recursive_arguments_respect_branch_guards() {
+    let guarded = |branch| {
+        recursive_caller(&format!(
+            "let n:i64=10000000; if c1 {{n=1;}} {branch} ret 0;"
+        ))
+    };
+    passes(&recursive_caller(
+        "let n=10000000; if n==1 {ret recurse(n);} ret 0;",
+    ));
+    for branch in [
+        "if n==1 {ret recurse(n);}",
+        "if 2-1==n {ret recurse(n);}",
+        "if n!=1 {} else {ret recurse(n);}",
+        "if n<=1 {ret recurse(n);}",
+        "if n<3 {ret recurse(n);}",
+        "let k=2; if n==k-1 {ret recurse(n);}",
+    ] {
+        passes(&guarded(branch));
+    }
+    for branch in [
+        "if n==10000000 {ret recurse(n);}",
+        "if n<=10000000 {ret recurse(n);}",
+        "if n<=2 {ret recurse(10000000-n);}",
+        "if n==1 {ret 0;} else {ret recurse(n);}",
+    ] {
+        error(&guarded(branch), "E_STACK_FRAME_LIMIT");
+    }
+}
+
+#[test]
+fn recursive_arguments_skip_dead_loops() {
+    for body in [
+        "let n:i64=10000000; ret recurse(n);",
+        "ret recurse(10000000);",
+    ] {
+        passes(&recursive_caller(&format!(
+            "while false {{ {body} }} ret 0;"
+        )));
+    }
+    error(
+        &recursive_caller("let n=10000000; while false inv true dec 1 {n=1;} ret recurse(n);"),
+        "E_STACK_FRAME_LIMIT",
+    );
+}
+
+fn check_appends(src: &str, n: usize, rejected: bool) {
+    let diagnostics = crate::call::tests_m2_straight_line::check_source(n, src);
+    if rejected {
+        assert!(
+            matches!(diagnostics.as_slice(), [d] if d.code == "E_ASSERT_FAIL"),
+            "{diagnostics:?}"
+        );
+    } else {
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn adjacent_push_capacity() {
+    let fixed = r#"fn straight() eff { mem } {
+        let v: Vec<String> = vec_with_capacity(100);
+        v.push(f"a");
+        v.push(f"b");
+        assert(v.cap >= 100);
+    }"#;
+    check_appends(fixed, 2, false);
+    check_appends(&fixed.replace(">= 100", ">= 101"), 2, true);
+    check_appends(
+        r#"fn straight(n: i64) req n >= 0 && n <= 1000 eff { mem } {
+        let v: Vec<String> = vec_with_capacity(n);
+        v.push(f"a");
+        v.push(f"b");
+        assert(v.cap >= n);
+    }"#,
+        2,
+        false,
+    );
+    check_appends(
+        r#"fn straight() -> Vec<String> ens ret.cap >= 100 && ret.len == 2 eff { mem } {
+        let v: Vec<String> = vec_with_capacity(100);
+        v.push(f"a");
+        v.push(f"b");
+        ret v;
+    }"#,
+        2,
+        false,
+    );
+}
+
+#[test]
+fn adjacent_push_frame() {
+    let src = r#"struct Log { items: Vec<String>, tag: i64 }
+    impl Log {
+        fn add(inout self, own s: String)
+            ens self.items.len == old(self.items.len) + 1
+            ens self.items.items == seq_push(old(self.items.items), old(s))
+            ens self.tag == old(self.tag)
+            eff { mem }
+        { self.items.push(s); }
+    }
+    fn straight() eff { mem } {
+        let g = Log { items: vec_new(), tag: 42 };
+        g.add(f"a");
+        g.add(f"b");
+        assert(g.tag == 42);
+    }"#;
+    check_appends(src, 2, false);
+    check_appends(&src.replace("== 42", "== 43"), 2, true);
+    let decreasing = src.replace("tag == old", "tag <= old");
+    check_appends(&decreasing.replace("tag == 42", "tag <= 42"), 2, false);
+    check_appends(&decreasing, 2, true);
+    check_appends(
+        &src.replace("old(self.tag)", "old(self.tag) || self.tag == 42"),
+        2,
+        false,
+    );
+}
+
+#[test]
+fn adjacent_push_element_lengths() {
+    let src = r#"fn straight() eff { mem } {
+        let v: Vec<String> = vec_new();
+        v.push(f"hello");
+        v.push(f"world");
+        let s = v.at(1);
+        assert(s.len() == 5);
+    }"#;
+    check_appends(src, 2, false);
+    check_appends(&src.replace("== 5", "== 6"), 2, true);
+    check_appends(&src.replace("at(1)", "at(0)"), 2, false);
+    for goal in [
+        "seq_get(v.items, 0).len == 5",
+        "seq_get(v.items, 0).len >= 0",
+    ] {
+        check_appends(
+            &src.replace("let s = v.at(1);", "")
+                .replace("s.len() == 5", goal),
+            2,
+            false,
+        );
+    }
+    let mixed = src.replace(
+        r#"v.push(f"world");"#,
+        r#"v.push(f"x"); v.push(f"longer");"#,
+    );
+    check_appends(&mixed.replace("== 5", "== 1"), 3, false);
+    check_appends(&mixed, 3, true);
+}
+
+#[test]
+fn adjacent_push_last_of_300() {
+    let pushes: String = (0..300)
+        .map(|i| format!("v.push(f\"item{i}\");\n"))
+        .collect();
+    let src = format!(
+        "fn straight() eff {{ mem }} {{
+        let v: Vec<String> = vec_new();
+        {pushes}
+        let last = v.at(299);
+        assert(last.len() == 7);
+    }}"
+    );
+    check_appends(&src, 300, false);
 }

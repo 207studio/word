@@ -531,7 +531,77 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
 
+        if eff_own == Ownership::Inout && eff_ty.is_integer() {
+            if let Some((root, value)) = self.scalar_loan_output(f, st, name) {
+                st.bind_value(&root, &LinExpr::constant(value));
+            }
+        }
         eff_ty
+    }
+
+    fn scalar_loan_output(
+        &self,
+        f: &FnDecl,
+        st: &VerifyState,
+        name: &str,
+    ) -> Option<(String, i128)> {
+        use word_hir::{HirCallTarget, HirExprKind, HirStmtKind, HirVarRef};
+        let (at, parent) = self.facts.path.ordinals().split_last()?;
+        let path = parent
+            .iter()
+            .fold(word_own::HirPath::default(), |p, &i| p.child(i as usize))
+            .child(*at as usize + 1);
+        let HirStmtKind::Expr(call) = self.facts.stmt(&path)? else {
+            return None;
+        };
+        let HirExprKind::Call {
+            target: HirCallTarget::Direct(def, _),
+            args,
+        } = &call.kind
+        else {
+            return None;
+        };
+        let [arg] = args.as_slice() else { return None };
+        if !matches!(&arg.kind, HirExprKind::Var { res: HirVarRef::Local(id), .. } if Some(id) == st.locals.get(name))
+        {
+            return None;
+        }
+        let source = self.scalar_writeback_at(f, st, name, &path)?;
+        let entry = self.view.program.defs.get(*def);
+        let sig = self
+            .view
+            .contracts()
+            .function(&entry.crate_name, &entry.name)?;
+        let [param] = sig.params.as_slice() else {
+            return None;
+        };
+        if param.ownership != Ownership::Inout
+            || st.var_types.get(name) != Some(&param.ty)
+            || sig.is_extern_c
+            || sig.is_proof()
+        {
+            return None;
+        }
+        let (lo, hi) = param.ty.int_bounds()?;
+        let mut clauses: Vec<_> = sig.ensures.iter().collect();
+        while let Some(clause) = clauses.pop() {
+            match &clause.kind {
+                ExprKind::BinOp(BinOp::And, a, b) => clauses.extend([&**a, &**b]),
+                ExprKind::BinOp(BinOp::Eq, a, b) => {
+                    for (target, rhs) in [(a, b), (b, a)] {
+                        if matches!(&target.kind, ExprKind::Var(n) if n == &param.name) {
+                            if let Some(value) =
+                                rhs.pattern_integer().filter(|v| (lo..=hi).contains(v))
+                            {
+                                return Some((st.current_ssa(&source), value));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     #[inline(never)]

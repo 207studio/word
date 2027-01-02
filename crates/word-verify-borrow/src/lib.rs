@@ -103,6 +103,54 @@ struct AliasEdge {
     dst_prefix: String,
 }
 
+#[derive(Clone, Default)]
+struct Cell {
+    shared: Option<(Origin, Rc<Paths>)>,
+    paths: std::cell::OnceCell<Paths>,
+}
+
+impl From<Paths> for Cell {
+    fn from(paths: Paths) -> Self {
+        Self {
+            shared: None,
+            paths: paths.into(),
+        }
+    }
+}
+
+impl std::ops::Deref for Cell {
+    type Target = Paths;
+
+    fn deref(&self) -> &Paths {
+        self.paths.get_or_init(|| {
+            let Some((origin, shared)) = &self.shared else {
+                return Paths::new();
+            };
+            let mut paths = Paths::clone(shared);
+            paths.insert(String::new(), Slot::from([(*origin, 0)]));
+            paths
+        })
+    }
+}
+
+impl std::ops::DerefMut for Cell {
+    fn deref_mut(&mut self) -> &mut Paths {
+        if self.paths.get().is_none() {
+            let _ = &**self;
+        }
+        self.shared = None;
+        self.paths.get_mut().unwrap()
+    }
+}
+
+impl PartialEq for Cell {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+type Cells = BTreeMap<Origin, Cell>;
+
 #[derive(Clone, Default, PartialEq)]
 struct State {
     credits: BTreeSet<counts::Cell>,
@@ -112,7 +160,7 @@ struct State {
     pending: Rc<Origins>,
     live_allocs: usize,
     escaped: Rc<Origins>,
-    cells: Rc<BTreeMap<Origin, Paths>>,
+    cells: Rc<Cells>,
 }
 
 impl State {
@@ -158,11 +206,11 @@ impl State {
                 let held = |side: &State, ids: &mut Ids| {
                     side.cells
                         .get(&o)
-                        .cloned()
+                        .map(|cell| Paths::clone(cell))
                         .unwrap_or_else(|| content(ids, o))
                 };
                 let (a, b) = (held(&self, ids), held(&other, ids));
-                cells.insert(o, ids.join(&a, &self.freed, &b, &other.freed));
+                cells.insert(o, ids.join(&a, &self.freed, &b, &other.freed).into());
             }
             self.cells = Rc::new(cells);
         }
@@ -312,8 +360,16 @@ impl State {
 }
 
 fn content(ids: &mut Ids, o: Origin) -> Paths {
+    single(cell_origin(ids, o))
+}
+
+fn cell_origin(ids: &mut Ids, o: Origin) -> Origin {
     let next = ids.field(o, "*");
-    single(if next == o { ids.descendants(o) } else { next })
+    if next == o {
+        ids.descendants(o)
+    } else {
+        next
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +474,32 @@ struct Flow<'t, 'a> {
     st: State,
     report: BorrowReport,
     seen: HashSet<(Span, String)>,
+}
+
+pub fn temporary_input<'a>(producer: &Stmt, input: &'a Expr) -> Option<&'a str> {
+    let ExprKind::Var(name) = &input.kind else {
+        return None;
+    };
+    let StmtKind::LetMatch {
+        name: binding,
+        scrutinee,
+        arms,
+        refinement: None,
+        ..
+    } = &producer.kind
+    else {
+        return None;
+    };
+    let [arm] = arms.as_slice() else { return None };
+    (input.span == producer.span
+        && input.span == scrutinee.span
+        && name == binding
+        && name.starts_with("__match_")
+        && matches!(scrutinee.kind, ExprKind::Bool(true))
+        && arm.pattern.is_none()
+        && arm.binding.is_none()
+        && !arm.inout)
+        .then_some(name)
 }
 
 pub fn diverges(e: &Expr) -> bool {
@@ -722,12 +804,24 @@ impl<'t, 'a> Flow<'t, 'a> {
 
     fn read_cells(&mut self, slot: Slot, path: &str, sweep: Mask) -> Paths {
         let mut prov = Paths::new();
+        let mut seen = HashSet::new();
         for o in slot.into_keys() {
+            if path == ANY_INDEX {
+                if let Some((_, shared)) =
+                    self.st.cells.get(&o).and_then(|cell| cell.shared.as_ref())
+                {
+                    if seen.insert(Rc::as_ptr(shared)) {
+                        let got = self.ids.project(shared, path, &self.st.freed, sweep);
+                        embed(&mut prov, "", &got);
+                    }
+                    continue;
+                }
+            }
             let cell = self
                 .st
                 .cells
                 .get(&o)
-                .cloned()
+                .map(|cell| Paths::clone(cell))
                 .unwrap_or_else(|| content(&mut self.ids, o));
             let got = self.project(&cell, path, sweep);
             embed(&mut prov, "", &got);
@@ -1151,10 +1245,10 @@ impl<'t, 'a> Flow<'t, 'a> {
             }
         }
         if !self.st.cells.is_empty() {
-            let mut cells: BTreeMap<Origin, Paths> = BTreeMap::new();
+            let mut cells = Cells::new();
             for (o, paths) in self.st.cells.iter() {
                 let mut held = Paths::from([(String::new(), Slot::from([(*o, 0)]))]);
-                let mut paths = paths.clone();
+                let mut paths = Paths::clone(paths);
                 held.values_mut().for_each(&mut moved);
                 paths.values_mut().for_each(&mut moved);
                 let at = held
@@ -1227,11 +1321,11 @@ impl<'t, 'a> Flow<'t, 'a> {
             self.release(&set, span);
             return;
         }
-        let scan = self.ids.source_count() + self.st.vars.len() + self.st.cells.len();
-        if !self
-            .work
-            .charge(span, "resource lifetime", set.len().saturating_mul(scan))
-        {
+        let scan = self.st.vars.len() + self.st.cells.len();
+        let work = set.iter().fold(set.len().saturating_mul(scan), |cost, &o| {
+            cost.saturating_add(self.ids.coverage_work(o))
+        });
+        if !self.work.charge(span, "resource lifetime", work) {
             return;
         }
         self.check_escaped(&set, span);
@@ -1299,8 +1393,10 @@ impl<'t, 'a> Flow<'t, 'a> {
                     mark(&mut Rc::make_mut(v).prov);
                 }
             }
-            if self.st.cells.values().any(touched) {
-                Rc::make_mut(&mut self.st.cells).values_mut().for_each(mark);
+            if self.st.cells.values().any(|cell| touched(cell)) {
+                Rc::make_mut(&mut self.st.cells)
+                    .values_mut()
+                    .for_each(|cell| mark(cell));
             }
             let (root, path) = self.ids.split(o);
             let path = path.to_string();
@@ -1388,6 +1484,9 @@ impl<'t, 'a> Flow<'t, 'a> {
         what: &dyn Fn(usize) -> String,
     ) {
         self.count_effects(callee, at);
+        if callee.kills.is_empty() {
+            return;
+        }
         let before: Vec<Option<Paths>> = (0..=callee.kills.keys().map(|k| k.0).max().unwrap_or(0))
             .map(|i| {
                 let (v, rel) = at(i)?;
@@ -1519,7 +1618,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         }
         for o in projected.remove("").unwrap_or_default().into_keys() {
             let (held, sweep) = match self.st.cells.get(&o) {
-                Some(cell) => (cell.clone(), 0),
+                Some(cell) => (Paths::clone(cell), 0),
                 None => (content(&mut self.ids, o), sweep),
             };
             let mut slot = flatten(&self.project(&held, inside, sweep));
@@ -1707,7 +1806,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         let strong = definite && is_exact(key) && self.ids.definite_holder(holder);
         let held = Rc::make_mut(&mut self.st.cells)
             .entry(holder)
-            .or_insert_with(|| content(&mut self.ids, holder));
+            .or_insert_with(|| content(&mut self.ids, holder).into());
         if !strong && is_exact(key) && !held.contains_key(key) {
             let prior = self.ids.project(held, key, &self.st.freed, 0);
             embed(held, key, &prior);
@@ -1751,10 +1850,43 @@ impl<'t, 'a> Flow<'t, 'a> {
     }
 
     fn statements_before(&mut self, stmts: &[Stmt], next: Option<&Stmt>) -> bool {
-        stmts
-            .iter()
-            .enumerate()
-            .any(|(i, s)| self.stmt(s, stmts.get(i + 1).or(next)))
+        for (i, s) in stmts.iter().enumerate() {
+            if self.stmt(s, stmts.get(i + 1).or(next)) {
+                return true;
+            }
+            let StmtKind::Expr(Expr {
+                kind: ExprKind::Call { callee, args, .. },
+                ..
+            }) = &s.kind
+            else {
+                continue;
+            };
+            if i == 0 || !matches!(stmts[i - 1].kind, StmtKind::LetMatch { .. }) {
+                continue;
+            }
+            let Some((name, v)) = self.st.vars.last() else {
+                continue;
+            };
+            if !v.owns
+                || !v.prov.is_empty()
+                || !v.borrow.is_empty()
+                || !v.roots.is_empty()
+                || v.writeback.is_some()
+                || v.source.is_some()
+            {
+                continue;
+            }
+            if let Some(sig) = self.cx.table.sig(&self.crate_name, callee) {
+                if args.iter().zip(sig.params).any(|(arg, p)| {
+                    p.ownership == Ownership::Own
+                        && temporary_input(&stmts[i - 1], arg) == Some(name.as_ref())
+                        && self.needs_drop(Some(&p.ty))
+                }) {
+                    self.st.vars.pop();
+                }
+            }
+        }
+        false
     }
 
     fn block(&mut self, stmts: &[Stmt], end: Span) -> bool {

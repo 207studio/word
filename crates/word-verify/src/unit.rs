@@ -155,8 +155,8 @@ struct ProofMode {
 
 #[derive(Default)]
 struct StackComponent {
-    sum_frame: u64,
-    max_frame: u64,
+    frames: [StackFrame; 2],
+    forwarded: BTreeMap<(usize, usize), u64>,
     size: u64,
     depth: u64,
     has_self_loop: bool,
@@ -164,16 +164,28 @@ struct StackComponent {
     callees: BTreeMap<usize, u64>,
 }
 
+#[derive(Default)]
+struct StackFrame {
+    sum: u64,
+    max: u64,
+}
+
+struct StackBound {
+    storage: u64,
+    aligned: u64,
+}
+
 impl StackComponent {
-    fn cost(&self, depth: u64) -> u64 {
+    fn cost(&self, depth: u64, index: usize) -> u64 {
+        let frame = &self.frames[index];
         let recursive = if self.size > 1 && !self.has_self_loop && !self.branching {
             (depth / self.size)
-                .saturating_mul(self.sum_frame)
-                .saturating_add((depth % self.size).saturating_mul(self.max_frame))
+                .saturating_mul(frame.sum)
+                .saturating_add((depth % self.size).saturating_mul(frame.max))
         } else {
-            self.max_frame.saturating_mul(depth)
+            frame.max.saturating_mul(depth)
         };
-        self.sum_frame.max(recursive)
+        frame.sum.max(recursive)
     }
 }
 
@@ -181,21 +193,237 @@ fn measure_depth(upper: i128) -> Option<u64> {
     (upper >= 0).then(|| u64::try_from(upper).unwrap_or(u64::MAX).saturating_add(1))
 }
 
+type StackLocals = HashMap<HirVarRef, LinExpr>;
+
 #[derive(Default)]
 struct StackConstants {
     bindings: HashMap<*const Expr, HirVarRef>,
-    values: HashMap<HirVarRef, i128>,
+    targets: HashMap<*const Stmt, HirVarRef>,
+    reads: HashMap<*const Expr, LinExpr>,
+    dead_calls: HashSet<*const Expr>,
+    choices: usize,
 }
 
 impl StackConstants {
     fn evaluate(&self, expr: &Expr) -> Option<LinExpr> {
         affine_measure(expr, |e| {
-            let n = e.pattern_integer().or_else(|| {
-                let binding = self.bindings.get(&std::ptr::from_ref(e))?;
-                self.values.get(binding).copied()
-            })?;
-            Some(LinExpr::constant(n))
+            e.pattern_integer()
+                .map(LinExpr::constant)
+                .or_else(|| self.reads.get(&std::ptr::from_ref(e)).cloned())
         })
+    }
+
+    fn bounds(value: &LinExpr) -> Option<(i128, i128)> {
+        value
+            .coeffs
+            .values()
+            .try_fold((value.constant, value.constant), |(lo, hi), &delta| {
+                Some((lo.checked_add(delta.min(0))?, hi.checked_add(delta.max(0))?))
+            })
+    }
+
+    fn peak_depth(measure: LinExpr) -> Option<u64> {
+        measure_depth(Self::bounds(&measure)?.1)
+    }
+
+    fn interval(&mut self, lo: i128, hi: i128) -> Option<LinExpr> {
+        let mut result = LinExpr::constant(lo);
+        if lo != hi {
+            self.choices += 1;
+            result
+                .coeffs
+                .insert(format!("branch{}", self.choices), hi.checked_sub(lo)?);
+        }
+        Some(result)
+    }
+
+    fn join(&mut self, left: &mut StackLocals, right: &StackLocals) {
+        self.choices += 1;
+        let choice = self.choices;
+        let mut merged = HashMap::new();
+        left.retain(|binding, value| {
+            let Some(other) = right.get(binding) else {
+                return false;
+            };
+            if value.coeffs != other.coeffs {
+                let joined = merged
+                    .entry((value.clone(), other.clone()))
+                    .or_insert_with(|| {
+                        let (a, b) = Self::bounds(value)?;
+                        let (c, d) = Self::bounds(other)?;
+                        self.interval(a.min(c), b.max(d))
+                    });
+                let Some(joined) = joined else { return false };
+                *value = joined.clone();
+            } else if value.constant != other.constant {
+                let Some(delta) = other.constant.checked_sub(value.constant) else {
+                    return false;
+                };
+                value.coeffs.insert(format!("branch{choice}"), delta);
+            }
+            true
+        });
+    }
+
+    fn refine(&mut self, cond: &Expr, taken: bool, locals: &mut StackLocals) -> Option<bool> {
+        let ExprKind::BinOp(op, left, right) = &cond.kind else {
+            return None;
+        };
+        let constant = |e| self.evaluate(e)?.as_const();
+        let (var, k) = match (op, taken) {
+            (BinOp::Eq, true) | (BinOp::Ne, false) => constant(right)
+                .map(|k| (left, k))
+                .or_else(|| constant(left).map(|k| (right, k)))?,
+            (BinOp::Le | BinOp::Lt, true) => (left, constant(right)?),
+            _ => return None,
+        };
+        let id = self.bindings.get(&std::ptr::from_ref(var.as_ref()))?;
+        let value = locals.get_mut(id)?;
+        let (lo, hi) = Self::bounds(value)?;
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            *value = LinExpr::constant(k);
+            return Some((lo..=hi).contains(&k));
+        }
+        if k < 0 {
+            return None;
+        }
+        let cap = k - i128::from(*op == BinOp::Lt);
+        if cap < lo {
+            return Some(false);
+        }
+        if cap < hi {
+            *value = self.interval(lo, cap)?;
+        }
+        Some(true)
+    }
+
+    fn visit_exprs(stmt: &Stmt, mut visit: impl FnMut(&Expr)) {
+        items::for_each_stmt_expr(stmt, &mut |root| {
+            let mut pending = vec![root];
+            while let Some(e) = pending.pop() {
+                visit(e);
+                pending.extend(crate::own::children(e));
+            }
+        });
+    }
+
+    fn skip_block(&mut self, body: &[Stmt]) {
+        let mut blocks = vec![body];
+        while let Some(block) = blocks.pop() {
+            for stmt in block {
+                Self::visit_exprs(stmt, |e| {
+                    if matches!(e.kind, ExprKind::Call { .. }) {
+                        self.dead_calls.insert(std::ptr::from_ref(e));
+                    }
+                });
+                blocks.extend(items::child_blocks(stmt));
+            }
+        }
+    }
+
+    fn invalidate_loop(&self, stmt: &Stmt, current: &mut StackLocals) {
+        let mut pending = items::child_blocks(stmt);
+        while let Some(block) = pending.pop() {
+            for child in block {
+                if let Some(target) = self.targets.get(&std::ptr::from_ref(child)) {
+                    current.remove(target);
+                }
+                pending.extend(items::child_blocks(child));
+            }
+        }
+    }
+
+    fn record_reads(&mut self, stmt: &Stmt, current: &StackLocals) {
+        if current.is_empty() {
+            return;
+        }
+        Self::visit_exprs(stmt, |e| {
+            let ptr = std::ptr::from_ref(e);
+            if let Some(n) = self.bindings.get(&ptr).and_then(|id| current.get(id)) {
+                self.reads.insert(ptr, n.clone());
+            }
+        });
+    }
+
+    fn branches(&mut self, stmt: &Stmt, current: &mut StackLocals) -> bool {
+        let mut merged = None;
+        for (index, branch) in items::child_blocks(stmt).into_iter().enumerate() {
+            let mut locals = current.clone();
+            if let StmtKind::If { cond, .. } = &stmt.kind {
+                let taken = index == 0;
+                if matches!(cond.kind, ExprKind::Bool(value) if value != taken)
+                    || self.refine(cond, taken, &mut locals) == Some(false)
+                {
+                    self.skip_block(branch);
+                    continue;
+                }
+            }
+            if !self.block(branch, &mut locals) {
+                continue;
+            }
+            for child in branch {
+                if matches!(child.kind, StmtKind::Let { .. } | StmtKind::LetMatch { .. }) {
+                    if let Some(id) = self.targets.get(&std::ptr::from_ref(child)) {
+                        locals.remove(id);
+                    }
+                }
+            }
+            if let Some(previous) = &mut merged {
+                self.join(previous, &locals);
+            } else {
+                merged = Some(locals);
+            }
+        }
+        let Some(locals) = merged else { return false };
+        *current = locals;
+        true
+    }
+
+    fn block(&mut self, body: &[Stmt], current: &mut StackLocals) -> bool {
+        for stmt in body {
+            if let StmtKind::While {
+                test_prefix,
+                cond,
+                body,
+                ..
+            } = &stmt.kind
+            {
+                if matches!(cond.kind, ExprKind::Bool(false)) {
+                    self.skip_block(body);
+                    if !self.block(test_prefix, current) {
+                        return false;
+                    }
+                    continue;
+                }
+                self.invalidate_loop(stmt, current);
+                let mut iteration = current.clone();
+                self.block(test_prefix, &mut iteration);
+                self.record_reads(stmt, &iteration);
+                self.block(body, &mut iteration);
+                continue;
+            }
+            self.record_reads(stmt, current);
+            match &stmt.kind {
+                StmtKind::Let { value, .. } | StmtKind::Assign { value, .. } => {
+                    if let Some(&id) = self.targets.get(&std::ptr::from_ref(stmt)) {
+                        if let Some(n) = self.evaluate(value) {
+                            current.insert(id, n);
+                        } else {
+                            current.remove(&id);
+                        }
+                    }
+                }
+                StmtKind::If { .. } | StmtKind::Match { .. } | StmtKind::LetMatch { .. } => {
+                    if !self.branches(stmt, current) {
+                        return false;
+                    }
+                }
+                StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => return false,
+                StmtKind::Expr(e) if borrow::diverges(e) => return false,
+                _ => {}
+            }
+        }
+        true
     }
 }
 
@@ -215,10 +443,11 @@ fn place_binding(mut expr: &HirExpr) -> Option<HirVarRef> {
 }
 
 impl UnitCx<'_, '_> {
-    fn stack_constants(&self, nodes: &HirNodeIndex<'_>) -> StackConstants {
+    fn stack_constants(&self, body: &[Stmt], nodes: &HirNodeIndex<'_>) -> StackConstants {
         let hir = &self.frozen.view.program;
         let mut constants = StackConstants::default();
         let mut written = HashSet::new();
+        let mut blocks = vec![body];
         for (expr, node) in nodes.expressions() {
             let (target, receiver, args) = match &node.kind {
                 HirExprKind::Var { res, .. } => {
@@ -226,9 +455,24 @@ impl UnitCx<'_, '_> {
                     if let HirVarRef::Const(def) = res {
                         let c = hir.defs.get(*def);
                         if let Some(ConstVal::Int(n)) = self.const_value(&c.crate_name, &c.name) {
-                            constants.values.insert(*res, n);
+                            constants
+                                .reads
+                                .insert(std::ptr::from_ref(expr), LinExpr::constant(n));
                         }
                     }
+                    continue;
+                }
+                HirExprKind::Closure { plan, .. } => {
+                    if let ExprKind::Closure(c) = &expr.kind {
+                        if let ClosureBody::Block(body) = &c.body {
+                            blocks.push(body);
+                        }
+                    }
+                    written.extend(
+                        plan.captures
+                            .iter()
+                            .map(|capture| HirVarRef::Local(capture.source.root)),
+                    );
                     continue;
                 }
                 HirExprKind::Call { target, args } => (target, None, args),
@@ -265,11 +509,13 @@ impl UnitCx<'_, '_> {
                 }
             }
         }
-        for (_, stmt) in nodes.statements() {
+        for (source, stmt) in nodes.statements() {
+            let ptr = std::ptr::from_ref(source);
             match &stmt.kind {
-                HirStmtKind::Assign { target: root, .. }
-                | HirStmtKind::FieldAssign { root, .. }
-                | HirStmtKind::ElemStore { root, .. } => {
+                HirStmtKind::Assign { target, .. } => {
+                    constants.targets.insert(ptr, *target);
+                }
+                HirStmtKind::FieldAssign { root, .. } | HirStmtKind::ElemStore { root, .. } => {
                     written.insert(*root);
                 }
                 HirStmtKind::PlaceAssign { target, .. }
@@ -280,44 +526,91 @@ impl UnitCx<'_, '_> {
                 } => {
                     written.extend(place_binding(target));
                 }
+                HirStmtKind::Let { local, .. } => {
+                    constants.targets.insert(ptr, HirVarRef::Local(*local));
+                }
                 _ => {}
             }
         }
-        for (stmt, node) in nodes.statements() {
-            let (StmtKind::Let { value, .. }, HirStmtKind::Let { local, .. }) =
-                (&stmt.kind, &node.kind)
-            else {
-                continue;
-            };
-            let binding = HirVarRef::Local(*local);
-            if !written.contains(&binding) {
-                if let Some(n) = constants.evaluate(value).and_then(|v| v.as_const()) {
-                    constants.values.insert(binding, n);
-                }
-            }
+        constants.targets.retain(|_, id| !written.contains(id));
+        for block in blocks {
+            constants.block(block, &mut StackLocals::new());
         }
         constants
     }
 
-    fn literal_recursion_depth(
+    fn stack_measure(
         &self,
         callee: &FnDecl,
-        args: &[Expr],
-        constants: &StackConstants,
-    ) -> Option<u64> {
-        let value = affine_measure(callee.decreases.as_ref()?, |e| {
+        expr: &Expr,
+        argument: impl Fn(usize) -> Option<LinExpr>,
+    ) -> Option<LinExpr> {
+        affine_measure(expr, |e| {
             let ExprKind::Var(name) = &e.kind else {
                 return Some(LinExpr::constant(e.pattern_integer()?));
             };
             if let Some(i) = callee.params.iter().position(|p| p.name == *name) {
-                return constants.evaluate(args.get(i)?);
+                return argument(i);
             }
             let ConstVal::Int(n) = self.const_value(&callee.crate_name, name)? else {
                 return None;
             };
             Some(LinExpr::constant(n))
+        })
+    }
+    fn literal_recursion_depth(
+        &self,
+        callee: &FnDecl,
+        argument: impl Fn(usize) -> Option<LinExpr>,
+    ) -> Option<u64> {
+        let measure = self.stack_measure(callee, callee.decreases.as_ref()?, argument)?;
+        StackConstants::peak_depth(measure)
+    }
+
+    fn forwarded_recursion(
+        &self,
+        f: &FnDecl,
+        typed: &word_hir::HirFn,
+    ) -> Option<(usize, usize, LinExpr)> {
+        let [stmt] = f.body.as_slice() else {
+            return None;
+        };
+        let (StmtKind::Return(call) | StmtKind::Expr(call)) = &stmt.kind else {
+            return None;
+        };
+        let ExprKind::Call { args, .. } = &call.kind else {
+            return None;
+        };
+        let (HirStmtKind::Return(expr) | HirStmtKind::Expr(expr)) = &typed.body.first()?.kind
+        else {
+            return None;
+        };
+        let HirExprKind::Call {
+            target: HirCallTarget::Direct(def, _),
+            ..
+        } = &expr.kind
+        else {
+            return None;
+        };
+        let graph = &self.call_graph;
+        let id = *graph.fn_scc_id.get(&fn_canonical_key(f))?;
+        if f.is_proof() || f.params.is_empty() || graph.recursive_sccs.contains(&id) {
+            return None;
+        }
+        let entry = self.view.program.defs.get(*def);
+        let target = word_hir::canonical_key(&entry.crate_name, &entry.name);
+        let child = *graph.fn_scc_id.get(&target)?;
+        if !graph.recursive_sccs.contains(&child) {
+            return None;
+        }
+        let callee = self
+            .view
+            .contracts()
+            .function(&entry.crate_name, &entry.name)?;
+        let measure = self.stack_measure(callee, callee.decreases.as_ref()?, |i| {
+            self.stack_measure(f, args.get(i)?, |j| Some(LinExpr::var(&f.params[j].name)))
         })?;
-        measure_depth(value.as_const()?)
+        (!measure.coeffs.is_empty()).then_some((id, child, measure))
     }
 }
 
@@ -458,29 +751,40 @@ impl Frozen<'_> {
         measure_depth(upper)
     }
 
-    fn stack_bounds(&self) -> Vec<u64> {
+    fn stack_bounds(&self) -> Vec<StackBound> {
         let graph = &self.call_graph;
         let hir = &self.view.program;
         let mut components: Vec<_> = (0..graph.fn_scc_id.len())
             .map(|_| StackComponent::default())
             .collect();
         let cx = UnitCx::new(self);
-        let mut add = |f: &FnDecl, params: u64, nodes: Option<HirNodeIndex<'_>>| {
+        let mut wrappers = HashMap::new();
+        if !graph.recursive_sccs.is_empty() {
+            for (f, typed) in self.program.functions.iter().zip(&hir.fns) {
+                if let Some((id, child, measure)) = cx.forwarded_recursion(f, typed) {
+                    wrappers.insert(id, (child, f, measure));
+                }
+            }
+        }
+        let mut add = |f: &FnDecl, params: u64, body: &[Stmt], nodes: Option<HirNodeIndex<'_>>| {
             let key = fn_canonical_key(f);
             let Some(&id) = graph.fn_scc_id.get(&key) else {
                 return;
             };
             let component = &mut components[id];
-            let mut bytes =
+            let bytes =
                 params.saturating_add(nodes.as_ref().map_or(0, |n| self.body_stack_bytes(n)));
+            let mut sizes = [bytes; 2];
             if graph.recursive_sccs.contains(&id) {
-                bytes = bytes.max(8);
+                sizes = [bytes, bytes.saturating_add(16 + 15) & !15];
                 component.depth = component.depth.max(self.recursion_frames(f).unwrap_or(0));
                 component.has_self_loop |= graph.edges[&key].contains(&key);
             }
             component.size += 1;
-            component.sum_frame = component.sum_frame.saturating_add(bytes);
-            component.max_frame = component.max_frame.max(bytes);
+            for (frame, bytes) in component.frames.iter_mut().zip(sizes) {
+                frame.sum = frame.sum.saturating_add(bytes);
+                frame.max = frame.max.max(bytes);
+            }
             let mut internal = 0;
             for target in &graph.edges[&key] {
                 if let Some(&child) = graph.fn_scc_id.get(target) {
@@ -497,12 +801,15 @@ impl Frozen<'_> {
                 component
                     .callees
                     .keys()
-                    .any(|c| graph.recursive_sccs.contains(c))
+                    .any(|c| graph.recursive_sccs.contains(c) || wrappers.contains_key(c))
             }) else {
                 return;
             };
-            let constants = cx.stack_constants(&nodes);
+            let constants = cx.stack_constants(body, &nodes);
             for (expr, node) in nodes.expressions() {
+                if constants.dead_calls.contains(&std::ptr::from_ref(expr)) {
+                    continue;
+                }
                 let (
                     ExprKind::Call { args, .. },
                     HirExprKind::Call {
@@ -518,6 +825,21 @@ impl Frozen<'_> {
                 let Some(&child) = graph.fn_scc_id.get(&target) else {
                     continue;
                 };
+                let argument = |i: usize| constants.evaluate(args.get(i)?);
+                if let Some((target, wrapper, measure)) = wrappers.get(&child) {
+                    let upper = measure.coeffs.iter().try_fold(
+                        LinExpr::constant(measure.constant),
+                        |sum, (name, scale)| {
+                            let i = wrapper.params.iter().position(|p| p.name == *name)?;
+                            sum.checked_add(&argument(i)?.checked_scale(*scale)?)
+                        },
+                    );
+                    if let Some(depth) = upper.and_then(StackConstants::peak_depth) {
+                        let slot = component.forwarded.entry((child, *target)).or_default();
+                        *slot = (*slot).max(depth);
+                    }
+                    continue;
+                }
                 if !graph.recursive_sccs.contains(&child) {
                     continue;
                 }
@@ -531,7 +853,7 @@ impl Frozen<'_> {
                 else {
                     continue;
                 };
-                if let Some(k) = cx.literal_recursion_depth(callee, args, &constants) {
+                if let Some(k) = cx.literal_recursion_depth(callee, argument) {
                     *depth = (*depth).max(k);
                 }
             }
@@ -543,10 +865,10 @@ impl Frozen<'_> {
             let params = typed.params.iter().fold(0u64, |sum, p| {
                 sum.saturating_add(self.stack_bytes(&p.ty, p.ownership))
             });
-            add(f, params, HirNodeIndex::for_fn(f, typed).ok());
+            add(f, params, &f.body, HirNodeIndex::for_fn(f, typed).ok());
         }
         for unit in &self.items.units {
-            let body = self
+            let (body, nodes) = self
                 .program
                 .drops
                 .iter()
@@ -554,29 +876,37 @@ impl Frozen<'_> {
                 .find(|(d, _)| {
                     d.type_name == unit.type_name && d.crate_name == unit.function.crate_name
                 })
-                .and_then(|(d, typed)| HirNodeIndex::for_drop(d, typed).ok());
-            add(&unit.function, 8, body);
+                .map(|(d, typed)| (d.body.as_slice(), HirNodeIndex::for_drop(d, typed).ok()))
+                .unwrap_or_default();
+            add(&unit.function, 8, body, nodes);
         }
-        let mut peaks = vec![0u64; components.len()];
+        let mut peaks = vec![[0u64; 2]; components.len()];
+        let mut bounds = Vec::with_capacity(components.len());
         for (id, component) in components.iter().enumerate() {
-            let peak = component
-                .callees
-                .iter()
-                .map(|(&child, &depth)| {
+            let [storage, aligned] = [0, 1].map(|index| {
+                let cost = |child: usize, depth: u64| {
                     let callee = &components[child];
                     callee
-                        .cost(callee.depth.max(depth))
-                        .saturating_add(peaks[child])
-                })
-                .max()
-                .unwrap_or(0);
-            peaks[id] = peak;
+                        .cost(callee.depth.max(depth), index)
+                        .saturating_add(peaks[child][index])
+                };
+                let peak = component
+                    .callees
+                    .iter()
+                    .map(|(&child, &depth)| cost(child, depth))
+                    .chain(component.forwarded.iter().map(|(&(via, child), &depth)| {
+                        components[via]
+                            .cost(1, index)
+                            .saturating_add(cost(child, depth))
+                    }))
+                    .max()
+                    .unwrap_or(0);
+                peaks[id][index] = peak;
+                component.cost(component.depth, index).saturating_add(peak)
+            });
+            bounds.push(StackBound { storage, aligned });
         }
-        components
-            .iter()
-            .zip(peaks)
-            .map(|(scc, peak)| scc.cost(scc.depth).saturating_add(peak))
-            .collect()
+        bounds
     }
 
     fn encode_plan(
@@ -798,7 +1128,7 @@ impl Verifier<'_> {
                     || graph
                         .fn_scc_id
                         .get(key)
-                        .is_some_and(|&id| bounds[id] > STACK_WARN_BYTES)
+                        .is_some_and(|&id| bounds[id].aligned > STACK_WARN_BYTES)
             })
             .collect()
     }
@@ -1026,11 +1356,22 @@ impl Verifier<'_> {
                 let Some(&id) = frozen.call_graph.fn_scc_id.get(&fn_canonical_key(f)) else {
                     continue;
                 };
-                let bytes = bounds[id];
-                let (code, limit) = if bytes > STACK_LIMIT_BYTES {
-                    ("E_STACK_FRAME_LIMIT", "portable 7 MiB stack limit")
+                let StackBound {
+                    storage,
+                    aligned: bytes,
+                } = bounds[id];
+                let (code, limit, threshold) = if bytes > STACK_LIMIT_BYTES {
+                    (
+                        "E_STACK_FRAME_LIMIT",
+                        "portable 7 MiB stack limit",
+                        STACK_LIMIT_BYTES,
+                    )
                 } else if bytes > STACK_WARN_BYTES {
-                    ("W_STACK_BOUND", "64 KiB stack warning threshold")
+                    (
+                        "W_STACK_BOUND",
+                        "64 KiB stack warning threshold",
+                        STACK_WARN_BYTES,
+                    )
                 } else {
                     continue;
                 };
@@ -1045,14 +1386,12 @@ impl Verifier<'_> {
                         "allocate large buffers on the heap with Vec or reduce fixed array size",
                     )
                 };
-                cx.emit_fn_diag(
-                    f,
-                    code,
-                    &f.span,
-                    format!("{usage} of `{}` (~{bytes} bytes) exceeds {limit}", f.name),
-                    None,
-                    hint.into(),
-                );
+                let message = if storage != bytes && storage > threshold {
+                    format!("{usage} of `{}` (~{storage} bytes) exceeds {limit} (~{bytes} bytes including ABI frames)", f.name)
+                } else {
+                    format!("{usage} of `{}` (~{bytes} bytes) exceeds {limit}", f.name)
+                };
+                cx.emit_fn_diag(f, code, &f.span, message, None, hint.into());
             }
         }
         if !frozen.call_graph.recursive_sccs.is_empty() {

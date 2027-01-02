@@ -113,6 +113,160 @@ pub(crate) struct PayloadRecord {
 }
 
 #[derive(Debug, Clone)]
+struct AppendRun {
+    statement: u32,
+    receiver: String,
+    from: usize,
+    extent: String,
+    entry: Shared<HashSet<String>>,
+    counter: usize,
+}
+
+pub(crate) struct AppendInput<'a> {
+    statement: u32,
+    receiver: &'a str,
+    consumed: &'a str,
+    format: Option<(&'a str, &'a str)>,
+    entry: HashSet<String>,
+    temporaries: HashSet<String>,
+    start: usize,
+}
+
+#[derive(Default)]
+struct DifferenceBounds<'a> {
+    bounds: BTreeMap<(Option<&'a str>, Option<&'a str>), i128>,
+}
+
+impl<'a> DifferenceBounds<'a> {
+    fn constrain(&mut self, x: Option<&'a str>, y: Option<&'a str>, c: i128) -> Option<()> {
+        if x == y {
+            return (c <= 0).then_some(());
+        }
+        let bound = self.bounds.entry((x, y)).or_insert(c);
+        *bound = (*bound).max(c);
+        Some(())
+    }
+
+    fn insert(&mut self, fact: &'a Formula) -> Option<()> {
+        match fact {
+            Formula::True => Some(()),
+            Formula::And(parts) => parts.iter().try_for_each(|part| self.insert(part)),
+            Formula::Le(lin) => {
+                let (mut x, mut y) = (None, None);
+                for (name, coeff) in &lin.coeffs {
+                    match coeff {
+                        1 if x.is_none() => x = Some(name.as_str()),
+                        -1 if y.is_none() => y = Some(name.as_str()),
+                        _ => return None,
+                    }
+                }
+                self.constrain(x, y, lin.constant)
+            }
+            _ => None,
+        }
+    }
+
+    fn eliminate(&mut self, name: &str) -> Option<()> {
+        let mut lower = Vec::new();
+        let mut upper = Vec::new();
+        self.bounds.retain(|&(x, y), &mut c| {
+            if x == Some(name) {
+                upper.push((y, c));
+            } else if y == Some(name) {
+                lower.push((x, c));
+            } else {
+                return true;
+            }
+            false
+        });
+        for (x, a) in lower {
+            for &(y, b) in &upper {
+                self.constrain(x, y, a.checked_add(b)?)?;
+            }
+        }
+        Some(())
+    }
+}
+
+impl AppendInput<'_> {
+    fn format_local(&self, st: &VerifyState, run: &AppendRun, var: &str) -> bool {
+        let Some((buffer, constructor)) = self.format else {
+            return false;
+        };
+        let Some((path, serial)) = var.split_once('#') else {
+            return false;
+        };
+        let root = path.split('.').next().unwrap_or(path);
+        (root == buffer || root == "cond" || root.strip_prefix("ret_") == Some(constructor))
+            && !st.var_types.contains_key(root)
+            && serial
+                .split('.')
+                .next()
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|n| n > run.counter && n <= st.ssa_counter)
+    }
+
+    fn retained_facts(
+        &self,
+        st: &VerifyState,
+        run: &AppendRun,
+        live: &HashSet<&str>,
+        extent: (&str, i128),
+    ) -> Option<(Vec<Formula>, Vec<Formula>)> {
+        let mut diffs = DifferenceBounds::default();
+        for fact in st.path_conds.iter().skip(run.from) {
+            diffs.insert(fact)?;
+        }
+        let (id, n) = extent;
+        diffs.constrain(Some(id), None, n.checked_neg()?)?;
+        diffs.constrain(None, Some(id), n)?;
+        let retained = |name: &str| live.contains(name) || run.entry.contains(name);
+        let dead: BTreeSet<_> = diffs
+            .bounds
+            .keys()
+            .flat_map(|&(x, y)| [x, y])
+            .flatten()
+            .filter(|name| {
+                !retained(name)
+                    && (self.entry.contains(*name)
+                        || self.temporaries.contains(*name)
+                        || self.format_local(st, run, name))
+            })
+            .collect();
+        let size = diffs.bounds.len();
+        for name in dead {
+            diffs.eliminate(name)?;
+            if diffs.bounds.len() > size {
+                return None;
+            }
+        }
+        let mut saved = Vec::new();
+        let mut current = Vec::new();
+        while let Some(((x, y), c)) = diffs.bounds.pop_last() {
+            let mut lin = LinExpr::constant(c);
+            if let Some(v) = x {
+                lin.coeffs.insert(v.into(), 1);
+            }
+            if let Some(v) = y {
+                lin.coeffs.insert(v.into(), -1);
+            }
+            let fact = if diffs.bounds.get(&(y, x)) == Some(&c.checked_neg()?) {
+                diffs.bounds.remove(&(y, x));
+                Formula::eq(lin, LinExpr::constant(0))
+            } else {
+                Formula::Le(lin)
+            };
+            if [x, y].into_iter().flatten().any(retained) {
+                current.push(fact);
+            } else {
+                saved.push(fact);
+            }
+        }
+        Some((saved, current))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VerifyState {
     pub(crate) crate_name: String,
     pub(crate) floats: Shared<BTreeMap<String, FloatValue>>,
@@ -157,6 +311,7 @@ pub(crate) struct VerifyState {
     pub(crate) argc_ssa: Option<String>,
     pub(crate) linear_state: Shared<HashMap<String, (String, Ownership, ResourceStatus)>>,
     pub(crate) path_conds: Facts,
+    append_run: Option<AppendRun>,
     pub(crate) join_bounds: Shared<BTreeMap<String, (i128, i128)>>,
     pub(crate) join_run: Option<(Vec<u32>, usize)>,
     pub(crate) terms: TermTable,
@@ -235,6 +390,7 @@ impl VerifyState {
             linear_state: Shared::default(),
             terms: Rc::clone(&path_conds.terms),
             path_conds,
+            append_run: None,
             join_bounds: Shared::default(),
             join_run: None,
             ranges: Shared::default(),
@@ -332,6 +488,99 @@ impl VerifyState {
                 self.join_bounds.insert(id.clone(), (n, n));
             }
         }
+    }
+
+    pub(crate) fn append_input<'a>(
+        &self,
+        statement: u32,
+        receiver: &'a str,
+        consumed: &'a str,
+        format: Option<(&'a str, &'a str)>,
+    ) -> AppendInput<'a> {
+        let mut input = AppendInput {
+            statement,
+            receiver,
+            consumed,
+            format,
+            entry: HashSet::new(),
+            temporaries: HashSet::new(),
+            start: self.path_conds.len(),
+        };
+        for (path, id) in &self.ssa_map {
+            let root = path.split('.').next().unwrap_or(path);
+            if root == receiver && !self.arrays.contains_key(root) && !is_element(path) {
+                input.entry.insert(id.clone());
+            } else if root == consumed && !self.arrays.contains_key(root) && !is_element(path) {
+                input.temporaries.insert(id.clone());
+            }
+        }
+        input
+    }
+
+    pub(crate) fn compact_append(&mut self, mut input: AppendInput<'_>) {
+        let AppendInput {
+            statement,
+            receiver,
+            consumed,
+            start,
+            ..
+        } = input;
+        let belongs = |path: &str, root: &str| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        let mut live = HashSet::new();
+        let previous = self.append_run.take();
+        let mut pinned = None;
+        for (path, id) in self.ssa_map.iter() {
+            if belongs(path, consumed) && !self.arrays.contains_key(consumed) && !is_element(path) {
+                input.temporaries.insert(id.clone());
+                continue;
+            }
+            live.insert(id.as_str());
+            if belongs(path, receiver) {
+                if let Some((array, n)) = self.sequences.get(id) {
+                    if self.content.get(&format!("$append:{array}")) == Some(id) {
+                        let Some(n) = n.as_const() else { return };
+                        if pinned.is_some() || self.join_bounds.get(id) != Some(&(n, n)) {
+                            return;
+                        }
+                        pinned = Some((id.clone(), n));
+                    }
+                }
+            }
+        }
+        let Some((id, n)) = pinned else { return };
+        let mut from = start;
+        let mut entry = None;
+        if let Some(run) = previous.filter(|run| {
+            run.statement.checked_add(2) == Some(statement)
+                && run.receiver == receiver
+                && run.from <= start
+                && !live.contains(run.extent.as_str())
+        }) {
+            if let Some((saved, current)) = input.retained_facts(self, &run, &live, (&id, n)) {
+                entry = Some(run.entry);
+                self.path_conds.truncate(run.from);
+                self.path_conds.extend(saved);
+                from = self.path_conds.len();
+                self.path_conds.extend(current);
+                self.join_bounds.remove(&run.extent);
+                self.sequences.remove(&run.extent);
+            }
+        }
+        self.append_run = Some(AppendRun {
+            statement,
+            receiver: receiver.into(),
+            entry: entry.unwrap_or_else(|| input.entry.into()),
+            counter: self.ssa_counter,
+            from,
+            extent: id,
+        });
+        self.ssa_map.retain(|path, _| !belongs(path, consumed));
+        self.var_types.remove(consumed);
+        self.var_ownership.remove(consumed);
+        self.locals.remove(consumed);
     }
 
     pub(crate) fn proved_by_join_bounds(&self, goal: &Formula) -> bool {
@@ -749,5 +998,60 @@ impl VerifyState {
             LinExpr::var(var),
             LinExpr::constant(MAX_SLICE_LEN),
         ));
+    }
+}
+
+#[cfg(test)]
+fn test_append(st: &mut VerifyState, n: u32) -> Formula {
+    let tmp = format!("item{n}");
+    st.bind_ssa(tmp.clone(), tmp.clone());
+    st.assume_i64_range(&tmp);
+    let input = st.append_input(2 * n, "v", &tmp, None);
+    let start = input.start;
+    let id = st.fresh("v.len");
+    let array = format!("array{n}");
+    st.content.insert(format!("$append:{array}"), id.clone());
+    st.bind_ssa("v.len".into(), id.clone());
+    st.sequences.insert(id.clone(), (array, LinExpr::var(&id)));
+    let current = Formula::eq(LinExpr::var(&id), LinExpr::constant(n.into()));
+    st.path_conds.push(current.clone());
+    st.pin_sequence_extents(start);
+    st.compact_append(input);
+    current
+}
+
+#[test]
+fn tests_m2_compact_appends_preserve_unrelated_facts() {
+    for fact in [
+        Formula::False,
+        Formula::Unknown("opaque".into()),
+        Formula::Le(LinExpr::constant(1)),
+        Formula::Le(LinExpr::var("?cmp:nan:x#1")),
+        Formula::Le(LinExpr::var("a.[0]#2")),
+        Formula::Le(LinExpr::var("unmapped#3")),
+        Formula::Le(LinExpr::var("v.unrelated#4")),
+        Formula::Le(LinExpr::var("$smt_read5")),
+    ] {
+        let mut st = VerifyState::new();
+        test_append(&mut st, 1);
+        st.path_conds.push(fact.clone());
+        test_append(&mut st, 2);
+        test_append(&mut st, 3);
+        assert!(st.path_conds.iter().any(|f| f == &fact), "{fact:?}");
+    }
+}
+
+#[test]
+fn tests_m2_compact_appends_keep_entry_facts_and_current_extent() {
+    let mut st = VerifyState::new();
+    let entry = Formula::eq(LinExpr::var("input"), LinExpr::constant(17));
+    st.assume_guard(entry.clone());
+    for n in 1..=300 {
+        let current = test_append(&mut st, n);
+        assert!(st.path_conds.len() <= 5);
+        assert_eq!(st.path_conds.iter().next(), Some(&entry));
+        assert!(st.path_conds.iter().any(|f| f == &current));
+        assert_eq!(st.sequences.len(), 1);
+        assert_eq!(st.join_bounds.len(), 1);
     }
 }

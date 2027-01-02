@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn shared_wildcards_preserve_default_origins_and_isolate_writes() {
+    let mut ids = Ids::new();
+    let roots = [0, 1].map(|i| ids.id(Source::Entry(i)));
+    let value = ids.id(Source::Entry(2));
+    let mut shared = Paths::new();
+    for holder in roots {
+        let default = content(&mut ids, holder);
+        let old = ids.project(&default, ANY_INDEX, &Freed::new(), 0);
+        embed(&mut shared, ANY_INDEX, &old);
+    }
+    write(&mut shared, "[*].ptr", &single(value), false);
+    let shared = Rc::new(shared);
+    let [mut a, b] = roots.map(|holder| Cell {
+        shared: Some((cell_origin(&mut ids, holder), shared.clone())),
+        paths: Default::default(),
+    });
+    for (cell, holder) in [(&a, roots[0]), (&b, roots[1])] {
+        let mut expected = content(&mut ids, holder);
+        embed(&mut expected, "", &shared);
+        assert_eq!(**cell, expected);
+        assert_eq!(
+            ids.project(cell, ANY_INDEX, &Freed::new(), 0),
+            ids.project(&shared, ANY_INDEX, &Freed::new(), 0)
+        );
+    }
+    a.get_mut("[*].ptr").unwrap().insert(value, KILLED);
+    assert!(a.shared.is_none());
+    assert_eq!(a["[*].ptr"][&value], KILLED);
+    assert_eq!(b["[*].ptr"][&value], 0);
+}
+
+#[test]
+fn coverage_indexes_current_and_aged_origins_separately() {
+    let mut ids = Ids::new();
+    let root = ids.id(Source::Site(Span::new(1, 1), 0, 0));
+    let child = ids.field(root, ".buf");
+    let pointer = ids.field(child, ".ptr");
+    let previous = ids.aged(pointer, &BTreeSet::from([root.0]));
+    let sibling = ids.field(root, ".other");
+    for i in 1..=300 {
+        let site = ids.id(Source::Site(Span::new(1, 1), i, 0));
+        ids.field(site, ".buf.ptr");
+    }
+    assert_eq!(ids.coverage_work(root), 4);
+    assert_eq!(
+        ids.covered_by(root),
+        Origins::from([root, child, pointer, sibling])
+    );
+    assert_eq!(ids.covered_by(child), Origins::from([child, pointer]));
+    assert_eq!(
+        ids.covered_by((root.0, true)),
+        Origins::from([(root.0, true), previous])
+    );
+}
+
+#[test]
 fn placement_boundary_is_send_and_sync() {
     fn shareable<T: Send + Sync>() {}
     shareable::<Context<'_, '_>>();

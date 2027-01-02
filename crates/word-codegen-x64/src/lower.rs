@@ -1,5 +1,28 @@
 use super::*;
 
+#[cfg(test)]
+#[test]
+fn single_use_integer_comparison_branches_directly() {
+    let tokens =
+        word_parse::lexer::tokenize("pub fn pick(x: i64) -> i64 { if x < 0 { ret 7; } ret x; }")
+            .unwrap();
+    let program = word_parse::parser::Parser::new(tokens)
+        .parse_program()
+        .unwrap();
+    let module = compile_to_ir(
+        &program,
+        LowerOptions {
+            keep_pub_exports: true,
+        },
+    )
+    .unwrap();
+    let mut cg = CodegenX64::new(&module, false);
+    let func = &module.functions[module.fn_index["pick"].0 as usize];
+    cg.emit_function_body(&module, func).unwrap();
+    assert!(cg.code.windows(2).any(|w| matches!(w, [0x0f, 0x8c | 0x8d])));
+    assert!(!cg.code.windows(2).any(|w| matches!(w, [0x0f, 0x9c | 0x9d])));
+}
+
 impl CodegenX64 {
     pub(super) fn compile_ir_fn(&mut self, module: &IrModule, func: &IrFunc) -> Result<(), String> {
         let start = self.code.len();
@@ -52,6 +75,21 @@ impl CodegenX64 {
                 select::Exit::Normal => bb.insts.as_slice(),
                 select::Exit::Select(_) => &bb.insts[..bb.insts.len() - 1],
             };
+            let mut branch = None;
+            if let (
+                select::Exit::Normal,
+                Terminator::Branch { cond, .. },
+                Some(Inst::BinOp { dst, op, lhs, rhs }),
+            ) = (&exits[bb_idx], &bb.term, insts.last())
+            {
+                let ty = value_type(func, *lhs)?;
+                if dst == cond && uses[dst.0 as usize] == 1 && !ty.is_float() {
+                    if let Some(cc) = integer::condition(*op, ty.is_unsigned64()) {
+                        branch = Some((cc, frame.value(*lhs)?, frame.value(*rhs)?));
+                        insts = &insts[..insts.len() - 1];
+                    }
+                }
+            }
             block_offsets[bb_idx] = Some(self.code.len());
             if let Some(plan) = vectors[bb_idx].as_ref().filter(|_| !self.is_baremetal) {
                 sse2::emit(self, |v| frame.value(v), plan)?;
@@ -75,7 +113,7 @@ impl CodegenX64 {
                     block_fixups.push((self.emit_jmp_placeholder(), select.target));
                 }
             } else {
-                self.emit_terminator(func, &frame, bb, bb_idx, &mut block_fixups)?;
+                self.emit_terminator(func, &frame, bb, bb_idx, branch, &mut block_fixups)?;
             }
         }
 
@@ -275,6 +313,7 @@ impl CodegenX64 {
         frame: &FrameLayout,
         bb: &BasicBlock,
         bb_idx: usize,
+        branch: Option<(u8, Operand, Operand)>,
         block_fixups: &mut Vec<(usize, usize)>,
     ) -> Result<(), String> {
         match &bb.term {
@@ -316,18 +355,28 @@ impl CodegenX64 {
 
                 let then_copies = frame.allocation.edge_copies(then_block, then_args)?;
                 let else_copies = frame.allocation.edge_copies(else_block, else_args)?;
-                self.emit_test(frame.value(*cond)?);
+                let yes = if let Some((cc, lhs, rhs)) = branch {
+                    if rhs == Operand::Imm(0) {
+                        self.emit_test(lhs);
+                    } else {
+                        self.emit_cmp(lhs, rhs);
+                    }
+                    0x80 | cc
+                } else {
+                    self.emit_test(frame.value(*cond)?);
+                    0x85
+                };
 
                 let (last_idx, last_copies) = if else_copies.is_empty()
                     && (then_idx == bb_idx + 1 || !then_copies.is_empty())
                 {
-                    block_fixups.push((self.emit_jz_placeholder(), else_idx));
+                    block_fixups.push((self.emit_jcc_placeholder(yes ^ 1), else_idx));
                     (then_idx, then_copies)
                 } else if then_copies.is_empty() {
-                    block_fixups.push((self.emit_jnz_placeholder(), then_idx));
+                    block_fixups.push((self.emit_jcc_placeholder(yes), then_idx));
                     (else_idx, else_copies)
                 } else {
-                    let jz_else = self.emit_jz_placeholder();
+                    let jz_else = self.emit_jcc_placeholder(yes ^ 1);
                     self.emit_edge_copies(frame, then_copies);
                     block_fixups.push((self.emit_jmp_placeholder(), then_idx));
                     self.patch_rel32_unchecked(jz_else, self.code.len());

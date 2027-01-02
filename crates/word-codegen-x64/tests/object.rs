@@ -504,7 +504,7 @@ fn division_and_stores_remain_conditional() {
                 ret x;
             }}"#
         ));
-        assert!(code.windows(2).any(|w| matches!(w, [0x0f, 0x84 | 0x85])));
+        assert!(code.windows(2).any(|w| matches!(w, [0x0f, 0x8c | 0x8d])));
         assert!(!code.windows(2).any(|w| matches!(w, [0x0f, 0x40..=0x4f])));
     }
 }

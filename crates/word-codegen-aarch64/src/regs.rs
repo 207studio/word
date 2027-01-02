@@ -14,8 +14,10 @@ pub(super) fn is_immediate(n: i64) -> bool {
 #[derive(Clone, Copy)]
 pub(super) enum Fusion {
     Branch(u32),
+    Test,
+    EdgeAdd(ValueId),
     ZeroBranch {
-        reg: u32,
+        value: ValueId,
         equal: bool,
     },
     Madd {
@@ -36,13 +38,21 @@ pub(super) enum Fusion {
     },
 }
 
+fn emitted(inst: &Inst, allocation: &Allocation) -> bool {
+    !matches!(inst, Inst::ConstInt { dst, .. } if matches!(allocation.location(*dst), Some(Immediate(_))))
+}
+
+fn last_emitted<'a>(bb: &'a BasicBlock, allocation: &Allocation) -> Option<&'a Inst> {
+    bb.insts.iter().rfind(|i| emitted(i, allocation))
+}
+
 fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
     use word_ir::IrBinOp::{Add, BitAnd, BitOr, BitXor, Mul, Shl, Shr, WrappingAdd, WrappingMul};
     let uses = func.use_counts();
     let mut fused = vec![None; uses.len()];
     for bb in &func.blocks {
         if let (Some(Inst::BinOp { dst, op, lhs, .. }), Terminator::Branch { cond, .. }) =
-            (bb.insts.last(), &bb.term)
+            (last_emitted(bb, allocation), &bb.term)
         {
             if dst == cond && uses[dst.0 as usize] == 1 {
                 let ty = func.value_types[lhs.0 as usize];
@@ -55,6 +65,31 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
         for (index, pair) in bb.insts.windows(2).enumerate() {
             if index < next {
                 continue;
+            }
+            if let Inst::BinOp {
+                dst: mask,
+                op: BitAnd,
+                ..
+            } = &pair[0]
+            {
+                if let Some(Inst::BinOp {
+                    dst,
+                    op: IrBinOp::Eq | IrBinOp::Ne,
+                    lhs,
+                    rhs,
+                }) = bb.insts[index + 1..]
+                    .iter()
+                    .find(|i| emitted(i, allocation))
+                {
+                    if matches!(fused[dst.0 as usize], Some(Fusion::Branch(_)))
+                        && uses[mask.0 as usize] == 1
+                        && ((lhs == mask && allocation.location(*rhs) == Some(Immediate(0)))
+                            || (rhs == mask && allocation.location(*lhs) == Some(Immediate(0))))
+                    {
+                        fused[mask.0 as usize] = Some(Fusion::Test);
+                        continue;
+                    }
+                }
             }
             if let [Inst::BinOp {
                 dst: address,
@@ -141,6 +176,26 @@ fn fusions(func: &IrFunc, allocation: &Allocation) -> Vec<Option<Fusion>> {
                 load,
             });
         }
+        if let (
+            Some(Inst::BinOp {
+                dst,
+                op: Add | WrappingAdd,
+                lhs,
+                rhs,
+            }),
+            Terminator::Jump { target, args },
+        ) = (bb.insts.last(), &bb.term)
+        {
+            if next < bb.insts.len()
+                && args.as_slice() == [*dst]
+                && uses[dst.0 as usize] == 1
+                && matches!(allocation.location(*rhs), Some(Immediate(_)))
+                && matches!(allocation.location(*lhs), Some(Reg(_)))
+                && matches!(func.blocks.get(target.0 as usize).map(|b| b.params.as_slice()), Some([(p, IrType::I64 | IrType::U64 | IrType::Usize)]) if p == lhs)
+            {
+                fused[dst.0 as usize] = Some(Fusion::EdgeAdd(*lhs));
+            }
+        }
     }
     fused
 }
@@ -204,20 +259,20 @@ impl FnLayout {
             if !matches!(exit, select::Exit::Normal) {
                 continue;
             }
-            let Some(&Inst::BinOp { dst, lhs, rhs, .. }) = bb.insts.last() else {
+            let Some(&Inst::BinOp { dst, lhs, rhs, .. }) = last_emitted(bb, &allocation) else {
                 continue;
             };
-            if let (
-                Some(Fusion::Branch(cc @ (COND_EQ | COND_NE))),
-                Some(Reg(reg)),
-                Some(Immediate(0)),
-            ) = (
-                fused[dst.0 as usize],
-                allocation.location(lhs),
-                allocation.location(rhs),
-            ) {
+            if let Some(Fusion::Branch(cc @ (COND_EQ | COND_NE))) = fused[dst.0 as usize] {
+                let value = match (allocation.location(lhs), allocation.location(rhs)) {
+                    (Some(Reg(_) | Stack(_)), Some(Immediate(0))) => lhs,
+                    (Some(Immediate(0)), Some(Reg(_) | Stack(_))) => rhs,
+                    _ => continue,
+                };
+                if matches!(fused[value.0 as usize], Some(Fusion::Test)) {
+                    continue;
+                }
                 fused[dst.0 as usize] = Some(Fusion::ZeroBranch {
-                    reg: u32::from(reg),
+                    value,
                     equal: cc == COND_EQ,
                 });
             }
@@ -490,6 +545,7 @@ impl CodegenAArch64 {
         layout: &FnLayout,
     ) -> Result<(), String> {
         match layout.loc(v)? {
+            FReg(s) if u32::from(s) == reg => {}
             FReg(s) => self.emit_u32(num::enc_fmov(reg, s.into(), ty)),
             Stack(i) => self.emit_load_fp(
                 reg,

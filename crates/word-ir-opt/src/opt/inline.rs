@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use word_ir::cfg::{loop_depths, recursive_functions};
 use word_ir::{
-    BasicBlock, BlockId, Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, SlotId, Terminator,
-    ValueId,
+    BasicBlock, BlockId, Inst, IrFunc, IrModule, IrParam, IrRetTy, IrType, MemWidth, SlotId,
+    Terminator, ValueId,
 };
 
 use super::{analyze_slots, visit_inst_uses, visit_term_uses};
@@ -98,6 +98,38 @@ struct Body {
     tiny: bool,
     depths: Vec<usize>,
     bytes: usize,
+    scalar_refs: BTreeSet<ValueId>,
+}
+
+fn scalar_ref(func: &IrFunc, ptr: ValueId) -> bool {
+    let mut read = false;
+    let mut written = false;
+    for block in &func.blocks {
+        if block.term.uses().contains(&ptr) {
+            return false;
+        }
+        for inst in &block.insts {
+            match *inst {
+                Inst::Load {
+                    addr,
+                    offset: 0,
+                    width: MemWidth::I64,
+                    dst,
+                } if addr == ptr && func.value_types[dst.0 as usize] == IrType::I64 => read = true,
+                Inst::Store {
+                    addr,
+                    offset: 0,
+                    width: MemWidth::I64,
+                    val,
+                } if addr == ptr && func.value_types[val.0 as usize] == IrType::I64 => {
+                    written = true
+                }
+                _ if inst.uses().contains(&ptr) => return false,
+                _ => {}
+            }
+        }
+    }
+    read && written
 }
 
 fn leaf_cost(func: &IrFunc) -> usize {
@@ -214,11 +246,12 @@ impl Body {
         {
             return None;
         }
-        let leaf = func.blocks.len() == 1
-            && func.blocks[0]
-                .insts
-                .iter()
-                .all(|i| i.is_pure() || matches!(i, Inst::Load { .. }));
+        let read_only = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .all(|i| i.is_pure() || matches!(i, Inst::Load { .. }));
+        let leaf = func.blocks.len() == 1 && read_only;
         let large_expansion = !shared && size + SMALL_BODY * calls > MAX_HOT_BODY;
         let depths = loop_depths(func);
         let has_loop = depths.iter().any(|&depth| depth != 0);
@@ -228,7 +261,24 @@ impl Body {
         {
             return None;
         }
-        let hot_only = size > MAX_BODY || shared && has_loop;
+        let hot_only = size > MAX_BODY || shared && has_loop && !read_only;
+        let cursor = has_loop
+            || func
+                .params
+                .iter()
+                .any(|p| matches!(p, IrParam::Slice { .. }));
+        let scalar_refs = func
+            .params
+            .iter()
+            .filter_map(|param| match *param {
+                IrParam::Scalar {
+                    val,
+                    ty: IrType::Ptr,
+                    ..
+                } if cursor && scalar_ref(func, val) => Some(val),
+                _ => None,
+            })
+            .collect();
         Some(Self {
             func: func.clone(),
             params,
@@ -239,6 +289,7 @@ impl Body {
             tiny,
             depths,
             bytes,
+            scalar_refs,
         })
     }
 
@@ -269,9 +320,12 @@ impl Body {
             && args
                 .iter()
                 .zip(&self.params)
-                .all(|(&a, &(_, ty, aggregate))| {
+                .all(|(&a, &(param, ty, aggregate))| {
                     caller.value_types[a.0 as usize] == ty
-                        && (aggregate || !storage.contains_key(&a))
+                        && (aggregate
+                            || storage
+                                .get(&a)
+                                .is_none_or(|&size| size == 8 && self.scalar_refs.contains(&param)))
                 })
             && dst
                 .iter()

@@ -156,8 +156,14 @@ struct ContractChanges {
 }
 
 impl ContractChanges {
-    fn tests_changed(&mut self, agent: &str, original: &ast::Program, branch: &ast::Program) {
-        let tests = |f: &&ast::FnDecl| f.name.starts_with("test_");
+    fn tests_changed(
+        &mut self,
+        agent: &str,
+        original: &ast::Program,
+        branch: &ast::Program,
+        reached: &BTreeSet<String>,
+    ) {
+        let tests = |f: &&ast::FnDecl| f.name.starts_with("test_") || reached.contains(&f.name);
         let current: BTreeMap<_, _> = branch
             .functions
             .iter()
@@ -170,6 +176,19 @@ impl ContractChanges {
                     || spec_lock::body_source(f) != spec_lock::body_source(next)
             }) {
                 self.tests.insert(format!("{agent}:{}", f.name));
+            }
+        }
+        for d in &original.drops {
+            if reached.contains(&format!("drop {}", d.type_name))
+                && branch
+                    .drops
+                    .iter()
+                    .find(|next| next.type_name == d.type_name)
+                    .is_none_or(|next| {
+                        spec_lock::drop_changed(d, next) || d.effects != next.effects
+                    })
+            {
+                self.tests.insert(format!("{agent}:drop:{}", d.type_name));
             }
         }
     }
@@ -274,8 +293,9 @@ pub fn run_parallel_op(
     let mut b_changed = Vec::new();
     let mut conflicts = Vec::new();
     let mut contracts = ContractChanges::default();
-    contracts.tests_changed("agent_a", &base, &prog_a);
-    contracts.tests_changed("agent_b", &base, &prog_b);
+    let reached = spec_lock::test_bodies(&base);
+    contracts.tests_changed("agent_a", &base, &prog_a, &reached);
+    contracts.tests_changed("agent_b", &base, &prog_b, &reached);
 
     for name in &all_fns {
         let original = base_decls.get(name);
@@ -633,6 +653,7 @@ impl WorkspaceChanges {
                             &format!("{agent}:{}", path.display()),
                             &old,
                             &branch,
+                            &spec_lock::test_bodies(&old),
                         );
                     }
                 }
@@ -647,18 +668,24 @@ impl WorkspaceChanges {
         policy: crate::ws::ContractPolicy,
         tests: &BTreeMap<&str, BTreeSet<String>>,
     ) -> Result<(), PkgError> {
+        let empty = BTreeMap::new();
         let issues = crate::ws::workspace_contracts(
             baseline,
             ws,
-            crate::ws::ContractScope::RemovedSources(tests),
+            crate::ws::ContractScope::RemovedSources(if policy.lock.tests {
+                tests
+            } else {
+                &empty
+            }),
             policy.lock,
         )
         .map_err(|message| PkgError::new(PkgErrorCode::ParseError, message))?;
         for d in issues {
             let owner = &d.crate_name;
-            self.contracts.test_break |= tests
+            let reached = tests
                 .get(owner.as_str())
-                .is_some_and(|locked| locked.contains(&d.function));
+                .is_some_and(|names| names.contains(&d.function));
+            self.contracts.test_break |= policy.lock.tests && reached;
             let spec = &baseline.graph.crates[owner];
             let local = spec
                 .manifest_path
@@ -674,7 +701,7 @@ impl WorkspaceChanges {
             let key = format!("{owner}:{}", d.function.replace(' ', ":"));
             for agent in agents.map_or(&["merged"][..], Vec::as_slice) {
                 self.contracts.record(agent, &key, true);
-                if d.function.starts_with("test_") {
+                if reached || d.function.starts_with("test_") {
                     self.contracts.tests.insert(format!("{agent}:{key}"));
                 }
             }
@@ -709,7 +736,7 @@ impl WorkspaceChanges {
             .map(spec_lock::workspace_trap_bodies)
             .unwrap_or_default();
         let tests = baseline
-            .filter(|_| policy.lock.tests)
+            .or(restored.as_ref())
             .map(spec_lock::workspace_test_bodies)
             .unwrap_or_default();
         if let Some(base) = baseline {
@@ -745,7 +772,7 @@ impl WorkspaceChanges {
                 });
             let file = path.display().to_string();
             let locked = spec_lock::WorkspaceLocks {
-                tests: tests.get(owner),
+                tests: tests.get(owner).filter(|_| policy.lock.tests),
                 helpers: helpers.get(owner),
             };
             let parse = |text: Option<&str>| {
@@ -759,9 +786,8 @@ impl WorkspaceChanges {
                 .get(rel)
                 .and_then(|f| std::str::from_utf8(&f.bytes).ok());
             let mut branch_issues = BTreeMap::new();
-            let mut branches = Vec::new();
-            let mut helper_changes = Vec::new();
-            let direct = self.contracts.tests.len();
+            let empty = BTreeSet::new();
+            let reached = tests.get(owner).unwrap_or(&empty);
             for (agent, source) in [("agent_a", a), ("agent_b", b)] {
                 if source == base {
                     continue;
@@ -769,20 +795,7 @@ impl WorkspaceChanges {
                 let program = parse(source.as_deref())?;
                 let (_, hashes) = workspace_hashes(&program);
                 self.contracts
-                    .tests_changed(&format!("{agent}:{owner}"), &old, &program);
-                if let Some(names) = locked.tests {
-                    for name in names {
-                        if !name.starts_with("test_") && original.get(name) != hashes.get(name) {
-                            helper_changes.push(format!("{agent}:{owner}:{name}"));
-                        }
-                    }
-                }
-                branches.push((agent, source, program, hashes));
-            }
-            if self.contracts.tests.len() == direct {
-                self.contracts.tests.extend(helper_changes);
-            }
-            for (agent, source, program, hashes) in branches {
+                    .tests_changed(&format!("{agent}:{owner}"), &old, &program, reached);
                 for key in original
                     .keys()
                     .chain(hashes.keys())

@@ -409,7 +409,17 @@ fn integer_negation_is_bidirectional_and_excludes_floats() {
             &next.replace("i64", "f64"),
             None,
         );
-        rejected(&dir, VERIFY, "rt.trap");
+        if matches!(op, "==" | "!=") {
+            invoke(&dir, VERIFY, 0);
+            let rev = fixture(
+                &next.replace("i64", "f64"),
+                &base.replace("i64", "f64"),
+                None,
+            );
+            invoke(&rev, VERIFY, 0);
+        } else {
+            rejected(&dir, VERIFY, "rt.trap");
+        }
     }
 }
 

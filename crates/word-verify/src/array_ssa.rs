@@ -330,11 +330,11 @@ impl<'a> UnitCx<'_, 'a> {
         }
         let key = cells(name);
         let next = st.fresh(&key);
+        self.refresh_element_cache(st, name, Some(&next));
         st.bind_ssa(key, next);
-        self.clear_element_cache(st, name);
     }
 
-    fn clear_element_cache(&self, st: &mut VerifyState, name: &str) {
+    fn refresh_element_cache(&self, st: &mut VerifyState, name: &str, snapshot: Option<&str>) {
         if let Some(info) = st
             .tracked(name)
             .filter(|a| a.len <= MAX_PER_KEY_LEN)
@@ -345,6 +345,9 @@ impl<'a> UnitCx<'_, 'a> {
                 if st.ssa_map.contains_key(&key) {
                     let next = st.fresh(&key);
                     self.assume_range_for_type(st, &info.elem, &next);
+                    if let Some(array) = snapshot {
+                        st.equate(&next, self.select(array, LinExpr::constant(k as i128)));
+                    }
                     st.bind_ssa(key, next);
                 }
             }
@@ -411,7 +414,7 @@ impl<'a> UnitCx<'_, 'a> {
             .and_then(|at| usize::try_from(at).ok())
             .filter(|at| *at < len)
         else {
-            self.clear_element_cache(st, name);
+            self.refresh_element_cache(st, name, None);
             return;
         };
         let key = element_key(name, at);

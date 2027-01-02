@@ -1064,18 +1064,66 @@ impl<'a> Scope<'a> {
     }
 }
 
-fn specifies_result(ensures: &[Expr]) -> bool {
+fn may_contain_float<'a>(program: &'a ast::Program, ty: &'a ast::Type) -> bool {
+    use ast::Type::*;
+    let mut pending = vec![ty];
+    let mut visited = BTreeSet::new();
+    while let Some(ty) = pending.pop() {
+        match ty {
+            F32 | F64 | Infer | TypeParam(_) => return true,
+            Array(element, _) | NamedArray(element, _) | Slice(element) => pending.push(element),
+            Struct(name) | Enum(name) | Generic { name, .. } => {
+                if let Generic { args, .. } = ty {
+                    pending.extend(args);
+                }
+                if !visited.insert(name) {
+                    continue;
+                }
+                if let Some(item) = program.structs.iter().find(|s| s.name == *name) {
+                    pending.extend(item.fields.iter().map(|(_, ty)| ty));
+                } else if let Some(item) = program.enums.iter().find(|e| e.name == *name) {
+                    pending.extend(item.variants.iter().filter_map(|v| v.payload.as_ref()));
+                } else if let Some(alias) = program.type_aliases.iter().find(|a| a.name == *name) {
+                    pending.push(&alias.base);
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn specifies_result(program: &ast::Program, ty: &ast::Type, ensures: &[Expr]) -> bool {
     fn independent(expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Var(name) => name != "ret",
             ExprKind::FieldAccess(base, _) | ExprKind::UnOp(_, base) => independent(base),
             ExprKind::BinOp(_, a, b) => independent(a) && independent(b),
+            ExprKind::Call { callee, args, .. }
+                if matches!(
+                    callee.as_str(),
+                    "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+                ) =>
+            {
+                args.len() == 2 && args.iter().all(independent)
+            }
             _ => pure_operand(expr),
         }
     }
     flatten_conjuncts(ensures).into_iter().any(|expr| {
-        let ExprKind::BinOp(ast::BinOp::Eq, left, right) = &expr.kind else {
-            return false;
+        let (left, right) = match &expr.kind {
+            ExprKind::BinOp(ast::BinOp::Eq, a, b) if !may_contain_float(program, ty) => {
+                (&**a, &**b)
+            }
+            ExprKind::Call { callee, args, .. } if callee == "same_value" => {
+                let [a, b] = args.as_slice() else {
+                    return false;
+                };
+                (a, b)
+            }
+            _ => return false,
         };
         [(left, right), (right, left)]
             .into_iter()
@@ -1083,12 +1131,12 @@ fn specifies_result(ensures: &[Expr]) -> bool {
     })
 }
 
-fn is_deterministically_specified(f: &ast::FnDecl) -> bool {
+fn is_deterministically_specified(program: &ast::Program, f: &ast::FnDecl) -> bool {
     f.effects.is_empty()
         && f.params
             .iter()
             .all(|p| p.ownership != ast::Ownership::Inout)
-        && specifies_result(&f.ensures)
+        && specifies_result(program, &f.ret_ty, &f.ensures)
 }
 
 #[derive(Default)]
@@ -1133,7 +1181,7 @@ impl<'a> TestGraph<'a> {
                         .specified_methods
                         .contains(&(iface.as_str(), method.as_str()))
                 });
-            if test || lock_method || !is_deterministically_specified(f) {
+            if test || lock_method || !is_deterministically_specified(program, f) {
                 self.bodies.push((node, owner, name.to_owned()));
             }
         }
@@ -1154,6 +1202,19 @@ impl<'a> TestGraph<'a> {
         }
         locked
     }
+}
+
+pub(crate) fn test_bodies(program: &ast::Program) -> BTreeSet<String> {
+    let sites = sites(program);
+    let targets = TrapTargets::new(program, &sites, None);
+    let mut graph = TestGraph::default();
+    graph.add(&targets, program, &sites, "", "");
+    graph.locked().remove("").unwrap_or_default()
+}
+
+pub(crate) fn drop_changed(old: &ast::DropDecl, new: &ast::DropDecl) -> bool {
+    old.self_name != new.self_name
+        || block_source(&old.body, old.span) != block_source(&new.body, new.span)
 }
 
 pub(crate) fn workspace_test_bodies(
@@ -2324,7 +2385,7 @@ impl<'a> TrapTargets<'a> {
                         .params
                         .iter()
                         .all(|p| p.ownership != ast::Ownership::Inout)
-                    && specifies_result(&method.ensures)
+                    && specifies_result(program, &method.ret_ty, &method.ensures)
                 {
                     self.specified_methods.insert((&iface.name, &method.name));
                 }
@@ -2888,7 +2949,15 @@ fn normalize_comparison(expr: &mut Expr) {
                 };
             }
         }
-        ExprKind::UnOp(_, value) => normalize_comparison(value),
+        ExprKind::UnOp(op, value) => {
+            normalize_comparison(value);
+            if *op == ast::UnOp::Not {
+                if let ExprKind::BinOp(cmp @ (Eq | Ne), _, _) = &mut value.kind {
+                    *cmp = if *cmp == Eq { Ne } else { Eq };
+                    expr.kind = std::mem::replace(&mut value.kind, ExprKind::Unit);
+                }
+            }
+        }
         ExprKind::Call { callee, args, .. } if callee == "assert" => {
             for arg in args {
                 normalize_comparison(arg);
@@ -3710,10 +3779,7 @@ fn check_bindings(
             || baseline
                 .workspace_helpers
                 .is_some_and(|names| names.contains(&key));
-        if locked
-            && (d.self_name != next.self_name
-                || block_source(&d.body, d.span) != block_source(&next.body, next.span))
-        {
+        if locked && drop_changed(d, next) {
             let reason = if test {
                 "changed locked test drop body"
             } else {

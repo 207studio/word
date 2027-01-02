@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use word_ir::cfg::ControlFlow;
-use word_ir::{Inst, IrBinOp, IrFunc, IrType, MemWidth, SlotId, Terminator, ValueId};
+use word_ir::{Inst, IrBinOp, IrFunc, IrRetTy, IrType, MemWidth, SlotId, Terminator, ValueId};
 
 use super::{for_edges, rewrite_func_aliases, width_matches, SlotAnalysis};
 
@@ -16,7 +16,7 @@ struct Local {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Field(SlotId, i32);
 
-pub(super) const MAX_TRANSFER: i32 = 64;
+pub(super) const MAX_TRANSFER: i32 = 96;
 
 #[derive(Clone, Copy)]
 struct Address {
@@ -183,6 +183,14 @@ fn layouts(func: &IrFunc, addresses: &BTreeMap<ValueId, Address>) -> Vec<Layout>
                         layouts[s].mark(at, size).then_some((s, at as usize))
                     };
                     if let (Some((a, x)), Some((b, y))) = (endpoint(&src), endpoint(&dst)) {
+                        if size > 64
+                            && (layouts[a].lanes.len() != size as usize
+                                || layouts[b].lanes.len() != size as usize)
+                        {
+                            layouts[a].escaped = true;
+                            layouts[b].escaped = true;
+                            continue;
+                        }
                         layouts[a].links.push((x, b, y, size as usize));
                         layouts[b].links.push((y, a, x, size as usize));
                     }
@@ -285,7 +293,62 @@ fn split_transfer(
     Some(())
 }
 
+fn forward_return_copy(func: &mut IrFunc) -> bool {
+    let (IrRetTy::SRet(size), [block]) = (func.ret_ty, func.blocks.as_slice()) else {
+        return false;
+    };
+    if !(65..=MAX_TRANSFER).contains(&size) {
+        return false;
+    }
+    let [prefix @ .., Inst::MemCopy {
+        dst: tmp,
+        src,
+        size: first,
+    }, Inst::MemCopy {
+        dst,
+        src: from,
+        size: second,
+    }] = block.insts.as_slice()
+    else {
+        return false;
+    };
+    let Some(temporary) = prefix.iter().find_map(|inst| match inst {
+        Inst::SlotAddr { dst, slot } if dst == tmp => Some(*slot),
+        _ => None,
+    }) else {
+        return false;
+    };
+    if tmp != from
+        || *first != size
+        || *second != size
+        || func.slots[temporary.0 as usize].size != size
+        || func.use_counts()[tmp.0 as usize] != 2
+        || super::analyze_slots(func).pins_frame()
+        || !prefix
+            .iter()
+            .any(|i| matches!(i, Inst::SRetAddr { dst: result } if result == dst))
+        || prefix
+            .iter()
+            .any(|i| matches!(i, Inst::SlotAddr { dst, slot } if *slot == temporary && dst != tmp))
+    {
+        return false;
+    }
+    let transfer = Inst::MemCopy {
+        dst: *dst,
+        src: *src,
+        size,
+    };
+    let keep = prefix.len();
+    let insts = &mut func.blocks[0].insts;
+    insts.truncate(keep);
+    insts.push(transfer);
+    true
+}
+
 pub(super) fn fold_addresses(func: &mut IrFunc, cfg: &ControlFlow, split: bool) -> bool {
+    if split && forward_return_copy(func) {
+        return true;
+    }
     let mut constants = None;
     let mut bulk = false;
     let mut addresses = BTreeMap::new();

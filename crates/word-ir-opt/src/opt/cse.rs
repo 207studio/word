@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
 use word_ir::cfg::ControlFlow;
-use word_ir::{FuncId, Inst, IrBinOp, IrFunc, IrType, IrUnOp, SlotId, StrId, ValueId};
+use word_ir::{
+    FuncId, Inst, IrBinOp, IrFunc, IrParam, IrType, IrUnOp, MemWidth, SlotId, StrId, Terminator,
+    ValueId,
+};
 
 use super::{for_edges, resolve_alias, rewrite_func_aliases, rewrite_inst_uses};
 
@@ -47,25 +50,87 @@ fn read_only(inst: &Inst) -> bool {
     inst.is_pure() || matches!(inst, Inst::Load { .. })
 }
 
+fn predicate(op: IrBinOp, lhs: ValueId, rhs: ValueId) -> Option<(Expression, bool)> {
+    use IrBinOp::*;
+    let (op, a, b, positive) = match op {
+        Lt | Ge => (Lt, lhs, rhs, op == Lt),
+        Gt | Le => (Lt, rhs, lhs, op == Gt),
+        Eq | Ne => (Eq, lhs.min(rhs), lhs.max(rhs), op == Eq),
+        _ => return None,
+    };
+    Some((Expression::Binary(op, a, b), positive))
+}
+
 pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
     let immutable = stable && func.blocks.iter().flat_map(|b| &b.insts).all(read_only);
-    let mut memory = 0;
+    let mut memory = 0usize;
+    let mut facts = BTreeMap::new();
+    let mut conditions = vec![None; func.value_types.len()];
+    let mut folded = false;
     let mut available = BTreeMap::new();
     let mut inserted = Vec::new();
     let mut alias = BTreeMap::new();
     let mut stack = vec![(0usize, None)];
     while let Some((b, checkpoint)) = stack.pop() {
-        if let Some(mark) = checkpoint {
+        if let Some((mark, previous, fact)) = checkpoint {
+            memory = previous;
+            if let Some(key) = fact {
+                facts.remove(&key);
+            }
             for key in inserted.drain(mark..) {
                 available.remove(&key);
             }
             continue;
         }
-        stack.push((b, Some(inserted.len())));
-        memory += usize::from(!immutable);
+        let mut fact = None;
+        let previous = memory;
+        if let &[pred] = cfg.preds[b].as_slice() {
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+                ..
+            } = func.blocks[pred].term
+            {
+                if let Some((key, positive)) = conditions[cond.0 as usize] {
+                    if then_bb != else_bb && !facts.contains_key(&key) {
+                        facts.insert(key, (then_bb.0 as usize == b) == positive);
+                        fact = Some(key);
+                    }
+                }
+            }
+        } else {
+            memory += usize::from(!immutable);
+        }
+        stack.push((b, Some((inserted.len(), previous, fact))));
         func.blocks[b].insts.retain_mut(|inst| {
             rewrite_inst_uses(inst, &alias);
             memory += usize::from(!read_only(inst));
+            if let Inst::BinOp { dst, op, lhs, rhs } = *inst {
+                let ty = func.value_types[lhs.0 as usize];
+                if !ty.is_float() && ty == func.value_types[rhs.0 as usize]
+                    && func.value_types[dst.0 as usize] == IrType::Bool
+                {
+                    if let Some((key, positive)) = predicate(op, lhs, rhs) {
+                        if let Some(&known) = facts.get(&key) {
+                            *inst = Inst::ConstInt { dst, val: i64::from(known == positive), ty: IrType::Bool };
+                            folded = true;
+                        } else {
+                            conditions[dst.0 as usize] = Some((key, positive));
+                        }
+                    }
+                }
+            }
+            if let Inst::Store { addr, offset, width, val } = *inst {
+                let ty = func.value_types[val.0 as usize];
+                if stable && offset == 0 && width == MemWidth::I64 && ty == IrType::I64
+                    && func.params.iter().any(|p| matches!(p, IrParam::Scalar { val, ty: IrType::Ptr, .. } if *val == addr)) {
+                    let key = (ty, Expression::Load(addr, offset, width as u8, memory));
+                    available.insert(key, val);
+                    inserted.push(key);
+                }
+                return true;
+            }
             let Some((dst, expr)) = expression(inst, stable.then_some(memory)) else {
                 return true;
             };
@@ -82,7 +147,7 @@ pub(super) fn run(func: &mut IrFunc, cfg: &ControlFlow, stable: bool) -> bool {
         stack.extend(cfg.children[b].iter().rev().map(|&child| (child, None)));
     }
     rewrite_func_aliases(func, &alias);
-    !alias.is_empty()
+    folded || !alias.is_empty()
 }
 
 pub(super) fn simplify_params(func: &mut IrFunc) -> bool {

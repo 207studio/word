@@ -66,7 +66,7 @@ impl WildcardMatches {
         &mut self,
         ids: &mut Ids,
         paths: &Paths,
-        cells: &BTreeMap<Origin, Paths>,
+        cells: &super::Cells,
         prefix: &str,
         want: &[&str],
     ) {
@@ -86,7 +86,7 @@ impl WildcardMatches {
                 let o = ids.field(o, &rest);
                 if depth < want.len() {
                     let default;
-                    let cell = match cells.get(&o) {
+                    let cell: &Paths = match cells.get(&o) {
                         Some(cell) => cell,
                         None => {
                             default = content(ids, o);
@@ -247,6 +247,85 @@ impl<'t, 'a> Flow<'t, 'a> {
         self.age(&sites);
     }
 
+    fn shared_writes(
+        &mut self,
+        callee: &Placement,
+        before: &[Rc<Val>],
+        span: Span,
+        site: u32,
+        releases: &BTreeMap<Origin, Argument<'_>>,
+    ) -> Option<(Slot, Paths)> {
+        let ((i, path, key), first) = callee.cells.first_key_value()?;
+        if path.contains('*')
+            || !releases.is_empty()
+            || key != ANY_INDEX
+            || !callee.fresh_cells.is_empty()
+            || !first
+                .get(&crate::prov::Outside::Entry(
+                    *i,
+                    format!("{path}*{ANY_INDEX}"),
+                ))
+                .is_some_and(|dead| !dead)
+            || callee.cells.keys().any(|(arg, place, field)| {
+                arg != i || place != path || !field.starts_with(ANY_INDEX)
+            })
+        {
+            return None;
+        }
+        for ((param, _), guards) in &callee.kills {
+            let arg = before.get(*param)?;
+            if !guards.iter().any(|(g, test)| {
+                g == param && !test.contains('*') && is_zero(&self.project(&arg.prov, test, 0))
+            }) {
+                return None;
+            }
+        }
+        let v = before.get(*i)?;
+        let mut targets = self
+            .project(&v.prov, path, v.sweep)
+            .remove("")
+            .unwrap_or_default();
+        targets.remove(&ZERO);
+        if targets.is_empty()
+            || targets.keys().any(|o| {
+                self.st
+                    .cells
+                    .get(o)
+                    .is_some_and(|cell| cell.shared.is_none())
+            })
+        {
+            return None;
+        }
+        let mut shared = Paths::new();
+        for ((_, _, key), slot) in &callee.cells {
+            let got = self.import(slot, before, span, site, releases);
+            write(&mut shared, key, &got, false);
+        }
+        if !shared.contains_key(ANY_INDEX) || shared.len() >= crate::prov::KEY_LIMIT {
+            return None;
+        }
+        Some((targets, shared))
+    }
+
+    fn apply_shared_writes(&mut self, targets: Slot, shared: Paths) {
+        let shared = Rc::new(shared);
+        let cells = Rc::make_mut(&mut self.st.cells);
+        for holder in targets.into_keys() {
+            let default = cells
+                .get(&holder)
+                .and_then(|cell| cell.shared.as_ref())
+                .map(|(o, _)| *o)
+                .unwrap_or_else(|| super::cell_origin(&mut self.ids, holder));
+            cells.insert(
+                holder,
+                super::Cell {
+                    shared: Some((default, shared.clone())),
+                    paths: Default::default(),
+                },
+            );
+        }
+    }
+
     pub(super) fn import_cells(
         &mut self,
         callee: &Placement,
@@ -398,7 +477,12 @@ impl<'t, 'a> Flow<'t, 'a> {
                     self.import(slot, &before, e.span, site, &releases),
                 ));
             }
-            let cells = self.import_cells(callee_out, &before, e.span, site, &releases);
+            let shared = self.shared_writes(callee_out, &before, e.span, site, &releases);
+            let cells = if shared.is_some() {
+                Vec::new()
+            } else {
+                self.import_cells(callee_out, &before, e.span, site, &releases)
+            };
             for (path, slot) in &callee_out.rets {
                 let got = self.import(slot, &before, e.span, site, &releases);
                 embed(&mut ret, path, &got);
@@ -412,7 +496,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                     format!("double free: `{}` frees a buffer of `{}` that was (or may have been) freed already", callee, args[i].to_source())
                 },
             );
-            self.apply_cells(cells);
+            if let Some((targets, writes)) = shared {
+                self.apply_shared_writes(targets, writes);
+            } else {
+                self.apply_cells(cells);
+            }
         } else {
             let all = self.st.vars[base..]
                 .iter()
@@ -685,7 +773,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     self.free(&first, a, e.span);
                 }
                 let held = self.read_cells(first.scalar(), "", 0);
-                Rc::make_mut(&mut self.st.cells).insert(site, held);
+                Rc::make_mut(&mut self.st.cells).insert(site, held.into());
             }
             return new;
         }
@@ -888,7 +976,7 @@ impl<'t, 'a> Flow<'t, 'a> {
         if !self.st.cells.is_empty() {
             Rc::make_mut(&mut self.st.cells)
                 .values_mut()
-                .for_each(shift);
+                .for_each(|cell| shift(cell));
         }
         let freed = self
             .st

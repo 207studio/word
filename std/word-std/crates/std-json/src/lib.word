@@ -89,68 +89,68 @@ fn peek(view bytes: Slice<u8>, pos: i64) -> i64{-1..=255}
     ret slice.load_u8(bytes, pos) as i64;
 }
 
-fn skip_space(view bytes: Slice<u8>, start: i64{0..=bytes.len}) -> i64{start..=bytes.len}
+fn skip_space(view s: Slice<u8>, start: i64{0..=s.len}) -> i64{start..=s.len}
 {
+    let n = slice.len(s);
+    if start < n && slice.load_u8(s, start) > 32 { ret start; }
     let pos = start;
-    while pos < slice.len(bytes)
+    while pos < n
     {
-        let b = peek(bytes, pos);
+        let b = slice.load_u8(s, pos);
         if b != 32 && b != 9 && b != 10 && b != 13 { ret pos; }
-        pos = pos + 1;
+        pos += 1;
     }
     ret pos;
 }
 
-fn digit(b: i64) -> bool {
-    ret b >= 48 && b <= 57;
-}
-
-fn digits(view bytes: Slice<u8>, start: i64{0..=bytes.len}) -> i64{start..=bytes.len}
+fn digits(view s: Slice<u8>, start: i64{0..=s.len}) -> i64{start..=s.len}
 {
+    let n = slice.len(s);
     let pos = start;
-    while pos < slice.len(bytes)
+    while pos < n
     {
-        if digit(peek(bytes, pos)) == false { ret pos; }
-        pos = pos + 1;
+        let ch = slice.load_u8(s, pos);
+        if ch < 48 || ch > 57 { ret pos; }
+        pos += 1;
     }
     ret pos;
 }
 
-fn scan_number(view bytes: Slice<u8>, inout pos: i64) -> bool
-    req pos >= 0 && pos <= slice.len(bytes)
-    ens pos >= old(pos) && pos <= slice.len(bytes)
+fn scan_number(view s: Slice<u8>, inout pos: i64) -> bool
+    req pos >= 0 && pos <= slice.len(s)
+    ens pos >= old(pos) && pos <= slice.len(s)
 {
-    if peek(bytes, pos) == 45 { pos = pos + 1; }
-    if peek(bytes, pos) == 48 {
-        pos = pos + 1;
-        if digit(peek(bytes, pos)) { ret false; }
-    } else {
-        let first = pos;
-        pos = digits(bytes, first);
-        if pos == first { ret false; }
-    }
-    if peek(bytes, pos) == 46 {
-        let fraction = pos + 1;
-        pos = digits(bytes, fraction);
-        if pos == fraction { ret false; }
-    }
-    ret scan_exponent(bytes, pos);
+    let n = slice.len(s);
+    if pos < n && slice.load_u8(s, pos) == 45 { pos += 1; }
+    if pos >= n { ret false; }
+    let d = slice.load_u8(s, pos);
+    if d < 48 || d > 57 { ret false; }
+    pos += 1;
+    if d != 48 { pos = digits(s, pos); }
+    if pos == n { ret true; }
+    let b = slice.load_u8(s, pos);
+    if b >= 48 && b <= 57 { ret false; }
+
+    if b == 46 {
+        let frac = pos + 1;
+        pos = digits(s, frac);
+        if pos == frac { ret false; }
+    } else if b != 101 && b != 69 { ret true; }
+    ret scan_exponent(s, pos);
 }
 
-fn scan_exponent(view bytes: Slice<u8>, inout pos: i64) -> bool
-    req pos >= 0 && pos <= slice.len(bytes)
-    ens pos >= old(pos) && pos <= slice.len(bytes)
+fn scan_exponent(view s: Slice<u8>, inout pos: i64) -> bool
+    req pos >= 0 && pos <= slice.len(s)
+    ens pos >= old(pos) && pos <= slice.len(s)
 {
-    let exp = peek(bytes, pos);
-    if exp == 101 || exp == 69 {
-        pos = pos + 1;
-        let sign = peek(bytes, pos);
-        if sign == 43 || sign == 45 { pos = pos + 1; }
-        let exponent = pos;
-        pos = digits(bytes, exponent);
-        if pos == exponent { ret false; }
-    }
-    ret true;
+    let b = peek(s, pos);
+    if b != 101 && b != 69 { ret true; }
+    pos += 1;
+    let sign = peek(s, pos);
+    if sign == 43 || sign == 45 { pos += 1; }
+    let exp = pos;
+    pos = digits(s, exp);
+    ret pos != exp;
 }
 
 fn literal(view bytes: Slice<u8>, inout pos: i64, view expected: Slice<u8>) -> bool
@@ -271,65 +271,65 @@ fn scan_utf8(view bytes: Slice<u8>, start: i64{0..bytes.len}, lead: u8) -> i64{s
     ret end;
 }
 
-fn scan_string(view bytes: Slice<u8>, inout pos: i64, inout dst: String, decode: bool) -> Result<bool, i64>
-    req pos >= 0 && pos <= slice.len(bytes)
-    ens pos >= old(pos) && pos <= slice.len(bytes)
+fn scan_string(view s: Slice<u8>, inout pos: i64, inout dst: String, decode: bool) -> Result<bool, i64>
+    req pos >= 0 && pos <= slice.len(s)
+    ens pos >= old(pos) && pos <= slice.len(s)
     eff { mem }
 {
-    if peek(bytes, pos) != 34 { ret Result::Err(JSON_SYNTAX); }
-    pos = pos + 1;
+    let n: i64 = slice.len(s);
+    if pos >= n || slice.load_u8(s, pos) != 34 { ret Result::Err(JSON_SYNTAX); }
+    pos += 1;
     let begin = pos;
     let escaped = false;
-    while pos < slice.len(bytes)
+    while pos < n
     {
-        let b = slice.load_u8(bytes, pos);
+        let b: u8 = slice.load_u8(s, pos);
+        if b >= 32 && b < 128 && b != 34 && b != 92 {
+            pos += 1;
+            continue;
+        }
         if b < 32 { ret Result::Err(JSON_SYNTAX); }
         if b >= 128 {
-            let end = scan_utf8(bytes, pos, b);
+            let end = scan_utf8(s, pos, b);
             if end <= pos { ret Result::Err(JSON_UTF8); }
             pos = end;
             continue;
         }
-        if b == 34 || b == 92 {
-            if decode && (escaped || b == 92) && begin >= 0 && begin < pos {
-                dst.push_str(slice.sub(bytes, begin, pos));
-            }
-            pos = pos + 1;
-            if b == 34 { ret Result::Ok(escaped); }
-            let cp = escape(bytes, pos);
-            if cp < 0 { ret Result::Err(JSON_ESCAPE); }
-            if decode { push_scalar(dst, cp); }
-            escaped = true;
-            begin = pos;
-        } else {
-            pos = pos + 1;
+
+        if decode && (escaped || b == 92) && begin >= 0 && begin < pos {
+            dst.push_str(slice.sub(s, begin, pos));
         }
+        pos += 1;
+        if b == 34 { ret Result::Ok(escaped); }
+        let cp = escape(s, pos);
+        if cp < 0 { ret Result::Err(JSON_ESCAPE); }
+        if decode { push_scalar(dst, cp); }
+        escaped = true;
+        begin = pos;
     }
     ret Result::Err(JSON_SYNTAX);
 }
 
-fn value_node(view tree: JsonIndex, index: i64) -> Option<Node> eff { mem } {
+fn read_string(view tree: JsonIndex, view s: Slice<u8>, index: i64, inout dst: String) -> bool eff { mem } {
     if index > 0 && index <= tree.fields.len() {
-        ret Option::Some(tree.fields.get(index - 1).node);
+        let view field = tree.fields.at(index - 1);
+        ret read_text(s, field.node, dst);
     }
-    ret tree.nodes.try_get(index);
+    if index < 0 || index >= tree.nodes.len() { ret false; }
+    ret read_text(s, tree.nodes.at(index), dst);
 }
 
-fn read_string(view tree: JsonIndex, view bytes: Slice<u8>, index: i64, inout dst: String) -> bool eff { mem } {
-    let node = match value_node(tree, index) {
-        .Some(value) => value,
-        .None => { ret false; }
-    };
+fn read_text(view s: Slice<u8>, view node: Node, inout dst: String) -> bool eff { mem } {
     let start = node.start;
     let end = node.end;
-    if start < 0 || start >= end || end > slice.len(bytes) { ret false; }
+    if start < 0 || start >= end || end > slice.len(s) { ret false; }
     if node.kind == TEXT && start + 1 < end {
-        dst.push_str(slice.sub(bytes, start + 1, end - 1));
+        dst.push_str(slice.sub(s, start + 1, end - 1));
         ret true;
     }
     if node.kind != ESCAPED_TEXT { ret false; }
-    let pos = start;
-    let result = scan_string(slice.sub(bytes, 0, end), pos, dst, true);
+    let pos: i64 = start;
+    let result = scan_string(slice.sub(s, 0, end), pos, dst, true);
     ret result_unwrap_or(result, false) && pos == end;
 }
 
@@ -339,20 +339,20 @@ pub fn string_value(view doc: Document, index: i64) -> Option<String> eff { mem 
     ret Option::None;
 }
 
-fn scalar_bytes(view bytes: Slice<u8>, view tree: JsonIndex, index: i64, kind: i64) -> Slice<u8> eff { mem } {
-    let node = match value_node(tree, index) {
-        .Some(value) => value,
-        .None => { ret slice.sub(bytes, 0, 0); }
-    };
-    if node.kind != kind || node.start < 0 || node.start >= node.end || node.end > slice.len(bytes) {
-        ret slice.sub(bytes, 0, 0);
+fn scalar_bytes(view s: Slice<u8>, view tree: JsonIndex, index: i64, kind: i64) -> Slice<u8> eff { mem } {
+    if index > 0 && index <= tree.fields.len() {
+        let view field = tree.fields.at(index - 1);
+        ret node_bytes(s, field.node, kind);
     }
-    ret slice.sub(bytes, node.start, node.end);
+    if index < 0 || index >= tree.nodes.len() { ret slice.sub(s, 0, 0); }
+    ret node_bytes(s, tree.nodes.at(index), kind);
 }
 
-fn read_bool(view bytes: Slice<u8>) -> Option<bool> {
-    if slice.len(bytes) == 0 { ret Option::None; }
-    ret Option::Some(slice.load_u8(bytes, 0) == 116);
+fn node_bytes(view s: Slice<u8>, view node: Node, kind: i64) -> Slice<u8> {
+    if node.kind != kind || node.start < 0 || node.start >= node.end || node.end > slice.len(s) {
+        ret slice.sub(s, 0, 0);
+    }
+    ret slice.sub(s, node.start, node.end);
 }
 
 pub fn bool_value(view doc: Document, index: i64) -> Option<bool> eff { mem } {
@@ -360,7 +360,7 @@ pub fn bool_value(view doc: Document, index: i64) -> Option<bool> eff { mem } {
 }
 
 pub fn i64_value(view doc: Document, index: i64) -> Option<i64> eff { mem } {
-    ret parse_i64(scalar_bytes(doc.bytes.as_slice(), doc.tree, index, NUMBER));
+    ret integer_at(doc.tree, doc.bytes.as_slice(), index);
 }
 
 fn decimal_exponent(view bytes: Slice<u8>, start: i64{0..=bytes.len}) -> i64{-1000000000..=1000000000}
@@ -557,11 +557,11 @@ pub fn at(view doc: Document, parent: i64, index: i64) -> Option<i64> eff { mem 
 
 fn array_at(view doc: JsonIndex, parent: i64, index: i64) -> Option<i64> eff { mem } {
     if parent < 0 || parent >= doc.nodes.len() { ret Option::None; }
-    let node = doc.nodes.get(parent);
+    let view node = doc.nodes.at(parent);
     if node.kind != ARRAY || index < 0 || index >= node.child_count { ret Option::None; }
     let total = doc.edges.len();
     if node.first_edge < 0 || node.first_edge > total || index >= total - node.first_edge { ret Option::None; }
-    let member = doc.edges.get(node.first_edge + index);
+    let view member = doc.edges.at(node.first_edge + index);
     ret Option::Some(member.edge.value);
 }
 
@@ -574,23 +574,54 @@ fn key_range(view source: Slice<u8>, view edge: Edge) -> Slice<u8> {
     ret slice.sub(source, edge.key_start, edge.key_end);
 }
 
-fn matches_key(view bytes: Slice<u8>, view decoded: String, view member: JsonMember, view key: Slice<u8>) -> bool eff { mem } {
-    if member.decoded { ret bytes_eq(key_range(decoded.as_slice(), member.edge), key); }
-    ret bytes_eq(key_range(bytes, member.edge), key);
+fn key_equals(view bytes: Slice<u8>, start: i64, end: i64, view key: Slice<u8>) -> bool {
+    let n = slice.len(key);
+    if start < 0 || end < start || end - start != n || end > slice.len(bytes) { ret false; }
+    if n == 0 { ret true; }
+    if slice.load_u8(bytes, start) != slice.load_u8(key, 0) { ret false; }
+    if n == 1 { ret true; }
+    if slice.load_u8(bytes, end - 1) != slice.load_u8(key, n - 1) { ret false; }
+    for i in 1..(n - 1) {
+        if slice.load_u8(bytes, start + i) != slice.load_u8(key, i) { ret false; }
+    }
+    ret true;
 }
 
-fn field_get(view fields: Vec<JsonField>, view bytes: Slice<u8>, view decoded: String, view key: Slice<u8>) -> Option<i64> eff { mem } {
-    let count = fields.len();
+fn matches_key(view bytes: Slice<u8>, view decoded: String, view member: JsonMember, view key: Slice<u8>) -> bool eff { mem } {
+    let start = member.edge.key_start;
+    let end = member.edge.key_end;
+    if member.decoded { ret key_equals(decoded.as_slice(), start, end, key); }
+    ret key_equals(bytes, start, end, key);
+}
+
+fn field_index(view doc: JsonIndex, view bytes: Slice<u8>, view key: Slice<u8>) -> i64
+    ens ret >= -1 && ret < doc.fields.len
+    eff { mem }
+{
+    let count = doc.fields.len();
+    let n = slice.len(key);
     for i in 0..count {
-        if matches_key(bytes, decoded, fields.get(i).member, key) { ret Option::Some(i + 1); }
+        let view field = doc.fields.at(i);
+        let start = field.member.edge.key_start;
+        let end = field.member.edge.key_end;
+        if start < 0 || end < start || end - start != n { continue; }
+        if field.member.decoded {
+            if key_equals(doc.decoded.as_slice(), start, end, key) { ret i; }
+        } else {
+            if key_equals(bytes, start, end, key) { ret i; }
+        }
     }
-    ret Option::None;
+    ret -1;
 }
 
 fn object_get(view doc: JsonIndex, view bytes: Slice<u8>, parent: i64, view key: Slice<u8>) -> Option<i64> eff { mem } {
-    if parent == 0 && doc.fields.len() > 0 { ret field_get(doc.fields, bytes, doc.decoded, key); }
+    if parent == 0 && doc.fields.len() > 0 {
+        let i = field_index(doc, bytes, key);
+        if i < 0 { ret Option::None; }
+        ret Option::Some(i + 1);
+    }
     if parent < 0 || parent >= doc.nodes.len() { ret Option::None; }
-    let node = doc.nodes.get(parent);
+    let view node = doc.nodes.at(parent);
     if node.kind != OBJECT { ret Option::None; }
     let total = doc.edges.len();
     let i = node.first_edge;
@@ -598,7 +629,7 @@ fn object_get(view doc: JsonIndex, view bytes: Slice<u8>, parent: i64, view key:
     let end = i + node.child_count;
     while i < end
     {
-        let member = doc.edges.get(i);
+        let view member = doc.edges.at(i);
         if matches_key(bytes, doc.decoded, member, key) { ret Option::Some(member.edge.value); }
         i = i + 1;
     }
@@ -693,12 +724,11 @@ fn close_container(inout doc: JsonIndex, inout parser: JsonParser, frame: JsonFr
     ret Result::Ok(frame.parent);
 }
 
-fn scan_value(view bytes: Slice<u8>, inout pos: i64, inout decoded: String) -> Result<i64, i64>
-    req pos >= 0 && pos <= slice.len(bytes)
+fn scan_value(view bytes: Slice<u8>, inout pos: i64, inout decoded: String, b: u8) -> Result<i64, i64>
+    req pos >= 0 && pos < slice.len(bytes)
     ens pos >= old(pos) && pos <= slice.len(bytes)
     eff { mem }
 {
-    let b = peek(bytes, pos);
     if b == 123 {
         pos = pos + 1;
         ret Result::Ok(OBJECT);
@@ -734,18 +764,14 @@ fn take_token(inout parser: JsonParser, limit: i64) -> bool {
     ret true;
 }
 
-fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: JsonParser, frame: JsonFrame, view fields: Vec<JsonField>, view name: Slice<u8>) -> i64 eff { mem } {
-    if fields.len() > 0 {
-        if option_is_some(field_get(fields, bytes, decoded, name)) { ret JSON_DUPLICATE; }
-        ret 0;
-    }
+fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: JsonParser, frame: JsonFrame, view name: Slice<u8>) -> i64 eff { mem } {
     let first = frame.first_pending;
     let count = parser.pending.len();
     if first < 0 || first > count { ret JSON_SYNTAX; }
     if parser.keys.len() == frame.key_root {
         if count - first < LINEAR_KEYS {
             for i in first..count {
-                if matches_key(bytes, decoded, parser.pending.get(i), name) { ret JSON_DUPLICATE; }
+                if matches_key(bytes, decoded, parser.pending.at(i), name) { ret JSON_DUPLICATE; }
             }
             ret 0;
         }
@@ -764,35 +790,33 @@ fn insert_member(view bytes: Slice<u8>, view decoded: String, inout parser: Json
     ret insert_key(parser.keys, frame.key_root, name);
 }
 
-fn read_member(view bytes: Slice<u8>, inout pos: i64, inout parser: JsonParser, frame: JsonFrame, max_tokens: i64, edge: Edge, view fields: Vec<JsonField>, inout decoded: String) -> Result<JsonMember, i64>
+fn read_member(view bytes: Slice<u8>, inout pos: i64, index: i64, inout decoded: String) -> Result<JsonMember, i64>
     req pos >= 0 && pos <= slice.len(bytes)
     ens pos >= old(pos) && pos <= slice.len(bytes)
     eff { mem }
 {
-    if frame.key_root < 0 { ret Result::Ok(JsonMember { edge: edge, decoded: false }); }
-    if take_token(parser, max_tokens) == false { ret Result::Err(JSON_TOKENS); }
     let start = pos;
     let first = decoded.len();
     let escaped = scan_string(bytes, pos, decoded, true)?;
-    let inserted = 0;
     if escaped {
-        edge.key_start = first;
-        edge.key_end = decoded.len();
-        inserted = insert_member(bytes, decoded, parser, frame, fields, key_range(decoded.as_slice(), edge));
-    } else {
-        if start >= pos { ret Result::Err(JSON_SYNTAX); }
-        edge.key_start = start + 1;
-        edge.key_end = pos - 1;
-        inserted = insert_member(bytes, decoded, parser, frame, fields, key_range(bytes, edge));
+        let edge = Edge { key_start: first, key_end: decoded.len(), value: index };
+        ret Result::Ok(JsonMember { edge: edge, decoded: true });
     }
-    if inserted != 0 {
-        pos = start;
-        ret Result::Err(inserted);
-    }
-    pos = skip_space(bytes, pos);
-    if peek(bytes, pos) != 58 { ret Result::Err(JSON_SYNTAX); }
-    pos = skip_space(bytes, pos + 1);
-    ret Result::Ok(JsonMember { edge: edge, decoded: escaped });
+    if start >= pos { ret Result::Err(JSON_SYNTAX); }
+    let edge = Edge { key_start: start + 1, key_end: pos - 1, value: index };
+    ret Result::Ok(JsonMember { edge: edge, decoded: false });
+}
+
+fn value_start(view bytes: Slice<u8>, inout pos: i64) -> bool
+    req pos >= 0 && pos <= slice.len(bytes)
+    ens pos >= old(pos) && pos <= slice.len(bytes)
+{
+    let n = slice.len(bytes);
+    if pos < n && slice.load_u8(bytes, pos) <= 32 { pos = skip_space(bytes, pos); }
+    if pos >= n || slice.load_u8(bytes, pos) != 58 { ret false; }
+    pos += 1;
+    if pos < n && slice.load_u8(bytes, pos) <= 32 { pos = skip_space(bytes, pos); }
+    ret true;
 }
 
 fn step(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: JsonIndex, inout parser: JsonParser) -> Result<i64, i64>
@@ -817,7 +841,23 @@ fn step(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: J
         if b != 44 { ret Result::Err(JSON_SYNTAX); }
         pos = skip_space(bytes, pos + 1);
     }
-    let member = read_member(bytes, pos, parser, frame, limits.max_tokens, edge, doc.fields, doc.decoded)?;
+    if frame.key_root < 0 {
+        ret read_value(bytes, pos, limits, doc, parser, JsonMember { edge: edge, decoded: false });
+    }
+    if !take_token(parser, limits.max_tokens) { ret Result::Err(JSON_TOKENS); }
+    let start = pos;
+    let member = read_member(bytes, pos, index, doc.decoded)?;
+    let inserted = 0;
+    if member.decoded {
+        inserted = insert_member(bytes, doc.decoded, parser, frame, key_range(doc.decoded.as_slice(), member.edge));
+    } else {
+        inserted = insert_member(bytes, doc.decoded, parser, frame, key_range(bytes, member.edge));
+    }
+    if inserted != 0 {
+        pos = start;
+        ret Result::Err(inserted);
+    }
+    if !value_start(bytes, pos) { ret Result::Err(JSON_SYNTAX); }
     ret read_value(bytes, pos, limits, doc, parser, member);
 }
 
@@ -832,7 +872,8 @@ fn read_value(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout 
     if take_token(parser, limits.max_tokens) == false { ret Result::Err(JSON_TOKENS); }
     if index >= BUFFER_BYTES / mem.size_of::<Node>() { ret Result::Err(JSON_CAPACITY); }
     let start = pos;
-    let kind = scan_value(bytes, pos, doc.decoded)?;
+    let lead = slice.load_u8(bytes, pos);
+    let kind = scan_value(bytes, pos, doc.decoded, lead)?;
     if kind == ARRAY || kind == OBJECT {
         if depth >= limits.max_depth {
             pos = start;
@@ -894,6 +935,13 @@ fn expand_fields(inout doc: JsonIndex, inout parser: JsonParser, start: i64) eff
     doc.fields.clear();
 }
 
+fn matches_existing(view doc: JsonIndex, view bytes: Slice<u8>, view member: JsonMember) -> bool eff { mem } {
+    if member.decoded {
+        ret field_index(doc, bytes, key_range(doc.decoded.as_slice(), member.edge)) >= 0;
+    }
+    ret field_index(doc, bytes, key_range(bytes, member.edge)) >= 0;
+}
+
 fn scan_fields(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout doc: JsonIndex, inout parser: JsonParser) -> Result<bool, i64>
     req pos >= 0 && pos < slice.len(bytes)
     ens pos >= old(pos) && pos <= slice.len(bytes)
@@ -901,33 +949,39 @@ fn scan_fields(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout
 {
     let start = pos;
     parser.tokens = 1;
-    let frame = JsonFrame { parent: 0, first_pending: 0, key_root: 0 };
+    let n = slice.len(bytes);
     pos = skip_space(bytes, pos + 1);
     for count in 0..LINEAR_KEYS {
-        if pos >= slice.len(bytes) { ret Result::Err(JSON_SYNTAX); }
+        if pos >= n { ret Result::Err(JSON_SYNTAX); }
         let b = slice.load_u8(bytes, pos);
         if b == 125 {
             pos = skip_space(bytes, pos + 1);
-            if pos < slice.len(bytes) { ret Result::Err(JSON_TRAILING); }
+            if pos < n { ret Result::Err(JSON_TRAILING); }
             ret Result::Ok(true);
         }
         if count > 0 {
             if b != 44 { ret Result::Err(JSON_SYNTAX); }
             pos = skip_space(bytes, pos + 1);
         }
-        let edge = Edge { key_start: 0, key_end: 0, value: count + 1 };
-        let member = read_member(bytes, pos, parser, frame, limits.max_tokens, edge, doc.fields, doc.decoded)?;
-        let lead = peek(bytes, pos);
+        if !take_token(parser, limits.max_tokens) { ret Result::Err(JSON_TOKENS); }
+        let key_start = pos;
+        let member = read_member(bytes, pos, count + 1, doc.decoded)?;
+        if count > 0 && matches_existing(doc, bytes, member) {
+            pos = key_start;
+            ret Result::Err(JSON_DUPLICATE);
+        }
+        let ready = value_start(bytes, pos);
+        if !ready || pos >= n { ret Result::Err(JSON_SYNTAX); }
+        let lead = slice.load_u8(bytes, pos);
         if lead == 123 || lead == 91 {
             expand_fields(doc, parser, start);
             let index = read_value(bytes, pos, limits, doc, parser, member)?;
             pos = skip_space(bytes, pos);
             ret Result::Ok(false);
         }
-        if pos >= slice.len(bytes) { ret Result::Err(JSON_SYNTAX); }
         if take_token(parser, limits.max_tokens) == false { ret Result::Err(JSON_TOKENS); }
         let first = pos;
-        let kind = scan_value(bytes, pos, doc.decoded)?;
+        let kind = scan_value(bytes, pos, doc.decoded, lead)?;
         let node = Node { kind: kind, start: first, end: pos, first_edge: 0, child_count: 0 };
         doc.fields.push(JsonField { member: member, node: node });
         pos = skip_space(bytes, pos);
@@ -939,7 +993,7 @@ fn scan_fields(view bytes: Slice<u8>, inout pos: i64, view limits: Limits, inout
 fn scan_record(view bytes: Slice<u8>, view limits: Limits, inout doc: JsonIndex, inout parser: JsonParser) -> Result<i64, JsonError> eff { mem } {
     let n = slice.len(bytes);
     let pos = skip_space(bytes, 0);
-    if peek(bytes, pos) == 123 && limits.max_depth > 0 && limits.max_tokens > 0 && n < BUFFER_BYTES / mem.size_of::<JsonKeyBranch>() {
+    if pos < n && slice.load_u8(bytes, pos) == 123 && limits.max_depth > 0 && limits.max_tokens > 0 && n < BUFFER_BYTES / mem.size_of::<JsonKeyBranch>() {
         match scan_fields(bytes, pos, limits, doc, parser) {
             .Ok(complete) => { if complete { ret Result::Ok(0); } }
             .Err(kind) => { ret Result::Err(JsonError { offset: pos, kind: kind }); }
@@ -979,12 +1033,12 @@ pub fn json_cursor() -> JsonCursor eff { mem } {
 pub fn parse_into(inout cursor: JsonCursor, view bytes: Slice<u8>, view limits: Limits) -> Result<i64, JsonError> eff { mem } {
     cursor.length = -1;
     cursor.tree.fields.clear();
-    cursor.tree.nodes.clear();
-    cursor.tree.edges.clear();
-    cursor.tree.decoded.clear();
-    cursor.parser.stack.clear();
-    cursor.parser.pending.clear();
-    cursor.parser.keys.clear();
+    if cursor.tree.nodes.len() > 0 { cursor.tree.nodes.clear(); }
+    if cursor.tree.edges.len() > 0 { cursor.tree.edges.clear(); }
+    if cursor.tree.decoded.len() > 0 { cursor.tree.decoded.clear(); }
+    if cursor.parser.stack.len() > 0 { cursor.parser.stack.clear(); }
+    if cursor.parser.pending.len() > 0 { cursor.parser.pending.clear(); }
+    if cursor.parser.keys.len() > 0 { cursor.parser.keys.clear(); }
     cursor.parser.tokens = 0;
     let index = parse_record(bytes, limits, cursor.tree, cursor.parser)?;
     cursor.length = slice.len(bytes);
@@ -1001,9 +1055,39 @@ pub fn cursor_at(view cursor: JsonCursor, parent: i64, index: i64) -> Option<i64
     ret array_at(cursor.tree, parent, index);
 }
 
+fn read_bool(view s: Slice<u8>) -> Option<bool> {
+    if slice.len(s) == 0 { ret Option::None; }
+    ret Option::Some(slice.load_u8(s, 0) == 116);
+}
+
+fn node_integer(view bytes: Slice<u8>, view node: Node) -> Option<i64> {
+    let start = node.start;
+    let end = node.end;
+    if node.kind != NUMBER || start < 0 || start >= end || end > slice.len(bytes) { ret Option::None; }
+    if end - start <= 18 && slice.load_u8(bytes, start) != 45 {
+        let value = 0;
+        for i in start..end {
+            let b = slice.load_u8(bytes, i) as i64;
+            if b < 48 || b > 57 { ret Option::None; }
+            value = value *% 10 +% (b - 48);
+        }
+        ret Option::Some(value);
+    }
+    ret parse_i64(slice.sub(bytes, start, end));
+}
+
+fn integer_at(view tree: JsonIndex, view bytes: Slice<u8>, index: i64) -> Option<i64> eff { mem } {
+    if index > 0 && index <= tree.fields.len() {
+        let view field = tree.fields.at(index - 1);
+        ret node_integer(bytes, field.node);
+    }
+    if index < 0 || index >= tree.nodes.len() { ret Option::None; }
+    ret node_integer(bytes, tree.nodes.at(index));
+}
+
 pub fn cursor_i64_value(view cursor: JsonCursor, view bytes: Slice<u8>, index: i64) -> Option<i64> eff { mem } {
     if cursor.length != slice.len(bytes) { ret Option::None; }
-    ret parse_i64(scalar_bytes(bytes, cursor.tree, index, NUMBER));
+    ret integer_at(cursor.tree, bytes, index);
 }
 
 pub fn cursor_bool_value(view cursor: JsonCursor, view bytes: Slice<u8>, index: i64) -> Option<bool> eff { mem } {
@@ -1022,21 +1106,39 @@ pub fn cursor_string_into(view cursor: JsonCursor, view bytes: Slice<u8>, index:
     ret read_string(cursor.tree, bytes, index, dst);
 }
 
+fn plain_text(view line: Slice<u8>, view node: Node) -> Option<Slice<u8>> {
+    let start = node.start;
+    let end = node.end;
+    if node.kind != TEXT || start < 0 || end < 2 || end > slice.len(line) || start > end - 2 {
+        ret Option::None;
+    }
+    ret Option::Some(slice.sub(line, start + 1, end - 1));
+}
+
 impl JsonCursor {
     pub fn get_i64(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>) -> Option<i64> eff { mem } {
-        let index = cursor_get(self, line, root, key)?;
-        ret cursor_i64_value(self, line, index);
+        if self.length != slice.len(line) { ret Option::None; }
+        if root == 0 && self.tree.fields.len() > 0 {
+            let i = field_index(self.tree, line, key);
+            if i < 0 { ret Option::None; }
+            let view field = self.tree.fields.at(i);
+            ret node_integer(line, field.node);
+        }
+        let index = object_get(self.tree, line, root, key)?;
+        ret integer_at(self.tree, line, index);
     }
 
     pub fn get_str_slice(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>) -> Option<Slice<u8>> eff { mem } {
-        let index = cursor_get(self, line, root, key)?;
-        let node = value_node(self.tree, index)?;
-        let start = node.start;
-        let end = node.end;
-        if node.kind != TEXT || start < 0 || end < 2 || end > slice.len(line) || start > end - 2 {
-            ret Option::None;
+        if self.length != slice.len(line) { ret Option::None; }
+        if root == 0 && self.tree.fields.len() > 0 {
+            let i = field_index(self.tree, line, key);
+            if i < 0 { ret Option::None; }
+            let view field = self.tree.fields.at(i);
+            ret plain_text(line, field.node);
         }
-        ret Option::Some(slice.sub(line, start + 1, end - 1));
+        let index = object_get(self.tree, line, root, key)?;
+        if index < 0 || index >= self.tree.nodes.len() { ret Option::None; }
+        ret plain_text(line, self.tree.nodes.at(index));
     }
 
     pub fn get_str_into(view self, view line: Slice<u8>, root: i64, view key: Slice<u8>, inout dst: String) -> bool eff { mem } {

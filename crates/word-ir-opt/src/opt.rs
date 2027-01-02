@@ -1511,6 +1511,169 @@ mod tests {
     use word_ir::ir::{BasicBlock, FuncId, IrParam, StackSlot};
 
     #[test]
+    fn inline_scalar_update_promotes_the_callers_cursor() {
+        let caller = func(
+            &[WORD, IrType::Ptr, WORD],
+            WORD,
+            &[8],
+            vec![block(
+                0,
+                vec![
+                    slot_addr(3),
+                    store(3, 0),
+                    call(4, 1, &[3, 1, 2]),
+                    load(5, 3),
+                ],
+                ret(5),
+            )],
+            vec![WORD, IrType::Ptr, WORD, IrType::Ptr, WORD, WORD],
+        );
+        let helper = make_func(
+            vec![
+                IrParam::Scalar {
+                    name: "pos".into(),
+                    val: ValueId(0),
+                    ty: IrType::Ptr,
+                },
+                IrParam::Slice {
+                    name: "s".into(),
+                    ptr: ValueId(1),
+                    len: ValueId(2),
+                },
+            ],
+            IrRetTy::Scalar(WORD),
+            vec![],
+            vec![block(
+                0,
+                vec![load(3, 0), bin(4, IrBinOp::WrappingAdd, 3, 2), store(0, 4)],
+                ret(3),
+            )],
+            vec![IrType::Ptr, IrType::Ptr, WORD, WORD, WORD],
+        );
+        let opt = assert_same_behaviour(
+            &empty_module(vec![caller, named(helper, 1, "advance")]),
+            &[&[0, 0, 0], &[5, 0, 7], &[i64::MAX, 0, 1]],
+        );
+        assert!(opt.functions[0].slots.is_empty());
+        assert_eq!(
+            (
+                loads(&opt),
+                stores(&opt),
+                count(&opt, |i| matches!(i, Inst::Call { .. }))
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn scalarizes_the_last_word_of_a_private_large_copy() {
+        for size in [72, 96] {
+            let m = single(
+                &[WORD],
+                WORD,
+                &[size, size],
+                vec![
+                    addr_of(1, 0),
+                    addr_of(2, 1),
+                    Inst::MemZero {
+                        dst: ValueId(1),
+                        size,
+                    },
+                    store_at(1, size - 8, 0, MemWidth::I64),
+                    Inst::MemCopy {
+                        dst: ValueId(2),
+                        src: ValueId(1),
+                        size,
+                    },
+                    load_at(3, 2, size - 8, MemWidth::I64),
+                ],
+                3,
+                vec![WORD, IrType::Ptr, IrType::Ptr, WORD],
+            );
+            let opt = check(&m, &unary_args(&EDGES));
+            assert!(opt.functions[0].slots.is_empty());
+            assert_eq!(returned(&opt), ValueId(0));
+        }
+    }
+
+    #[test]
+    fn forwards_a_private_return_buffer_beside_a_scalar_slot() {
+        let ptr = IrType::Ptr;
+        let mut f = func(
+            &[ptr, WORD],
+            WORD,
+            &[8, 72],
+            vec![block(
+                0,
+                vec![
+                    addr_of(2, 0),
+                    store(2, 1),
+                    Inst::SRetAddr { dst: ValueId(3) },
+                    load(4, 2),
+                    bin(5, IrBinOp::Add, 0, 4),
+                    addr_of(6, 1),
+                    Inst::MemCopy {
+                        dst: ValueId(6),
+                        src: ValueId(5),
+                        size: 72,
+                    },
+                    Inst::MemCopy {
+                        dst: ValueId(3),
+                        src: ValueId(6),
+                        size: 72,
+                    },
+                ],
+                Terminator::Return {
+                    val: None,
+                    len: None,
+                },
+            )],
+            vec![ptr, WORD, ptr, ptr, WORD, ptr, ptr],
+        );
+        f.ret_ty = IrRetTy::SRet(72);
+        let mut m = empty_module(vec![f]);
+        optimize_and_verify(&mut m);
+        assert!(m.functions[0].slots.is_empty());
+        assert_eq!(
+            count(&m, |i| matches!(i, Inst::MemCopy { size: 72, .. })),
+            1
+        );
+        assert_eq!((loads(&m), stores(&m)), (0, 0));
+    }
+
+    #[test]
+    fn reversed_bounds_are_known_only_on_the_dominating_edge() {
+        let m = empty_module(vec![func(
+            &[WORD, WORD],
+            WORD,
+            &[],
+            vec![
+                block(
+                    0,
+                    vec![bin(2, IrBinOp::Lt, 0, 1)],
+                    branch(2, 1, &[], 2, &[]),
+                ),
+                block(
+                    1,
+                    vec![bin(3, IrBinOp::Le, 1, 0)],
+                    branch(3, 3, &[], 4, &[]),
+                ),
+                block(
+                    2,
+                    vec![bin(4, IrBinOp::Ge, 0, 1)],
+                    branch(4, 5, &[], 3, &[]),
+                ),
+                block(3, vec![constant(5, -1)], ret(5)),
+                block(4, vec![], ret(0)),
+                block(5, vec![], ret(1)),
+            ],
+            vec![WORD, WORD, IrType::Bool, IrType::Bool, IrType::Bool, WORD],
+        )]);
+        let opt = check(&m, &binary_args(&EDGES, &EDGES));
+        assert_eq!(binops(&opt), [IrBinOp::Lt]);
+    }
+
+    #[test]
     fn folds_arithmetic_and_sets_leaf_const_ret() {
         let f = make_func(
             vec![],

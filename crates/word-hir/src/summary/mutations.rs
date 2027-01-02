@@ -16,6 +16,9 @@ pub(super) fn scan_param_mutations(
     sigs: &Signatures<'_>,
     summaries: &BTreeMap<String, FnSummary>,
 ) -> BTreeSet<usize> {
+    if f.params.is_empty() {
+        return BTreeSet::new();
+    }
     if f.body.is_empty() {
         return f
             .params

@@ -170,6 +170,8 @@ impl CodegenAArch64 {
                 let (base, disp) = self.memory_operand(*addr, *offset, layout)?;
                 let src = if matches!(width, MemWidth::F32 | MemWidth::F64) {
                     self.fpr(*val, num::FT0, layout)?
+                } else if layout.loc(*val)? == Location::Immediate(0) {
+                    XZR
                 } else {
                     self.gpr(*val, X10, layout)?
                 };
@@ -185,9 +187,14 @@ impl CodegenAArch64 {
             Inst::MemZero { dst, size } => {
                 if *size > 0 {
                     let dest = self.gpr(*dst, X12, layout)?;
-                    if *size <= 64 && *size % 8 == 0 {
-                        for off in (0..*size).step_by(8) {
-                            self.emit_u32(enc_str_uimm(XZR, dest, (off / 8) as u32));
+                    if *size <= 96 && *size % 8 == 0 {
+                        for pair in 0..(*size as u32 / 16) {
+                            self.emit_u32(
+                                0xa900_0000 | ((pair * 2) << 15) | (XZR << 10) | (dest << 5) | XZR,
+                            );
+                        }
+                        if *size % 16 != 0 {
+                            self.emit_u32(enc_str_uimm(XZR, dest, *size as u32 / 8 - 1));
                         }
                     } else if *size == 1 {
                         self.emit_u32(enc_strb_uimm(XZR, dest, 0));
@@ -297,7 +304,7 @@ impl CodegenAArch64 {
     }
 
     fn emit_fixed_copy(&mut self, dst: u32, src: u32, size: u32) -> Result<(), String> {
-        if size <= 64 {
+        if size <= 64 || (size <= 96 && size % 8 == 0) {
             self.emit_copy_accesses(true, src, size);
             self.emit_copy_accesses(false, dst, size);
             return Ok(());

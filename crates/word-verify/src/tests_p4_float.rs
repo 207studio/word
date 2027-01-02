@@ -709,3 +709,25 @@ fn decoded_bit_witnesses_retain_raw_payloads() {
             .contains(&format!("x = {expected} ({width}_bits={bits})")));
     }
 }
+
+#[test]
+fn mutable_float_joins_preserve_ordered_hulls() {
+    let j = "fn j(c:bool,x:f64)->f64 req 0.0<=x && x<=1.0 ens 0.0<=ret && ret<=2.0 {
+        let y=x; if c {y=2.0;} else {y=1.0;} ret y;}";
+    let abs = "fn fabs_local(x:f64)->f64 req -10.0<=x && x<=10.0 ens 0.0<=ret && ret<=10.0 {
+        let r=x; if x<0.0 {r=-x;} ret r;}";
+    for ty in ["f64", "f32"] {
+        ok(&j.replace("f64", ty));
+        ok(&j.replace("f64", ty).replace(" else {y=1.0;}", ""));
+        ok(&abs.replace("f64", ty));
+        for invalid in [
+            j.replace("ret<=2.0", "ret<=1.0"),
+            abs.replace("req -10.0<=x && x<=10.0 ", "")
+                .replace(" && ret<=10.0", ""),
+            j.replace("req 0.0<=x && x<=1.0 ", "")
+                .replace("y=1.0;", "y=x;"),
+        ] {
+            assert!(!codes(&invalid.replace("f64", ty)).is_empty(), "{invalid}");
+        }
+    }
+}

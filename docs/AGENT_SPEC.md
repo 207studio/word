@@ -25,7 +25,7 @@ Save the baseline. Keep the target and imports fixed. A `--target` that differs 
 - `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97. It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-Use `--lock-tests` with `verify --spec-lock`, `ws verify --spec-lock`, `parallel-merge` or `ws parallel-merge` to protect baseline `fn test_*` bodies against edits or removal. Reached pure helpers with deterministic `ens ret == ...` remain refactorable. All other reached functions, including `pub fn` helpers, `impl` methods and `drop` bodies, are locked. `--spec-lock` requires equivalent struct `inv` predicates.
+Use `--lock-tests` with `verify --spec-lock`, `ws verify --spec-lock`, `parallel-merge` or `ws parallel-merge` to protect baseline `fn test_*` bodies against edits or removal. Reached pure helpers with deterministic `ens ret == ...` remain refactorable. Float results require `ens same_value(ret, ...)` to count as deterministic. All other reached functions, including `pub fn` helpers, `impl` methods and `drop` bodies, are locked. `--spec-lock` requires equivalent struct `inv` predicates.
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
 Empty `.word` files emit `W_EMPTY_INPUT`. `--deny-warnings` rejects it along with `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
@@ -98,7 +98,7 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 
 ## 4. Contracts and termination
 
-- Place clauses after the result and before the body. Each `req` must hold at every call.
+- Place clauses after the result and before the body. Integer arithmetic in `req`, `ens` and `inv` uses unbounded mathematical integers. Each `req` must hold at every call.
   Each `ens` must hold on every return. In it, `ret` denotes the result and `old(n)` the entry value.
 - `i64{0..n}` requires 0 ≤ value < n. Use `0..=n` to include n. Parameter bounds use entry values.
 - `forall j in 0..n => xs[j] >= 0` covers the prefix. Establish `n` within the array length first.
@@ -245,6 +245,6 @@ fn main() -> i64 eff { io } { close(Ticket { id: 9 }); ret 0; }
 1. Return values with `ret`. An expression statement alone does not return a function result.
 2. For Vec, call `ys.len()` at runtime and use `ys.len` in contracts. `Vec::swap(i, j)` accepts any `0 <= i, j < len`. It exchanges the elements even when `i > j` and does nothing when `i == j`.
 3. Construct with `vec_new::<T>()`. Avoid Rust's `Vec::new()`.
-4. Prove ordinary integer arithmetic cannot overflow. Like other narrow integers (`i8` through `u32`), `u8` checks `+`, `-`, `*` against its range (`0..=255`). Use `+%`, `-%`, `*%` to wrap modulo 256.
+4. Prove ordinary integer arithmetic cannot overflow. Like other narrow integers (`i8` through `u32`), `u8` checks `+`, `-`, `*` against its range (`0..=255`). Use `+%`, `-%`, `*%` to wrap modulo 256. On narrow types such as `u8`, `u16` and `u32`, `<<` discards high bits beyond the operand width.
 5. For `u64` division `a / b`, establish `req b > 0` or guard the operation.
 6. Under `--spec-lock`, preserve baseline guarantees. Never remove `ens` or add caller obligations to hide a failure. Restore the contract and repair the implementation or proof.

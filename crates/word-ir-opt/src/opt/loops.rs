@@ -82,7 +82,15 @@ impl Writes {
         else {
             return false;
         };
-        if guaranteed && stable && !self.unknown && self.fields.is_empty() {
+        if guaranteed
+            && stable
+            && !self.unknown
+            && !slots.val_to_slot.contains_key(&addr)
+            && self
+                .fields
+                .iter()
+                .all(|(slot, _, _)| !slots.escaped.contains(slot))
+        {
             return true;
         }
         let Some(&slot) = slots.val_to_slot.get(&addr) else {

@@ -1,5 +1,36 @@
 use super::*;
 
+#[cfg(test)]
+#[test]
+fn branches_on_a_single_use_mask_without_materializing_it() {
+    for (mask, opcode, bits) in [
+        ("28", 0xf27e_081f, 0xffff_fc1f),
+        ("y", 0xea00_001f, 0xffe0_fc1f),
+    ] {
+        let source = format!(
+            "pub fn masked(x: i64, y: i64) -> i64 {{ if (x & {mask}) == 0 {{ ret x; }} ret y; }}"
+        );
+        let tokens = word_parse::lexer::tokenize(&source).unwrap();
+        let program = word_parse::parser::Parser::new(tokens)
+            .parse_program()
+            .unwrap();
+        let artifact = compile_to_object_artifact(&program).unwrap();
+        let words: Vec<_> = artifact
+            .code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&bytes| u32::from_le_bytes(bytes))
+            .collect();
+        assert!(
+            words
+                .windows(2)
+                .any(|p| p[0] & bits == opcode && p[1] >> 24 == 0x54),
+            "{words:08x?}"
+        );
+    }
+}
+
 impl CodegenAArch64 {
     fn try_compile_leaf(&mut self, func: &IrFunc) -> bool {
         if let Some(val) = func.leaf_const_ret {
@@ -249,8 +280,55 @@ impl CodegenAArch64 {
                 if let Inst::BinOp { dst, lhs, rhs, .. } = *inst {
                     match layout.fused[dst.0 as usize] {
                         Some(Fusion::ZeroBranch { .. }) => continue,
+                        Some(Fusion::EdgeAdd(param)) => {
+                            let reg = layout.output(param, X9)?;
+                            let Location::Immediate(n) = layout.loc(rhs)? else {
+                                unreachable!()
+                            };
+                            self.emit_u32(enc_add_imm(reg, reg, n as u32, false));
+                            continue;
+                        }
+                        Some(Fusion::Test) => {
+                            let (input, mask) =
+                                if matches!(layout.loc(lhs)?, Location::Immediate(_)) {
+                                    (rhs, lhs)
+                                } else {
+                                    (lhs, rhs)
+                                };
+                            let left = self.gpr(input, X9, &layout)?;
+                            match layout.loc(mask)? {
+                                Location::Immediate(n)
+                                    if n > 0
+                                        && n.leading_zeros()
+                                            + n.count_ones()
+                                            + n.trailing_zeros()
+                                            == 64 =>
+                                {
+                                    let rotation = (64 - n.trailing_zeros()) % 64;
+                                    self.emit_u32(
+                                        0xf240_001f
+                                            | (rotation << 16)
+                                            | ((n.count_ones() - 1) << 10)
+                                            | (left << 5),
+                                    );
+                                }
+                                _ => {
+                                    let right = self.gpr(mask, X10, &layout)?;
+                                    self.emit_u32(enc_and(XZR, left, right) | 0x6000_0000);
+                                }
+                            }
+                            break;
+                        }
                         Some(Fusion::Branch(_)) => {
                             let ty = value_ty(func, lhs)?;
+                            if !ty.is_float()
+                                && layout.loc(lhs)? == Location::Immediate(0)
+                                && !matches!(layout.loc(rhs)?, Location::Immediate(_))
+                            {
+                                let right = self.gpr(rhs, X10, &layout)?;
+                                self.emit_u32(enc_cmp_reg(XZR, right));
+                                continue;
+                            }
                             let left = self.left_operand(lhs, ty, &layout)?;
                             if let Location::Immediate(n) = layout.loc(rhs)? {
                                 self.emit_u32(enc_cmp_imm(left, n as u32));
@@ -379,7 +457,10 @@ impl CodegenAArch64 {
         };
         match &bb.term {
             Terminator::Jump { target, args } => {
-                self.emit_edge_copies(copies(*target, args)?, layout);
+                if !matches!(args.as_slice(), [v] if matches!(layout.fused[v.0 as usize], Some(Fusion::EdgeAdd(_))))
+                {
+                    self.emit_edge_copies(copies(*target, args)?, layout);
+                }
                 if target.0 as usize != next {
                     let pos = self.emit_b_placeholder();
                     fixups.push(BranchFixup(pos, Branch::Always, *target));
@@ -394,11 +475,13 @@ impl CodegenAArch64 {
             } => {
                 let (yes, no) = match layout.fused[cond.0 as usize] {
                     Some(Fusion::Branch(cc)) => (Branch::Flags(cc), Branch::Flags(cc ^ 1)),
-                    Some(Fusion::ZeroBranch { reg, equal: true }) => {
-                        (Branch::Zero(reg), Branch::Nonzero(reg))
-                    }
-                    Some(Fusion::ZeroBranch { reg, equal: false }) => {
-                        (Branch::Nonzero(reg), Branch::Zero(reg))
+                    Some(Fusion::ZeroBranch { value, equal }) => {
+                        let reg = self.gpr(value, X9, layout)?;
+                        if equal {
+                            (Branch::Zero(reg), Branch::Nonzero(reg))
+                        } else {
+                            (Branch::Nonzero(reg), Branch::Zero(reg))
+                        }
                     }
                     _ => {
                         let r = self.gpr(*cond, X9, layout)?;

@@ -15,7 +15,7 @@ pub(crate) const FRESH_LIMIT: usize = 8;
 const DEREF_LIMIT: usize = 3;
 pub(crate) const DESCENDANTS: &str = "**";
 const PATH_LIMIT: usize = 32;
-const KEY_LIMIT: usize = 512;
+pub(crate) const KEY_LIMIT: usize = 512;
 pub(crate) const KILL_LIMIT: usize = 64;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -29,6 +29,7 @@ pub(crate) enum Source {
 pub(crate) struct Ids {
     sources: Vec<Source>,
     index: HashMap<Source, usize>,
+    fields: HashMap<Origin, Vec<usize>>,
 }
 
 pub(crate) fn segments(path: &str) -> Vec<&str> {
@@ -156,6 +157,7 @@ impl Ids {
         Ids {
             sources: vec![Source::Zero],
             index: HashMap::from([(Source::Zero, 0)]),
+            fields: HashMap::new(),
         }
     }
 
@@ -163,6 +165,9 @@ impl Ids {
         let next = self.sources.len();
         let at = *self.index.entry(source.clone()).or_insert(next);
         if at == next {
+            if let Source::Field(root, _) = &source {
+                self.fields.entry(*root).or_default().push(at);
+            }
             self.sources.push(source);
         }
         (at, false)
@@ -172,8 +177,8 @@ impl Ids {
         self.index.get(source).copied()
     }
 
-    pub(crate) fn source_count(&self) -> usize {
-        self.sources.len()
+    pub(crate) fn coverage_work(&self, origin: Origin) -> usize {
+        1 + self.fields.get(&self.split(origin).0).map_or(0, Vec::len)
     }
 
     pub(crate) fn split(&self, o: Origin) -> (Origin, &str) {
@@ -256,10 +261,11 @@ impl Ids {
         let (root, path) = self.split(killed);
         let at = segments(path);
         let below = self
-            .sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| match s {
+            .fields
+            .get(&root)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| match &self.sources[i] {
                 Source::Field(r, p)
                     if *r == root && same_start(path, p) && covers(&at, &segments(p)) =>
                 {

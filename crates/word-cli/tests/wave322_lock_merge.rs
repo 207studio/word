@@ -337,13 +337,17 @@ fn test_add() -> i64 { if add(1) == 2 { ret 0; } ret 1; }";
         base.replace("if add(1) == 2 { ret 0; } ret 1;", "ret 0;"),
         base.lines().next().unwrap().to_owned(),
     ] {
-        for (args, prefix) in [(MERGE, "agent_a:"), (WS_MERGE, "agent_a:sample:")] {
+        for (args, a_prefix, b_prefix) in [
+            (MERGE, "agent_a:", "agent_b:"),
+            (WS_MERGE, "agent_a:sample:", "agent_b:sample:"),
+        ] {
             let dir = inputs(base, &a, &broken);
-            let test_entry = format!("\"{prefix}test_add\"");
-            let field = format!(r#""test_changes": [{test_entry}]"#);
+            let test_entry = format!("\"{a_prefix}test_add\"");
+            let helper_entry = format!("\"{b_prefix}add\"");
+            let field = format!(r#""test_changes": [{test_entry}, {helper_entry}]"#);
             let locked = reject(&dir, args, "test_add");
             assert!(
-                locked.contains(&test_entry) && locked.contains("add"),
+                locked.contains(&test_entry) && locked.contains(&helper_entry),
                 "{locked}"
             );
             reject(

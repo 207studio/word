@@ -304,7 +304,7 @@ impl<'t, 'a> Flow<'t, 'a> {
                     {
                         continue;
                     }
-                    for (key, slot) in held {
+                    for (key, slot) in held.iter_mut() {
                         for (&o, mask) in slot {
                             if killed.contains(&o)
                                 && self
@@ -454,10 +454,14 @@ impl<'t, 'a> Flow<'t, 'a> {
                     },
                     None => v,
                 });
-                join_freed(Rc::make_mut(freed), &self.st.freed);
+                if freed.is_empty() {
+                    *freed = self.st.freed.clone();
+                } else if !Rc::ptr_eq(freed, &self.st.freed) {
+                    join_freed(Rc::make_mut(freed), &self.st.freed);
+                }
             }
             self.st.vars.truncate(outer);
-            return Some(self.st.clone());
+            return Some(std::mem::take(&mut self.st));
         }
         None
     }
@@ -496,6 +500,28 @@ impl<'t, 'a> Flow<'t, 'a> {
             source = Some((outer, String::new()));
         }
         self.st.push("", scr.clone());
+        if let [arm] = arms {
+            if matches!(scrutinee.kind, ExprKind::Bool(_))
+                && arm.pattern.is_none()
+                && arm.binding.is_none()
+                && matches!(value, Yield::Value)
+            {
+                let mut result = None;
+                if let Some(state) = self.yielding(
+                    &arm.body,
+                    value,
+                    outer,
+                    scrutinee.span,
+                    &mut result,
+                    &mut Rc::default(),
+                ) {
+                    self.st = state;
+                    return (false, result.unwrap_or_default());
+                }
+                self.st.vars.truncate(outer);
+                return (true, Val::default());
+            }
+        }
         let pre = self.st.clone();
         let mut ends = Vec::new();
         let mut result: Option<Val> = None;
@@ -617,11 +643,11 @@ impl<'t, 'a> Flow<'t, 'a> {
                     .for_each(settle);
             }
         }
-        if self.st.cells.values().any(stale) {
+        if self.st.cells.values().any(|cell| stale(cell)) {
             let cells = Rc::make_mut(&mut self.st.cells);
             cells
                 .values_mut()
-                .flat_map(BTreeMap::values_mut)
+                .flat_map(|cell| cell.values_mut())
                 .flat_map(BTreeMap::values_mut)
                 .for_each(settle);
         }
@@ -1246,7 +1272,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn cell_outputs(
         &self,
         params: &[Param],
-        cells: &BTreeMap<Origin, Paths>,
+        cells: &super::Cells,
         held: &Paths,
         fresh: &mut BTreeMap<Origin, u32>,
         holder: Option<Origin>,
@@ -1318,7 +1344,7 @@ impl<'t, 'a> Flow<'t, 'a> {
     fn export_cells(
         &mut self,
         params: &[Param],
-        cells: &BTreeMap<Origin, Paths>,
+        cells: &super::Cells,
         fresh: &mut BTreeMap<Origin, u32>,
     ) {
         for (&o, held) in cells {

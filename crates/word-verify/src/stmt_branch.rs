@@ -11,6 +11,7 @@ use word_ast::ast::*;
 use word_smt::{Formula, LinExpr};
 
 mod cells;
+mod float;
 #[cfg(test)]
 mod join;
 
@@ -344,6 +345,7 @@ impl VerifyState {
             return;
         }
         let Some((min, max)) = limits else {
+            cx.join_float_bounds(self, key, arms);
             return;
         };
         if let Some((lower, upper)) =
@@ -436,6 +438,26 @@ impl<'a> UnitCx<'_, 'a> {
         );
         if !else_ret {
             self.check_scoped_leaks(f, &else_st, &outer_linear_keys, &stmt.span);
+        }
+
+        for (name, ownership) in &st.var_ownership {
+            if *ownership != Ownership::Inout
+                || [&then_st, &else_st]
+                    .iter()
+                    .all(|arm| arm.ssa_map.get(name) == st.ssa_map.get(name))
+            {
+                continue;
+            }
+            let Some(source) = self.scalar_writeback(f, st, name) else {
+                continue;
+            };
+            for arm in [&mut then_st, &mut else_st] {
+                if arm.ssa_map.get(&source) == st.ssa_map.get(&source)
+                    && arm.locals.get(name) == st.locals.get(name)
+                {
+                    arm.bind_ssa(source.clone(), arm.current_ssa(name));
+                }
+            }
         }
 
         st.proven_obligations += (then_st.proven_obligations - st.proven_obligations)
