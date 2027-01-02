@@ -1788,7 +1788,7 @@ mod tests {
         assert_eq!(env.ints["B"], -64);
         assert_eq!(one(Type::I64, shifts(cast(int(64), Type::I8))), Ok(-64));
         assert_eq!(one(Type::I8, shifts(int(64))), Ok(64));
-        assert_eq!(one(Type::U8, shifts(cast(int(255), Type::U8))), Ok(255));
+        assert_eq!(one(Type::U8, shifts(cast(int(255), Type::U8))), Ok(127));
     }
 
     #[test]

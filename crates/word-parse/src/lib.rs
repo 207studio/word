@@ -537,12 +537,15 @@ mod tests {
     fn folded_shifts_respect_promotion_and_literal_cache_limits() {
         let out = folded(
             &["const A: u8 = 255; const B: u8 = A >> 8;
-               const C: i64 = A << 8; const D: u64 = 1 << 63;
+               const C: i64 = (A as i64) << 8; const F: u8 = A << 8; const G: u8 = A << 1;
+               const D: u64 = 1 << 63;
                const E: i8 = (64 << 1) >> 1;"],
             &BTreeMap::new(),
         );
         assert!(!out.contains_key("B"));
         assert_eq!(int(&out["C"]), 65_280);
+        assert!(!out.contains_key("F"));
+        assert_eq!(int(&out["G"]), 254);
         assert!(!out.contains_key("D"));
         assert_eq!(int(&out["E"]), 64);
     }
