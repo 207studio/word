@@ -109,11 +109,8 @@ fn compound_writes_keep_range_overflow_and_borrow_checks() {
     rejects("fn f() { let v: u8 = 129; v *= 2; }", "E_INT_OVERFLOW");
     rejects("fn f() { let n: i64{0..=7} = 4; n *= 2; }", "E_RANGE_WRITE");
     for operator in ["/=", "%="] {
-        for divisor in ["0", "-1"] {
-            rejects(
-                &format!("fn f(x: i64) {{ x {operator} {divisor}; }}"),
-                "E_DIV_BY_ZERO",
-            );
+        for (divisor, code) in [("0", "E_DIV_BY_ZERO"), ("-1", "E_INT_OVERFLOW")] {
+            rejects(&format!("fn f(x: i64) {{ x {operator} {divisor}; }}"), code);
         }
     }
     rejects(
