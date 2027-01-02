@@ -214,6 +214,22 @@ pub(super) fn closure_site(stmts: &[Stmt], expr: Option<&Expr>) -> Option<Span> 
     visit(stmts, expr, |e| matches!(e.kind, ExprKind::Closure(_)))
 }
 
+pub(super) fn format_receiver(args: &[Expr]) -> bool {
+    let [receiver, value] = args else {
+        return false;
+    };
+    let ExprKind::Var(name) = &receiver.kind else {
+        return false;
+    };
+    let ExprKind::MatchExpr { arms, .. } = &value.kind else {
+        return false;
+    };
+    name.starts_with("__format_")
+        && matches!(arms.as_slice(), [arm] if arm.pattern.is_none()
+            && matches!(arm.body.first().map(|s| &s.kind),
+                Some(StmtKind::Let { name, .. }) if name == "$output_subject"))
+}
+
 fn visit_uses<'a>(stmts: &'a [Stmt], expr: Option<&'a Expr>, mut use_name: impl FnMut(&'a str)) {
     visit(stmts, expr, |e| {
         if let ExprKind::Var(n) | ExprKind::Call { callee: n, .. } = &e.kind {

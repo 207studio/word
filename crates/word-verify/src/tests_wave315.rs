@@ -341,7 +341,7 @@ fn trapping_quotient_bounds() {
     for code in ["E_DIV_BY_ZERO", "E_INT_OVERFLOW"] {
         assert!(d.iter().any(|e| e.code == code), "{d:?}");
     }
-    error("fn f(x:i64)->i64 {ret x/ -1;}", "E_DIV_BY_ZERO");
+    error("fn f(x:i64)->i64 {ret x/ -1;}", "E_INT_OVERFLOW");
 }
 
 #[test]
@@ -907,7 +907,7 @@ fn wave319_ssa_div_mod() {
             .replace("ret q*b+r;", "let copy=q;assert(copy*b+r==a);ret copy*b+r;"),
     );
     passes(&src.replace("ret q*b+r;", "assert(b>0 ==> q*b+r==a);ret q*b+r;"));
-    for guard in ["b!=0", "b==0", "b== -1"] {
+    for guard in ["b!=0", "b==0"] {
         let bad = src.replace("b>0", guard);
         assert!(
             verify(&bad)
@@ -917,6 +917,9 @@ fn wave319_ssa_div_mod() {
             "{bad}"
         );
     }
+    let pinned = verify(&src.replace("b>0", "b== -1")).diagnostics;
+    assert!(pinned.iter().any(|d| d.code == "E_INT_OVERFLOW"));
+    assert!(pinned.iter().all(|d| d.code != "E_DIV_BY_ZERO"));
     for invalid in ["q*(b-1)+r", "q*b-r", "q*b+(a%2)"] {
         assert!(
             !verify(&src.replace("q*b+r", invalid))

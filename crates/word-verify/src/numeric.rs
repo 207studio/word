@@ -7,6 +7,7 @@ use word_hir::const_eval::{fold_integer_literal as fold_literal, literal_integer
 use word_ir::layout::is_numeric_literal;
 use word_smt::{Formula, LinExpr};
 
+use crate::diag::FloatWitness;
 use crate::enum_eq::PayloadValue;
 use crate::float_order::{arithmetic, compare, FloatValue};
 use crate::interval::extract_lin_bounds;
@@ -67,6 +68,21 @@ impl FloatInterval {
         Self::new(decode(lo)?, decode(hi)?)
     }
 
+    fn representable(self, width: Width) -> Option<Self> {
+        if width == Width::Double {
+            return Some(self);
+        }
+        let mut lo = self.lo as f32;
+        let mut hi = self.hi as f32;
+        if f64::from(lo) < self.lo {
+            lo = lo.next_up();
+        }
+        if f64::from(hi) > self.hi {
+            hi = hi.next_down();
+        }
+        Self::new(f64::from(lo), f64::from(hi))
+    }
+
     fn from_integers((lo, hi): (i128, i128), width: Width) -> Option<Self> {
         let round = |n: i128| match width {
             Width::Single => f64::from(n as f32),
@@ -87,7 +103,17 @@ impl FloatInterval {
         )
     }
 
-    fn binary(self, op: BinOp, rhs: Self, width: Width) -> Option<Self> {
+    fn binary(self, op: BinOp, rhs: Self, width: Width, same: bool) -> Option<Self> {
+        let apply = |a, b| float_operation(op, a, b, width);
+        if op == BinOp::Add {
+            return Self::new(apply(self.lo, rhs.lo)?, apply(self.hi, rhs.hi)?);
+        }
+        if op == BinOp::Sub {
+            return Self::new(apply(self.lo, rhs.hi)?, apply(self.hi, rhs.lo)?);
+        }
+        if op == BinOp::Mul && same && self.lo <= 0.0 && self.hi >= 0.0 {
+            return Self::new(0.0, apply(self.lo, self.lo)?.max(apply(self.hi, self.hi)?));
+        }
         if op == BinOp::Div && rhs.lo <= 0.0 && rhs.hi >= 0.0 {
             return None;
         }
@@ -95,21 +121,12 @@ impl FloatInterval {
         let mut hi = f64::NEG_INFINITY;
         for a in [self.lo, self.hi] {
             for b in [rhs.lo, rhs.hi] {
-                let value = float_operation(op, a, b, width)?;
+                let value = apply(a, b)?;
                 if !value.is_finite() {
                     return None;
                 }
-                let exact = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => a == 0.0 || b == 0.0,
-                    BinOp::Div => a == 0.0,
-                    _ => false,
-                };
-                lo = lo.min(if exact {
-                    value
-                } else {
-                    next_down(value, width)
-                });
-                hi = hi.max(if exact { value } else { next_up(value, width) });
+                lo = lo.min(value);
+                hi = hi.max(value);
             }
         }
         Self::new(lo, hi)
@@ -407,10 +424,10 @@ impl<'a> UnitCx<'_, 'a> {
                         extract_lin_bounds(&settled, &ord)
                     });
                     if let Some(range) = bounds.and_then(FloatInterval::from_ordinals) {
-                        return Some(range);
+                        return range.representable(width);
                     }
                 }
-                joined_float(st, &key)
+                joined_float(st, &key)?.representable(width)
             }
             FloatValue::Literal(_) => None,
         }
@@ -952,6 +969,48 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn float_arithmetic(
+        &self,
+        st: &mut VerifyState,
+        op: BinOp,
+        a: &FloatValue,
+        b: &FloatValue,
+    ) -> Option<FloatValue> {
+        let result = arithmetic(op, a, b)?;
+        if let FloatValue::Symbol(_, Some(width)) = &result {
+            let same =
+                matches!((a, b), (FloatValue::Symbol(x, _), FloatValue::Symbol(y, _)) if x == y);
+            if let Some(range) = self
+                .float_interval(st, a, *width)
+                .zip(self.float_interval(st, b, *width))
+                .and_then(|(a, b)| a.binary(op, b, *width, same))
+            {
+                range.assume(st, &result);
+            }
+        }
+        Some(result)
+    }
+
+    fn bound_float_postcondition(&self, st: &mut VerifyState, predicate: &Expr) {
+        let mut pending = vec![predicate];
+        let subst = HashMap::new();
+        while let Some(expr) = pending.pop() {
+            let ExprKind::BinOp(op, l, r) = &expr.kind else {
+                continue;
+            };
+            if is_comparison(*op) {
+                pending.extend([l.as_ref(), r.as_ref()]);
+            } else if is_arithmetic(*op) && self.is_float_expr(expr, st, &subst) {
+                if let (Some(a), Some(b)) = (
+                    self.float_value(l, st, &subst),
+                    self.float_value(r, st, &subst),
+                ) {
+                    self.float_arithmetic(st, *op, &a, &b);
+                }
+            }
+        }
+    }
+
     fn float_binop(
         &mut self,
         f: &FnDecl,
@@ -1007,18 +1066,7 @@ impl<'a> UnitCx<'_, 'a> {
             .as_ref()
             .zip(ri.float_value.as_ref())
             .filter(|_| is_arithmetic(op))
-            .and_then(|(a, b)| arithmetic(op, a, b));
-        if let (Some(result @ FloatValue::Symbol(_, Some(width))), Some(a), Some(b)) =
-            (&float_value, &li.float_value, &ri.float_value)
-        {
-            if let Some(range) = self
-                .float_interval(st, a, *width)
-                .zip(self.float_interval(st, b, *width))
-                .and_then(|(a, b)| a.binary(op, b, *width))
-            {
-                range.assume(st, result);
-            }
-        }
+            .and_then(|(a, b)| self.float_arithmetic(st, op, a, b));
         ExprInfo {
             float_value,
             ..ExprInfo::with_ty(ty.unwrap_or(Type::F64))
@@ -1159,10 +1207,7 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         let ty = if matches!(op, BinOp::Shl | BinOp::Shr) {
-            li.ty
-                .clone()
-                .filter(|t| t.is_integer() && (op == BinOp::Shr || *t != Type::U8))
-                .unwrap_or(Type::I64)
+            li.ty.clone().filter(Type::is_integer).unwrap_or(Type::I64)
         } else {
             self.common_int_type(f, (&li, l), (&ri, r), &expr.span)
         };
@@ -1582,6 +1627,13 @@ fn sample_compare<T: PartialOrd>(op: BinOp, a: T, b: T) -> Option<Sample> {
 }
 
 impl Sample {
+    fn width(self) -> Option<Width> {
+        match self {
+            Self::Float(_, width) => width,
+            _ => None,
+        }
+    }
+
     fn real(self, width: Width) -> Option<f64> {
         Some(match (self, width) {
             (Self::Float(x, _), Width::Single) => f64::from(x as f32),
@@ -1634,13 +1686,13 @@ impl Sample {
                     (Self::Int(x), Self::Int(y)) => sample_compare(*op, x, y),
                     (Self::Bool(x), Self::Bool(y)) => sample_compare(*op, x, y),
                     _ => {
-                        let width = |v| if let Self::Float(_, w) = v { w } else { None };
-                        let w = width(a).max(width(b)).unwrap_or(Width::Double);
+                        let width = a.width().max(b.width());
+                        let w = width.unwrap_or(Width::Double);
                         let (x, y) = (a.real(w)?, b.real(w)?);
                         if is_comparison(*op) {
                             sample_compare(*op, x, y)
                         } else {
-                            Some(Self::Float(float_operation(*op, x, y, w)?, Some(w)))
+                            Some(Self::Float(float_operation(*op, x, y, w)?, width))
                         }
                     }
                 }
@@ -1656,6 +1708,31 @@ impl Sample {
             None
         }
     }
+
+    fn violation(predicate: &Expr, vars: &Samples, constant: bool) -> Option<FloatWitness> {
+        if Self::eval(predicate, vars, 0)?.truth()? {
+            return None;
+        }
+        let mut witness = FloatWitness::default();
+        if let ExprKind::BinOp(op, left, right) = &predicate.kind {
+            if is_comparison(*op) && !matches!(op, BinOp::And | BinOp::Or) {
+                let a = Self::eval(left, vars, 0)?;
+                let b = Self::eval(right, vars, 0)?;
+                if matches!(a, Self::Float(..)) || matches!(b, Self::Float(..)) {
+                    let w = a.width().max(b.width()).unwrap_or(Width::Double);
+                    for (name, sample) in [("lhs", a), ("rhs", b)] {
+                        let value = sample.real(w)?;
+                        if constant {
+                            witness.float(name.into(), value, w == Width::Single);
+                        } else {
+                            witness.describe(name, value, w == Width::Single);
+                        }
+                    }
+                }
+            }
+        }
+        Some(witness)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1666,7 +1743,7 @@ pub(crate) enum FloatCheck<'a> {
 }
 
 impl FloatCheck<'_> {
-    fn fails(self, f: &FnDecl, inputs: &Samples) -> Option<bool> {
+    fn failure(self, f: &FnDecl, inputs: &Samples) -> Option<FloatWitness> {
         if !f
             .requires
             .iter()
@@ -1710,7 +1787,8 @@ impl FloatCheck<'_> {
                     let Sample::Float(v, _) = Sample::eval(inner, &vars, 0)? else {
                         return None;
                     };
-                    return Some(to.is_integer() && checked_float_integer(v, to).is_none());
+                    return (to.is_integer() && checked_float_integer(v, to).is_none())
+                        .then(FloatWitness::default);
                 }
             }
             match &stmt.kind {
@@ -1738,7 +1816,7 @@ impl FloatCheck<'_> {
                     };
                     if let Self::Assert(predicate, span) = self {
                         if span == value.span || span == stmt.span {
-                            return Some(!Sample::eval(predicate, &vars, 0)?.truth()?);
+                            return Sample::violation(predicate, &vars, inputs.is_empty());
                         }
                     }
                     if !Sample::eval(arg, &vars, 0)?.truth()? {
@@ -1766,7 +1844,7 @@ impl FloatCheck<'_> {
         } else if f.ret_ty != Type::Unit {
             return None;
         }
-        Some(!Sample::eval(predicate, &post, 0)?.truth()?)
+        Sample::violation(predicate, &post, inputs.is_empty())
     }
 }
 
@@ -1839,9 +1917,8 @@ impl UnitCx<'_, '_> {
         f: &FnDecl,
         st: &VerifyState,
         check: FloatCheck<'_>,
-    ) -> Option<crate::diag::FloatWitness> {
-        if f.params.is_empty()
-            || f.params.len() > 6
+    ) -> Option<FloatWitness> {
+        if f.params.len() > 6
             || self.discovery.in_trial()
             || is_closure_body_name(&f.name)
             || is_static_instance_name(&f.name)
@@ -1860,9 +1937,10 @@ impl UnitCx<'_, '_> {
                 inputs.insert(p.name.clone(), values[n % values.len()]);
                 n /= values.len();
             }
-            if check.fails(f, &inputs) == Some(true) {
-                let mut witness = crate::diag::FloatWitness::default();
-                for (name, value) in inputs {
+            if let Some(mut witness) = check.failure(f, &inputs) {
+                for p in &f.params {
+                    let name = p.name.clone();
+                    let value = inputs[&name];
                     match value {
                         Sample::Float(value, width) => {
                             witness.float(name, value, width == Some(Width::Single))
@@ -1920,19 +1998,29 @@ impl UnitCx<'_, '_> {
         Some(())
     }
 
-    pub(crate) fn check_float_samples(
+    pub(crate) fn check_float_obligation(
         &mut self,
         f: &FnDecl,
-        st: &VerifyState,
+        st: &mut VerifyState,
         goal: &Formula,
         obligation: &Obligation<'_>,
         predicate: &Expr,
     ) -> Option<()> {
-        if self.sourcemap.is_none()
-            || self.discovery.in_trial()
-            || !goal.vars().iter().any(|v| v.starts_with(FLOAT_ATOM))
-        {
+        let symbolic = goal.vars().iter().any(|v| v.starts_with(FLOAT_ATOM));
+        if symbolic && obligation.code == "E_POSTCOND_FAIL" {
+            self.bound_float_postcondition(st, predicate);
+        }
+        if (self.sourcemap.is_none() && !f.params.is_empty()) || self.discovery.in_trial() {
             return None;
+        }
+        if !symbolic {
+            let ExprKind::BinOp(_, a, b) = &predicate.kind else {
+                return None;
+            };
+            let subst = HashMap::new();
+            if !self.is_float_expr(a, st, &subst) && !self.is_float_expr(b, st, &subst) {
+                return None;
+            }
         }
         let contract = obligation.violated.as_ref()?;
         if self.diagnostics.iter().any(|d| {

@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
+use std::fs;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use std::time::{Duration, Instant};
 use word_ast::ast::{BinOp, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, Type};
 use word_ast::SourceMap;
 use word_codegen::{aarch64, macho64, x64::CodegenX64};
+use word_hash::DomainHasher;
 use word_ir::{Inst, IntrinsicKind, IrModule, IrParam, IrType, StrId, ValueId};
 use word_ir_lower::LowerOptions;
 use word_parse::{lexer, parser::Parser};
@@ -37,6 +40,160 @@ pub fn dispatch(view index: Slice<u8>) -> i64 {
 pub struct Suite {
     pub dispatch: FnDecl,
     cases: Vec<Case>,
+}
+
+pub(super) struct Inputs<'a> {
+    pub sources: &'a SourceMap,
+    pub workspace: Option<(&'a word_pkg::ResolvedWorkspace, &'a str, Option<&'a str>)>,
+    pub warm: bool,
+}
+
+const BIN_CACHE: &str = "WORD_TEST_BIN_1";
+
+impl Inputs<'_> {
+    fn hash(&self, hash: &mut DomainHasher, flags: &LinkFlags) -> Option<()> {
+        let mut id = 0;
+        while let Some((owner, path)) = self.sources.get(id) {
+            hash.write_tag("source");
+            hash.write_str(owner);
+            hash.write_str(path);
+            hash.write_str(self.sources.snapshot(id)?.text());
+            id += 1;
+        }
+        if let Some((ws, name, std)) = self.workspace {
+            hash.write_tag("workspace");
+            hash.write_str(name);
+            let mut manifests = BTreeSet::new();
+            if ws.graph.root_dir.is_absolute() {
+                manifests.insert(ws.graph.root_dir.join("Word.toml"));
+            }
+            if let Some(root) = std {
+                manifests.insert(Path::new(root).join("Word.toml"));
+            }
+            for dep in ws.graph.transitive_closure(name).ok()? {
+                let spec = &ws.graph.crates[&dep];
+                crate::single::dependencies::hash_spec(hash, &ws.graph, &dep);
+                hash.write_str(&ws.crates[&dep].crate_abi_hash);
+                if spec.manifest_path.ends_with("Word.toml") {
+                    manifests.insert(spec.manifest_path.clone());
+                }
+            }
+            for file in manifests {
+                hash.write_tag("manifest");
+                hash.write_str(file.to_str()?);
+                hash.write_bytes(&fs::read(file).ok()?);
+            }
+        }
+        let mut search = flags.search.clone();
+        if let Some(paths) = std::env::var_os("LIBRARY_PATH") {
+            search.extend(std::env::split_paths(&paths));
+        }
+        hash.write_u64(flags.search.len() as u64);
+        for path in &search {
+            hash.write_tag("search");
+            hash.write_str(path.to_str()?);
+        }
+        for lib in &flags.libs {
+            hash.write_tag("library");
+            hash.write_str(lib);
+            for dir in &search {
+                for ext in ["a", "dylib", "tbd", "so"] {
+                    let file = dir.join(format!("lib{lib}.{ext}"));
+                    if file.try_exists().ok()? {
+                        hash.write_str(file.to_str()?);
+                        hash.write_bytes(&fs::read(file).ok()?);
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+struct BinaryCache {
+    path: PathBuf,
+    checksum: PathBuf,
+    stage: TempDir,
+}
+
+impl BinaryCache {
+    fn digest(&self, data: &[u8]) -> String {
+        word_hash::record::digest(BIN_CACHE, &[self.path.as_os_str().as_encoded_bytes(), data])
+    }
+
+    fn open(key: String) -> Option<Self> {
+        if let Some(path) = std::env::var_os("WORD_CACHE_DIR") {
+            let path = std::path::absolute(path).ok()?;
+            if path
+                .ancestors()
+                .any(|p| p.is_symlink() && !matches!(p.to_str(), Some("/tmp" | "/var")))
+            {
+                return None;
+            }
+        }
+        let root = crate::single::cache_root(true)?;
+        let dir = root.join(BIN_CACHE);
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(_) => return None,
+        }
+        let meta = dir.symlink_metadata().ok()?;
+        if !meta.is_dir()
+            || meta.uid() != root.symlink_metadata().ok()?.uid()
+            || meta.mode() & 0o022 != 0
+        {
+            return None;
+        }
+        let path = dir.join(key);
+        let checksum = path.with_extension("sha256");
+        if path.is_symlink() || checksum.is_symlink() {
+            return None;
+        }
+        let staging = path.with_extension(format!("{}.stage", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&staging).ok()?;
+        Some(Self {
+            path,
+            checksum,
+            stage: TempDir { path: staging },
+        })
+    }
+
+    fn hit(&self) -> Option<PathBuf> {
+        let exe = self.stage.path.join("cached");
+        let checksum = self.stage.path.join("checksum");
+        fs::hard_link(&self.path, &exe).ok()?;
+        fs::hard_link(&self.checksum, &checksum).ok()?;
+        let meta = exe.symlink_metadata().ok()?;
+        let check = checksum.symlink_metadata().ok()?;
+        let uid = self.stage.path.metadata().ok()?.uid();
+        if !meta.is_file()
+            || meta.uid() != uid
+            || meta.mode() & 0o7777 != 0o755
+            || !check.is_file()
+            || check.uid() != uid
+            || check.mode() & 0o022 != 0
+            || check.len() != 64
+        {
+            return None;
+        }
+        let bytes = fs::read(&exe).ok()?;
+        (fs::read_to_string(checksum).ok()? == self.digest(&bytes)).then_some(exe)
+    }
+
+    fn store(&self, exe: &Path) -> io::Result<()> {
+        if self.path.is_symlink() || self.checksum.is_symlink() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let checksum = self.stage.path.join("new.sha256");
+        let binary = self.stage.path.join("new");
+        fs::write(&checksum, self.digest(&fs::read(exe)?))?;
+        fs::set_permissions(&checksum, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755))?;
+        fs::hard_link(exe, &binary)?;
+        fs::rename(binary, &self.path)?;
+        fs::rename(checksum, &self.checksum)
+    }
 }
 
 #[derive(Default)]
@@ -150,20 +307,88 @@ impl Suite {
         word_pkg::eliminate_dead_code(program, &[DISPATCH]);
     }
 
-    pub fn run(
+    fn cache(
+        &self,
+        unit: &CheckedUnit,
+        options: &Options<'_>,
+        inputs: &Inputs<'_>,
+        flags: &LinkFlags,
+    ) -> Option<BinaryCache> {
+        if options.cache_mode != crate::single::CacheMode::All {
+            return None;
+        }
+        let mut hash = DomainHasher::new(BIN_CACHE);
+        hash.write_str(env!("WORD_BUILD_ID"));
+        hash.write_str(env!("CARGO_PKG_VERSION"));
+        hash.write_str(unit.target());
+        for var in ["SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR"] {
+            hash.write_bytes(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+        }
+        hash.write_bool(options.opt == word_ir_lower::OptLevel::Release);
+        hash.write_bool(options.proof.runtime_checks);
+        hash.write_str(options.proof.solver_identity()?);
+        hash.write_str(&format!("{:?}", unit.runtime_checks));
+        hash.write_str(&format!("{:?}", unit.roots.expose));
+        if inputs.workspace.is_none() {
+            hash.write_str(&word_hash::crate_abi_hash(
+                "",
+                unit.program(),
+                &Default::default(),
+                None,
+            ));
+        }
+        hash.write_str(DISPATCH_BODY);
+        hash.write_str(&format!("{:?}", self.dispatch));
+        hash.write_bool(options.filter.is_some());
+        hash.write_str(options.filter.unwrap_or_default());
+        hash.write_u64(self.cases.len() as u64);
+        for case in &self.cases {
+            hash.write_str(&case.source);
+            hash.write_str(&case.name);
+        }
+        inputs.hash(&mut hash, flags)?;
+        BinaryCache::open(hash.finish_hex())
+    }
+
+    pub(super) fn run(
         self,
         unit: &CheckedUnit,
         options: &Options<'_>,
         report: &mut Report,
+        inputs: Inputs<'_>,
     ) -> Result<(), String> {
-        let module = unit.to_ir(
-            LowerOptions {
-                keep_pub_exports: true,
-            },
-            options.opt,
-        )?;
-        let temp = TempDir::create()?;
-        let exe = build_suite(module, unit.target(), &temp)?;
+        let flags = inputs
+            .workspace
+            .map_or_else(LinkFlags::default, |(ws, name, _)| {
+                LinkFlags::default().for_binary(ws, name)
+            });
+        let cache = self.cache(unit, options, &inputs, &flags);
+        let fallback;
+        let temp = if let Some(cache) = &cache {
+            &cache.stage
+        } else {
+            fallback = TempDir::create()?;
+            &fallback
+        };
+        let hit = cache
+            .as_ref()
+            .filter(|_| inputs.warm)
+            .and_then(BinaryCache::hit);
+        let exe = if let Some(exe) = hit {
+            exe
+        } else {
+            let module = unit.to_ir(
+                LowerOptions {
+                    keep_pub_exports: true,
+                },
+                options.opt,
+            )?;
+            let exe = build_suite(module, unit.target(), temp, &flags)?;
+            if let Some(cache) = &cache {
+                let _ = cache.store(&exe);
+            }
+            exe
+        };
         for (index, case) in self.cases.into_iter().enumerate() {
             report.tests.push(run_case(
                 &exe,
@@ -209,7 +434,12 @@ fn branch(selector: i64, test: &FnDecl) -> Stmt {
     })
 }
 
-fn build_suite(mut module: IrModule, target: &str, temp: &TempDir) -> Result<PathBuf, String> {
+fn build_suite(
+    mut module: IrModule,
+    target: &str,
+    temp: &TempDir,
+    flags: &LinkFlags,
+) -> Result<PathBuf, String> {
     let id = module
         .fn_index
         .remove(DISPATCH)
@@ -262,7 +492,7 @@ fn build_suite(mut module: IrModule, target: &str, temp: &TempDir) -> Result<Pat
     if target == "macos-arm64" {
         let obj = temp.write_executable("suite.o", &bytes)?;
         let exe = temp.path.join("suite");
-        link_object_with_flags(&obj, &exe, &LinkFlags::default())?;
+        link_object_with_flags(&obj, &exe, flags)?;
         Ok(exe)
     } else {
         temp.write_executable("suite", &bytes)

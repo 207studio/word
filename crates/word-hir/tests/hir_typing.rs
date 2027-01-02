@@ -151,6 +151,7 @@ fn operators_preserve_byte_width_and_adapt_literal_operands() {
             let annotated: u64 = 1 + 2;
             let real = x * 2.0;
             let byte = b;
+            let shifted_byte = b << n;
         }
         "#,
     );
@@ -169,10 +170,11 @@ fn operators_preserve_byte_width_and_adapt_literal_operands() {
             HirTy::U32,
             HirTy::Bool,
             HirTy::Bool,
-            HirTy::I64,
+            HirTy::U8,
             HirTy::U8,
             HirTy::U64,
             HirTy::F32,
+            HirTy::U8,
             HirTy::U8,
         ]
     );

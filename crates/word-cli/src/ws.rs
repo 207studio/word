@@ -1110,7 +1110,7 @@ pub(crate) enum ContractScope<'a> {
         selected: &'a [String],
         filtered: bool,
     },
-    RemovedSources,
+    RemovedSources(&'a BTreeMap<&'a str, BTreeSet<String>>),
 }
 
 fn trusted_seals(graph: &WorkspaceGraph) -> Result<BTreeSet<String>, PkgError> {
@@ -1274,7 +1274,7 @@ pub(crate) fn workspace_contracts(
                 ContractScope::Verify { selected, filtered } => {
                     selected.contains(name) || !filtered && supported
                 }
-                ContractScope::RemovedSources => supported,
+                ContractScope::RemovedSources(_) => supported,
             };
             if !included {
                 continue;
@@ -1299,9 +1299,9 @@ pub(crate) fn workspace_contracts(
         }
     }
     let mut diagnostics = Vec::new();
-    let mut tests = BTreeMap::new();
+    let tests = std::cell::OnceCell::new();
     for ((name, key), [before, after]) in files {
-        if matches!(scope, ContractScope::RemovedSources) && key.is_some() && after.is_some() {
+        if matches!(scope, ContractScope::RemovedSources(_)) && key.is_some() && after.is_some() {
             continue;
         }
         let (relative, _) = after.or(before).unwrap();
@@ -1314,15 +1314,13 @@ pub(crate) fn workspace_contracts(
         let old = spec_lock::parse(before)
             .map_err(|e| format!("{}: {e}", baseline.graph.root_dir.join(previous).display()))?;
         let new = spec_lock::parse(after).map_err(|e| format!("{file}: {e}"))?;
-        let locked = baseline
-            .crates
-            .get(name)
-            .filter(|unit| options.tests && unit.source_files.len() > 1)
-            .map(|unit| {
-                &*tests
-                    .entry(name)
-                    .or_insert_with(|| spec_lock::workspace_test_bodies(unit))
-            });
+        let locked = match scope {
+            ContractScope::RemovedSources(locked) => locked.get(name.as_str()),
+            ContractScope::Verify { .. } if options.tests => tests
+                .get_or_init(|| spec_lock::workspace_test_bodies(baseline))
+                .get(name.as_str()),
+            _ => None,
+        };
         let mut issues =
             spec_lock::compare_workspace(&old, &new, &file, options, ws.crates.get(name), locked)
                 .diagnostics;
@@ -3911,7 +3909,7 @@ fn cache_verified_audits(
     }
 }
 
-const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--allow-contract-weakening] [--allow-safe-effects] [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
+const MERGE_USAGE: &str = "wordc ws parallel-merge <base_dir> <a_dir> <b_dir> -o <out_dir> [--lock-tests] [--allow-contract-weakening] [--allow-safe-effects] [--target=<t1,t2,...>|--target=all] [--std=DIR] [--no-cache] [--format=agent|human]";
 
 fn cmd_ws_parallel_merge(args: &[String]) {
     let mut contracts = ContractPolicy::default();
@@ -3932,7 +3930,9 @@ fn cmd_ws_parallel_merge(args: &[String]) {
             i += 1;
             continue;
         }
-        if arg == "--format=agent" || arg == "--json" {
+        if arg == "--lock-tests" && !contracts.lock.tests {
+            contracts.lock.tests = true;
+        } else if arg == "--format=agent" || arg == "--json" {
             agent_fmt = true;
         } else if arg == "--format=human" {
             agent_fmt = false;

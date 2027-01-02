@@ -760,7 +760,7 @@ impl<'a> UnitCx<'_, 'a> {
             ("E_ASSERT_FAIL", Some(WitnessBinding::Predicate(e)))
             | ("E_POSTCOND_FAIL", Some(WitnessBinding::Postcondition(e, _))) => {
                 if self
-                    .check_float_samples(f, target, goal, &obligation, e)
+                    .check_float_obligation(f, target, goal, &obligation, e)
                     .is_some()
                 {
                     return false;
@@ -1417,6 +1417,13 @@ impl<'a> UnitCx<'_, 'a> {
             }
             ExprKind::Index(base, index) => {
                 let at = self.expr_to_lin_depth(index, st, subst, depth + 1)?;
+                if let ExprKind::Var(name) = &base.kind {
+                    if subst.is_empty() && at.as_const().is_some() {
+                        if let Some(value) = self.read_element(st, name, &at) {
+                            return Some(value);
+                        }
+                    }
+                }
                 self.contract_read(base, at, st, subst)
             }
             ExprKind::Var(name) => {

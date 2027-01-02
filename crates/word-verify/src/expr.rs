@@ -185,10 +185,7 @@ impl<'a> UnitCx<'_, 'a> {
                     };
                 }
                 self.require_numeric(f, &info, inner);
-                let ty = info
-                    .ty
-                    .filter(|t| t.is_integer() && *t != Type::U8)
-                    .unwrap_or(Type::I64);
+                let ty = info.ty.filter(Type::is_integer).unwrap_or(Type::I64);
                 let Some(inner_e) = info.lin else {
                     return ExprInfo::none();
                 };
@@ -1092,31 +1089,44 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
-    fn refine_division_hint(&mut self, start: usize, st: &VerifyState, node: &Expr, rhs: &Expr) {
+    fn refine_division_hint(
+        &mut self,
+        start: usize,
+        st: &VerifyState,
+        node: &Expr,
+        ty: Option<&Type>,
+    ) {
         if self.diagnostics.len() == start {
             return;
         }
-        let zero = match &rhs.kind {
-            ExprKind::Int(0) => true,
-            ExprKind::Var(name) if st.var_types.contains_key(name) => st
-                .terms
-                .borrow()
-                .alias_of(&st.current_ssa(name))
-                .is_some_and(|v| v.as_const() == Some(0)),
-            ExprKind::Var(name) => matches!(
-                self.const_value(&st.crate_name, name),
-                Some(ConstVal::Int(0))
-            ),
-            _ => false,
+        let ExprKind::BinOp(op, lhs, rhs) = &node.kind else {
+            return;
         };
-        if zero {
-            for diag in &mut self.diagnostics[start..] {
-                if diag.code == "E_DIV_BY_ZERO" && diag.span == node.span {
-                    diag.repair_hint =
-                        "divisor is constant 0; division by zero is always invalid".into();
-                    diag.fix_hint = Some(diag.repair_hint.clone());
-                }
+        let divisor = self
+            .expr_to_lin(rhs, st, &HashMap::new())
+            .and_then(|x| crate::numeric::fixed_int(st, &x));
+        let overflow = ty.filter(|ty| divisor == Some(-1) && ty.is_signed_int());
+        for diag in &mut self.diagnostics[start..] {
+            if diag.code != "E_DIV_BY_ZERO" || diag.span != node.span {
+                continue;
             }
+            if let Some(ty) = overflow {
+                let name = ty.display();
+                diag.code = "E_INT_OVERFLOW";
+                diag.message = format!("{name} overflow in `{name}::MIN {} -1`", op.sym());
+                diag.violated_contract = Some(format!("{} != {name}::MIN", lhs.to_source()));
+                diag.missing.clone_from(&diag.violated_contract);
+                diag.repair_hint = format!(
+                    "avoid `{name}::MIN {} -1` overflow with a precondition or guard excluding the minimum value",
+                    op.sym()
+                );
+            } else if divisor == Some(0) {
+                diag.repair_hint =
+                    "divisor is constant 0; division by zero is always invalid".into();
+            } else {
+                continue;
+            }
+            diag.fix_hint = Some(diag.repair_hint.clone());
         }
     }
 
@@ -1141,13 +1151,8 @@ impl<'a> UnitCx<'_, 'a> {
             typed = crate::hir_view::child(typed, 0);
             cur = l;
         }
-        if steps.len() == 1 {
-            let start = self.diagnostics.len();
-            let info = self.verify_binop(f, st, top_op, top_expr, top_l, top_r);
-            if matches!(top_op, BinOp::Div | BinOp::Mod) {
-                self.refine_division_hint(start, st, top_expr, top_r);
-            }
-            return info;
+        if steps.len() == 1 && !matches!(top_op, BinOp::Div | BinOp::Mod) {
+            return self.verify_binop(f, st, top_op, top_expr, top_l, top_r);
         }
         let mut acc = self.with_expr(typed, |cx| cx.verify_expr_info(f, cur, st));
         for (op, node, l_expr, r_expr, parent) in steps.into_iter().rev() {
@@ -1156,7 +1161,7 @@ impl<'a> UnitCx<'_, 'a> {
                 cx.verify_binop_rhs(f, st, op, node, (acc, l_expr), r_expr)
             });
             if matches!(op, BinOp::Div | BinOp::Mod) {
-                self.refine_division_hint(start, st, node, r_expr);
+                self.refine_division_hint(start, st, node, acc.ty.as_ref());
             }
             acc.hir_ty = parent.map(|e| e.ty.clone());
         }

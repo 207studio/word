@@ -297,7 +297,7 @@ impl Builder<'_, '_> {
         match op {
             UnOp::Neg => {
                 let x = self.boxed(inner, want);
-                let ty = typeck::widen(x.ty.clone());
+                let ty = x.ty.clone();
                 (HirExprKind::UnOp(op, x), ty)
             }
             UnOp::Not => {

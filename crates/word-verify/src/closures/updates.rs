@@ -7,11 +7,18 @@ use word_ast::*;
 use word_hir::{HirCallTarget, HirExpr, HirExprKind, HirVarRef};
 use word_smt::{Formula, LinExpr};
 
+#[derive(Debug)]
+pub(super) enum CaptureReturn {
+    Unit,
+    Target,
+    Constant(i128),
+}
+
 pub(in crate::closures) struct Update<'a> {
     pub(in crate::closures) guard: Option<&'a Expr>,
     pub(in crate::closures) index: Option<&'a Expr>,
     pub(in crate::closures) value: &'a Expr,
-    pub(in crate::closures) returned: bool,
+    pub(in crate::closures) returned: CaptureReturn,
 }
 
 fn scalar(e: &Expr, sig: &FnDecl) -> bool {
@@ -98,13 +105,19 @@ pub(in crate::closures) fn capture_update(sig: &FnDecl) -> Option<Update<'_>> {
         _ => (None, first),
     };
     let returned = match tail {
-        [] => false,
+        [] => CaptureReturn::Unit,
         [Stmt {
             kind: StmtKind::Return(e),
             ..
         }] => match &e.kind {
-            ExprKind::Var(name) if name == &target.name && sig.ret_ty == Type::I64 => true,
-            ExprKind::Unit | ExprKind::Bool(_) | ExprKind::Int(_) => false,
+            ExprKind::Var(name) if name == &target.name && sig.ret_ty == Type::I64 => {
+                CaptureReturn::Target
+            }
+            ExprKind::Unit => CaptureReturn::Unit,
+            ExprKind::Bool(b) if sig.ret_ty == Type::Bool => {
+                CaptureReturn::Constant(i128::from(*b))
+            }
+            ExprKind::Int(n) if sig.ret_ty.is_integer() => CaptureReturn::Constant(i128::from(*n)),
             _ => return None,
         },
         _ => return None,
@@ -379,13 +392,16 @@ impl UnitCx<'_, '_> {
         let Some(site) = self.capture_site() else {
             return;
         };
-        if site.update.returned && self.facts.expr.is_some_and(|node| node.span == expr.span) {
-            if let Some(result) = &info.lin {
-                st.path_conds.push(Formula::eq(
-                    result.clone(),
-                    LinExpr::var(st.current_ssa(site.path)),
-                ));
-            }
+        if self.facts.expr.is_none_or(|node| node.span != expr.span) {
+            return;
+        }
+        let value = match site.update.returned {
+            CaptureReturn::Unit => return,
+            CaptureReturn::Target => LinExpr::var(st.current_ssa(site.path)),
+            CaptureReturn::Constant(n) => LinExpr::constant(n),
+        };
+        if let Some(result) = &info.lin {
+            st.path_conds.push(Formula::eq(result.clone(), value));
         }
     }
 }

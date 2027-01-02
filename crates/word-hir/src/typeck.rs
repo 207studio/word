@@ -227,7 +227,7 @@ pub(crate) fn adapt(e: &mut HirExpr, want: &HirTy) {
         }
         HirExprKind::UnOp(UnOp::Neg, x) => {
             adapt(x, want);
-            e.ty = widen(x.ty.clone());
+            e.ty = x.ty.clone();
         }
         HirExprKind::BinOp(op, l, r) if is_arithmetic(*op) && e.ty != *want => {
             if adaptable_operands(l, r, want) {
@@ -286,10 +286,8 @@ pub(crate) fn binop_type(
         }
         return if matches!(l.ty, HirTy::Bool) {
             HirTy::I64
-        } else if op == BinOp::Shr {
-            l.ty.clone()
         } else {
-            widen(l.ty.clone())
+            l.ty.clone()
         };
     }
     if rl.numeric {

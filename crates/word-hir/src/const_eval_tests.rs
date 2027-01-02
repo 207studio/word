@@ -124,15 +124,20 @@ fn shifts_use_the_named_operand_width_at_each_step() {
 }
 
 #[test]
-fn byte_shifts_use_the_local_declaration_and_promote_left_shifts() {
-    let mut program = parse("const A: u8 = 255; const B: u8 = A >> 8; const C: i64 = A << 8;");
+fn byte_shifts_use_the_local_operand_width_in_both_directions() {
+    let mut program = parse(
+        "const A: u8 = 200; const B: u8 = A >> 8; const C: i64 = A << 8;
+         const D: i64 = A << 1; const E: i64 = (A << 1) << 1;",
+    );
     for decl in &mut program.consts {
         decl.crate_name = "bytes".into();
     }
     program.consts.extend(parse("const A: i64 = 1;").consts);
     let folded = eval_program_consts(&program);
     assert_eq!(folded.get_i64("", "bytes::B"), None);
-    assert_eq!(folded.get_i64("", "bytes::C"), Some(65280));
+    assert_eq!(folded.get_i64("", "bytes::C"), None);
+    assert_eq!(folded.get_i64("", "bytes::D"), Some(144));
+    assert_eq!(folded.get_i64("", "bytes::E"), Some(32));
 }
 
 #[test]

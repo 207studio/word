@@ -4,6 +4,8 @@ use super::{
     collect_ident_names_expr, is_place_expr, strip_qualifier, LocalTypes, SurfaceResolver,
 };
 
+const OUTPUT_DEPTH: usize = 4;
+
 impl SurfaceResolver {
     pub(super) fn output_scalar(&self, arg: &mut Expr, ty: &Type) -> Option<&'static str> {
         Some(match ty {
@@ -32,15 +34,42 @@ impl SurfaceResolver {
         })
     }
 
+    fn output_type(&self, value: &mut Expr, env: &LocalTypes, depth: usize) -> Option<Type> {
+        if depth < OUTPUT_DEPTH {
+            if let ExprKind::EnumVariant {
+                payload: Some(inner),
+                type_args,
+                ..
+            } = &mut value.kind
+            {
+                if type_args.is_empty() {
+                    self.output_type(inner, env, depth + 1);
+                }
+            }
+        }
+        self.infer_subject_ty(value, env)
+    }
+
     pub(super) fn output_argument(
         &self,
         arg: &mut Expr,
         site: &super::CallSite,
         builder: Option<(&Expr, &Type)>,
     ) -> Result<(), String> {
-        let Some(ty) = self.infer_subject_ty(arg, site.env) else {
+        let Some(ty) = self.output_type(arg, site.env, 1) else {
             return Ok(());
         };
+        self.output_value(arg, ty, site, builder, 1)
+    }
+
+    fn output_value(
+        &self,
+        arg: &mut Expr,
+        ty: Type,
+        site: &super::CallSite,
+        builder: Option<(&Expr, &Type)>,
+        depth: usize,
+    ) -> Result<(), String> {
         let span = arg.span;
         let printable = |t: &Type| {
             (t.is_integer() && *t != Type::Usize)
@@ -78,10 +107,14 @@ impl SurfaceResolver {
         {
             return Err(fail(generic));
         }
-        if !args
-            .iter()
-            .all(|t| printable(t) || (args.len() == 2 && *t == Type::Unit))
-        {
+        if depth > OUTPUT_DEPTH {
+            return Err(fail("format at most four nested Option or Result values"));
+        }
+        if !args.iter().all(|t| {
+            printable(t)
+                || matches!(t, Type::Generic { .. })
+                || (args.len() == 2 && *t == Type::Unit)
+        }) {
             return Err(fail(if args.len() == 1 {
                 "use `if let .Some(x) = opt` to print a field of x"
             } else {
@@ -126,11 +159,15 @@ impl SurfaceResolver {
         for (i, tag) in tags.into_iter().enumerate() {
             let mut body = Vec::new();
             let binding = if let Some(payload) = args.get(i) {
-                let bind = "$output_value".to_string();
+                let bind = format!("$output_value_{depth}");
                 let bytes = Type::Slice(Box::new(Type::U8));
                 body.push(emit(text(&format!("{tag}(")), &bytes)?);
-                if *payload != Type::Unit {
-                    body.push(emit(expr(ExprKind::Var(bind.clone())), payload)?);
+                let mut value = expr(ExprKind::Var(bind.clone()));
+                if matches!(payload, Type::Generic { .. }) {
+                    self.output_value(&mut value, payload.clone(), site, builder, depth + 1)?;
+                    body.push(emit(value, &bytes)?);
+                } else if *payload != Type::Unit {
+                    body.push(emit(value, payload)?);
                 }
                 body.push(stmt(text(")")));
                 Some(bind)
@@ -152,6 +189,13 @@ impl SurfaceResolver {
             });
         }
         let value = super::take_expr(arg);
+        if depth > 1 {
+            arg.kind = ExprKind::MatchExpr {
+                scrutinee: Box::new(value),
+                arms,
+            };
+            return Ok(());
+        }
         let subject = "$output_subject".to_string();
         let ownership = if is_place_expr(&value) {
             Ownership::View

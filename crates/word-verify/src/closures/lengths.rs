@@ -1679,7 +1679,7 @@ pub(crate) fn collect(
                 if let Some(update) = super::updates::capture_update(sig) {
                     let key = fn_canonical_key(sig);
                     known.entry(key).or_default().update = Some(format!(
-                        "{:?} {:?} {} {}",
+                        "{:?} {:?} {} {:?}",
                         update.guard.map(Expr::to_source),
                         update.index.map(Expr::to_source),
                         update.value.to_source(),

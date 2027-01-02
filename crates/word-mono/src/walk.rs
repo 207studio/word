@@ -90,10 +90,6 @@ fn element(ty: Option<&Type>) -> Option<Type> {
     }
 }
 
-fn promote_byte_operand(ty: Option<Type>) -> Option<Type> {
-    ty.map(|t| if t == Type::U8 { Type::I64 } else { t })
-}
-
 fn contains_non_default_numeric(ty: &Type) -> bool {
     match ty {
         Type::U8
@@ -216,14 +212,7 @@ impl Family {
         let (ty, template, weak) = match self {
             Self::Compare | Self::Logic => (Some(Type::Bool), None, false),
             Self::Shift if link.literal_left && !weak => (Some(Type::I64), None, false),
-            Self::Shift => {
-                let ty = if link.op == BinOp::Shr {
-                    left.ty
-                } else {
-                    promote_byte_operand(left.ty)
-                };
-                (ty, bare_param(left.template.as_ref()), weak)
-            }
+            Self::Shift => (left.ty, bare_param(left.template.as_ref()), weak),
             Self::Arithmetic => (
                 arithmetic(&left, &right, link.lhs, link.rhs),
                 joined_template(&left, &right),
@@ -527,11 +516,7 @@ impl Mono<'_> {
                 };
                 Walked {
                     expr: t.expr.map(|x| ExprKind::UnOp(*op, Box::new(x))),
-                    ty: if not {
-                        Some(Type::Bool)
-                    } else {
-                        promote_byte_operand(t.ty)
-                    },
+                    ty: if not { Some(Type::Bool) } else { t.ty },
                     template,
                     weak: !not && t.weak,
                 }

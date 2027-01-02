@@ -142,6 +142,8 @@ fn publish_verified(
 
 #[derive(Default)]
 struct ContractChanges {
+    test_break: bool,
+    tests: BTreeSet<String>,
     all: Vec<String>,
     strengthened: Vec<String>,
     breaks: Vec<String>,
@@ -149,6 +151,24 @@ struct ContractChanges {
 }
 
 impl ContractChanges {
+    fn tests_changed(&mut self, agent: &str, original: &ast::Program, branch: &ast::Program) {
+        let tests = |f: &&ast::FnDecl| f.name.starts_with("test_");
+        let current: BTreeMap<_, _> = branch
+            .functions
+            .iter()
+            .filter(tests)
+            .map(|f| (&f.name, f))
+            .collect();
+        for f in original.functions.iter().filter(tests) {
+            if current.get(&f.name).is_none_or(|next| {
+                contract_hash(f) != contract_hash(next)
+                    || spec_lock::body_source(f) != spec_lock::body_source(next)
+            }) {
+                self.tests.insert(format!("{agent}:{}", f.name));
+            }
+        }
+    }
+
     fn record(&mut self, agent: &str, key: &str, weakened: bool) {
         self.classify(agent, key, weakened, false);
     }
@@ -177,8 +197,9 @@ impl ContractChanges {
             let breaks = json_str_array(self.breaks.iter().map(String::as_str));
             let weakened = json_str_array(self.weakened.iter().map(String::as_str));
             format!(
-                r#""contract_breaks": {breaks}, "contract_changes": {all}, "contract_strengthenings": {}, "contract_weakenings": {weakened}"#,
+                r#""contract_breaks": {breaks}, "contract_changes": {all}, "contract_strengthenings": {}, "contract_weakenings": {weakened}, "test_changes": {}"#,
                 json_str_array(self.strengthened.iter().map(String::as_str)),
+                json_str_array(self.tests.iter().map(String::as_str)),
             )
         } else {
             format!(
@@ -195,7 +216,7 @@ pub fn run_parallel_op(
     b_p: &str,
     merge_out: Option<&str>,
     std_dir: Option<&Path>,
-    allow_contract_weakening: bool,
+    policy: crate::ws::ContractPolicy,
     agent_fmt: bool,
 ) {
     let t0 = Instant::now();
@@ -248,6 +269,8 @@ pub fn run_parallel_op(
     let mut b_changed = Vec::new();
     let mut conflicts = Vec::new();
     let mut contracts = ContractChanges::default();
+    contracts.tests_changed("agent_a", &base, &prog_a);
+    contracts.tests_changed("agent_b", &base, &prog_b);
 
     for name in &all_fns {
         let original = base_decls.get(name);
@@ -266,18 +289,25 @@ pub fn run_parallel_op(
 
     let src_merge = three_way_merge_word_source(&src_base, &src_a, &src_b);
     let decls_base = declarations(&src_base);
-    let weakenings = |program: &ast::Program, path: &str, input: &str| {
-        spec_lock::compare(
+    let mut diagnostics = Vec::new();
+    let mut test_break = false;
+    let mut weakenings = |program: &ast::Program, path: &str, input: &str| {
+        let comparison = spec_lock::compare_single(
             &base,
             program,
             path,
-            Default::default(),
+            policy.lock,
             Some(&request(input, target, std_dir)),
-        )
-        .into_iter()
-        .filter(|d| d.code == "E_SPEC_WEAKENED")
-        .map(|d| d.function.replace(' ', ":"))
-        .collect::<BTreeSet<_>>()
+        );
+        test_break |= comparison.test_break;
+        let weakened = comparison
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "E_SPEC_WEAKENED")
+            .map(|d| d.function.replace(' ', ":"))
+            .collect::<BTreeSet<_>>();
+        diagnostics.extend(comparison.diagnostics);
+        weakened
     };
     for (agent, path, src, program, hashes, changed) in [
         ("agent_a", a_p, &src_a, &prog_a, &a_c, &mut a_changed),
@@ -354,10 +384,11 @@ pub fn run_parallel_op(
     let mut input_trust = Trust::default();
     let mut input_unverified = BTreeSet::new();
     if let Some(out_file) = merge_out {
-        if !allow_contract_weakening && !contracts.breaks.is_empty() {
+        if test_break || !policy.allow_weakening && !contracts.breaks.is_empty() {
             if agent_fmt {
                 println!(
-                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", {}, {contract_fields}}}"#,
+                    r#"{{"ok": false, "status": "contract_weakened", "parallel_safe": false, "merged_verified": false, "code": "E_SPEC_WEAKENED", "diagnostics": [{}], {}, {contract_fields}}}"#,
+                    diagnostics_json(&diagnostics).join(", "),
                     Trust::default().report_fields(&[])
                 );
             } else {
@@ -384,7 +415,7 @@ pub fn run_parallel_op(
             process::exit(1);
         }
     }
-    if conflicts.is_empty() && (contracts.breaks.is_empty() || allow_contract_weakening) {
+    if conflicts.is_empty() && (contracts.breaks.is_empty() || policy.allow_weakening) {
         let std_root = load::std_root(
             Path::new(base_p).parent().unwrap_or(Path::new(".")),
             std_dir,
@@ -575,21 +606,44 @@ struct WorkspaceChanges {
 }
 
 impl WorkspaceChanges {
+    fn report_source_tests(&mut self) {
+        for (path, [base, a, b]) in &self.sources {
+            let Some(old) = base.as_deref().and_then(|src| spec_lock::parse(src).ok()) else {
+                continue;
+            };
+            for (agent, source) in [("agent_a", a), ("agent_b", b)] {
+                if source != base {
+                    if let Ok(branch) = spec_lock::parse(source.as_deref().unwrap_or("")) {
+                        self.contracts.tests_changed(
+                            &format!("{agent}:{}", path.display()),
+                            &old,
+                            &branch,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn check_removed(
         &mut self,
         baseline: &ResolvedWorkspace,
         ws: &ResolvedWorkspace,
         policy: crate::ws::ContractPolicy,
+        tests: &BTreeMap<&str, BTreeSet<String>>,
     ) -> Result<(), PkgError> {
         let issues = crate::ws::workspace_contracts(
             baseline,
             ws,
-            crate::ws::ContractScope::RemovedSources,
+            crate::ws::ContractScope::RemovedSources(tests),
             policy.lock,
         )
         .map_err(|message| PkgError::new(PkgErrorCode::ParseError, message))?;
         for d in issues {
             let owner = &d.crate_name;
+            self.contracts.test_break |= tests
+                .get(owner.as_str())
+                .is_some_and(|locked| locked.contains(&d.function));
             let spec = &baseline.graph.crates[owner];
             let local = spec
                 .manifest_path
@@ -605,6 +659,9 @@ impl WorkspaceChanges {
             let key = format!("{owner}:{}", d.function.replace(' ', ":"));
             for agent in agents.map_or(&["merged"][..], Vec::as_slice) {
                 self.contracts.record(agent, &key, true);
+                if d.function.starts_with("test_") {
+                    self.contracts.tests.insert(format!("{agent}:{key}"));
+                }
             }
             Self::push_diagnostic(&mut self.diagnostics, d);
         }
@@ -629,8 +686,12 @@ impl WorkspaceChanges {
         files: &FileSet,
         policy: crate::ws::ContractPolicy,
     ) -> Result<(), PkgError> {
+        let tests = baseline
+            .filter(|_| policy.lock.tests)
+            .map(spec_lock::workspace_test_bodies)
+            .unwrap_or_default();
         if let Some(base) = baseline {
-            self.check_removed(base, ws, policy)?;
+            self.check_removed(base, ws, policy, &tests)?;
         }
         let moves = baseline
             .map(|base| crate::ws::entry_moves(&base.graph, &ws.graph))
@@ -661,6 +722,7 @@ impl WorkspaceChanges {
                         .unwrap_or("workspace")
                 });
             let file = path.display().to_string();
+            let locked = tests.get(owner);
             let parse = |text: Option<&str>| {
                 spec_lock::parse(text.unwrap_or(""))
                     .map_err(|e| PkgError::new(PkgErrorCode::ParseError, e).with_file(&file))
@@ -678,6 +740,8 @@ impl WorkspaceChanges {
                 }
                 let program = parse(source.as_deref())?;
                 let (_, hashes) = workspace_hashes(&program);
+                self.contracts
+                    .tests_changed(&format!("{agent}:{owner}"), &old, &program);
                 for key in original
                     .keys()
                     .chain(hashes.keys())
@@ -694,8 +758,9 @@ impl WorkspaceChanges {
                         &file,
                         policy.lock,
                         unit,
-                        None,
+                        locked,
                     );
+                    self.contracts.test_break |= branch.test_break;
                     for d in branch.diagnostics {
                         self.contracts.classify(
                             agent,
@@ -715,7 +780,8 @@ impl WorkspaceChanges {
                 .map(|(name, _)| (name.clone(), false))
                 .collect();
             let comparison =
-                spec_lock::compare_workspace(&old, &new, &file, policy.lock, unit, None);
+                spec_lock::compare_workspace(&old, &new, &file, policy.lock, unit, locked);
+            self.contracts.test_break |= comparison.test_break;
             for d in comparison.diagnostics {
                 changes.insert(d.function.clone(), true);
                 branch_issues.insert(d.function.clone(), d);
@@ -914,6 +980,7 @@ pub fn run_ws_parallel_merge(
     }
 
     if !conflicts.is_empty() {
+        changes.report_source_tests();
         let msg = format!(
             "workspace parallel-merge conflict on: {}",
             conflicts.join(", ")
@@ -1117,7 +1184,7 @@ fn verify_and_publish(
         .collect::<Vec<_>>();
     let targets = options.targets.unwrap_or(&fallback);
     let mut baseline_targets = BTreeSet::<&str>::new();
-    let base_graph = if changes.manifests.is_empty() {
+    let base_graph = if changes.manifests.is_empty() && !options.contracts.lock.tests {
         None
     } else {
         let root = load::std_root(inputs[0], options.std_dir).map_err(package_error)?;
@@ -1137,6 +1204,7 @@ fn verify_and_publish(
             d.file = display(&d.file);
         }
         if !options.contracts.allow_weakening && !issues.is_empty() {
+            changes.report_source_tests();
             return Err(MergeFailure::Diagnostics(issues));
         }
         if options.targets.is_some() {
@@ -1266,7 +1334,9 @@ fn verify_and_publish(
         }
     }
 
-    if !options.contracts.allow_weakening && !changes.contracts.breaks.is_empty() {
+    if changes.contracts.test_break
+        || !options.contracts.allow_weakening && !changes.contracts.breaks.is_empty()
+    {
         all_diagnostics.append(&mut changes.diagnostics);
     }
     if !all_diagnostics.is_empty() {

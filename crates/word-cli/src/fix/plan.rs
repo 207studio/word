@@ -248,13 +248,23 @@ fn empty_vec(tokens: &[Token]) -> bool {
     vec_macro(tokens) && tokens.get(3).is_some_and(|t| t.kind == TokenKind::RBracket)
 }
 
-fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
+#[derive(Default)]
+struct CallTypes {
+    prints: HashMap<Span, Vec<HirTy>>,
+    pushes: HashMap<Span, String>,
+}
+
+fn call_types(text: &str, scan: &Scan) -> Option<CallTypes> {
     use TokenKind::*;
+    let mut formats = std::collections::HashSet::new();
     let mut tokens = Vec::new();
     let mut skip = 0;
     for (i, token) in scan.tokens.iter().enumerate() {
         if i < skip {
             continue;
+        }
+        if matches!(token.kind, Format(_)) {
+            formats.insert(token.span);
         }
         if vec_macro(&scan.tokens[i..]) {
             skip = if empty_vec(&scan.tokens[i..]) {
@@ -307,21 +317,48 @@ fn call_types(text: &str, scan: &Scan) -> Option<HashMap<Span, Vec<HirTy>>> {
         .iter()
         .zip(&hir.drops)
         .map(|(d, h)| HirNodeIndex::for_drop(d, h));
-    let mut types = HashMap::new();
+    let mut types = CallTypes::default();
     for index in functions.chain(drops).flatten() {
         for (expr, typed) in index.expressions() {
             match &typed.kind {
                 HirExprKind::Call { args, .. } if matches!(&expr.kind, word_ast::ExprKind::Call { callee, .. } if callee == "println") =>
                 {
-                    types.insert(expr.span, args.iter().map(|arg| arg.ty.clone()).collect());
+                    types
+                        .prints
+                        .insert(expr.span, args.iter().map(|arg| arg.ty.clone()).collect());
                 }
                 HirExprKind::MethodCall { args, method, .. } if method == "push" => {
-                    if let word_ast::ExprKind::MethodCall { receiver, .. } = &expr.kind {
-                        types.insert(
-                            receiver.span,
-                            args.iter().map(|arg| arg.ty.clone()).collect(),
-                        );
-                    }
+                    let word_ast::ExprKind::MethodCall {
+                        receiver,
+                        args: values,
+                        ..
+                    } = &expr.kind
+                    else {
+                        continue;
+                    };
+                    let ([value], [arg]) = (values.as_slice(), args.as_slice()) else {
+                        continue;
+                    };
+                    let ty = match &value.kind {
+                        word_ast::ExprKind::Call { callee, .. }
+                            if matches!(
+                                callee.strip_prefix("std_collections::").unwrap_or(callee),
+                                "string_new"
+                                    | "string_from_str"
+                                    | "string_concat"
+                                    | "string_concat_bytes"
+                                    | "String::new"
+                            ) && !program.functions.iter().any(|f| f.name == *callee) =>
+                        {
+                            "String".into()
+                        }
+                        word_ast::ExprKind::MatchExpr { .. } if formats.contains(&value.span) => {
+                            "String".into()
+                        }
+                        _ if arg.ty.is_scalar() => arg.ty.to_ast(&hir.defs).display(),
+                        _ => continue,
+                    };
+                    types.pushes.insert(receiver.span, ty);
                 }
                 _ => (),
             }
@@ -501,7 +538,7 @@ fn typed_vec(scan: &Scan, at: usize) -> bool {
         && (last.kind == Ret || matches!(prefix[at - 2].kind, Gt | Shr))
 }
 
-fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Option<String> {
+fn pushed_type<'a>(scan: &Scan, at: usize, types: &'a CallTypes) -> Option<&'a str> {
     use TokenKind::*;
     let tokens = &scan.tokens;
     let [binding, variable, equals] = tokens.get(at.checked_sub(3)?..at)? else {
@@ -517,13 +554,7 @@ fn pushed_type(scan: &Scan, at: usize, types: &HashMap<Span, Vec<HirTy>>) -> Opt
         .iter()
         .take_while(|t| !matches!(t.kind, LBrace | RBrace | Fn))
         .find(|t| matches!(&t.kind, Ident(id) if id == name))?;
-    let [ty] = types.get(&first.span)?.as_slice() else {
-        return None;
-    };
-    if !ty.is_scalar() && !matches!(ty, HirTy::F32 | HirTy::F64) {
-        return None;
-    }
-    Some(ty.to_ast(&Default::default()).display())
+    types.pushes.get(&first.span).map(String::as_str)
 }
 
 fn inserted(mut at: usize, rounds: &[Vec<Change>]) -> bool {
@@ -642,7 +673,7 @@ pub(crate) fn call_edits(
                 (last, replacement)
             }
             "println" if macros && tokens[i + 1].kind == Bang && tokens[i + 2].kind == LParen => {
-                let args = types().and_then(|t| t.get(&tokens[i].span));
+                let args = types().and_then(|t| t.prints.get(&tokens[i].span));
                 let Some(call) =
                     println_call(text, scan, i + 2, collections, args.map(Vec::as_slice))
                 else {

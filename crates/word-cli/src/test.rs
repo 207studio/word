@@ -18,8 +18,8 @@ use crate::json::{
 use crate::link::{check_linked, host_target, take_std_flag, LinkError};
 use crate::trust::Trust;
 use crate::{load, load_program_with_imports, single, ws, LoadError};
-use harness::Suite;
 pub(crate) use harness::DISPATCH;
+use harness::{Inputs, Suite};
 
 pub const USAGE: &str =
     "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--no-user-cache|--no-cache] [--solver=z3] [--runtime-checks] [--format=agent|human]";
@@ -286,7 +286,12 @@ impl Options<'_> {
         report.runtime_checks += checked.unit.runtime_checks.len();
         report.unverified.extend(checked.unverified);
         if let Some(suite) = suite {
-            suite.run(&checked.unit, self, report)?;
+            let inputs = Inputs {
+                sources: &checked.source_map,
+                workspace: None,
+                warm: checked.report.cached_hits == checked.report.total_functions,
+            };
+            suite.run(&checked.unit, self, report, inputs)?;
         }
         Ok(())
     }
@@ -390,9 +395,14 @@ impl Options<'_> {
                 .linked_program(&name, self.target)
                 .map_err(|e| report.package(&e))?;
             suite.attach(&mut linked);
+            let mut warm = summary
+                .results
+                .iter()
+                .all(|r| !deps.contains(&r.crate_name) || r.cache_hits == r.functions_verified);
             let unit =
                 match check_linked(&workspace, linked, &name, self.target, &scheduler, &layers)
                     .and_then(|(unit, linked_report)| {
+                        warm &= linked_report.cached_hits == linked_report.total_functions;
                         report.proofs.record(
                             linked_report.total_functions,
                             linked_report.cached_hits,
@@ -412,7 +422,12 @@ impl Options<'_> {
                     Err(LinkError::Pkg(e)) => return Err(report.package(&e)),
                 };
             report.runtime_checks += unit.runtime_checks.len();
-            if let Err(e) = suite.run(&unit, self, report) {
+            let inputs = Inputs {
+                sources: &workspace.source_map,
+                workspace: Some((&workspace, &name, std_used.as_deref())),
+                warm,
+            };
+            if let Err(e) = suite.run(&unit, self, report, inputs) {
                 report
                     .errors
                     .push(format!("{}::{name}: {e}", path.display()));

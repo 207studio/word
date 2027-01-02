@@ -78,7 +78,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("fmt", "[--check] <file.word|dir>..."),
     ("inspect", "<file.word|dir> [--std=DIR] [--format=agent|human]"),
     ("parallel-check", "<base.word> <agent_a.word> <agent_b.word> [--std=DIR] [--format=agent|human]"),
-    ("parallel-merge", "<base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--std=DIR] [--allow-contract-weakening] [--format=agent|human]"),
+    ("parallel-merge", "<base.word> <agent_a.word> <agent_b.word> -o <merged.word> [--std=DIR] [--lock-tests] [--allow-contract-weakening] [--format=agent|human]"),
 ];
 
 fn usage() {
@@ -642,7 +642,7 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
     let mut positional: Vec<String> = Vec::new();
     let mut agent_fmt = false;
     let mut out_file: Option<String> = None;
-    let mut allow_contract_weakening = false;
+    let mut contracts = ws::ContractPolicy::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -685,11 +685,13 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
                     process::exit(2);
                 }
             }
+        } else if cmd == "parallel-merge" && arg == "--lock-tests" && !contracts.lock.tests {
+            contracts.lock.tests = true;
         } else if cmd == "parallel-merge"
             && arg == "--allow-contract-weakening"
-            && !allow_contract_weakening
+            && !contracts.allow_weakening
         {
-            allow_contract_weakening = true;
+            contracts.allow_weakening = true;
         } else if cmd == "parallel-merge" && arg == "-o" {
             if i + 1 >= args.len() {
                 emit_error(
@@ -756,7 +758,7 @@ fn cmd_parallel(cmd: &str, args: &[String]) {
         &positional[2],
         out_file.as_deref(),
         std_dir.as_deref(),
-        allow_contract_weakening,
+        contracts,
         agent_fmt,
     );
 }

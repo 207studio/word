@@ -4,12 +4,13 @@ use word_ast::ast::*;
 
 use super::{bind_ty, elem_ty, known_ty, take_expr, SurfaceResolver};
 
-pub(super) fn require_tuple(ty: Option<&Type>, n: usize, span: Span) -> Result<(), String> {
-    let Some(ty) = ty else { return Ok(()) };
+pub(super) fn require_tuple(ty: Option<&Type>, n: usize, span: Span) -> Result<&[Type], String> {
+    let Some(ty) = ty else { return Ok(&[]) };
     match ty {
-        Type::Infer | Type::TypeParam(_) => return Ok(()),
-        Type::Generic { name, .. } | Type::Struct(name) if tuple_arity(name) == Some(n) => {
-            return Ok(())
+        Type::Infer | Type::TypeParam(_) => return Ok(&[]),
+        Type::Struct(name) if tuple_arity(name) == Some(n) => return Ok(&[]),
+        Type::Generic { name, args } if tuple_arity(name) == Some(n) && args.len() == n => {
+            return Ok(args)
         }
         _ => {}
     }

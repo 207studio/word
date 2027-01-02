@@ -342,7 +342,11 @@ impl<'a> UnitCx<'_, 'a> {
             let mut raw_fields = BTreeMap::new();
             let mut is_freed_slice = false;
             let mut field_ssas = BTreeMap::new();
-            let infer_tuple = type_args.is_empty() && tuple_arity(sname) == Some(decl_fields.len());
+            let infer_tuple = type_args.is_empty()
+                && tuple_arity(sname) == Some(decl_fields.len())
+                && decl_fields
+                    .iter()
+                    .all(|(_, ty, _)| matches!(ty, Type::TypeParam(_)));
             let mut inferred_map: HashMap<String, Type> = HashMap::new();
             for (dfname, dfty, default_opt) in &decl_fields {
                 let finfo_opt = if let Some(&(i, fexpr)) = provided_map.get(dfname.as_str()) {

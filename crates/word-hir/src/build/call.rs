@@ -231,6 +231,17 @@ impl Builder<'_, '_> {
             explicit: self.explicit_types(&goal),
         };
         let args: Vec<&Expr> = fields.iter().map(|(_, v)| v).collect();
+        let tuple = word_ast::tuple_arity(name) == Some(fields.len());
+        if tuple && !type_params.is_empty() {
+            let context = match goal.want {
+                Some(HirTy::Struct(id, args)) if Some(*id) == def => args.as_slice(),
+                _ => &seed.explicit,
+            };
+            let targets = zip_subst(type_params, context);
+            for param in &mut params {
+                *param = substitute(param, &targets);
+            }
+        }
         let sig = Signature {
             decl: None,
             type_params,
@@ -238,6 +249,30 @@ impl Builder<'_, '_> {
             ret: &ret,
         };
         let mut solved = self.solve(&sig, &args, goal.want, seed);
+        if tuple {
+            for ((field, _), (target, value)) in
+                fields.iter().zip(params.iter().zip(&solved.values))
+            {
+                if matches!(target, HirTy::TypeParam(p) if type_params.contains(p))
+                    || typeck::is_unknown(target)
+                    || typeck::is_unknown(&value.ty)
+                    || &value.ty == target
+                    || typeck::literal_of(value).numeric && typeck::flows_into(value, target)
+                {
+                    continue;
+                }
+                let display = |ty: &HirTy| ty.to_ast_in(&env.defs, self.crate_name).display();
+                self.error(
+                    "E_TYPE_MISMATCH",
+                    value.span,
+                    format!(
+                        "tuple element {field} expects `{}`, found `{}`",
+                        display(target),
+                        display(&value.ty)
+                    ),
+                );
+            }
+        }
         solved.ret = self.bounded(solved.ret, goal.span);
         let fields = fields
             .iter()

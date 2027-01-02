@@ -22,8 +22,7 @@ fn operand_type(mut expr: &Expr, lookup: &impl Fn(&str) -> Option<Type>) -> Opti
     };
     for (op, rhs) in pending.into_iter().rev() {
         ty = match op {
-            BinOp::Shr => ty,
-            BinOp::Shl => ty.map(promoted),
+            BinOp::Shl | BinOp::Shr => ty,
             _ => match (ty, operand_type(rhs, lookup)) {
                 (Some(a), Some(b)) if a.can_widen_to(&b) => Some(promoted(b)),
                 (a, b) => a.or(b).map(promoted),
@@ -45,7 +44,6 @@ pub fn const_shift(
         Type::U64 | Type::Usize => Type::U64,
         _ => Type::I64,
     });
-    let ty = if op == BinOp::Shl { promoted(ty) } else { ty };
     let width = ty.bit_width().unwrap_or(64);
     let k = u32::try_from(amount)
         .ok()

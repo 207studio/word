@@ -235,7 +235,20 @@ pub(crate) struct FloatWitness {
 }
 
 impl FloatWitness {
+    pub(crate) fn describe(&mut self, name: &str, value: f64, single: bool) {
+        let width = if single { "f32" } else { "f64" };
+        let decoded = if value == f64::INFINITY {
+            "+inf".to_owned()
+        } else if single {
+            format!("{:?}", value as f32)
+        } else {
+            format!("{value:?}")
+        };
+        self.known.push(format!("{name} = {decoded} ({width})"));
+    }
+
     pub(crate) fn float(&mut self, name: String, value: f64, single: bool) {
+        self.describe(&name, value, single);
         if value.is_finite()
             && value.fract() == 0.0
             && value.abs() <= u64::MAX as f64
@@ -248,7 +261,6 @@ impl FloatWitness {
             } else {
                 ("f64", value.to_bits())
             };
-            self.known.push(format!("{name} = {value} ({width})"));
             self.values
                 .insert(format!("{name}.{width}_bits"), i128::from(bits));
         }

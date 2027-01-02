@@ -371,6 +371,9 @@ impl<'a> UnitCx<'_, 'a> {
         if !(0..width).contains(&k) {
             return None;
         }
+        if let Some(value) = x.as_const() {
+            return crate::numeric::fixed_width(BinOp::Shl, value, k, ty).map(LinExpr::constant);
+        }
         let scaled = x.checked_scale(1i128 << k)?;
         let (lo, hi) = ty.int_bounds()?;
         let fits = Formula::And(vec![
@@ -448,7 +451,10 @@ impl<'a> UnitCx<'_, 'a> {
             );
         }
         let le = le.map(|a| crate::numeric::pinned(st, a));
-        if let (Some(a), Some(k)) = (&le, re.as_ref().and_then(LinExpr::as_const)) {
+        if let (Some(a), Some(k)) = (
+            &le,
+            re.as_ref().and_then(|b| crate::numeric::fixed_int(st, b)),
+        ) {
             if op == BinOp::Shr && (0..width).contains(&k) {
                 if let Some(value) = a.as_const() {
                     return LinExpr::constant(value >> k);

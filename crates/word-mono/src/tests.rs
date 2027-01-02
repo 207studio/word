@@ -1425,7 +1425,7 @@ fn drop_bodies_keep_field_parameter_types() {
 }
 
 #[test]
-fn parameter_arithmetic_preserves_width_except_negation_and_left_shift() {
+fn parameter_arithmetic_preserves_width() {
     for value in [
         "x + 1",
         "x & 7",
@@ -1446,12 +1446,7 @@ fn parameter_arithmetic_preserves_width_except_negation_and_left_shift() {
         let out = mono(&format!(
             "{ID}fn g<T>(x: T) {{ id({value}); }} fn main(x: u8) {{ g(x); }}"
         ));
-        let id = if matches!(value, "x << 1" | "-x") {
-            "id__i64"
-        } else {
-            "id__u8"
-        };
-        assert_eq!(fn_names(&out), [id, "g__u8", "main"], "{value}");
+        assert_eq!(fn_names(&out), ["id__u8", "g__u8", "main"], "{value}");
     }
 }
 
@@ -1461,12 +1456,8 @@ fn shifts_are_weak_only_when_both_operands_are() {
         "{ID}fn f(x: u8) -> i64 {{ ret id(x >> 1) >> 8; }}"
     ));
     assert_eq!(fn_names(&out), ["id__u8", "f"]);
-    for (op, byte_result) in [("<<", "i64"), (">>", "u8")] {
-        assert_eq!(
-            instance_of_id("x: u8, n: i64", &format!("x {op} n")),
-            byte_result
-        );
-        for ty in ["i8", "i16", "i32", "u16", "u32"] {
+    for op in ["<<", ">>"] {
+        for ty in ["i8", "i16", "i32", "u8", "u16", "u32"] {
             let params = format!("x: {ty}, n: i64");
             for arg in [
                 format!("2 {op} n"),

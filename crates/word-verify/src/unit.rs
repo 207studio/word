@@ -290,18 +290,25 @@ impl Frozen<'_> {
         let graph = &self.call_graph;
         let hir = &self.view.program;
         let mut frames = vec![0u64; graph.fn_scc_id.len()];
+        let mut min_frame = vec![u64::MAX; frames.len()];
+        let mut depths = vec![0u64; frames.len()];
         let mut callees = vec![Vec::new(); frames.len()];
         let mut add = |f: &FnDecl, bytes: u64| {
             let key = fn_canonical_key(f);
             let Some(&id) = graph.fn_scc_id.get(&key) else {
                 return;
             };
-            let depth = if graph.edges[&key].contains(&key) {
-                self.recursion_frames(f).unwrap_or(1)
-            } else {
-                1
-            };
-            frames[id] = frames[id].saturating_add(bytes.saturating_mul(depth));
+            let mut cost = bytes;
+            if graph.recursive_sccs.contains(&id) {
+                min_frame[id] = min_frame[id].min(bytes.max(8));
+                if let Some(depth) = self.recursion_frames(f) {
+                    depths[id] = depths[id].max(depth);
+                    if graph.edges[&key].contains(&key) {
+                        cost = bytes.saturating_mul(depth);
+                    }
+                }
+            }
+            frames[id] = frames[id].saturating_add(cost);
             for target in &graph.edges[&key] {
                 if let Some(&child) = graph.fn_scc_id.get(target) {
                     if child != id {
@@ -341,7 +348,8 @@ impl Frozen<'_> {
                 .map(|&child| frames[child])
                 .max()
                 .unwrap_or(0);
-            frames[id] = frames[id].saturating_add(peak);
+            let recursive = min_frame[id].saturating_mul(depths[id]);
+            frames[id] = frames[id].max(recursive).saturating_add(peak);
         }
         frames
     }
@@ -801,16 +809,24 @@ impl Verifier<'_> {
                 } else {
                     continue;
                 };
+                let (usage, hint) = if frozen.call_graph.recursive_sccs.contains(&id) {
+                    (
+                        "estimated recursive stack usage",
+                        "reduce the decreasing measure's upper bound or use iteration",
+                    )
+                } else {
+                    (
+                        "static stack frame",
+                        "allocate large buffers on the heap with Vec or reduce fixed array size",
+                    )
+                };
                 cx.emit_fn_diag(
                     f,
                     code,
                     &f.span,
-                    format!(
-                        "static stack frame of `{}` (~{bytes} bytes) exceeds {limit}",
-                        f.name
-                    ),
+                    format!("{usage} of `{}` (~{bytes} bytes) exceeds {limit}", f.name),
                     None,
-                    "allocate large buffers on the heap with Vec or reduce fixed array size".into(),
+                    hint.into(),
                 );
             }
         }

@@ -1,10 +1,10 @@
-# WORD: Witness-Oriented Refined Deterministic Language (v3.21.0)
+# WORD: Witness-Oriented Refined Deterministic Language (v3.22.0)
 
 WORD is a systems programming language and compiler (`wordc`) built for AI coding agents and systems engineers. A built-in solver checks contracts and safety obligations at compile time. Anything left unproven is an explicit trusted boundary. The compiler is a Rust workspace of 27 crates with no external dependencies. It emits native code and WebAssembly itself, without LLVM or C transpilation.
 
 See [docs/AGENT_SPEC.md](docs/AGENT_SPEC.md) for the token-minimal external-agent specification (`<= 250` lines), and [RELEASE_WORD_3_0.md](RELEASE_WORD_3_0.md) for the WORD 3.0 baseline proof ledger and paired WORD vs Blood 0.0.22 measurements.
 
-`wordc --version` and `wordc -V` print `wordc 3.21.0 (WORD v3.21.0)`.
+`wordc --version` and `wordc -V` print `wordc 3.22.0 (WORD v3.22.0)`.
 
 ## Verification Scope
 
@@ -232,7 +232,7 @@ For a different error type, convert the error explicitly with `input.map_err(|e|
 
 An expression typed as `u64` accepts integer literals through `18446744073709551615`. Use `bits_i64_to_u64` and `bits_u64_to_i64` to reinterpret the same 64 bits. For example, `bits_i64_to_u64(-1)` has all bits set. The [value examples](examples/stage97_values.word) also show a fixed lookup table declared with `const` and nested writes such as `grid.cells[index].lanes[lane] = LUT[index * 2 + lane]`. Every index requires a bounds proof.
 
-The [right shift operator](crates/word-cli/tests/fixtures/typed_shifts.word) preserves the left operand's integer type. Signed shifts extend the sign bit, so `-9 >> 1` gives `-5`. Unsigned shifts fill with zeros. The shift count must be nonnegative and smaller than the operand's bit width.
+Both [shift operators](crates/word-cli/tests/fixtures/typed_shifts.word) preserve the left operand's integer type. Left shifts discard bits above that width, so for `let a: u8 = 200;`, `a << 1` gives `144`. Signed right shifts extend the sign bit, so `-9 >> 1` gives `-5`. Unsigned right shifts fill with zeros. The shift count must be nonnegative and smaller than the operand's bit width.
 
 `T{lo..hi}` includes the lower endpoint and excludes the upper endpoint. `T{lo..=hi}` includes both. Use a fixed-width integer (`i8` through `i64` or `u8` through `u64`) on a parameter, an explicit local binding, a result, a struct field or a closed type alias.
 

@@ -477,23 +477,15 @@ impl SurfaceResolver {
                 type_args,
             } => {
                 if let Some(n) = tuple_arity(name) {
-                    super::resolve_stmt::require_tuple(expected, n, span)?;
-                    let context = match expected {
-                        Some(Type::Generic { name: target, args })
-                            if target == name && args.len() == n =>
-                        {
-                            args.as_slice()
-                        }
-                        _ => &[],
-                    };
+                    let context = super::resolve_stmt::require_tuple(expected, n, span)?;
                     if type_args.is_empty() && !context.iter().any(incomplete) {
                         type_args.extend_from_slice(context);
                     }
                     for (i, (_, value)) in fields.iter_mut().enumerate() {
-                        let target = type_args
+                        let target = context
                             .get(i)
-                            .or_else(|| context.get(i))
-                            .filter(|t| **t != Type::Infer);
+                            .filter(|t| **t != Type::Infer)
+                            .or_else(|| type_args.get(i));
                         self.resolve_expr(value, target, fn_ret_ty, env, bounds, crate_name)?;
                     }
                     return Ok(());

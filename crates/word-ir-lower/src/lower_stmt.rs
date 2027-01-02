@@ -527,7 +527,11 @@ impl<'a> FnLowerCtx<'a> {
                 if ty.is_float() {
                     Ok(self.emit_unop(IrUnOp::FNeg, v, ty))
                 } else {
-                    let res = if is_legacy_class(ty) { IrType::I64 } else { ty };
+                    let res = if is_legacy_class(ty) && ty != IrType::U8 {
+                        IrType::I64
+                    } else {
+                        ty
+                    };
                     self.guard_negation(expr, v, res)?;
                     Ok(self.emit_unop(IrUnOp::Neg, v, res))
                 }
@@ -773,7 +777,7 @@ impl<'a> FnLowerCtx<'a> {
             if a.is_float() || b.is_float() {
                 return Err("lower: shifts are not defined on floats".to_string());
             }
-            if is_legacy_class(a) && !(op == BinOp::Shr && a == IrType::U8) {
+            if is_legacy_class(a) && a != IrType::U8 {
                 IrType::I64
             } else {
                 a
@@ -801,7 +805,9 @@ impl<'a> FnLowerCtx<'a> {
         }
         let out = self.emit_binop(ir_op, lv, rv, res_ty);
         let renormalise = is_narrow(operand) && op == BinOp::Shl;
-        Ok(if renormalise {
+        Ok(if operand == IrType::U8 && op == BinOp::Shl {
+            self.emit_mask_u8(out)
+        } else if renormalise {
             self.emit_cast(out, operand)
         } else {
             out

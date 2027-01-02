@@ -817,7 +817,9 @@ impl Check<'_, '_> {
                 if writes {
                     state.access(root, &path[1..], true, arg.span)?;
                 }
-                if matches!(mode, Ownership::View | Ownership::Inout) {
+                if matches!(mode, Ownership::View | Ownership::Inout)
+                    && !(i == 0 && mode == Ownership::Inout && flow::format_receiver(args))
+                {
                     state.arguments.push(Loan {
                         root,
                         fields: path[1..].to_vec(),

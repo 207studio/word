@@ -1182,13 +1182,8 @@ impl<'a> UnitCx<'_, 'a> {
                         .or_else(|| self.place_type(st, e))?,
                 )
             }
-            ExprKind::BinOp(op @ (BinOp::Shl | BinOp::Shr), l, _) => {
-                let left = self.operand_ty(l, st, subst, depth + 1)?;
-                typed(match (op, left) {
-                    (BinOp::Shr, OperandTy::Typed(ty)) => ty,
-                    (_, OperandTy::Typed(ty)) if ty != Type::U8 => ty,
-                    _ => Type::I64,
-                })
+            ExprKind::BinOp(BinOp::Shl | BinOp::Shr, l, _) => {
+                typed(self.operand_ty(l, st, subst, depth + 1)?.integer())
             }
             ExprKind::BinOp(_, l, r) => self.joined_ty((l, r), st, subst, depth + 1),
             _ => None,
@@ -1257,10 +1252,7 @@ impl<'a> UnitCx<'_, 'a> {
         subst: &HashMap<String, LinExpr>,
     ) -> Option<Type> {
         if matches!(op, BinOp::Shl | BinOp::Shr) {
-            return Some(match self.operand_ty(l, st, subst, 0)? {
-                OperandTy::Typed(ty) if op == BinOp::Shr || ty != Type::U8 => ty,
-                _ => Type::I64,
-            });
+            return self.contract_integer_ty(l, st, subst);
         }
         let ty = self.joined_integer_ty((l, r), st, subst)?;
         Some(match (op, ty) {
