@@ -1199,9 +1199,46 @@ fn writes_in<'a>(
     writes
 }
 
+pub(crate) fn affine_measure(
+    expr: &Expr,
+    leaf: impl Fn(&Expr) -> Option<LinExpr>,
+) -> Option<LinExpr> {
+    let mut pending = vec![(expr, false)];
+    let mut values: Vec<LinExpr> = Vec::new();
+    while let Some((part, ready)) = pending.pop() {
+        match &part.kind {
+            ExprKind::UnOp(UnOp::Neg, arg) if !ready => {
+                pending.extend([(part, true), (arg, false)]);
+            }
+            ExprKind::UnOp(UnOp::Neg, _) => {
+                let value = values.pop()?.checked_scale(-1)?;
+                values.push(value);
+            }
+            ExprKind::BinOp(BinOp::Add | BinOp::Sub | BinOp::Mul, a, b) if !ready => {
+                pending.extend([(part, true), (b, false), (a, false)]);
+            }
+            ExprKind::BinOp(op, _, _) if ready => {
+                let b = values.pop()?;
+                let a = values.pop()?;
+                values.push(match op {
+                    BinOp::Add => a.checked_add(&b)?,
+                    BinOp::Sub => a.checked_sub(&b)?,
+                    BinOp::Mul => match a.as_const() {
+                        Some(k) => b.checked_scale(k)?,
+                        None => a.checked_scale(b.as_const()?)?,
+                    },
+                    _ => return None,
+                });
+            }
+            _ => values.push(leaf(part)?),
+        }
+    }
+    values.pop()
+}
+
 pub(crate) fn entry_bounds(program: &Program, f: &FnDecl, expr: &Expr) -> Option<(i128, i128)> {
     let snapshot = entry_snapshot(program, f, None);
-    let measure = snapshot.locals.linear(expr)?;
+    let measure = affine_measure(expr, |e| snapshot.locals.value(e, false))?;
     let mut facts = crate::facts::Facts::default();
     facts.extend(snapshot.guards.formulas(|name| Some(LinExpr::var(name))));
     for param in &f.params {
@@ -1678,13 +1715,7 @@ pub(crate) fn collect(
             for sig in &program.functions {
                 if let Some(update) = super::updates::capture_update(sig) {
                     let key = fn_canonical_key(sig);
-                    known.entry(key).or_default().update = Some(format!(
-                        "{:?} {:?} {} {:?}",
-                        update.guard.map(Expr::to_source),
-                        update.index.map(Expr::to_source),
-                        update.value.to_source(),
-                        update.returned
-                    ));
+                    known.entry(key).or_default().update = Some(update.fingerprint());
                 }
             }
             return known;

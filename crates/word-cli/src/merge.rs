@@ -55,10 +55,15 @@ fn workspace_hashes(p: &ast::Program) -> (BTreeMap<String, String>, BTreeMap<Str
 
 pub fn handle_load_error(err: LoadError, agent_fmt: bool) -> ! {
     crate::json::Issue::load(&err).emit(agent_fmt);
-    process::exit(if matches!(err, LoadError::Io { .. }) {
-        4
-    } else {
-        2
+    process::exit(match err {
+        LoadError::Io { .. } => 4,
+        LoadError::Pkg(error) => match error.code {
+            PkgErrorCode::TypeMismatch
+            | PkgErrorCode::AliasConflict
+            | PkgErrorCode::ClosureEffect => 1,
+            _ => 2,
+        },
+        LoadError::Parse { .. } => 2,
     });
 }
 
@@ -291,7 +296,11 @@ pub fn run_parallel_op(
     let decls_base = declarations(&src_base);
     let mut diagnostics = Vec::new();
     let mut test_break = false;
-    let mut weakenings = |program: &ast::Program, path: &str, input: &str| {
+    let mut weakenings = |agent: &str,
+                          program: &ast::Program,
+                          path: &str,
+                          input: &str,
+                          contracts: &mut ContractChanges| {
         let comparison = spec_lock::compare_single(
             &base,
             program,
@@ -304,7 +313,13 @@ pub fn run_parallel_op(
             .diagnostics
             .iter()
             .filter(|d| d.code == "E_SPEC_WEAKENED")
-            .map(|d| d.function.replace(' ', ":"))
+            .map(|d| {
+                let key = d.function.replace(' ', ":");
+                if d.message.contains("locked test") {
+                    contracts.tests.insert(format!("{agent}:{key}"));
+                }
+                key
+            })
             .collect::<BTreeSet<_>>();
         diagnostics.extend(comparison.diagnostics);
         weakened
@@ -313,7 +328,7 @@ pub fn run_parallel_op(
         ("agent_a", a_p, &src_a, &prog_a, &a_c, &mut a_changed),
         ("agent_b", b_p, &src_b, &prog_b, &b_c, &mut b_changed),
     ] {
-        let mut weakened = weakenings(program, path, path);
+        let mut weakened = weakenings(agent, program, path, path, &mut contracts);
         for name in &all_fns {
             let rejected = weakened.remove(name);
             if rejected || base_c.contains_key(name) && hashes.get(name) != base_c.get(name) {
@@ -365,7 +380,7 @@ pub fn run_parallel_op(
     {
         let path = merge_out.unwrap_or(base_p);
         let merged = parse(path, &src_merge.merged);
-        for key in weakenings(&merged, path, base_p) {
+        for key in weakenings("merged", &merged, path, base_p, &mut contracts) {
             contracts.record("merged", &key, true);
         }
     }
@@ -686,6 +701,13 @@ impl WorkspaceChanges {
         files: &FileSet,
         policy: crate::ws::ContractPolicy,
     ) -> Result<(), PkgError> {
+        let restored = (baseline.is_none() && !self.sources.is_empty())
+            .then(|| spec_lock::merge_baseline(ws, &self.sources))
+            .transpose()?;
+        let helpers = baseline
+            .or(restored.as_ref())
+            .map(spec_lock::workspace_trap_bodies)
+            .unwrap_or_default();
         let tests = baseline
             .filter(|_| policy.lock.tests)
             .map(spec_lock::workspace_test_bodies)
@@ -722,7 +744,10 @@ impl WorkspaceChanges {
                         .unwrap_or("workspace")
                 });
             let file = path.display().to_string();
-            let locked = tests.get(owner);
+            let locked = spec_lock::WorkspaceLocks {
+                tests: tests.get(owner),
+                helpers: helpers.get(owner),
+            };
             let parse = |text: Option<&str>| {
                 spec_lock::parse(text.unwrap_or(""))
                     .map_err(|e| PkgError::new(PkgErrorCode::ParseError, e).with_file(&file))
@@ -734,6 +759,9 @@ impl WorkspaceChanges {
                 .get(rel)
                 .and_then(|f| std::str::from_utf8(&f.bytes).ok());
             let mut branch_issues = BTreeMap::new();
+            let mut branches = Vec::new();
+            let mut helper_changes = Vec::new();
+            let direct = self.contracts.tests.len();
             for (agent, source) in [("agent_a", a), ("agent_b", b)] {
                 if source == base {
                     continue;
@@ -742,6 +770,19 @@ impl WorkspaceChanges {
                 let (_, hashes) = workspace_hashes(&program);
                 self.contracts
                     .tests_changed(&format!("{agent}:{owner}"), &old, &program);
+                if let Some(names) = locked.tests {
+                    for name in names {
+                        if !name.starts_with("test_") && original.get(name) != hashes.get(name) {
+                            helper_changes.push(format!("{agent}:{owner}:{name}"));
+                        }
+                    }
+                }
+                branches.push((agent, source, program, hashes));
+            }
+            if self.contracts.tests.len() == direct {
+                self.contracts.tests.extend(helper_changes);
+            }
+            for (agent, source, program, hashes) in branches {
                 for key in original
                     .keys()
                     .chain(hashes.keys())

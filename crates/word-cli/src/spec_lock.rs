@@ -175,21 +175,6 @@ pub(crate) fn body_source(f: &ast::FnDecl) -> String {
     block_source(&f.body, f.span)
 }
 
-fn test_body_source(f: &ast::FnDecl) -> String {
-    if !f.name.starts_with("test_") && f.ret_ty == ast::Type::I64 {
-        if let [Stmt {
-            kind: StmtKind::Return(value),
-            ..
-        }] = f.body.as_slice()
-        {
-            if let Some(value) = word_hir::const_eval::literal_integer(value) {
-                return format!("ret {value}");
-            }
-        }
-    }
-    body_source(f)
-}
-
 fn block_source(body: &[Stmt], span: Span) -> String {
     ast::ClosureExpr {
         lexical_path: Vec::new(),
@@ -430,9 +415,7 @@ impl Guard<'_> {
             self.reject(name, new.span, "changed function signature".into());
             return;
         }
-        if old_prog.test_bodies.contains(name.as_str())
-            && test_body_source(old) != test_body_source(new)
-        {
+        if old_prog.test_bodies.contains(name.as_str()) && body_source(old) != body_source(new) {
             let reason = if name.starts_with("test_") {
                 "changed locked test body"
             } else {
@@ -979,6 +962,7 @@ struct Baseline<'a> {
     program: &'a ast::Program,
     helpers: BTreeMap<&'a str, &'a ast::FnDecl>,
     test_bodies: Cow<'a, BTreeSet<String>>,
+    workspace_helpers: Option<&'a BTreeSet<String>>,
     locks: BTreeMap<TrapNode<'a>, BodyLock<'a>>,
 }
 
@@ -1099,6 +1083,14 @@ fn specifies_result(ensures: &[Expr]) -> bool {
     })
 }
 
+fn is_deterministically_specified(f: &ast::FnDecl) -> bool {
+    f.effects.is_empty()
+        && f.params
+            .iter()
+            .all(|p| p.ownership != ast::Ownership::Inout)
+        && specifies_result(&f.ensures)
+}
+
 #[derive(Default)]
 struct TestGraph<'a> {
     roots: Vec<TrapNode<'a>>,
@@ -1118,7 +1110,6 @@ impl<'a> TestGraph<'a> {
         targets.edges(program, sites, |from, to| {
             self.callees.entry(from).or_default().push(to);
         });
-        let exported = Scope::declared(program, true);
         let interfaces: BTreeMap<_, _> = program
             .iface_impls
             .iter()
@@ -1135,21 +1126,14 @@ impl<'a> TestGraph<'a> {
             if test {
                 self.roots.push(node);
             }
-            let lock_method = f.method_of.as_deref().is_some_and(|ty| {
-                if !exported.contains(ty.split('<').next().unwrap_or(ty)) {
-                    return true;
-                }
-                if let Some(&(iface, method)) = interfaces.get(f.name.as_str()) {
-                    return !program
-                        .ifaces
-                        .iter()
-                        .filter(|i| i.is_pub && &i.name == iface)
-                        .flat_map(|i| &i.methods)
-                        .any(|m| &m.name == method && specifies_result(&m.ensures));
-                }
-                !specifies_result(&f.ensures)
-            });
-            if test || !f.is_pub || lock_method {
+            let lock_method = interfaces
+                .get(f.name.as_str())
+                .is_some_and(|&(iface, method)| {
+                    !targets
+                        .specified_methods
+                        .contains(&(iface.as_str(), method.as_str()))
+                });
+            if test || lock_method || !is_deterministically_specified(f) {
                 self.bodies.push((node, owner, name.to_owned()));
             }
         }
@@ -1193,15 +1177,316 @@ pub(crate) fn workspace_test_bodies(
     graph.locked()
 }
 
+fn contract_dependencies<'a>(
+    program: &'a ast::Program,
+    sites: &BTreeMap<String, Sites<'a>>,
+    roots: &mut Sites<'a>,
+) {
+    for f in &program.functions {
+        roots.function(f, f.is_proof());
+    }
+    for s in sites.values() {
+        if s.declaration_span.is_some() {
+            roots.calls.extend(&s.calls);
+            roots.values.extend(&s.values);
+            roots.methods.extend(&s.methods);
+        }
+        roots.exprs(s.local_contracts.iter().copied());
+    }
+}
+
+pub(crate) fn merge_baseline(
+    ws: &word_pkg::ResolvedWorkspace,
+    sources: &BTreeMap<PathBuf, [Option<String>; 3]>,
+) -> Result<word_pkg::ResolvedWorkspace, word_pkg::PkgError> {
+    use word_pkg::{PkgError, PkgErrorCode, ResolvedWorkspace};
+    let mut graph = ws.graph.clone();
+    if let Some((path, [Some(old), _, _])) = sources.first_key_value() {
+        let file = graph.root_dir.join(path);
+        if sources.len() == 1
+            && ws
+                .crates
+                .values()
+                .any(|unit| unit.source_files.iter().any(|(_, path)| *path == file))
+        {
+            return ResolvedWorkspace::from_graph_with_source(graph, &file, old);
+        }
+    }
+    let temp =
+        crate::link::TempDir::create().map_err(|e| PkgError::new(PkgErrorCode::ManifestIo, e))?;
+    let write = |relative: &Path, text: &str| {
+        let path = temp.path.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| std::fs::write(&path, text))
+            .map_err(|e| {
+                PkgError::new(PkgErrorCode::ManifestIo, e.to_string())
+                    .with_file(relative.display().to_string())
+            })
+    };
+    for unit in ws.crates.values() {
+        for (id, path) in &unit.source_files {
+            if let Ok(relative) = path.strip_prefix(&graph.root_dir) {
+                if !sources.contains_key(relative) {
+                    let source = ws.source_map.snapshot(*id).ok_or_else(|| {
+                        PkgError::new(
+                            PkgErrorCode::InvalidEntry,
+                            format!("missing source for {}", path.display()),
+                        )
+                    })?;
+                    write(relative, source.text())?;
+                }
+            }
+        }
+    }
+    for (relative, [old, _, _]) in sources {
+        if let Some(text) = old {
+            write(relative, text)?;
+        }
+    }
+    for spec in graph.crates.values_mut() {
+        if let Ok(relative) = spec.root_dir.strip_prefix(&graph.root_dir) {
+            spec.root_dir = temp.path.join(relative);
+        }
+    }
+    graph.root_dir.clone_from(&temp.path);
+    ResolvedWorkspace::from_graph(graph)
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct WorkspaceName<'a> {
+    crate_ident: &'a str,
+    item: &'a str,
+    local: String,
+    qualified: String,
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum WorkspaceSink<'a> {
+    Function(WorkspaceName<'a>),
+    Drop(WorkspaceName<'a>),
+    Default(WorkspaceName<'a>, &'a str),
+    Method(&'a str),
+}
+
+fn base_name(owner: &str) -> &str {
+    owner.split('<').next().unwrap_or(owner)
+}
+
+fn type_aliases<'a>(
+    programs: impl Iterator<Item = &'a ast::Program>,
+    public: bool,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    use ast::Type::*;
+    let aliases: BTreeMap<_, _> = programs
+        .flat_map(|p| &p.type_aliases)
+        .filter_map(|alias| {
+            let name = match &alias.base {
+                Struct(name) | Enum(name) | Resource { name, .. } | Generic { name, .. } => name,
+                _ => return None,
+            };
+            Some((alias.name.as_str(), (base_name(name), alias.is_pub)))
+        })
+        .collect();
+    let mut result = BTreeMap::<_, Vec<_>>::new();
+    for (&alias, &(mut target, exported)) in &aliases {
+        if public && !exported {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(&(next, _)) = aliases.get(target) {
+            if !seen.insert(target) {
+                break;
+            }
+            target = next;
+        }
+        result.entry(target).or_default().push(alias);
+    }
+    result
+}
+
+fn qualified_methods<'a>(
+    functions: impl Iterator<Item = &'a ast::FnDecl>,
+    aliases: &BTreeMap<&str, Vec<&str>>,
+) -> BTreeMap<String, Vec<&'a str>> {
+    let mut qualified = BTreeMap::<_, Vec<_>>::new();
+    for f in functions {
+        if let (Some(owner), Some(method)) = (&f.method_of, &f.method_name) {
+            let base = base_name(owner);
+            for name in
+                std::iter::once(base).chain(aliases.get(base).into_iter().flatten().copied())
+            {
+                qualified
+                    .entry(format!("{name}::{method}"))
+                    .or_default()
+                    .push(f.name.as_str());
+            }
+        }
+    }
+    qualified
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceTraps<'a> {
+    bodies: BTreeSet<String>,
+    sinks: BTreeSet<WorkspaceSink<'a>>,
+}
+
+pub(crate) fn workspace_trap_bodies(
+    ws: &word_pkg::ResolvedWorkspace,
+) -> BTreeMap<&str, WorkspaceTraps<'_>> {
+    let units: Vec<_> = ws
+        .crates
+        .values()
+        .map(|unit| (unit, sites(&unit.own_program)))
+        .collect();
+    let mut callees = BTreeMap::<_, Vec<_>>::new();
+    let targets = TrapTargets::build(
+        units.iter().map(|(unit, sites)| (&unit.own_program, sites)),
+        Vec::new(),
+        |from, to| callees.entry(from).or_default().push(to),
+    );
+    let mut roots = Vec::new();
+    for (unit, sites) in &units {
+        let program = &unit.own_program;
+        let mut deps = Sites::default();
+        contract_dependencies(program, sites, &mut deps);
+        for f in &program.functions {
+            if targets.function(&f.name) {
+                targets.projection(&f.body, &sites[&f.name], &mut deps);
+            }
+        }
+        for d in &program.drops {
+            targets.projection(&d.body, &sites[&format!("drop {}", d.type_name)], &mut deps);
+        }
+        deps.definitions(program);
+        roots.extend(targets.dependencies(&deps));
+    }
+    let reached = propagate(roots, callees);
+    let mut locked = BTreeMap::new();
+    let prefixes: Vec<_> = ws
+        .crates
+        .values()
+        .map(|unit| (format!("{}__", unit.ident), &unit.ident))
+        .collect();
+    let aliases = type_aliases(units.iter().map(|(unit, _)| &unit.own_program), true);
+    let names = |name, method: Option<&str>, include_aliases: bool| {
+        std::iter::once(name)
+            .chain(
+                aliases
+                    .get(name)
+                    .filter(|_| include_aliases)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            )
+            .filter_map(|name: &str| {
+                let (item, crate_ident) = prefixes
+                    .iter()
+                    .filter_map(|(prefix, ident)| {
+                        name.strip_prefix(prefix).map(|item| (item, ident.as_str()))
+                    })
+                    .min_by_key(|(item, _)| item.len())?;
+                let local = method.map_or_else(|| item.to_owned(), |m| format!("{item}::{m}"));
+                Some(WorkspaceName {
+                    crate_ident,
+                    item,
+                    qualified: format!("{crate_ident}::{local}"),
+                    local,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let methods: BTreeMap<_, _> = units
+        .iter()
+        .flat_map(|(unit, _)| &unit.own_program.functions)
+        .filter_map(|f| {
+            let owner = f.method_of.as_deref()?;
+            let method = f.method_name.as_deref()?;
+            Some((f.name.as_str(), (owner, method)))
+        })
+        .collect();
+    for (unit, sites) in units {
+        let mut traps = WorkspaceTraps::default();
+        let mut dependencies: BTreeSet<_> = sites
+            .values()
+            .flat_map(|s| targets.dependencies(s))
+            .collect();
+        targets.edges(&unit.own_program, &sites, |_, to| {
+            dependencies.insert(to);
+        });
+        for dep in &unit.deps {
+            for alias in &ws.crates[dep].own_program.type_aliases {
+                if alias.is_pub {
+                    dependencies.insert(TrapNode::Drop(&alias.name));
+                }
+            }
+        }
+        for &node in dependencies.intersection(&targets.reached) {
+            match node {
+                TrapNode::Function(name) => {
+                    traps.sinks.extend(
+                        names(name, None, false)
+                            .into_iter()
+                            .map(WorkspaceSink::Function),
+                    );
+                    if let Some(&(owner, method)) = methods.get(name) {
+                        traps.sinks.extend(
+                            names(base_name(owner), Some(method), true)
+                                .into_iter()
+                                .map(WorkspaceSink::Function),
+                        );
+                    }
+                }
+                TrapNode::Drop(name) => traps.sinks.extend(
+                    names(name, None, false)
+                        .into_iter()
+                        .map(WorkspaceSink::Drop),
+                ),
+                TrapNode::Default(name, field) => traps.sinks.extend(
+                    names(name, None, true)
+                        .into_iter()
+                        .map(|item| WorkspaceSink::Default(item, field)),
+                ),
+                TrapNode::Method(method) => {
+                    traps.sinks.insert(WorkspaceSink::Method(method));
+                }
+            }
+        }
+        for f in &unit.own_program.functions {
+            if reached.contains(&TrapNode::Function(&f.name)) {
+                traps
+                    .bodies
+                    .insert(crate::ws::demangle_local(&unit.ident, &f.name).to_owned());
+            }
+        }
+        for d in &unit.own_program.drops {
+            if reached.contains(&TrapNode::Drop(&d.type_name)) {
+                traps.bodies.insert(format!(
+                    "drop {}",
+                    crate::ws::demangle_local(&unit.ident, &d.type_name)
+                ));
+            }
+        }
+        locked.insert(unit.name.as_str(), traps);
+    }
+    locked
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct WorkspaceLocks<'a> {
+    pub tests: Option<&'a BTreeSet<String>>,
+    pub helpers: Option<&'a WorkspaceTraps<'a>>,
+}
+
 impl<'a> Baseline<'a> {
     fn new(
         program: &'a ast::Program,
         sites: &BTreeMap<String, Sites<'a>>,
         options: LockOptions,
-        tests: Option<&'a BTreeSet<String>>,
+        workspace: WorkspaceLocks<'a>,
         resolve_field: &'a FieldResolver<'a>,
     ) -> Self {
-        let prior = TrapTargets::new(program, sites);
+        let prior = TrapTargets::new(program, sites, workspace.helpers);
         let mut roots = Sites::default();
         let mut functions = BTreeMap::new();
         let mut locks = BTreeMap::new();
@@ -1252,18 +1537,8 @@ impl<'a> Baseline<'a> {
                 true,
             );
         }
-        for f in &program.functions {
-            roots.function(f, f.is_proof());
-        }
-        for s in sites.values() {
-            if s.declaration_span.is_some() {
-                roots.calls.extend(&s.calls);
-                roots.values.extend(&s.values);
-                roots.methods.extend(&s.methods);
-            }
-            roots.exprs(s.local_contracts.iter().copied());
-        }
-        let test_bodies = if let Some(locked) = tests {
+        contract_dependencies(program, sites, &mut roots);
+        let test_bodies = if let Some(locked) = workspace.tests {
             Cow::Borrowed(locked)
         } else if options.tests {
             let mut graph = TestGraph::default();
@@ -1272,11 +1547,20 @@ impl<'a> Baseline<'a> {
         } else {
             Cow::default()
         };
+        let mut helpers = roots.reachable(program, &functions);
+        if let Some(locks) = workspace.helpers {
+            helpers.extend(
+                functions
+                    .into_iter()
+                    .filter(|(name, _)| locks.bodies.contains(*name)),
+            );
+        }
         Self {
             program,
             resolve_field,
             test_bodies,
-            helpers: roots.reachable(program, &functions),
+            workspace_helpers: workspace.helpers.map(|locks| &locks.bodies),
+            helpers,
             locks,
         }
     }
@@ -1310,8 +1594,12 @@ struct Argument<'a> {
     root: Option<&'a str>,
 }
 
+type LocalId = *const u8;
+
 #[derive(Default)]
 struct Sites<'a> {
+    references: BTreeMap<LocalId, &'a str>,
+    live: BTreeSet<LocalId>,
     declaration_span: Option<Span>,
     markers: BTreeMap<String, Vec<Span>>,
     loops: Vec<(Span, bool)>,
@@ -1376,13 +1664,22 @@ impl<'a> Sites<'a> {
             .extend(self.owned[start..].iter().map(|&ty| (name, ty)));
     }
 
+    fn local(&mut self, name: &'a str) -> bool {
+        if let Some(&decl) = self.locals.iter().rev().find(|&&local| local == name) {
+            self.references.insert(name.as_ptr(), decl);
+            true
+        } else {
+            false
+        }
+    }
+
     fn binding(&mut self, stmt: &'a Stmt) {
         if let StmtKind::Let { name, ty, .. } | StmtKind::LetMatch { name, ty, .. } = &stmt.kind {
             self.owned_binding(name, ty);
             self.bindings.push((name, stmt));
         } else if let Some(name) = write_target(stmt) {
             self.bindings.push((name, stmt));
-            if !self.locals.contains(&name) {
+            if !self.local(name) {
                 self.writes.insert(name);
             }
         }
@@ -1517,14 +1814,8 @@ impl<'a> Sites<'a> {
         program: &'a ast::Program,
         functions: &BTreeMap<&'a str, &'a ast::FnDecl>,
     ) -> BTreeMap<&'a str, &'a ast::FnDecl> {
-        let qualified: BTreeMap<_, _> = functions
-            .values()
-            .filter_map(|f| {
-                let owner = f.method_of.as_deref()?;
-                let method = f.method_name.as_deref()?;
-                Some((format!("{owner}::{method}"), f.name.as_str()))
-            })
-            .collect();
+        let aliases = type_aliases(std::iter::once(program), false);
+        let qualified = qualified_methods(functions.values().copied(), &aliases);
         let mut found = BTreeMap::new();
         let mut visited = BTreeSet::new();
         loop {
@@ -1541,7 +1832,9 @@ impl<'a> Sites<'a> {
             let Some(name) = self.calls.pop() else {
                 break;
             };
-            for key in std::iter::once(name).chain(qualified.get(name).copied()) {
+            for key in
+                std::iter::once(name).chain(qualified.get(name).into_iter().flatten().copied())
+            {
                 let Some(&f) = functions.get(key) else {
                     continue;
                 };
@@ -1575,6 +1868,10 @@ impl<'a> Sites<'a> {
             self.payloads.push((name, scrutinee));
             self.locals.push(name);
         }
+        if let Some(pattern) = &arm.pattern {
+            self.locals
+                .extend(pattern.pattern_bindings().into_iter().map(|(name, _)| name));
+        }
         self.body(&arm.body);
         self.locals.truncate(before);
     }
@@ -1596,6 +1893,7 @@ impl<'a> Sites<'a> {
                     ..
                 } => {
                     self.loops.push((stmt.span, decreases.is_some()));
+                    self.local_contracts.extend(invariants);
                     self.exprs(invariants.iter().chain(decreases));
                 }
                 StmtKind::GhostLet { value, .. } => self.expr(value),
@@ -1675,7 +1973,7 @@ impl<'a> Sites<'a> {
         match &e.kind {
             Var(name) if name != "ret" => {
                 self.variables.push(name);
-                if !self.locals.contains(&name.as_str()) {
+                if !self.local(name) {
                     self.names.insert(name);
                     self.values.push(name);
                 }
@@ -1688,7 +1986,7 @@ impl<'a> Sites<'a> {
                 if callee == "assert" {
                     self.assertions.push(e);
                 }
-                if !self.locals.contains(&callee.as_str()) {
+                if !self.local(callee) {
                     if let Some((prefix, _)) = callee.split_once("::") {
                         self.names.insert(prefix);
                     }
@@ -1831,7 +2129,9 @@ fn sites(program: &ast::Program) -> BTreeMap<String, Sites<'_>> {
         let s = result.entry(format!("drop {}", d.type_name)).or_default();
         s.owned_bindings.push((&d.self_name, &d.type_name));
         s.effects(&d.effects, d.span);
+        s.locals.push(&d.self_name);
         s.body(&d.body);
+        s.locals.clear();
     }
     for i in &program.ifaces {
         for m in &i.methods {
@@ -1919,19 +2219,58 @@ struct TrapProjection<'a> {
 }
 
 struct Aliases<'a> {
+    references: BTreeMap<LocalId, &'a str>,
+    borrowed: BTreeMap<LocalId, BTreeSet<LocalId>>,
     trapping: BTreeSet<&'a str>,
     trapping_drops: BTreeSet<&'a str>,
     closure_writes: BTreeMap<&'a str, BTreeSet<&'a str>>,
 }
 
 impl Aliases<'_> {
-    fn mutates(&self, exprs: &Sites, names: &BTreeSet<&str>) -> bool {
-        !exprs.writes.is_disjoint(names)
-            || !exprs.captured_writes.is_disjoint(names)
+    fn binding(&self, name: &str) -> Option<LocalId> {
+        self.references
+            .get(&name.as_ptr())
+            .map(|decl| decl.as_ptr())
+    }
+
+    fn track(&self, deps: &mut Sites, exprs: &Sites) {
+        for name in exprs.variables.iter().chain(&exprs.calls).copied().chain(
+            exprs
+                .bindings
+                .iter()
+                .filter_map(|(_, stmt)| write_target(stmt)),
+        ) {
+            if let Some(id) = self.binding(name) {
+                deps.live.insert(id);
+                if let Some(roots) = self.borrowed.get(&id) {
+                    deps.live.extend(roots);
+                }
+            }
+        }
+    }
+
+    fn affects(&self, name: &str, deps: &Sites) -> bool {
+        let Some(id) = self.binding(name) else {
+            return deps.names.contains(name);
+        };
+        deps.live.contains(&id)
+            || self
+                .borrowed
+                .get(&id)
+                .is_some_and(|roots| !roots.is_disjoint(&deps.live))
+    }
+
+    fn mutates(&self, exprs: &Sites, affected: impl Fn(&str) -> bool) -> bool {
+        exprs
+            .bindings
+            .iter()
+            .filter_map(|(_, stmt)| write_target(stmt))
+            .any(&affected)
+            || exprs.captured_writes.iter().any(|name| affected(name))
             || exprs.names.iter().any(|name| {
                 self.closure_writes
                     .get(name)
-                    .is_some_and(|writes| !writes.is_disjoint(names))
+                    .is_some_and(|writes| writes.iter().any(|name| affected(name)))
             })
     }
 }
@@ -1956,8 +2295,9 @@ impl CallSignature<'_> {
 #[derive(Default)]
 struct TrapTargets<'a> {
     direct: BTreeSet<&'a str>,
+    specified_methods: BTreeSet<(&'a str, &'a str)>,
     reached: BTreeSet<TrapNode<'a>>,
-    qualified: BTreeMap<String, &'a str>,
+    qualified: BTreeMap<String, Vec<&'a str>>,
     defaults: BTreeMap<&'a str, Vec<&'a str>>,
     signatures: BTreeMap<TrapNode<'a>, Vec<CallSignature<'a>>>,
 }
@@ -1977,9 +2317,17 @@ fn propagate<T: Copy + Ord>(
 
 impl<'a> TrapTargets<'a> {
     fn index(&mut self, program: &'a ast::Program) {
-        for f in &program.functions {
-            if let (Some(owner), Some(method)) = (&f.method_of, &f.method_name) {
-                self.qualified.insert(format!("{owner}::{method}"), &f.name);
+        for iface in &program.ifaces {
+            for method in &iface.methods {
+                if method.effects.is_empty()
+                    && method
+                        .params
+                        .iter()
+                        .all(|p| p.ownership != ast::Ownership::Inout)
+                    && specifies_result(&method.ensures)
+                {
+                    self.specified_methods.insert((&iface.name, &method.name));
+                }
             }
         }
         for item in &program.structs {
@@ -2049,32 +2397,130 @@ impl<'a> TrapTargets<'a> {
             }
             connect(Drop(&item.name), &members);
         }
+        for alias in &program.type_aliases {
+            let mut members = Sites::default();
+            members.owned_type(&alias.base);
+            connect(Drop(&alias.name), &members);
+        }
         pending
     }
 
-    fn new(program: &'a ast::Program, sites: &BTreeMap<String, Sites<'a>>) -> Self {
-        use TrapNode::*;
+    fn new(
+        program: &'a ast::Program,
+        sites: &BTreeMap<String, Sites<'a>>,
+        workspace: Option<&'a WorkspaceTraps<'a>>,
+    ) -> Self {
+        let mut pending = Vec::new();
+        if let Some(locks) = workspace {
+            let scope = Scope::new(program);
+            for sink in &locks.sinks {
+                let name = match sink {
+                    WorkspaceSink::Function(n)
+                    | WorkspaceSink::Drop(n)
+                    | WorkspaceSink::Default(n, _) => n,
+                    WorkspaceSink::Method(method) => {
+                        pending.push(TrapNode::Method(method));
+                        continue;
+                    }
+                };
+                let imported = !scope.local.contains(name.item)
+                    && scope.origins(name.item).contains(name.crate_ident)
+                    && !(matches!(sink, WorkspaceSink::Drop(_))
+                        && sites.contains_key(&format!("drop {}", name.item)));
+                for key in std::iter::once(&name.qualified).chain(imported.then_some(&name.local)) {
+                    pending.push(match sink {
+                        WorkspaceSink::Function(_) => TrapNode::Function(key),
+                        WorkspaceSink::Drop(_) => TrapNode::Drop(key),
+                        WorkspaceSink::Default(_, field) => TrapNode::Default(key, field),
+                        WorkspaceSink::Method(_) => unreachable!(),
+                    });
+                }
+            }
+        }
+        Self::build([(program, sites)], pending, |_, _| {})
+    }
+
+    fn build<'b>(
+        programs: impl IntoIterator<Item = (&'a ast::Program, &'b BTreeMap<String, Sites<'a>>)> + Clone,
+        mut pending: Vec<TrapNode<'a>>,
+        mut edge: impl FnMut(TrapNode<'a>, TrapNode<'a>),
+    ) -> Self
+    where
+        'a: 'b,
+    {
         let mut targets = Self::default();
-        targets.index(program);
-        let mut callers = BTreeMap::<_, Vec<_>>::new();
-        let pending = targets.edges(program, sites, |from, to| {
-            callers.entry(to).or_default().push(from);
+        for (program, _) in programs.clone() {
+            targets.index(program);
+        }
+        let aliases = type_aliases(programs.clone().into_iter().map(|(p, _)| p), false);
+        targets.qualified = qualified_methods(
+            programs.clone().into_iter().flat_map(|(p, _)| &p.functions),
+            &aliases,
+        );
+        pending.retain(|node| {
+            !matches!(node, TrapNode::Function(name) if targets.qualified.contains_key(*name))
         });
+        for &node in &pending {
+            if let TrapNode::Default(name, field) = node {
+                targets.defaults.entry(name).or_default().push(field);
+            }
+        }
+        let mut callers = BTreeMap::<_, Vec<_>>::new();
+        for &node in &pending {
+            if let TrapNode::Function(name) = node {
+                if let Some((owner, method)) = name.rsplit_once("::") {
+                    for alias in aliases.get(owner).into_iter().flatten() {
+                        targets
+                            .qualified
+                            .entry(format!("{alias}::{method}"))
+                            .or_default()
+                            .push(name);
+                    }
+                }
+            }
+        }
+
+        for (target, names) in aliases {
+            for alias in names {
+                if let Some(fields) = targets.defaults.get(target).cloned() {
+                    for &field in &fields {
+                        let from = TrapNode::Default(alias, field);
+                        let to = TrapNode::Default(target, field);
+                        callers.entry(to).or_default().push(from);
+                        edge(from, to);
+                    }
+                    targets.defaults.insert(alias, fields);
+                }
+            }
+        }
+        for (program, sites) in programs.clone() {
+            pending.extend(targets.edges(program, sites, |from, to| {
+                callers.entry(to).or_default().push(from);
+                edge(from, to);
+            }));
+        }
         targets.reached = propagate(pending, callers);
+        for (program, sites) in programs {
+            targets.signatures(program, sites);
+        }
+        targets
+    }
+
+    fn signatures(&mut self, program: &'a ast::Program, sites: &BTreeMap<String, Sites<'a>>) {
+        use TrapNode::*;
         for f in &program.functions {
             if sites[&f.name].markers.contains_key("rt.trap") {
-                targets.direct.insert(&f.name);
+                self.direct.insert(&f.name);
             }
             let generic = !f.type_params.is_empty();
-            targets.signature(Function(&f.name), &f.params, generic, &f.ret_ty);
+            self.signature(Function(&f.name), &f.params, generic, &f.ret_ty);
             if let Some(method) = f.method_name.as_deref() {
-                targets.signature(Method(method), &f.params, generic, &f.ret_ty);
+                self.signature(Method(method), &f.params, generic, &f.ret_ty);
             }
         }
         for f in &program.extern_fns {
-            targets.signature(Function(&f.name), &f.params, false, &f.ret_ty);
+            self.signature(Function(&f.name), &f.params, false, &f.ret_ty);
         }
-        targets
     }
 
     fn type_drops(&self, ty: &'a ast::Type) -> bool {
@@ -2102,12 +2548,22 @@ impl<'a> TrapTargets<'a> {
             });
     }
 
-    fn callee(&self, name: &'a str) -> TrapNode<'a> {
-        TrapNode::Function(self.qualified.get(name).copied().unwrap_or(name))
+    fn callees(&self, target: TrapNode<'a>) -> impl Iterator<Item = TrapNode<'a>> + '_ {
+        let functions = match target {
+            TrapNode::Function(name) => self.qualified.get(name),
+            _ => None,
+        };
+        functions
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(TrapNode::Function)
+            .chain(functions.is_none().then_some(target))
     }
 
     fn function(&self, name: &'a str) -> bool {
-        self.reached.contains(&self.callee(name))
+        self.callees(TrapNode::Function(name))
+            .any(|node| self.reached.contains(&node))
     }
 
     fn dependencies<'b>(&'b self, s: &'b Sites<'a>) -> impl Iterator<Item = TrapNode<'a>> + 'b {
@@ -2116,7 +2572,7 @@ impl<'a> TrapTargets<'a> {
             .calls
             .iter()
             .chain(&s.values)
-            .map(|name| self.callee(name));
+            .flat_map(|name| self.callees(TrapNode::Function(name)));
         let defaults = s.literals.iter().flat_map(|&(name, fields)| {
             self.defaults
                 .get(name)
@@ -2139,36 +2595,38 @@ impl<'a> TrapTargets<'a> {
                 .any(|target| self.reached.contains(&target))
     }
 
-    fn signatures_for(&self, target: TrapNode<'a>) -> Option<&[CallSignature<'a>]> {
-        let target = match target {
-            TrapNode::Function(name) => self.callee(name),
-            _ => target,
-        };
-        self.signatures.get(&target).map(Vec::as_slice)
+    fn signatures_for(
+        &self,
+        target: TrapNode<'a>,
+    ) -> Option<impl Iterator<Item = &CallSignature<'a>>> {
+        let mut signatures = self
+            .callees(target)
+            .filter_map(|node| self.signatures.get(&node))
+            .flatten()
+            .peekable();
+        signatures.peek()?;
+        Some(signatures)
     }
 
     fn passes_drop(&self, sites: &Sites<'a>, aliases: &Aliases) -> bool {
-        self.passes_mutable(sites, &aliases.trapping_drops)
+        self.passes_mutable(sites, |name| aliases.trapping_drops.contains(name))
     }
 
-    fn passes_mutable(&self, sites: &Sites<'a>, names: &BTreeSet<&str>) -> bool {
+    fn passes_mutable(&self, sites: &Sites<'a>, affected: impl Fn(&str) -> bool) -> bool {
         sites.arguments.iter().any(|arg| {
             sites.variables[arg.variables.clone()]
                 .iter()
-                .any(|v| names.contains(v))
+                .any(|v| affected(v))
                 && self
                     .signatures_for(arg.target)
-                    .is_none_or(|signatures| signatures.iter().any(|s| s.may_mutate(arg.index)))
+                    .is_none_or(|mut signatures| signatures.any(|s| s.may_mutate(arg.index)))
         })
     }
 
     fn reached_by(&self, sites: &Sites<'a>, aliases: &Aliases) -> bool {
         self.reaches_target(sites)
             || self.passes_drop(sites, aliases)
-            || aliases.mutates(sites, &aliases.trapping_drops)
-            || sites.bindings.iter().any(|(name, stmt)| {
-                aliases.trapping_drops.contains(name) && write_target(stmt).is_some()
-            })
+            || aliases.mutates(sites, |name| aliases.trapping_drops.contains(name))
             || sites
                 .calls
                 .iter()
@@ -2182,13 +2640,12 @@ impl<'a> TrapTargets<'a> {
 
     fn scalar_call(&self, value: &'a Expr) -> bool {
         let target = match &value.kind {
-            ExprKind::Call { callee, .. } => self.callee(callee),
+            ExprKind::Call { callee, .. } => TrapNode::Function(callee),
             ExprKind::MethodCall { method, .. } => TrapNode::Method(method),
             _ => return false,
         };
-        self.signatures
-            .get(&target)
-            .is_some_and(|s| s.iter().all(|sig| sig.scalar))
+        self.signatures_for(target)
+            .is_some_and(|mut s| s.all(|sig| sig.scalar))
     }
 
     fn aliases(&self, sites: &Sites<'a>) -> Aliases<'a> {
@@ -2206,12 +2663,47 @@ impl<'a> TrapTargets<'a> {
             let Some(root) = arg.root else { continue };
             if self.signatures_for(arg.target).is_some_and(|signatures| {
                 signatures
-                    .iter()
                     .filter_map(|s| s.params.get(arg.index))
                     .any(|param| self.type_drops(&param.ty))
             }) {
                 drops.push(root);
             }
+        }
+        let mut borrowed = BTreeMap::<LocalId, BTreeSet<LocalId>>::new();
+        for &(name, stmt) in &sites.bindings {
+            let mut inputs = Sites::default();
+            match &stmt.kind {
+                Let {
+                    ownership: ast::Ownership::Inout | ast::Ownership::View,
+                    value,
+                    ..
+                } => {
+                    if let Some(root) = root_var(value) {
+                        inputs.variables.push(root);
+                    } else {
+                        inputs.expr(value);
+                    }
+                }
+                LetMatch {
+                    ownership: ast::Ownership::Inout | ast::Ownership::View,
+                    ..
+                } => {
+                    inputs.body(std::slice::from_ref(stmt));
+                }
+                _ => continue,
+            }
+            let mut roots = BTreeSet::new();
+            for input in inputs.variables {
+                if let Some(decl) = sites.references.get(&input.as_ptr()) {
+                    let id = decl.as_ptr();
+                    if let Some(prior) = borrowed.get(&id) {
+                        roots.extend(prior);
+                    } else {
+                        roots.insert(id);
+                    }
+                }
+            }
+            borrowed.insert(name.as_ptr(), roots);
         }
         let bindings = sites.bindings.iter().filter_map(|&(name, stmt)| {
             let mut binding = Sites::default();
@@ -2264,6 +2756,8 @@ impl<'a> TrapTargets<'a> {
             }
         }
         Aliases {
+            references: sites.references.clone(),
+            borrowed,
             trapping: propagate(pending, dependents),
             trapping_drops: propagate(drops, drop_dependents),
             closure_writes,
@@ -2293,10 +2787,9 @@ impl<'a> TrapTargets<'a> {
                 args.iter().all(|arg| self.direct_sinks(arg, calls))
             }
             Call { callee, args, .. } => {
-                self.signatures_for(self.callee(callee))
-                    .is_some_and(|signatures| {
+                self.signatures_for(TrapNode::Function(callee))
+                    .is_some_and(|mut signatures| {
                         signatures
-                            .iter()
                             .all(|sig| sig.scalar && (0..args.len()).all(|i| !sig.may_mutate(i)))
                     })
                     && args.iter().all(|arg| self.direct_sinks(arg, calls))
@@ -2368,6 +2861,7 @@ fn pure_operand(expr: &Expr) -> bool {
     use ExprKind::*;
     match &expr.kind {
         Var(_) | Int(_) | SpecInt(_) | Bool(_) | Str(_) | Float(_) | Unit => true,
+        UnOp(ast::UnOp::Neg, value) => matches!(value.kind, Int(_) | SpecInt(_)),
         FieldAccess(base, _) => pure_operand(base),
         _ => false,
     }
@@ -2408,6 +2902,12 @@ fn normalize_comparison(expr: &mut Expr) {
             normalize_comparison(cond);
             normalize_guards(then_body);
             normalize_guards(else_body);
+        }
+        ExprKind::MatchExpr { scrutinee, arms } => {
+            normalize_comparison(scrutinee);
+            for arm in arms {
+                normalize_guards(&mut arm.body);
+            }
         }
         _ => {}
     }
@@ -2501,17 +3001,17 @@ fn lock_slice<'a>(
             && matches!(stmt.kind, Return(_));
         let sink = drop_return || is_sink(&exprs);
         if sink && (drop_return || !word_cap::items::child_blocks(stmt).is_empty()) {
+            let mut whole = Sites::default();
+            whole.body(std::slice::from_ref(stmt));
+            aliases.track(deps, &whole);
             deps.body(std::slice::from_ref(stmt));
             kept.push(stmt.clone());
             continue;
         }
-        let mutates = reaches && aliases.mutates(&exprs, &deps.names);
+        let mutates = reaches && aliases.mutates(&exprs, |name| aliases.affects(name, deps));
         let has_call = exprs.has_local_call || !exprs.calls.is_empty() || !exprs.methods.is_empty();
-        let affects_call = if assertion.is_some() {
-            has_call && !exprs.names.is_disjoint(&deps.names)
-        } else {
-            traps.passes_mutable(&exprs, &deps.names)
-        };
+        let affects_call = assertion.is_some() && has_call && !exprs.names.is_disjoint(&deps.names)
+            || traps.passes_mutable(&exprs, |name| aliases.affects(name, deps));
         let affects_later = mutates
             || reaches
                 && (exprs.may_exit
@@ -2555,7 +3055,7 @@ fn lock_slice<'a>(
                 if !retain {
                     continue;
                 }
-                deps.exprs(arms.iter().filter_map(|a| a.pattern.as_ref()));
+                exprs.exprs(arms.iter().filter_map(|a| a.pattern.as_ref()));
                 Match {
                     scrutinee: scrutinee.clone(),
                     arms: projected,
@@ -2575,8 +3075,9 @@ fn lock_slice<'a>(
                         && !affects_later
                         && !(reaches
                             && (nested.may_exit
-                                || aliases.mutates(&nested, &deps.names)
-                                || traps.passes_mutable(&nested, &deps.names)))
+                                || aliases.mutates(&nested, |name| aliases.affects(name, deps))
+                                || traps
+                                    .passes_mutable(&nested, |name| aliases.affects(name, deps))))
                     {
                         continue;
                     }
@@ -2589,12 +3090,13 @@ fn lock_slice<'a>(
                     }
                 }
                 deps.names.extend(&exprs.names);
+                aliases.track(deps, &exprs);
                 loop {
-                    let before = deps.names.len();
+                    let before = (deps.names.len(), deps.live.len());
                     let body = lock_slice(body, true, deps, traps, aliases, assertion);
                     let test_prefix =
                         lock_slice(test_prefix, true, deps, traps, aliases, assertion);
-                    if before == deps.names.len() {
+                    if before == (deps.names.len(), deps.live.len()) {
                         break While {
                             test_prefix,
                             cond: cond.clone(),
@@ -2611,6 +3113,7 @@ fn lock_slice<'a>(
                 if !reaches && !is_sink(&nested) {
                     continue;
                 }
+                aliases.track(deps, &nested);
                 deps.body(std::slice::from_ref(stmt));
                 stmt.kind.clone()
             }
@@ -2620,7 +3123,7 @@ fn lock_slice<'a>(
             }),
             Break | Continue if reaches => stmt.kind.clone(),
             Let { name, .. } | GhostLet { name, .. }
-                if reaches && deps.names.contains(name.as_str()) =>
+                if reaches && deps.live.contains(&name.as_ptr()) =>
             {
                 stmt.kind.clone()
             }
@@ -2657,6 +3160,9 @@ fn lock_slice<'a>(
                         });
                     }
                     for call in calls.into_iter().rev() {
+                        let mut inputs = Sites::default();
+                        inputs.expr(call);
+                        aliases.track(deps, &inputs);
                         match &call.kind {
                             ExprKind::Call { callee, args, .. } => {
                                 deps.names.insert(callee);
@@ -2676,6 +3182,9 @@ fn lock_slice<'a>(
                     continue;
                 }
             }
+            aliases.track(deps, &exprs);
+            deps.owned.extend(exprs.owned);
+            deps.literals.extend(exprs.literals);
             deps.calls.extend(exprs.calls);
             deps.methods.extend(exprs.methods);
             deps.calls.extend(exprs.values);
@@ -2692,15 +3201,27 @@ fn lock_slice<'a>(
 
 fn equivalent_integer_guard(
     baseline: &Baseline,
-    params: &[ast::Param],
-    shadowed: &BTreeSet<&str>,
+    integers: &BTreeMap<String, ast::Type>,
     old: &Expr,
     new: &Expr,
 ) -> bool {
     use ast::BinOp::*;
-    fn inputs(expr: &Expr) -> Option<BTreeSet<&str>> {
-        let ExprKind::BinOp(Lt | Le | Gt | Ge | Eq | Ne, a, b) = &expr.kind else {
+    fn comparison(expr: &Expr) -> Option<(Expr, BTreeSet<&str>)> {
+        let (inner, negated) = match &expr.kind {
+            ExprKind::UnOp(ast::UnOp::Not, value) => (&**value, true),
+            _ => (expr, false),
+        };
+        let ExprKind::BinOp(op, a, b) = &inner.kind else {
             return None;
+        };
+        let complement = match op {
+            Lt => Ge,
+            Le => Gt,
+            Gt => Le,
+            Ge => Lt,
+            Eq => Ne,
+            Ne => Eq,
+            _ => return None,
         };
         let mut names = BTreeSet::new();
         for operand in [a, b] {
@@ -2710,25 +3231,36 @@ fn equivalent_integer_guard(
                 operand.pattern_integer()?;
             }
         }
-        Some(names)
+        let op = if negated { complement } else { *op };
+        Some((
+            Expr {
+                kind: ExprKind::BinOp(op, a.clone(), b.clone()),
+                span: expr.span,
+            },
+            names,
+        ))
     }
-    let Some(names) = inputs(old) else {
+    let (Some((left, names)), Some((right, next))) = (comparison(old), comparison(new)) else {
         return false;
     };
-    if names.is_empty() || !names.is_disjoint(shadowed) || inputs(new).as_ref() != Some(&names) {
+    if names != next || !names.iter().all(|name| integers.contains_key(*name)) {
         return false;
     }
-    let params: Vec<_> = params
-        .iter()
-        .filter(|p| p.ty.is_integer() && names.contains(p.name.as_str()))
-        .map(|p| ast::Param {
+    if left.to_source() == right.to_source() {
+        return true;
+    }
+    let params: Vec<_> = names
+        .into_iter()
+        .map(|name| ast::Param {
+            name: name.to_owned(),
+            ty: integers[name].clone(),
             refinement: None,
             ownership: ast::Ownership::Copy,
-            ..p.clone()
+            span: old.span,
         })
         .collect();
-    params.len() == names.len()
-        && [(old, new), (new, old)]
+    !params.is_empty()
+        && [(&left, &right), (&right, &left)]
             .into_iter()
             .all(|(assumption, goal)| {
                 verify_implication(
@@ -2745,21 +3277,43 @@ fn equivalent_integer_guard(
 #[derive(Clone)]
 struct TrapScope<'a> {
     baseline: &'a Baseline<'a>,
-    params: &'a [ast::Param],
-    shadowed: BTreeSet<&'a str>,
+    integers: BTreeMap<String, ast::Type>,
 }
 
 impl TrapScope<'_> {
     fn bind(&mut self, name: &str) {
-        if let Some(param) = self.params.iter().find(|p| p.name == name) {
-            self.shadowed.insert(&param.name);
-        }
+        self.integers.remove(name);
     }
 
     fn align_trap_guards(&mut self, old: &[Stmt], new: &mut [Stmt]) {
         use StmtKind::*;
         for (a, b) in old.iter().zip(new) {
             self.align_trap_stmt(&a.kind, &mut b.kind);
+            if let (
+                Let {
+                    name, ty, value, ..
+                },
+                Let {
+                    name: next,
+                    ty: next_ty,
+                    ..
+                },
+            ) = (&a.kind, &b.kind)
+            {
+                if name == next && ty == next_ty {
+                    let inferred = match (&ty, &value.kind) {
+                        (ast::Type::Infer, ExprKind::Var(source)) => {
+                            self.integers.get(source).cloned()
+                        }
+                        _ if ty.is_integer() => Some(ty.clone()),
+                        _ => None,
+                    };
+                    if let Some(ty) = inferred {
+                        self.integers.insert(name.clone(), ty);
+                        continue;
+                    }
+                }
+            }
             for kind in [&a.kind, &b.kind] {
                 if let Let { name, .. }
                 | LetMatch { name, .. }
@@ -2777,7 +3331,7 @@ impl TrapScope<'_> {
 
     fn guard(&self, left: &Expr, right: &mut Expr) {
         if left.to_source() != right.to_source()
-            && equivalent_integer_guard(self.baseline, self.params, &self.shadowed, left, right)
+            && equivalent_integer_guard(self.baseline, &self.integers, left, right)
         {
             right.clone_from(left);
         } else {
@@ -2805,6 +3359,14 @@ impl TrapScope<'_> {
     fn align_trap_stmt(&self, old: &StmtKind, new: &mut StmtKind) {
         use StmtKind::*;
         match (old, new) {
+            (
+                Let { name, value, .. },
+                Let {
+                    name: next,
+                    value: right,
+                    ..
+                },
+            ) if name == ast::PATTERN_GUARD && next == name => self.guard(value, right),
             (
                 If {
                     cond,
@@ -2999,14 +3561,16 @@ impl BodyLock<'_> {
     ) {
         if let Some(previous) = &self.trap {
             let mut current = traps.projection(body, sites, &mut Sites::default());
-            if !self.params.is_empty() {
-                TrapScope {
-                    baseline,
-                    params: self.params,
-                    shadowed: BTreeSet::new(),
-                }
-                .align_trap_guards(&previous.body, &mut current.body);
+            TrapScope {
+                baseline,
+                integers: self
+                    .params
+                    .iter()
+                    .filter(|p| p.ty.is_integer())
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect(),
             }
+            .align_trap_guards(&previous.body, &mut current.body);
             if previous.implicit != current.implicit
                 || block_source(&previous.body, span) != block_source(&current.body, span)
             {
@@ -3141,12 +3705,21 @@ fn check_bindings(
             &sites[&key],
             traps,
         );
-        let locked = baseline.test_bodies.contains(&key);
+        let test = baseline.test_bodies.contains(&key);
+        let locked = test
+            || baseline
+                .workspace_helpers
+                .is_some_and(|names| names.contains(&key));
         if locked
             && (d.self_name != next.self_name
                 || block_source(&d.body, d.span) != block_source(&next.body, next.span))
         {
-            guard.reject(&key, next.span, "changed locked test drop body".into());
+            let reason = if test {
+                "changed locked test drop body"
+            } else {
+                "changed locked drop body referenced by a contract or rt.trap() guard"
+            };
+            guard.reject(&key, next.span, reason.into());
         }
         for &name in lock
             .names
@@ -3197,7 +3770,7 @@ pub(crate) fn compare_single(
         file,
         options,
         req,
-        None,
+        WorkspaceLocks::default(),
         &|function, receiver, path| {
             let (ident, program) = loaded
                 .get_or_init(|| {
@@ -3226,7 +3799,7 @@ pub(crate) fn compare_workspace(
     file: &str,
     options: LockOptions,
     unit: Option<&word_pkg::resolve::ResolvedCrate>,
-    tests: Option<&BTreeSet<String>>,
+    workspace: WorkspaceLocks,
 ) -> Comparison {
     compare_in(
         old,
@@ -3234,7 +3807,7 @@ pub(crate) fn compare_workspace(
         file,
         options,
         None,
-        tests,
+        workspace,
         &|function, receiver, path| {
             let unit = unit?;
             field_type(&unit.verify_program, &unit.ident, function, receiver, path)
@@ -3248,13 +3821,13 @@ fn compare_in(
     file: &str,
     options: LockOptions,
     req: Option<&Request>,
-    tests: Option<&BTreeSet<String>>,
+    workspace: WorkspaceLocks,
     resolve_field: &FieldResolver,
 ) -> Comparison {
     let old_sites = sites(old);
     let next_sites = sites(new);
-    let traps = TrapTargets::new(new, &next_sites);
-    let baseline = Baseline::new(old, &old_sites, options, tests, resolve_field);
+    let traps = TrapTargets::new(new, &next_sites, workspace.helpers);
+    let baseline = Baseline::new(old, &old_sites, options, workspace, resolve_field);
     let mut guard = Guard {
         file,
         options,

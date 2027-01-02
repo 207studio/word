@@ -233,7 +233,9 @@ fn strict_records_track_policy_source_and_transitive_inputs() {
         "",
         &format!("{GOOD}\nfn helper() -> bool {{ ret true; }}"),
     );
-    hits(&case.run("private", VERIFY, &[], 0), 0);
+    let private = case.run("private", VERIFY, &[], 0);
+    assert!(private.contains("W_STD_SEED_MISMATCH"), "{private}");
+    hits(&private, 2);
     case.library("std-base", "", &GOOD.replace("ret 7;", "ret 8;"));
     for args in [VERIFY, SEED] {
         let error = case.run("user", args, &[], 1);

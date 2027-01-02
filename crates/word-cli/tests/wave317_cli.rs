@@ -210,18 +210,21 @@ fn first_audits_reuse_full_verification_but_invalidate_changed_input() {
     );
     let audit = ["ws", "audit", "app", "--std=kit"];
     let checked = [&audit[..], &["--verify"]].concat();
-    for args in [&audit[..], &checked] {
-        let json = agent(&dir, args, 0);
-        assert_eq!(count(&json, "functions"), 431, "{json}");
-        assert_eq!(count(&json, "cache_hits"), 431, "{json}");
-        assert_eq!(count(&json, "fresh_queries"), 0, "{json}");
-        assert!(json.contains(&format!(
-            r#""proofs_checked": {}"#,
-            args.contains(&"--verify")
-        )));
-        let bypass = agent(&dir, &[args, &["--no-user-cache"]].concat(), 0);
-        assert_eq!(count(&bypass, "cache_hits"), 427, "{bypass}");
-    }
+    let plain = agent(&dir, &audit, 0);
+    assert_eq!(count(&plain, "functions"), 431, "{plain}");
+    assert_eq!(count(&plain, "cache_hits"), 431, "{plain}");
+    assert_eq!(count(&plain, "fresh_queries"), 0, "{plain}");
+    assert!(plain.contains(r#""proofs_checked": false"#), "{plain}");
+    let plain_bypass = agent(&dir, &[&audit[..], &["--no-user-cache"]].concat(), 0);
+    assert_eq!(count(&plain_bypass, "cache_hits"), 0, "{plain_bypass}");
+
+    let json = agent(&dir, &checked, 0);
+    assert_eq!(count(&json, "functions"), 431, "{json}");
+    assert_eq!(count(&json, "cache_hits"), 431, "{json}");
+    assert_eq!(count(&json, "fresh_queries"), 0, "{json}");
+    assert!(json.contains(r#""proofs_checked": true"#), "{json}");
+    let bypass = agent(&dir, &[&checked[..], &["--no-user-cache"]].concat(), 0);
+    assert_eq!(count(&bypass, "cache_hits"), 427, "{bypass}");
     write(
         &dir,
         "app/main.word",

@@ -45,6 +45,9 @@ impl<'a> UnitCx<'_, 'a> {
         span: &Span,
         st: &mut VerifyState,
     ) -> Type {
+        if matches!(value.kind, ExprKind::Call { .. }) {
+            self.snapshot_nullary_capture(st);
+        }
         let mut val_info = self.verify_value(f, value, resolved_ty, st);
         let verified = range.filter(|range| {
             self.check_range_assignment(f, st, range, val_info.lin.as_ref(), span, Some(value))
@@ -151,6 +154,15 @@ impl<'a> UnitCx<'_, 'a> {
         let loan = if eff_own == Ownership::Inout && place_root_var(value).is_some() {
             let loan = SliceLoan::capture(st, value);
             self.forget_loan_source(f, st, value);
+            if eff_ty.is_integer() || eff_ty == Type::Bool {
+                if let (Some((id, _)), ExprKind::Var(source)) = (self.facts.binding(), &value.kind)
+                {
+                    if name != source && st.var_types.get(source) == Some(&eff_ty) {
+                        st.bind_ssa(format!("$scalar_loan:{}", id.0), source.clone());
+                        st.bind_ssa(format!("$scalar_origin:{}", id.0), st.current_ssa(source));
+                    }
+                }
+            }
             loan
         } else {
             None
@@ -543,7 +555,13 @@ impl<'a> UnitCx<'_, 'a> {
         };
         let resolved_ty = self.resolve_type(ty, &f.name, &f.crate_name, &stmt.span);
         let range = self.freeze_range(f, st, &resolved_ty, refinement.as_ref(), None, Some(stmt));
+        if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            self.snapshot_nullary_capture(st);
+        }
         let scr_info = self.verify_expr_info(f, scrutinee, st);
+        if matches!(scrutinee.kind, ExprKind::Call { .. }) {
+            self.bind_capture_return(st, scrutinee, &scr_info);
+        }
         let match_ty = scr_info.ty.clone();
         let scr_lin = scr_info.lin.clone();
         let scr_is_view = scr_info.is_view;
@@ -908,6 +926,16 @@ impl<'a> UnitCx<'_, 'a> {
             return true;
         }
 
+        if match_ty == Some(Type::Bool) && arms.len() == 2 && surviving_arms.len() == 2 {
+            if let (Some(ExprKind::Bool(first)), Some(value)) = (
+                arms[0].pattern.as_ref().map(|p| &p.kind),
+                scr_lin
+                    .as_ref()
+                    .and_then(|v| crate::numeric::fixed_int(st, v)),
+            ) {
+                surviving_arms.remove(usize::from(i128::from(*first) == value));
+            }
+        }
         if is_exhaustive && surviving_arms.len() == 1 {
             let mut arm = surviving_arms.pop().unwrap();
             let mut roots: HashSet<_> = st.var_types.keys().cloned().collect();

@@ -2854,3 +2854,82 @@ fn m2a_cleanup_checks_borrows_after_the_last_drop() {
     );
     assert_ok(&conditional.replace("ptr: raw.ptr", "ptr: mem.alloc(8)"));
 }
+
+#[test]
+fn float_if_expression_requires_ordered_arms() {
+    for ty in ["f32", "f64"] {
+        let src=format!("fn f(c:bool,a:{ty})->{ty} req 0.0<=a && a<=10.0 ens -1.0<=ret && ret<=11.0 {{let b=if c {{a+1.0}} else {{a-1.0}};ret b;}}");
+        assert_ok(&src);
+        assert_ok(&src.replace("ret b;", "assert(-1.0<=b && b<=11.0);ret b;"));
+        assert_rejects(&src.replace("11.0", "10.0"), "E_PROOF_UNKNOWN");
+        assert_rejects(&src.replace("a-1.0", "a/a"), "E_PROOF_UNKNOWN");
+    }
+}
+
+#[test]
+fn projected_array_scalar_reads_check_the_entire_path() {
+    let prelude="struct Cell { value:i64 } struct Row { extra:[i64;3], cells:[Cell;2] } struct Rows { row:Row } fn at(view rows:Rows)->view Row {ret rows.row;}";
+    assert_ok(&format!(
+        "{prelude} fn f(view rows:Rows)->i64 {{ret at(rows).extra[2];}}"
+    ));
+    assert_ok(&format!(
+        "{prelude} fn f(view rows:Rows)->i64 {{ret at(rows).cells[1].value;}}"
+    ));
+    assert_rejects(
+        &format!("{prelude} fn f(view rows:Rows)->[i64;3] {{ret at(rows).extra;}}"),
+        "E_STACK_ESCAPE",
+    );
+    assert_rejects(
+        &format!("{prelude} fn f(view rows:Rows)->i64 {{ret at(rows).extra[3];}}"),
+        "E_BOUNDS_UNPROVEN",
+    );
+    assert_rejects(
+        &format!(
+            "{prelude} fn change(inout x:i64) {{x=0;}}
+            fn f(view rows:Rows) {{change(at(rows).extra[2]);}}"
+        ),
+        "E_STACK_ESCAPE",
+    );
+}
+
+#[test]
+fn sequence_extents_prove_only_valid_positions() {
+    use crate::state::VerifyState;
+    use word_smt::{Formula, LinExpr};
+
+    let mut st = VerifyState::new();
+    let mut len = LinExpr::var("initial");
+    st.path_conds
+        .push(Formula::eq(len.clone(), LinExpr::constant(0)));
+    for n in 1..=300 {
+        let start = st.path_conds.len();
+        let id = st.fresh("xs.length");
+        let next = LinExpr::var(&id);
+        st.sequences
+            .insert(id.clone(), (format!("contents{n}"), next.clone()));
+        let increment = len.checked_add(&LinExpr::constant(1)).unwrap();
+        st.path_conds.push(Formula::eq(next.clone(), increment));
+        st.pin_sequence_extents(start);
+        len = st.sequences[&id].1.clone();
+        assert_eq!(len.as_const(), Some(n));
+        let valid = |i| {
+            Formula::And(vec![
+                Formula::ge(LinExpr::constant(i), LinExpr::constant(0)),
+                Formula::lt(LinExpr::constant(i), next.clone()),
+            ])
+        };
+        assert!(st.proved_by_join_bounds(&valid(n - 1)));
+        assert!(!st.proved_by_join_bounds(&valid(n)));
+        assert!(!st.proved_by_join_bounds(&valid(-1)));
+    }
+    let start = st.path_conds.len();
+    let n = LinExpr::var("unknown");
+    st.sequences
+        .insert("unknown".into(), ("new".into(), n.clone()));
+    st.path_conds.push(Formula::Or(vec![
+        Formula::eq(n.clone(), len),
+        Formula::eq(n.clone(), LinExpr::constant(0)),
+    ]));
+    st.pin_sequence_extents(start);
+    assert!(!st.proved_by_join_bounds(&Formula::gt(n, LinExpr::constant(0))));
+}

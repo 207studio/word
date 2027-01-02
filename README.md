@@ -102,7 +102,7 @@ The [slice-backed stack](examples/stage98_user_stack.word) connects push, peek a
 
 `wordc verify` and `wordc build` reuse successful function checks. Recursive functions share an invalidation group. If a callee changes its contract, effects, or memory behavior, the compiler rechecks the functions that depend on those facts. A successful caller check never excuses a failed callee. Single-file programs using `--std` can reuse a verified dependency summary when the dependency sources, ABI, effects, seals and target match. Summaries follow the same proof-mode rules as functions. The compiler still checks the root and linked program. Builds also reuse relocatable IR and check the assembled module before and after optimization.
 
-Verification counts work per function and per obligation, including recursive ownership analysis and proof retries. If either limit is exceeded, `E_VERIFICATION_BUDGET` identifies the function, source location and unfinished obligation. The error remains active with `--runtime-checks`. Splitting large functions or simplifying a contract can reduce the work needed for a single check.
+Verification counts work per function and per obligation, including recursive ownership analysis and proof retries. If either limit is exceeded, `E_VERIFY_BUDGET` identifies the function, source location and unfinished obligation. The error remains active with `--runtime-checks`. Splitting large functions or simplifying a contract can reduce the work needed for a single check.
 
 The default cache is `~/.cache/word/v3` on Unix and `%LOCALAPPDATA%\word\v3` on Windows. Set `WORD_CACHE_DIR` to a private directory outside a checkout to keep a separate cache. Relative paths resolve from the process working directory. By default, `run --interp` uses the same target and strict proofs as `verify`.
 
@@ -110,7 +110,7 @@ On a miss, the compiler can read matching standard library proofs from `<std_roo
 
 `--jobs=N` sets the process-wide work limit for verification and builds. It defaults to the smaller of two and the available parallelism. `WORD_MEMORY_BUDGET_MB` sets the admission budget in MiB (default 1024). The scheduler samples unfamiliar workloads one at a time and can run a large unit alone. This budget limits concurrency and does not cap the memory required by an individual compilation.
 
-With `--format=agent`, compare `cache_hits` and `fresh_queries` to see verification work. Build reports also include `lower_hits`, `lower_runs`, `opt_hits`, and `opt_runs`. Logical obligation counts and trust assumptions carry the same meaning on a hit. Run the regression matrices with a release compiler.
+With `--format=agent`, compare `cache_hits` and `fresh_queries` to see verification work. In plain `ws audit`, `cache_hits` counts reused audit coverage. Only `ws audit --verify` checks proofs. Build reports also include `lower_hits`, `lower_runs`, `opt_hits`, and `opt_runs`. Logical obligation counts and trust assumptions carry the same meaning on a hit. Run the regression matrices with a release compiler.
 
 ```sh
 python3 bench/word3_metrics.py check cache-matrix --wordc /path/to/wordc
@@ -411,7 +411,7 @@ On WASM32, direct float output imports `env.word_write(ptr: i32, len: i32) -> i3
 ### Native tests
 
 ```text
-wordc test <file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--format=agent|human]
+wordc test <file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--target=<host>] [--release] [--std=DIR] [--no-user-cache|--no-cache] [--format=agent|human]
 ```
 
 Save these functions in `checks.word`. A test is a top-level, non-generic `test_*` function with no parameters. It passes when it returns normally with unit or an `i64` of zero. Any nonzero value, including 256, or a trap fails the case.
@@ -428,7 +428,9 @@ fn test_output() eff { io } { io.println("ready"); }
 
 The filter matches a case-sensitive substring of the function name. Directories are searched recursively. In a `Word.toml` project the manifest selects source files and dependencies for the host. A file argument selects only tests declared in that file. The verifier checks each source unit and the selected calls, including their preconditions. Tests need no `main` and can call an existing one.
 
-The runner builds one temporary native executable per matching file or crate on Linux x64, Linux ARM64 or macOS ARM64. Each case runs in a separate process with a decimal `WORD_TEST_INDEX` environment variable and `os.argc() == 1`. The per-case timeout defaults to 60 seconds. A failed or timed-out case leaves later cases runnable and makes the command exit nonzero. An explicit filter must match at least one test across the selection. Agent mode reports counts, diagnostics, errors, `trust_assumptions` and each case's declaring file, name, status, duration in microseconds, stdout and stderr.
+The runner builds or reuses one native executable per matching file or crate on Linux x64, Linux ARM64 or macOS ARM64. Each case runs in a separate process with a decimal `WORD_TEST_INDEX` environment variable and `os.argc() == 1`. The per-case timeout defaults to 60 seconds. A failed or timed-out case leaves later cases runnable and makes the command exit nonzero. An explicit filter must match at least one test across the selection. Agent mode reports counts, diagnostics, errors, `trust_assumptions` and each case's declaring file, name, status, duration in microseconds, stdout and stderr.
+
+After a successful run with all proofs cached, a receipt lets the runner skip parsing and verification when the inputs and executable checksums still match. Every selected case runs again. Both `--no-user-cache` and `--no-cache` disable receipt and executable reuse. Agent output includes `binary_cache_hit` and `timings_ms` for cache access, verification (including loading), building, execution and total time.
 
 The runner retains up to 1 MiB per output stream per test and 32 MiB across the command. It continues draining both streams after those limits. Agent results mark omitted bytes with `stdout_truncated` and `stderr_truncated`. Human output names each truncated stream. Truncation alone does not change a test's exit status.
 

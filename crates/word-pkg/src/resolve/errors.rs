@@ -80,8 +80,10 @@ pub(crate) fn span_error(
 
 pub(super) fn surface_error(message: String, owner: &str, sources: &SourceMap) -> PkgError {
     let located = || {
-        let (text, file) = message.rsplit_once(" [file_id=")?;
-        let file = file.strip_suffix(']')?.parse().ok()?;
+        let (text, file) = match message.rsplit_once(" [file_id=") {
+            Some((text, file)) => (text, Some(file.strip_suffix(']')?.parse().ok()?)),
+            None => (message.as_str(), None),
+        };
         let (line, col) = extract_line_col(text)?;
         let (_, reason) = text.split_once(": ")?;
         let (code, detail) = reason.split_once(": ")?;
@@ -100,14 +102,18 @@ pub(super) fn surface_error(message: String, owner: &str, sources: &SourceMap) -
             ),
             _ => return None,
         };
-        Some(span_error(
+        let mut error = span_error(
             code,
             detail,
             owner,
-            Span::with_file(file, line, col),
+            Span::with_file(file.unwrap_or(0), line, col),
             sources,
             hint,
-        ))
+        );
+        if file.is_none() && sources.get(0).is_some_and(|(name, _)| name != owner) {
+            error.file = None;
+        }
+        Some(error)
     };
     located()
         .unwrap_or_else(|| PkgError::new(PkgErrorCode::UnresolvedSymbol, message).with_crate(owner))

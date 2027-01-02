@@ -760,6 +760,7 @@ impl Check<'_, '_> {
         };
         let mut outer = std::mem::take(&mut self.effects);
         let loan_mark = state.arguments.len();
+        let format_receiver = flow::format_receiver(args);
         let result = match (&sig, decl) {
             (Some(bound), _) => Some((&self.owner.crate_name, &bound.result.ty)),
             (_, Some(f)) if f.ret_ownership == Ownership::Copy => Some((&f.crate_name, &f.ret_ty)),
@@ -818,7 +819,7 @@ impl Check<'_, '_> {
                     state.access(root, &path[1..], true, arg.span)?;
                 }
                 if matches!(mode, Ownership::View | Ownership::Inout)
-                    && !(i == 0 && mode == Ownership::Inout && flow::format_receiver(args))
+                    && !(i == 0 && mode == Ownership::Inout && format_receiver)
                 {
                     state.arguments.push(Loan {
                         root,

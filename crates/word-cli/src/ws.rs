@@ -1300,6 +1300,7 @@ pub(crate) fn workspace_contracts(
     }
     let mut diagnostics = Vec::new();
     let tests = std::cell::OnceCell::new();
+    let helpers = std::cell::OnceCell::new();
     for ((name, key), [before, after]) in files {
         if matches!(scope, ContractScope::RemovedSources(_)) && key.is_some() && after.is_some() {
             continue;
@@ -1314,12 +1315,18 @@ pub(crate) fn workspace_contracts(
         let old = spec_lock::parse(before)
             .map_err(|e| format!("{}: {e}", baseline.graph.root_dir.join(previous).display()))?;
         let new = spec_lock::parse(after).map_err(|e| format!("{file}: {e}"))?;
-        let locked = match scope {
+        let tests = match scope {
             ContractScope::RemovedSources(locked) => locked.get(name.as_str()),
             ContractScope::Verify { .. } if options.tests => tests
                 .get_or_init(|| spec_lock::workspace_test_bodies(baseline))
                 .get(name.as_str()),
             _ => None,
+        };
+        let locked = spec_lock::WorkspaceLocks {
+            tests,
+            helpers: helpers
+                .get_or_init(|| spec_lock::workspace_trap_bodies(baseline))
+                .get(name.as_str()),
         };
         let mut issues =
             spec_lock::compare_workspace(&old, &new, &file, options, ws.crates.get(name), locked)
@@ -3547,21 +3554,21 @@ fn cmd_ws_audit(args: &[String]) {
     let mut unverified = Vec::new();
     let mut warnings = String::new();
     let verified = receipt.as_ref().and_then(|r| r.verified(&ws));
-    let covered = verified
+    let mut covered_names: BTreeSet<String> = verified
         .as_ref()
         .map(|(summary, _)| {
             summary
                 .results
                 .iter()
-                .map(|r| r.crate_name.as_str())
-                .collect::<BTreeSet<_>>()
+                .map(|r| r.crate_name.clone())
+                .collect()
         })
         .unwrap_or_default();
     if verify {
         let selected = select_crates_for_verify(&ws, None, target).unwrap_or_else(|e| fail(e));
         if let Some((_, result)) = verified.as_ref().filter(|(_, result)| {
             result.human_warnings.is_empty()
-                && selected.iter().all(|name| covered.contains(name.as_str()))
+                && selected.iter().all(|name| covered_names.contains(name))
         }) {
             unverified = result.unverified.clone();
             trust = trust.with_unverified(&unverified);
@@ -3604,6 +3611,11 @@ fn cmd_ws_audit(args: &[String]) {
                 }
                 process::exit(summary.failure_exit_code());
             }
+            for result in &summary.results {
+                if result.cache_hits > 0 && result.cache_hits == result.functions_verified {
+                    covered_names.insert(result.crate_name.clone());
+                }
+            }
         }
         if !agent_fmt {
             warnings = trust.human_warnings();
@@ -3613,6 +3625,7 @@ fn cmd_ws_audit(args: &[String]) {
     }
     let budgets = collect_all_budgets(&ws);
     let cache = ProofLayers::new(&ws, cache_mode, std_used.as_deref());
+    let covered: BTreeSet<&str> = covered_names.iter().map(String::as_str).collect();
     let (report, functions, cache_hits) = match audit::report(&ws, &budgets, &cache, &covered) {
         Ok(report) => report,
         Err(e) => {

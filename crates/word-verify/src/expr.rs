@@ -1,6 +1,5 @@
 use crate::confirm::Term;
 use crate::construct::VariantExpr;
-use crate::float_order::FloatValue;
 use crate::smt_bridge::Obligation;
 use crate::state::{single_var, ConstVal, ExprInfo, ResourceStatus, VerifyState};
 use crate::summary::{field_path, field_root};
@@ -91,6 +90,9 @@ impl<'a> UnitCx<'_, 'a> {
             }
         }
         if let ExprKind::Var(name) = &expr.kind {
+            if let Some(value) = &info.float_value {
+                self.assume_joined_float(st, value);
+            }
             info.elements = st.array_elements(name);
         }
         // Every `bool` value is a named 0/1 variable, so contracts can tell it from an integer.
@@ -177,7 +179,10 @@ impl<'a> UnitCx<'_, 'a> {
             ExprKind::UnOp(UnOp::Neg, inner) => {
                 let info = self.with_child(0, |cx| cx.verify_expr_info(f, inner, st));
                 if info.ty.as_ref().is_some_and(Type::is_float) {
-                    let float_value = info.float_value.as_ref().and_then(FloatValue::negated);
+                    let float_value = info
+                        .float_value
+                        .as_ref()
+                        .and_then(|v| self.float_negation(st, v));
                     return ExprInfo {
                         lin: None,
                         float_value,

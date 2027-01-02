@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use word_ast::ast::{BinOp, Expr, ExprKind, FnDecl, Program, Stmt, StmtKind, Type};
 use word_ast::SourceMap;
 use word_codegen::{aarch64, macho64, x64::CodegenX64};
-use word_hash::DomainHasher;
+use word_hash::{
+    record::{self, TEST_RECEIPT},
+    sha256_hex, DomainHasher,
+};
 use word_ir::{Inst, IntrinsicKind, IrModule, IrParam, IrType, StrId, ValueId};
 use word_ir_lower::LowerOptions;
 use word_parse::{lexer, parser::Parser};
@@ -51,7 +54,12 @@ pub(super) struct Inputs<'a> {
 const BIN_CACHE: &str = "WORD_TEST_BIN_1";
 
 impl Inputs<'_> {
-    fn hash(&self, hash: &mut DomainHasher, flags: &LinkFlags) -> Option<()> {
+    fn hash(
+        &self,
+        hash: &mut DomainHasher,
+        flags: &LinkFlags,
+        mut receipt: Option<&mut Receipt>,
+    ) -> Option<()> {
         let mut id = 0;
         while let Some((owner, path)) = self.sources.get(id) {
             hash.write_tag("source");
@@ -96,18 +104,52 @@ impl Inputs<'_> {
         for lib in &flags.libs {
             hash.write_tag("library");
             hash.write_str(lib);
+            let mut found = false;
             for dir in &search {
                 for ext in ["a", "dylib", "tbd", "so"] {
-                    let file = dir.join(format!("lib{lib}.{ext}"));
-                    if file.try_exists().ok()? {
+                    let file = std::path::absolute(dir)
+                        .ok()?
+                        .join(format!("lib{lib}.{ext}"));
+                    let digest = fingerprint(&file)?;
+                    if digest != "-" {
+                        if digest.len() != 64 {
+                            return None;
+                        }
+                        found = true;
                         hash.write_str(file.to_str()?);
-                        hash.write_bytes(&fs::read(file).ok()?);
+                        hash.write_str(&digest);
+                    }
+                    if let Some(receipt) = receipt.as_deref_mut() {
+                        if receipt
+                            .files
+                            .get(&file)
+                            .is_some_and(|previous| previous != &digest)
+                        {
+                            return None;
+                        }
+                        receipt.files.insert(file, digest);
                     }
                 }
+            }
+            if !found {
+                return None;
             }
         }
         Some(())
     }
+}
+
+fn cache_root() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("WORD_CACHE_DIR") {
+        let path = std::path::absolute(path).ok()?;
+        if path
+            .ancestors()
+            .any(|p| p.is_symlink() && !matches!(p.to_str(), Some("/tmp" | "/var")))
+        {
+            return None;
+        }
+    }
+    crate::single::cache_root(true)
 }
 
 struct BinaryCache {
@@ -122,16 +164,10 @@ impl BinaryCache {
     }
 
     fn open(key: String) -> Option<Self> {
-        if let Some(path) = std::env::var_os("WORD_CACHE_DIR") {
-            let path = std::path::absolute(path).ok()?;
-            if path
-                .ancestors()
-                .any(|p| p.is_symlink() && !matches!(p.to_str(), Some("/tmp" | "/var")))
-            {
-                return None;
-            }
+        if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
-        let root = crate::single::cache_root(true)?;
+        let root = cache_root()?;
         let dir = root.join(BIN_CACHE);
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => (),
@@ -141,7 +177,7 @@ impl BinaryCache {
         let meta = dir.symlink_metadata().ok()?;
         if !meta.is_dir()
             || meta.uid() != root.symlink_metadata().ok()?.uid()
-            || meta.mode() & 0o022 != 0
+            || meta.mode() & 0o7777 != 0o700
         {
             return None;
         }
@@ -159,7 +195,7 @@ impl BinaryCache {
         })
     }
 
-    fn hit(&self) -> Option<PathBuf> {
+    fn hit(&self) -> Option<(PathBuf, String)> {
         let exe = self.stage.path.join("cached");
         let checksum = self.stage.path.join("checksum");
         fs::hard_link(&self.path, &exe).ok()?;
@@ -172,27 +208,30 @@ impl BinaryCache {
             || meta.mode() & 0o7777 != 0o755
             || !check.is_file()
             || check.uid() != uid
-            || check.mode() & 0o022 != 0
+            || check.mode() & 0o7777 != 0o600
             || check.len() != 64
         {
             return None;
         }
         let bytes = fs::read(&exe).ok()?;
-        (fs::read_to_string(checksum).ok()? == self.digest(&bytes)).then_some(exe)
+        let digest = self.digest(&bytes);
+        (fs::read_to_string(checksum).ok()? == digest).then_some((exe, digest))
     }
 
-    fn store(&self, exe: &Path) -> io::Result<()> {
+    fn store(&self, exe: &Path) -> io::Result<String> {
         if self.path.is_symlink() || self.checksum.is_symlink() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let checksum = self.stage.path.join("new.sha256");
         let binary = self.stage.path.join("new");
-        fs::write(&checksum, self.digest(&fs::read(exe)?))?;
+        let digest = self.digest(&fs::read(exe)?);
+        fs::write(&checksum, &digest)?;
         fs::set_permissions(&checksum, fs::Permissions::from_mode(0o600))?;
         fs::set_permissions(exe, fs::Permissions::from_mode(0o755))?;
         fs::hard_link(exe, &binary)?;
         fs::rename(binary, &self.path)?;
-        fs::rename(checksum, &self.checksum)
+        fs::rename(checksum, &self.checksum)?;
+        Ok(digest)
     }
 }
 
@@ -313,6 +352,7 @@ impl Suite {
         options: &Options<'_>,
         inputs: &Inputs<'_>,
         flags: &LinkFlags,
+        receipt: Option<&mut Receipt>,
     ) -> Option<BinaryCache> {
         if options.cache_mode != crate::single::CacheMode::All {
             return None;
@@ -346,7 +386,7 @@ impl Suite {
             hash.write_str(&case.source);
             hash.write_str(&case.name);
         }
-        inputs.hash(&mut hash, flags)?;
+        inputs.hash(&mut hash, flags, receipt)?;
         BinaryCache::open(hash.finish_hex())
     }
 
@@ -357,12 +397,13 @@ impl Suite {
         report: &mut Report,
         inputs: Inputs<'_>,
     ) -> Result<(), String> {
+        let start = Instant::now();
         let flags = inputs
             .workspace
             .map_or_else(LinkFlags::default, |(ws, name, _)| {
                 LinkFlags::default().for_binary(ws, name)
             });
-        let cache = self.cache(unit, options, &inputs, &flags);
+        let cache = self.cache(unit, options, &inputs, &flags, report.receipt.as_mut());
         let fallback;
         let temp = if let Some(cache) = &cache {
             &cache.stage
@@ -372,34 +413,51 @@ impl Suite {
         };
         let hit = cache
             .as_ref()
-            .filter(|_| inputs.warm)
+            .filter(|_| inputs.warm && !report.stale_receipt)
             .and_then(BinaryCache::hit);
-        let exe = if let Some(exe) = hit {
-            exe
+        report.times.cache += start.elapsed();
+        let (exe, digest) = if let Some((exe, digest)) = hit {
+            (exe, Some(digest))
         } else {
-            let module = unit.to_ir(
-                LowerOptions {
-                    keep_pub_exports: true,
-                },
-                options.opt,
-            )?;
-            let exe = build_suite(module, unit.target(), temp, &flags)?;
-            if let Some(cache) = &cache {
-                let _ = cache.store(&exe);
-            }
-            exe
+            report.binary_miss = true;
+            let start = Instant::now();
+            let built = unit
+                .to_ir(
+                    LowerOptions {
+                        keep_pub_exports: true,
+                    },
+                    options.opt,
+                )
+                .and_then(|module| build_suite(module, unit.target(), temp, &flags));
+            report.times.build += start.elapsed();
+            let exe = built?;
+            let start = Instant::now();
+            let digest = cache.as_ref().and_then(|cache| cache.store(&exe).ok());
+            report.times.cache += start.elapsed();
+            (exe, digest)
         };
-        for (index, case) in self.cases.into_iter().enumerate() {
-            report.tests.push(run_case(
-                &exe,
-                case,
-                index + 1,
-                options.timeout,
-                &mut report.captured_bytes,
-            ));
+        if let Some(receipt) = &mut report.receipt {
+            if receipt.suite(cache.as_ref(), digest, &self.cases).is_none() {
+                report.receipt = None;
+            }
         }
+        execute(&exe, self.cases, options, report);
         Ok(())
     }
+}
+
+fn execute(exe: &Path, cases: Vec<Case>, options: &Options<'_>, report: &mut Report) {
+    let start = Instant::now();
+    for (index, case) in cases.into_iter().enumerate() {
+        report.tests.push(run_case(
+            exe,
+            case,
+            index + 1,
+            options.timeout,
+            &mut report.captured_bytes,
+        ));
+    }
+    report.times.exec += start.elapsed();
 }
 
 fn branch(selector: i64, test: &FnDecl) -> Stmt {
@@ -637,4 +695,330 @@ fn run_case(
     };
     outcome.duration_us = start.elapsed().as_micros();
     outcome
+}
+
+pub(super) struct Receipt {
+    root: PathBuf,
+    key: String,
+    files: BTreeMap<PathBuf, String>,
+    suites: Vec<String>,
+}
+
+fn fingerprint(path: &Path) -> Option<String> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some("-".into()),
+        _ => return None,
+    };
+    if path.canonicalize().ok()? != path {
+        return None;
+    }
+    if meta.is_file() {
+        return Some(sha256_hex(&fs::read(path).ok()?));
+    }
+    if !meta.is_dir() {
+        return None;
+    }
+    let mut entries = BTreeSet::new();
+    for item in fs::read_dir(path).ok()? {
+        let item = item.ok()?;
+        let kind = item.file_type().ok()?;
+        entries.insert((item.file_name(), kind.is_dir(), kind.is_file()));
+    }
+    let mut hash = DomainHasher::new("WORD_TEST_DIRECTORY_1");
+    for (name, dir, file) in entries {
+        hash.write_bytes(name.as_encoded_bytes());
+        hash.write_bool(dir);
+        hash.write_bool(file);
+    }
+    Some(format!("d{}", hash.finish_hex()))
+}
+
+impl Receipt {
+    pub fn open(path: &Path, project: Option<&Path>, options: &Options<'_>) -> Option<Self> {
+        if options.cache_mode != crate::single::CacheMode::All {
+            return None;
+        }
+        let root = cache_root()?;
+        let mut hash = DomainHasher::new(TEST_RECEIPT);
+        hash.write_str(record::build_id());
+        hash.write_str(env!("CARGO_PKG_VERSION"));
+        hash.write_str(path.to_str()?);
+        hash.write_str(project.unwrap_or(Path::new("")).to_str()?);
+        hash.write_str(std::env::current_dir().ok()?.to_str()?);
+        hash.write_str(options.target);
+        hash.write_bool(options.opt == word_ir_lower::OptLevel::Release);
+        hash.write_bool(options.proof.runtime_checks);
+        hash.write_str(options.proof.solver_identity()?);
+        hash.write_bool(options.filter.is_some());
+        hash.write_str(options.filter.unwrap_or_default());
+        hash.write_str(options.std.unwrap_or(Path::new("")).to_str()?);
+        for var in [
+            "WORD_STD",
+            "WORD_PAL",
+            "WORD_UI",
+            "LIBRARY_PATH",
+            "SDKROOT",
+            "MACOSX_DEPLOYMENT_TARGET",
+            "DEVELOPER_DIR",
+        ] {
+            hash.write_bytes(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+        }
+        let mut receipt = Self {
+            root,
+            key: String::new(),
+            files: BTreeMap::new(),
+            suites: Vec::new(),
+        };
+        receipt.scope(
+            project.unwrap_or(path),
+            project.is_some(),
+            options,
+            &mut hash,
+        )?;
+        receipt.key = hash.finish_hex();
+        Some(receipt)
+    }
+
+    fn scope(
+        &mut self,
+        path: &Path,
+        project: bool,
+        options: &Options<'_>,
+        hash: &mut DomainHasher,
+    ) -> Option<()> {
+        let start = if path.is_dir() { path } else { path.parent()? };
+        let std = crate::load::std_root(start, options.std).ok()?;
+        hash.write_str(std.as_deref().unwrap_or(Path::new("")).to_str()?);
+        if let Some(root) = &std {
+            self.tree(root, true)?;
+        }
+        if project {
+            let graph = crate::load::workspace_graph(path, options.target, std.as_deref()).ok()?;
+            self.tree(path, false)?;
+            for name in &graph.topo_order {
+                let spec = &graph.crates[name];
+                hash.write_str(spec.root_dir.to_str()?);
+                crate::single::dependencies::hash_spec(hash, &graph, name);
+                self.tree(&spec.root_dir, false)?;
+                self.track(&spec.manifest_path)?;
+            }
+            for file in word_pkg::resolve::selected_sources(&graph).ok()? {
+                self.track(&file)?;
+            }
+        } else if path.is_dir() {
+            self.track(path)?;
+            for entry in super::directory_entries(path).ok()? {
+                if entry == self.root {
+                    Self::cache_sources(&entry)?;
+                } else {
+                    self.scope(
+                        &entry,
+                        entry.is_dir() && entry.join("Word.toml").is_file(),
+                        options,
+                        hash,
+                    )?;
+                }
+            }
+        } else {
+            self.track(path)?;
+        }
+        Some(())
+    }
+
+    fn cache_sources(dir: &Path) -> Option<()> {
+        if dir.join("Word.toml").symlink_metadata().is_ok() {
+            return None;
+        }
+        for entry in super::directory_entries(dir).ok()? {
+            if !entry.is_dir() {
+                return None;
+            }
+            Self::cache_sources(&entry)?;
+        }
+        Some(())
+    }
+
+    fn track(&mut self, path: &Path) -> Option<()> {
+        if !self.files.contains_key(path) {
+            self.files.insert(path.to_owned(), fingerprint(path)?);
+        }
+        Some(())
+    }
+
+    fn tree(&mut self, dir: &Path, std: bool) -> Option<()> {
+        if self.files.contains_key(dir) || dir == self.root {
+            return Some(());
+        }
+        self.track(dir)?;
+        for item in fs::read_dir(dir).ok()? {
+            let item = item.ok()?;
+            let path = item.path();
+            let kind = item.file_type().ok()?;
+            if kind.is_symlink() {
+                return None;
+            }
+            if kind.is_dir() {
+                if !matches!(item.file_name().to_str(), Some(".git" | "target")) {
+                    self.tree(&path, std)?;
+                }
+            } else if std
+                || path.ends_with("Word.toml")
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext == "word" || ext == "v3")
+            {
+                self.track(&path)?;
+            }
+        }
+        Some(())
+    }
+
+    pub fn observe(&mut self, sources: &SourceMap, plain: bool) -> Option<()> {
+        let mut id = 0;
+        while let Some((_, path)) = sources.get(id) {
+            let path = Path::new(path);
+            let text = sources.snapshot(id)?.text();
+            self.track(path)?;
+            if self.files[path] != sha256_hex(text.as_bytes()) {
+                return None;
+            }
+            if plain && text.contains("import") {
+                for pair in lexer::tokenize(text).ok()?.windows(2) {
+                    if let (lexer::TokenKind::Import, lexer::TokenKind::Str(rel)) =
+                        (&pair[0].kind, &pair[1].kind)
+                    {
+                        self.track(&path.parent()?.join(rel))?;
+                    }
+                }
+            }
+            id += 1;
+        }
+        Some(())
+    }
+
+    fn suite(
+        &mut self,
+        cache: Option<&BinaryCache>,
+        digest: Option<String>,
+        cases: &[Case],
+    ) -> Option<()> {
+        self.suites.extend([
+            cache?.path.file_name()?.to_str()?.into(),
+            digest?,
+            cases.len().to_string(),
+        ]);
+        for case in cases {
+            self.suites.extend([case.source.clone(), case.name.clone()]);
+        }
+        Some(())
+    }
+
+    pub fn save(self, report: &Report) -> Option<()> {
+        if report.tests.is_empty()
+            || !report.errors.is_empty()
+            || !report.diagnostics.is_empty()
+            || report.tests.iter().any(|case| case.error.is_some())
+            || report.proofs.hits != report.proofs.functions
+        {
+            return None;
+        }
+        let mut fields = vec![
+            crate::trust::seed_notice().to_owned(),
+            report.trust.report_fields(&report.unverified),
+            report.trust.proven(),
+        ];
+        for (path, digest) in self.files {
+            if fingerprint(&path)? != digest {
+                return None;
+            }
+            fields.extend([path.to_str()?.to_owned(), digest]);
+        }
+        fields.push(String::new());
+        fields.extend(self.suites);
+        if fields.iter().any(|s| s.contains('\0')) {
+            return None;
+        }
+        record::write(
+            &self.root,
+            TEST_RECEIPT,
+            &self.key,
+            b"test-v1",
+            [
+                report.proofs.functions,
+                report.proofs.hits,
+                report.runtime_checks,
+            ],
+            fields.join("\0").as_bytes(),
+        )
+        .ok()
+    }
+
+    pub fn replay(&self, options: &Options<'_>, report: &mut Report) -> Option<()> {
+        let path = self
+            .root
+            .join(TEST_RECEIPT)
+            .join(format!("{}.v1", self.key));
+        report.stale_receipt = path.symlink_metadata().is_ok();
+        let record = record::read(&self.root, TEST_RECEIPT, &self.key, b"test-v1")?;
+        let [functions, hits, runtime_checks] = record.counts;
+        if hits != functions {
+            return None;
+        }
+        let mut fields = std::str::from_utf8(&record.payload).ok()?.split('\0');
+        let notice = fields.next()?;
+        let trust = fields.next()?;
+        let proven = fields.next()?;
+        let mut matched = 0;
+        loop {
+            let path = fields.next()?;
+            if path.is_empty() {
+                break;
+            }
+            let path = Path::new(path);
+            let expected = fields.next()?;
+            if let Some(digest) = self.files.get(path) {
+                matched += 1;
+                if digest != expected {
+                    return None;
+                }
+            } else if fingerprint(path)? != expected {
+                return None;
+            }
+        }
+        if matched != self.files.len() {
+            return None;
+        }
+        let mut suites = Vec::new();
+        while let Some(key) = fields.next() {
+            let cache = BinaryCache::open(key.into())?;
+            let (exe, digest) = cache.hit()?;
+            if digest != fields.next()? {
+                return None;
+            }
+            let count = fields.next()?.parse::<usize>().ok()?;
+            if count == 0 {
+                return None;
+            }
+            let mut cases = Vec::new();
+            for _ in 0..count {
+                cases.push(Case {
+                    source: fields.next()?.into(),
+                    name: fields.next()?.into(),
+                });
+            }
+            suites.push((cache, exe, cases));
+        }
+        if suites.is_empty() {
+            return None;
+        }
+        crate::trust::replay_seed(notice);
+        report.replayed = Some((trust.into(), proven.into()));
+        report.runtime_checks = runtime_checks;
+        report.proofs.record(functions, hits, 0);
+        for (_cache, exe, cases) in suites {
+            execute(&exe, cases, options, report);
+        }
+        Some(())
+    }
 }

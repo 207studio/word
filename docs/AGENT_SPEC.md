@@ -25,7 +25,7 @@ Save the baseline. Keep the target and imports fixed. A `--target` that differs 
 - `--interp` returns the low byte of the scalar result (unit gives 0). `--leak-check` reports leaks with 97. It provides console I/O, environment, cwd and a synthetic argv[0]. Use native runs for files, sockets and args.
 
 With `--spec-lock`, `--allow-safe-effects` permits only `mem` and `io` additions in `verify` and `fix`.
-Use `--lock-tests` with `verify --spec-lock`, `ws verify --spec-lock`, `parallel-merge` or `ws parallel-merge` to protect baseline `fn test_*` bodies and all transitively reached helpers, `impl` methods and `drop` bodies against edits or removal. `--spec-lock` requires equivalent struct `inv` predicates.
+Use `--lock-tests` with `verify --spec-lock`, `ws verify --spec-lock`, `parallel-merge` or `ws parallel-merge` to protect baseline `fn test_*` bodies against edits or removal. Reached pure helpers with deterministic `ens ret == ...` remain refactorable. All other reached functions, including `pub fn` helpers, `impl` methods and `drop` bodies, are locked. `--spec-lock` requires equivalent struct `inv` predicates.
 `--lock-asserts` rejects fewer, deleted or weakened baseline assertions in locked functions. Both report `E_SPEC_WEAKENED`.
 Empty `.word` files emit `W_EMPTY_INPUT`. `--deny-warnings` rejects it along with `W_STACK_BOUND` and `W_EXTERN_ENS_UNKNOWN`.
 Preserve contract imports and guards on direct and transitive `rt.trap()` calls. You can revise loop invariants.
@@ -45,19 +45,19 @@ Preserve contract imports and guards on direct and transitive `rt.trap()` calls.
 
 ## 2. Core syntax and types
 
-- `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit.
+- `fn id(x: i64) -> i64 { ret x; }` returns a scalar. Omit the result for unit. Bare `{ ... }` blocks outside control flow are invalid.
 - `pub fn` signatures cannot refer to private structs or enums (`E_PRIVATE_IN_PUBLIC`).
 - `let n = 0;` infers the type. `let n: i64 = 0;` fixes it. Reassign with `n = 1;`. `consume` is reserved and cannot name a variable or function.
 - Scalars include `i64`, `u64`, `bool` and `f64`. For `x as u8`, prove `0 <= x <= 255` or expect `E_CAST_RANGE`. Integer narrowing never truncates. Float intervals use exact IEEE-754 bounds at the operand precision. Float-to-int casts require finite, in-range values and propagate `[lo.trunc(), hi.trunc()]` for guarded inputs in `[lo, hi]`.
 - `slice.from_array(arr, off, len)` takes (offset, length). `slice.sub(s, lo, hi)` takes half-open indices `[lo, hi)` with `0 <= lo <= hi <= s.len`.
 - `"abc"` supplies a `Slice<u8>`. Fixed arrays use `[T; N]`, e.g. `let xs: [i64; 3] = [0; 3];`.
-- Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Nonlinear struct invariants can use `inv data.len == rows * cols`. Nonlinear loop invariants remain available after normal `for` exit. Enum constructors use `Reading::Value(7)`.
+- Struct fields take no `pub` keyword. Construct named fields with `Ticket { id: 9 }`. Read `t.id`. Use bare field names in invariants, e.g. `struct Span { lo: i64, hi: i64 } inv lo <= hi`. Nonlinear struct invariants can use `inv data.len == rows * cols`. Nonlinear loop invariants remain available after normal `for` exit. Enum constructors use `Reading::Value(7)`.
 - `match` tries arms in order. Cover guard failure with `_`. An in-scope local matches by value equality. Use `.Ok(56)` for a literal payload and `.Err(.BadChar(i))` to bind a nested payload in `match`.
 - Use `if let .Some(x) = opt { ... }` for one pattern and `let (a, b) = (1, 2);` to unpack a tuple. Tuples and multi-payload enum variants check each element against its declared type in order.
 - Type local closure parameters explicitly, e.g. `let f = |x: i64| x +% 1;`. Closure parameter ranges require literal bounds like `|x: i64{0..=100}|`. Runtime bounds like `0..n` are invalid here.
   `F: Fn(i64{0..=100}) -> i64{0..=1005}` bounds callback inputs and results. Put `eff` on the bound or function.
 - `for i in 0..n` excludes n. `for x in vec` borrows elements and `for (k, v) in map` borrows pairs.
-- Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
+- Bitwise `&` binds more loosely than `==`. Write `(x & m) == 0`. Wrapping operators are `+%`, `-%`, `*%`. Their assignment forms are `+%=`, `-%=`, `*%=`.
 - With `use std_core::*;`, `let x = r?;` unwraps `Ok` or returns `Err` with a compatible error type. For `Option`, it unwraps `Some` or returns `None`. Propagation stops at the nearest function or closure.
 - With `use std_collections::*;` and `eff { mem }`, `f"rows={rows}"` builds a String. Double braces `{{` and `}}` emit literal braces. Core examples below need no std imports.
 

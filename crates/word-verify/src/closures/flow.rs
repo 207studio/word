@@ -32,6 +32,14 @@ pub(super) struct Flow {
     conflicting_read: Option<usize>,
 }
 
+fn alias_error(span: Span, name: &str, closure: &str) -> String {
+    let mut message = format!("E_CLOSURE_ALIAS: `{name}` aliases an active borrow");
+    if !closure.is_empty() {
+        message.push_str(&format!(" by closure `{closure}`"));
+    }
+    error(span, &message)
+}
+
 impl Flow {
     pub(super) fn find(&self, name: &str) -> Option<usize> {
         self.locals.iter().rposition(|l| l.name == name)
@@ -128,10 +136,7 @@ impl Flow {
         if arguments.iter().any(|loan| {
             loan.root == root && (write || loan.exclusive) && overlaps(&loan.fields, fields)
         }) {
-            return Err(error(
-                span,
-                "E_CLOSURE_ALIAS: argument aliases an active borrow",
-            ));
+            return Err(alias_error(span, &local.name, ""));
         }
         for (i, slot) in self.locals.iter().enumerate() {
             let Some(cb) = &slot.callback else { continue };
@@ -140,7 +145,7 @@ impl Flow {
             }
             cb.env
                 .access(root, fields, write)
-                .map_err(|msg| error(span, msg))?;
+                .map_err(|_| alias_error(span, &local.name, &slot.name))?;
         }
         Ok(())
     }
@@ -221,13 +226,19 @@ pub(super) fn format_receiver(args: &[Expr]) -> bool {
     let ExprKind::Var(name) = &receiver.kind else {
         return false;
     };
-    let ExprKind::MatchExpr { arms, .. } = &value.kind else {
+    let ExprKind::MatchExpr { scrutinee, arms } = &value.kind else {
         return false;
     };
-    name.starts_with("__format_")
-        && matches!(arms.as_slice(), [arm] if arm.pattern.is_none()
+    if !name.starts_with("__format_") {
+        return false;
+    }
+    match &scrutinee.kind {
+        ExprKind::Bool(true) => matches!(arms.as_slice(), [arm] if arm.pattern.is_none()
             && matches!(arm.body.first().map(|s| &s.kind),
-                Some(StmtKind::Let { name, .. }) if name == "$output_subject"))
+                Some(StmtKind::Let { name, .. }) if name == "$output_subject")),
+        ExprKind::Var(subject) => subject.starts_with("$output_value_"),
+        _ => false,
+    }
 }
 
 fn visit_uses<'a>(stmts: &'a [Stmt], expr: Option<&'a Expr>, mut use_name: impl FnMut(&'a str)) {
@@ -295,7 +306,7 @@ impl<'a> Liveness<'a> {
         let name = &state.locals[root].name;
         for local in &state.locals[self.mark..] {
             let Some(cb) = &local.callback else { continue };
-            let Err(msg) = cb.env.access(root, &[], false) else {
+            let Err(_) = cb.env.access(root, &[], false) else {
                 continue;
             };
             let &(end, _) = self.last.get(local.name.as_str())?;
@@ -307,7 +318,7 @@ impl<'a> Liveness<'a> {
                         break
                     }
                     StmtKind::Assign { name: target, .. } if target == name => {
-                        return Some(error(stmt.span, msg))
+                        return Some(alias_error(stmt.span, name, &local.name))
                     }
                     StmtKind::Return(_) | StmtKind::Continue | StmtKind::Break => break,
                     _ => {}

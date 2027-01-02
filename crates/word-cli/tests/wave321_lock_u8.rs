@@ -113,7 +113,7 @@ fn test_helpers_are_locked_transitively_even_when_shared() {
     let base = "fn expect_eq(a: i64, b: i64) -> i64 { if a != b { ret 1; } ret 0; }
         fn check(a: i64) -> i64 { ret expect_eq(a, 3); }
         fn parse(a: i64) -> i64 ens ret == 3 { ret 3; }
-        pub fn value() -> i64 { ret 1; }
+        pub fn value() -> i64 ens ret == 1 { ret 1; }
         fn test_parse() -> i64 { ret check(parse(value())); }
         fn main() -> i64 { ret expect_eq(3, 3); }";
     let dir = fixtures(base, &base.replace("if a != b { ret 1; } ", ""));
@@ -127,7 +127,7 @@ fn test_helpers_are_locked_transitively_even_when_shared() {
     }
     let allowed = base
         .replace("ret 3;", "ret 1 + 2;")
-        .replace("value() -> i64 { ret 1;", "value() -> i64 { ret 2;")
+        .replace("ret == 1 { ret 1;", "ret == 1 { ret 2 - 1;")
         .replace("a != b", "a!=b");
     let dir = fixtures(base, &allowed);
     for args in [SINGLE, WORKSPACE] {

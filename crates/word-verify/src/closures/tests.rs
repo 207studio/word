@@ -796,3 +796,108 @@ fn indexed_capture_preserves_other_cells() {
     check_capture(&src.replace("ret==9", "ret==2"), Some("E_POSTCOND_FAIL"));
     check_capture(&src.replace("a[0]==1", "a[0]==9"), Some("E_ASSERT_FAIL"));
 }
+
+#[test]
+fn multiple_capture_updates_and_order() {
+    let src = "fn main()->i64 {let a=[1,2];let n=0;let f=|x:i64| {a[0] +%= x;n +%= 1;ret true;};
+        let p=f(3);assert(p);assert(a[0]==4);assert(n==1);ret 0;}";
+    check_capture(src, None);
+    check_capture(&src.replace("n==1", "n==0"), Some("E_ASSERT_FAIL"));
+    check_capture(&src.replace("a[0]==4", "a[0]==1"), Some("E_ASSERT_FAIL"));
+    check_capture("fn main()->i64 {let a=[1,2];let n=0;let f=|x:i64| {n +%= x;a[0] +%= n;n +%= 1;a[1]=n;ret n;};
+        let p=f(3);assert(p==4);assert(a[0]==4);assert(a[1]==4);assert(n==4);ret 0;}",None);
+}
+
+#[test]
+fn chained_capture_updates() {
+    let src =
+        "fn test(c:bool) {let a=[0,2];let f=|x:i64| {a[0] +%= x;ret true;};CALL assert(a[0]==7);}";
+    for call in [
+        "let p=f(3) && f(4);assert(p);",
+        "true && f(3); false || f(4);",
+        "false && f(8);true || f(9);f(7);",
+    ] {
+        check_capture(&src.replace("CALL", call), None);
+    }
+    for n in [0, 7] {
+        check_capture(
+            &src.replace("CALL", "let p=c && f(7);")
+                .replace("==7", &format!("=={n}")),
+            Some("E_ASSERT_FAIL"),
+        );
+    }
+    check_capture(
+        &src.replace("CALL", "let p=false && f(7);")
+            .replace("==7", "==0"),
+        None,
+    );
+}
+
+#[test]
+fn capture_updates_in_arguments() {
+    check_capture(
+        "fn both(c:bool,d:bool)->bool ens ret==d {ret d;}
+        fn test(c:bool) {let a=[0,2];let f=|x:i64| {a[0] +%= x;ret true;};
+        let r=both(c,f(3));assert(r);assert(a[0]==3);}",
+        None,
+    );
+}
+
+#[test]
+fn scalar_inout_writeback() {
+    let src = "fn test(c:bool) {let x=1;let inout z=x;z=3;assert(x==3);}";
+    check_capture(src, None);
+    check_capture(&src.replace("z=3;", "if c {z=3;}"), Some("E_ASSERT_FAIL"));
+    check_capture(&src.replace("x==3", "x==1"), Some("E_ASSERT_FAIL"));
+}
+
+#[test]
+fn alias_diagnostics_name_the_borrowed_local_and_callback() {
+    let err = check_closures(&parse(
+        "fn test(n:i64) {let bump=|x:i64| {n=x;};n=1;bump(2);}",
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("E_CLOSURE_ALIAS: `n` aliases an active borrow by closure `bump`"),
+        "{err}"
+    );
+    let err = check_closures(&parse(
+        "fn copy(inout a:i64,view b:i64) {a=b;} fn test(n:i64) {let f=|| true;copy(n,n);}",
+    ))
+    .unwrap_err();
+    assert!(
+        err.contains("E_CLOSURE_ALIAS: `n` aliases an active borrow"),
+        "{err}"
+    );
+}
+
+#[test]
+fn four_captures_and_target_return_in_argument() {
+    check_capture(
+        "fn keep(v:i64)->i64 ens ret==v {ret v;}
+    fn test() {let a=[0,1];let n=2;let b=[3,4];let m=0;
+        let f=|x:i64| {a[1] +%= x;n +%= x;b[0] -%= n;m=n;ret m;};
+        let r=keep(f(3));assert(r==5);assert(a[1]==4);assert(n==5);assert(b[0]==-2);assert(m==5);}",
+        None,
+    );
+    check_capture(
+        "fn test() {let a=[1,2];let n=0;let f=|| {a[0] +%= 3;n +%= 1;ret n;};
+        let r=f();assert(r==1);assert(a[0]==4);assert(n==1);}",
+        None,
+    );
+}
+
+#[test]
+fn scalar_writeback_does_not_preserve_stale_facts() {
+    let src="fn change(inout v:i64) {v=8;} fn test(c:bool) {let x=1;let inout z=x;z=3;NEXT assert(x==3);}";
+    for next in [
+        "change(z);",
+        "if c {change(z);}",
+        "let inout y=z;y=8;",
+        "if c {z=8;}",
+    ] {
+        check_capture(&src.replace("NEXT", next), Some("E_ASSERT_FAIL"));
+    }
+    check_capture(&src.replace("NEXT", "z=4;z=3;"), None);
+    check_capture(&src.replace("NEXT", "x=4;").replace("x==3", "x==4"), None);
+}

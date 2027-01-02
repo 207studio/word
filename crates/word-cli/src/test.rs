@@ -22,7 +22,7 @@ pub(crate) use harness::DISPATCH;
 use harness::{Inputs, Suite};
 
 pub const USAGE: &str =
-    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--release] [--std=DIR] [--no-user-cache|--no-cache] [--solver=z3] [--runtime-checks] [--format=agent|human]";
+    "<file.word|dir> [--filter=<substr>] [--timeout=<secs>] [--target=<host>] [--release] [--std=DIR] [--no-user-cache|--no-cache] [--solver=z3] [--runtime-checks] [--format=agent|human]";
 
 struct Options<'a> {
     cache_mode: single::CacheMode,
@@ -81,6 +81,7 @@ pub(crate) fn verify_roots(
 }
 
 pub fn command(args: &[String]) {
+    let start = Instant::now();
     let agent = wants_agent_format(args, false);
     let usage = |message: &str| -> ! {
         emit_error(
@@ -97,6 +98,7 @@ pub fn command(args: &[String]) {
         process::exit(2)
     };
     let (args, std) = take_std_flag(args);
+    let (args, requested) = crate::link::take_target_flag(&args, agent);
     let mut path = None;
     let mut filter = None;
     let mut timeout = Duration::from_secs(60);
@@ -129,6 +131,9 @@ pub fn command(args: &[String]) {
     let Some(target) = host_target() else {
         usage("native tests are unsupported on this host")
     };
+    if requested != target {
+        usage("native tests require the host target");
+    }
     let options = Options {
         cache_mode,
         proof,
@@ -152,6 +157,12 @@ pub fn command(args: &[String]) {
     report.trust = report
         .trust
         .with_proof(&options.proof, report.runtime_checks);
+    let save = Instant::now();
+    if let Some(receipt) = report.receipt.take() {
+        receipt.save(&report);
+    }
+    report.times.cache += save.elapsed();
+    report.times.total = start.elapsed();
     process::exit(report.print(agent, &options.proof));
 }
 
@@ -177,6 +188,24 @@ fn project_root(path: &Path, report: &mut Report) -> Result<Option<PathBuf>> {
     Ok(package)
 }
 
+fn directory_entries(dir: &Path) -> Result<BTreeSet<PathBuf>> {
+    let mut entries = BTreeSet::new();
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_dir()
+            && !matches!(
+                entry.file_name().to_str(),
+                Some("target" | ".git" | ".wordcache")
+            )
+            || kind.is_file() && entry.path().extension().is_some_and(|x| x == "word")
+        {
+            entries.insert(entry.path());
+        }
+    }
+    Ok(entries)
+}
+
 impl Options<'_> {
     fn run(&self, path: &Path, report: &mut Report) -> Result<()> {
         if path.is_symlink() {
@@ -186,7 +215,17 @@ impl Options<'_> {
         if !path.is_dir() && !(path.is_file() && path.extension().is_some_and(|x| x == "word")) {
             return Err("expected a regular .word file or directory".into());
         }
-        match project_root(&path, report)? {
+        let start = Instant::now();
+        let project = project_root(&path, report)?;
+        if let Some(receipt) = harness::Receipt::open(&path, project.as_deref(), self) {
+            if receipt.replay(self, report).is_some() {
+                report.times.cache += start.elapsed().saturating_sub(report.times.exec);
+                return Ok(());
+            }
+            report.receipt = Some(receipt);
+        }
+        report.times.cache += start.elapsed();
+        match project {
             Some(root) => self.project(&root, &path, report),
             None if path.is_dir() => self.directory(&path, report),
             None => self.file(&path, report),
@@ -194,21 +233,7 @@ impl Options<'_> {
     }
 
     fn directory(&self, dir: &Path, report: &mut Report) -> Result<()> {
-        let mut entries = BTreeSet::new();
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let kind = entry.file_type().map_err(|e| e.to_string())?;
-            if kind.is_dir()
-                && !matches!(
-                    entry.file_name().to_str(),
-                    Some("target" | ".git" | ".wordcache")
-                )
-                || kind.is_file() && entry.path().extension().is_some_and(|x| x == "word")
-            {
-                entries.insert(entry.path());
-            }
-        }
-        for path in entries {
+        for path in directory_entries(dir)? {
             let result = if path.is_file() {
                 self.file(&path, report)
             } else {
@@ -243,6 +268,7 @@ impl Options<'_> {
         }
         let (mut program, map) =
             load_program_with_imports(file).map_err(|e| report.load_error(e))?;
+        report.observe(&map, true);
         let suite = Suite::discover(&program, &map, "", self.filter.unwrap_or_default(), |id| {
             id == 0
         })?;
@@ -306,6 +332,7 @@ impl Options<'_> {
             ws: mut workspace,
             std_used,
         } = loaded;
+        report.observe(&workspace.source_map, false);
         let mut suites = Vec::new();
         let mut selected = BTreeSet::new();
         for (name, krate) in &workspace.crates {
@@ -386,6 +413,9 @@ impl Options<'_> {
                 .with_check_origins(&summary.results)
                 .with_crate_checks(summary.results.iter().map(|r| r.runtime_checks).sum()),
         );
+        for result in &summary.results {
+            report.trust = std::mem::take(&mut report.trust).with_warnings(&result.warnings);
+        }
         report.unverified.extend(unverified);
         for (name, deps, suite) in suites {
             if deps.iter().any(|dep| rejected.contains(dep)) {
@@ -459,7 +489,43 @@ struct Outcome {
 }
 
 #[derive(Default)]
+struct Timings {
+    cache: Duration,
+    build: Duration,
+    exec: Duration,
+    total: Duration,
+}
+
+impl Timings {
+    fn json(&self, replayed: bool) -> String {
+        let other = self
+            .total
+            .saturating_sub(self.cache + self.build + self.exec);
+        let verify = if replayed { Duration::ZERO } else { other };
+        let cache = if replayed {
+            self.cache + other
+        } else {
+            self.cache
+        };
+        let ms = |duration: Duration| duration.as_micros() as f64 / 1000.0;
+        format!(
+            r#"{{"cache": {}, "verify": {}, "build": {}, "exec": {}, "total": {}}}"#,
+            ms(cache),
+            ms(verify),
+            ms(self.build),
+            ms(self.exec),
+            ms(self.total)
+        )
+    }
+}
+
+#[derive(Default)]
 struct Report {
+    receipt: Option<harness::Receipt>,
+    replayed: Option<(String, String)>,
+    times: Timings,
+    binary_miss: bool,
+    stale_receipt: bool,
     proofs: harness::ProofCounts,
     trust: Trust,
     runtime_checks: usize,
@@ -472,7 +538,28 @@ struct Report {
 }
 
 impl Report {
+    fn observe(&mut self, sources: &word_ast::SourceMap, plain: bool) {
+        let start = Instant::now();
+        if self
+            .receipt
+            .as_mut()
+            .is_some_and(|r| r.observe(sources, plain).is_none())
+        {
+            self.receipt = None;
+        }
+        self.times.cache += start.elapsed();
+    }
+
     fn package(&mut self, error: &word_pkg::PkgError) -> String {
+        if error.code == word_pkg::PkgErrorCode::UnresolvedSymbol
+            && error.message.contains(": E_TYPE_MISMATCH: tuple arity ")
+        {
+            let mut issue = Issue::package(error);
+            issue.code = "E_TYPE_MISMATCH";
+            issue.fix_hint = Some("match the number of elements in the declared tuple or variant");
+            self.issues.push(issue.json());
+            return error.message.clone();
+        }
         self.issues.push(Issue::package(error).json());
         error.to_string()
     }
@@ -536,17 +623,28 @@ impl Report {
                 format!(r#""other_queries": {other}, "#)
             };
             println!(
-                r#"], "functions": {}, "cache_hits": {}, "fresh_queries": {fresh}, {additional}"diagnostics": [{}], "errors": {}, {}{}}}"#,
+                r#"], "functions": {}, "cache_hits": {}, "fresh_queries": {fresh}, {additional}"binary_cache_hit": {}, "timings_ms": {}, "diagnostics": [{}], "errors": {}, {}{}}}"#,
                 self.proofs.functions,
                 self.proofs.hits,
+                !self.binary_miss && !self.tests.is_empty(),
+                self.times.json(self.replayed.is_some()),
                 diagnostics.join(", "),
                 json_str_array(self.errors.iter().map(String::as_str)),
                 crate::trust::solver_stats_field(proof),
-                self.trust.report_fields(&self.unverified)
+                self.replayed.as_ref().map_or_else(
+                    || self.trust.report_fields(&self.unverified),
+                    |(fields, _)| fields.clone()
+                )
             );
         } else {
             if !rejected {
-                self.trust.print_proof(proof, agent);
+                if let Some((_, proven)) = &self.replayed {
+                    if !proof.is_default() {
+                        eprintln!("[wordc] {proven}");
+                    }
+                } else {
+                    self.trust.print_proof(proof, agent);
+                }
             }
             for test in &self.tests {
                 let status = if test.error.is_none() { "PASS" } else { "FAIL" };

@@ -361,6 +361,18 @@ impl Mono<'_> {
             }
             let float_literal = typed.weak && typed.ty.as_ref().is_some_and(Type::is_float);
             if let Some(w) = want.filter(|w| float_literal && !w.is_float()) {
+                if matches!(&goal.ret, Type::Generic { name, .. } if word_ast::ast::tuple_arity(name).is_some())
+                {
+                    return Err(Self::error(
+                        arg.span,
+                        "E_TYPE_MISMATCH",
+                        &format!(
+                            "tuple element {} expects '{}', found a float literal",
+                            i + 1,
+                            w.display()
+                        ),
+                    ));
+                }
                 if mentions_params(pattern) {
                     return Err(Self::error(
                         arg.span,

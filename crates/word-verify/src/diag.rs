@@ -235,6 +235,31 @@ pub(crate) struct FloatWitness {
 }
 
 impl FloatWitness {
+    pub(crate) fn message(&self, mut message: String) -> String {
+        for (key, bits) in &self.values {
+            let (name, width, value) = if let Some(name) = key.strip_suffix(".f32_bits") {
+                let Ok(raw) = u32::try_from(*bits) else {
+                    continue;
+                };
+                (name, "f32", format!("{:?}", f32::from_bits(raw)))
+            } else if let Some(name) = key.strip_suffix(".f64_bits") {
+                let Ok(raw) = u64::try_from(*bits) else {
+                    continue;
+                };
+                (name, "f64", format!("{:?}", f64::from_bits(raw)))
+            } else {
+                continue;
+            };
+            let decoded = match value.as_str() {
+                "inf" => "+Inf",
+                "-inf" => "-Inf",
+                other => other,
+            };
+            message.push_str(&format!(", {name} = {decoded} ({width}_bits={bits})"));
+        }
+        message
+    }
+
     pub(crate) fn describe(&mut self, name: &str, value: f64, single: bool) {
         let width = if single { "f32" } else { "f64" };
         let decoded = if value == f64::INFINITY {

@@ -28,9 +28,19 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
         )
     };
     for i in (1..tokens.len().saturating_sub(1)).rev() {
-        if tokens[i - 1].kind == Let
-            && matches!(&tokens[i].kind, Ident(name) if name == "mut")
-            && matches!(tokens[i + 1].kind, Ident(_) | LParen)
+        let field = tokens[i].kind == Pub
+            && matches!(tokens[i - 1].kind, LBrace | Comma)
+            && matches!(tokens[i + 1].kind, Ident(_))
+            && tokens[i + 2].kind == Colon
+            && tokens[..i]
+                .iter()
+                .rev()
+                .find(|t| matches!(t.kind, Struct | Fn | Enum | RBrace | Semi))
+                .is_some_and(|t| t.kind == Struct);
+        if field
+            || tokens[i - 1].kind == Let
+                && matches!(&tokens[i].kind, Ident(name) if name == "mut")
+                && matches!(tokens[i + 1].kind, Ident(_) | LParen)
         {
             let mut range = ranges.remove(i);
             tokens.remove(i);
@@ -62,7 +72,7 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
                 edits.extend(certain(ranges[i], "ret"));
             }
             Amp if message.contains("read-only borrow") => {
-                let Some((start, end, replacement)) = slice_type(text, &tokens, &ranges, i) else {
+                let Some((start, end, replacement)) = borrow_type(text, &tokens, &ranges, i) else {
                     break;
                 };
                 let range = word_ast::ByteRange {
@@ -79,7 +89,7 @@ pub(crate) fn syntax_edits(file: &str, text: &str) -> Vec<EditCandidate> {
     edits
 }
 
-fn slice_type(
+fn borrow_type(
     text: &str,
     tokens: &[Token],
     ranges: &[word_ast::ByteRange],
@@ -87,7 +97,37 @@ fn slice_type(
 ) -> Option<(usize, usize, String)> {
     use TokenKind::*;
     if tokens.get(amp + 1)?.kind != LBracket {
-        return None;
+        if amp < 3
+            || tokens[amp - 1].kind != Colon
+            || !matches!(tokens[amp - 2].kind, Ident(_))
+            || matches!(&tokens[amp + 1].kind, Ident(name) if name == "mut")
+        {
+            return None;
+        }
+        let start = match tokens[amp - 3].kind {
+            LParen | Comma
+                if tokens[..amp - 2]
+                    .iter()
+                    .rev()
+                    .find(|t| matches!(t.kind, LBrace | LParen | RBrace))?
+                    .kind
+                    == LParen =>
+            {
+                amp - 2
+            }
+            View => amp,
+            _ => return None,
+        };
+        let prefix = &text[ranges[start].start..ranges[amp].start];
+        return Some((
+            start,
+            amp,
+            if start == amp {
+                String::new()
+            } else {
+                format!("view {prefix}")
+            },
+        ));
     }
     let mut depth = 0usize;
     let end = (amp + 2..tokens.len()).find(|&i| {
@@ -266,7 +306,7 @@ fn call_types(text: &str, scan: &Scan) -> Option<CallTypes> {
         if matches!(token.kind, Format(_)) {
             formats.insert(token.span);
         }
-        if vec_macro(&scan.tokens[i..]) {
+        if string_from(&scan.tokens[i..]) || vec_macro(&scan.tokens[i..]) {
             skip = if empty_vec(&scan.tokens[i..]) {
                 i + 4
             } else {
@@ -569,6 +609,11 @@ fn inserted(mut at: usize, rounds: &[Vec<Change>]) -> bool {
     false
 }
 
+fn string_from(tokens: &[Token]) -> bool {
+    use TokenKind::*;
+    matches!(tokens, [Token {kind: Ident(name), ..}, Token {kind: ColonColon, ..}, Token {kind: Ident(method), ..}, Token {kind: LParen, ..}, Token {kind: Str(_), ..}, Token {kind: RParen, ..}, ..] if name == "String" && method == "from")
+}
+
 fn collection_call(name: &str) -> bool {
     matches!(
         name,
@@ -681,6 +726,9 @@ pub(crate) fn call_edits(
                 };
                 call
             }
+            "String" if collections && string_from(&tokens[i..]) => {
+                (i + 2, "string_from_str".into())
+            }
             "vec" | "Vec" | "String" if collections => {
                 let is_macro = empty_vec(&tokens[i..]);
                 if !is_macro
@@ -772,7 +820,8 @@ fn missing_import(
         if i > 0 && matches!(scan.tokens[i - 1].kind, Dot | ColonColon | Fn) {
             continue;
         }
-        if vec_macro(&scan.tokens[i..])
+        if string_from(&scan.tokens[i..])
+            || vec_macro(&scan.tokens[i..])
             || matches!(&token.kind, Ident(name) if name == "Vec" || name == "String")
                 && scan.tokens[i + 1].kind == ColonColon
                 && scan.tokens[i + 2].kind == New

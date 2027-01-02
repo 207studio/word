@@ -1,8 +1,11 @@
 use super::*;
+use crate::closures::lengths::affine_measure;
 use crate::keys::{ProofGroup, ProofKey};
 use word_hir::{
-    HirExprId, HirExprKind, HirNodeIndex, HirStmtKind, HirTy, RuntimeCheck, RuntimeChecks,
+    HirCallTarget, HirExpr, HirExprId, HirExprKind, HirNodeIndex, HirStmtKind, HirTy, HirVarRef,
+    RuntimeCheck, RuntimeChecks,
 };
+use word_smt::LinExpr;
 
 const STACK_WARN_BYTES: u64 = 64 * 1024;
 const STACK_LIMIT_BYTES: u64 = 7 * 1024 * 1024;
@@ -150,6 +153,174 @@ struct ProofMode {
     capture: bool,
 }
 
+#[derive(Default)]
+struct StackComponent {
+    sum_frame: u64,
+    max_frame: u64,
+    size: u64,
+    depth: u64,
+    has_self_loop: bool,
+    branching: bool,
+    callees: BTreeMap<usize, u64>,
+}
+
+impl StackComponent {
+    fn cost(&self, depth: u64) -> u64 {
+        let recursive = if self.size > 1 && !self.has_self_loop && !self.branching {
+            (depth / self.size)
+                .saturating_mul(self.sum_frame)
+                .saturating_add((depth % self.size).saturating_mul(self.max_frame))
+        } else {
+            self.max_frame.saturating_mul(depth)
+        };
+        self.sum_frame.max(recursive)
+    }
+}
+
+fn measure_depth(upper: i128) -> Option<u64> {
+    (upper >= 0).then(|| u64::try_from(upper).unwrap_or(u64::MAX).saturating_add(1))
+}
+
+#[derive(Default)]
+struct StackConstants {
+    bindings: HashMap<*const Expr, HirVarRef>,
+    values: HashMap<HirVarRef, i128>,
+}
+
+impl StackConstants {
+    fn evaluate(&self, expr: &Expr) -> Option<LinExpr> {
+        affine_measure(expr, |e| {
+            let n = e.pattern_integer().or_else(|| {
+                let binding = self.bindings.get(&std::ptr::from_ref(e))?;
+                self.values.get(binding).copied()
+            })?;
+            Some(LinExpr::constant(n))
+        })
+    }
+}
+
+fn place_binding(mut expr: &HirExpr) -> Option<HirVarRef> {
+    loop {
+        match &expr.kind {
+            HirExprKind::Var { res, .. } => return Some(*res),
+            HirExprKind::FieldAccess(base, _)
+            | HirExprKind::ElemLoad {
+                container: base, ..
+            } => {
+                expr = base;
+            }
+            _ => return None,
+        }
+    }
+}
+
+impl UnitCx<'_, '_> {
+    fn stack_constants(&self, nodes: &HirNodeIndex<'_>) -> StackConstants {
+        let hir = &self.frozen.view.program;
+        let mut constants = StackConstants::default();
+        let mut written = HashSet::new();
+        for (expr, node) in nodes.expressions() {
+            let (target, receiver, args) = match &node.kind {
+                HirExprKind::Var { res, .. } => {
+                    constants.bindings.insert(std::ptr::from_ref(expr), *res);
+                    if let HirVarRef::Const(def) = res {
+                        let c = hir.defs.get(*def);
+                        if let Some(ConstVal::Int(n)) = self.const_value(&c.crate_name, &c.name) {
+                            constants.values.insert(*res, n);
+                        }
+                    }
+                    continue;
+                }
+                HirExprKind::Call { target, args } => (target, None, args),
+                HirExprKind::MethodCall {
+                    target,
+                    receiver,
+                    args,
+                    ..
+                } => (target, Some(receiver.as_ref()), args),
+                _ => continue,
+            };
+            let params = match target {
+                HirCallTarget::Direct(id, _) => hir
+                    .fn_by_def(*id)
+                    .map(|f| &f.params)
+                    .or_else(|| hir.extern_by_def(*id).map(|f| &f.params)),
+                HirCallTarget::Iface {
+                    iface, method_name, ..
+                } => hir
+                    .ifaces
+                    .iter()
+                    .find(|i| i.def == *iface)
+                    .and_then(|i| i.methods.iter().find(|m| m.name == *method_name))
+                    .map(|m| &m.params),
+                HirCallTarget::Intrinsic(..) => continue,
+                _ => None,
+            };
+            for (i, arg) in receiver.into_iter().chain(args).enumerate() {
+                if params
+                    .and_then(|p| p.get(i))
+                    .is_none_or(|p| p.ownership == Ownership::Inout)
+                {
+                    written.extend(place_binding(arg));
+                }
+            }
+        }
+        for (_, stmt) in nodes.statements() {
+            match &stmt.kind {
+                HirStmtKind::Assign { target: root, .. }
+                | HirStmtKind::FieldAssign { root, .. }
+                | HirStmtKind::ElemStore { root, .. } => {
+                    written.insert(*root);
+                }
+                HirStmtKind::PlaceAssign { target, .. }
+                | HirStmtKind::Let {
+                    ownership: Ownership::Inout,
+                    value: target,
+                    ..
+                } => {
+                    written.extend(place_binding(target));
+                }
+                _ => {}
+            }
+        }
+        for (stmt, node) in nodes.statements() {
+            let (StmtKind::Let { value, .. }, HirStmtKind::Let { local, .. }) =
+                (&stmt.kind, &node.kind)
+            else {
+                continue;
+            };
+            let binding = HirVarRef::Local(*local);
+            if !written.contains(&binding) {
+                if let Some(n) = constants.evaluate(value).and_then(|v| v.as_const()) {
+                    constants.values.insert(binding, n);
+                }
+            }
+        }
+        constants
+    }
+
+    fn literal_recursion_depth(
+        &self,
+        callee: &FnDecl,
+        args: &[Expr],
+        constants: &StackConstants,
+    ) -> Option<u64> {
+        let value = affine_measure(callee.decreases.as_ref()?, |e| {
+            let ExprKind::Var(name) = &e.kind else {
+                return Some(LinExpr::constant(e.pattern_integer()?));
+            };
+            if let Some(i) = callee.params.iter().position(|p| p.name == *name) {
+                return constants.evaluate(args.get(i)?);
+            }
+            let ConstVal::Int(n) = self.const_value(&callee.crate_name, name)? else {
+                return None;
+            };
+            Some(LinExpr::constant(n))
+        })?;
+        measure_depth(value.as_const()?)
+    }
+}
+
 impl Frozen<'_> {
     fn stack_bytes(&self, mut ty: &HirTy, ownership: Ownership) -> u64 {
         if matches!(ty, HirTy::Slice(_)) {
@@ -250,13 +421,14 @@ impl Frozen<'_> {
 
     fn recursion_frames(&self, f: &FnDecl) -> Option<u64> {
         use crate::closures::lengths::entry_bounds;
-        let measure = f.decreases.as_ref()?;
+        let mut measure = f.decreases.clone()?;
         if f.requires.is_empty() && f.params.iter().all(|p| p.refinement.is_none()) {
             return None;
         }
         let mut signature = f.clone();
         let cx = UnitCx::new(self);
         let mut pending: Vec<_> = signature.requires.iter_mut().collect();
+        pending.push(&mut measure);
         while let Some(expr) = pending.pop() {
             if let ExprKind::Var(name) = &expr.kind {
                 if !f.params.iter().any(|p| p.name == *name) {
@@ -275,46 +447,92 @@ impl Frozen<'_> {
                 _ => {}
             }
         }
-        let (_, upper) = entry_bounds(self.program, &signature, measure)?;
+        let (_, upper) = entry_bounds(self.program, &signature, &measure)?;
         signature.requires.clear();
         for param in &mut signature.params {
             param.refinement = None;
         }
-        if entry_bounds(self.program, &signature, measure).is_some_and(|(_, hi)| upper >= hi) {
+        if entry_bounds(self.program, &signature, &measure).is_some_and(|(_, hi)| upper >= hi) {
             return None;
         }
-        Some(u64::try_from(upper).ok()?.saturating_add(1))
+        measure_depth(upper)
     }
 
     fn stack_bounds(&self) -> Vec<u64> {
         let graph = &self.call_graph;
         let hir = &self.view.program;
-        let mut frames = vec![0u64; graph.fn_scc_id.len()];
-        let mut min_frame = vec![u64::MAX; frames.len()];
-        let mut depths = vec![0u64; frames.len()];
-        let mut callees = vec![Vec::new(); frames.len()];
-        let mut add = |f: &FnDecl, bytes: u64| {
+        let mut components: Vec<_> = (0..graph.fn_scc_id.len())
+            .map(|_| StackComponent::default())
+            .collect();
+        let cx = UnitCx::new(self);
+        let mut add = |f: &FnDecl, params: u64, nodes: Option<HirNodeIndex<'_>>| {
             let key = fn_canonical_key(f);
             let Some(&id) = graph.fn_scc_id.get(&key) else {
                 return;
             };
-            let mut cost = bytes;
+            let component = &mut components[id];
+            let mut bytes =
+                params.saturating_add(nodes.as_ref().map_or(0, |n| self.body_stack_bytes(n)));
             if graph.recursive_sccs.contains(&id) {
-                min_frame[id] = min_frame[id].min(bytes.max(8));
-                if let Some(depth) = self.recursion_frames(f) {
-                    depths[id] = depths[id].max(depth);
-                    if graph.edges[&key].contains(&key) {
-                        cost = bytes.saturating_mul(depth);
+                bytes = bytes.max(8);
+                component.depth = component.depth.max(self.recursion_frames(f).unwrap_or(0));
+                component.has_self_loop |= graph.edges[&key].contains(&key);
+            }
+            component.size += 1;
+            component.sum_frame = component.sum_frame.saturating_add(bytes);
+            component.max_frame = component.max_frame.max(bytes);
+            let mut internal = 0;
+            for target in &graph.edges[&key] {
+                if let Some(&child) = graph.fn_scc_id.get(target) {
+                    if child == id {
+                        internal += 1;
+                    } else {
+                        debug_assert!(child < id);
+                        component.callees.entry(child).or_default();
                     }
                 }
             }
-            frames[id] = frames[id].saturating_add(cost);
-            for target in &graph.edges[&key] {
-                if let Some(&child) = graph.fn_scc_id.get(target) {
-                    if child != id {
-                        debug_assert!(child < id);
-                        callees[id].push(child);
-                    }
+            component.branching |= internal != 1;
+            let Some(nodes) = nodes.filter(|_| {
+                component
+                    .callees
+                    .keys()
+                    .any(|c| graph.recursive_sccs.contains(c))
+            }) else {
+                return;
+            };
+            let constants = cx.stack_constants(&nodes);
+            for (expr, node) in nodes.expressions() {
+                let (
+                    ExprKind::Call { args, .. },
+                    HirExprKind::Call {
+                        target: word_hir::HirCallTarget::Direct(def, _),
+                        ..
+                    },
+                ) = (&expr.kind, &node.kind)
+                else {
+                    continue;
+                };
+                let entry = hir.defs.get(*def);
+                let target = word_hir::canonical_key(&entry.crate_name, &entry.name);
+                let Some(&child) = graph.fn_scc_id.get(&target) else {
+                    continue;
+                };
+                if !graph.recursive_sccs.contains(&child) {
+                    continue;
+                }
+                let Some(depth) = component.callees.get_mut(&child) else {
+                    continue;
+                };
+                let Some(callee) = self
+                    .view
+                    .contracts()
+                    .function(&entry.crate_name, &entry.name)
+                else {
+                    continue;
+                };
+                if let Some(k) = cx.literal_recursion_depth(callee, args, &constants) {
+                    *depth = (*depth).max(k);
                 }
             }
         };
@@ -325,9 +543,7 @@ impl Frozen<'_> {
             let params = typed.params.iter().fold(0u64, |sum, p| {
                 sum.saturating_add(self.stack_bytes(&p.ty, p.ownership))
             });
-            let body =
-                HirNodeIndex::for_fn(f, typed).map_or(0, |nodes| self.body_stack_bytes(&nodes));
-            add(f, params.saturating_add(body));
+            add(f, params, HirNodeIndex::for_fn(f, typed).ok());
         }
         for unit in &self.items.units {
             let body = self
@@ -338,20 +554,29 @@ impl Frozen<'_> {
                 .find(|(d, _)| {
                     d.type_name == unit.type_name && d.crate_name == unit.function.crate_name
                 })
-                .and_then(|(d, typed)| HirNodeIndex::for_drop(d, typed).ok())
-                .map_or(0, |nodes| self.body_stack_bytes(&nodes));
-            add(&unit.function, body.saturating_add(8));
+                .and_then(|(d, typed)| HirNodeIndex::for_drop(d, typed).ok());
+            add(&unit.function, 8, body);
         }
-        for (id, children) in callees.iter().enumerate() {
-            let peak = children
+        let mut peaks = vec![0u64; components.len()];
+        for (id, component) in components.iter().enumerate() {
+            let peak = component
+                .callees
                 .iter()
-                .map(|&child| frames[child])
+                .map(|(&child, &depth)| {
+                    let callee = &components[child];
+                    callee
+                        .cost(callee.depth.max(depth))
+                        .saturating_add(peaks[child])
+                })
                 .max()
                 .unwrap_or(0);
-            let recursive = min_frame[id].saturating_mul(depths[id]);
-            frames[id] = frames[id].max(recursive).saturating_add(peak);
+            peaks[id] = peak;
         }
-        frames
+        components
+            .iter()
+            .zip(peaks)
+            .map(|(scc, peak)| scc.cost(scc.depth).saturating_add(peak))
+            .collect()
     }
 
     fn encode_plan(

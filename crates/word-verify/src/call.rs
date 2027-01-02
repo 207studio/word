@@ -87,7 +87,29 @@ impl<'a> UnitCx<'_, 'a> {
             arg_lins: &arg_lins,
             target: &target,
         };
-        self.judge_call(&cx, st)
+        let outer = if signature.as_ref().is_some_and(|sig| {
+            sig.ret_ownership == Ownership::View
+                && !sig.is_extern_c
+                && sig
+                    .params
+                    .iter()
+                    .all(|p| matches!(p.ownership, Ownership::View | Ownership::Copy))
+        }) {
+            st.scope_index_read(args, &arg_lins)
+        } else {
+            None
+        };
+        let start = st.path_conds.len();
+        let sequences = st.sequences.len();
+        let result = self.judge_call(&cx, st);
+        if st.sequences.len() > sequences {
+            st.pin_sequence_extents(start);
+        }
+        if let Some(mut facts) = outer {
+            facts.extend(st.path_conds.iter().skip(start).cloned());
+            st.path_conds = facts;
+        }
+        result
     }
 
     #[inline(never)]

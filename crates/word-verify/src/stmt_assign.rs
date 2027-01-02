@@ -42,12 +42,47 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    fn scalar_writeback(&self, f: &FnDecl, st: &VerifyState, name: &str) -> Option<String> {
+        if st.var_ownership.get(name) != Some(&Ownership::Inout) {
+            return None;
+        }
+        let id = st.locals.get(name)?.0;
+        let source = st.ssa_map.get(&format!("$scalar_loan:{id}"))?;
+        if st.ssa_map.get(&format!("$scalar_origin:{id}"))? != &st.current_ssa(source) {
+            return None;
+        }
+        let mut block = f.body.as_slice();
+        let mut parent = word_own::HirPath::default();
+        let mut writes = BTreeSet::new();
+        for step in self.facts.path.ordinals().chunks(2) {
+            let at = step[0] as usize;
+            let stmt = block.get(at)?;
+            for (i, next) in block.iter().enumerate().skip(at + 1) {
+                self.collect_stmt_mutations(f, next, Some(&parent.child(i)), &mut writes);
+                if writes.contains(name) {
+                    return None;
+                }
+            }
+            if let Some(&branch) = step.get(1) {
+                if matches!(stmt.kind, StmtKind::While { .. }) {
+                    return None;
+                }
+                block = *word_cap::items::child_blocks(stmt).get(branch as usize)?;
+                parent = parent.child(at).child(branch as usize);
+            }
+        }
+        Some(source.clone())
+    }
+
     #[inline(never)]
     pub(crate) fn assign(&mut self, f: &FnDecl, stmt: &Stmt, st: &mut VerifyState) -> bool {
         let StmtKind::Assign { name, value } = &stmt.kind else {
             return false;
         };
         let var_ty = st.var_types.get(name).cloned();
+        if matches!(value.kind, ExprKind::Call { .. }) {
+            self.snapshot_nullary_capture(st);
+        }
         let mut val_info = self.verify_value(f, value, var_ty.as_ref().unwrap_or(&Type::Infer), st);
 
         // Linear resource leak / move check on assignment
@@ -143,8 +178,12 @@ impl<'a> UnitCx<'_, 'a> {
             st.var_ownership.insert(name.clone(), Ownership::View);
         }
 
+        let writeback = self.scalar_writeback(f, st, name);
         let ssa = st.fresh(name);
         st.bind_ssa(name.clone(), ssa.clone());
+        if let Some(source) = writeback {
+            st.bind_ssa(source, ssa.clone());
+        }
         if let Some(ty) = &var_ty {
             self.bind_cells(st, name, ty, value, &val_info);
         }

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 mod batch;
 pub use batch::{ProofBundle, Store};
 
+pub const TEST_RECEIPT: &str = "WORD_TEST_RECEIPT_1";
 const SCHEMA: &[u8] = b"WORD-CACHE\x03";
 const SUCCESS: u8 = 1;
 const LIMIT: usize = 32 * 1024 * 1024;
@@ -212,12 +213,32 @@ fn location(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<Pa
 }
 
 fn record_path(root: &Path, domain: &str, key: &str, create: bool) -> io::Result<PathBuf> {
-    if !matches!(domain, DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3") || !valid_digest(key) {
+    if !matches!(
+        domain,
+        DOMAIN_PROOF | "WORD_LOWER_3" | "WORD_OPT_3" | TEST_RECEIPT
+    ) || !valid_digest(key)
+    {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     directory(root, create)?;
     let shard = root.join(domain);
     directory(&shard, create)?;
+    if domain == TEST_RECEIPT {
+        let path = shard.join(format!("{key}.v1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fs::symlink_metadata(&shard)?.mode() & 0o7777 != 0o700 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && owned(&m) && m.mode() & 0o7777 == 0o600 => (),
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(io::ErrorKind::PermissionDenied.into()),
+            }
+        }
+        return Ok(path);
+    }
     Ok(shard.join(format!("{key}.v3")))
 }
 
@@ -235,7 +256,7 @@ fn header(domain: &str, key: &str, dependencies: &[u8]) -> Vec<u8> {
 
 fn counts_valid(domain: &str, counts: [usize; 3]) -> bool {
     match domain {
-        DOMAIN_PROOF => counts.into_iter().all(|n| u32::try_from(n).is_ok()),
+        DOMAIN_PROOF | TEST_RECEIPT => counts.into_iter().all(|n| u32::try_from(n).is_ok()),
         _ => counts == [0; 3],
     }
 }
@@ -251,6 +272,18 @@ fn read_path(path: PathBuf, domain: &str, key: &str, dependencies: &[u8]) -> Opt
         return None;
     }
     let file = File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let actual = file.metadata().ok()?;
+        if actual.dev() != meta.dev()
+            || actual.ino() != meta.ino()
+            || !owned(&actual)
+            || actual.mode() != meta.mode()
+        {
+            return None;
+        }
+    }
     let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
     file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 != meta.len() {
@@ -273,6 +306,37 @@ fn read_path(path: PathBuf, domain: &str, key: &str, dependencies: &[u8]) -> Opt
     })
 }
 
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<ProofBundle>> = const { std::cell::RefCell::new(None) };
+}
+
+impl ProofBundle {
+    pub fn capture_crate<T>(
+        &mut self,
+        name: &str,
+        run: impl FnOnce(&crate::CrateProofCache) -> T,
+    ) -> T {
+        struct Capture<'a> {
+            bundle: &'a mut ProofBundle,
+            previous: Option<ProofBundle>,
+        }
+
+        impl Drop for Capture<'_> {
+            fn drop(&mut self) {
+                *self.bundle = CAPTURE
+                    .replace(self.previous.take())
+                    .expect("active proof capture");
+            }
+        }
+
+        let _capture = Capture {
+            previous: CAPTURE.replace(Some(std::mem::take(self))),
+            bundle: self,
+        };
+        run(&crate::CrateProofCache::new("", name))
+    }
+}
+
 pub fn write(
     root: &Path,
     domain: &str,
@@ -281,6 +345,13 @@ pub fn write(
     counts: [usize; 3],
     payload: &[u8],
 ) -> io::Result<()> {
+    if root.as_os_str().is_empty() && domain == DOMAIN_PROOF {
+        return CAPTURE.with_borrow_mut(|capture| {
+            let bundle = capture.as_mut().ok_or(io::ErrorKind::InvalidInput)?;
+            bundle.put(key, dependencies, counts, payload);
+            Ok(())
+        });
+    }
     let path = location(root, domain, key, true)?;
     write_path(path, domain, key, dependencies, counts, payload)
 }

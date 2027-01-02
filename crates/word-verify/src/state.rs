@@ -260,10 +260,84 @@ impl VerifyState {
         self.path_conds.push(guard);
     }
 
+    pub(crate) fn scope_index_read(
+        &mut self,
+        args: &[word_ast::Expr],
+        values: &[Option<LinExpr>],
+    ) -> Option<Facts> {
+        let ([base, _], [_, Some(index)]) = (args, values) else {
+            return None;
+        };
+        if self.sequences.is_empty()
+            || self.path_conds.len() <= word_smt::SolverConfig::default().coi_dead_branch_limit
+        {
+            return None;
+        }
+        let root = crate::summary::field_path(base)?;
+        let prefix = format!("{root}.");
+        let mut inputs = vec![Formula::Le(index.clone())];
+        let mut sequence = false;
+        for (path, ssa) in self.ssa_map.iter() {
+            if path == &root || path.starts_with(&prefix) {
+                sequence |= self.sequences.contains_key(ssa);
+                inputs.push(Formula::Le(LinExpr::var(ssa)));
+            }
+        }
+        if !sequence {
+            return None;
+        }
+        let cone = self
+            .path_conds
+            .cone(&Formula::And(inputs), &Default::default());
+        if !cone.omitted {
+            return None;
+        }
+        let mut local = Facts::default();
+        local.terms = Rc::clone(&self.terms);
+        local.extend(cone.facts);
+        Some(std::mem::replace(&mut self.path_conds, local))
+    }
+
+    pub(crate) fn pin_sequence_extents(&mut self, start: usize) {
+        for fact in self.path_conds.iter().skip(start) {
+            let Formula::And(parts) = fact else { continue };
+            let [Formula::Le(diff), Formula::Le(reverse)] = parts.as_slice() else {
+                continue;
+            };
+            if diff.coeffs.len() > 2 || diff.checked_scale(-1).as_ref() != Some(reverse) {
+                continue;
+            }
+            let Some((id, _)) = diff.coeffs.iter().find(|(_, c)| **c == 1) else {
+                continue;
+            };
+            let Some((_, extent)) = self.sequences.get(id) else {
+                continue;
+            };
+            if single_var(extent) != Some(id.as_str()) {
+                continue;
+            }
+            let Some(rhs) = extent.checked_sub(diff) else {
+                continue;
+            };
+            let value = rhs.as_const().or_else(|| {
+                if rhs.coeffs.keys().any(|v| self.sequences.contains_key(v)) {
+                    return None;
+                }
+                crate::numeric::fixed_int(self, &rhs)
+            });
+            if let Some(n) = value {
+                if let Some((_, length)) = self.sequences.get_mut(id) {
+                    *length = LinExpr::constant(n);
+                }
+                self.join_bounds.insert(id.clone(), (n, n));
+            }
+        }
+    }
+
     pub(crate) fn proved_by_join_bounds(&self, goal: &Formula) -> bool {
         match goal {
             Formula::And(parts) => parts.iter().all(|part| self.proved_by_join_bounds(part)),
-            Formula::Le(lin) if !lin.coeffs.is_empty() => lin
+            Formula::Le(lin) => lin
                 .coeffs
                 .iter()
                 .try_fold(lin.constant, |sum, (name, coefficient)| {

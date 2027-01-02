@@ -56,13 +56,13 @@ struct FloatInterval {
 
 impl FloatInterval {
     fn new(lo: f64, hi: f64) -> Option<Self> {
-        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some(Self { lo, hi })
+        (lo <= hi).then_some(Self { lo, hi })
     }
 
     fn from_ordinals((lo, hi): (i128, i128)) -> Option<Self> {
         let decode = |n: i128| {
             let magnitude = u64::try_from(n.unsigned_abs()).ok()?;
-            (magnitude < f64::INFINITY.to_bits())
+            (magnitude <= f64::INFINITY.to_bits())
                 .then(|| f64::from_bits(magnitude | (u64::from(n < 0) << 63)))
         };
         Self::new(decode(lo)?, decode(hi)?)
@@ -88,33 +88,31 @@ impl FloatInterval {
             Width::Single => f64::from(n as f32),
             Width::Double => n as f64,
         };
-        let (a, b) = (round(lo), round(hi));
-        Self::new(
-            if a as i128 > lo {
-                next_down(a, width)
-            } else {
-                a
-            },
-            if (b as i128) < hi {
-                next_up(b, width)
-            } else {
-                b
-            },
-        )
+        Self::new(round(lo), round(hi))
+    }
+
+    fn contains_zero(self) -> bool {
+        self.lo <= 0.0 && self.hi >= 0.0
+    }
+
+    fn finite(self) -> bool {
+        self.lo.is_finite() && self.hi.is_finite()
     }
 
     fn binary(self, op: BinOp, rhs: Self, width: Width, same: bool) -> Option<Self> {
         let apply = |a, b| float_operation(op, a, b, width);
-        if op == BinOp::Add {
-            return Self::new(apply(self.lo, rhs.lo)?, apply(self.hi, rhs.hi)?);
+        if same && op == BinOp::Sub && self.finite() {
+            return Self::new(0.0, 0.0);
         }
-        if op == BinOp::Sub {
-            return Self::new(apply(self.lo, rhs.hi)?, apply(self.hi, rhs.lo)?);
+        if same && op == BinOp::Mul {
+            let a = apply(self.lo, self.lo)?;
+            let b = apply(self.hi, self.hi)?;
+            return Self::new(if self.contains_zero() { 0.0 } else { a.min(b) }, a.max(b));
         }
-        if op == BinOp::Mul && same && self.lo <= 0.0 && self.hi >= 0.0 {
-            return Self::new(0.0, apply(self.lo, self.lo)?.max(apply(self.hi, self.hi)?));
-        }
-        if op == BinOp::Div && rhs.lo <= 0.0 && rhs.hi >= 0.0 {
+        if (op == BinOp::Div && rhs.contains_zero())
+            || (op == BinOp::Mul
+                && (self.contains_zero() && !rhs.finite() || rhs.contains_zero() && !self.finite()))
+        {
             return None;
         }
         let mut lo = f64::INFINITY;
@@ -122,7 +120,7 @@ impl FloatInterval {
         for a in [self.lo, self.hi] {
             for b in [rhs.lo, rhs.hi] {
                 let value = apply(a, b)?;
-                if !value.is_finite() {
+                if value.is_nan() {
                     return None;
                 }
                 lo = lo.min(value);
@@ -170,18 +168,7 @@ fn float_operation(op: BinOp, a: f64, b: f64, width: Width) -> Option<f64> {
     })
 }
 
-fn next_down(value: f64, width: Width) -> f64 {
-    -next_up(-value, width)
-}
-
-fn next_up(value: f64, width: Width) -> f64 {
-    match width {
-        Width::Single => f64::from((value as f32).next_up()),
-        Width::Double => value.next_up(),
-    }
-}
-
-const FLOAT_ARM: &str = "?cmp:finite-arm";
+const FLOAT_ARM: &str = "?cmp:ordered-arm";
 
 fn joined_float(st: &VerifyState, key: &str) -> Option<FloatInterval> {
     let arm = |branch: &Formula| {
@@ -209,7 +196,11 @@ fn joined_float(st: &VerifyState, key: &str) -> Option<FloatInterval> {
         })?;
         let mut local = crate::facts::Facts::default();
         local.push(branch.clone());
-        FloatInterval::from_ordinals(extract_lin_bounds(&local, &marker)?)
+        let ord = LinExpr::var(format!(
+            "{FLOAT_ATOM}ord:{}",
+            crate::state::single_var(&marker)?
+        ));
+        FloatInterval::from_ordinals(extract_lin_bounds(&local, &ord)?)
     };
     st.path_conds.iter().find_map(|fact| {
         let Formula::Or(branches) = fact else {
@@ -421,6 +412,9 @@ impl<'a> UnitCx<'_, 'a> {
                         facts.push(ordered);
                         let mut settled = crate::facts::Facts::default();
                         settled.extend(settle_ordered(&facts, &Formula::True)?);
+                        let limit = ordinal(f64::INFINITY);
+                        settled.push(Formula::ge(ord.clone(), LinExpr::constant(-limit)));
+                        settled.push(Formula::le(ord.clone(), LinExpr::constant(limit)));
                         extract_lin_bounds(&settled, &ord)
                     });
                     if let Some(range) = bounds.and_then(FloatInterval::from_ordinals) {
@@ -452,16 +446,15 @@ impl<'a> UnitCx<'_, 'a> {
             _ => return None,
         };
         let range = self.float_interval(st, value, width)?;
-        let marker = LinExpr::var(st.fresh(FLOAT_ARM));
+        let marker = st.fresh(FLOAT_ARM);
+        let ord = LinExpr::var(format!("{FLOAT_ATOM}ord:{marker}"));
         st.path_conds.push(Formula::ge(
-            marker.clone(),
+            ord.clone(),
             LinExpr::constant(ordinal(range.lo)),
         ));
-        st.path_conds.push(Formula::le(
-            marker.clone(),
-            LinExpr::constant(ordinal(range.hi)),
-        ));
-        Some(marker)
+        st.path_conds
+            .push(Formula::le(ord, LinExpr::constant(ordinal(range.hi))));
+        Some(LinExpr::var(marker))
     }
 
     pub(crate) fn type_mismatch(&mut self, f: &FnDecl, span: &Span, message: String) {
@@ -969,6 +962,32 @@ impl<'a> UnitCx<'_, 'a> {
         }
     }
 
+    pub(crate) fn assume_joined_float(&self, st: &mut VerifyState, value: &FloatValue) {
+        if let FloatValue::Symbol(key, Some(_)) = value {
+            if let Some(range) = joined_float(st, key) {
+                range.assume(st, value);
+            }
+        }
+    }
+
+    pub(crate) fn float_negation(
+        &self,
+        st: &mut VerifyState,
+        value: &FloatValue,
+    ) -> Option<FloatValue> {
+        let result = value.negated()?;
+        if let FloatValue::Symbol(_, Some(width)) = value {
+            if let Some(range) = self.float_interval(st, value, *width) {
+                FloatInterval {
+                    lo: -range.hi,
+                    hi: -range.lo,
+                }
+                .assume(st, &result);
+            }
+        }
+        Some(result)
+    }
+
     fn float_arithmetic(
         &self,
         st: &mut VerifyState,
@@ -980,12 +999,27 @@ impl<'a> UnitCx<'_, 'a> {
         if let FloatValue::Symbol(_, Some(width)) = &result {
             let same =
                 matches!((a, b), (FloatValue::Symbol(x, _), FloatValue::Symbol(y, _)) if x == y);
-            if let Some(range) = self
-                .float_interval(st, a, *width)
-                .zip(self.float_interval(st, b, *width))
-                .and_then(|(a, b)| a.binary(op, b, *width, same))
+            let left = self.float_interval(st, a, *width);
+            let right = if same {
+                left
+            } else {
+                self.float_interval(st, b, *width)
+            };
+            if let Some(range) = left
+                .zip(right)
+                .and_then(|(l, r)| l.binary(op, r, *width, same))
             {
                 range.assume(st, &result);
+            }
+            if op == BinOp::Sub && !same && left.is_some() && right.is_some() {
+                for order in [BinOp::Gt, BinOp::Lt] {
+                    let ordered = compare(order, a, b)?;
+                    if self.prove_internal(&st.path_conds, &ordered).is_ok() {
+                        let zero = FloatValue::Constant(0.0, *width);
+                        st.path_conds.push(compare(order, &result, &zero)?);
+                        break;
+                    }
+                }
             }
         }
         Some(result)
@@ -1433,12 +1467,22 @@ impl<'a> UnitCx<'_, 'a> {
         let from_bool = from == Some(Type::Bool);
         if let Some(width) = Width::of(to).filter(|_| from_int || from_float) {
             let mut result = ExprInfo::with_ty(to.clone());
-            if let Some(range) = info
+            if from_float {
+                result.float_value = info.float_value.as_ref().and_then(|v| v.cast(to));
+                return result;
+            }
+            if let Some(bounds) = info
                 .lin
                 .as_ref()
                 .and_then(|lin| extract_lin_bounds(&st.path_conds, lin))
-                .and_then(|bounds| FloatInterval::from_integers(bounds, width))
             {
+                let Some(range) = FloatInterval::from_integers(bounds, width) else {
+                    return result;
+                };
+                if bounds.0 == bounds.1 {
+                    result.float_value = Some(FloatValue::Constant(range.lo, width));
+                    return result;
+                }
                 let value = ExactIntFloat::capture(st, &info, width)
                     .or_else(|| self.float_value(expr, st, &HashMap::new()))
                     .unwrap_or_else(|| FloatValue::Symbol(st.fresh("float"), Some(width)));
@@ -1514,6 +1558,7 @@ impl<'a> UnitCx<'_, 'a> {
                         if let Some(witness) = self.float_witness(f, st, FloatCheck::Cast(expr)) {
                             if let Some(d) = self.diagnostics.get_mut(index) {
                                 d.cause = crate::DiagCause::RealCounterexample;
+                                d.message = witness.message(std::mem::take(&mut d.message));
                                 d.counterexample = Some(witness.values);
                                 d.known = witness.known;
                             }
@@ -1990,7 +2035,10 @@ impl UnitCx<'_, '_> {
         let w = self.float_witness(f, st, FloatCheck::Post(ens, *span))?;
         let d = self.diagnostics.last_mut()?;
         d.cause = crate::DiagCause::RealCounterexample;
-        d.message = format!("IEEE 754 evaluation violates `{}`", ens.to_source());
+        d.message = w.message(format!(
+            "IEEE 754 evaluation violates `{}`",
+            ens.to_source()
+        ));
         d.counterexample = Some(w.values);
         d.known.extend(w.known);
         d.repair_hint = "check the conversion precision and the input range".into();
@@ -2006,7 +2054,20 @@ impl UnitCx<'_, '_> {
         obligation: &Obligation<'_>,
         predicate: &Expr,
     ) -> Option<()> {
-        let symbolic = goal.vars().iter().any(|v| v.starts_with(FLOAT_ATOM));
+        let vars = goal.vars();
+        let symbolic = vars.iter().any(|v| v.starts_with(FLOAT_ATOM));
+        if symbolic && obligation.code == "E_ASSERT_FAIL" {
+            for var in &vars {
+                if let Some(key) = var
+                    .strip_prefix(FLOAT_ATOM)
+                    .and_then(|s| s.strip_prefix("nan:"))
+                {
+                    if let Some(value) = st.floats.get(key).cloned() {
+                        self.assume_joined_float(st, &value);
+                    }
+                }
+            }
+        }
         if symbolic && obligation.code == "E_POSTCOND_FAIL" {
             self.bound_float_postcondition(st, predicate);
         }
@@ -2049,7 +2110,7 @@ impl UnitCx<'_, '_> {
             code: obligation.code,
             cause: crate::DiagCause::RealCounterexample,
             span: obligation.span,
-            message: format!("IEEE 754 evaluation violates `{contract}`"),
+            message: w.message(format!("IEEE 754 evaluation violates `{contract}`")),
             violated_contract: Some(contract.clone()),
             counterexample: Some(w.values),
             known: w.known,

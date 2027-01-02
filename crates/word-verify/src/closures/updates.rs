@@ -8,17 +8,41 @@ use word_hir::{HirCallTarget, HirExpr, HirExprKind, HirVarRef};
 use word_smt::{Formula, LinExpr};
 
 #[derive(Debug)]
-pub(super) enum CaptureReturn {
+enum CaptureReturn {
     Unit,
-    Target,
+    Target(usize),
     Constant(i128),
 }
 
-pub(in crate::closures) struct Update<'a> {
-    pub(in crate::closures) guard: Option<&'a Expr>,
-    pub(in crate::closures) index: Option<&'a Expr>,
-    pub(in crate::closures) value: &'a Expr,
-    pub(in crate::closures) returned: CaptureReturn,
+struct Write<'a> {
+    target: usize,
+    guard: Option<&'a Expr>,
+    index: Option<&'a Expr>,
+    value: &'a Expr,
+}
+
+pub(super) struct Update<'a> {
+    captures: usize,
+    writes: Vec<Write<'a>>,
+    returned: CaptureReturn,
+}
+
+impl Update<'_> {
+    pub(super) fn fingerprint(&self) -> String {
+        let writes: Vec<_> = self
+            .writes
+            .iter()
+            .map(|w| {
+                (
+                    w.target,
+                    w.guard.map(Expr::to_source),
+                    w.index.map(Expr::to_source),
+                    w.value.to_source(),
+                )
+            })
+            .collect();
+        format!("{} {writes:?} {:?}", self.captures, self.returned)
+    }
 }
 
 fn scalar(e: &Expr, sig: &FnDecl) -> bool {
@@ -53,7 +77,12 @@ fn simple_guard(e: &Expr, sig: &FnDecl) -> bool {
     }
 }
 
-fn cell_update<'a>(value: &'a Expr, index: &Expr, sig: &FnDecl) -> Option<(BinOp, bool, &'a Expr)> {
+fn cell_update<'a>(
+    value: &'a Expr,
+    index: &Expr,
+    sig: &FnDecl,
+    target: usize,
+) -> Option<(BinOp, bool, &'a Expr)> {
     let (op, wrapping, lhs, rhs) = match &value.kind {
         ExprKind::Call { callee, args, .. } => {
             let [a, b] = args.as_slice() else {
@@ -69,32 +98,15 @@ fn cell_update<'a>(value: &'a Expr, index: &Expr, sig: &FnDecl) -> Option<(BinOp
     let ExprKind::Index(base, at) = &lhs.kind else {
         return None;
     };
-    (matches!(&base.kind,ExprKind::Var(name) if *name==sig.params[0].name)
+    (matches!(&base.kind,ExprKind::Var(name) if *name==sig.params[target].name)
         && scalar(at, sig)
         && at.to_source() == index.to_source()
         && scalar(rhs, sig))
     .then_some((op, wrapping, rhs))
 }
 
-pub(in crate::closures) fn capture_update(sig: &FnDecl) -> Option<Update<'_>> {
-    if !is_closure_body_name(&sig.name)
-        || sig.mono_origin.as_ref() != Some(&sig.name)
-        || !sig.effects.is_empty()
-    {
-        return None;
-    }
-    let (target, params) = sig.params.split_first()?;
-    if target.ownership != Ownership::Inout
-        || target.name != "__capture_0"
-        || params.is_empty()
-        || params
-            .iter()
-            .any(|p| p.ownership != Ownership::Copy || p.ty != Type::I64)
-    {
-        return None;
-    }
-    let (first, tail) = sig.body.split_first()?;
-    let (guard, first) = match &first.kind {
+fn write<'a>(stmt: &'a Stmt, sig: &FnDecl, captures: usize) -> Option<Write<'a>> {
+    let (guard, stmt) = match &stmt.kind {
         StmtKind::If {
             cond,
             then_body,
@@ -102,57 +114,100 @@ pub(in crate::closures) fn capture_update(sig: &FnDecl) -> Option<Update<'_>> {
         } if else_body.is_empty() && then_body.len() == 1 && simple_guard(cond, sig) => {
             (Some(cond), &then_body[0])
         }
-        _ => (None, first),
+        _ => (None, stmt),
     };
-    let returned = match tail {
-        [] => CaptureReturn::Unit,
-        [Stmt {
-            kind: StmtKind::Return(e),
-            ..
-        }] => match &e.kind {
-            ExprKind::Var(name) if name == &target.name && sig.ret_ty == Type::I64 => {
-                CaptureReturn::Target
-            }
-            ExprKind::Unit => CaptureReturn::Unit,
-            ExprKind::Bool(b) if sig.ret_ty == Type::Bool => {
-                CaptureReturn::Constant(i128::from(*b))
-            }
-            ExprKind::Int(n) if sig.ret_ty.is_integer() => CaptureReturn::Constant(i128::from(*n)),
-            _ => return None,
-        },
-        _ => return None,
-    };
-    let (index, value) = match &first.kind {
-        StmtKind::Assign { name, value } if *name == target.name && target.ty == Type::I64 => {
-            (None, value)
-        }
+    let (name, index, value) = match &stmt.kind {
+        StmtKind::Assign { name, value } => (name, None, value),
         StmtKind::IndexAssign {
             array,
             index,
             fields,
             value,
-        } if *array == target.name
-            && fields.is_empty()
-            && matches!(&target.ty,Type::Array(t,_) if **t==Type::I64)
-            && scalar(index, sig) =>
-        {
-            (Some(index), value)
-        }
+        } if fields.is_empty() && scalar(index, sig) => (array, Some(index), value),
         _ => return None,
     };
-    (scalar(value, sig) || index.and_then(|i| cell_update(value, i, sig)).is_some()).then_some(
-        Update {
-            guard,
-            index,
-            value,
+    let target = sig.params[..captures]
+        .iter()
+        .position(|p| p.name == *name)?;
+    match (&sig.params[target].ty, index) {
+        (Type::I64, None) if scalar(value, sig) => {}
+        (Type::Array(t, _), Some(i))
+            if **t == Type::I64
+                && (scalar(value, sig) || cell_update(value, i, sig, target).is_some()) => {}
+        _ => return None,
+    }
+    Some(Write {
+        target,
+        guard,
+        index,
+        value,
+    })
+}
+
+pub(super) fn capture_update(sig: &FnDecl) -> Option<Update<'_>> {
+    if !is_closure_body_name(&sig.name)
+        || sig.mono_origin.as_ref() != Some(&sig.name)
+        || !sig.effects.is_empty()
+    {
+        return None;
+    }
+    let captures = sig
+        .params
+        .iter()
+        .take_while(|p| p.ownership == Ownership::Inout)
+        .count();
+    if !(1..=4).contains(&captures)
+        || sig.params[..captures]
+            .iter()
+            .enumerate()
+            .any(|(i, p)| p.name != format!("__capture_{i}"))
+        || sig.params[captures..]
+            .iter()
+            .any(|p| p.ownership != Ownership::Copy || p.ty != Type::I64)
+    {
+        return None;
+    }
+    let (body, returned) = match sig.body.split_last()? {
+        (
+            Stmt {
+                kind: StmtKind::Return(e),
+                ..
+            },
+            body,
+        ) => {
+            let result = match &e.kind {
+                ExprKind::Var(name) if sig.ret_ty == Type::I64 => CaptureReturn::Target(
+                    sig.params[..captures]
+                        .iter()
+                        .position(|p| p.name == *name && p.ty == Type::I64)?,
+                ),
+                ExprKind::Unit => CaptureReturn::Unit,
+                ExprKind::Bool(b) if sig.ret_ty == Type::Bool => {
+                    CaptureReturn::Constant(i128::from(*b))
+                }
+                _ if sig.ret_ty.is_integer() => CaptureReturn::Constant(e.pattern_integer()?),
+                _ => return None,
+            };
+            (body, result)
+        }
+        _ => (sig.body.as_slice(), CaptureReturn::Unit),
+    };
+    let writes = body
+        .iter()
+        .map(|s| write(s, sig, captures))
+        .collect::<Option<Vec<_>>>()?;
+    (0..captures)
+        .all(|i| writes.iter().any(|w| w.target == i))
+        .then_some(Update {
+            captures,
+            writes,
             returned,
-        },
-    )
+        })
 }
 
 struct Site<'a> {
     sig: &'a FnDecl,
-    path: &'a str,
+    paths: Vec<&'a str>,
     inputs: &'a [HirExpr],
     update: Update<'a>,
 }
@@ -160,6 +215,21 @@ struct Site<'a> {
 impl Site<'_> {
     fn key(&self, name: &str) -> String {
         format!("$capture:{}:{name}", self.sig.name)
+    }
+
+    fn snapshot(&self, st: &mut VerifyState) {
+        for (path, param) in self.paths.iter().zip(&self.sig.params) {
+            let key = self.key(&param.name);
+            st.ssa_map.remove(&key);
+            let source = if matches!(param.ty, Type::Array(..)) {
+                cells(path)
+            } else {
+                path.to_string()
+            };
+            if let Some(old) = st.ssa_map.get(&source).cloned() {
+                st.bind_ssa(key, old);
+            }
+        }
     }
 }
 
@@ -174,32 +244,60 @@ impl UnitCx<'_, '_> {
             return None;
         };
         let entry = self.view.program.defs.get(*id);
-        let root = self.facts.root_expr(&self.facts.path)?;
-        let arm_result = matches!(self.facts.stmt(&self.facts.path),
-            Some(word_hir::HirStmtKind::LetMatch{arms,..}) if arms.iter().any(|arm|
-                matches!(arm.body.last().map(|s|&s.kind), Some(word_hir::HirStmtKind::Expr(value)) if std::ptr::eq(node,value))));
-        if !is_closure_body_name(&entry.name) || !(std::ptr::eq(node, root) || arm_result) {
+        if !is_closure_body_name(&entry.name) {
             return None;
         }
+        let mut roots = vec![self.facts.root_expr(&self.facts.path)?];
+        if let Some(word_hir::HirStmtKind::LetMatch { arms, .. }) =
+            self.facts.stmt(&self.facts.path)
+        {
+            for arm in arms {
+                if let Some(word_hir::HirStmtKind::Expr(value)) = arm.body.last().map(|s| &s.kind) {
+                    roots.push(value);
+                }
+            }
+        }
+        loop {
+            let current = roots.pop()?;
+            if std::ptr::eq(current, node) {
+                break;
+            }
+            if let HirExprKind::Call { args, .. } = &current.kind {
+                roots.extend(args);
+            }
+        }
         let sig = self.contracts().function(&entry.crate_name, &entry.name)?;
-        let update = capture_update(sig)?;
-        let (target, inputs) = args.split_first()?;
-        let HirExprKind::Var {
-            name: path,
-            res: HirVarRef::Local(_),
-        } = &target.kind
-        else {
-            return None;
-        };
         if args.len() != sig.params.len() {
             return None;
         }
+        let update = capture_update(sig)?;
+        let (targets, inputs) = args.split_at(update.captures);
+        let mut paths = Vec::new();
+        for target in targets {
+            let HirExprKind::Var {
+                name,
+                res: HirVarRef::Local(_),
+            } = &target.kind
+            else {
+                return None;
+            };
+            if paths.contains(&name.as_str()) {
+                return None;
+            }
+            paths.push(name.as_str());
+        }
         Some(Site {
             sig,
-            path,
+            paths,
             inputs,
             update,
         })
+    }
+
+    pub(crate) fn snapshot_nullary_capture(&self, st: &mut VerifyState) {
+        if let Some(site) = self.capture_site().filter(|site| site.inputs.is_empty()) {
+            site.snapshot(st);
+        }
     }
 
     pub(crate) fn stage_capture_update(&self, st: &mut VerifyState, arg: &Expr, info: &ExprInfo) {
@@ -209,29 +307,21 @@ impl UnitCx<'_, '_> {
         let mut actuals = site
             .inputs
             .iter()
-            .zip(&site.sig.params[1..])
+            .zip(&site.sig.params[site.paths.len()..])
             .filter(|(node, _)| node.span == arg.span);
         let Some((_, param)) = actuals.next() else {
             return;
         };
+        let key = site.key(&param.name);
+        st.ssa_map.remove(&key);
         if actuals.next().is_some() {
             return;
         }
-        let key = site.key(&param.name);
-        st.ssa_map.remove(&key);
-        let Some(value) = &info.lin else {
-            return;
-        };
-        let input = st.fresh(&key);
-        st.equate(&input, value.clone());
-        st.bind_ssa(key, input);
-        let before = if site.update.index.is_some() {
-            cells(site.path)
-        } else {
-            site.path.to_owned()
-        };
-        if let Some(old) = st.ssa_map.get(&before).cloned() {
-            st.bind_ssa(site.key(""), old);
+        site.snapshot(st);
+        if let Some(value) = &info.lin {
+            let input = st.fresh(&key);
+            st.equate(&input, value.clone());
+            st.bind_ssa(key, input);
         }
     }
 
@@ -239,21 +329,26 @@ impl UnitCx<'_, '_> {
         let Some(site) = self.capture_site() else {
             return;
         };
-        if site.path != path || self.facts.expr.is_none_or(|expr| expr.span != *span) {
+        if site.paths[0] != path || self.facts.expr.is_none_or(|expr| expr.span != *span) {
             return;
         }
-        let mut subst = HashMap::new();
-        let old = st.ssa_map.remove(&site.key(""));
-        for param in &site.sig.params[1..] {
-            if let Some(input) = st.ssa_map.remove(&site.key(&param.name)) {
-                subst.insert(param.name.clone(), LinExpr::var(input));
-            }
-        }
-        let Some(old) = old.filter(|_| subst.len() == site.inputs.len()) else {
+        let staged = site
+            .sig
+            .params
+            .iter()
+            .map(|p| st.ssa_map.remove(&site.key(&p.name)))
+            .collect::<Vec<_>>();
+        let Some(old) = staged.into_iter().collect::<Option<Vec<_>>>() else {
             return;
         };
-        let target = &site.sig.params[0];
-        subst.insert(target.name.clone(), LinExpr::var(&old));
+        let mut subst = site
+            .sig
+            .params
+            .iter()
+            .zip(&old)
+            .map(|(p, v)| (p.name.clone(), LinExpr::var(v)))
+            .collect::<HashMap<_, _>>();
+        let mut arrays = old[..site.paths.len()].to_vec();
         let mut view = st.clone();
         view.var_types = site
             .sig
@@ -263,40 +358,39 @@ impl UnitCx<'_, '_> {
             .collect::<HashMap<_, _>>()
             .into();
         view.ssa_map = Default::default();
-        let execute = if let Some(guard) = site.update.guard {
-            let Some(condition) = self.contract_formula_in(guard, st, &mut view, &subst) else {
-                return;
-            };
-            if self.prove_internal(&st.path_conds, &condition).is_ok() {
-                true
-            } else if self
-                .prove_internal(&st.path_conds, &Formula::negation(condition))
-                .is_ok()
-            {
-                false
-            } else {
-                return;
+        for write in &site.update.writes {
+            if let Some(guard) = write.guard {
+                let Some(condition) = self.contract_formula_in(guard, st, &mut view, &subst) else {
+                    return;
+                };
+                if self.prove_internal(&st.path_conds, &condition).is_err() {
+                    if self
+                        .prove_internal(&st.path_conds, &Formula::negation(condition))
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    return;
+                }
             }
-        } else {
-            true
-        };
-        if let (Some(index), Type::Array(_, len)) = (site.update.index, &target.ty) {
-            let Some(at) = self.contract_measure(index, st, &mut view, &subst) else {
-                return;
-            };
-            let bounds = Formula::And(vec![
-                Formula::ge(at.clone(), LinExpr::constant(0)),
-                Formula::lt(at.clone(), LinExpr::constant(*len as i128)),
-            ]);
-            if self.prove_internal(&st.path_conds, &bounds).is_err() {
-                return;
-            }
-            let at = crate::numeric::pinned(st, at);
-            let next = if execute {
+            let i = write.target;
+            let param = &site.sig.params[i];
+            if let (Some(index), Type::Array(_, len)) = (write.index, &param.ty) {
+                let Some(at) = self.contract_measure(index, st, &mut view, &subst) else {
+                    return;
+                };
+                let bounds = Formula::And(vec![
+                    Formula::ge(at.clone(), LinExpr::constant(0)),
+                    Formula::lt(at.clone(), LinExpr::constant(*len as i128)),
+                ]);
+                if self.prove_internal(&st.path_conds, &bounds).is_err() {
+                    return;
+                }
+                let at = crate::numeric::pinned(st, at);
                 let value = if let Some((op, wrapping, rhs)) =
-                    cell_update(site.update.value, index, site.sig)
+                    cell_update(write.value, index, site.sig, i)
                 {
-                    if let ExprKind::Call { callee, .. } = &site.update.value.kind {
+                    if let ExprKind::Call { callee, .. } = &write.value.kind {
                         if self.view.sig_named(&site.sig.crate_name, callee).is_some() {
                             return;
                         }
@@ -304,8 +398,8 @@ impl UnitCx<'_, '_> {
                     let Some(right) = self.contract_measure(rhs, st, &mut view, &subst) else {
                         return;
                     };
-                    let left = self.capture_cell(&old, &at);
-                    let Some(result) = (if wrapping {
+                    let left = self.capture_cell(&arrays[i], &at);
+                    if wrapping {
                         self.wrapping_value(st, op, &Type::I64, &left, &right)
                     } else {
                         match op {
@@ -315,50 +409,41 @@ impl UnitCx<'_, '_> {
                                 .and_then(|k| left.checked_scale(k)),
                             _ => None,
                         }
-                    }) else {
-                        return;
-                    };
-                    result
+                    }
                 } else {
-                    let Some(value) =
-                        self.contract_measure(site.update.value, st, &mut view, &subst)
-                    else {
-                        return;
-                    };
-                    value
+                    self.contract_measure(write.value, st, &mut view, &subst)
+                };
+                let Some(value) = value.filter(|v| self.in_type_range(st, v, &Type::I64)) else {
+                    return;
+                };
+                arrays[i] = self.store(&arrays[i], at, value);
+            } else {
+                let Some(value) = self.contract_measure(write.value, st, &mut view, &subst) else {
+                    return;
                 };
                 if !self.in_type_range(st, &value, &Type::I64) {
                     return;
                 }
-                self.store(&old, at, value)
-            } else {
-                old
-            };
-            st.bind_ssa(cells(path), next.clone());
-            if *len <= MAX_PER_KEY_LEN && st.tracked(path).is_some() {
-                for i in 0..*len {
-                    if let Some(name) = st.ssa_map.get(&element_key(path, i)).cloned() {
-                        st.equate(
-                            &name,
-                            self.capture_cell(&next, &LinExpr::constant(i as i128)),
-                        );
+                subst.insert(param.name.clone(), value);
+            }
+        }
+        for (i, (&path, param)) in site.paths.iter().zip(&site.sig.params).enumerate() {
+            if let Type::Array(_, len) = &param.ty {
+                let next = &arrays[i];
+                st.bind_ssa(cells(path), next.clone());
+                if *len <= MAX_PER_KEY_LEN && st.tracked(path).is_some() {
+                    for j in 0..*len {
+                        if let Some(name) = st.ssa_map.get(&element_key(path, j)).cloned() {
+                            st.equate(
+                                &name,
+                                self.capture_cell(next, &LinExpr::constant(j as i128)),
+                            );
+                        }
                     }
                 }
+            } else if let Some(after) = st.ssa_map.get(path).filter(|v| **v != old[i]).cloned() {
+                st.equate(&after, subst[&param.name].clone());
             }
-        } else if let Some(after) = st.ssa_map.get(path).filter(|v| **v != old).cloned() {
-            let value = if execute {
-                let Some(value) = self.contract_measure(site.update.value, st, &mut view, &subst)
-                else {
-                    return;
-                };
-                if !self.in_type_range(st, &value, &Type::I64) {
-                    return;
-                }
-                value
-            } else {
-                LinExpr::var(old)
-            };
-            st.equate(&after, value);
         }
     }
 
@@ -397,7 +482,7 @@ impl UnitCx<'_, '_> {
         }
         let value = match site.update.returned {
             CaptureReturn::Unit => return,
-            CaptureReturn::Target => LinExpr::var(st.current_ssa(site.path)),
+            CaptureReturn::Target(i) => LinExpr::var(st.current_ssa(site.paths[i])),
             CaptureReturn::Constant(n) => LinExpr::constant(n),
         };
         if let Some(result) = &info.lin {

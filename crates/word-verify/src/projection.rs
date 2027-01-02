@@ -133,26 +133,48 @@ impl<'a> UnitCx<'_, 'a> {
                     self.check_use(f, arg, next, out);
                 }
             }
-            ExprKind::FieldAccess(base, field) if self.projection_kind(f, base).is_some() => {
-                let scalar = match self.projected_type(f, base) {
-                    Some(Type::Struct(n)) => self
-                        .structs
-                        .get(&n)
-                        .and_then(|fs| fs.iter().find(|(x, _, _)| x == field))
-                        .is_some_and(|(_, t, _)| self.copyable_scalar(t)),
-                    _ => false,
-                };
-                if !scalar || allow == Allow::Inout {
+            ExprKind::FieldAccess(..) | ExprKind::Index(..) => {
+                let mut root = e;
+                let mut steps = Vec::new();
+                while let ExprKind::FieldAccess(base, _) | ExprKind::Index(base, _) = &root.kind {
+                    steps.push(&root.kind);
+                    root = base;
+                }
+                let borrowed = self.projection_kind(f, root).is_some();
+                let mut ty = borrowed.then(|| self.projected_type(f, root)).flatten();
+                for step in steps.into_iter().rev() {
+                    ty = match step {
+                        ExprKind::FieldAccess(_, field) => ty.and_then(|t| {
+                            self.resolve_field_chain_type(&t, std::slice::from_ref(field))
+                        }),
+                        ExprKind::Index(_, index) => {
+                            self.check_use(f, index, Allow::No, out);
+                            match ty {
+                                Some(
+                                    Type::Array(elem, _)
+                                    | Type::NamedArray(elem, _)
+                                    | Type::Slice(elem),
+                                ) => Some(*elem),
+                                _ => None,
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                if borrowed
+                    && (allow == Allow::Inout
+                        || !ty.as_ref().is_some_and(|t| self.copyable_scalar(t)))
+                {
                     escape(
                         out,
                         e.span,
                         format!(
                             "only a read of a scalar field may look into `{}`",
-                            base.to_source()
+                            root.to_source()
                         ),
                     );
                 }
-                self.check_use(f, base, Allow::View, out);
+                self.check_use(f, root, if borrowed { Allow::View } else { Allow::No }, out);
             }
             _ => {
                 for c in children(e) {

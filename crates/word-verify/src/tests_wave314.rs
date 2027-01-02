@@ -529,3 +529,76 @@ fn bounded_capture_through_unconditional_apply() {
     let w = witness(src, "E_CLOSURE_RANGE");
     assert_eq!((w["k"], w["v"], w["ret"]), (91, 10, 101));
 }
+
+#[test]
+fn stack_uneven_cycles_and_affine_measures() {
+    let pair = "fn f(n:i64{0..=60})->i64 dec n {if n==0 {ret 0;} ret g(n-1) +% n;}
+        fn g(n:i64{0..=60})->i64 dec n {if n==0 {ret 0;} let a=[n;100000]; ret f(n-1) +% a[3];}
+        fn main()->i64 {ret f(60) *% 0;}";
+    let d = error(pair, "E_STACK_FRAME_LIMIT");
+    assert!(d.message.contains("~24800488 bytes"), "{d:?}");
+    passes(&pair.replace("100000", "1000"));
+    for measure in ["n * 1000", "1000 * n", "10 + n * 1000 - 5"] {
+        let src = format!(
+            "fn f(n:i64)->i64 req 0<=n && n<=2000 dec {measure} {{
+            let a=[0;600]; if n==0 {{ret a[0];}} ret f(n-1) +% a[0];}}"
+        );
+        error(&src, "E_STACK_FRAME_LIMIT");
+        passes(&src.replace("2000", "1"));
+    }
+}
+
+#[test]
+fn recursive_calls_use_immutable_local_integers() {
+    let down = "fn down(n:i64)->i64 req n>=0 dec n {if n==0 {ret 0;} ret down(n-1);}";
+    for body in [
+        "let k=100000000; ret down(k);",
+        "let a=100000000; let b=a-1; ret down(b);",
+        "let k=100000000; if false {let k=2; k=1;} ret down(k);",
+    ] {
+        let src = format!("{down} fn main()->i64 {{ {body} }}");
+        assert_eq!(error(&src, "E_STACK_FRAME_LIMIT").function, "main");
+    }
+    let drop =
+        format!("{down} struct G {{ x:i64 }} drop G(self) {{ let k=100000000; let r=down(k); }}");
+    assert_eq!(error(&drop, "E_STACK_FRAME_LIMIT").function, "drop$G");
+    for body in [
+        "let k=100; ret down(k);",
+        "let k=100000000; k=1; ret down(k);",
+        "let k=100000000; if c {k=1;} ret down(k);",
+        "let k=10; if c {k=100000000;} ret down(k);",
+        "let k=100000000; while c inv k>=0 dec k {k=1; break;} ret down(k);",
+        "let k=100000000; reset(k); ret down(k);",
+        "let k=100000000; let inout z=k; z=1; ret down(k);",
+    ] {
+        passes(&format!(
+            "{down} fn reset(inout v:i64) ens v==1 {{v=1;}} fn caller(c:bool)->i64 {{ {body} }}"
+        ));
+    }
+}
+
+#[test]
+fn recursive_literal_calls_charge_the_caller() {
+    let src = "fn down(n:i64)->i64 req 0<=n dec n {if n==0 {ret 0;} ret down(n-1);}
+        fn main()->i64 {ret down(100000000);}";
+    let d = error(src, "E_STACK_FRAME_LIMIT");
+    assert_eq!(d.function, "main");
+    assert!(d.message.contains("~800000008 bytes"), "{d:?}");
+    passes(&src.replace("100000000", "100"));
+    error(
+        &format!(
+            "const N:i64=50000001; {}",
+            src.replace("100000000", "N * 2 - 2")
+        ),
+        "E_STACK_FRAME_LIMIT",
+    );
+    error(
+        &src.replace("100000000", "50000001 * 2 - 2"),
+        "E_STACK_FRAME_LIMIT",
+    );
+    error(
+        &src.replace("100000000", "1000")
+            .replace("dec n", "dec 1000*n+1"),
+        "E_STACK_FRAME_LIMIT",
+    );
+}

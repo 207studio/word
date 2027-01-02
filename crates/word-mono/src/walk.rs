@@ -1044,6 +1044,17 @@ impl Mono<'_> {
                     TypeDecl::Struct(s) => Some((i, s)),
                     TypeDecl::Enum(_) => None,
                 });
+        if let (Some(got), Some(Type::Struct(want) | Type::Generic { name: want, .. })) =
+            (word_ast::ast::tuple_arity(name), expected)
+        {
+            if let Some(n) = word_ast::ast::tuple_arity(want).filter(|&n| n != got) {
+                return Err(Self::error(
+                    span,
+                    "E_TYPE_MISMATCH",
+                    &format!("expected a tuple of {n} elements, found {got}"),
+                ));
+            }
+        }
         let member = |f: &str| {
             found.and_then(|(_, s)| s.fields.iter().find(|(n, _)| n == f).map(|(_, t)| t))
         };
@@ -1124,6 +1135,13 @@ impl Mono<'_> {
             }
         });
         let decl = found.and_then(|(_, d)| d.variants.iter().find(|v| v.name == variant));
+        if decl.is_some_and(|v| v.payload.is_some() != payload.is_some()) {
+            return Err(Self::error(
+                span,
+                "E_TYPE_MISMATCH",
+                &format!("wrong payload count for '{enum_name}::{variant}'"),
+            ));
+        }
         let build = |enum_name: String, payload: Option<Expr>| ExprKind::EnumVariant {
             enum_name,
             variant: variant.to_string(),
@@ -1138,17 +1156,7 @@ impl Mono<'_> {
                     &format!("enum '{}' has no variant '{}'", enum_name, variant),
                 ));
             };
-            let args = match (&v.payload, payload) {
-                (Some(p), Some(value)) => vec![(p.clone(), value)],
-                (None, None) => Vec::new(),
-                _ => {
-                    return Err(Self::error(
-                        span,
-                        "E_MONO_ARITY",
-                        &format!("wrong payload count for '{}::{}'", enum_name, variant),
-                    ))
-                }
-            };
+            let args = v.payload.iter().cloned().zip(payload).collect();
             let goal = Goal {
                 what: format!("variant '{}::{}'", enum_name, variant),
                 params: d.type_params.clone(),

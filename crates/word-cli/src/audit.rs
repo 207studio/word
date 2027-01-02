@@ -401,7 +401,7 @@ pub fn report(
         }
     }
     let policy = workspace_policy(ws, budgets.clone());
-    let (covered, cached) = crate::single::dependencies::audited_templates(ws, cache);
+    let covered = crate::single::dependencies::audited_templates(ws, cache);
     let proof = crate::single::dependencies::with_libraries(
         ws,
         &ws.graph.topo_order,
@@ -455,20 +455,9 @@ pub fn report(
         )
         .collect();
     let functions = declarations.len();
-    let mut remaining = cached;
     let hits = declarations
         .into_iter()
-        .filter(|(owner, _, _)| {
-            if verified.contains(owner.as_str()) {
-                return true;
-            }
-            if let Some(count) = remaining.get_mut(*owner).filter(|count| **count > 0) {
-                *count -= 1;
-                true
-            } else {
-                false
-            }
-        })
+        .filter(|(owner, _, _)| verified.contains(owner.as_str()))
         .count();
     Ok((report, functions, hits))
 }

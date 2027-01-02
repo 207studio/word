@@ -234,9 +234,9 @@ fn identical_arithmetic_still_matches_across_calls_and_copies() {
 }
 
 #[test]
-fn float_arithmetic_is_not_interpreted() {
+fn float_arithmetic_requires_sufficient_bounds() {
     unproven("fn f(x: f64) -> f64 req x == x ens ret == x { ret x + 0.0 }");
-    unproven("fn f(x: f64) -> f64 req x >= 0.0 ens ret >= 0.0 { ret x * 2.0 }");
+    ok("fn f(x: f64) -> f64 req x >= 0.0 ens ret >= 0.0 { ret x * 2.0 }");
     unproven("fn f(x: f64, y: f64) -> f64 ens ret == ret { ret x / y }");
     unproven("fn f(x: f64) -> f64 req x == x ens ret == x { ret -x }");
 }
@@ -644,5 +644,68 @@ fn ordinals_agree_with_ieee_comparisons() {
         for pair in sorted.windows(2) {
             assert_order_agrees(pair[0], pair[1]);
         }
+    }
+}
+
+#[test]
+fn ordered_intervals_include_infinities_and_subnormals() {
+    for ty in ["f32", "f64"] {
+        ok(&format!("
+            fn upper(x:{ty})->{ty} req x<=3.0 ens ret<=4.0 {{ret x+1.0;}}
+            fn lower(x:{ty})->{ty} req x>= -3.0 ens ret>= -4.0 {{ret x-1.0;}}
+            fn square(x:{ty})->{ty} req x==x ens ret>=0.0 {{ret x*x;}}
+            fn cancel(x:{ty})->{ty} req -10.0<=x && x<=10.0 ens ret==0.0 {{ret x-x;}}
+            fn positive(x:{ty},y:{ty})->{ty} req 0.0<=y && y<x && x<=1.0 ens ret>0.0 {{ret x-y;}}
+            fn negative(x:{ty},y:{ty})->{ty} req 0.0<=y && y<x && x<=1.0 ens ret<0.0 {{ret y-x;}}
+            fn magnitude(x:{ty})->{ty} req -10.0<=x && x<=10.0 ens 0.0<=ret && ret<=10.0 {{if x<0.0 {{ret -x;}} ret x;}}
+        "));
+        for (guard, body, claim) in [
+            ("", "x*x", "ret>=0.0"),
+            ("req x==x", "x-x", "ret==0.0"),
+            ("req x>=0.0", "x*0.0", "ret==0.0"),
+            ("req x==x && y==y", "x*y", "ret>=0.0"),
+            ("req x>=0.0 && y<=0.0", "x+y", "ret==ret"),
+            ("req x>=0.0 && y>=0.0", "x-y", "ret==ret"),
+            ("req x>=1.0 && y>=1.0", "x/y", "ret==ret"),
+            ("req x>=1.0 && -1.0<=y && y<=1.0", "x*y", "ret==ret"),
+            ("req x>0.0", "x*x", "ret>0.0"),
+            ("req x==x", "(x*x)-(x*x)", "ret==0.0"),
+        ] {
+            unproven(&format!(
+                "fn f(x:{ty},y:{ty})->{ty} {guard} ens {claim} {{ret {body};}}"
+            ));
+        }
+    }
+}
+
+#[test]
+fn integer_rounding_and_overflow() {
+    ok("fn f() {assert((9007199254740993 as f64) as i64 == 9007199254740992);}");
+    ok("fn f(x:f64)->f64 req -1e100<=x && x<=1e100 ens ret==0.0 {ret x-x;}");
+    ok("fn f()->i64 ens ret==9007199254740992 {ret (9007199254740993 as f64) as i64;}");
+    ok("fn f()->i64 ens ret==16777216 {let n=16777217;ret (n as f32) as i64;}");
+    ok("fn f()->u64 ens ret==9223372036854775808 {let n:u64=9223372036854775809;ret (n as f64) as u64;}");
+    rejects(
+        "fn f()->i64 {ret (9223372036854775807 as f64) as i64;}",
+        "E_CAST_RANGE",
+    );
+}
+
+#[test]
+fn decoded_bit_witnesses_retain_raw_payloads() {
+    for (value, single, expected) in [
+        (f64::NAN, false, "NaN"),
+        (f64::INFINITY, true, "+Inf"),
+        (f64::NEG_INFINITY, false, "-Inf"),
+        (-0.0, true, "-0.0"),
+        (0.125, false, "0.125"),
+    ] {
+        let mut w = crate::diag::FloatWitness::default();
+        w.float("x".into(), value, single);
+        let width = if single { "f32" } else { "f64" };
+        let bits = w.values[&format!("x.{width}_bits")];
+        assert!(w
+            .message(String::new())
+            .contains(&format!("x = {expected} ({width}_bits={bits})")));
     }
 }

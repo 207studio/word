@@ -368,27 +368,17 @@ impl Dependencies {
     }
 }
 
-pub(crate) fn audited_templates(
-    ws: &ResolvedWorkspace,
-    cache: &ProofLayers,
-) -> (BTreeSet<String>, BTreeMap<String, usize>) {
-    let mut hits = BTreeMap::new();
-    let templates = ws
-        .graph
+pub(crate) fn audited_templates(ws: &ResolvedWorkspace, cache: &ProofLayers) -> BTreeSet<String> {
+    ws.graph
         .topo_order
         .iter()
+        .filter(|name| cache.is_library(name))
         .filter_map(|name| {
-            let (key, summary) = Dependencies::for_crate(ws, name, &ws.graph.target, cache)?;
+            let (key, summary) = Dependencies::library(ws, name, &ws.graph.target)?;
             summary.load(ws, name, &key, cache, &ProofOptions::default())
         })
-        .filter_map(|result| {
-            let library = cache.is_library(&result.crate_name);
-            hits.insert(result.crate_name, result.cache_hits);
-            library.then_some(result.instantiated)
-        })
-        .flatten()
-        .collect();
-    (templates, hits)
+        .flat_map(|result| result.instantiated)
+        .collect()
 }
 
 pub(crate) fn seeded(
@@ -458,6 +448,10 @@ pub(crate) fn hash_seed(
         }
     }
     Some(())
+}
+
+fn bundle_deps(target: &str, name: &str) -> String {
+    format!("{target}\0{name}")
 }
 
 fn bundle_key(target: &str, name: &str) -> String {
@@ -531,7 +525,7 @@ pub(crate) fn limit_seeded_dependencies(
 }
 
 pub(crate) fn with_libraries(
-    ws: &ResolvedWorkspace,
+    _ws: &ResolvedWorkspace,
     closure: &[String],
     target: &str,
     layers: &ProofLayers,
@@ -541,11 +535,10 @@ pub(crate) fn with_libraries(
         .iter()
         .filter_map(|name| {
             let source = layers.fallback(name)?;
-            let (_, summary) = Dependencies::library(ws, name, target)?;
             let bundle = record::ProofBundle::load(
                 source,
                 &bundle_key(target, name),
-                summary.inputs.as_bytes(),
+                bundle_deps(target, name).as_bytes(),
             )?;
             Some((name.clone(), bundle))
         })
@@ -563,29 +556,74 @@ fn checked_units(
     let mut policy = audit::workspace_policy(ws, ws::collect_all_budgets(ws));
     let program = pipeline::elaborate_checked(&declarations, &policy).map_err(io::Error::other)?;
     let mut bundles = BTreeMap::new();
-    for linked in [true, false] {
-        let mut context = BTreeMap::new();
-        if !linked {
-            policy.crate_name = "root".to_string();
-            context.extend(
-                results
-                    .iter()
-                    .map(|r| (r.crate_name.clone(), r.abi_hash.clone())),
-            );
-        }
-        let mut verifier = Verifier::new_for_target(&program, target)
+    let capture = |bundles: &mut BTreeMap<String, record::ProofBundle>,
+                   program: &word_ast::Program,
+                   policy: word_cap::CrateCapPolicy,
+                   context|
+     -> io::Result<()> {
+        let mut verifier = Verifier::new_for_target(program, target)
             .with_sourcemap(&ws.source_map)
-            .with_cap_policy(policy.clone())
+            .with_cap_policy(policy)
             .with_dep_abi_hashes(context);
-        let report = verifier.verify_library(&mut bundles, scheduler);
+        let report = verifier.verify_library(bundles, scheduler);
         if let Some(d) = report.diagnostics.first() {
             return Err(io::Error::other(format!(
                 "{} in {}: {}",
                 d.code, d.function, d.message
             )));
         }
-        pipeline::validate_hir(&program, verifier.hir(), verifier.hir_fallbacks())
-            .map_err(|error| io::Error::other(format!("{error:?}")))?;
+        pipeline::validate_hir(program, verifier.hir(), verifier.hir_fallbacks())
+            .map_err(|error| io::Error::other(format!("{error:?}")))
+    };
+    capture(&mut bundles, &program, policy.clone(), BTreeMap::new())?;
+    let mut context = BTreeMap::new();
+    policy.crate_name = "root".to_string();
+    context.extend(
+        results
+            .iter()
+            .map(|r| (r.crate_name.clone(), r.abi_hash.clone())),
+    );
+    capture(&mut bundles, &program, policy.clone(), context)?;
+    for result in results {
+        let name = &result.crate_name;
+        let closure = ws
+            .graph
+            .transitive_closure(name)
+            .map_err(io::Error::other)?;
+        let declarations = audit::declarations(ws, &closure);
+        policy.crate_name.clone_from(name);
+        policy
+            .allowed_effects
+            .clone_from(&ws.crates[name].allowed_effects);
+        let program =
+            pipeline::elaborate_checked(&declarations, &policy).map_err(io::Error::other)?;
+        let context = ws::proof_context(ws, name, target).map_err(io::Error::other)?;
+        if ws.crates[name]
+            .resolved_program
+            .functions
+            .iter()
+            .any(|f| !f.type_params.is_empty())
+        {
+            if let Ok(templates) = word_mono::elaborate_templates(&declarations) {
+                let mut verifier = Verifier::new_for_target(&templates, target)
+                    .with_sourcemap(&ws.source_map)
+                    .with_cap_policy(policy.clone())
+                    .with_dep_abi_hashes(context.clone());
+                let (_, report) = bundles
+                    .entry(name.clone())
+                    .or_default()
+                    .capture_crate(name, |cache| {
+                        verifier.verify_modular_generics_with_crate_cache(cache, true)
+                    });
+                if let Some(d) = report.diagnostics.first() {
+                    return Err(io::Error::other(format!(
+                        "{} in {}: {}",
+                        d.code, d.function, d.message
+                    )));
+                }
+            }
+        }
+        capture(&mut bundles, &program, policy.clone(), context)?;
     }
     Ok(bundles)
 }
@@ -609,7 +647,7 @@ pub(crate) fn seed(
             bundle.seed(
                 root,
                 &bundle_key(target, &result.crate_name),
-                summary.inputs.as_bytes(),
+                bundle_deps(target, &result.crate_name).as_bytes(),
             )?;
         }
     }

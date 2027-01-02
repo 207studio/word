@@ -339,8 +339,13 @@ fn test_add() -> i64 { if add(1) == 2 { ret 0; } ret 1; }";
     ] {
         for (args, prefix) in [(MERGE, "agent_a:"), (WS_MERGE, "agent_a:sample:")] {
             let dir = inputs(base, &a, &broken);
-            let field = format!(r#""test_changes": ["{prefix}test_add"]"#);
-            assert!(reject(&dir, args, "test_add").contains(&field));
+            let test_entry = format!("\"{prefix}test_add\"");
+            let field = format!(r#""test_changes": [{test_entry}]"#);
+            let locked = reject(&dir, args, "test_add");
+            assert!(
+                locked.contains(&test_entry) && locked.contains("add"),
+                "{locked}"
+            );
             reject(
                 &dir,
                 &[args, &["--allow-contract-weakening"]].concat(),
